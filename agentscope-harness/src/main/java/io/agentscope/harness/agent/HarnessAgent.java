@@ -1452,9 +1452,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
      * @return the ephemeral workspace directory; never {@code null}
      */
     static Path resolveEphemeralWorkspace(String agentId) {
-        String safeAgentId =
-                agentId.replaceAll("[/\\\\\\s\\p{Cntrl}]", "_").replaceAll("^[_\\-\\.]+", "");
-        if (safeAgentId.isBlank()) {
+        String safeAgentId = HarnessAgentBuilderSupport.sanitizeIdentifier(agentId);
+        if (safeAgentId == null || safeAgentId.isBlank()) {
             safeAgentId = "ReActAgent";
         }
         return Paths.get(System.getProperty("java.io.tmpdir"))
