@@ -32,6 +32,7 @@ import io.agentscope.core.model.ModelException;
 import io.agentscope.core.model.ModelSchedulers;
 import io.agentscope.core.model.ModelUtils;
 import io.agentscope.core.model.ToolSchema;
+import io.agentscope.core.model.transport.HttpTransportException;
 import io.agentscope.core.model.transport.ProxyConfig;
 import io.agentscope.core.tool.search.ToolSearchMode;
 import io.agentscope.extensions.model.anthropic.formatter.AnthropicBaseFormatter;
@@ -395,9 +396,17 @@ public class AnthropicChatModel extends ChatModelBase {
         // Apply timeout and retry if configured
         return ModelUtils.applyTimeoutAndRetry(
                         responseFlux.subscribeOn(
-                                streamEnabled
-                                        ? ModelSchedulers.streams()
-                                        : ModelSchedulers.requests()),
+                                        streamEnabled
+                                                ? ModelSchedulers.streams()
+                                                : ModelSchedulers.requests())
+                                // Adapt Anthropic SDK HTTP exceptions (RateLimitException and
+                                // friends carry a status code but do not implement the
+                                // provider-neutral ModelHttpException contract) to
+                                // HttpTransportException so the default RETRYABLE_ERRORS
+                                // predicate classifies real 429/5xx as retryable. Applies
+                                // uniformly to errors raised by the synchronous call, the
+                                // non-streaming CompletableFuture, and stream parsing.
+                                .onErrorResume(e -> Flux.error(adaptSdkException(e))),
                         options,
                         defaultOptions,
                         modelName,
@@ -432,6 +441,39 @@ public class AnthropicChatModel extends ChatModelBase {
             return Exceptions.retryExhausted(message.toString(), failure);
         }
         return new ModelException(message.toString(), cause, modelName, "anthropic");
+    }
+
+    /**
+     * Adapts an Anthropic SDK exception to the provider-neutral {@link ModelHttpException}
+     * contract so the default retry predicate ({@link io.agentscope.core.model.ExecutionConfig
+     * #RETRYABLE_ERRORS}) can classify it correctly (429 / 5xx retryable, other 4xx not).
+     *
+     * <p>The Anthropic SDK's {@link AnthropicServiceException}s (e.g. {@code
+     * com.anthropic.errors.RateLimitException}) carry an HTTP status code but do not implement
+     * {@link ModelHttpException}; without this adaptation a real 429 would be classified as
+     * non-retryable and the retry/fallback machinery would stop after the first attempt. The
+     * original SDK exception is preserved as the cause for diagnostics.
+     *
+     * @param error the raw SDK exception (may be wrapped by the synchronous catch
+     *     {@link ModelException})
+     * @return an {@link HttpTransportException} when the cause chain carries an
+     *     {@link AnthropicServiceException}, otherwise the original error unchanged
+     */
+    static Throwable adaptSdkException(Throwable error) {
+        Throwable current = error;
+        while (current != null) {
+            if (current instanceof AnthropicServiceException ase) {
+                return new HttpTransportException(
+                        "Anthropic API request failed with status "
+                                + ase.statusCode()
+                                + (error.getMessage() != null ? ": " + error.getMessage() : ""),
+                        ase.statusCode(),
+                        ase.body() != null ? ase.body().toString() : null,
+                        error);
+            }
+            current = current.getCause();
+        }
+        return error;
     }
 
     /**
