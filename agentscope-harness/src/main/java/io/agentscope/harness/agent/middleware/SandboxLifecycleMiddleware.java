@@ -24,6 +24,7 @@ import io.agentscope.harness.agent.sandbox.Sandbox;
 import io.agentscope.harness.agent.sandbox.SandboxAcquireResult;
 import io.agentscope.harness.agent.sandbox.SandboxContext;
 import io.agentscope.harness.agent.sandbox.SandboxManager;
+import io.agentscope.harness.agent.sandbox.SandboxReleasePolicy;
 import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
 import io.agentscope.harness.agent.sandbox.layout.WorkspaceEntry;
 import io.agentscope.harness.agent.sandbox.layout.WorkspaceProjectionEntry;
@@ -236,7 +237,11 @@ public class SandboxLifecycleMiddleware implements HarnessRuntimeMiddleware {
                 filesystemProxy.clearSandboxIfCurrent(sandbox);
                 try {
                     markMirrorSandboxReleased(result);
-                    sandboxManager.release(result);
+                    if (result.getReleasePolicy() == SandboxReleasePolicy.RETAIN) {
+                        sandboxManager.discard(result);
+                    } else {
+                        sandboxManager.release(result);
+                    }
                 } catch (Exception releaseErr) {
                     log.warn(
                             "[sandbox-mw] Failed to release session after pre-call failure: {}",
