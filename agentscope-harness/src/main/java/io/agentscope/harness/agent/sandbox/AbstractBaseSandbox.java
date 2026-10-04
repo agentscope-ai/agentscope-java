@@ -57,7 +57,7 @@ public abstract class AbstractBaseSandbox implements Sandbox {
     private static final Logger log = LoggerFactory.getLogger(AbstractBaseSandbox.class);
 
     /** Default timeout in seconds for workspace probing commands. */
-    private static final int PROBE_TIMEOUT_SECONDS = 10;
+    protected static final int PROBE_TIMEOUT_SECONDS = 10;
 
     /** Max projected paths revoked per delete command, keeping commands within length limits. */
     private static final int DELETE_CHUNK_SIZE = 50;

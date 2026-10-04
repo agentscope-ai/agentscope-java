@@ -107,6 +107,8 @@ public class E2bSandbox extends AbstractBaseSandbox implements SandboxFileTransf
         nativeSnapshotPlan = NativeSnapshotPlan.DEFAULT;
         boolean workspaceReadyBeforeStart = e2bState.isWorkspaceRootReady();
         String projectionBeforeStart = e2bState.getWorkspaceProjectionHash();
+        // Connection failures have not touched workspace metadata. Keep them outside the
+        // workspace-start recovery path; a confirmed expiry may already have invalidated it.
         ensureSandbox();
         try {
             super.start();
@@ -156,7 +158,11 @@ public class E2bSandbox extends AbstractBaseSandbox implements SandboxFileTransf
         }
     }
 
-    /** Returns whether this handle has started and its remote instance has not been deleted. */
+    /**
+     * Returns whether this local handle is between successful start and stop, and has not been
+     * explicitly deleted. This is not a remote liveness probe: a retained instance can still exist
+     * after stop has made this method return false.
+     */
     @Override
     public boolean isRunning() {
         // Explicit deletion bypasses stop() so it never uploads a final workspace snapshot.
