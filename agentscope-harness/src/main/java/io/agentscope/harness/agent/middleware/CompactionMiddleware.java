@@ -36,6 +36,7 @@ import io.agentscope.core.util.ExceptionUtils;
 import io.agentscope.core.util.JsonException;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.harness.agent.context.LearnedContextWindows;
+import io.agentscope.harness.agent.memory.MemoryConfig;
 import io.agentscope.harness.agent.memory.MemoryFlushManager;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.memory.compaction.ConversationCompactor;
@@ -93,11 +94,13 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
     private final Model model;
     private final CompactionConfig config;
     private final LearnedContextWindows learnedWindows;
-    private final boolean memoryEnabled;
+
+    /** {@code null} disables memory extraction on this middleware's compaction path. */
+    private final MemoryConfig memoryConfig;
 
     public CompactionMiddleware(
             WorkspaceManager workspaceManager, Model model, CompactionConfig config) {
-        this(workspaceManager, model, config, null);
+        this(workspaceManager, model, config, null, MemoryConfig.defaults());
     }
 
     public CompactionMiddleware(
@@ -105,7 +108,7 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
             Model model,
             CompactionConfig config,
             LearnedContextWindows learnedWindows) {
-        this(workspaceManager, model, config, learnedWindows, true);
+        this(workspaceManager, model, config, learnedWindows, MemoryConfig.defaults());
     }
 
     /** Allows Harness to gate memory extraction independently of conversation compaction. */
@@ -115,11 +118,26 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
             CompactionConfig config,
             LearnedContextWindows learnedWindows,
             boolean memoryEnabled) {
+        this(
+                workspaceManager,
+                model,
+                config,
+                learnedWindows,
+                memoryEnabled ? MemoryConfig.defaults() : null);
+    }
+
+    /** Carries the agent's memory settings onto the compaction path; {@code null} disables it. */
+    public CompactionMiddleware(
+            WorkspaceManager workspaceManager,
+            Model model,
+            CompactionConfig config,
+            LearnedContextWindows learnedWindows,
+            MemoryConfig memoryConfig) {
         this.workspaceManager = workspaceManager;
         this.model = model;
         this.config = config;
         this.learnedWindows = learnedWindows;
-        this.memoryEnabled = memoryEnabled;
+        this.memoryConfig = memoryConfig;
     }
 
     /** Narrow declaration: subclasses overriding more hooks must extend this set. */
@@ -254,7 +272,7 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                                                                     config.isFlushBeforeCompact())
                                                             .build(),
                                                     learnedWindows,
-                                                    memoryEnabled);
+                                                    memoryConfig);
                                     return forced.prepareCandidate(
                                                     agent,
                                                     ctx,
@@ -426,8 +444,13 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                     ConversationCompactor compactor =
                             new ConversationCompactor(
                                     compactModel,
-                                    memoryEnabled
-                                            ? new MemoryFlushManager(workspaceManager, compactModel)
+                                    memoryConfig != null
+                                            ? new MemoryFlushManager(
+                                                    workspaceManager,
+                                                    compactModel,
+                                                    memoryConfig.flushPrompt(),
+                                                    memoryConfig.admission(),
+                                                    memoryConfig.flushTimeout())
                                             : null,
                                     tokenCounter,
                                     toolResultTokenCounter);
