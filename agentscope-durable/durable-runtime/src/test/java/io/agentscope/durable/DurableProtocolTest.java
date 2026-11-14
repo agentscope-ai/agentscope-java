@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.networknt.schema.InputFormat;
 import com.networknt.schema.SchemaLocation;
 import com.networknt.schema.SchemaRegistry;
 import com.networknt.schema.SpecificationVersion;
@@ -649,20 +650,35 @@ class DurableProtocolTest {
                                      "threadId":"main","turnId":"r","runId":null,"stepId":null,"sequence":"1","cursor":"opaque","occurredAt":1794484800000,"type":"message.completed",
                                      "data":{"messageId":"m","attempt":1,"revision":0,"text":"ok"}}
                                     """);
-            assertTrue(schema.validate(event).isEmpty());
+            assertTrue(schema.validate(event.toString(), InputFormat.JSON).isEmpty());
             event.put("sequence", 1);
-            assertFalse(schema.validate(event).isEmpty());
+            assertFalse(schema.validate(event.toString(), InputFormat.JSON).isEmpty());
             var requests =
                     registry.getSchema(
                             SchemaLocation.of(
                                     "https://agentscope.io/durable/v1/schema.json#/$defs/request"));
             assertFalse(
                     requests.validate(
-                                    DurableJson.parse(
-                                            """
-                                            {"version":"old","operation":"submit","payload":{}}
-                                            """))
+                                    """
+                                    {"version":"old","operation":"submit","payload":{}}
+                                    """,
+                                    InputFormat.JSON)
                             .isEmpty());
         }
+    }
+
+    @Test
+    void schemaValidationAcceptsDeepAndLargeValuesThatDurableJsonParses() {
+        String nested = "[".repeat(900) + "]".repeat(900);
+        DurableProtocol.validate(
+                "signal",
+                DurableJson.parse("{\"id\":\"s\",\"key\":\"k\",\"value\":" + nested + "}"));
+        String data = "A".repeat(20_000_004);
+        DurableProtocol.validate(
+                "source",
+                DurableJson.parse(
+                        "{\"type\":\"base64\",\"mimeType\":\"image/png\",\"data\":\""
+                                + data
+                                + "\"}"));
     }
 }

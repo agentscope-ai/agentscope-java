@@ -20,12 +20,16 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.networknt.schema.SchemaLocation;
 import com.networknt.schema.SchemaRegistry;
 import com.networknt.schema.SpecificationVersion;
+import io.agentscope.durable.store.ObjectStore;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Predicate;
+import tools.jackson.core.StreamReadConstraints;
+import tools.jackson.core.json.JsonFactory;
+import tools.jackson.databind.json.JsonMapper;
 
 /** Executable wire contract shared by local components and transport adapters. */
 public final class DurableProtocol {
@@ -63,6 +67,18 @@ public final class DurableProtocol {
 
     private static final Map<String, Predicate<JsonNode>> VALIDATORS = new ConcurrentHashMap<>();
 
+    // networknt 3 needs Jackson 3 trees; mirror DurableJson's limits (Jackson 3's are lower).
+    private static final JsonMapper JACKSON3 =
+            JsonMapper.builder(
+                            JsonFactory.builder()
+                                    .streamReadConstraints(
+                                            StreamReadConstraints.builder()
+                                                    .maxNestingDepth(1000)
+                                                    .maxStringLength(ObjectStore.MAX_BYTES)
+                                                    .build())
+                                    .build())
+                    .build();
+
     private DurableProtocol() {}
 
     /** Reject invalid input before accessing a store or an external executor. */
@@ -72,7 +88,8 @@ public final class DurableProtocol {
                         definition,
                         name -> {
                             var schema = REGISTRY.getSchema(SchemaLocation.of(LOCATION + name));
-                            return node -> schema.validate(node).isEmpty();
+                            return node ->
+                                    schema.validate(JACKSON3.readTree(node.toString())).isEmpty();
                         });
         var node = DurableJson.value(value);
         DurableJson.requirePortableNumbers(node);
