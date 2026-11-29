@@ -104,6 +104,13 @@ results, including calls loaded from a failed session. Pending permission confir
 require confirmation; empty-input resume and caller-supplied tool results retain their existing
 behavior. Remote agents and custom factories configure recovery themselves.
 
+Automatically built local declared subagents also inherit the parent's explicitly configured
+`Hook` instances, using the same instances and priority ordering. Hooks therefore receive child
+events: implement them reentrantly and scope mutable state by agent or session identity. Tools
+contributed by an inherited hook (`Hook.tools()`) remain constrained by the declaration's `tools:`
+allowlist and the child's effective `ToolsConfig`, so a hook cannot re-enable a tool the parent
+denied or the declaration excluded.
+
 ### Built-in `general-purpose`
 
 No spec file needed; always available. Its role is "generic fallback" — it mirrors the parent's capability (same model, tools, skills) and shares the parent's workspace. Useful when the parent wants to isolate context for a sub-task without writing a dedicated spec.
