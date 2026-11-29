@@ -1675,6 +1675,14 @@ public class HarnessAgent implements Agent, AutoCloseable {
         String planFileDir = PlanModeManager.DEFAULT_PLAN_DIR;
 
         ToolsConfig toolsConfigOverride;
+
+        /**
+         * Declaration tool allowlist for an automatically constructed declared child. When
+         * non-null, hook-contributed tools must also satisfy the child's effective tool policy;
+         * without it hook contributions register normally.
+         */
+        List<String> inheritedHookToolAllowlist;
+
         McpServerRegistrationListener mcpServerRegistrationListener;
 
         SandboxFilesystemSpec sandboxFilesystemSpec;
@@ -2037,6 +2045,16 @@ public class HarnessAgent implements Agent, AutoCloseable {
                     hook(h);
                 }
             }
+            return this;
+        }
+
+        /**
+         * Restricts inherited hook-contributed tools to {@code allowlist} and the child's
+         * effective tool policy. Internal: used by {@code buildDeclaredFactory} so inherited hooks
+         * cannot re-enable tools the declaration or the parent's config removed.
+         */
+        Builder inheritedHookToolAllowlist(List<String> allowlist) {
+            this.inheritedHookToolAllowlist = allowlist;
             return this;
         }
 
@@ -3548,6 +3566,17 @@ public class HarnessAgent implements Agent, AutoCloseable {
             // ---- Build inner ReActAgent ----
             inner.middleware(new HarnessToolBindings(Collections.unmodifiableMap(frameworkTools)));
             inner.toolkit(agentToolkit);
+            if (inheritedHookToolAllowlist != null) {
+                List<String> hookToolAllowlist = inheritedHookToolAllowlist;
+                ToolsConfig hookToolPolicy = resolvedToolsConfig;
+                // Filter before installation so inherited hooks cannot re-enable tools that the
+                // declaration allowlist or the child's effective tool policy removed.
+                inner.hookToolFilter(
+                        toolName ->
+                                (hookToolAllowlist.isEmpty()
+                                                || hookToolAllowlist.contains(toolName))
+                                        && ToolFilter.isAllowed(toolName, hookToolPolicy));
+            }
             ReActAgent delegate = inner.build();
             // Core adds tools during build; finish ownership before exposing the agent.
             captureFrameworkTools(delegate.getToolkit(), coreInheritedNames, frameworkTools);
