@@ -962,4 +962,74 @@ class CompactionMiddlewareTest {
             return this;
         }
     }
+
+    @Test
+    void overflowRecoveryForwardsSummaryGenerateOptions() {
+        var captured = new java.util.concurrent.atomic.AtomicReference<GenerateOptions>();
+        Model recordingSummary =
+                new ChatModelBase() {
+                    @Override
+                    public String getModelName() {
+                        return "recording-summary";
+                    }
+
+                    @Override
+                    protected Flux<ChatResponse> doStream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        captured.set(options);
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .content(
+                                                List.of(
+                                                        TextBlock.builder()
+                                                                .text("summary")
+                                                                .build()))
+                                        .build());
+                    }
+                };
+        GenerateOptions summaryOptions =
+                GenerateOptions.builder()
+                        .maxTokens(1024)
+                        .additionalBodyParam("thinking", Map.of("type", "disabled"))
+                        .build();
+        CompactionConfig customConfig =
+                CompactionConfig.builder()
+                        .triggerMessages(1)
+                        .keepMessages(1)
+                        .keepTokens(0)
+                        .flushBeforeCompact(false)
+                        .summaryGenerateOptions(summaryOptions)
+                        .build();
+
+        var original = List.of(userMessage("old request" + PAD), userMessage("latest"));
+        var state = AgentState.builder().context(original).build();
+        var ctx = RuntimeContext.builder().agentState(state).build();
+        var agent = agent();
+        when(agent.getModel()).thenReturn(recordingSummary);
+        var recovery = new CompactionMiddleware(null, recordingSummary, customConfig);
+        var calls = new AtomicInteger();
+
+        StepVerifier.create(
+                        recovery.overflowRecovery()
+                                .onReasoning(
+                                        agent,
+                                        ctx,
+                                        new ReasoningInput(original, List.of(), null),
+                                        input -> {
+                                            if (calls.getAndIncrement() == 0) {
+                                                return Flux.error(
+                                                        new IllegalStateException(
+                                                                "context_length_exceeded"));
+                                            }
+                                            return Flux.empty();
+                                        }))
+                .verifyComplete();
+
+        assertEquals(2, calls.get());
+        GenerateOptions forwarded = captured.get();
+        assertNotNull(forwarded);
+        assertEquals(1024, forwarded.getMaxTokens());
+        assertEquals(
+                Map.of("type", "disabled"), forwarded.getAdditionalBodyParams().get("thinking"));
+    }
 }

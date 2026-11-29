@@ -17,6 +17,8 @@ package io.agentscope.harness.agent.memory.compaction;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
@@ -704,6 +706,7 @@ class ConversationCompactorTest {
         public Flux<ChatResponse> stream(
                 List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
             inputs.add(List.copyOf(messages));
+            capturedOptions.add(options);
             String summary = "ROUND_" + inputs.size();
             return Flux.just(
                     ChatResponse.builder()
@@ -722,5 +725,82 @@ class ConversationCompactorTest {
         private String prompt(int index) {
             return text(inputs.get(index).get(0));
         }
+
+        private final List<GenerateOptions> capturedOptions = new ArrayList<>();
+    }
+
+    @Test
+    void compactionConfigPreservesSummaryGenerateOptionsAcrossCopies() {
+        assertNull(CompactionConfig.builder().build().getSummaryGenerateOptions());
+
+        GenerateOptions summaryOptions =
+                GenerateOptions.builder()
+                        .maxTokens(2048)
+                        .additionalBodyParam("thinking", Map.of("type", "disabled"))
+                        .build();
+        CompactionConfig base =
+                CompactionConfig.builder()
+                        .summaryGenerateOptions(summaryOptions)
+                        .prune(
+                                CompactionConfig.PruneConfig.builder()
+                                        .excludedTools(Set.of("existing"))
+                                        .build())
+                        .build();
+
+        assertEquals(summaryOptions, base.getSummaryGenerateOptions());
+        assertEquals(summaryOptions, base.withEffective(10_000, 2_000).getSummaryGenerateOptions());
+        assertEquals(
+                summaryOptions,
+                base.withPruneExclusions(Set.of("non_prunable")).getSummaryGenerateOptions());
+    }
+
+    @Test
+    void compactionForwardsSummaryGenerateOptionsToSummaryModel() {
+        MemoryFlushManager flushManager = mock(MemoryFlushManager.class);
+        when(flushManager.flushMemories(any(RuntimeContext.class), anyList()))
+                .thenReturn(Mono.empty());
+        RecordingModel model = new RecordingModel();
+        ConversationCompactor compactor = new ConversationCompactor(model, flushManager);
+        RuntimeContext rc = mock(RuntimeContext.class);
+
+        GenerateOptions summaryOptions =
+                GenerateOptions.builder()
+                        .maxTokens(2048)
+                        .additionalBodyParam("thinking", Map.of("type", "disabled"))
+                        .build();
+        CompactionConfig withOptions =
+                CompactionConfig.builder()
+                        .triggerMessages(3)
+                        .triggerTokens(0)
+                        .keepMessages(2)
+                        .keepTokens(0)
+                        .summaryPrompt("SUMMARY_INPUT:\n{messages}")
+                        .flushBeforeCompact(false)
+                        .truncateArgs(null)
+                        .prune(null)
+                        .summaryGenerateOptions(summaryOptions)
+                        .build();
+
+        assertTrue(
+                compactor
+                        .compactIfNeeded(
+                                rc, compactableMessages(), withOptions, "agent-id", "session-id")
+                        .block()
+                        .isPresent());
+        assertEquals(1, model.capturedOptions.size());
+        GenerateOptions forwarded = model.capturedOptions.get(0);
+        assertNotNull(forwarded);
+        assertEquals(2048, forwarded.getMaxTokens());
+        assertEquals(
+                Map.of("type", "disabled"), forwarded.getAdditionalBodyParams().get("thinking"));
+
+        assertTrue(
+                compactor
+                        .compactIfNeeded(
+                                rc, compactableMessages(), config(false), "agent-id", "session-id")
+                        .block()
+                        .isPresent());
+        assertEquals(2, model.capturedOptions.size());
+        assertNull(model.capturedOptions.get(1));
     }
 }
