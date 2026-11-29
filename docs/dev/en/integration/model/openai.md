@@ -40,7 +40,7 @@ OpenAIChatModel model = OpenAIChatModel.builder()
     .build();
 ```
 
-Streaming completes after a `[DONE]` frame or when the HTTP body ends after every requested choice has a terminal finish reason. An earlier EOF is reported as a failed model call so a durable run can apply its recovery policy.
+Streaming completes after a `[DONE]` frame or when the HTTP body ends after every requested choice has a terminal finish reason. For example, with `additionalBodyParam("n", 2)`, both choices must finish before an unmarked EOF. An earlier EOF is reported as a failed model call so a durable run can apply its recovery policy.
 
 The managed OpenAI transport sends an HTTP/2 PING every 10 seconds to detect connections silently dropped by a gateway. It sends each POST once by default. The model also defaults to one attempt. A higher model attempt limit permits retries after HTTP 429 responses. Connection failures, timeouts, and 5xx responses are returned to the caller, where Durable can apply its own recovery policy and budget.
 
