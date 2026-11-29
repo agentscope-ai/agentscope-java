@@ -18,6 +18,7 @@ package io.agentscope.extensions.model.anthropic;
 import com.anthropic.client.AnthropicClient;
 import com.anthropic.client.okhttp.AnthropicOkHttpClient;
 import com.anthropic.core.http.StreamResponse;
+import com.anthropic.errors.AnthropicServiceException;
 import com.anthropic.models.messages.MessageCreateParams;
 import com.anthropic.models.messages.MessageParam;
 import com.anthropic.models.messages.RawMessageStreamEvent;
@@ -35,13 +36,16 @@ import io.agentscope.core.tool.search.ToolSearchMode;
 import io.agentscope.extensions.model.anthropic.formatter.AnthropicBaseFormatter;
 import io.agentscope.extensions.model.anthropic.formatter.AnthropicChatFormatter;
 import io.agentscope.extensions.model.anthropic.formatter.AnthropicResponseParser;
+import io.agentscope.extensions.model.anthropic.formatter.AnthropicToolsHelper;
 import io.agentscope.extensions.model.anthropic.tool.AnthropicServerTool;
 import java.net.Proxy;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import reactor.core.Exceptions;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
@@ -225,7 +229,7 @@ public class AnthropicChatModel extends ChatModelBase {
         AnthropicOkHttpClient.Builder clientBuilder = AnthropicOkHttpClient.builder();
 
         if (apiKey != null) {
-            clientBuilder.apiKey(apiKey);
+            clientBuilder.putHeader("X-Api-Key", apiKey);
         }
 
         if (authToken != null) {
@@ -330,6 +334,7 @@ public class AnthropicChatModel extends ChatModelBase {
 
                                 // Create the request
                                 MessageCreateParams params = paramsBuilder.build();
+                                AnthropicToolsHelper.validateMessageHistory(params);
 
                                 if (streamEnabled) {
                                     // Make streaming API call
@@ -375,11 +380,41 @@ public class AnthropicChatModel extends ChatModelBase {
 
         // Apply timeout and retry if configured
         return ModelUtils.applyTimeoutAndRetry(
-                responseFlux.subscribeOn(Schedulers.boundedElastic()),
-                options,
-                defaultOptions,
-                modelName,
-                "anthropic");
+                        responseFlux.subscribeOn(Schedulers.boundedElastic()),
+                        options,
+                        defaultOptions,
+                        modelName,
+                        "anthropic")
+                .onErrorMap(this::describeServiceError);
+    }
+
+    private Throwable describeServiceError(Throwable error) {
+        // Enrich the final failure so retry predicates still receive the original exception.
+        boolean exhausted = Exceptions.isRetryExhausted(error);
+        Throwable failure = exhausted ? error.getCause() : error;
+        Throwable cause = failure instanceof ModelException ? failure.getCause() : failure;
+        if (!(cause instanceof AnthropicServiceException serviceError)) {
+            return error;
+        }
+
+        var code = serviceError.errorCode();
+        var requestId = serviceError.requestId();
+        if (code.isEmpty() && requestId.isEmpty()) {
+            return error;
+        }
+
+        StringBuilder message =
+                new StringBuilder(
+                        Objects.toString(error.getMessage(), "Anthropic API request failed"));
+        if (exhausted) {
+            message.append(": ").append(failure.getMessage());
+        }
+        code.ifPresent(value -> message.append(" [error_code=").append(value).append(']'));
+        requestId.ifPresent(value -> message.append(" [request_id=").append(value).append(']'));
+        if (exhausted) {
+            return Exceptions.retryExhausted(message.toString(), failure);
+        }
+        return new ModelException(message.toString(), cause, modelName, "anthropic");
     }
 
     /**

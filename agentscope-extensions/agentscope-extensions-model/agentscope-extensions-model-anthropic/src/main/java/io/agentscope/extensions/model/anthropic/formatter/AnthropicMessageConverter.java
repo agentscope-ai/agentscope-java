@@ -15,11 +15,9 @@
  */
 package io.agentscope.extensions.model.anthropic.formatter;
 
-import com.anthropic.core.JsonValue;
 import com.anthropic.models.messages.ContentBlockParam;
 import com.anthropic.models.messages.ImageBlockParam;
 import com.anthropic.models.messages.MessageParam;
-import com.anthropic.models.messages.MessageParam.Role;
 import com.anthropic.models.messages.TextBlockParam;
 import com.anthropic.models.messages.ToolResultBlockParam;
 import com.anthropic.models.messages.ToolUseBlockParam;
@@ -110,7 +108,7 @@ public class AnthropicMessageConverter {
                     if (msg.getRole() == MsgRole.ASSISTANT) {
                         result.add(regular);
                     } else {
-                        trailingContent.addAll(regular.content().asBlockParams());
+                        trailingContent.addAll(regular.content().asContentBlockParams());
                     }
                 }
                 end++;
@@ -120,11 +118,7 @@ public class AnthropicMessageConverter {
             i = end;
 
             toolResults.addAll(trailingContent);
-            result.add(
-                    MessageParam.builder()
-                            .role(Role.USER)
-                            .content(MessageParam.Content.ofBlockParams(toolResults))
-                            .build());
+            result.add(MessageParam.ofUserOfContentBlockParams(toolResults));
         }
         return result;
     }
@@ -138,7 +132,6 @@ public class AnthropicMessageConverter {
      * Convert message content to MessageParam.
      */
     private MessageParam convertMessageContent(Msg msg, List<ContentBlock> blocks) {
-        Role role = convertRole(msg.getRole());
         List<ContentBlockParam> contentBlocks = new ArrayList<>();
 
         for (ContentBlock block : blocks) {
@@ -204,7 +197,7 @@ public class AnthropicMessageConverter {
                                             .id(tub.getId())
                                             .name(tub.getName())
                                             .input(
-                                                    JsonValue.from(
+                                                    AnthropicJson.from(
                                                             tub.getInput() != null
                                                                     ? tub.getInput()
                                                                     : Map.of()))
@@ -224,10 +217,9 @@ public class AnthropicMessageConverter {
             return null;
         }
 
-        return MessageParam.builder()
-                .role(role)
-                .content(MessageParam.Content.ofBlockParams(contentBlocks))
-                .build();
+        return msg.getRole() == MsgRole.ASSISTANT
+                ? MessageParam.ofAssistantOfContentBlockParams(contentBlocks)
+                : MessageParam.ofUserOfContentBlockParams(contentBlocks);
     }
 
     /**
@@ -317,19 +309,6 @@ public class AnthropicMessageConverter {
 
     private TextBlockParam convertTextBlock(TextBlock textBlock) {
         return TextBlockParam.builder().text(textBlock.getText()).build();
-    }
-
-    /**
-     * Convert AgentScope MsgRole to Anthropic Role. Important: Anthropic only allows the first
-     * message to be system. Non-first system messages are converted to user.
-     */
-    private Role convertRole(MsgRole msgRole) {
-        return switch (msgRole) {
-            case SYSTEM -> Role.USER;
-            case USER -> Role.USER;
-            case ASSISTANT -> Role.ASSISTANT;
-            case TOOL -> Role.USER; // Tool results are always user messages
-        };
     }
 
     /**
