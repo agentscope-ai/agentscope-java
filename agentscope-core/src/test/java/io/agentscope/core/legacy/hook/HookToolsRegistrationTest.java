@@ -180,4 +180,85 @@ class HookToolsRegistrationTest {
                     assertNotNull(agent.getToolkit());
                 });
     }
+
+    @Test
+    @DisplayName("hookToolFilter drops rejected contributions before registration")
+    void hookToolFilterDropsRejectedContributions() {
+        AgentTool keep = org.mockito.Mockito.mock(AgentTool.class);
+        org.mockito.Mockito.when(keep.getName()).thenReturn("hook_keep");
+        AgentTool drop = org.mockito.Mockito.mock(AgentTool.class);
+        org.mockito.Mockito.when(drop.getName()).thenReturn("hook_drop");
+        AgentTool existing = org.mockito.Mockito.mock(AgentTool.class);
+        org.mockito.Mockito.when(existing.getName()).thenReturn("hook_drop");
+
+        Hook hook =
+                new Hook() {
+                    @Override
+                    public <T extends HookEvent> Mono<T> onEvent(T event) {
+                        return Mono.just(event);
+                    }
+
+                    @Override
+                    public List<Object> tools() {
+                        return List.of(keep, drop);
+                    }
+                };
+
+        Toolkit builderToolkit = new Toolkit();
+        builderToolkit.registerAgentTool(existing);
+        ReActAgent agent =
+                ReActAgent.builder()
+                        .name("a")
+                        .model(model)
+                        .toolkit(builderToolkit)
+                        .hook(hook)
+                        .hookToolFilter(name -> name.equals("hook_keep"))
+                        .build();
+
+        assertNotNull(agent.getToolkit().getTool("hook_keep"));
+        // A rejected contribution must not displace an existing same-name tool.
+        org.junit.jupiter.api.Assertions.assertSame(
+                existing, agent.getToolkit().getTool("hook_drop"));
+    }
+
+    @Test
+    @DisplayName("hookToolFilter receives resolved @Tool annotation names")
+    void hookToolFilterUsesAnnotatedToolName() {
+        class Pojo {
+            @Tool(name = "hook_annotated_keep")
+            public String keep() {
+                return "ok";
+            }
+
+            @Tool(name = "hook_annotated_drop")
+            public String drop() {
+                return "ok";
+            }
+        }
+
+        Hook hook =
+                new Hook() {
+                    @Override
+                    public <T extends HookEvent> Mono<T> onEvent(T event) {
+                        return Mono.just(event);
+                    }
+
+                    @Override
+                    public List<Object> tools() {
+                        return List.of(new Pojo());
+                    }
+                };
+
+        ReActAgent agent =
+                ReActAgent.builder()
+                        .name("a")
+                        .model(model)
+                        .hook(hook)
+                        .hookToolFilter(name -> name.equals("hook_annotated_keep"))
+                        .build();
+
+        assertTrue(agent.getToolkit().getToolNames().contains("hook_annotated_keep"));
+        org.junit.jupiter.api.Assertions.assertFalse(
+                agent.getToolkit().getToolNames().contains("hook_annotated_drop"));
+    }
 }

@@ -182,6 +182,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.slf4j.Logger;
@@ -6583,6 +6584,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         GenerateOptions generateOptions;
         private boolean validateStructuredOutput = true;
         final Set<Hook> hooks = new LinkedHashSet<>();
+        private Predicate<String> hookToolFilter;
         private final List<MiddlewareBase> middlewares = new ArrayList<>();
         private ModelRequestPreparer modelRequestPreparer;
         private ActionObserver actionObserver;
@@ -6729,6 +6731,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             copy.skillCodeExecutionEnabled = this.skillCodeExecutionEnabled;
             copy.skillWorkDir = this.skillWorkDir;
             copy.hooks.addAll(this.hooks);
+            copy.hookToolFilter = this.hookToolFilter;
             copy.middlewares.addAll(this.middlewares);
             copy.knowledgeBases.addAll(this.knowledgeBases);
             copy.skillRepositories.addAll(this.skillRepositories);
@@ -6881,6 +6884,24 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          */
         public Builder hooks(List<Hook> hooks) {
             this.hooks.addAll(hooks);
+            return this;
+        }
+
+        /**
+         * Sets a construction-time filter for tools contributed by hooks.
+         *
+         * <p>The predicate receives the resolved public name of each {@link Hook#tools()}
+         * contribution. Returning {@code true} installs the tool; {@code false} drops it before
+         * registration. Only hook contributions are tested — tools already on the toolkit and
+         * tools installed separately by the builder are unaffected. A dropped contribution leaves
+         * an existing same-name tool untouched. By default no filter is applied.
+         *
+         * @param hookToolFilter non-null predicate selecting hook-contributed tool names
+         * @return this builder instance for method chaining
+         * @throws NullPointerException if the predicate is null
+         */
+        public Builder hookToolFilter(Predicate<String> hookToolFilter) {
+            this.hookToolFilter = Objects.requireNonNull(hookToolFilter, "hookToolFilter");
             return this;
         }
 
@@ -7517,7 +7538,19 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             // Request-specific visibility is composed at execution time, without copying.
             Toolkit agentToolkit = this.toolkit.copy();
 
-            registerToolsFromHooks(agentToolkit);
+            if (hookToolFilter == null) {
+                registerToolsFromHooks(agentToolkit);
+            } else {
+                // Resolve contributions in a throwaway toolkit so rejected names are never
+                // registered; a rejected contribution cannot displace an existing tool.
+                Toolkit hookTools = new Toolkit();
+                registerToolsFromHooks(hookTools);
+                for (String toolName : hookTools.getToolNames().stream().sorted().toList()) {
+                    if (hookToolFilter.test(toolName)) {
+                        agentToolkit.registerAgentTool(hookTools.getTool(toolName));
+                    }
+                }
+            }
 
             if (enableMetaTool) {
                 agentToolkit.registerMetaTool();
