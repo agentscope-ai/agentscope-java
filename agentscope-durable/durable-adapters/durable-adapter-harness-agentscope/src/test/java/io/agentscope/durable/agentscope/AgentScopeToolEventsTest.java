@@ -34,7 +34,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class AgentScopeToolEventsTest {
-    private final AgentScopeMessageEvents messages = new AgentScopeMessageEvents();
+    private final AgentScopeMessageEvents messages = new AgentScopeMessageEvents(true);
     private AgentScopeToolEvents tools = new AgentScopeToolEvents();
     private long sequence;
 
@@ -94,13 +94,15 @@ class AgentScopeToolEventsTest {
                 ToolResultBlock.text("Result delivered directly to user")
                         .withIdAndName("call", "job")
                         .withState(ToolResultState.SUCCESS);
-        assertTrue(
+        var applied =
                 accept(
-                                "tool/result",
-                                Map.of(
-                                        "message",
-                                        ToolResultMessage.builder().result(placeholder).build()))
-                        .isEmpty());
+                        "tool/result",
+                        Map.of("message", ToolResultMessage.builder().result(placeholder).build()));
+        assertEquals(1, applied.size());
+        assertTrue(applied.get(0).data().path("applied").asBoolean());
+        assertFalse(
+                applied.get(0).data().has("content"),
+                "Applying the placeholder must not replace the observed output");
         var completed =
                 accept(
                         "presentation/tool_result",

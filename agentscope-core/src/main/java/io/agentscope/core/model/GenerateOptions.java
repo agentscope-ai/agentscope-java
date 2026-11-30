@@ -509,8 +509,8 @@ public class GenerateOptions {
         builder.responseFormat(
                 primary.responseFormat != null ? primary.responseFormat : fallback.responseFormat);
 
-        // Merge map fields: fallback first, then override with primary
-        mergeMaps(fallback.additionalHeaders, primary.additionalHeaders, builder::additionalHeader);
+        // HTTP header names are case-insensitive, while body and query keys retain their case.
+        mergeHeaders(fallback.additionalHeaders, primary.additionalHeaders, builder);
         mergeMaps(
                 fallback.additionalBodyParams,
                 primary.additionalBodyParams,
@@ -521,6 +521,27 @@ public class GenerateOptions {
                 builder::additionalQueryParam);
 
         return builder.build();
+    }
+
+    private static void mergeHeaders(
+            Map<String, String> fallback, Map<String, String> primary, Builder builder) {
+        if (fallback != null) {
+            fallback.forEach(
+                    (name, value) -> {
+                        if (primary == null
+                                || primary.keySet().stream()
+                                        .noneMatch(
+                                                key ->
+                                                        name == null
+                                                                ? key == null
+                                                                : name.equalsIgnoreCase(key))) {
+                            builder.additionalHeader(name, value);
+                        }
+                    });
+        }
+        if (primary != null) {
+            primary.forEach(builder::additionalHeader);
+        }
     }
 
     private static <V> void mergeMaps(
