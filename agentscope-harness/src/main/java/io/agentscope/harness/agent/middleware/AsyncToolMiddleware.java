@@ -28,6 +28,7 @@ import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.middleware.ActingBatch;
 import io.agentscope.core.middleware.ActingInput;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.tool.ToolResultMessageBuilder;
@@ -105,16 +106,20 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
         return Flux.create(
                 sink -> {
                     OffloadState offloadState = new OffloadState();
+                    ActingBatch actingBatch =
+                            sink.contextView().getOrDefault(ActingBatch.class, null);
 
                     Disposable sub =
                             next.apply(input)
+                                    .contextWrite(context -> context.putAll(sink.contextView()))
                                     .subscribe(
                                             event -> {
                                                 synchronized (offloadState) {
                                                     if (!offloadState.timedOut) {
                                                         recordPreTimeoutEvent(
                                                                 offloadState.preTimeoutStates,
-                                                                event);
+                                                                event,
+                                                                actingBatch);
                                                         sink.next(event);
                                                     } else {
                                                         offloadState.backgroundBuffer.add(event);
@@ -201,7 +206,9 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
                                                                                             tc
                                                                                                     .getId()))
                                                                     .toList();
-                                                    if (offloaded.isEmpty()) {
+                                                    if (offloaded.isEmpty()
+                                                            || (actingBatch != null
+                                                                    && !actingBatch.tryOffload())) {
                                                         return;
                                                     }
                                                     offloadState.timedOut = true;
@@ -279,7 +286,7 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
     }
 
     private static void recordPreTimeoutEvent(
-            Map<String, PreTimeoutToolState> states, AgentEvent event) {
+            Map<String, PreTimeoutToolState> states, AgentEvent event, ActingBatch actingBatch) {
         if (event instanceof ToolResultTextDeltaEvent delta && delta.getToolCallId() != null) {
             states.computeIfAbsent(delta.getToolCallId(), k -> new PreTimeoutToolState())
                     .appendText(delta.getDelta(), delta.getMetadata());
@@ -288,8 +295,10 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
             states.computeIfAbsent(delta.getToolCallId(), k -> new PreTimeoutToolState())
                     .appendData(delta.getData(), delta.getMetadata());
         } else if (event instanceof ToolResultEndEvent end && end.getToolCallId() != null) {
+            ToolResultBlock result =
+                    actingBatch == null ? null : actingBatch.getResult(end.getToolCallId());
             states.computeIfAbsent(end.getToolCallId(), k -> new PreTimeoutToolState())
-                    .markEnd(end.getState(), end.getMetadata());
+                    .markEnd(end.getState(), end.getMetadata(), result);
         }
     }
 
@@ -509,6 +518,7 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
         private final StringBuilder textBuffer = new StringBuilder();
         private final Map<String, Object> metadata = new LinkedHashMap<>();
         private ToolResultState finalState = ToolResultState.SUCCESS;
+        private ToolResultBlock result;
         private boolean completed;
 
         private void appendText(String delta, Map<String, Object> deltaMetadata) {
@@ -526,10 +536,12 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
             }
         }
 
-        private void markEnd(ToolResultState state, Map<String, Object> endMetadata) {
+        private void markEnd(
+                ToolResultState state, Map<String, Object> endMetadata, ToolResultBlock result) {
             mergeMetadata(endMetadata);
             if (state != ToolResultState.RUNNING) {
                 this.finalState = state != null ? state : ToolResultState.SUCCESS;
+                this.result = result;
                 this.completed = true;
             }
         }
@@ -545,6 +557,10 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
         }
 
         private ToolResultBlock toToolResultBlock(ToolUseBlock toolCall) {
+            if (result != null) {
+                return result.withState(finalState);
+            }
+            // A middleware can synthesize result events without executing a tool in ReActAgent.
             return ToolResultBlock.builder()
                     .id(toolCall.getId())
                     .name(toolCall.getName())

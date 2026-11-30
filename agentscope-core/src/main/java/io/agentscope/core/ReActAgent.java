@@ -84,6 +84,7 @@ import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.UserMessage;
+import io.agentscope.core.middleware.ActingBatch;
 import io.agentscope.core.middleware.ActingInput;
 import io.agentscope.core.middleware.AgentInput;
 import io.agentscope.core.middleware.MiddlewareBase;
@@ -3155,6 +3156,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     .firePreActing(executableToolCalls, toolkit)
                     .flatMap(
                             toolCalls -> {
+                                ActingBatch actingBatch = new ActingBatch();
                                 Function<ActingInput, Flux<AgentEvent>> actingCore =
                                         ai -> actingStream(ai.toolCalls(), replyId, resultHolder);
                                 Flux<AgentEvent> stream =
@@ -3165,13 +3167,21 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                         MiddlewareBase::onActing,
                                                         actingCore)
                                                 .apply(new ActingInput(toolCalls));
-                                return stream.doOnNext(
+                                Mono<List<Map.Entry<ToolUseBlock, ToolResultBlock>>> batchResults =
+                                        Mono.fromSupplier(
+                                                () ->
+                                                        actingBatch.isOffloaded()
+                                                                ? List.of()
+                                                                : resultHolder.get());
+                                return stream.contextWrite(
+                                                ctx -> ctx.put(ActingBatch.class, actingBatch))
+                                        .doOnNext(
                                                 ev -> {
                                                     if (ev instanceof RequestStopEvent rs) {
                                                         actingStopRequested.compareAndSet(null, rs);
                                                     }
                                                 })
-                                        .then(Mono.defer(() -> Mono.just(resultHolder.get())));
+                                        .then(batchResults);
                             })
                     .flatMap(
                             results -> {
@@ -3647,6 +3657,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             private final String replyId;
             private final FluxSink<AgentEvent> sink;
             private final ContextView parentContext;
+            private final ActingBatch actingBatch;
 
             /** Results resolved before batch settlement, by call id. */
             private final ConcurrentHashMap<String, ToolResultBlock> resolvedResults =
@@ -3663,6 +3674,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 this.replyId = replyId;
                 this.sink = sink;
                 this.parentContext = parentContext;
+                this.actingBatch = parentContext.getOrDefault(ActingBatch.class, null);
             }
 
             private void emit(AgentEvent event) {
@@ -3681,6 +3693,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
             @Override
             public void onProgress(ToolUseBlock call, ToolResultBlock progress) {
+                onStart(call);
                 if (progress.getOutput() != null && !progress.getOutput().isEmpty()) {
                     chunkedToolIds.add(call.getId());
                     for (ContentBlock block : progress.getOutput()) {
@@ -3706,6 +3719,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 if (resolvedResults.putIfAbsent(call.getId(), result) != null) {
                     return;
                 }
+                onStart(call);
                 Map<String, Object> metadata = result.getMetadata();
                 if (!chunkedToolIds.contains(call.getId()) && result.getOutput() != null) {
                     for (ContentBlock block : result.getOutput()) {
@@ -3721,12 +3735,12 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                         emit(event.withMetadata(metadata));
                     }
                 }
+                ToolResultState state = determineToolResultState(result);
+                if (actingBatch != null) {
+                    actingBatch.recordResult(call.getId(), result);
+                }
                 emit(
-                        new ToolResultEndEvent(
-                                        replyId,
-                                        call.getId(),
-                                        call.getName(),
-                                        determineToolResultState(result))
+                        new ToolResultEndEvent(replyId, call.getId(), call.getName(), state)
                                 .withMetadata(metadata));
             }
 
@@ -3888,13 +3902,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                             && toolCalls.stream()
                                     .anyMatch(t -> STRUCTURED_OUTPUT_TOOL_NAME.equals(t.getName()));
             if (!hasStructured) {
-                return activeToolkit.callToolsWithCallback(
-                        toolCalls,
-                        toolExecutionConfig,
-                        ReActAgent.this,
-                        buildMergedRuntimeContext(rc),
-                        toolRequestConfig,
-                        callback);
+                return dispatchRegularTools(toolCalls, callback);
             }
 
             List<ToolUseBlock> regular =
@@ -3904,14 +3912,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             Mono<Map<String, ToolResultBlock>> regularResults =
                     regular.isEmpty()
                             ? Mono.just(Map.of())
-                            : activeToolkit
-                                    .callToolsWithCallback(
-                                            regular,
-                                            toolExecutionConfig,
-                                            ReActAgent.this,
-                                            buildMergedRuntimeContext(rc),
-                                            toolRequestConfig,
-                                            callback)
+                            : dispatchRegularTools(regular, callback)
                                     .map(
                                             list -> {
                                                 Map<String, ToolResultBlock> byId = new HashMap<>();
@@ -3951,6 +3952,27 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                 return Mono.just(result);
                                             })
                                     .collectList());
+        }
+
+        private Mono<List<ToolResultBlock>> dispatchRegularTools(
+                List<ToolUseBlock> toolCalls, ToolResultCallback callback) {
+            return activeToolkit
+                    .callToolsWithCallback(
+                            toolCalls,
+                            toolExecutionConfig,
+                            ReActAgent.this,
+                            buildMergedRuntimeContext(rc),
+                            toolRequestConfig,
+                            callback)
+                    .doOnNext(
+                            results -> {
+                                // A legacy Toolkit override can return results without lifecycle
+                                // callbacks. The default executor already published them.
+                                int count = Math.min(toolCalls.size(), results.size());
+                                for (int i = 0; i < count; i++) {
+                                    callback.onResult(toolCalls.get(i), results.get(i));
+                                }
+                            });
         }
 
         /**

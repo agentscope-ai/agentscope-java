@@ -56,6 +56,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
 import org.junit.jupiter.api.Test;
 import reactor.core.Disposable;
@@ -65,6 +66,61 @@ import reactor.core.publisher.Sinks;
 class ProgressiveToolResultTest {
     public static class Response {
         public String answer;
+    }
+
+    @Test
+    void legacyToolkitOverrideStillDispatchesAndPublishesResults() {
+        AtomicInteger invocations = new AtomicInteger();
+        Toolkit toolkit =
+                new Toolkit() {
+                    @Override
+                    public Toolkit copy() {
+                        return this;
+                    }
+
+                    @Override
+                    public Mono<List<ToolResultBlock>> callTools(
+                            List<ToolUseBlock> toolCalls,
+                            ExecutionConfig agentExecutionConfig,
+                            Agent agent,
+                            RuntimeContext agentRuntimeContext,
+                            ToolRequestConfig requestConfig,
+                            BiConsumer<ToolUseBlock, ToolResultBlock> chunkCallback) {
+                        return Mono.fromSupplier(
+                                () -> {
+                                    invocations.incrementAndGet();
+                                    chunkCallback.accept(
+                                            toolCalls.get(0),
+                                            ToolResultBlock.text("legacy progress"));
+                                    return List.of(
+                                            ToolResultBlock.text("legacy slow"),
+                                            ToolResultBlock.text("legacy fast"));
+                                });
+                    }
+                };
+
+        try (ReActAgent agent =
+                ReActAgent.builder().name("test").model(model()).toolkit(toolkit).build()) {
+            List<AgentEvent> events =
+                    agent.streamEvents(List.of()).collectList().block(Duration.ofSeconds(5));
+            assertEquals(1, invocations.get());
+            assertEquals(List.of(ToolResultState.SUCCESS), endStates(events, "slow-call"));
+            assertEquals(List.of(ToolResultState.SUCCESS), endStates(events, "fast-call"));
+            assertEquals(
+                    List.of("slow-call", "fast-call"),
+                    events.stream()
+                            .filter(ToolResultStartEvent.class::isInstance)
+                            .map(ToolResultStartEvent.class::cast)
+                            .map(ToolResultStartEvent::getToolCallId)
+                            .toList());
+            assertEquals(
+                    List.of("legacy progress", "legacy fast"),
+                    events.stream()
+                            .filter(ToolResultTextDeltaEvent.class::isInstance)
+                            .map(ToolResultTextDeltaEvent.class::cast)
+                            .map(ToolResultTextDeltaEvent::getDelta)
+                            .toList());
+        }
     }
 
     @Test

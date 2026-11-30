@@ -15,11 +15,13 @@
  */
 package io.agentscope.harness.agent.middleware;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.ReActAgent;
+import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.ToolResultEndEvent;
@@ -57,6 +59,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
@@ -271,19 +275,66 @@ class AsyncToolMiddlewareTest {
         assertFalse(hint.contains("fast output"));
     }
 
-    @Test
-    void endToEndReActAgentWithAsyncToolMiddleware_preservesFastToolResultOnSlowOffload()
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void endToEndOffloadSettlesOnlyOnceAndKeepsFinalResult(boolean finishDuringOffload)
             throws Exception {
         RecordingAsyncToolRegistry registry =
                 new RecordingAsyncToolRegistry(new WorkspaceAsyncToolRegistry(fs, "/async-tools"));
-        AsyncToolMiddleware middleware =
-                new AsyncToolMiddleware(bus, Duration.ofMillis(300), registry);
-
         Sinks.One<ToolResultBlock> slowSink = Sinks.one();
         CountDownLatch slowSubscribed = new CountDownLatch(1);
+        CountDownLatch batchSettled = new CountDownLatch(1);
+        ToolResultBlock slowResult = ToolResultBlock.text("slow value");
+        AsyncToolMiddleware middleware =
+                new AsyncToolMiddleware(bus, Duration.ofMillis(500), registry) {
+                    @Override
+                    public Flux<AgentEvent> onActing(
+                            Agent agent,
+                            RuntimeContext context,
+                            ActingInput input,
+                            Function<ActingInput, Flux<AgentEvent>> next) {
+                        Flux<AgentEvent> events =
+                                super.onActing(
+                                        agent,
+                                        context,
+                                        input,
+                                        in -> next.apply(in).doOnComplete(batchSettled::countDown));
+                        if (!finishDuringOffload) {
+                            return events;
+                        }
+                        return events.doOnNext(
+                                event -> {
+                                    if (event instanceof ToolResultEndEvent end
+                                            && "t2".equals(end.getToolCallId())) {
+                                        // Finish after the placeholder is written and before
+                                        // the foreground acting stream completes.
+                                        assertEquals(
+                                                Sinks.EmitResult.OK,
+                                                slowSink.tryEmitValue(slowResult));
+                                        boolean settled =
+                                                assertDoesNotThrow(
+                                                        () ->
+                                                                batchSettled.await(
+                                                                        3, TimeUnit.SECONDS));
+                                        assertTrue(settled);
+                                    }
+                                });
+                    }
+                };
+
         Toolkit toolkit = new Toolkit();
+        ToolResultBlock fastResult =
+                ToolResultBlock.builder()
+                        .output(List.of(TextBlock.builder().text("fast value").build()))
+                        .metadata(Map.of("final", true))
+                        .build();
         toolkit.registerTool(
-                namedTool("fast_tool", p -> Mono.just(ToolResultBlock.text("fast value"))));
+                namedTool(
+                        "fast_tool",
+                        p -> {
+                            p.getEmitter().emit(ToolResultBlock.text("fast progress"));
+                            return Mono.just(fastResult);
+                        }));
         toolkit.registerTool(
                 namedTool(
                         "slow_tool",
@@ -356,6 +407,7 @@ class AsyncToolMiddlewareTest {
             assertEquals(
                     "fast value",
                     ((TextBlock) secondRoundResults.get(0).getOutput().get(0)).getText());
+            assertEquals(Map.of("final", true), secondRoundResults.get(0).getMetadata());
             assertTrue(
                     ((TextBlock) secondRoundResults.get(1).getOutput().get(0))
                             .getText()
@@ -370,7 +422,9 @@ class AsyncToolMiddlewareTest {
                             .count());
             assertEquals(List.of("t2"), registry.registeredIds);
 
-            slowSink.tryEmitValue(ToolResultBlock.text("slow value"));
+            if (!finishDuringOffload) {
+                assertEquals(Sinks.EmitResult.OK, slowSink.tryEmitValue(slowResult));
+            }
             assertTrue(registry.completeLatch.await(5, TimeUnit.SECONDS));
             assertEquals(Map.of("t2", "slow value"), registry.completedById);
 
