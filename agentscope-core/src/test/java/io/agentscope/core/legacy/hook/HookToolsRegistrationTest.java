@@ -16,8 +16,12 @@
 package io.agentscope.core.legacy.hook;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.test.MockModel;
@@ -184,12 +188,12 @@ class HookToolsRegistrationTest {
     @Test
     @DisplayName("hookToolFilter drops rejected contributions before registration")
     void hookToolFilterDropsRejectedContributions() {
-        AgentTool keep = org.mockito.Mockito.mock(AgentTool.class);
-        org.mockito.Mockito.when(keep.getName()).thenReturn("hook_keep");
-        AgentTool drop = org.mockito.Mockito.mock(AgentTool.class);
-        org.mockito.Mockito.when(drop.getName()).thenReturn("hook_drop");
-        AgentTool existing = org.mockito.Mockito.mock(AgentTool.class);
-        org.mockito.Mockito.when(existing.getName()).thenReturn("hook_drop");
+        AgentTool keep = mock(AgentTool.class);
+        when(keep.getName()).thenReturn("hook_keep");
+        AgentTool drop = mock(AgentTool.class);
+        when(drop.getName()).thenReturn("hook_drop");
+        AgentTool existing = mock(AgentTool.class);
+        when(existing.getName()).thenReturn("hook_drop");
 
         Hook hook =
                 new Hook() {
@@ -217,8 +221,7 @@ class HookToolsRegistrationTest {
 
         assertNotNull(agent.getToolkit().getTool("hook_keep"));
         // A rejected contribution must not displace an existing same-name tool.
-        org.junit.jupiter.api.Assertions.assertSame(
-                existing, agent.getToolkit().getTool("hook_drop"));
+        assertSame(existing, agent.getToolkit().getTool("hook_drop"));
     }
 
     @Test
@@ -258,7 +261,6 @@ class HookToolsRegistrationTest {
                         .build();
 
         assertTrue(agent.getToolkit().getToolNames().contains("hook_annotated_keep"));
-        org.junit.jupiter.api.Assertions.assertFalse(
-                agent.getToolkit().getToolNames().contains("hook_annotated_drop"));
+        assertFalse(agent.getToolkit().getToolNames().contains("hook_annotated_drop"));
     }
 }
