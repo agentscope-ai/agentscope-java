@@ -23,6 +23,7 @@ import java.nio.file.Path;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -195,6 +196,23 @@ public abstract class AbstractBaseSandbox implements Sandbox {
         return doExec(runtimeContext, command, timeout);
     }
 
+    /**
+     * Delegates to {@link #doExec(RuntimeContext, String, int, Map)} with a fallback timeout. The
+     * default {@code doExec} wraps the command in a one-shot shell {@code env} prefix; backends with
+     * a native per-command environment (Docker's {@code docker exec -e}) override that method so
+     * values never enter the command text.
+     */
+    @Override
+    public ExecResult exec(
+            RuntimeContext runtimeContext,
+            String command,
+            Integer timeoutSeconds,
+            Map<String, String> environment)
+            throws Exception {
+        int timeout = timeoutSeconds != null ? timeoutSeconds : getDefaultExecTimeoutSeconds();
+        return doExec(runtimeContext, command, timeout, environment);
+    }
+
     @Override
     public InputStream persistWorkspace() throws Exception {
         return doPersistWorkspace();
@@ -260,6 +278,35 @@ public abstract class AbstractBaseSandbox implements Sandbox {
      */
     protected abstract ExecResult doExec(
             RuntimeContext runtimeContext, String command, int timeoutSeconds) throws Exception;
+
+    /**
+     * Executes a shell command with a one-shot environment. The base implementation wraps the
+     * command in {@code env 'NAME=VALUE' ... sh -c 'command'}, which works for every POSIX shell
+     * backend; backends with native support override this so the values are not part of the command
+     * text.
+     *
+     * @param runtimeContext per-call context; may be {@code null} for internal probes
+     * @param command shell command string
+     * @param timeoutSeconds maximum execution time
+     * @param environment extra environment variables for this command only; {@code null} or empty
+     *     for none
+     * @return execution result
+     * @throws Exception if execution fails
+     */
+    protected ExecResult doExec(
+            RuntimeContext runtimeContext,
+            String command,
+            int timeoutSeconds,
+            Map<String, String> environment)
+            throws Exception {
+        if (environment == null || environment.isEmpty()) {
+            return doExec(runtimeContext, command, timeoutSeconds);
+        }
+        return doExec(
+                runtimeContext,
+                SandboxEnvironment.commandWithEnvironment(command, environment),
+                timeoutSeconds);
+    }
 
     /**
      * Creates a tar archive of the current workspace contents.

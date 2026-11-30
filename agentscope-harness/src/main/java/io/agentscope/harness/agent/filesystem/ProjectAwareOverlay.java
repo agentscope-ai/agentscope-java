@@ -128,6 +128,15 @@ public class ProjectAwareOverlay extends OverlayFilesystem implements AbstractSa
         return shellBackend.execute(runtimeContext, command, timeoutSeconds);
     }
 
+    @Override
+    public ExecuteResponse execute(
+            RuntimeContext runtimeContext,
+            String command,
+            Integer timeoutSeconds,
+            Map<String, String> environment) {
+        return shellBackend.execute(runtimeContext, command, timeoutSeconds, environment);
+    }
+
     // ==================== Write routing ====================
 
     @Override

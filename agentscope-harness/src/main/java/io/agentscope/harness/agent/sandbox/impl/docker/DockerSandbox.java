@@ -144,20 +144,31 @@ public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTra
     @Override
     protected ExecResult doExec(RuntimeContext runtimeContext, String command, int timeoutSeconds)
             throws Exception {
+        return doExec(runtimeContext, command, timeoutSeconds, Map.of());
+    }
+
+    /**
+     * Runs the command with a native per-command environment. The docker CLI receives only the
+     * variable names ({@code docker exec -e NAME}); values come from the client process environment
+     * and therefore never appear in the command text, the container's process arguments, or the
+     * docker CLI's own command line.
+     */
+    @Override
+    protected ExecResult doExec(
+            RuntimeContext runtimeContext,
+            String command,
+            int timeoutSeconds,
+            Map<String, String> environment)
+            throws Exception {
         String containerId = dockerState.getContainerId();
         String workspaceRoot = dockerState.getWorkspaceRoot();
 
-        List<String> cmd = new ArrayList<>();
-        cmd.add("docker");
-        cmd.add("exec");
-        cmd.add("-w");
-        cmd.add(workspaceRoot);
-        cmd.add(containerId);
-        cmd.add("sh");
-        cmd.add("-c");
-        cmd.add(command);
+        List<String> cmd = dockerExecCommand(containerId, workspaceRoot, command, environment);
 
         ProcessBuilder pb = new ProcessBuilder(cmd);
+        if (environment != null && !environment.isEmpty()) {
+            pb.environment().putAll(environment);
+        }
         Process process = pb.start();
 
         ExecutorService drainer =
@@ -197,6 +208,34 @@ public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTra
             throw new SandboxException.ExecException(exitCode, stdout, stderr);
         }
         return result;
+    }
+
+    /**
+     * Builds the {@code docker exec} argument list. Only variable names are added through {@code
+     * -e}; the CLI reads each value from its own process environment, so values never appear in the
+     * argument list or the shell command text.
+     */
+    static List<String> dockerExecCommand(
+            String containerId,
+            String workspaceRoot,
+            String command,
+            Map<String, String> environment) {
+        List<String> cmd = new ArrayList<>();
+        cmd.add("docker");
+        cmd.add("exec");
+        cmd.add("-w");
+        cmd.add(workspaceRoot);
+        if (environment != null) {
+            for (String name : environment.keySet()) {
+                cmd.add("-e");
+                cmd.add(name);
+            }
+        }
+        cmd.add(containerId);
+        cmd.add("sh");
+        cmd.add("-c");
+        cmd.add(command);
+        return cmd;
     }
 
     @Override

@@ -29,9 +29,18 @@ import io.agentscope.harness.agent.filesystem.RoutedSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystemWithShell;
 import io.agentscope.harness.agent.filesystem.model.ExecuteResponse;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
+import io.agentscope.harness.agent.skill.runtime.HarnessSkillEntry;
+import io.agentscope.harness.agent.skill.runtime.SkillCatalog;
+import io.agentscope.harness.agent.skill.runtime.SkillCredentialException;
+import io.agentscope.harness.agent.skill.runtime.SkillCredentialProvider;
+import io.agentscope.harness.agent.skill.runtime.SkillInvocation;
+import io.agentscope.harness.agent.skill.runtime.SkillRuntime;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * Shell execution tool backed by a {@link AbstractSandboxFilesystem}.
@@ -44,9 +53,21 @@ public class ShellExecuteTool {
     public static final String NAME = "execute";
 
     private final AbstractSandboxFilesystem sandbox;
+    private final SkillCredentialProvider credentialProvider;
 
     public ShellExecuteTool(AbstractSandboxFilesystem sandbox) {
+        this(sandbox, null);
+    }
+
+    /**
+     * @param sandbox shell-capable filesystem
+     * @param credentialProvider optional per-invocation credential hook; {@code null} disables
+     *     credential resolution and every command runs unchanged
+     */
+    public ShellExecuteTool(
+            AbstractSandboxFilesystem sandbox, SkillCredentialProvider credentialProvider) {
         this.sandbox = sandbox;
+        this.credentialProvider = credentialProvider;
     }
 
     /**
@@ -101,7 +122,44 @@ public class ShellExecuteTool {
                     .withMetadata(ToolErrorMetadata.of(ToolErrorKind.INVALID_ARGUMENT));
         }
         int timeoutSeconds = timeout != null ? timeout : 30;
-        ExecuteResponse result = sandbox.execute(runtimeContext, effectiveCommand, timeoutSeconds);
+
+        Map<String, String> skillEnvironment = Map.of();
+        Optional<HarnessSkillEntry> attributedSkill =
+                attributedSkill(runtimeContext, effectiveCommand);
+        if (credentialProvider != null && attributedSkill.isPresent()) {
+            HarnessSkillEntry entry = attributedSkill.get();
+            try {
+                skillEnvironment =
+                        validateEnvironment(
+                                credentialProvider.resolve(
+                                        new SkillInvocation(
+                                                entry.skill(),
+                                                entry.filesRoot(),
+                                                effectiveCommand,
+                                                runtimeContext)));
+            } catch (RuntimeException e) {
+                // Includes SkillCredentialException: the command must not run and the agent gets
+                // the reason instead of a partially configured environment.
+                return credentialError(entry.skill().getName(), e.getMessage());
+            }
+        }
+
+        ExecuteResponse result;
+        try {
+            result =
+                    skillEnvironment.isEmpty()
+                            ? sandbox.execute(runtimeContext, effectiveCommand, timeoutSeconds)
+                            : sandbox.execute(
+                                    runtimeContext,
+                                    effectiveCommand,
+                                    timeoutSeconds,
+                                    skillEnvironment);
+        } catch (UnsupportedOperationException e) {
+            return ToolResultBlock.error(
+                            "Cannot run this command: the configured execution environment does"
+                                    + " not support per-invocation skill credentials.")
+                    .withMetadata(ToolErrorMetadata.of(ToolErrorKind.UNSUPPORTED));
+        }
 
         StringBuilder sb = new StringBuilder();
         sb.append("Exit code: ").append(result.exitCode()).append("\n");
@@ -151,6 +209,60 @@ public class ShellExecuteTool {
         return block.withMetadata(
                 ToolErrorMetadata.of(
                         kind, executableScope(command), kind == ToolErrorKind.TIMEOUT));
+    }
+
+    /**
+     * Attributes a command to the skill whose {@code <files-root>} it references. Only the current
+     * call's filtered catalog is consulted, so skills invisible to this caller can never trigger a
+     * credential lookup.
+     */
+    private static Optional<HarnessSkillEntry> attributedSkill(
+            RuntimeContext runtimeContext, String command) {
+        if (runtimeContext == null) {
+            return Optional.empty();
+        }
+        SkillCatalog catalog = SkillRuntime.catalogFor(runtimeContext);
+        return catalog.matchCommand(command);
+    }
+
+    /**
+     * Rejects malformed provider output before any value reaches a process environment. Messages
+     * deliberately name neither variables nor values.
+     */
+    private static Map<String, String> validateEnvironment(Map<String, String> resolved) {
+        if (resolved == null || resolved.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, String> environment = new LinkedHashMap<>();
+        for (Map.Entry<String, String> variable : resolved.entrySet()) {
+            String name = variable.getKey();
+            if (name == null || !name.matches("[A-Za-z_][A-Za-z0-9_]*")) {
+                throw new SkillCredentialException(
+                        "the credential provider returned an invalid environment variable name");
+            }
+            if (variable.getValue() == null) {
+                throw new SkillCredentialException(
+                        "the credential provider returned a null value for an environment"
+                                + " variable");
+            }
+            environment.put(name, variable.getValue());
+        }
+        return Collections.unmodifiableMap(environment);
+    }
+
+    private static ToolResultBlock credentialError(String skillName, String reason) {
+        String detail =
+                reason == null || reason.isBlank()
+                        ? "no credentials are configured for the current caller."
+                        : reason;
+        return ToolResultBlock.error(
+                        "Cannot run this command: credentials for skill '"
+                                + skillName
+                                + "' are unavailable. "
+                                + detail
+                                + " Do not retry the command; ask the user to provide or refresh"
+                                + " the credentials for this skill.")
+                .withMetadata(ToolErrorMetadata.of(ToolErrorKind.CONFIGURATION_ERROR));
     }
 
     /**

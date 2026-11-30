@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
 import java.lang.reflect.Method;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -109,6 +110,40 @@ class DockerSandboxRunCommandTest {
                 cmd.subList(0, 5));
         // Image precedes the entrypoint tokens.
         assertEquals("ubuntu:22.04", cmd.get(cmd.size() - 4));
+    }
+
+    @Test
+    void execCommandPassesPerInvocationEnvironmentNatively() {
+        List<String> cmd =
+                DockerSandbox.dockerExecCommand(
+                        "container-1", "/workspace", "echo hi", Map.of("AS_TEST_TOKEN", "secret"));
+
+        // Only the variable name is on the command line; docker reads the value from its own
+        // process environment, so the secret never appears in argv or the command text.
+        assertEquals(
+                List.of(
+                        "docker",
+                        "exec",
+                        "-w",
+                        "/workspace",
+                        "-e",
+                        "AS_TEST_TOKEN",
+                        "container-1",
+                        "sh",
+                        "-c",
+                        "echo hi"),
+                cmd);
+        assertFalse(cmd.toString().contains("secret"), "the value must not appear in argv");
+    }
+
+    @Test
+    void execCommandOmitsEnvironmentOptionsWhenNoEnvironmentIsGiven() {
+        List<String> cmd =
+                DockerSandbox.dockerExecCommand("container-1", "/workspace", "echo hi", Map.of());
+
+        assertEquals(
+                List.of("docker", "exec", "-w", "/workspace", "container-1", "sh", "-c", "echo hi"),
+                cmd);
     }
 
     @Test

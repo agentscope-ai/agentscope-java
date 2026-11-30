@@ -124,6 +124,8 @@ import io.agentscope.harness.agent.skill.curator.SkillPromotionGate;
 import io.agentscope.harness.agent.skill.curator.SkillUsageStore;
 import io.agentscope.harness.agent.skill.curator.SkillVisibilityFilter;
 import io.agentscope.harness.agent.skill.runtime.ShellPathPolicy;
+import io.agentscope.harness.agent.skill.runtime.SkillCredentialException;
+import io.agentscope.harness.agent.skill.runtime.SkillCredentialProvider;
 import io.agentscope.harness.agent.subagent.DefaultAgentManager;
 import io.agentscope.harness.agent.subagent.SubagentDeclaration;
 import io.agentscope.harness.agent.subagent.SubagentExecution;
@@ -1471,6 +1473,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
         String agentId;
         final List<AgentSkillRepository> skillRepositories = new ArrayList<>();
         Path projectGlobalSkillsDir;
+        SkillCredentialProvider skillCredentialProvider;
 
         Path workspace;
         String environmentMemory;
@@ -2153,6 +2156,27 @@ public class HarnessAgent implements Agent, AutoCloseable {
          */
         public Builder projectGlobalSkillsDir(Path projectGlobalSkillsDir) {
             this.projectGlobalSkillsDir = projectGlobalSkillsDir;
+            return this;
+        }
+
+        /**
+         * Installs a per-invocation credential hook for skills.
+         *
+         * <p>The provider is consulted immediately before each shell command that references a
+         * visible skill's {@code <files-root>}, receives the authenticated user and the selected
+         * skill, and returns the environment variables to expose to that one command. The framework
+         * stores, logs and persists nothing; the host keeps user authorization, encrypted storage,
+         * missing-credential flows and redaction. Commands that reference no skill root run
+         * unchanged. When the provider throws {@link SkillCredentialException}, the command is not
+         * executed and the agent receives the reason as a tool error.
+         *
+         * <p>Subagents inherit the provider. See {@link SkillCredentialProvider} for the contract
+         * and the trust boundary.
+         *
+         * @param provider the hook, or {@code null} to disable credential resolution
+         */
+        public Builder skillCredentialProvider(SkillCredentialProvider provider) {
+            this.skillCredentialProvider = provider;
             return this;
         }
 
@@ -3263,7 +3287,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
             if (!disableShellTool
                     && FilesystemUtils.primaryBackend(filesystem)
                             instanceof AbstractSandboxFilesystem sandbox) {
-                agentToolkit.registerTool(new ShellExecuteTool(sandbox));
+                agentToolkit.registerTool(new ShellExecuteTool(sandbox, skillCredentialProvider));
             }
             if (!disableWebTools) {
                 if (webHttpClient != null) {

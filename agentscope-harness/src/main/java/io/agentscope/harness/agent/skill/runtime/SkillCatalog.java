@@ -20,6 +20,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * Immutable snapshot of the skills visible to a single {@code onSystemPrompt} pass.
@@ -67,6 +68,75 @@ public final class SkillCatalog {
 
     public boolean isEmpty() {
         return entries.isEmpty();
+    }
+
+    /**
+     * Returns the entry whose {@code filesRoot} is referenced by {@code command}, or empty when the
+     * command does not invoke a skill.
+     *
+     * <p>The match is a literal path occurrence, so it does not depend on shell quoting: {@code sh
+     * '/workspace/skills/x/scripts/run.sh'} and {@code sh /workspace/skills/x/scripts/run.sh} both
+     * match. A workspace-relative spelling of the same root ({@code skills/x/...},
+     * {@code .skills-cache/...}) also matches, covering a command run from a
+     * {@code working_directory} inside the skill or a relative script path. When several roots are
+     * prefixes of one another (for example skill names {@code x} and {@code x-extra}), the longest
+     * root wins.
+     *
+     * @param command the command about to execute
+     * @return the attributed entry, or empty when no visible skill root occurs in the command
+     */
+    public Optional<HarnessSkillEntry> matchCommand(String command) {
+        if (command == null || command.isBlank()) {
+            return Optional.empty();
+        }
+        HarnessSkillEntry best = null;
+        int bestLength = -1;
+        for (HarnessSkillEntry entry : entries.values()) {
+            String root = stripTrailingSlashes(entry.filesRoot());
+            if (root == null || root.isEmpty()) {
+                continue;
+            }
+            if (root.length() > bestLength && command.contains(root)) {
+                best = entry;
+                bestLength = root.length();
+                continue;
+            }
+            String relative = workspaceRelative(root);
+            if (relative != null && relative.length() > bestLength && command.contains(relative)) {
+                best = entry;
+                bestLength = relative.length();
+            }
+        }
+        return Optional.ofNullable(best);
+    }
+
+    /**
+     * Strips the execution environment's workspace prefix from a skill root, returning the
+     * workspace-relative spelling the agent may use when it changes directory. Returns {@code null}
+     * when the root carries no recognizable workspace segment.
+     */
+    private static String workspaceRelative(String root) {
+        int skills = root.lastIndexOf("/skills/");
+        if (skills >= 0) {
+            return root.substring(skills + 1);
+        }
+        int cache = root.lastIndexOf("/.skills-cache/");
+        if (cache >= 0) {
+            return root.substring(cache + 1);
+        }
+        return null;
+    }
+
+    private static String stripTrailingSlashes(String path) {
+        if (path == null) {
+            return null;
+        }
+        String trimmed = path.strip();
+        int end = trimmed.length();
+        while (end > 0 && trimmed.charAt(end - 1) == '/') {
+            end--;
+        }
+        return trimmed.substring(0, end);
     }
 
     public int size() {

@@ -202,8 +202,9 @@ workspace/
 | `skillRepositories(list)` | 一次性替换所有市场 |
 | `projectGlobalSkillsDir(path)` | 启用项目全局目录；目录不存在则跳过 |
 | `disableDynamicSkills()` | 关掉"每次推理前重新合并"，改成 build 时合并一次 |
+| `skillCredentialProvider(provider)` | 共享 skill 的单次调用凭证钩子，见[按用户下发凭证](#共享-skill-的按用户凭证) |
 
-子 agent 自动继承父的市场列表和项目全局目录，不用重复配。
+子 agent 自动继承父的市场列表、项目全局目录和凭证钩子，不用重复配。
 
 什么时候用 `disableDynamicSkills()`：单次任务，跑完就退出；或市场后端慢、不想每轮拉。平时不用动这个开关。
 
@@ -396,6 +397,36 @@ execute_shell_command("python3 /workspace/skills/code-reviewer/scripts/run-check
 ### 注意：读 SKILL.md 不需要沙箱
 
 容易混淆的一点：**读** skill（`load_skill_through_path` 取 `SKILL.md` / `references/`）走的是内存或宿主文件系统，跟沙箱无关；只有**用 shell 跑脚本**才需要文件真的进到容器里。所以即便关了投影、或某个 skill 根本没带脚本，agent 依然能正常读它的说明和参考资料。
+
+## 共享 skill 的按用户凭证
+
+一个共享 skill 包可以服务很多用户，但调用外部服务的 skill 通常需要每个用户自己的 API Key。凭证值不要放进 skill 包，也不要写进工作区：由宿主持有（加密存储，按可信用户 + skill 标识、可选再加 skill 版本作为键），先做授权，再只把值交给真正需要它的那一条命令。
+
+`skillCredentialProvider(...)` 用来安装一个 `SkillCredentialProvider`。每次 `execute` 调用时，harness 会判断命令是否引用了某个可见 skill 的 `<files-root>`（绝对路径或工作区相对路径）；如果引用了，就在执行前调用一次 provider：
+
+```java
+HarnessAgent agent = HarnessAgent.builder()
+        .skillRepository(new GitSkillRepository("https://github.com/your-org/team-skills.git"))
+        .skillCredentialProvider(invocation -> {
+            // invocation.userId()      已认证的调用者（来自 RuntimeContext，不是客户端传入）
+            // invocation.skill()       解析后的 skill：name、source、id、frontmatter 元数据
+            // invocation.filesRoot()   命令引用的 skill 根目录
+            // invocation.command()     即将执行的命令
+            return skillSecrets.resolve(invocation.userId(), invocation.skill().getSkillId());
+        })
+        .build();
+```
+
+- 返回"环境变量名 → 值"的 Map，只作用于这一条命令：不会写入 skill 目录、工作区、市场缓存、快照、prompt、工具参数/结果或 agent state，下一条命令也看不到它。
+- 返回 `null` 或空 Map 表示不注入。没有引用任何 skill 根目录的命令不会调用 provider；不配置 provider 也完全可用。
+- 调用者没提供凭证、或无权使用该凭证时，抛 `SkillCredentialException`。这时命令不会执行，agent 会把异常信息当作工具错误收到，从而避免带着残缺或过期凭证跑命令。异常信息里绝不能出现凭证值。
+- 子 agent 自动继承该 provider。
+
+支持的执行后端会原生注入：Docker（`docker exec -e`）、`LocalFilesystemWithShell` 以及 durable local sandbox（进程环境变量）。其他沙箱后端会退化为一次性的 shell `env` 前缀，值可能出现在该后端的命令文本和日志里；处理高价值凭证时优先用原生支持的后端，或在自定义后端里覆写 `Sandbox.exec(..., environment)`。
+
+共享 skill 可以在 frontmatter 里声明凭证**需求**（变量名、说明、是否必填、版本），provider 通过 `invocation.skill().getMetadata()` 读取。skill 包里绝不能出现凭证值或共享默认值。
+
+> **信任边界。** 按用户隔离只能防止一个调用者读到另一个调用者的记录；一旦某个 skill 被授权拿到 key，它的代码就能读取甚至外泄这个 key。skill 审核、沙箱权限、网络出口策略和最小权限 token 依然必要。外部副作用不确定的命令不要自动重放。
 
 ## 一些建议
 
