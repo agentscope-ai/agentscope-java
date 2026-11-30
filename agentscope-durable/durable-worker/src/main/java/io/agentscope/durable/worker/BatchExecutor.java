@@ -55,8 +55,9 @@ public final class BatchExecutor implements Executor {
         this.records = Objects.requireNonNull(records);
         this.children = Objects.requireNonNull(children);
         this.mode = Objects.requireNonNull(mode);
-        if (parallelism < 1 || parallelism > 128)
-            throw new IllegalArgumentException("Batch parallelism must be 1..128");
+        if (parallelism < 0 || parallelism > 128)
+            throw new IllegalArgumentException(
+                    "Batch parallelism must be 0..128 (0 for unlimited)");
         this.parallelism = mode == Mode.ORDERED ? 1 : parallelism;
         if (!children.capabilities().idempotentStart()
                 || !children.capabilities().lookupByExecutionId())
@@ -179,7 +180,8 @@ public final class BatchExecutor implements Executor {
                                 int previous = current.admitted;
                                 while (!current.cancelled
                                         && current.admitted < current.children.size()
-                                        && active < current.parallelism) {
+                                        && (current.parallelism == 0
+                                                || active < current.parallelism)) {
                                     current.admitted++;
                                     active++;
                                 }

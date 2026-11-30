@@ -21,12 +21,14 @@ import io.agentscope.durable.store.ModelOutputStore;
 import io.agentscope.durable.store.RecordStore;
 import io.agentscope.durable.store.RecordStore.Transaction;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 
-/** Model metadata and wakeup readiness share the Session's RecordStore transaction. */
+/** Fenced model output is scoped by call. The first output and completion can wake its Thread atomically. */
 public final class TransactionalModelExecutionStore implements ModelExecutionStore {
     private final RecordStore records;
     private final ModelOutputStore outputs;
@@ -47,12 +49,19 @@ public final class TransactionalModelExecutionStore implements ModelExecutionSto
         public long expiresAt;
         public boolean started;
         public long nextSequence;
+        public long progressAt;
         public Outcome outcome;
     }
 
-    private record Index(JsonNode locator, String digest) {}
+    private record Index(JsonNode locator, String digest, long nextSequence) {}
 
-    private record Claim(Lease lease, boolean notifyReady) {}
+    private record IndexedBatch(long firstSequence, Index index) {}
+
+    private record Window(View view, List<IndexedBatch> batches) {}
+
+    private record Claim(Lease lease, ProgressUpdate progress) {}
+
+    private record ProgressUpdate(Progress progress, boolean turnReady) {}
 
     @Override
     public Wakeups wakeups() {
@@ -64,9 +73,9 @@ public final class TransactionalModelExecutionStore implements ModelExecutionSto
         Key key = request.key();
         String digest = DurableJson.hash(request);
         boolean admitted =
-                transaction(
+                withThread(
                         key,
-                        tx -> {
+                        (thread, tx) -> {
                             var state = load(tx, key);
                             if (state != null) {
                                 if (!digest.equals(state.requestDigest))
@@ -74,7 +83,7 @@ public final class TransactionalModelExecutionStore implements ModelExecutionSto
                                             Code.CONFLICT, "Model request changed");
                                 return false;
                             }
-                            requireActive(tx, key);
+                            requireActive(thread, key);
                             state = new State();
                             state.route = request.route();
                             state.requestDigest = digest;
@@ -87,17 +96,53 @@ public final class TransactionalModelExecutionStore implements ModelExecutionSto
 
     @Override
     public View query(Key key) {
-        return transaction(
-                key,
-                tx -> {
-                    var state = load(tx, key);
-                    if (state == null) return null;
-                    Status status =
-                            state.outcome != null
-                                    ? state.outcome.status()
-                                    : state.expiresAt > tx.now() ? Status.RUNNING : Status.PENDING;
-                    return new View(status, state.epoch, state.nextSequence, state.outcome);
-                });
+        return records.snapshot(key.storageKey(), tx -> view(load(tx, key), tx.now()));
+    }
+
+    private static View view(State state, long now) {
+        if (state == null) return null;
+        Status status =
+                state.outcome != null
+                        ? state.outcome.status()
+                        : state.expiresAt > now ? Status.RUNNING : Status.PENDING;
+        return new View(status, state.epoch, state.nextSequence, state.outcome, state.progressAt);
+    }
+
+    @Override
+    public OutputWindow readWindow(Key key, long generation, long firstSequence, int limit) {
+        if (generation < 0 || firstSequence < 0 || limit < 1 || limit > 32)
+            throw new IllegalArgumentException("Invalid model output window");
+        var window =
+                records.snapshot(
+                        key.storageKey(),
+                        tx -> {
+                            var view = view(load(tx, key), tx.now());
+                            var indexes = new ArrayList<IndexedBatch>();
+                            if (view != null
+                                    && (generation == 0 || generation == view.generation())) {
+                                long next = firstSequence;
+                                while (indexes.size() < limit && next < view.nextSequence()) {
+                                    var part = tx.get(batchPart(key, view.generation(), next));
+                                    if (part == null) break;
+                                    var index = DurableJson.convert(part, Index.class);
+                                    indexes.add(new IndexedBatch(next, index));
+                                    if (index.nextSequence() <= next) break;
+                                    next = index.nextSequence();
+                                }
+                            }
+                            return new Window(view, indexes);
+                        });
+        return new OutputWindow(
+                window.view(),
+                window.batches().stream()
+                        .map(
+                                batch ->
+                                        readIndexed(
+                                                key,
+                                                window.view().generation(),
+                                                batch.firstSequence(),
+                                                batch.index()))
+                        .toList());
     }
 
     @Override
@@ -113,14 +158,14 @@ public final class TransactionalModelExecutionStore implements ModelExecutionSto
         DurableJson.text(workerId, "worker ID");
         long millis = leaseMillis(duration);
         var claimed =
-                transaction(
+                withThread(
                         key,
-                        tx -> {
+                        (thread, tx) -> {
                             var state = load(tx, key);
                             if (state == null
                                     || state.outcome != null
-                                    || state.expiresAt > tx.now()) return new Claim(null, false);
-                            if (!TransactionalSessionBackend.modelTurnActive(tx, key)) {
+                                    || state.expiresAt > tx.now()) return new Claim(null, null);
+                            if (!TransactionalSessionBackend.modelTurnActive(thread, key)) {
                                 state.outcome =
                                         new Outcome(Status.CANCELLED, "Turn cancelled", false);
                             } else if (state.started) {
@@ -129,7 +174,7 @@ public final class TransactionalModelExecutionStore implements ModelExecutionSto
                                                 Status.UNKNOWN,
                                                 "Worker lost after provider start",
                                                 false);
-                                TransactionalSessionBackend.modelOutputReady(tx, key);
+                                TransactionalSessionBackend.modelOutputReady(thread, key);
                             } else {
                                 state.worker = workerId;
                                 state.epoch = Math.addExact(state.epoch, 1);
@@ -138,12 +183,14 @@ public final class TransactionalModelExecutionStore implements ModelExecutionSto
                                 var request =
                                         DurableJson.convert(
                                                 tx.get(part(key) + "request"), Request.class);
-                                return new Claim(new Lease(request, workerId, state.epoch), false);
+                                return new Claim(new Lease(request, workerId, state.epoch), null);
                             }
                             save(tx, key, state);
-                            return new Claim(null, state.outcome.status() == Status.UNKNOWN);
+                            return new Claim(
+                                    null,
+                                    progress(key, state, state.outcome.status() == Status.UNKNOWN));
                         });
-        if (claimed.notifyReady()) notifyChange(key);
+        if (claimed.progress() != null) notifyProgress(claimed.progress());
         return Optional.ofNullable(claimed.lease());
     }
 
@@ -166,44 +213,78 @@ public final class TransactionalModelExecutionStore implements ModelExecutionSto
 
     @Override
     public void append(Lease lease, Batch batch) {
+        writeBatch(lease, batch, null);
+    }
+
+    @Override
+    public void complete(Lease lease, Batch batch, Outcome outcome) {
+        writeBatch(lease, batch, Objects.requireNonNull(outcome, "outcome"));
+    }
+
+    private void writeBatch(Lease lease, Batch batch, Outcome outcome) {
         if (!lease.request().key().equals(batch.key()) || lease.epoch() != batch.generation())
             throw new DurableException(Code.INVALID, "Batch belongs to another model execution");
         var key = batch.key();
         String digest = DurableJson.hash(batch);
         // External I/O is outside the metadata transaction. Only the fenced index makes it visible.
         var locator = Objects.requireNonNull(outputs.write(batch), "output locator");
-        update(
-                lease,
-                (tx, state, ignored) -> {
-                    if (!state.started)
-                        throw new DurableException(Code.CONFLICT, "Model provider has not started");
-                    String part = batchPart(key, batch.generation(), batch.firstSequence());
+        String part = batchPart(key, batch.generation(), batch.firstSequence());
+        BiFunction<Transaction, Transaction, ProgressUpdate> append =
+                (thread, tx) -> {
+                    var state = load(tx, key);
                     var old = tx.get(part);
                     if (old != null) {
                         if (!digest.equals(DurableJson.convert(old, Index.class).digest()))
                             throw new DurableException(Code.CONFLICT, "Model batch changed");
-                        return;
+                        if (outcome == null
+                                || state != null
+                                        && state.epoch == lease.epoch()
+                                        && outcome.equals(state.outcome)) return null;
                     }
-                    if (batch.firstSequence() != state.nextSequence)
-                        throw new DurableException(Code.CONFLICT, "Model batch is out of sequence");
-                    tx.put(part, DurableJson.value(new Index(locator, digest)));
-                    if (state.nextSequence == 0)
-                        TransactionalSessionBackend.modelOutputReady(tx, key);
-                    state.nextSequence = batch.nextSequence();
-                });
-        notifyChange(key);
+                    requireOwner(lease, state, tx);
+                    if (thread != null) requireActive(thread, key);
+                    if (!state.started)
+                        throw new DurableException(Code.CONFLICT, "Model provider has not started");
+                    boolean turnReady = outcome != null || old == null && state.nextSequence == 0;
+                    if (old == null) {
+                        if (batch.firstSequence() != state.nextSequence)
+                            throw new DurableException(
+                                    Code.CONFLICT, "Model batch is out of sequence");
+                        tx.put(
+                                part,
+                                DurableJson.value(
+                                        new Index(locator, digest, batch.nextSequence())));
+                        state.nextSequence = batch.nextSequence();
+                        state.progressAt = tx.now();
+                    } else if (batch.nextSequence() != state.nextSequence) {
+                        throw new DurableException(
+                                Code.CONFLICT, "Model completion is not at the end of the stream");
+                    }
+                    if (outcome != null) state.outcome = outcome;
+                    if (turnReady) TransactionalSessionBackend.modelOutputReady(thread, key);
+                    save(tx, key, state);
+                    return progress(key, state, turnReady);
+                };
+        ProgressUpdate committed =
+                batch.firstSequence() == 0 || outcome != null
+                        ? withThread(key, append)
+                        : transaction(key, tx -> append.apply(null, tx));
+        if (committed != null) notifyProgress(committed);
     }
 
     @Override
     public Batch readOutput(Key key, long generation, long firstSequence) {
         var index =
-                transaction(
-                        key,
+                records.snapshot(
+                        key.storageKey(),
                         tx -> {
                             var value = tx.get(batchPart(key, generation, firstSequence));
                             return value == null ? null : DurableJson.convert(value, Index.class);
                         });
-        if (index == null) return null;
+        return index == null ? null : readIndexed(key, generation, firstSequence, index);
+    }
+
+    private Batch readIndexed(Key key, long generation, long firstSequence, Index index) {
         var batch = outputs.read(index.locator());
         if (!key.equals(batch.key())
                 || generation != batch.generation()
@@ -217,16 +298,26 @@ public final class TransactionalModelExecutionStore implements ModelExecutionSto
     @Override
     public void complete(Lease lease, Outcome outcome) {
         Objects.requireNonNull(outcome, "outcome");
-        update(
-                lease,
-                (tx, state, key) -> {
-                    if (outcome.status() == Status.SUCCEEDED && !state.started)
-                        throw new DurableException(Code.CONFLICT, "Model provider has not started");
-                    state.outcome = outcome;
-                    if (state.nextSequence == 0)
-                        TransactionalSessionBackend.modelOutputReady(tx, key);
-                });
-        notifyChange(lease.request().key());
+        var key = lease.request().key();
+        ProgressUpdate committed =
+                withThread(
+                        key,
+                        (thread, tx) -> {
+                            var state = load(tx, key);
+                            if (state != null
+                                    && state.epoch == lease.epoch()
+                                    && outcome.equals(state.outcome)) return null;
+                            requireOwner(lease, state, tx);
+                            requireActive(thread, key);
+                            if (outcome.status() == Status.SUCCEEDED && !state.started)
+                                throw new DurableException(
+                                        Code.CONFLICT, "Model provider has not started");
+                            state.outcome = outcome;
+                            TransactionalSessionBackend.modelOutputReady(thread, key);
+                            save(tx, key, state);
+                            return progress(key, state, true);
+                        });
+        if (committed != null) notifyProgress(committed);
     }
 
     private interface Change {
@@ -235,21 +326,25 @@ public final class TransactionalModelExecutionStore implements ModelExecutionSto
 
     private void update(Lease lease, Change change) {
         var key = lease.request().key();
-        transaction(
+        withThread(
                 key,
-                tx -> {
+                (thread, tx) -> {
                     var state = load(tx, key);
-                    if (state == null
-                            || state.outcome != null
-                            || state.expiresAt <= tx.now()
-                            || state.epoch != lease.epoch()
-                            || !lease.workerId().equals(state.worker))
-                        throw new DurableException(Code.FENCED, "Model Worker lease lost");
-                    requireActive(tx, key);
+                    requireOwner(lease, state, tx);
+                    requireActive(thread, key);
                     change.apply(tx, state, key);
                     save(tx, key, state);
                     return null;
                 });
+    }
+
+    private static void requireOwner(Lease lease, State state, Transaction tx) {
+        if (state == null
+                || state.outcome != null
+                || state.expiresAt <= tx.now()
+                || state.epoch != lease.epoch()
+                || !lease.workerId().equals(state.worker))
+            throw new DurableException(Code.FENCED, "Model Worker lease lost");
     }
 
     private static void requireActive(Transaction tx, Key key) {
@@ -258,7 +353,13 @@ public final class TransactionalModelExecutionStore implements ModelExecutionSto
     }
 
     private <T> T transaction(Key key, Function<Transaction, T> action) {
-        return records.transaction(key.thread().session().storageKey(), action);
+        return records.transaction(key.storageKey(), action);
+    }
+
+    private <T> T withThread(Key key, BiFunction<Transaction, Transaction, T> action) {
+        return records.transaction(
+                key.thread().storageKey(),
+                thread -> action.apply(thread, thread.scope(key.storageKey())));
     }
 
     private static State load(Transaction tx, Key key) {
@@ -291,6 +392,28 @@ public final class TransactionalModelExecutionStore implements ModelExecutionSto
 
     private static String batchPart(Key key, long generation, long seq) {
         return part(key) + "batch:" + generation + ":" + seq;
+    }
+
+    private static ProgressUpdate progress(Key key, State state, boolean turnReady) {
+        return new ProgressUpdate(
+                new Progress(key, state.epoch, state.nextSequence, state.outcome != null),
+                turnReady);
+    }
+
+    private void notifyProgress(ProgressUpdate update) {
+        var progress = update.progress();
+        try {
+            wakeups.publishModel(progress);
+        } catch (RuntimeException error) {
+            NotifyingSessionBackend.logFailure(progress.key().thread().session(), error);
+        }
+        if (update.turnReady()) {
+            try {
+                wakeups.publish(progress.key().thread());
+            } catch (RuntimeException error) {
+                NotifyingSessionBackend.logFailure(progress.key().thread().session(), error);
+            }
+        }
     }
 
     private void notifyChange(Key key) {

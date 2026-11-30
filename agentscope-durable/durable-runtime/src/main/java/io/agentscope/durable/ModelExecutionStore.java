@@ -36,6 +36,9 @@ public interface ModelExecutionStore extends ModelExecutions {
 
     void complete(Lease lease, Outcome outcome);
 
+    /** Persist the final output range and the outcome at the same completion boundary. */
+    void complete(Lease lease, Batch finalBatch, Outcome outcome);
+
     default Wakeups wakeups() {
         return Wakeups.none();
     }

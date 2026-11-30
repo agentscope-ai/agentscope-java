@@ -68,6 +68,7 @@ Java 是它的绑定；其他语言可使用自己的 Future/Promise、回调或
 | checkpoints | session、threadId、after、limit | CheckpointMetadata 列表；after 是 Thread checkpoint 位置，非事件游标 |
 | restore | session、threadId、position、expectedPosition、requestId | CommitReceipt |
 | fork | session、threadId、position、target（ThreadKey）、requestId | ThreadView；目标为同 namespace 的其他 Thread，继承源冻结绑定 |
+| forkSession | session、threadId、position、target（SessionKey）、requestId | SessionView；同 namespace 内的新 Session，主 Thread 继承源绑定和所选 checkpoint |
 
 创建同身份/同参数幂等，改变定义或会话 metadata 冲突；关闭后重试原创建请求不会重新打开对象。
 提交和控制共用 Session + requestId 去重范围，摘要包括目标 Thread/Turn、操作和内容；改变任一项 CONFLICT。
@@ -76,7 +77,8 @@ Session 的 submit/call/stream 是主 Thread 的快捷入口，归一为同一 T
 Session 的 getTurn/listTurns/history 也默认作用于主 Thread；指定其他 Thread 时必须先取得
 对应 Thread 句柄。协议请求始终携带显式 threadId，Session 快捷入口不会改变存储作用域。
 创建 Session/Thread 需要 Runtime 的 definition/definitionResolver；查询已有对象不需要本地 Agent。
-fork 可在已有 Session 中创建目标 Thread，不隐式创建目标 Session；跨 Session fork 须先显式创建目标会话。
+fork 可在已有 Session 中创建目标 Thread。用 forkSession 创建新目标，Session 和基线一起提交。
+响应丢失后可对同一目标重试原请求。
 列表按 namespace 授权，所有 Session 操作按身份授权，fork 分别授权源与目标；游标不代替授权。
 
 模型调用是 Run/Step 下的诊断记录，不增加调度或控制对象。`model.call.started/ended` 记录逻辑调用，
@@ -145,7 +147,7 @@ Hands sequence 均不能代替它。用户公开视图不包含私有 checkpoint
 | Session 运行状态 | session.activity_changed 记录运行、空闲、恢复耗尽或尚待应答的手动交互 ID |
 | pause / resume | turn.pause_requested、turn.paused、turn.resumed；不生成用户聊天内容 |
 | 扩展 signal | signal.accepted；等待条件满足后才可推进 |
-| restore / fork | 校验 settled、目标空闲、版本和 expectedPosition 后提交 checkpoint.restored |
+| restore / fork / forkSession | 校验 checkpoint 已结束、版本和目标条件后提交 checkpoint.restored |
 
 公开输入消息 ID 为 `input:` + hash([turnId, requestId, inputKind])，hash 使用当前 DurableJson
 规范摘要。inputKind 为 submit/steer/inject/respond，伴随 requestId 和结构化 Message；respond
@@ -222,17 +224,17 @@ closed 为 CLOSED；不携带 Turn/Run/Step，Session 事件的 threadId 为 nul
 NOT_FOUND，缺少父身份返回 INVALID。过滤用于选择记录，不扩大宿主授予的 Session 访问权限。
 Java 使用 `EventFilter`；Thread/Turn 的快捷入口委托同一公共操作，直连和 HTTP 语义一致。
 
-limit 限制扫描的原始 Session 事件数，过滤页即使为空也推进原 cursor。
-`scannedSequence` 和 `highWatermarkSequence` 分别是已扫描位置和 Session 水位的十进制字符串。
-扫描位置达到或超过建立重放时捕获的水位后，即可进入实时阶段。
-快照保留原 Session sequence/cursor，只交付匹配范围的投影；Turn 快照不包含同 Thread 的其他
-任务。Run 快照保留所属 Turn 的逻辑状态，投影只包含当前关联该 Run 的记录；它不是历史时刻
+每个 Thread 有独立序号、游标、水位和保留边界。指定 threadId 后，limit 限制该 Thread
+扫描的事件数，Turn 或 Run 的过滤页即使为空也可能推进游标。`scannedSequence` 和
+`highWatermarkSequence` 是所选流的扫描位置和水位的十进制字符串。扫描达到捕获的水位后
+即可进入实时阶段。未指定 Thread 的 Session 读取会在读侧合并各条流，使用保存各流位置的独立
+游标。续读使用同一条流的游标。Turn 快照不包含同 Thread 的其他任务。Run 快照保留所属 Turn 的逻辑状态，投影只包含当前关联该 Run 的记录；它不是历史时刻
 的完整任务快照。消息、工具、产物和交互的归属用于选择，不推断跨 Run 的隐式归属。
 
 使用 `new EventProjection(sessionKey, filter)` 消费过滤流，重同步使用同一 filter。
 Session 全流继续检查连续序号；过滤流允许稀疏序号，完整性由服务端 cursor 契约保障，不能根据
-序号间隔猜测丢事件。更换 filter 后仍从同一 cursor 读取意味着只获取后续事件；需要补齐此前
-被排除的记录时显式重新加载该范围快照。
+序号间隔猜测丢事件。同一 Thread 内更换过滤条件可以复用游标。切换事件流或补齐曾被过滤的
+记录时，重新加载相应范围的快照。
 
 SSE 查询接受 namespace/sessionId、cursor 及可选 threadId/turnId/runId，拒绝重复和未知参数。
 Last-Event-ID 优先于查询 cursor；身份和初始游标在发送 HTTP 200 前校验。`durable` 帧携带
@@ -248,7 +250,7 @@ fork 在目标 Session 时间线记录目标 Thread 的恢复；继承的原生�
 
 ## 5. 交付保证
 
-公共 `message.delta` 和 `message.completed` 事件持久化且可重放。消费者使用 Session 游标
+公共 `message.delta` 和 `message.completed` 事件持久化且可重放。消费者使用同一事件流的游标
 恢复读取，必要时获取一致性快照，不需要从私有原生日志重建状态。控制回执确认已受理，
 应用事件或最终 Turn 状态确认后续处理。用户输入不会获得系统权限，公共事件不包含私有推理。
 
@@ -327,11 +329,12 @@ Run/Step 来源和固定请求摘要在整个流程中保持不变。跨 Session
 | tool.delegation.cancel_requested | 父作用域；executionId、callId、可空 child。只确认取消意图，不宣称子任务已停止 |
 | turn.delegated | 子 Thread/Turn，Run/Step 为空；载荷为父引用，不把父 Run 错当成子 Run |
 
-正常结束后，子结果仍通过 Executor 的查询/结果交接进入父流程，与父 checkpoint 一起标记应用。
-查询可以按子 Turn 的 parent 或父工具的 child 重建关联，不依赖进程内对象或平台数据库。
+子 Thread 在提交终态时同时保存待投递结果。父 Thread 按 executionId 幂等写入收件箱，提交后才
+确认子 Thread 的记录。两次提交之间崩溃时可以重投。RocketMQ 通知路由到父 Thread；
+通知丢失或进程重启时通过持久索引补偿。本地无 MQ 模式复用同一套记录。父流程应用结果时，
+仍与父 checkpoint 一起提交。
 
 `DelegationTarget.detached=true` 表示受理独立运行的 Job。目标必须是父执行 ID 派生的专用
 子 Thread。父执行 ID 同时是 `jobId`。Backend 的 `job` 和 `awaitJob` 是特权操作，Job 查询
 限定在发起 Thread，等待登记绑定到已派发的 `await_job` 执行与冻结参数。
-首次登记时使用存储时钟计算等待期限。子 Turn 终态与等待结果快照及发起 Thread 的待办一起
-提交。超时只结束等待。已受理 Job 的生命周期由子 Turn 管理。
+首次登记时使用存储时钟计算等待期限。结果交付在发起 Thread 的事务中更新等待结果和调度记录。超时只结束等待。已受理 Job 的生命周期由子 Turn 管理。

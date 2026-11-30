@@ -17,7 +17,10 @@ package io.agentscope.durable;
 
 import io.agentscope.durable.DurableTypes.LiveEvent;
 import io.agentscope.durable.DurableTypes.PublicEvent;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /** Suppresses recent previews overtaken by committed messages, tool arguments, or outcomes. */
@@ -26,9 +29,14 @@ final class LivePreviewState {
     private static final Set<String> TERMINAL_TOOLS =
             Set.of("SUCCEEDED", "FAILED", "CANCELLED", "DENIED");
     private final Set<String> completed = new LinkedHashSet<>();
+    private final Map<List<String>, Preview> previews = new LinkedHashMap<>();
+
+    private record Preview(long epoch, long sequence) {}
 
     void committed(PublicEvent event) {
         switch (event.type()) {
+            case "turn.succeeded", "turn.failed", "turn.cancelled" ->
+                    remember("turn:" + event.turnId());
             case "message.completed" ->
                     remember("message:" + event.data().path("messageId").asText());
             case "tool.call.updated" -> {
@@ -49,25 +57,45 @@ final class LivePreviewState {
 
     boolean accepts(LiveEvent event) {
         var data = event.data();
-        return switch (event.type()) {
-            case "message.started", "message.delta" ->
-                    !completed.contains("message:" + data.path("messageId").asText());
-            case "tool.arguments.delta" ->
-                    !completed.contains("message:" + data.path("messageId").asText())
-                            && (!data.hasNonNull("toolCallId")
-                                    || !completed.contains(
-                                            "arguments:"
-                                                    + EventProjection.toolId(
-                                                            event.threadId(),
-                                                            event.turnId(),
-                                                            data.path("toolCallId").asText())));
-            case "tool.output.delta" ->
-                    !completed.contains(
-                            "output:"
-                                    + EventProjection.toolId(
-                                            event.threadId(), event.turnId(), data));
-            default -> false;
-        };
+        if (completed.contains("turn:" + event.turnId())) return false;
+        boolean visible =
+                switch (event.type()) {
+                    case "message.started", "message.delta" ->
+                            !completed.contains("message:" + data.path("messageId").asText());
+                    case "tool.arguments.delta" ->
+                            !completed.contains("message:" + data.path("messageId").asText())
+                                    && (!data.hasNonNull("toolCallId")
+                                            || !completed.contains(
+                                                    "arguments:"
+                                                            + EventProjection.toolId(
+                                                                    event.threadId(),
+                                                                    event.turnId(),
+                                                                    data.path("toolCallId")
+                                                                            .asText())));
+                    case "tool.output.delta" ->
+                            !completed.contains(
+                                    "output:"
+                                            + EventProjection.toolId(
+                                                    event.threadId(), event.turnId(), data));
+                    default -> false;
+                };
+        if (!visible || !data.has("ownerEpoch") || !data.has("previewSequence")) return visible;
+        var key = List.of(event.threadId(), event.turnId());
+        var current =
+                new Preview(
+                        data.path("ownerEpoch").asLong(), data.path("previewSequence").asLong());
+        var previous = previews.get(key);
+        if (previous != null
+                && (current.epoch() < previous.epoch()
+                        || current.epoch() == previous.epoch()
+                                && current.sequence() <= previous.sequence())) return false;
+        previews.put(key, current);
+        if (previews.size() > MAX_COMPLETIONS) {
+            var oldest = previews.keySet().iterator();
+            oldest.next();
+            oldest.remove();
+        }
+        return true;
     }
 
     private void remember(String completion) {

@@ -69,7 +69,7 @@ public final class EventProjection {
         DurableProtocol.validate("event", event);
         if (sessionLifecycle(event.type()))
             requireSession(DurableJson.convert(event.data(), SessionView.class).key());
-        if (event.type().startsWith("thread.")) {
+        if (threadLifecycle(event.type())) {
             var key = DurableJson.convert(event.data(), ThreadView.class).definition().key();
             requireSession(key.session());
             if (!key.threadId().equals(event.threadId()))
@@ -91,7 +91,7 @@ public final class EventProjection {
                         event.eventId(), event.type(), event.data(), event.runId(), event.stepId()),
                 event.threadId(),
                 event.turnId(),
-                event.sequence(),
+                SessionEventCursor.projectionSequence(event),
                 event.occurredAt());
         if ("turn.converted".equals(event.type())
                 && Objects.equals(filter.turnId(), event.turnId())) {
@@ -115,6 +115,10 @@ public final class EventProjection {
         if (!session.equals(key))
             throw new DurableException(
                     DurableException.Code.INVALID, "Projection belongs to another session");
+    }
+
+    private static boolean threadLifecycle(String type) {
+        return "thread.created".equals(type) || "thread.closed".equals(type);
     }
 
     private static boolean sessionLifecycle(String type) {
@@ -172,7 +176,7 @@ public final class EventProjection {
             projection.set("session", d.deepCopy());
             return;
         }
-        if (event.type().startsWith("thread.")) {
+        if (threadLifecycle(event.type())) {
             projection.withObject("/threads").set(threadId, d.deepCopy());
             return;
         }

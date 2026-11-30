@@ -126,7 +126,9 @@ class BackendAssemblyTest {
             backend.close();
             backend.close();
             assertThrows(IllegalStateException.class, () -> backend.snapshot(session));
-            assertEquals(receipt, other.admission(session, "request").orElseThrow());
+            assertEquals(
+                    receipt,
+                    other.admission(new ThreadKey(session, "main"), "request").orElseThrow());
             backend = open();
             assertEquals(
                     receipt,

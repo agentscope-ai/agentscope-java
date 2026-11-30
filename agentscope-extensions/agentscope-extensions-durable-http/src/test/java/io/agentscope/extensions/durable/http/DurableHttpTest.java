@@ -19,6 +19,7 @@ package io.agentscope.extensions.durable.http;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -583,6 +584,49 @@ class DurableHttpTest {
     }
 
     @Test
+    void disconnectingTheObserverKeepsTheTurnRunningAndReplaysAfterItsCursor() throws Exception {
+        var thread = new ThreadKey(key, "main");
+        var first = remote.submit(thread, "observed", DurableJson.value("first"));
+        var lease = remote.claim(thread, "brain", Duration.ofSeconds(15)).orElseThrow();
+        remote.prepareRun(lease, "call");
+        var http = HttpClient.newHttpClient();
+        URI events = base.resolve("/events?namespace=tenant&sessionId=session");
+        var stream =
+                http.send(
+                        HttpRequest.newBuilder(events).GET().build(),
+                        HttpResponse.BodyHandlers.ofInputStream());
+        assertEquals(200, stream.statusCode());
+        String cursor;
+        try (var reader =
+                new BufferedReader(new InputStreamReader(stream.body(), StandardCharsets.UTF_8))) {
+            String line;
+            do {
+                line = reader.readLine();
+                assertNotNull(line);
+            } while (!line.startsWith("id: "));
+            cursor = line.substring("id: ".length());
+            while (!"".equals(line)) {
+                line = reader.readLine();
+                assertNotNull(line);
+            }
+        }
+
+        assertEquals(TurnStatus.RUNNING, remote.turn(thread, first.turnId()).status());
+        var next = remote.submit(thread, "after-disconnect", DurableJson.value("next"));
+        var reconnected =
+                http.send(
+                        HttpRequest.newBuilder(events)
+                                .header("Last-Event-ID", cursor)
+                                .GET()
+                                .build(),
+                        HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, reconnected.statusCode());
+        assertTrue(reconnected.body().contains(next.turnId()));
+        assertFalse(reconnected.body().contains("id: " + cursor + "\n"));
+        assertEquals(TurnStatus.RUNNING, remote.turn(thread, first.turnId()).status());
+    }
+
+    @Test
     void sseFiltersRunScopeAndAdvancesPastUnrelatedEvents() throws Exception {
         var thread = new ThreadKey(key, "main");
         var first = remote.submit(thread, "first", DurableJson.value("first"));
@@ -591,12 +635,12 @@ class DurableHttpTest {
         var second = remote.submit(thread, "second", DurableJson.value("second"));
         remote.cancel(thread, second.turnId(), "cancel-second");
         String runCursor =
-                remote.events(key, null, 100).events().stream()
+                remote.events(thread, null, 100).events().stream()
                         .filter(e -> run.runId().equals(e.runId()))
                         .findFirst()
                         .orElseThrow()
                         .cursor();
-        String cursor = remote.snapshot(key).cursor();
+        String cursor = remote.snapshot(thread).cursor();
         String scope =
                 "/events?namespace=tenant&sessionId=session&threadId=main&turnId="
                         + first.turnId()
@@ -648,7 +692,7 @@ class DurableHttpTest {
                                 .build(),
                         HttpResponse.BodyHandlers.ofString());
         assertEquals(404, wrongParent.statusCode());
-        remote.pruneEvents(key, cursor);
+        remote.pruneEvents(thread, cursor);
         var expired =
                 http.send(
                         HttpRequest.newBuilder(base.resolve(scope))

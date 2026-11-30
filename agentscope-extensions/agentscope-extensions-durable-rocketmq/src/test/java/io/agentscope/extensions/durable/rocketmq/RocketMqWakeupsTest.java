@@ -31,6 +31,9 @@ import static org.mockito.Mockito.when;
 
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableTypes.SessionKey;
+import io.agentscope.durable.DurableTypes.ThreadKey;
+import io.agentscope.durable.ModelExecutions.Key;
+import io.agentscope.durable.ModelExecutions.Progress;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -70,6 +73,45 @@ class RocketMqWakeupsTest {
                 DurableJson.convert(
                         DurableJson.parse(new String(value, StandardCharsets.UTF_8)),
                         SessionKey.class));
+    }
+
+    @Test
+    void modelWatermarkUsesItsOwnTaggedDeliveryAndPreservesGeneration() throws Exception {
+        var producer = mock(Producer.class);
+        var consumer = mock(SimpleConsumer.class);
+        var session = new SessionKey("tenant", "session");
+        var key = new Key(new ThreadKey(session, "main"), "turn", "call");
+        var progress = new Progress(key, 3, 19, true);
+        var deliveries = new LinkedBlockingQueue<Progress>();
+        var incoming = new LinkedBlockingQueue<MessageView>();
+        when(consumer.receive(anyInt(), any(Duration.class)))
+                .thenAnswer(
+                        call -> {
+                            var next = incoming.poll(100, TimeUnit.MILLISECONDS);
+                            return next == null ? List.of() : List.of(next);
+                        });
+        try (var wakeups =
+                        new RocketMqWakeups(
+                                ClientServiceProvider.loadService(),
+                                producer,
+                                consumer,
+                                "durable",
+                                error -> {});
+                var subscription = wakeups.subscribeModels(deliveries::add)) {
+            wakeups.publishModel(progress);
+            var argument = ArgumentCaptor.forClass(Message.class);
+            verify(producer).send(argument.capture());
+            var sent = argument.getValue();
+            assertEquals(RocketMqWakeups.MODEL_PROGRESS, sent.getTag().orElseThrow());
+            var view = mock(MessageView.class);
+            when(view.getBody()).thenReturn(sent.getBody());
+            when(view.getTag()).thenReturn(sent.getTag());
+            incoming.add(view);
+            assertEquals(progress, deliveries.poll(3, TimeUnit.SECONDS));
+        }
+        assertTrue(progress.follows(new Progress(key, 3, 19, false)));
+        assertTrue(!progress.follows(new Progress(key, 3, 19, true)));
+        assertTrue(!progress.follows(new Progress(key, 4, 0, false)));
     }
 
     @Test

@@ -67,7 +67,7 @@ public final class RecordObjectStore implements ObjectStore {
     public byte[] read(Reference reference) {
         if (!id().equals(reference.store()))
             throw new DurableException(DurableException.Code.INVALID, "Object store differs");
-        return records.transaction(
+        return records.snapshot(
                 "object:" + reference.key(),
                 tx -> {
                     var existing = tx.get("");

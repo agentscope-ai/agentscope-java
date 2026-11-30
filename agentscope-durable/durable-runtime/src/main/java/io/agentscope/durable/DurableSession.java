@@ -122,8 +122,13 @@ public final class DurableSession {
 
     /** Pages committed events newest first, strictly before the supplied Session cursor. */
     public EventPage listEventsBefore(String cursor, int limit) {
+        return listEventsBefore(EventFilter.all(), cursor, limit);
+    }
+
+    public EventPage listEventsBefore(EventFilter filter, String cursor, int limit) {
         return DurableJson.convert(
-                call("eventsBefore", "cursor", cursor, "limit", limit), EventPage.class);
+                call("eventsBefore", "filter", filter, "cursor", cursor, "limit", limit),
+                EventPage.class);
     }
 
     /** @deprecated Use {@link #listEvents(String, int)}. */

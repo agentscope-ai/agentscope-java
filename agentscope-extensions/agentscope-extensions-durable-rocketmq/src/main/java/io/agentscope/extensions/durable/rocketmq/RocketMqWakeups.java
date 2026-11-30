@@ -19,6 +19,7 @@ package io.agentscope.extensions.durable.rocketmq;
 import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableTypes.SessionKey;
+import io.agentscope.durable.ModelExecutions.Progress;
 import io.agentscope.durable.Wakeups;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -34,15 +35,19 @@ import org.apache.rocketmq.client.apis.producer.Producer;
 
 /** RocketMQ 5 gRPC transport. Host owns topic/ACL/provisioning and the supplied SDK clients. */
 public final class RocketMqWakeups implements Wakeups, AutoCloseable {
+    static final String MODEL_PROGRESS = "model-progress";
     private final ClientServiceProvider provider;
     private final Producer producer;
     private final SimpleConsumer consumer;
     private final String topic;
     private final Consumer<Throwable> errors;
 
-    private record Listener(Consumer<SessionKey> callback) {}
+    private record Listener<T>(Consumer<T> callback) {}
 
-    private final CopyOnWriteArrayList<Listener> listeners = new CopyOnWriteArrayList<>();
+    private final CopyOnWriteArrayList<Listener<SessionKey>> listeners =
+            new CopyOnWriteArrayList<>();
+    private final CopyOnWriteArrayList<Listener<Progress>> modelListeners =
+            new CopyOnWriteArrayList<>();
     private final Object lifecycle = new Object();
     private volatile boolean closed;
     private ExecutorService worker;
@@ -62,17 +67,27 @@ public final class RocketMqWakeups implements Wakeups, AutoCloseable {
 
     @Override
     public void publish(SessionKey session) {
+        send(session, session, null);
+    }
+
+    @Override
+    public void publishModel(Progress progress) {
+        send(progress.key().thread().session(), progress, MODEL_PROGRESS);
+    }
+
+    private void send(SessionKey session, Object payload, String tag) {
         if (closed) throw new IllegalStateException("Wakeups closed");
         try {
-            producer.send(
+            var message =
                     provider.newMessageBuilder()
                             .setTopic(topic)
                             .setKeys(session.storageKey())
                             .setBody(
-                                    DurableJson.value(session)
+                                    DurableJson.value(payload)
                                             .toString()
-                                            .getBytes(StandardCharsets.UTF_8))
-                            .build());
+                                            .getBytes(StandardCharsets.UTF_8));
+            if (tag != null) message.setTag(tag);
+            producer.send(message.build());
         } catch (Exception error) {
             throw new DurableException(
                     DurableException.Code.UNAVAILABLE, "RocketMQ wakeup unconfirmed", error);
@@ -80,11 +95,26 @@ public final class RocketMqWakeups implements Wakeups, AutoCloseable {
     }
 
     @Override
+    public boolean hasModelProgress() {
+        return true;
+    }
+
+    @Override
     public AutoCloseable subscribe(Consumer<SessionKey> listener) {
-        var registered = new Listener(Objects.requireNonNull(listener));
+        return subscribe(listeners, listener);
+    }
+
+    @Override
+    public AutoCloseable subscribeModels(Consumer<Progress> listener) {
+        return subscribe(modelListeners, listener);
+    }
+
+    private <T> AutoCloseable subscribe(
+            CopyOnWriteArrayList<Listener<T>> targets, Consumer<T> listener) {
+        var registered = new Listener<>(Objects.requireNonNull(listener));
         synchronized (lifecycle) {
             if (closed) throw new IllegalStateException("Wakeups closed");
-            listeners.add(registered);
+            targets.add(registered);
             if (worker == null) {
                 worker =
                         Executors.newSingleThreadExecutor(
@@ -97,41 +127,36 @@ public final class RocketMqWakeups implements Wakeups, AutoCloseable {
             }
             lifecycle.notifyAll();
         }
-        return () -> listeners.removeIf(current -> current == registered);
+        return () -> targets.removeIf(current -> current == registered);
     }
 
     private void consume() {
         try {
             while (!closed) {
                 synchronized (lifecycle) {
-                    while (!closed && listeners.isEmpty()) lifecycle.wait();
+                    while (!closed && listeners.isEmpty() && modelListeners.isEmpty())
+                        lifecycle.wait();
                 }
                 if (closed) return;
                 try {
                     for (var message : consumer.receive(16, Duration.ofSeconds(30))) {
                         if (closed) return;
-                        var targets = List.copyOf(listeners);
-                        if (targets.isEmpty()) continue;
                         try {
                             var body = message.getBody().asReadOnlyBuffer();
                             if (body.remaining() > 4096)
                                 throw new IllegalArgumentException("Oversized wakeup");
                             byte[] bytes = new byte[body.remaining()];
                             body.get(bytes);
-                            var key =
-                                    DurableJson.convert(
-                                            DurableJson.parse(
-                                                    new String(bytes, StandardCharsets.UTF_8)),
-                                            SessionKey.class);
-                            boolean accepted = true;
-                            for (var target : targets) {
-                                try {
-                                    target.callback().accept(key);
-                                } catch (RuntimeException error) {
-                                    accepted = false;
-                                    report(error);
-                                }
-                            }
+                            var payload =
+                                    DurableJson.parse(new String(bytes, StandardCharsets.UTF_8));
+                            boolean accepted =
+                                    message.getTag().filter(MODEL_PROGRESS::equals).isPresent()
+                                            ? deliver(
+                                                    modelListeners,
+                                                    DurableJson.convert(payload, Progress.class))
+                                            : deliver(
+                                                    listeners,
+                                                    DurableJson.convert(payload, SessionKey.class));
                             if (accepted) consumer.ack(message);
                         } catch (Exception error) {
                             if (!closed) report(error);
@@ -145,6 +170,19 @@ public final class RocketMqWakeups implements Wakeups, AutoCloseable {
         } catch (InterruptedException stop) {
             Thread.currentThread().interrupt();
         }
+    }
+
+    private <T> boolean deliver(List<Listener<T>> listeners, T payload) {
+        boolean accepted = true;
+        for (var target : listeners) {
+            try {
+                target.callback().accept(payload);
+            } catch (RuntimeException error) {
+                accepted = false;
+                report(error);
+            }
+        }
+        return accepted;
     }
 
     private void report(Throwable error) {
@@ -166,6 +204,7 @@ public final class RocketMqWakeups implements Wakeups, AutoCloseable {
             if (closed) return;
             closed = true;
             listeners.clear();
+            modelListeners.clear();
             lifecycle.notifyAll();
             if (worker != null) worker.shutdownNow();
         }

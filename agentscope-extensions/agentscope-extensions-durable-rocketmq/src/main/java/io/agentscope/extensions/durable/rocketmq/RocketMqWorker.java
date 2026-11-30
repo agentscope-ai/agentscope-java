@@ -58,7 +58,7 @@ public final class RocketMqWorker implements AutoCloseable {
 
     private RocketMqWorker(Builder builder) {
         name = builder.name;
-        var topology = RocketMqExecutionTopology.route(builder.namespace, name);
+        var topology = RocketMqTopology.route(builder.namespace, name);
         updatesTopic = topology.updates();
         authorizer = builder.authorizer;
         interval = builder.publicationRepairInterval;
@@ -216,18 +216,21 @@ public final class RocketMqWorker implements AutoCloseable {
     }
 
     private void publishPending(String key) {
-        for (int i = 0; i < 100; i++) {
-            var pending = store.pendingEvent(key);
-            if (pending.isEmpty()) return;
-            var event = pending.get();
-            loop.send(
-                    updatesTopic,
-                    RocketMqLiteRouting.execution(event.request()),
-                    event.eventId(),
-                    event);
-            store.published(event);
+        var pending = store.pendingEvents(key, 100);
+        int confirmed = 0;
+        try {
+            for (var event : pending) {
+                loop.send(
+                        updatesTopic,
+                        RocketMqLiteRouting.execution(event.request()),
+                        event.eventId(),
+                        event);
+                confirmed++;
+            }
+        } finally {
+            if (confirmed > 0) store.published(pending.subList(0, confirmed));
         }
-        loop.wake(key, () -> publishPending(key));
+        if (pending.size() == 100) loop.wake(key, () -> publishPending(key));
     }
 
     public WorkerRuntime.Status status() {
@@ -279,7 +282,7 @@ public final class RocketMqWorker implements AutoCloseable {
 
     public static final class Builder {
         private String name;
-        private String namespace = RocketMqExecutionTopology.DEFAULT_NAMESPACE;
+        private String namespace = RocketMqTopology.DEFAULT_NAMESPACE;
         private Function<ExecutionRequest, Executor> resolver;
         private RecordStore records;
         private ObjectStore objects;
@@ -420,14 +423,14 @@ public final class RocketMqWorker implements AutoCloseable {
         }
 
         public Builder parallelism(int value) {
-            if (value < 1) throw new IllegalArgumentException("Parallelism must be positive");
+            if (value < 0) throw new IllegalArgumentException("Parallelism cannot be negative");
             parallelism = value;
             return this;
         }
 
         public Builder recoveryParallelism(int value) {
-            if (value < 1)
-                throw new IllegalArgumentException("Positive recovery capacity required");
+            if (value < 0)
+                throw new IllegalArgumentException("Recovery capacity cannot be negative");
             recoveryParallelism = value;
             return this;
         }

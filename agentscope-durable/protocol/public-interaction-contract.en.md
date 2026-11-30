@@ -73,6 +73,7 @@ entries can appear on subsequent pages.
 | checkpoints | session, threadId, after, limit | CheckpointMetadata list; after is a Thread checkpoint position, not event cursor |
 | restore | session, threadId, position, expectedPosition, requestId | CommitReceipt |
 | fork | session, threadId, position, target (ThreadKey), requestId | ThreadView; another Thread in the same namespace, inheriting the source binding |
+| forkSession | session, threadId, position, target (SessionKey), requestId | SessionView; a new Session in the same namespace whose main Thread inherits the source binding and selected checkpoint |
 
 Creation with identical identity/parameters is idempotent; changed definitions or Session metadata conflict.
 Retrying creation after closure does not reopen the object. Admission and controls share Session + requestId
@@ -84,7 +85,8 @@ specific Thread handle before addressing any other Thread. Protocol requests alw
 explicit threadId; Session conveniences do not change the storage scope.
 Session/Thread creation needs registered definition/definitionResolver; existing lookup needs no local Agent.
 Fork can create a target Thread in an existing Session, but never implicitly creates a Session;
-create the target Session explicitly before a cross-Session fork.
+use `forkSession` for a new destination. It commits the Session and its baseline together.
+The original request can be retried against that destination after a lost response.
 Authorize namespace listings and every Session operation; fork
 checks source and target separately. Cursors do not replace authorization.
 
@@ -132,7 +134,7 @@ User responses cannot overwrite automatic Worker results. Clients do not assembl
 signal keys: Control.requestId is signalId; Interaction.id is the response target;
 Interaction.requestId identifies the native request.
 
-Receipt status=accepted acknowledges admission, with the Session cursor after that transaction.
+Receipt status=accepted acknowledges admission, with the owning Thread cursor after that transaction.
 The public `editQueuedInput` and `convertQueuedToSteer` operations return `messageId` and
 `inputRevision`. Conversion also returns `sourceTurnId` alongside the target `turnId`.
 Model reply controls in the reserved `x.model:` namespace return status=ignored for superseded generations, sealed calls, and completed or cancelling Turns. Consumers acknowledge these deliveries. Model generation begin commands receive a transactionally assigned epoch, and collectors seal the current epoch atomically before dispatching tools.
@@ -165,7 +167,7 @@ sequences are separate. Public views never expose native checkpoints or reasonin
 | Session activity | session.activity_changed records running, idle, exhausted recovery, or the outstanding manual interaction IDs |
 | pause / resume | turn.pause_requested, turn.paused, turn.resumed; no user chat message |
 | extension signal | signal.accepted; execution advances only after its waiting condition is satisfied |
-| restore / fork | checkpoint.restored after settled/idle/version/expectedPosition validation |
+| restore / fork / forkSession | checkpoint.restored after settled/version validation and target checks |
 
 Public input message ID is `input:` + hash([turnId, requestId, inputKind]) using the current
 DurableJson canonical digest. inputKind is submit/steer/inject/respond and requires requestId
@@ -255,20 +257,21 @@ return NOT_FOUND and missing parent identities return INVALID. Selection does no
 Session authorization. Java uses EventFilter; Thread/Turn shortcuts delegate to the same public
 operation, with identical local and HTTP behavior.
 
-limit bounds scanned Session events, not matching events. Even an empty selection advances the
-original cursor. `scannedSequence` and `highWatermarkSequence` are decimal strings for the
-scanned position and the Session watermark. Replay reaches a captured watermark when the
-scanned sequence reaches or passes it, including on pages empty after filtering.
-Snapshots retain Session sequence/cursor
-and select the matching projection. Turn snapshots exclude sibling Turns. Run snapshots retain their
+Each Thread has an independent sequence, cursor, watermark and retention boundary. With a threadId,
+limit bounds scanned events on that Thread. An empty Turn or Run selection can still advance that
+Thread's cursor. `scannedSequence` and `highWatermarkSequence` are decimal strings in the selected
+stream. Replay reaches a captured watermark when its scanned sequence reaches or passes it.
+The unfiltered Session view merges the streams at read time and encodes their offsets in a separate
+cursor. Resume with a cursor from the same stream.
+Turn snapshots exclude sibling Turns. Run snapshots retain their
 Turn's logical state and projection records currently associated with that Run; they are not complete
 historical task snapshots. Select messages, tools, artifacts and interactions by explicit associations
 rather than inferring cross-Run ownership.
 
 Use `new EventProjection(sessionKey, filter)` and the same filter for resynchronization. Whole-Session
 streams still require consecutive sequences; filtered streams are sparse and rely on server cursors
-for completeness. Sequence gaps alone cannot prove loss. Changing a filter while retaining a cursor
-selects subsequent events only; explicitly fetch the new scope's snapshot to backfill excluded history.
+for completeness. Sequence gaps alone cannot prove loss. A filter within the same Thread can reuse its
+cursor. Fetch a snapshot when changing streams or backfilling records previously excluded by the filter.
 
 SSE accepts namespace/sessionId, cursor and optional threadId/turnId/runId. Reject duplicate and
 unknown parameters. Last-Event-ID takes precedence; validate ownership and the initial cursor before
@@ -285,7 +288,7 @@ inherited native history is private recovery state, never fabricated past public
 ## 5. Delivery guarantees
 
 Public `message.delta` and `message.completed` events are persisted and replayable.
-Consumers resume with the Session cursor and a consistent snapshot when necessary;
+Consumers resume with a cursor and snapshot from the same stream when necessary;
 they do not reconstruct state from private native logs. A control receipt confirms
 admission, while application events or the resulting Turn state confirm processing.
 User input does not acquire system privileges, and public events exclude private reasoning.
@@ -375,14 +378,16 @@ queues and dependency cycles formed by unfinished delegations.
 | tool.delegation.cancel_requested | Parent scope; executionId, callId, nullable child. Acknowledges intent, not proof that the child stopped |
 | turn.delegated | Child Thread/Turn with null Run/Step; payload is the parent reference, never the parent's Run misattributed to the child |
 
-The actual child result still enters the parent through Executor query/result handoff and commits its
-application with the parent's checkpoint. Queries reconstruct the relationship from a child's parent or a
-parent tool's child, without process-local handles or platform databases.
+A child terminal transaction also records the result in a durable outbox. The parent applies delivery
+to its persistent inbox once per execution ID. The outbox is acknowledged after the inbox commits;
+a crash in between can replay the same message safely. RocketMQ carries a parent Thread notification.
+Repair discovers pending outbox records after lost hints or restarts. The embedded runtime uses the
+same records without MQ. The parent still commits the result's application with its checkpoint.
 
 `DelegationTarget.detached=true` admits a detached Job on the dedicated child Thread derived
 from the parent execution ID. That execution ID also identifies the Job. The privileged
 Backend operations `job` and `awaitJob` scope reads to the originating Thread. A wait is tied
 to an admitted `await_job` execution and its frozen arguments.
-The storage clock fixes the deadline on the first registration. The child's terminal
-transaction records the wait outcome and the originating Thread's scheduling work together.
+The storage clock fixes the deadline on the first registration. Parent-side delivery records the wait
+outcome and the originating Thread's scheduling work together.
 Timeout ends the wait. The child Turn owns the lifecycle of an admitted Job.

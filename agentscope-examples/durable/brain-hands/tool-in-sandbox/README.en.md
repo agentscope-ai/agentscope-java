@@ -33,17 +33,19 @@ Requirements: Java 17+, Maven, POSIX `sh`, Python 3, and an already running Rock
 Broker ACLs and authentication for your deployment; this is not a production credential configuration.
 
 Both applications default to `mq-namespace=durable-sandbox`, separate from the echo tool scenario.
-Provision these LITE parents using the [Durable LiteTopic setup](../../../../docs/dev/en/docs/harness/durable.md):
+Set `durable.brain-hands-tool-in-sandbox.receive-wait` to tune Brain's dispatch long poll
+for the Proxy. The default is `1s`.
+Provision the NORMAL Turn dispatch Topic and five LITE parent Topics using the [Durable LiteTopic setup](../../../../docs/dev/en/docs/harness/durable.md):
 
-- `durable-sandbox-turn-dispatch`
+- `durable-sandbox-turn-ready` (NORMAL)
 - `durable-sandbox-turn-signal`
 - `durable-sandbox-turn-owner`
 - `durable-sandbox-hands-commands`
 - `durable-sandbox-hands-controls`
 - `durable-sandbox-hands-updates`
 
-Configure a Shared consumer group per parent with explicit subscriptions for the owner group and
-wildcard delivery for the other groups. Grant producer and consumer access. Both
+Configure a consumer group per Topic. The LITE owner group uses explicit subscriptions
+and the other LITE groups use wildcard delivery. Grant producer and consumer access. Both
 applications must use the same MQ namespace, business namespace and session ID. Do not mix
 independent Brain databases in one consumer group.
 

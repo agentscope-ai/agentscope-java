@@ -77,6 +77,11 @@ public class AnthropicChatModel extends ChatModelBase {
     private final List<AnthropicServerTool> serverTools;
 
     @Override
+    public boolean observesProviderAttempts() {
+        return true;
+    }
+
+    @Override
     public boolean supportsToolChoiceSpecific() {
         return true;
     }

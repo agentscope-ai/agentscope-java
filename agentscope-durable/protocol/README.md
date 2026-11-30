@@ -68,7 +68,8 @@ Brain loop. Closing a Runtime, subscription, or Future does not cancel durable w
 
 Public handlers must not expose Backend claim/commit operations, private Frames,
 native checkpoints, or result-write APIs. Hosts authorize namespace and Session
-access; fork requires authorization for both source and target. A cursor or
+access; fork operations authorize both source and target. For `forkSession` the
+target requires Session creation authorization. A cursor or
 execution identity is not an access credential.
 
 ## Resource and execution model
@@ -222,6 +223,7 @@ common envelope; consult `userRequest` and the operation-specific definitions in
 | `checkpoints` | `session, threadId, after, limit`; lists checkpoint metadata |
 | `restore` | `session, threadId, position, expectedPosition, requestId`; returns CommitReceipt |
 | `fork` | `session, threadId, position, target, requestId`; returns the target ThreadView |
+| `forkSession` | `session, threadId, position, target (SessionKey), requestId`; atomically creates the destination and returns its SessionView |
 
 Public list limits are 1–1000. Cursors bind their query scope; pagination is not a
 cross-page snapshot. Public requests always identify the target Thread explicitly.
@@ -237,7 +239,9 @@ for state preconditions and race semantics.
 
 Restore and fork require valid, settled checkpoints and compatible bindings.
 Fork inherits the source binding and stays within the same namespace. A
-cross-Session fork requires the target Session to exist first.
+cross-Session `fork` requires an existing target Session. Use `forkSession` for
+a fresh destination in the same namespace. Retrying the original request preserves
+the installed baseline and admission history.
 
 ## Backend operations
 
@@ -250,10 +254,11 @@ private state and execution authority and must not be exposed as public user RPC
 | `create / session / closeSession` | Create, read, and close Session resources |
 | `createThread / thread / threads / closeThread` | Manage Thread resources |
 | `sessions / listSessions` | Internal storage-key discovery / namespace-scoped public listing |
-| `submit / admission` | Admit work and query the original Session-scoped receipt |
+| `submit / admission` | Admit work and query the original Thread-scoped receipt |
 | `turn / turns / history / interactions / control / withdraw / cancel / signal` | Task reads and transactional controls |
 | `ready` | Select runnable work for supported Harness/version bindings |
 | `claim / renew / release` | Manage fenced Thread ownership; durations and delays are milliseconds |
+| `pendingInputs` | Reads lease controls and unapplied user input signals in one snapshot |
 | `prepareRun / run / runs / step / steps` | Prepare native invocations and read invocation history |
 | `modelCall / modelCalls` | Read model-call provenance and usage |
 | `frame / journal` | Read private recovery state under a lease |
@@ -336,9 +341,11 @@ Reserved events have schema-constrained payloads. Application events use
 facts. Model-call diagnostics retain observed request identities and usage;
 missing usage stays unknown, and the records do not expose raw prompts or private reasoning.
 
-Snapshots contain Session information, Turns, projection, sequence, and cursor.
-The sequence is a string, including `"0"`. A projection resets from the snapshot,
-ignores already applied sequences, and resynchronizes when replay continuity is lost.
+Snapshots contain the selected resource projection, Turns, sequence, and cursor.
+With a Thread scope, these positions belong to that Thread and its retention boundary.
+Filtering by Turn or Run preserves positions in the owning Thread. The Session-wide
+read view merges the Thread streams and uses its own cursor. The sequence is a string,
+including `"0"`. Resynchronize with a snapshot of the same stream when its cursor expires.
 
 Messages are keyed by `messageId`. Newer attempt/revision replaces older partial
 presentation; completion replaces accumulated deltas, and late deltas cannot
@@ -355,8 +362,8 @@ application position. `UNKNOWN` progress never implies terminal success.
 
 ### SSE observation
 
-The event handler accepts GET parameters `namespace`, `sessionId`, and `cursor`
-on the host-configured route. `Last-Event-ID` takes precedence over the query
+The event handler accepts GET parameters `namespace`, `sessionId` and `cursor`
+on the host-configured route, with optional `threadId`, `turnId` and `runId` scope. `Last-Event-ID` takes precedence over the query
 cursor. Each committed event uses its opaque cursor as the SSE `id` and
 `durable` as the event name.
 

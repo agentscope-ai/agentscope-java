@@ -17,6 +17,7 @@ package io.agentscope.durable;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import io.agentscope.durable.DurableTypes.ThreadKey;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
@@ -27,6 +28,10 @@ public interface ModelExecutions {
             Objects.requireNonNull(thread, "thread");
             DurableJson.text(turnId, "turnId");
             DurableJson.text(callId, "callId");
+        }
+
+        public String storageKey() {
+            return "model:" + DurableJson.hash(this);
         }
 
         public String wakeKey() {
@@ -64,7 +69,8 @@ public interface ModelExecutions {
         }
     }
 
-    record View(Status status, long generation, long nextSequence, Outcome outcome) {
+    record View(
+            Status status, long generation, long nextSequence, Outcome outcome, long progressAt) {
         public boolean available() {
             return nextSequence > 0 || outcome != null;
         }
@@ -85,6 +91,49 @@ public interface ModelExecutions {
         public long nextSequence() {
             return Math.addExact(firstSequence, chunks.size());
         }
+    }
+
+    /** An advisory, committed output watermark. The ledger still validates every batch. */
+    record Progress(Key key, long generation, long nextSequence, boolean terminal) {
+        public Progress {
+            Objects.requireNonNull(key);
+            if (generation < 0 || nextSequence < 0)
+                throw new IllegalArgumentException("Invalid model output watermark");
+        }
+
+        public boolean follows(Progress previous) {
+            return previous == null
+                    || generation > previous.generation
+                    || generation == previous.generation
+                            && (nextSequence > previous.nextSequence
+                                    || nextSequence == previous.nextSequence
+                                            && terminal
+                                            && !previous.terminal);
+        }
+    }
+
+    record OutputWindow(View view, List<Batch> batches) {
+        public OutputWindow {
+            batches = List.copyOf(batches);
+        }
+    }
+
+    /** A dropped notification is repaired by reading the next contiguous committed range. */
+    default OutputWindow readWindow(Key key, long generation, long firstSequence, int limit) {
+        if (generation < 0 || firstSequence < 0 || limit < 1 || limit > 32)
+            throw new IllegalArgumentException("Invalid model output window");
+        var view = query(key);
+        var batches = new ArrayList<Batch>();
+        if (view != null && (generation == 0 || generation == view.generation())) {
+            long next = firstSequence;
+            while (batches.size() < limit && next < view.nextSequence()) {
+                var batch = readOutput(key, view.generation(), next);
+                if (batch == null) break;
+                next = batch.nextSequence();
+                batches.add(batch);
+            }
+        }
+        return new OutputWindow(view, batches);
     }
 
     void submit(Request request);

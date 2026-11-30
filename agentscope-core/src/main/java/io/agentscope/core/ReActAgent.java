@@ -176,6 +176,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -964,70 +965,74 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         return Mono.defer(
                 () -> {
                     AtomicBoolean cancelled = new AtomicBoolean();
-                    return Mono.fromCallable(
-                                    () -> {
-                                        RuntimeContext callContext =
-                                                rc == null
-                                                        ? RuntimeContext.empty()
-                                                        : RuntimeContext.builder(rc).build();
-                                        InvocationRecorder recorder =
-                                                new InvocationRecorder(
-                                                        threadJournalStore.open(
-                                                                threadKey(callContext),
-                                                                callContext),
-                                                        callContext.getTurnId(),
-                                                        control.runId(),
-                                                        (JournalExportSink)
-                                                                callContext.get(
-                                                                        JournalExportSink
-                                                                                .CONTEXT_KEY));
-                                        callContext.put(InvocationRecorder.CONTEXT_KEY, recorder);
-                                        try {
-                                            if (cancelled.get()) {
-                                                cancelBeforeJournalStart(callContext);
-                                                return null;
-                                            }
-                                            recorder.verifyModelContinuation(
-                                                    callContext.get(ModelInvocation.class) != null,
-                                                    msgs);
-                                            var position =
-                                                    callContext.get(AgentExecutionPosition.class);
-                                            if (position != null) {
-                                                recorder.executionPosition(position);
-                                            } else {
-                                                callContext.put(
-                                                        AgentExecutionPosition.class,
-                                                        recorder.executionPosition());
-                                            }
-                                            if (callContext.get(InvocationRecorder.PARENT_KEY)
-                                                    != null)
-                                                recorder.append(
-                                                        "subagent/linked",
+                    var host = rc == null ? null : rc.get(AgentExecutionHost.class);
+                    Callable<Object> acquire =
+                            () -> {
+                                RuntimeContext callContext =
+                                        rc == null
+                                                ? RuntimeContext.empty()
+                                                : RuntimeContext.builder(rc).build();
+                                InvocationRecorder recorder =
+                                        new InvocationRecorder(
+                                                threadJournalStore.open(
+                                                        threadKey(callContext), callContext),
+                                                callContext.getTurnId(),
+                                                control.runId(),
+                                                (JournalExportSink)
                                                         callContext.get(
-                                                                InvocationRecorder.PARENT_KEY));
-                                            CallExecution acquired =
-                                                    (CallExecution)
-                                                            beforeAgentExecution(
-                                                                    msgs, callContext, control);
-                                            if (rc != null) rc.setAgentState(acquired.state);
-                                            if (cancelled.get()) {
-                                                cancelBeforeJournalStart(callContext);
-                                                return null;
-                                            }
-                                            return (Object) acquired;
-                                        } catch (Throwable error) {
-                                            closeFailedRecorder(callContext, error);
-                                            throw error;
-                                        }
-                                    })
-                            .subscribeOn(JournalSchedulers.commits())
+                                                                JournalExportSink.CONTEXT_KEY));
+                                callContext.put(InvocationRecorder.CONTEXT_KEY, recorder);
+                                try {
+                                    if (cancelled.get()) {
+                                        cancelBeforeJournalStart(callContext);
+                                        return null;
+                                    }
+                                    recorder.verifyModelContinuation(
+                                            callContext.get(ModelInvocation.class) != null, msgs);
+                                    var position = callContext.get(AgentExecutionPosition.class);
+                                    if (position != null) {
+                                        recorder.executionPosition(position);
+                                    } else {
+                                        callContext.put(
+                                                AgentExecutionPosition.class,
+                                                recorder.executionPosition());
+                                    }
+                                    if (callContext.get(InvocationRecorder.PARENT_KEY) != null)
+                                        recorder.append(
+                                                "subagent/linked",
+                                                callContext.get(InvocationRecorder.PARENT_KEY));
+                                    CallExecution acquired =
+                                            (CallExecution)
+                                                    beforeAgentExecution(
+                                                            msgs, callContext, control);
+                                    if (rc != null) rc.setAgentState(acquired.state);
+                                    if (cancelled.get()) {
+                                        cancelBeforeJournalStart(callContext);
+                                        return null;
+                                    }
+                                    return (Object) acquired;
+                                } catch (Throwable error) {
+                                    closeFailedRecorder(callContext, error);
+                                    throw error;
+                                }
+                            };
+                    var preparation =
+                            host != null && host.defersInvocationStart()
+                                    ? host.blockingPreparation("journal.acquire.queue", acquire)
+                                    : Mono.fromCallable(acquire)
+                                            .subscribeOn(JournalSchedulers.commits());
+                    return preparation
                             .doOnCancel(() -> cancelled.set(true))
                             .flatMap(
                                     scope -> {
                                         CallExecution ce = (CallExecution) scope;
-                                        return InvocationRecorder.from(ce.rc)
-                                                .start(msgs, ce.state)
-                                                .thenReturn(scope)
+                                        var recorder = InvocationRecorder.from(ce.rc);
+                                        var start =
+                                                host == null
+                                                        ? recorder.start(msgs, ce.state)
+                                                        : host.startInvocation(
+                                                                recorder, msgs, ce.state);
+                                        return start.thenReturn(scope)
                                                 .doOnError(
                                                         error -> closeFailedRecorder(ce.rc, error))
                                                 .doOnCancel(() -> cancelJournalStart(ce));

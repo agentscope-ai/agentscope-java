@@ -162,37 +162,44 @@ public final class ModelWorker implements AutoCloseable {
                                                                                                         event
                                                                                                                 .get()))
                                                                         .toList();
-                                                        if (!chunks.isEmpty()) {
-                                                            var batch =
-                                                                    new Batch(
-                                                                            key,
-                                                                            lease.epoch(),
-                                                                            next.get(),
-                                                                            chunks);
-                                                            store.append(lease, batch);
-                                                            next.set(batch.nextSequence());
-                                                        }
+                                                        var batch =
+                                                                chunks.isEmpty()
+                                                                        ? null
+                                                                        : new Batch(
+                                                                                key,
+                                                                                lease.epoch(),
+                                                                                next.get(),
+                                                                                chunks);
                                                         var end = events.get(events.size() - 1);
+                                                        Outcome outcome = null;
                                                         if (end.isOnComplete())
-                                                            store.complete(
-                                                                    lease,
+                                                            outcome =
                                                                     new Outcome(
                                                                             Status.SUCCEEDED,
                                                                             null,
-                                                                            false));
+                                                                            false);
                                                         if (end.isOnError()) {
                                                             var error =
                                                                     Objects.requireNonNull(
                                                                             end.getThrowable());
-                                                            store.complete(
-                                                                    lease,
+                                                            outcome =
                                                                     new Outcome(
                                                                             Status.FAILED,
                                                                             error.getClass()
                                                                                     .getSimpleName(),
                                                                             ExecutionConfig
                                                                                     .RETRYABLE_ERRORS
-                                                                                    .test(error)));
+                                                                                    .test(error));
+                                                        }
+                                                        if (batch != null) {
+                                                            if (outcome == null)
+                                                                store.append(lease, batch);
+                                                            else
+                                                                store.complete(
+                                                                        lease, batch, outcome);
+                                                            next.set(batch.nextSequence());
+                                                        } else if (outcome != null) {
+                                                            store.complete(lease, outcome);
                                                         }
                                                     })
                                             .subscribeOn(Schedulers.boundedElastic()),
