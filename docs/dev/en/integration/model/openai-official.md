@@ -107,6 +107,10 @@ GenerateOptions options = GenerateOptions.builder()
 
 Encrypted reasoning content from previous turns is automatically replayed in multi-turn conversations via `Msg.metadata`. No manual management is needed.
 
+When a supported response contains several reasoning items interleaved with tools or messages, each item's original ID, summary, encrypted content, and position are retained across streaming, aggregation, and session persistence. Existing histories with a single encrypted reasoning block remain supported.
+
+If an application or middleware changes an assistant's text, reasoning summary, function arguments or call order, or removes its thinking block, the next request is rebuilt from the current message without its stale encrypted reasoning. Provider-executed tool items continue to use their original metadata for replay, as described above; editing their display blocks does not rewrite the provider's original result. Optional replay capture does not turn an incomplete streaming response into an error when its terminal items are not ready for replay.
+
 ## Compatibility notes
 
 This module integrates via the OpenAI Java SDK and currently supports only the Responses API; Chat Completions API support may be added in the future. The following options are **not supported** and will fail-fast when set: `frequencyPenalty`, `presencePenalty`, `topK`, `seed`, `cacheControl`, `thinkingBudget`, `endpointPath`, per-request `additionalHeaders`, and per-request `additionalQueryParams`.

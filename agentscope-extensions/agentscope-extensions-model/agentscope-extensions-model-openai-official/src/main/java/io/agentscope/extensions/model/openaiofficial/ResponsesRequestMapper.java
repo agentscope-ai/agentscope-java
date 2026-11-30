@@ -525,8 +525,15 @@ final class ResponsesRequestMapper {
     }
 
     static void mapAssistantMessage(Msg msg, List<ResponseInputItem> items) {
+        if (ResponsesReplay.replay(msg, items)) return;
+        mapAssistantMessage(msg, items, !ResponsesReplay.hasSnapshot(msg));
+    }
+
+    static void mapAssistantMessage(
+            Msg msg, List<ResponseInputItem> items, boolean replayReasoning) {
         String encryptedContent = null;
-        ThinkingBlock thinkingBlock = msg.getFirstContentBlock(ThinkingBlock.class);
+        ThinkingBlock thinkingBlock =
+                replayReasoning ? msg.getFirstContentBlock(ThinkingBlock.class) : null;
         if (thinkingBlock != null && thinkingBlock.getMetadata() != null) {
             Object ec =
                     thinkingBlock
@@ -560,7 +567,7 @@ final class ResponsesRequestMapper {
                     ResponsesServerToolHelper.restoreServerToolItem(trb.getMetadata())
                             .ifPresent(items::add);
                 } else if (block instanceof ThinkingBlock) {
-                    if (encryptedContent == null) {
+                    if (replayReasoning && encryptedContent == null) {
                         throw new OpenAIOfficialModelException(
                                 "Cannot map ThinkingBlock to a Responses reasoning"
                                         + " input item without encrypted_content.");

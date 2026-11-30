@@ -107,6 +107,10 @@ GenerateOptions options = GenerateOptions.builder()
 
 前序轮次的加密推理内容会通过 `Msg.metadata` 自动在多轮对话中回放，无需手动管理。
 
+受支持的响应包含多段推理，并与工具或消息交错时，各段的原始 ID、摘要、加密内容和顺序会在流式处理、消息聚合及会话保存恢复后保留。旧会话中的单段加密推理仍可继续使用。
+
+应用或中间件修改 assistant 的文本、推理摘要、函数参数或调用顺序，或移除思考块后，下一次请求会按当前消息重新构建，并停止回传已经失效的加密推理。服务端工具项仍按前文所述使用原始 metadata 回放；修改展示块不会改写服务端原始结果。未完成的流式终态尚不具备回放条件时，可选的快照捕获不会因此把响应转成错误。
+
 ## 兼容性说明
 
 本模块通过 OpenAI Java SDK 集成，暂时只支持 Responses API，未来会考虑支持 Chat Completions API。以下选项**不支持**，设置非空值时会 fail-fast：`frequencyPenalty`、`presencePenalty`、`topK`、`seed`、`cacheControl`、`thinkingBudget`、`endpointPath`、每请求级 `additionalHeaders` 和 `additionalQueryParams`。
