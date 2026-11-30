@@ -193,7 +193,7 @@ public class Probe {
                 throw new AssertionError("verification lease deadline");
             }
         }
-        var mq = ClientConfiguration.newBuilder().setEndpoints("broker:8081").build();
+        var mq = ClientConfiguration.newBuilder().setEndpoints("proxy:8081").build();
         if (args[0].equals("hands")) {
             try (var records =
                             new JdbcRecordStore(

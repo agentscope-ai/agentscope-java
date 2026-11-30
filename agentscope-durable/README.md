@@ -192,10 +192,9 @@ verify the outcome. Pass `null` to disable that check.
 A `NativeToolRecovery.ModelCheck` gives the model one read-only lookup tool. The application
 looks up the original operation in an independent system, validates its identity and arguments,
 and returns a terminal tool result and evidence reference. A missing record, inconsistent result
-or model-only assertion leaves the Turn waiting. An operator can claim the Turn and call
-`reconcileNativeTools` with verified outcomes and evidence.
-Cancelling the Turn closes the native call with an unverified outcome. A repeated
-cancel request can use a new request ID.
+or model-only assertion leaves the Turn waiting. An authorized host submits verified
+outcomes through `NativeToolReconciliation.submit(backend, threadKey, turnId)`.
+The Turn waits for evidence even after a cancellation request.
 
 The first scheduled owner persists its recovery policy for consecutive lease
 losses. PostgreSQL hosts bound idle transactions by the shortest lease they serve
@@ -483,8 +482,9 @@ RocketMQ, independent Brain and Hands JVMs, and a counting model endpoint.
 It disconnects receivers before ACK and kills the model requester and checkpoint writer. The tool recovery cases query a committed effect or reconcile an opaque effect against external evidence. The checks compare broker message IDs, provider executions, committed effects,
 terminal events and committed answers. The runner removes its containers,
 volumes and network on exit. The default image is `apache/rocketmq:5.5.0`. Set
-`ROCKETMQ_IMAGE` to use a different RocketMQ 5 image
-with the broker proxy and `mqadmin` tools.
+`ROCKETMQ_IMAGE` to use another LiteTopic-compatible RocketMQ image (5.5.0 or later)
+with `mqbroker`, `mqproxy` and `mqadmin`. The runner starts the proxy in cluster mode
+to support LiteTopic delivery.
 
 The paired-consumer comparison starts separate NameServer, Broker, Proxy and consumer JVMs,
 runs eight queues with the same consumer group, and verifies each Broker direct-memory limit

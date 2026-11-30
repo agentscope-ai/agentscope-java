@@ -346,14 +346,14 @@ public class JdkHttpTransport implements HttpTransport {
                                                     inputStream, StandardCharsets.UTF_8));
                             return isNdjson
                                     ? readNdJsonLines(reader)
-                                    : readSseLines(reader, request.includeSseDone());
+                                    : readSseLines(reader, request.includesSseDoneMarker());
                         })
                 // reader.lines() uses blocking I/O internally
                 .subscribeOn(streamScheduler);
     }
 
     /**
-     * Extract non-empty SSE data payloads and stop before the terminal marker.
+     * Extract non-empty SSE data payloads and stop at the terminal marker.
      */
     private Flux<String> readSseLines(BufferedReader reader, boolean includeDone) {
         return Flux.fromStream(reader.lines())

@@ -79,6 +79,11 @@ public class NativeReplayProbe {
         };
     }
 
+    private static boolean waitingForEvidence(TurnView turn) {
+        return turn.status() == TurnStatus.WAITING && turn.waiting() != null
+                && WaitCondition.NATIVE_TOOL_RECONCILIATION.equals(turn.waiting().key());
+    }
+
     public static void main(String[] args) throws Exception {
         String scenario = args[0];
         boolean old = args[1].equals("first");
@@ -192,23 +197,20 @@ public class NativeReplayProbe {
                                 .harness(
                                         "native",
                                         "1",
-                                        adapter.withNativeToolRecovery(policies, check))
+                                        adapter.withNativeToolRecovery(
+                                                policies, args[1].equals("operator") ? null : check))
                                 .leaseDuration(Duration.ofSeconds(4))
                                 .pollInterval(Duration.ofMillis(100))
                                 .build()) {
             var turn = runtime.createSession(key, "native").submit("one", "perform operation");
             if (args[1].equals("operator")) {
                 var thread = new ThreadKey(key, "main");
-                var lease = backend.claim(thread, "operator", Duration.ofSeconds(4));
-                while (lease.isEmpty()) {
+                runtime.start();
+                long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
+                while (!waitingForEvidence(turn.status()) && System.nanoTime() < deadline)
                     Thread.sleep(100);
-                    lease = backend.claim(thread, "operator", Duration.ofSeconds(4));
-                }
-                var context =
-                        new HarnessContext(
-                                backend,
-                                lease.get(),
-                                new java.util.concurrent.atomic.AtomicBoolean());
+                if (!waitingForEvidence(turn.status()) || !runtime.drain(Duration.ofSeconds(10)))
+                    throw new AssertionError("Expected a parked native call: " + turn.status());
                 try (var c = Probe.database().getConnection();
                         var q =
                                 c.prepareStatement(
@@ -219,14 +221,12 @@ public class NativeReplayProbe {
                     try (var row = q.executeQuery()) {
                         if (!row.next()) throw new AssertionError("Missing independent receipt");
                         var id = row.getString(1);
-                        adapter.reconcileNativeTools(
-                                context,
-                                "repair",
-                                "postgres:" + id,
-                                Map.of(
-                                        id,
-                                        ToolResultBlock.success(row.getString(2))
-                                                .withIdAndName(id, "operation")));
+                        new NativeToolReconciliation(
+                                        "repair",
+                                        "postgres:" + id,
+                                        List.of(ToolResultBlock.success(row.getString(2))
+                                                .withIdAndName(id, "operation")))
+                                .submit(backend, thread, turn.turnId());
                     }
                 }
                 if (scenario.startsWith("cancel"))
@@ -241,8 +241,7 @@ public class NativeReplayProbe {
                 var v = turn.status();
                 if (!old
                         && scenario.equals("unknown")
-                        && v.status() == TurnStatus.WAITING
-                        && WaitCondition.NATIVE_RECONCILIATION.equals(v.waiting())) {
+                        && waitingForEvidence(v)) {
                     System.out.println("PARKED " + turn.turnId());
                     return;
                 }

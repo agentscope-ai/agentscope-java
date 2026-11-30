@@ -21,6 +21,8 @@ import io.agentscope.core.model.transport.HttpResponse;
 import io.agentscope.core.model.transport.HttpTransport;
 import io.agentscope.extensions.model.openai.dto.OpenAIMessage;
 import io.agentscope.extensions.model.openai.dto.OpenAIRequest;
+import io.agentscope.extensions.model.openai.exception.OpenAIException;
+import java.io.EOFException;
 import java.time.Duration;
 import java.util.List;
 import org.junit.jupiter.api.DisplayName;
@@ -79,7 +81,11 @@ class OpenAIStreamTerminationTest {
                             .stream("test", "http://localhost", sampleRequest(), null);
             var expectation = StepVerifier.create(stream).expectNextCount(complete ? 2 : 1);
             if (complete) expectation.verifyComplete();
-            else expectation.verifyError(java.io.EOFException.class);
+            else
+                expectation.verifyErrorMatches(
+                        error ->
+                                error instanceof OpenAIException
+                                        && error.getCause() instanceof EOFException);
         }
     }
 

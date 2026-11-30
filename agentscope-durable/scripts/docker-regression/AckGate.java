@@ -22,22 +22,27 @@ import org.apache.rocketmq.client.apis.message.MessageView;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
-/** Compiled into the test copy of the receiver immediately around its real ACK. */
+/** Pause after durable admission and before the Lite consumer reports success to the SDK. */
 final class AckGate {
-    static void observe(JsonNode envelope, MessageView message, boolean acknowledged)
-            throws InterruptedException {
+    static void beforeSuccess(JsonNode envelope, MessageView message) {
         String kind;
-        if ("EXECUTE".equals(envelope.path("kind").asText())) kind = "command";
-        else if ("SUCCEEDED".equals(envelope.path("result").path("state").asText()))
+        JsonNode request;
+        if (envelope.has("batchId")) {
+            kind = "command";
+            request = envelope.path("requests").path(0);
+        } else if ("SUCCEEDED".equals(envelope.path("result").path("state").asText())) {
             kind = "result";
-        else return;
-        System.out.printf(
-                "%s %s %s %d %s%n",
-                acknowledged ? "ACK" : "BEFORE",
-                kind,
-                message.getMessageId(),
-                message.getDeliveryAttempt(),
-                envelope.path("request").path("turnId").asText());
-        while (!acknowledged && Files.exists(Path.of("/tmp/hold-" + kind))) Thread.sleep(50);
+            request = envelope.path("request");
+        } else return;
+        String delivery = String.format("%s %s %d %s", kind, message.getMessageId(),
+                message.getDeliveryAttempt(), request.path("turnId").asText());
+        System.out.println("BEFORE " + delivery);
+        try {
+            while (Files.exists(Path.of("/tmp/hold-" + kind))) Thread.sleep(50);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted before delivery completed", e);
+        }
+        System.out.println("SUCCESS " + delivery);
     }
 }

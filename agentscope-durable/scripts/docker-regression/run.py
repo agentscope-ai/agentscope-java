@@ -155,19 +155,12 @@ def compile_probes(folder):
             if path.startswith("BOOT-INF/"):
                 jar.extract(path, folder)
     loop = next((ROOT / "agentscope-extensions").rglob("RocketMqLoop.java"))
-    before = "receiver.accept(payload);"
     loop = instrument(
         loop,
-        before,
-        before
-        + "\n                                    AckGate.observe(envelope,message,false);",
-        folder,
-    )
-    before = "consumer.ack(message);\n                                } catch"
-    instrument(
-        loop,
-        before,
-        "consumer.ack(message);\n                                    AckGate.observe(envelope,message,true);\n                                } catch",
+        "receiver.accept(payload(message), message);",
+        "var envelope = payload(message);\n"
+        "            receiver.accept(envelope, message);\n"
+        "            AckGate.beforeSuccess(envelope, message);",
         folder,
     )
     model = instrument(
@@ -298,7 +291,7 @@ def exercise(folder):
         if kind == "result":
             received = sql(
                 "select payload::jsonb#>>'{result,state}',payload::jsonb->>'receivedSequence',"
-                "payload::jsonb->>'deliveredSequence' from durable_records where record_key like 'queued:%' "
+                "payload::jsonb->>'deliveredSequence' from durable_parts where record_key like 'queued:v4:%' and part_key like 'state:%' "
                 "and payload::jsonb#>>'{request,turnId}'='" + turn + "'"
             ).split("|")
             assert (
@@ -313,7 +306,7 @@ def exercise(folder):
             return next(
                 (
                     m
-                    for m in re.finditer("ACK " + pattern, logs(new))
+                    for m in re.finditer("SUCCESS " + pattern, logs(new))
                     if m[1] == first[1] and int(m[2]) > int(first[2])
                 ),
                 None,
@@ -335,7 +328,7 @@ def exercise(folder):
         ["-e", "JAVA_OPT_EXT=-Xms256m -Xmx384m -XX:MaxDirectMemorySize=1g"],
         "sh",
         "-c",
-        "printf 'brokerName=regression\nbrokerIP1=broker\nautoCreateTopicEnable=true\n' >/tmp/b.conf && exec sh mqbroker -n ns:9876 -c /tmp/b.conf --enable-proxy",
+        "printf 'brokerName=regression\nbrokerIP1=broker\nenableLmq=true\nenableMultiDispatch=true\nstoreType=defaultRocksDB\nautoCreateTopicEnable=true\n' >/tmp/b.conf && exec sh mqbroker -n ns:9876 -c /tmp/b.conf",
     )
     start("client", JRE, mount, "sleep", "infinity")
     wait(
@@ -443,12 +436,18 @@ def exercise(folder):
             "DefaultCluster",
             "-t",
             "regression-hands-" + suffix,
+            "-a",
+            "+message.type=LITE",
             "-r",
             "1",
             "-w",
             "1",
         )
-    for suffix in ("brain", "worker", "worker-controls"):
+    for suffix, topic in (
+        ("brain", "updates"),
+        ("worker", "commands"),
+        ("worker-controls", "controls"),
+    ):
         docker(
             "exec",
             name("broker"),
@@ -461,7 +460,25 @@ def exercise(folder):
             "DefaultCluster",
             "-g",
             "regression-hands-" + suffix,
+            "-o",
+            "true",
+            "-m",
+            "true",
+            "--attributes",
+            f"+lite.bind.topic=regression-hands-{topic},+lite.sub.model=Shared,+lite.sub.wildcard=true",
         )
+    start(
+        "proxy",
+        MQ,
+        ["-e", "JAVA_OPT_EXT=-Xms128m -Xmx256m"],
+        "sh",
+        "mqproxy",
+        "-n",
+        "ns:9876",
+        "-pm",
+        "cluster",
+    )
+    wait("cluster proxy startup", lambda: "startup successfully" in logs("proxy"))
     java("model", "model")
     java("brain-a", "brain")
     java("hands-a", "hands")
