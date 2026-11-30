@@ -166,7 +166,7 @@ public final class InteractionsStreamingAssembler {
         }
 
         // Utils.asType falls back to UnknownInteractionSSEEvent(TextNode) whenever SDK JSON
-        // deserialization fails (for instance when store=false responses omit id/interaction_id).
+        // deserialization fails (e.g. store=false interaction.created omits both id and status).
         try {
             JsonNode parsed = JSON.getMapper().readTree(raw.asText());
             if (parsed.isObject()) {
@@ -175,10 +175,16 @@ public final class InteractionsStreamingAssembler {
                 if ("interaction.created".equals(eventType)
                         || "interaction.completed".equals(eventType)) {
                     JsonNode interactionNode = parsed.get("interaction");
-                    if (interactionNode instanceof ObjectNode obj
-                            && (!obj.has("id") || obj.get("id").isNull())) {
-                        obj.put("id", "");
-                        patched = true;
+                    if (interactionNode instanceof ObjectNode obj) {
+                        if (!obj.has("id") || obj.get("id").isNull()) {
+                            obj.put("id", "");
+                            patched = true;
+                        }
+                        if ("interaction.created".equals(eventType)
+                                && (!obj.has("status") || obj.get("status").isNull())) {
+                            obj.put("status", "in_progress");
+                            patched = true;
+                        }
                     }
                 } else if ("interaction.status_update".equals(eventType)) {
                     if (parsed instanceof ObjectNode obj

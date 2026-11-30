@@ -313,7 +313,7 @@ class InteractionsStreamingAssemblerTest {
         assertTrue(errorEventStream.isClosed());
 
         String missingStatusSse =
-                "data: {\"event_type\":\"interaction.created\","
+                "data: {\"event_type\":\"interaction.completed\","
                         + "\"interaction\":{\"id\":\"ix_1\"}}\n\n";
         EventStream<InteractionSSEStreamEvent> missingStatusStream =
                 new EventStream<>(
@@ -415,6 +415,76 @@ class InteractionsStreamingAssemblerTest {
                         .containsKey(GeminiInteractionsConstants.METADATA_INTERACTION_ID));
         assertEquals(5, terminal.getUsage().getInputTokens());
         assertEquals(2, terminal.getUsage().getOutputTokens());
+    }
+
+    @Test
+    void testRecoversLiveWireStatelessSseWithoutCreatedStatusOrIds() throws Exception {
+        String liveSse =
+                "event: interaction.created\n"
+                    + "data:"
+                    + " {\"interaction\":{\"object\":\"interaction\",\"model\":\"gemini-3.1-flash-lite\"},\"event_type\":\"interaction.created\"}\n\n"
+                    + "event: interaction.status_update\n"
+                    + "data:"
+                    + " {\"status\":\"in_progress\",\"event_type\":\"interaction.status_update\"}\n\n"
+                    + "event: step.start\n"
+                    + "data:"
+                    + " {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"thought\"}}\n\n"
+                    + "event: step.delta\n"
+                    + "data:"
+                    + " {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thought_signature\",\"signature\":\"sig_live_1\"}}\n\n"
+                    + "event: step.stop\n"
+                    + "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n"
+                    + "event: step.start\n"
+                    + "data:"
+                    + " {\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"model_output\"}}\n\n"
+                    + "event: step.delta\n"
+                    + "data:"
+                    + " {\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"text\",\"text\":\"HELLO_INTERACTIONS\"}}\n\n"
+                    + "event: step.stop\n"
+                    + "data: {\"event_type\":\"step.stop\",\"index\":1}\n\n"
+                    + "event: interaction.completed\n"
+                    + "data:"
+                    + " {\"interaction\":{\"status\":\"completed\",\"usage\":{\"total_input_tokens\":10,\"total_output_tokens\":4,\"total_tokens\":14,\"total_cached_tokens\":0,\"total_tool_use_tokens\":0,\"total_thought_tokens\":0},\"created\":\"2026-11-30T08:00:00Z\",\"updated\":\"2026-11-30T08:00:01Z\",\"service_tier\":\"standard\",\"object\":\"interaction\",\"model\":\"gemini-3.1-flash-lite\"},\"event_type\":\"interaction.completed\"}\n\n"
+                    + "event: done\n"
+                    + "data: [DONE]\n\n";
+        EventStream<InteractionSSEStreamEvent> stream =
+                new EventStream<>(
+                        new ByteArrayInputStream(liveSse.getBytes(StandardCharsets.UTF_8)),
+                        new TypeReference<>() {},
+                        JSON.getMapper(),
+                        Optional.of("[DONE]"));
+
+        ReasoningContext context = new ReasoningContext("assistant");
+        List<ChatResponse> chunks =
+                InteractionsStreamingAssembler.assemble(stream, Instant.now(), MODEL)
+                        .doOnNext(context::processChunk)
+                        .collectList()
+                        .block();
+
+        assertTrue(stream.isClosed());
+        assertNotNull(chunks);
+        ChatResponse terminal = chunks.get(chunks.size() - 1);
+        assertEquals("completed", terminal.getFinishReason());
+        assertFalse(
+                terminal.getMetadata()
+                        .containsKey(GeminiInteractionsConstants.METADATA_INTERACTION_ID));
+        assertEquals(
+                "completed",
+                terminal.getMetadata().get(GeminiInteractionsConstants.METADATA_STATUS));
+        assertEquals(10, terminal.getUsage().getInputTokens());
+        assertEquals(4, terminal.getUsage().getOutputTokens());
+        assertEquals(14, terminal.getUsage().getTotalTokens());
+
+        Msg finalMsg = context.buildFinalMessage();
+        assertEquals("HELLO_INTERACTIONS", finalMsg.getTextContent());
+        ThinkingBlock thinking = finalMsg.getFirstContentBlock(ThinkingBlock.class);
+        assertNotNull(thinking);
+        assertEquals("", thinking.getThinking());
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> thoughts =
+                (List<Map<String, Object>>)
+                        thinking.getMetadata().get(GeminiInteractionsConstants.METADATA_THOUGHTS);
+        assertEquals("sig_live_1", thoughts.get(0).get("signature"));
     }
 
     private static EventStream<InteractionSSEStreamEvent> eventStreamOf(
