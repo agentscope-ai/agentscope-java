@@ -104,15 +104,15 @@ ReActAgent agent =
 
 ### Model scheduling and concurrency
 
-Model request preparation, blocking non-streaming calls, blocking stream reads, and agent response event delivery use dedicated, lazily created pools in `ModelSchedulers` instead of Reactor's shared `Schedulers.boundedElastic()` pool.
+The built-in model providers use dedicated pools in `ModelSchedulers` for blocking non-streaming calls and blocking stream reads. `OpenAIChatModel` starts streaming HTTP requests on the stream pool, so they can start while the non-streaming pool is busy. The response pool delivers events for the legacy `AgentBase.stream(...)` API. Fine-grained events from `ReActAgent.streamEvents(...)` use that API's own delivery pipeline.
 
 Set these JVM properties **before the corresponding pool is first used**:
 
 | Property | Default | Meaning |
 | --- | --- | --- |
-| `agentscope.model.requestThreadCap` | `max(64, availableProcessors × 10)` | Request preparation and blocking non-streaming model calls |
-| `agentscope.model.streamThreadCap` | `max(64, availableProcessors × 10)` | Blocking stream reads |
-| `agentscope.model.responseThreadCap` | `max(64, availableProcessors × 10)` | Agent response event delivery |
+| `agentscope.model.requestThreadCap` | `max(64, availableProcessors × 10)` | Blocking non-streaming model calls and associated request preparation scheduled by the provider |
+| `agentscope.model.streamThreadCap` | `max(64, availableProcessors × 10)` | Blocking stream reads and streaming connection setup scheduled by the provider |
+| `agentscope.model.responseThreadCap` | `max(64, availableProcessors × 10)` | Event delivery for legacy `AgentBase.stream(...)` |
 | `agentscope.model.taskQueueCapacity` | `256` | Maximum queued tasks **per backing thread**, in each pool |
 
 All values must be positive. These limits apply to the shared pools within one JVM, not to individual models or HTTP connection pools. Threads are daemon threads and idle threads expire after 60 seconds. Callers must not dispose the shared schedulers returned by `ModelSchedulers`.

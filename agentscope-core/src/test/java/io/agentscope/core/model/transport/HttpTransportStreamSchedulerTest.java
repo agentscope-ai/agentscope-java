@@ -38,6 +38,8 @@ import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.Disposable;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
@@ -64,7 +66,8 @@ class HttpTransportStreamSchedulerTest {
                                 .setHeader("Content-Type", "text/event-stream")
                                 .setBody("data: chunk-1\n\ndata: chunk-2\n\ndata: [DONE]\n\n"));
 
-                HttpTransport transport = buildTransport(jdk, customScheduler);
+                HttpTransport transport =
+                        buildTransport(jdk, HttpTransportConfig.defaults(), customScheduler);
                 try {
                     HttpRequest request =
                             HttpRequest.builder()
@@ -109,7 +112,8 @@ class HttpTransportStreamSchedulerTest {
                 server.start();
                 server.enqueue(new MockResponse().setResponseCode(500).setBody("upstream failure"));
 
-                HttpTransport transport = buildTransport(jdk, customScheduler);
+                HttpTransport transport =
+                        buildTransport(jdk, HttpTransportConfig.defaults(), customScheduler);
                 try {
                     HttpRequest request =
                             HttpRequest.builder()
@@ -137,9 +141,10 @@ class HttpTransportStreamSchedulerTest {
         }
     }
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
     @Timeout(30)
-    void jdkCustomStreamSchedulerCancelsStalledSseCleanly() throws Exception {
+    void customStreamSchedulerCancelsStalledSseAndReleasesWorker(boolean jdk) throws Exception {
         Scheduler customScheduler = Schedulers.newSingle("custom-stream-cancel");
         try (ServerSocket server = new ServerSocket(0)) {
             AtomicReference<Socket> accepted = new AtomicReference<>();
@@ -158,11 +163,7 @@ class HttpTransportStreamSchedulerTest {
                             .responseTimeout(Duration.ofSeconds(5))
                             .streamIdleTimeout(Duration.ofSeconds(30))
                             .build();
-            JdkHttpTransport transport =
-                    JdkHttpTransport.builder()
-                            .config(config)
-                            .streamScheduler(customScheduler)
-                            .build();
+            HttpTransport transport = buildTransport(jdk, config, customScheduler);
             try {
                 HttpRequest request =
                         HttpRequest.builder()
@@ -200,6 +201,11 @@ class HttpTransportStreamSchedulerTest {
                 assertTrue(
                         peerSawEof.await(5, TimeUnit.SECONDS),
                         "cancelling stream must close underlying connection");
+                CountDownLatch workerFree = new CountDownLatch(1);
+                customScheduler.schedule(workerFree::countDown);
+                assertTrue(
+                        workerFree.await(3, TimeUnit.SECONDS),
+                        "cancelling a stalled stream must release the scheduler worker");
             } finally {
                 transport.close();
                 Socket socket = accepted.get();
@@ -266,10 +272,11 @@ class HttpTransportStreamSchedulerTest {
         }
     }
 
-    private static HttpTransport buildTransport(boolean jdk, Scheduler streamScheduler) {
+    private static HttpTransport buildTransport(
+            boolean jdk, HttpTransportConfig config, Scheduler streamScheduler) {
         return jdk
-                ? JdkHttpTransport.builder().streamScheduler(streamScheduler).build()
-                : OkHttpTransport.builder().streamScheduler(streamScheduler).build();
+                ? JdkHttpTransport.builder().config(config).streamScheduler(streamScheduler).build()
+                : OkHttpTransport.builder().config(config).streamScheduler(streamScheduler).build();
     }
 
     private static void serveOneChunkThenStall(
@@ -283,7 +290,8 @@ class HttpTransportStreamSchedulerTest {
                                     + "Transfer-Encoding: chunked\r\n"
                                     + "\r\n")
                             .getBytes(StandardCharsets.UTF_8));
-            byte[] payload = "data: first\n\n".getBytes(StandardCharsets.UTF_8);
+            // Send the data line and stall before any further line can arrive.
+            byte[] payload = "data: first\n".getBytes(StandardCharsets.UTF_8);
             out.write(
                     (Integer.toHexString(payload.length) + "\r\n")
                             .getBytes(StandardCharsets.UTF_8));

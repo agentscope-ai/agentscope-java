@@ -104,15 +104,15 @@ ReActAgent agent =
 
 ### 模型调度与并发配置
 
-模型请求准备、阻塞式非流调用、阻塞式流读取以及 Agent 响应事件交付使用 `ModelSchedulers` 中独立、按需创建的线程池，不再使用 Reactor 共享的 `Schedulers.boundedElastic()` 池。
+内置模型提供方使用 `ModelSchedulers` 中的独立线程池执行阻塞式非流式调用和阻塞式流读取。`OpenAIChatModel` 使用流式线程池发起流式 HTTP 请求，因此非流式线程池繁忙时，流式请求仍可启动。响应线程池负责旧版 `AgentBase.stream(...)` 的事件交付。`ReActAgent.streamEvents(...)` 的细粒度事件通过该 API 自己的事件管线交付。
 
 以下 JVM 属性必须在**对应线程池第一次使用之前**设置：
 
 | 属性 | 默认值 | 含义 |
 | --- | --- | --- |
-| `agentscope.model.requestThreadCap` | `max(64, availableProcessors × 10)` | 请求准备与阻塞式非流模型调用 |
-| `agentscope.model.streamThreadCap` | `max(64, availableProcessors × 10)` | 阻塞式流读取 |
-| `agentscope.model.responseThreadCap` | `max(64, availableProcessors × 10)` | Agent 响应事件交付 |
+| `agentscope.model.requestThreadCap` | `max(64, availableProcessors × 10)` | 阻塞式非流式模型调用，以及提供方调度到此池的请求准备工作 |
+| `agentscope.model.streamThreadCap` | `max(64, availableProcessors × 10)` | 阻塞式流读取，以及提供方调度到此池的流式连接建立工作 |
+| `agentscope.model.responseThreadCap` | `max(64, availableProcessors × 10)` | 旧版 `AgentBase.stream(...)` 的事件交付 |
 | `agentscope.model.taskQueueCapacity` | `256` | 各池中**每个底层线程**允许排队的任务数 |
 
 所有值必须为正数。这些限制作用于同一个 JVM 内的共享池，不是单个模型或 HTTP 连接池的限制。线程是守护线程，空闲 60 秒后释放。调用方不得关闭 `ModelSchedulers` 返回的共享调度器。

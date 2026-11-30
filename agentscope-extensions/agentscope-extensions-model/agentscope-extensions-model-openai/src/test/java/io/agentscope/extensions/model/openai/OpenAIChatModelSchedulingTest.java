@@ -27,22 +27,74 @@ import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.transport.HttpRequest;
 import io.agentscope.core.model.transport.HttpResponse;
 import io.agentscope.core.model.transport.HttpTransport;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import reactor.core.publisher.Flux;
 
 class OpenAIChatModelSchedulingTest {
 
     @Test
-    void nonStreamingExecutesOnModelRequestScheduler() {
+    void streamingStartsWhileRequestPoolIsOccupied(@TempDir Path tempDir) throws Exception {
+        // The shared schedulers read the caps once. Use a child JVM to keep them isolated.
+        Path args = tempDir.resolve("mixed-load.args");
+        Path output = tempDir.resolve("mixed-load.log");
+        String classpath = System.getProperty("java.class.path").replace("\\", "\\\\");
+        Files.write(
+                args,
+                List.of(
+                        "-Dagentscope.model.requestThreadCap=1",
+                        "-Dagentscope.model.streamThreadCap=1",
+                        "-cp",
+                        "\"" + classpath.replace("\"", "\\\"") + "\"",
+                        MixedLoadProbe.class.getName()));
+        Process process =
+                new ProcessBuilder(
+                                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                                "@" + args)
+                        .redirectErrorStream(true)
+                        .redirectOutput(output.toFile())
+                        .start();
+        try {
+            assertTrue(process.waitFor(30, TimeUnit.SECONDS), "Mixed-load JVM timed out");
+            assertEquals(0, process.exitValue(), Files.readString(output));
+        } finally {
+            process.destroyForcibly().waitFor(5, TimeUnit.SECONDS);
+        }
+    }
+
+    public static final class MixedLoadProbe {
+        public static void main(String[] args) throws Exception {
+            verifyMixedLoad();
+        }
+    }
+
+    private static void verifyMixedLoad() throws Exception {
         AtomicReference<String> executeThreadName = new AtomicReference<>();
+        AtomicReference<String> streamThreadName = new AtomicReference<>();
+        CountDownLatch requestStarted = new CountDownLatch(1);
+        CountDownLatch releaseRequest = new CountDownLatch(1);
         HttpTransport fakeTransport =
                 new HttpTransport() {
                     @Override
                     public HttpResponse execute(HttpRequest request) {
                         executeThreadName.set(Thread.currentThread().getName());
+                        requestStarted.countDown();
+                        try {
+                            assertTrue(
+                                    releaseRequest.await(15, TimeUnit.SECONDS),
+                                    "Test must release the blocking request");
+                        } catch (InterruptedException exception) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError(exception);
+                        }
                         return HttpResponse.builder()
                                 .statusCode(200)
                                 .header("Content-Type", "application/json")
@@ -73,17 +125,16 @@ class OpenAIChatModelSchedulingTest {
 
                     @Override
                     public Flux<String> stream(HttpRequest request) {
-                        return Flux.error(new UnsupportedOperationException("Not used"));
+                        streamThreadName.set(Thread.currentThread().getName());
+                        return Flux.just(
+                                """
+                                {"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"streamed"}}]}
+                                """);
                     }
 
                     @Override
                     public void close() {}
                 };
-
-        OpenAIChatModel model =
-                OpenAIChatModel.builder().apiKey("test-key").modelName("gpt-4").stream(false)
-                        .httpTransport(fakeTransport)
-                        .build();
 
         List<Msg> messages =
                 List.of(
@@ -92,17 +143,32 @@ class OpenAIChatModelSchedulingTest {
                                 .content(List.of(TextBlock.builder().text("Hello").build()))
                                 .build());
 
-        ChatResponse response = model.stream(messages, null, null).blockLast(Duration.ofSeconds(5));
+        OpenAIChatModel nonStreamingModel = model(fakeTransport, false);
+        OpenAIChatModel streamingModel = model(fakeTransport, true);
+        CompletableFuture<ChatResponse> pendingRequest =
+                nonStreamingModel.stream(messages, null, null).last().toFuture();
+        try {
+            assertTrue(
+                    requestStarted.await(5, TimeUnit.SECONDS), "Request worker must be occupied");
+            assertTrue(executeThreadName.get().startsWith("agentscope-model-request-"));
 
-        assertNotNull(response);
-        String threadName = executeThreadName.get();
-        assertNotNull(threadName);
-        assertTrue(
-                threadName.startsWith("agentscope-model-request-"),
-                "Expected agentscope-model-request-* thread, got: " + threadName);
-        assertFalse(
-                threadName.startsWith("boundedElastic-"),
-                "Must not execute on Reactor boundedElastic: " + threadName);
+            ChatResponse streamed =
+                    streamingModel.stream(messages, null, null).blockFirst(Duration.ofSeconds(5));
+            assertNotNull(streamed);
+            assertEquals("streamed", ((TextBlock) streamed.getContent().get(0)).getText());
+            assertTrue(streamThreadName.get().startsWith("agentscope-model-stream-"));
+            assertFalse(pendingRequest.isDone(), "The streaming call must finish independently");
+        } finally {
+            releaseRequest.countDown();
+        }
+
+        ChatResponse response = pendingRequest.get(5, TimeUnit.SECONDS);
         assertEquals("Hello!", ((TextBlock) response.getContent().get(0)).getText());
+    }
+
+    private static OpenAIChatModel model(HttpTransport transport, boolean streaming) {
+        return OpenAIChatModel.builder().apiKey("test-key").modelName("gpt-4").stream(streaming)
+                .httpTransport(transport)
+                .build();
     }
 }

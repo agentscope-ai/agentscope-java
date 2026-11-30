@@ -173,7 +173,7 @@ public class OpenAIChatModel extends ChatModelBase {
                                                             formatter.parseResponse(
                                                                     response, start))
                                             .filter(Objects::nonNull))
-                    .subscribeOn(ModelSchedulers.requests());
+                    .subscribeOn(ModelSchedulers.streams(), false);
         } else {
             // Non-streaming mode: make a single call and return as Flux
             return Flux.defer(

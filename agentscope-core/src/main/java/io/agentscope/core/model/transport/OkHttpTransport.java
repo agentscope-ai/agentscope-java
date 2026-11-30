@@ -37,6 +37,7 @@ import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
+import okhttp3.Call;
 import okhttp3.ConnectionPool;
 import okhttp3.Credentials;
 import okhttp3.MediaType;
@@ -233,10 +234,13 @@ public class OkHttpTransport implements HttpTransport {
                         request.getHeaders().get(TransportConstants.STREAM_FORMAT_HEADER));
         return Flux.<String>create(
                         sink -> {
+                            Call call = client.newCall(okHttpRequest);
+                            // Cancel the call directly to unblock execute() and readLine().
+                            sink.onCancel(call::cancel);
                             Response response = null;
                             BufferedReader reader = null;
                             try {
-                                response = client.newCall(okHttpRequest).execute();
+                                response = call.execute();
 
                                 if (!response.isSuccessful()) {
                                     String errorBody = getResponseBodyString(response);
@@ -265,7 +269,7 @@ public class OkHttpTransport implements HttpTransport {
                                                         body.byteStream(), StandardCharsets.UTF_8));
 
                                 String line;
-                                while ((line = reader.readLine()) != null) {
+                                while (!sink.isCancelled() && (line = reader.readLine()) != null) {
                                     if (sink.isCancelled()) {
                                         break;
                                     }
