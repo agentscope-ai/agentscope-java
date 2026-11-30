@@ -159,8 +159,10 @@ public final class SessionEventStream implements AutoCloseable {
                 if (closed.get()) return;
                 sink.accept(event);
             }
-            boolean replayCaughtUp = Objects.equals(firstPage.cursor(), firstPage.highWatermark());
-            if (replayCaughtUp) live.drain(session, sink::live);
+            if (Long.parseLong(firstPage.scannedSequence())
+                    >= Long.parseLong(firstPage.highWatermarkSequence())) {
+                live.drain(session, sink::live, closed::get);
+            }
             if (filter.threadId() != null) sink.cursor(firstPage.cursor());
             if (closed.get() || expired(until)) return;
             var reset = new AtomicBoolean();
@@ -175,15 +177,17 @@ public final class SessionEventStream implements AutoCloseable {
                             },
                             sink);
             reader = current;
+            current.replayThrough(firstPage.highWatermarkSequence());
             if (closed.get()) return;
             while (!closed.get()) {
+                String before = current.cursor();
                 int delivered = current.poll();
                 if (reset.get()) return;
-                replayCaughtUp = current.replayCaughtUp();
-                if (replayCaughtUp) delivered += live.drain(session, sink::live);
+                if (current.replayCaughtUp())
+                    delivered += live.drain(session, sink::live, closed::get);
                 if (filter.threadId() != null) sink.cursor(current.cursor());
                 if (expired(until)) return;
-                if (delivered == 0) {
+                if (delivered == 0 && Objects.equals(before, current.cursor())) {
                     sink.idle();
                     current.awaitChanges(waitTime(until, pollInterval));
                 }
@@ -197,6 +201,7 @@ public final class SessionEventStream implements AutoCloseable {
             if (current != null) current.close();
             close(liveSubscription);
             closed.set(true);
+            live.clear();
         }
     }
 
@@ -219,6 +224,7 @@ public final class SessionEventStream implements AutoCloseable {
         var current = reader;
         if (current != null) current.close();
         close(liveSubscription);
+        live.clear();
     }
 
     private static void close(AutoCloseable resource) {

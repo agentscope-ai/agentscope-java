@@ -19,11 +19,12 @@ package io.agentscope.durable;
 import io.agentscope.durable.DurableTypes.LiveEvent;
 import java.util.ArrayList;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /** Best-effort previews never block publishers or advance the durable cursor. */
 final class PreviewBuffer {
-    static final int CAPACITY = 128;
+    static final int CAPACITY = EventStreamOptions.LIVE_BUFFER_CAPACITY;
     static final int MAX_ENCODED_BYTES = 64 * 1024;
     static final int BATCH = 32;
     private final ArrayBlockingQueue<LiveEvent> queue = new ArrayBlockingQueue<>(CAPACITY);
@@ -34,10 +35,18 @@ final class PreviewBuffer {
                 && queue.offer(event);
     }
 
-    int drain(DurableSession session, Consumer<LiveEvent> sink) {
+    int drain(DurableSession session, Consumer<LiveEvent> sink, BooleanSupplier closed) {
         var batch = new ArrayList<LiveEvent>(BATCH);
         queue.drainTo(batch, BATCH);
-        if (!batch.isEmpty()) session.pendingPreviews(batch).forEach(sink);
+        if (batch.isEmpty() || closed.getAsBoolean()) return 0;
+        for (var event : session.pendingPreviews(batch)) {
+            if (closed.getAsBoolean()) break;
+            sink.accept(event);
+        }
         return batch.size();
+    }
+
+    void clear() {
+        queue.clear();
     }
 }

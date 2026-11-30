@@ -45,6 +45,7 @@ public final class SessionEventSubscription implements AutoCloseable {
     private final Consumer<SessionEventSubscription> removed;
     private final ScheduledExecutorService scheduler;
     private final long pollMillis;
+    private final long retryMillis;
     private final Object lifecycle = new Object();
     private volatile SessionEventClient reader;
     private volatile Throwable lastFailure;
@@ -70,6 +71,7 @@ public final class SessionEventSubscription implements AutoCloseable {
             Consumer<Throwable> errors,
             ScheduledExecutorService scheduler,
             Duration pollInterval,
+            Duration retryInterval,
             Consumer<SessionEventSubscription> removed) {
         this.session = Objects.requireNonNull(session);
         this.filter = Objects.requireNonNull(filter);
@@ -81,6 +83,7 @@ public final class SessionEventSubscription implements AutoCloseable {
         this.errors = Objects.requireNonNull(errors);
         this.scheduler = Objects.requireNonNull(scheduler);
         this.pollMillis = pollInterval.toMillis();
+        this.retryMillis = retryInterval.toMillis();
         this.removed = Objects.requireNonNull(removed);
     }
 
@@ -93,7 +96,8 @@ public final class SessionEventSubscription implements AutoCloseable {
                             session.liveEvents()
                                     .subscribe(
                                             event -> {
-                                                if (filter.matches(session.key(), event)
+                                                if (!closed
+                                                        && filter.matches(session.key(), event)
                                                         && live.offer(event)) {
                                                     changed();
                                                 }
@@ -155,8 +159,10 @@ public final class SessionEventSubscription implements AutoCloseable {
                 snapshotPending = false;
             }
             if (closed) return;
-            if (reader.poll() > 0) delay = 0;
-            if (reader.replayCaughtUp() && live.drain(session, liveEvents) > 0) delay = 0;
+            String before = reader.cursor();
+            if (reader.poll() > 0 || !Objects.equals(before, reader.cursor())) delay = 0;
+            if (reader.replayCaughtUp() && live.drain(session, liveEvents, this::isClosed) > 0)
+                delay = 0;
             lastFailure = null;
         } catch (RuntimeException error) {
             failed = true;
@@ -170,9 +176,9 @@ public final class SessionEventSubscription implements AutoCloseable {
                 if (!closed) {
                     retryAfter =
                             failed
-                                    ? System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(pollMillis)
+                                    ? System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(retryMillis)
                                     : 0;
-                    schedule(failed ? pollMillis : signalled ? 0 : delay);
+                    schedule(failed ? retryMillis : signalled ? 0 : delay);
                 }
             }
         }
@@ -206,6 +212,7 @@ public final class SessionEventSubscription implements AutoCloseable {
             if (current != null) current.close();
         } finally {
             closeLiveSubscription();
+            live.clear();
             removed.accept(this);
         }
     }
