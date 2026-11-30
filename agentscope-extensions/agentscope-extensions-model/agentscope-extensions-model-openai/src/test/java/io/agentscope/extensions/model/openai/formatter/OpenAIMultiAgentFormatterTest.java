@@ -22,16 +22,19 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.extensions.model.openai.dto.OpenAIMessage;
+import io.agentscope.extensions.model.openai.dto.OpenAIReasoningDetail;
 import io.agentscope.extensions.model.openai.dto.OpenAIRequest;
 import io.agentscope.extensions.model.openai.dto.OpenAITool;
 import io.agentscope.extensions.model.openai.dto.OpenAIToolFunction;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
@@ -208,6 +211,36 @@ class OpenAIMultiAgentFormatterTest {
         // Should have: system + merged conversation + assistant tool + tool result
         assertTrue(result.size() >= 3);
         assertEquals("system", result.get(0).getRole());
+    }
+
+    @Test
+    @DisplayName("Should detect reasoning details on any thinking block")
+    void testReasoningDetailsOnLaterThinkingBlockStayUnmerged() {
+        OpenAIReasoningDetail detail = new OpenAIReasoningDetail();
+        detail.setType("reasoning.encrypted");
+        detail.setData("encrypted-signature");
+        Map<String, Object> metadata = new HashMap<>();
+        metadata.put(ThinkingBlock.METADATA_REASONING_DETAILS, List.of(detail));
+
+        Msg msg =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(
+                                List.of(
+                                        ThinkingBlock.builder().thinking("A").build(),
+                                        ThinkingBlock.builder()
+                                                .thinking("B")
+                                                .metadata(metadata)
+                                                .build()))
+                        .build();
+
+        List<OpenAIMessage> result = formatter.format(List.of(msg));
+
+        assertEquals(1, result.size());
+        assertEquals("assistant", result.get(0).getRole());
+        assertEquals("AB", result.get(0).getReasoningContent());
+        assertNotNull(result.get(0).getReasoningDetails());
+        assertEquals("encrypted-signature", result.get(0).getReasoningDetails().get(0).getData());
     }
 
     @Test

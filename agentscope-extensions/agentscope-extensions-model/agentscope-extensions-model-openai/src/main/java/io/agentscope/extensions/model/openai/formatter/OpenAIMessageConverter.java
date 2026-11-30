@@ -337,32 +337,43 @@ public class OpenAIMessageConverter {
             builder.content("");
         }
 
-        // Handle ThinkingBlock for reasoning models (e.g. Gemini via OpenRouter)
-        // These models require reasoning content to be preserved in history
-        ThinkingBlock thinkingBlock = msg.getFirstContentBlock(ThinkingBlock.class);
-        if (thinkingBlock != null) {
-            String thinking = thinkingBlock.getThinking();
-            if (thinking != null && !thinking.isEmpty()) {
-                builder.reasoningContent(thinking);
-            }
+        // Handle ThinkingBlocks for reasoning models (e.g. Gemini via OpenRouter)
+        // These models require reasoning content to be preserved in history. Multiple blocks are
+        // concatenated without a separator, matching ThinkingAccumulator's streaming merge.
+        List<ThinkingBlock> thinkingBlocks = msg.getContentBlocks(ThinkingBlock.class);
+        if (!thinkingBlocks.isEmpty()) {
+            StringBuilder reasoningContent = new StringBuilder();
+            List<OpenAIReasoningDetail> reasoningDetails = new ArrayList<>();
 
-            // Restore reasoning_details from ThinkingBlock metadata
-            // This is needed for OpenRouter/Gemini models that use reasoning tokens
-            if (thinkingBlock.getMetadata() != null) {
-                Object detailsObj =
-                        thinkingBlock.getMetadata().get(ThinkingBlock.METADATA_REASONING_DETAILS);
-                if (detailsObj instanceof List<?> list && !list.isEmpty()) {
-                    List<OpenAIReasoningDetail> details = new ArrayList<>();
-                    for (Object item : list) {
-                        OpenAIReasoningDetail detail = toRequestReasoningDetail(item);
-                        if (detail != null) {
-                            details.add(detail);
+            for (ThinkingBlock thinkingBlock : thinkingBlocks) {
+                String thinking = thinkingBlock.getThinking();
+                if (thinking != null && !thinking.isEmpty()) {
+                    reasoningContent.append(thinking);
+                }
+
+                // Restore reasoning_details from ThinkingBlock metadata
+                // This is needed for OpenRouter/Gemini models that use reasoning tokens
+                if (thinkingBlock.getMetadata() != null) {
+                    Object detailsObj =
+                            thinkingBlock
+                                    .getMetadata()
+                                    .get(ThinkingBlock.METADATA_REASONING_DETAILS);
+                    if (detailsObj instanceof List<?> list) {
+                        for (Object item : list) {
+                            OpenAIReasoningDetail detail = toRequestReasoningDetail(item);
+                            if (detail != null) {
+                                reasoningDetails.add(detail);
+                            }
                         }
                     }
-                    if (!details.isEmpty()) {
-                        builder.reasoningDetails(details);
-                    }
                 }
+            }
+
+            if (reasoningContent.length() > 0) {
+                builder.reasoningContent(reasoningContent.toString());
+            }
+            if (!reasoningDetails.isEmpty()) {
+                builder.reasoningDetails(reasoningDetails);
             }
         }
 

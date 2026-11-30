@@ -192,11 +192,13 @@ public class OpenAIMultiAgentFormatter extends OpenAIChatFormatter {
      * on an individual assistant message (cannot be merged into a user history message).
      */
     private boolean hasReasoningDetails(Msg msg) {
-        ThinkingBlock tb = msg.getFirstContentBlock(ThinkingBlock.class);
-        if (tb == null || tb.getMetadata() == null) {
-            return false;
+        for (ThinkingBlock tb : msg.getContentBlocks(ThinkingBlock.class)) {
+            if (tb.getMetadata() != null
+                    && tb.getMetadata().containsKey(ThinkingBlock.METADATA_REASONING_DETAILS)) {
+                return true;
+            }
         }
-        return tb.getMetadata().containsKey(ThinkingBlock.METADATA_REASONING_DETAILS);
+        return false;
     }
 
     /**
