@@ -42,6 +42,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.stream.Stream;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Mono;
@@ -51,6 +52,9 @@ import reactor.core.scheduler.Schedulers;
 public final class HarnessContextBuilder implements ModelRequestPreparer {
     /** Source id of the context item that carries the rendered skill catalog. */
     public static final String SKILL_CATALOG_SOURCE_ID = "harness:skills";
+
+    /** Source id of the context item that carries the session id and the resolved date. */
+    public static final String SESSION_STATE_SOURCE_ID = "harness:session-state";
 
     private static final String ORIGINAL_SYSTEM_INPUTS =
             "agentscope.context.original_system_inputs";
@@ -66,6 +70,7 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
     private static final List<String> MATERIAL_KINDS =
             List.of(
                     "harness_instructions",
+                    "session_state",
                     "runtime_materials",
                     "workspace_materials",
                     SKILL_CATALOG);
@@ -484,7 +489,7 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                                     .filter(item -> kind.equals(materialKind(item)))
                                     .toList());
             if (text.isBlank()) continue;
-            boolean system = "harness_instructions".equals(kind);
+            boolean system = "harness_instructions".equals(kind) || "session_state".equals(kind);
             messages.add(
                     Msg.builder()
                             .id("harness:" + kind)
@@ -511,10 +516,13 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
     private static String materialKind(ContextItem item) {
         return switch (item.placement()) {
             case SYSTEM -> "harness_instructions";
-            case RUNTIME ->
-                    SKILL_CATALOG_SOURCE_ID.equals(item.sourceId())
-                            ? SKILL_CATALOG
-                            : "runtime_materials";
+            case RUNTIME -> {
+                // The session id and date are framework control state, not business runtime data.
+                if (SESSION_STATE_SOURCE_ID.equals(item.sourceId())) yield "session_state";
+                yield SKILL_CATALOG_SOURCE_ID.equals(item.sourceId())
+                        ? SKILL_CATALOG
+                        : "runtime_materials";
+            }
             case REFERENCE -> "workspace_materials";
         };
     }
@@ -537,7 +545,11 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
         return purpose == Purpose.REASONING ? project(input, snapshot) : input;
     }
 
-    /** Stable layout: system, skills, conversation, pending deliveries, state, references. */
+    /**
+     * Stable layout: system, skills, conversation, pending deliveries, state, references. Inside
+     * the system message, middleware-supplied state merges last so that a change to it leaves the
+     * instruction prefix cacheable.
+     */
     private static ModelCallInput layout(ModelCallInput input, List<Msg> canonical) {
         List<Msg> ordered = new ArrayList<>();
         List<Msg> systems =
@@ -547,15 +559,22 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                         .equals(systems.get(0).getMetadata().get(Msg.METADATA_REMINDER_KIND))) {
             ordered.add(systems.get(0));
         } else if (!systems.isEmpty()) {
+            List<Msg> merged =
+                    Stream.concat(
+                                    systems.stream().filter(msg -> !middlewareState(msg)),
+                                    systems.stream().filter(HarnessContextBuilder::middlewareState))
+                            .toList();
             List<String> content = new ArrayList<>();
             List<Msg> originals = new ArrayList<>();
-            for (Msg msg : systems) {
+            for (Msg msg : merged) {
                 // SYSTEM messages are validated to text blocks only, so the text content is
                 // the whole content.
                 String text = msg.getTextContent();
                 if (!text.isEmpty()) content.add(text);
                 if (!"harness_instructions"
-                        .equals(msg.getMetadata().get(Msg.METADATA_REMINDER_KIND)))
+                                .equals(msg.getMetadata().get(Msg.METADATA_REMINDER_KIND))
+                        && !"session_state"
+                                .equals(msg.getMetadata().get(Msg.METADATA_REMINDER_KIND)))
                     originals.add(msg);
             }
             Map<String, Object> metadata = new LinkedHashMap<>(systems.get(0).getMetadata());
@@ -674,6 +693,13 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
     private static boolean synthetic(Msg msg) {
         return msg.getMetadata() != null
                 && Boolean.TRUE.equals(msg.getMetadata().get(Msg.METADATA_SYNTHETIC));
+    }
+
+    /** Synthetic SYSTEM messages outside the harness material kinds are middleware state. */
+    private static boolean middlewareState(Msg msg) {
+        return synthetic(msg)
+                && !MATERIAL_KINDS.contains(
+                        String.valueOf(msg.getMetadata().get(Msg.METADATA_REMINDER_KIND)));
     }
 
     private static String escape(String text) {

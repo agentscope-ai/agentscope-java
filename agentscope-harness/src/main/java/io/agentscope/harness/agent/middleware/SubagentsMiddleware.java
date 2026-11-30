@@ -696,9 +696,8 @@ public class SubagentsMiddleware implements HarnessRuntimeMiddleware {
 
     /**
      * Renders the {@code ## Subagents} system-prompt section for the supplied entries. Shared
-     * with {@link DynamicSubagentsMiddleware}. Contains only per-configuration stable guidance —
-     * the volatile agent catalog and async task summary travel in the tail state message (see
-     * {@link #buildSubagentStateMsg}) so the system head stays byte-stable across steps.
+     * with {@link DynamicSubagentsMiddleware}. Contains only per-configuration stable guidance;
+     * the agent catalog and async task summary are supplied by {@link #buildSubagentStateMsg}.
      */
     public static String renderSubagentSection(List<SubagentEntry> entries, boolean isSessionMode) {
         String spawnName = isSessionMode ? "sessions_spawn" : "agent_spawn";
@@ -730,12 +729,13 @@ public class SubagentsMiddleware implements HarnessRuntimeMiddleware {
     }
 
     /**
-     * Builds the synthetic tail message carrying the volatile subagent state: the available agent
+     * Builds the synthetic system message carrying the subagent state: the available agent
      * catalog and the async task summary. Returns {@code null} when both parts are empty.
      *
-     * <p>Role and metadata mirror {@link #buildDeliveryReminder}: the harness layout places this
-     * message after the conversation (same zone as {@code runtime_materials} and {@code
-     * plan_state}), and compaction keeps this request-only projection out of the durable summary.
+     * <p>The system role distinguishes framework control state from user requests and delivered
+     * task output. Harness merges it into the leading system message, after the stable sources,
+     * so the catalog never trails a tool result as an apparent user turn. It remains a
+     * request-only projection, excluded from the durable summary.
      */
     static Msg buildSubagentStateMsg(List<SubagentEntry> entries, String taskSummary) {
         String catalog = renderSubagentCatalog(entries);
@@ -752,7 +752,8 @@ public class SubagentsMiddleware implements HarnessRuntimeMiddleware {
         }
         sb.append("</RUNTIME_STATE>");
         return Msg.builder()
-                .role(MsgRole.USER)
+                // The catalog and task status are framework state, not a user request.
+                .role(MsgRole.SYSTEM)
                 .name("system")
                 .content(TextBlock.builder().text(sb.toString()).build())
                 .metadata(

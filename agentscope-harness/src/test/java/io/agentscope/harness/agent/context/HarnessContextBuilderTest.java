@@ -65,6 +65,93 @@ class HarnessContextBuilderTest {
     @TempDir Path directory;
 
     @Test
+    void sessionFactsUseSystemWhileBusinessDataRemainsUserAndRebuildReplacesOldFacts() {
+        RuntimeContext context = RuntimeContext.empty();
+        WorkspaceContextMaterials.register(
+                context,
+                List.of(
+                        ContextItem.runtimeState(
+                                "session_state", "harness:session-state", false, "old-date"),
+                        ContextItem.runtimeState(
+                                "business", "business:status", true, "business data")));
+        HarnessContextBuilder builder =
+                new HarnessContextBuilder(ContextPolicy.defaults(), null, null);
+        ModelCallInput first =
+                builder.prepare(
+                                mock(Agent.class),
+                                context,
+                                input(10000, "Continue diagnosis"),
+                                "first",
+                                ModelRequestPreparer.Purpose.REASONING)
+                        .block();
+        assertEquals(MsgRole.SYSTEM, first.messages().get(0).getRole());
+        assertTrue(first.messages().get(0).getTextContent().contains("old-date"));
+        assertFalse(first.messages().get(0).getTextContent().contains("business data"));
+        assertTrue(
+                first.messages().stream()
+                        .anyMatch(
+                                message ->
+                                        message.getRole() == MsgRole.USER
+                                                && message.getTextContent()
+                                                        .contains("business data")));
+        WorkspaceContextMaterials.register(
+                context,
+                List.of(
+                        ContextItem.runtimeState(
+                                "session_state", "harness:session-state", false, "new-date")));
+        ModelCallInput second =
+                builder.prepare(
+                                mock(Agent.class),
+                                context,
+                                first,
+                                "second",
+                                ModelRequestPreparer.Purpose.REASONING)
+                        .block();
+        ModelCallInput third =
+                builder.prepare(
+                                mock(Agent.class),
+                                context,
+                                second,
+                                "third",
+                                ModelRequestPreparer.Purpose.REASONING)
+                        .block();
+        assertFalse(second.messages().get(0).getTextContent().contains("old-date"));
+        String system = second.messages().get(0).getTextContent();
+        assertTrue(system.contains("new-date"));
+        assertEquals(system.indexOf("new-date"), system.lastIndexOf("new-date"));
+        assertEquals(system, third.messages().get(0).getTextContent());
+    }
+
+    @Test
+    void sessionFactsRemainOptionalUnderBudgetAfterTheirRoleChanges() {
+        List<ContextManifest> manifests = new ArrayList<>();
+        ContextPolicy policy =
+                new ContextPolicy(100, 20, 1, ContextTokenEstimator.approximate(), manifests::add);
+        RuntimeContext context = RuntimeContext.empty();
+        WorkspaceContextMaterials.register(
+                context,
+                List.of(
+                        ContextItem.runtimeState(
+                                "session_state",
+                                "harness:session-state",
+                                false,
+                                "date".repeat(2000))));
+        ModelCallInput prepared =
+                new HarnessContextBuilder(policy, null, null)
+                        .prepare(
+                                mock(Agent.class),
+                                context,
+                                input(1000, "Continue diagnosis"),
+                                "budget",
+                                ModelRequestPreparer.Purpose.REASONING)
+                        .block();
+        assertEquals(1, prepared.messages().size());
+        assertEquals(MsgRole.USER, prepared.messages().get(0).getRole());
+        assertTrue(
+                manifests.get(0).transforms().contains("omitted_for_budget:harness:session-state"));
+    }
+
+    @Test
     void optionalMemoryYieldsToCurrentUserAndManifestRecordsOmission() {
         var manifests = new ArrayList<ContextManifest>();
         var policy =
