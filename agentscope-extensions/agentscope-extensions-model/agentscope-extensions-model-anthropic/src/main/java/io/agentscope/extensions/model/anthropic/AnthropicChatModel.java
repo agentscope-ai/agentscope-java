@@ -29,6 +29,7 @@ import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ModelContextWindows;
 import io.agentscope.core.model.ModelException;
+import io.agentscope.core.model.ModelSchedulers;
 import io.agentscope.core.model.ModelUtils;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.model.transport.ProxyConfig;
@@ -48,7 +49,6 @@ import org.slf4j.LoggerFactory;
 import reactor.core.Exceptions;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
-import reactor.core.scheduler.Schedulers;
 
 /**
  * Anthropic Chat Model implementation using the official Anthropic Java SDK.
@@ -343,9 +343,7 @@ public class AnthropicChatModel extends ChatModelBase {
 
                                     // Convert the SDK's Stream to Flux
                                     return AnthropicResponseParser.parseStreamEvents(
-                                                    Flux.fromStream(streamResponse.stream())
-                                                            .subscribeOn(
-                                                                    Schedulers.boundedElastic()),
+                                                    Flux.fromStream(streamResponse.stream()),
                                                     startTime)
                                             .doFinally(
                                                     signalType -> {
@@ -380,7 +378,10 @@ public class AnthropicChatModel extends ChatModelBase {
 
         // Apply timeout and retry if configured
         return ModelUtils.applyTimeoutAndRetry(
-                        responseFlux.subscribeOn(Schedulers.boundedElastic()),
+                        responseFlux.subscribeOn(
+                                streamEnabled
+                                        ? ModelSchedulers.streams()
+                                        : ModelSchedulers.requests()),
                         options,
                         defaultOptions,
                         modelName,
