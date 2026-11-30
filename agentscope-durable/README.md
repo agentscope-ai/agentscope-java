@@ -313,7 +313,7 @@ Backend at application shutdown; the application owns the supplied pool.
 
 Schema initialization also creates the binary-collation indexes used for prefix pagination.
 For an existing database, run the initializer with the provisioning identity to install
-`durable_parts_prefix` and `durable_records_prefix`. Ordinary runtime startup uses
+`durable_parts_key_order` and `durable_records_key_order`. Ordinary runtime startup uses
 the existing schema.
 
 Runtime scans durable ready work and renews ownership while executing it. Fencing

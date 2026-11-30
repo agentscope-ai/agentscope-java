@@ -218,33 +218,46 @@ final class FileRecordStore implements RecordStore {
                                 limit));
     }
 
+    @Override
     public List<Work> ready(String queue, int limit) {
+        return scan(records -> readyPage(records, queue, limit));
+    }
+
+    @Override
+    public List<Work> ready(String queue, String scope, int limit) {
+        if (scope == null) return ready(queue, limit);
+        ensureOpen();
+        var path = root.resolve(DurableJson.digest(scope) + ".json");
+        return locked(
+                path,
+                () ->
+                        readyPage(
+                                Files.exists(path) ? Stream.of(read(path)) : Stream.empty(),
+                                queue,
+                                limit));
+    }
+
+    private static List<Work> readyPage(Stream<JsonNode> records, String queue, int limit) {
         long now = System.currentTimeMillis();
-        return scan(
-                records ->
-                        records.flatMap(
-                                        r ->
-                                                r.path("queues").path(queue).properties().stream()
-                                                        .map(
-                                                                entry ->
-                                                                        new Work(
-                                                                                r.required("scope")
-                                                                                        .asText(),
-                                                                                entry.getKey(),
-                                                                                entry.getValue()
-                                                                                        .required(
-                                                                                                "at")
-                                                                                        .asLong(),
-                                                                                entry.getValue()
-                                                                                        .required(
-                                                                                                "value"))))
-                                .filter(w -> w.readyAt() <= now)
-                                .sorted(
-                                        Comparator.comparingLong(Work::readyAt)
-                                                .thenComparing(Work::scope)
-                                                .thenComparing(Work::workId))
-                                .limit(limit(limit))
-                                .toList());
+        return records.flatMap(
+                        record ->
+                                record.path("queues").path(queue).properties().stream()
+                                        .map(
+                                                item ->
+                                                        new Work(
+                                                                record.required("scope").asText(),
+                                                                item.getKey(),
+                                                                item.getValue()
+                                                                        .required("at")
+                                                                        .asLong(),
+                                                                item.getValue().required("value"))))
+                .filter(work -> work.readyAt() <= now)
+                .sorted(
+                        Comparator.comparingLong(Work::readyAt)
+                                .thenComparing(Work::scope)
+                                .thenComparing(Work::workId))
+                .limit(limit(limit))
+                .toList();
     }
 
     private static DurableException unavailable(IOException e) {
