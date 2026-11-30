@@ -107,6 +107,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
     private final ModelExecutions modelExecutions;
     private final String modelRoute;
     private final Duration replyTimeout;
+    private final boolean thinkingEvents;
     private final AgentScopeToolHooks toolHooks;
 
     private AgentScopeAdapter(
@@ -121,6 +122,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 null,
                 null,
                 ExecutionConfig.MODEL_DEFAULTS.getTimeout(),
+                true,
                 AgentScopeToolHooks.NONE);
     }
 
@@ -132,7 +134,9 @@ public final class AgentScopeAdapter implements HarnessAdapter {
             ModelExecutions modelExecutions,
             String modelRoute,
             Duration replyTimeout,
+            boolean thinkingEvents,
             AgentScopeToolHooks toolHooks) {
+        this.thinkingEvents = thinkingEvents;
         this.replyTimeout = replyTimeout;
         this.publisher = publisher;
         this.modelExecutions = modelExecutions;
@@ -153,7 +157,22 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 modelExecutions,
                 modelRoute,
                 replyTimeout,
+                thinkingEvents,
                 hooks);
+    }
+
+    /** Publish native thinking presentation events to the replayable Session stream (default true). */
+    public AgentScopeAdapter withThinkingEvents(boolean enabled) {
+        return new AgentScopeAdapter(
+                factory,
+                executors,
+                bindings,
+                publisher,
+                modelExecutions,
+                modelRoute,
+                replyTimeout,
+                enabled,
+                toolHooks);
     }
 
     /** Dispatch reasoning model calls to a durable message queue. */
@@ -174,6 +193,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 null,
                 null,
                 replyTimeout,
+                thinkingEvents,
                 toolHooks);
     }
 
@@ -194,6 +214,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 Objects.requireNonNull(executions),
                 DurableJson.text(route, "model route"),
                 replyTimeout,
+                thinkingEvents,
                 toolHooks);
     }
 
@@ -361,7 +382,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
     public void execute(HarnessContext context) {
         if (pauseIfRequested(context)) return;
         if (context.draining()) return;
-        var log = new BackendThreadJournal(context, executors, bindings);
+        var log = new BackendThreadJournal(context, executors, bindings, thinkingEvents);
         var turnId = context.lease().turnId();
         if (log.hasUnsettledNativeTools(turnId)
                 && resolveNativeToolOutcomes(context, log, JournalProjection.read(log)) == null)
@@ -873,7 +894,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
             throw new DurableException(
                     DurableException.Code.CONFLICT,
                     "External tool outcome requires reconciliation");
-        var log = new BackendThreadJournal(context, executors, bindings);
+        var log = new BackendThreadJournal(context, executors, bindings, thinkingEvents);
         var projection = JournalProjection.read(log);
         String turnId = context.lease().turnId();
         var thread = context.lease().thread();
