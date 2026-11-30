@@ -114,6 +114,35 @@ class DeepSeekFormatterTest {
     }
 
     @Test
+    @DisplayName("Replays all thinking blocks with the tool call")
+    void replaysAllThinkingBlocksWithToolCall() {
+        List<Msg> messages =
+                List.of(
+                        Msg.builder()
+                                .role(MsgRole.USER)
+                                .content(List.of(TextBlock.builder().text("Look up x").build()))
+                                .build(),
+                        Msg.builder()
+                                .role(MsgRole.ASSISTANT)
+                                .content(
+                                        List.of(
+                                                ThinkingBlock.builder().thinking("A").build(),
+                                                ThinkingBlock.builder().thinking("B").build(),
+                                                ToolUseBlock.builder()
+                                                        .id("call_1")
+                                                        .name("lookup")
+                                                        .input(Map.of())
+                                                        .build()))
+                                .build());
+
+        List<OpenAIMessage> result = new DeepSeekFormatter().format(messages);
+
+        assertEquals(2, result.size());
+        assertEquals("AB", result.get(1).getReasoningContent());
+        assertEquals("call_1", result.get(1).getToolCalls().get(0).getId());
+    }
+
+    @Test
     @DisplayName("Appends empty user message only when enabled and ending with assistant")
     void appendsEmptyUserMessageOnlyWhenEnabledAndEndingWithAssistant() {
         List<Msg> messages =

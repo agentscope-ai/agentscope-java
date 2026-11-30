@@ -789,23 +789,61 @@ class OpenAIMessageConverterTest {
         }
 
         @Test
-        @DisplayName("Should use first thinking block only (getFirstContentBlock behavior)")
-        void testMultipleThinkingBlocks() {
-            ThinkingBlock thinking1 = ThinkingBlock.builder().thinking("First thought").build();
-            ThinkingBlock thinking2 = ThinkingBlock.builder().thinking("Second thought").build();
-            TextBlock textBlock = TextBlock.builder().text("Answer").build();
+        @DisplayName("Should concatenate all thinking blocks and preserve tool calls")
+        void testMultipleThinkingBlocksWithToolCall() {
+            ThinkingBlock thinking1 = ThinkingBlock.builder().thinking("A").build();
+            ThinkingBlock thinking2 = ThinkingBlock.builder().thinking("B").build();
+            ToolUseBlock toolUseBlock =
+                    ToolUseBlock.builder().id("call_1").name("lookup").input(Map.of()).build();
 
             Msg msg =
                     Msg.builder()
                             .role(MsgRole.ASSISTANT)
-                            .content(List.of(thinking1, thinking2, textBlock))
+                            .content(List.of(thinking1, thinking2, toolUseBlock))
                             .build();
 
             OpenAIMessage result = converter.convertToMessage(msg, false);
 
             assertNotNull(result);
-            // Implementation uses getFirstContentBlock, so only first ThinkingBlock is used
-            assertEquals("First thought", result.getReasoningContent());
+            assertEquals("AB", result.getReasoningContent());
+            assertNotNull(result.getToolCalls());
+            assertEquals("call_1", result.getToolCalls().get(0).getId());
+        }
+
+        @Test
+        @DisplayName("Should concatenate reasoning details from all thinking blocks")
+        void testMultipleThinkingBlocksConcatenateReasoningDetails() {
+            OpenAIReasoningDetail detail1 = new OpenAIReasoningDetail();
+            detail1.setType("reasoning.encrypted");
+            detail1.setData("detail-a");
+            OpenAIReasoningDetail detail2 = new OpenAIReasoningDetail();
+            detail2.setType("reasoning.encrypted");
+            detail2.setData("detail-b");
+
+            Map<String, Object> metadata1 = new HashMap<>();
+            metadata1.put(ThinkingBlock.METADATA_REASONING_DETAILS, List.of(detail1));
+            Map<String, Object> metadata2 = new HashMap<>();
+            metadata2.put(ThinkingBlock.METADATA_REASONING_DETAILS, List.of(detail2));
+
+            ThinkingBlock thinking1 =
+                    ThinkingBlock.builder().thinking("A").metadata(metadata1).build();
+            ThinkingBlock thinking2 =
+                    ThinkingBlock.builder().thinking("B").metadata(metadata2).build();
+
+            Msg msg =
+                    Msg.builder()
+                            .role(MsgRole.ASSISTANT)
+                            .content(List.of(thinking1, thinking2))
+                            .build();
+
+            OpenAIMessage result = converter.convertToMessage(msg, false);
+
+            assertNotNull(result);
+            assertEquals("AB", result.getReasoningContent());
+            assertNotNull(result.getReasoningDetails());
+            assertEquals(2, result.getReasoningDetails().size());
+            assertEquals("detail-a", result.getReasoningDetails().get(0).getData());
+            assertEquals("detail-b", result.getReasoningDetails().get(1).getData());
         }
     }
 
