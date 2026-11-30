@@ -626,9 +626,6 @@ final class HarnessAgentBuilderSupport {
 
             sub.middlewares(capturedMiddlewares);
             sub.hooks(capturedHooks);
-            // Inherited hooks may contribute tools; keep them inside the declaration allowlist
-            // and the child's effective tool policy instead of letting them bypass it.
-            sub.inheritedHookToolAllowlist(decl.getTools());
             return sub.build();
         };
     }

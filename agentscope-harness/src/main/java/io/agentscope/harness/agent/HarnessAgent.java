@@ -1580,13 +1580,6 @@ public class HarnessAgent implements Agent, AutoCloseable {
 
         ToolsConfig toolsConfigOverride;
 
-        /**
-         * Declaration tool allowlist for an automatically constructed declared child. When
-         * non-null, hook-contributed tools must also satisfy the child's effective tool policy;
-         * without it hook contributions register normally.
-         */
-        List<String> inheritedHookToolAllowlist;
-
         McpServerRegistrationListener mcpServerRegistrationListener;
 
         SandboxFilesystemSpec sandboxFilesystemSpec;
@@ -1952,16 +1945,6 @@ public class HarnessAgent implements Agent, AutoCloseable {
                     hook(h);
                 }
             }
-            return this;
-        }
-
-        /**
-         * Restricts inherited hook-contributed tools to {@code allowlist} and the child's
-         * effective tool policy. Internal: used by {@code buildDeclaredFactory} so inherited hooks
-         * cannot re-enable tools the declaration or the parent's config removed.
-         */
-        Builder inheritedHookToolAllowlist(List<String> allowlist) {
-            this.inheritedHookToolAllowlist = allowlist;
             return this;
         }
 
@@ -3496,17 +3479,11 @@ public class HarnessAgent implements Agent, AutoCloseable {
             // ---- Build inner ReActAgent ----
             inner.middleware(new HarnessToolBindings(Collections.unmodifiableMap(frameworkTools)));
             inner.toolkit(agentToolkit);
-            if (inheritedHookToolAllowlist != null) {
-                List<String> hookToolAllowlist = inheritedHookToolAllowlist;
-                ToolsConfig hookToolPolicy = resolvedToolsConfig;
-                // Filter before installation so inherited hooks cannot re-enable tools that the
-                // declaration allowlist or the child's effective tool policy removed.
-                inner.hookToolFilter(
-                        toolName ->
-                                (hookToolAllowlist.isEmpty()
-                                                || hookToolAllowlist.contains(toolName))
-                                        && ToolFilter.isAllowed(toolName, hookToolPolicy));
-            }
+            // Filter hook contributions before installation so no agent path can re-enable a
+            // tool the effective policy removed: root agent, general-purpose, and declared
+            // children all share one predicate. A null config allows every contribution.
+            ToolsConfig hookToolPolicy = resolvedToolsConfig;
+            inner.hookToolFilter(toolName -> ToolFilter.isAllowed(toolName, hookToolPolicy));
             ReActAgent delegate = inner.build();
             // Core adds tools during build; finish ownership before exposing the agent.
             captureFrameworkTools(delegate.getToolkit(), coreInheritedNames, frameworkTools);

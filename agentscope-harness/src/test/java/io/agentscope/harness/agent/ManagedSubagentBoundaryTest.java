@@ -366,6 +366,37 @@ class ManagedSubagentBoundaryTest {
                 "hook tool filtering must not change the general-purpose subagent path");
     }
 
+    @Test
+    void generalPurposeSubagentDropsDeniedHookTool() {
+        var cfg = new ToolsConfig();
+        cfg.setDeny(List.of("hook_extra"));
+        Hook hook = hookContributing(tool("hook_extra"));
+        var parent = parentBuilder().toolsConfig(cfg).hook(hook);
+
+        HarnessAgent child =
+                (HarnessAgent)
+                        HarnessAgentBuilderSupport.buildGeneralPurposeFactory(
+                                        parent, workspace, null)
+                                .create(RuntimeContext.empty());
+
+        Assertions.assertFalse(
+                child.getToolkit().getToolNames().contains("hook_extra"),
+                "general-purpose must not re-enable a parent-denied hook tool");
+    }
+
+    @Test
+    void rootAgentDropsDeniedHookTool() {
+        var cfg = new ToolsConfig();
+        cfg.setDeny(List.of("hook_extra"));
+        Hook hook = hookContributing(tool("hook_extra"));
+
+        HarnessAgent root = parentBuilder().toolsConfig(cfg).hook(hook).build();
+
+        Assertions.assertFalse(
+                root.getToolkit().getToolNames().contains("hook_extra"),
+                "the root agent must not install a hook tool the effective policy denies");
+    }
+
     private HarnessAgent.Builder parentBuilder() {
         return HarnessAgent.builder()
                 .model(Mockito.mock(Model.class))
