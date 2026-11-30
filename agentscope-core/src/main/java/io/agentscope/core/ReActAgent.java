@@ -7665,6 +7665,11 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 for (String toolName : hookTools.getToolNames().stream().sorted().toList()) {
                     if (hookToolFilter.test(toolName)) {
                         agentToolkit.registerAgentTool(hookTools.getTool(toolName));
+                    } else {
+                        log.warn(
+                                "Hook-contributed tool '{}' was rejected by hookToolFilter and"
+                                        + " will not be installed.",
+                                toolName);
                     }
                 }
             }
