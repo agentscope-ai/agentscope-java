@@ -357,6 +357,28 @@ class GenerateOptionsTest {
     }
 
     @Test
+    void mergesHttpHeadersCaseInsensitivelyAcrossOptionLayers() {
+        var primary =
+                GenerateOptions.builder()
+                        .additionalHeader("anthropic-version", "2023-06-01")
+                        .additionalBodyParam("Foo", 1)
+                        .build();
+        var fallback =
+                GenerateOptions.builder()
+                        .additionalHeader("Anthropic-Version", "2026-10-21")
+                        .additionalHeader("X-Custom", "retained")
+                        .additionalBodyParam("foo", 2)
+                        .build();
+
+        var merged = GenerateOptions.mergeOptions(primary, fallback);
+
+        assertEquals(
+                Map.of("anthropic-version", "2023-06-01", "X-Custom", "retained"),
+                merged.getAdditionalHeaders());
+        assertEquals(Map.of("Foo", 1, "foo", 2), merged.getAdditionalBodyParams());
+    }
+
+    @Test
     @DisplayName("Should set additional headers using map")
     void testSetAdditionalHeadersMap() {
         Map<String, String> headers = Map.of("Header1", "Value1", "Header2", "Value2");
