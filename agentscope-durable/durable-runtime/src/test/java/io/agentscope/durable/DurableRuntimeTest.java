@@ -35,6 +35,7 @@ import io.agentscope.durable.DurableTypes.TurnReceipt;
 import io.agentscope.durable.DurableTypes.TurnStatus;
 import io.agentscope.durable.DurableTypes.TurnView;
 import java.time.Duration;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -84,6 +85,42 @@ class DurableRuntimeTest {
                     assertThrows(ExecutionException.class, () -> future.get(5, TimeUnit.SECONDS));
             assertInstanceOf(TimeoutException.class, error.getCause());
             assertTrue(error.getCause().getMessage().contains("turn-1"));
+        }
+    }
+
+    @Test
+    void awaitTimesOutWhileAnObservationIsBlocked() throws Exception {
+        var backend = backend();
+        var pollEntered = new CountDownLatch(1);
+        var unblockPoll = new CountDownLatch(1);
+        when(backend.turn(thread, "turn-1"))
+                .thenAnswer(
+                        invocation -> {
+                            pollEntered.countDown();
+                            if (!unblockPoll.await(8, TimeUnit.SECONDS)) {
+                                throw new AssertionError("Test did not release the backend poll");
+                            }
+                            return succeeded();
+                        });
+        try (var runtime =
+                DurableRuntime.builder()
+                        .backend(backend)
+                        .definition("agent", "v1", "1")
+                        .observerParallelism(1)
+                        .build()) {
+            var turn = runtime.createSession(key, "agent").submit("r1", "input");
+            try {
+                var future = turn.await(Duration.ofMillis(500)).toCompletableFuture();
+                assertTrue(pollEntered.await(2, TimeUnit.SECONDS));
+                var error =
+                        assertThrows(
+                                ExecutionException.class, () -> future.get(2, TimeUnit.SECONDS));
+                assertInstanceOf(TimeoutException.class, error.getCause());
+                assertTrue(error.getCause().getMessage().contains("turn-1"));
+            } finally {
+                unblockPoll.countDown();
+            }
+            assertEquals(TurnStatus.SUCCEEDED, turn.status().status());
         }
     }
 

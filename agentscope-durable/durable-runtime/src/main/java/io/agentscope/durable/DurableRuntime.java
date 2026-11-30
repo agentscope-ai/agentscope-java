@@ -123,6 +123,7 @@ public final class DurableRuntime implements AutoCloseable {
             Executors.newScheduledThreadPool(2, r -> daemon(r, "durable-timer"));
     private final ExecutorService workers;
     private final ScheduledThreadPoolExecutor observers;
+    private final ScheduledThreadPoolExecutor awaitDeadlines;
     private final Set<SessionEventSubscription> subscriptions = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean started = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
@@ -224,6 +225,9 @@ public final class DurableRuntime implements AutoCloseable {
                         b.observerParallelism, r -> daemon(r, "durable-observer"));
         observers.setRemoveOnCancelPolicy(true);
         observers.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+        awaitDeadlines =
+                new ScheduledThreadPoolExecutor(1, r -> daemon(r, "durable-await-deadline"));
+        awaitDeadlines.setRemoveOnCancelPolicy(true);
     }
 
     public static Builder builder() {
@@ -403,6 +407,14 @@ public final class DurableRuntime implements AutoCloseable {
         var result = new CompletableFuture<TurnView>();
         waits.add(result);
         var enqueued = new AtomicBoolean();
+        Runnable expire =
+                () ->
+                        result.completeExceptionally(
+                                new TimeoutException(
+                                        "Timed out observing Turn "
+                                                + session.key()
+                                                + "/"
+                                                + turnId));
         Runnable check =
                 () -> {
                     if (result.isDone()) return;
@@ -421,13 +433,6 @@ public final class DurableRuntime implements AutoCloseable {
                             return;
                         }
                     }
-                    if (System.nanoTime() - deadline >= 0)
-                        result.completeExceptionally(
-                                new TimeoutException(
-                                        "Timed out observing Turn "
-                                                + session.key()
-                                                + "/"
-                                                + turnId));
                 };
         AutoCloseable notification = observeWait(session.key().session(), result, enqueued, check);
         result.whenComplete(
@@ -444,9 +449,12 @@ public final class DurableRuntime implements AutoCloseable {
                     observers.scheduleWithFixedDelay(
                             check, 0, observationInterval.toMillis(), TimeUnit.MILLISECONDS);
             result.whenComplete((view, error) -> scheduled.cancel(false));
+            // A status read can occupy every observer. Keep the deadline off that pool.
             var expiration =
-                    observers.schedule(
-                            check, Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+                    awaitDeadlines.schedule(
+                            expire,
+                            Math.max(0, deadline - System.nanoTime()),
+                            TimeUnit.NANOSECONDS);
             result.whenComplete((view, error) -> expiration.cancel(false));
         } catch (RejectedExecutionException error) {
             result.completeExceptionally(error);
@@ -1143,6 +1151,7 @@ public final class DurableRuntime implements AutoCloseable {
         waits.forEach(
                 wait -> wait.completeExceptionally(new IllegalStateException("Runtime closed")));
         observers.shutdownNow();
+        awaitDeadlines.shutdownNow();
         active.values()
                 .forEach(
                         a -> {
@@ -1163,7 +1172,7 @@ public final class DurableRuntime implements AutoCloseable {
         if (!ownedThreads.contains(Thread.currentThread())) {
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
             try {
-                for (var executor : List.of(observers, timer, workers))
+                for (var executor : List.of(observers, awaitDeadlines, timer, workers))
                     executor.awaitTermination(
                             Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
             } catch (InterruptedException interrupted) {

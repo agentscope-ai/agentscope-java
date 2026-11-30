@@ -410,7 +410,8 @@ delivery, subscribe or open the event stream before `submit`; this preserves liv
 a fast Agent. The old submit-and-observe `stream(...)` shortcut is deprecated because its name was
 ambiguous and it could only attach after admission.
 Retries use the same requestId; observing an existing Turn never resubmits. Timeout errors
-include Thread/Turn identity. Closing a subscription, cancelling a Future or closing
+include Thread/Turn identity. The wait deadline can expire while a status read is still in progress.
+Closing a subscription, cancelling a Future or closing
 Runtime never cancels durable work; cancellation is explicit. Short operations can
 perform database/network I/O; Web hosts must call them off event-loop threads.
 
