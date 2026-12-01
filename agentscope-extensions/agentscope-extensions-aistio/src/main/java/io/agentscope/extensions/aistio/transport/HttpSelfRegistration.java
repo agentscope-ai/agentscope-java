@@ -140,6 +140,8 @@ public final class HttpSelfRegistration implements AutoCloseable {
      * Stops the heartbeats and deregisters the instance. What to deregister is decided by the
      * registered instance id, not by {@link #registered}: a heartbeat that failed shortly before
      * clears that flag before it registers again, and the instance would stay registered (#3132).
+     * The id is null until a registration succeeded and after a close, so there is nothing to
+     * check beyond that; an instance that never registered is not deregistered.
      */
     @Override
     public void close() {
@@ -149,7 +151,7 @@ public final class HttpSelfRegistration implements AutoCloseable {
             scheduler = null;
         }
         String id = registeredInstanceId.get();
-        if (id == null || id.isBlank()) {
+        if (id == null) {
             return;
         }
         try {

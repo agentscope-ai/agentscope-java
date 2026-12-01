@@ -26,6 +26,8 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -174,6 +176,7 @@ class HttpSelfRegistrationTest {
         AtomicInteger registrations = new AtomicInteger();
         AtomicInteger heartbeats = new AtomicInteger();
         AtomicReference<JsonNode> deleteBody = new AtomicReference<>();
+        List<String> unmatched = Collections.synchronizedList(new ArrayList<>());
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         ExecutorService handlers = Executors.newCachedThreadPool();
         server.setExecutor(handlers);
@@ -206,6 +209,7 @@ class HttpSelfRegistrationTest {
                     deleted.countDown();
                     respond(exchange, 204, "");
                 });
+        recordUnmatched(server, unmatched);
         server.start();
 
         HttpSelfRegistration registration = registration(server);
@@ -228,6 +232,8 @@ class HttpSelfRegistrationTest {
         assertEquals(7, deleteBody.get().path("generation").asLong());
         assertEquals(
                 2, registrations.get(), "one re-registration before close(), and none after it");
+        // The second close, in the finally block, had no id left: it must send nothing.
+        assertTrue(unmatched.isEmpty(), "a repeated close must not send anything: " + unmatched);
     }
 
     @Test
@@ -263,6 +269,45 @@ class HttpSelfRegistrationTest {
             server.stop(0);
         }
         assertTrue(deletions.await(2, TimeUnit.SECONDS), "each registration is deregistered");
+    }
+
+    @Test
+    void closeOfAnInstanceThatNeverRegisteredSendsNothing() throws Exception {
+        CountDownLatch firstAttempt = new CountDownLatch(1);
+        List<String> unmatched = Collections.synchronizedList(new ArrayList<>());
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext(
+                "/api/v1/agent-registrations",
+                exchange -> {
+                    readJson(exchange);
+                    firstAttempt.countDown();
+                    respond(exchange, 503, "{\"error\":\"unavailable\"}");
+                });
+        recordUnmatched(server, unmatched);
+        server.start();
+
+        HttpSelfRegistration registration = registration(server);
+        registration.start();
+        try {
+            assertTrue(firstAttempt.await(10, TimeUnit.SECONDS), "registration must be tried");
+            registration.close();
+        } finally {
+            registration.close();
+            server.stop(0);
+        }
+        assertTrue(
+                unmatched.isEmpty(),
+                "nothing is deregistered for an instance that never registered: " + unmatched);
+    }
+
+    /** Answers every request that matches no other context with 404, and records its path. */
+    private static void recordUnmatched(HttpServer server, List<String> unmatched) {
+        server.createContext(
+                "/",
+                exchange -> {
+                    unmatched.add(exchange.getRequestURI().getPath());
+                    respond(exchange, 404, "{}");
+                });
     }
 
     private static HttpSelfRegistration registration(HttpServer server) {
