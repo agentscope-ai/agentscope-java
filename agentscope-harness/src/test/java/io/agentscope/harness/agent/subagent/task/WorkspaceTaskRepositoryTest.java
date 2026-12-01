@@ -38,6 +38,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
@@ -45,6 +48,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import reactor.core.publisher.Mono;
 
 /**
  * Tests for {@link WorkspaceTaskRepository}:
@@ -309,6 +313,93 @@ class WorkspaceTaskRepositoryTest {
         assertEquals(TaskStatus.CANCELLED, record.get().getStatus());
 
         release.countDown();
+    }
+
+    @Test
+    @DisplayName("cancelTask stops a running local execution instead of only recording CANCELLED")
+    void cancelTask_stopsRunningLocalExecution() throws Exception {
+        String session = "sess-cancel-running";
+        String taskId = "task-cancel-running";
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        WorkspaceTaskRepository repository =
+                WorkspaceTaskRepository.forTests(workspaceManager, "test-agent", executor);
+        AtomicInteger completionCallbacks = new AtomicInteger();
+        repository.setCompletionCallback(
+                (rc, id, agentId, sessionId, result) -> completionCallbacks.incrementAndGet());
+        CountDownLatch subscribed = new CountDownLatch(1);
+        CountDownLatch executionCancelled = new CountDownLatch(1);
+        try {
+            // Same shape as a background subagent: the supplier blocks on the child's Mono.
+            repository.putTask(
+                    RuntimeContext.empty(),
+                    taskId,
+                    "agent-blocked",
+                    session,
+                    new TaskRunSpec.LocalTaskRunSpec(
+                            () ->
+                                    Mono.<String>never()
+                                            .doOnSubscribe(s -> subscribed.countDown())
+                                            .doOnCancel(executionCancelled::countDown)
+                                            .block()));
+            assertTrue(subscribed.await(5, TimeUnit.SECONDS));
+
+            assertTrue(repository.cancelTask(RuntimeContext.empty(), session, taskId));
+
+            assertTrue(
+                    executionCancelled.await(5, TimeUnit.SECONDS),
+                    "cancelTask must stop the running execution");
+            executor.shutdown();
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+            TaskRecord record =
+                    workspaceManager
+                            .readTaskRecord(RuntimeContext.empty(), "test-agent", session, taskId)
+                            .orElseThrow();
+            assertEquals(TaskStatus.CANCELLED, record.getStatus());
+            assertNull(record.getErrorMessage());
+            assertEquals(0, completionCallbacks.get(), "a cancelled task must not wake its parent");
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    @DisplayName("an interrupted local execution still records its own cancellation")
+    void cancellingLocalTaskHandle_recordsCancellationAfterInterrupt() throws Exception {
+        String session = "sess-cancel-handle";
+        String taskId = "task-cancel-handle";
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        WorkspaceTaskRepository repository =
+                WorkspaceTaskRepository.forTests(workspaceManager, "test-agent", executor);
+        CountDownLatch subscribed = new CountDownLatch(1);
+        try {
+            BackgroundTask task =
+                    repository.putTask(
+                            RuntimeContext.empty(),
+                            taskId,
+                            "agent-blocked",
+                            session,
+                            new TaskRunSpec.LocalTaskRunSpec(
+                                    () ->
+                                            Mono.<String>never()
+                                                    .doOnSubscribe(s -> subscribed.countDown())
+                                                    .block()));
+            assertTrue(subscribed.await(5, TimeUnit.SECONDS));
+
+            // Cancelling the handle persists nothing, so the stopped worker must record
+            // CANCELLED itself instead of letting the record stay RUNNING.
+            task.cancel(true);
+
+            executor.shutdown();
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+            assertEquals(
+                    TaskStatus.CANCELLED,
+                    workspaceManager
+                            .readTaskRecord(RuntimeContext.empty(), "test-agent", session, taskId)
+                            .orElseThrow()
+                            .getStatus());
+        } finally {
+            executor.shutdownNow();
+        }
     }
 
     // ------------------------------------------------------------------

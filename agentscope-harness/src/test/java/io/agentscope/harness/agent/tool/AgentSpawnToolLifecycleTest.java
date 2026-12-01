@@ -43,6 +43,9 @@ import io.agentscope.harness.agent.subagent.task.BackgroundTask;
 import io.agentscope.harness.agent.subagent.task.TaskRepository;
 import io.agentscope.harness.agent.subagent.task.TaskRunSpec;
 import io.agentscope.harness.agent.subagent.task.TaskStatus;
+import io.agentscope.harness.agent.subagent.task.WorkspaceTaskRepository;
+import io.agentscope.harness.agent.workspace.WorkspaceManager;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -60,6 +63,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
 import reactor.core.publisher.Mono;
 
 class AgentSpawnToolLifecycleTest {
@@ -607,6 +611,73 @@ class AgentSpawnToolLifecycleTest {
             assertEquals(1, closed.get());
         } finally {
             completion.complete(reply("cleanup"));
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    void cancellingRunningBackgroundSpawnStopsTheChild(@TempDir Path workspace) throws Exception {
+        assertTaskCancellationStopsChild(workspace, "background-cancel-parent", 0, "accepted");
+    }
+
+    @Test
+    @Timeout(20)
+    void cancellingTimeoutPromotedSpawnStopsTheChild(@TempDir Path workspace) throws Exception {
+        assertTaskCancellationStopsChild(
+                workspace, "promoted-cancel-parent", 1, "timeout_promoted");
+    }
+
+    /**
+     * Spawns a child that never finishes on its own, cancels its background task through the real
+     * {@link WorkspaceTaskRepository}, and requires the child's execution to be cancelled.
+     */
+    private static void assertTaskCancellationStopsChild(
+            Path workspace, String parentSessionId, int timeoutSeconds, String expectedStatus)
+            throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch childCancelled = new CountDownLatch(1);
+        DefaultAgentManager manager =
+                manager(
+                        rc ->
+                                closeableAgent(
+                                        "worker",
+                                        new AtomicInteger(),
+                                        Mono.<Msg>never()
+                                                .doOnSubscribe(s -> entered.countDown())
+                                                .doOnCancel(childCancelled::countDown)),
+                        false);
+        ExecutorService executor = Executors.newCachedThreadPool();
+        WorkspaceTaskRepository repository =
+                WorkspaceTaskRepository.forTests(
+                        new WorkspaceManager(workspace), "parent", executor);
+        try {
+            AgentSpawnTool tool = new AgentSpawnTool(manager, repository, 0);
+            RuntimeContext context = context("owner", parentSessionId);
+
+            String spawn =
+                    textOf(
+                            tool.agentSpawn(
+                                            context,
+                                            context.getAgentState(),
+                                            "worker",
+                                            "never-ending task",
+                                            false,
+                                            null,
+                                            timeoutSeconds,
+                                            null)
+                                    .block(BLOCK_TIMEOUT));
+            assertTrue(spawn.contains("status: " + expectedStatus), spawn);
+            assertTrue(entered.await(10, TimeUnit.SECONDS));
+
+            assertTrue(
+                    repository.cancelTask(
+                            context, parentSessionId, valueAfter(spawn, "task_id: ")));
+
+            assertTrue(
+                    childCancelled.await(10, TimeUnit.SECONDS),
+                    "cancelling the background task must stop the running child");
+        } finally {
+            executor.shutdownNow();
         }
     }
 
