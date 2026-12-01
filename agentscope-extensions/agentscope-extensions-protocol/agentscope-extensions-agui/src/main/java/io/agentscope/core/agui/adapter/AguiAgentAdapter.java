@@ -19,6 +19,7 @@ import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.Event;
 import io.agentscope.core.agent.EventType;
+import io.agentscope.core.agent.InputMessageMode;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.agent.StreamOptions;
 import io.agentscope.core.agui.AguiUtil;
@@ -76,6 +77,11 @@ import reactor.core.publisher.Flux;
  *   <li>Reasoning output is disabled by default (enableReasoning=false) for backward compatibility</li>
  *   <li>Set enableReasoning=true in AguiAdapterConfig to enable reasoning events</li>
  * </ul>
+ *
+ * <p><b>Request Messages:</b> {@code RunAgentInput.messages} are converted and passed to the
+ * agent. Whether they are a full conversation or only incremental messages is declared by the
+ * configured {@link InputMessageMode}, which is published on the RuntimeContext as a typed
+ * attribute for agent-side code.
  */
 public class AguiAgentAdapter {
 
@@ -282,7 +288,10 @@ public class AguiAgentAdapter {
      * that required request values and session isolation are always preserved. A per-call tool
      * request config is built from the frontend tools and carried via {@link
      * RuntimeContext#getToolRequestConfig()} so the shared toolkit is never mutated and concurrent
-     * runs on the same agent are isolated.
+     * runs on the same agent are isolated. The configured {@link InputMessageMode} is published
+     * as a typed attribute so agent-side code can act on the declaration instead of inferring it
+     * from the request. It replaces any value a caller-provided context carries: the adapter
+     * builds this call's input, so its declaration is the authoritative one.
      *
      * @param input The AG-UI run input
      * @param runtimeContext Optional caller-provided runtime context
@@ -303,6 +312,7 @@ public class AguiAgentAdapter {
                 .put(RUNTIME_CONTEXT_STATE_KEY, input.getState())
                 .put(RUNTIME_CONTEXT_FORWARDED_PROPS_KEY, input.getForwardedProps())
                 .put(RUNTIME_CONTEXT_RESUME_KEY, input.getResume())
+                .put(InputMessageMode.class, config.getMessageMode())
                 .build();
     }
 

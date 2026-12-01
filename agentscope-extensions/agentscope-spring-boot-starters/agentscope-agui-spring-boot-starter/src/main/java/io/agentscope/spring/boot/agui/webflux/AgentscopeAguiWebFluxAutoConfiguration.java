@@ -115,6 +115,7 @@ public class AgentscopeAguiWebFluxAutoConfiguration {
                         .enableReasoning(props.isEnableReasoning())
                         .emitRunFinishedAfterError(props.isEmitRunFinishedAfterError())
                         .defaultAgentId(props.getDefaultAgentId())
+                        .messageMode(props.getMessageMode())
                         .eventConverters(eventConvertersProvider.orderedStream().toList())
                         .eventEnrichers(eventEnrichersProvider.orderedStream().toList())
                         .build();

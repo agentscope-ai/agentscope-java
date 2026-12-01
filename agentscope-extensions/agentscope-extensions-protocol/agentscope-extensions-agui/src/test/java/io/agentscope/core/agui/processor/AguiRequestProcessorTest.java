@@ -729,7 +729,7 @@ class AguiRequestProcessorTest {
 
         processor.process(request(input)).events().collectList().block();
 
-        // Full pass-through: message deduplication is the agent-side middleware's job.
+        // Every request message reaches the agent; the resolver's memory is not consulted.
         verify(resolver, never()).hasMemory(any(RuntimeContext.class));
         assertEquals(messages, seenInput.get().getMessages());
     }

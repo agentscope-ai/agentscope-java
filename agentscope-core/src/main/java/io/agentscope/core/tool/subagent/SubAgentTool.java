@@ -21,6 +21,7 @@ import io.agentscope.core.agent.AgentExecutionHost;
 import io.agentscope.core.agent.AgentExecutionPosition;
 import io.agentscope.core.agent.Event;
 import io.agentscope.core.agent.ExecutionIdentity;
+import io.agentscope.core.agent.InputMessageMode;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.agent.StreamOptions;
 import io.agentscope.core.journal.InvocationRecorder;
@@ -321,6 +322,8 @@ public class SubAgentTool implements AgentTool {
         child.put(ExecutionIdentity.CONTEXT_KEY, null);
         child.put(ToolUseBlock.class, null);
         child.put(JournalExportSink.CONTEXT_KEY, null);
+        // The child's input is the task message, not the caller's conversation.
+        child.put(InputMessageMode.class, null);
         if (parent != null
                 && parent.get(JournalExportSink.CONTEXT_KEY) instanceof JournalExportSink sink)
             child.put(JournalExportSink.CONTEXT_KEY, sink.forChild(sessionId));

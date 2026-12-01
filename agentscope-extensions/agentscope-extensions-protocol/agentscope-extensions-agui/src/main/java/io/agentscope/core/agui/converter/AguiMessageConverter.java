@@ -131,7 +131,7 @@ public class AguiMessageConverter {
      * sibling receives a deterministic derived ID of the form {@code sourceId::qualifier}
      * ({@code reasoning}, or the sibling's {@code toolCallId}). Sibling IDs stay distinct and
      * stable across repeated conversions, and the source ID survives the Msg → AG-UI → Msg
-     * round trip, which is the anchor basis for input message deduplication.
+     * round trip.
      *
      * @param msg The AgentScope message to convert
      * @return The converted AG-UI messages, never empty

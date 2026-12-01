@@ -15,6 +15,7 @@
  */
 package io.agentscope.core.agui.adapter;
 
+import io.agentscope.core.agent.InputMessageMode;
 import io.agentscope.core.agui.adapter.strategy.AgentEventConverter;
 import io.agentscope.core.agui.adapter.strategy.AguiEventEnricher;
 import io.agentscope.core.agui.adapter.strategy.BaseEventPropertiesEnricher;
@@ -45,6 +46,7 @@ public class AguiAdapterConfig {
     private final List<AguiEventEnricher> eventEnrichers;
     private final boolean baseEventPropertiesEnricherEnabled;
     private final boolean emitSubagentEventsAsNative;
+    private final InputMessageMode messageMode;
 
     private AguiAdapterConfig(Builder builder) {
         this.toolMergeMode = builder.toolMergeMode;
@@ -59,6 +61,7 @@ public class AguiAdapterConfig {
         this.eventEnrichers = buildEventEnrichers(builder);
         this.baseEventPropertiesEnricherEnabled = builder.baseEventPropertiesEnricherEnabled;
         this.emitSubagentEventsAsNative = builder.emitSubagentEventsAsNative;
+        this.messageMode = builder.messageMode;
     }
 
     /**
@@ -184,6 +187,20 @@ public class AguiAdapterConfig {
     }
 
     /**
+     * Get the declared behavior of the AG-UI front end: whether it resends the whole conversation
+     * on every run or only the new messages of the current run.
+     *
+     * <p>The request messages are passed to the agent unchanged in both modes; the declaration is
+     * exposed on the RuntimeContext as a typed attribute for agent-side code. Default is {@link
+     * InputMessageMode#FULL}.
+     *
+     * @return The message mode
+     */
+    public InputMessageMode getMessageMode() {
+        return messageMode;
+    }
+
+    /**
      * Creates a new builder for AguiAdapterConfig.
      *
      * @return A new builder instance
@@ -227,6 +244,7 @@ public class AguiAdapterConfig {
         private final List<AguiEventEnricher> eventEnrichers = new ArrayList<>();
         private boolean baseEventPropertiesEnricherEnabled = false;
         private boolean emitSubagentEventsAsNative = false;
+        private InputMessageMode messageMode = InputMessageMode.FULL;
 
         /**
          * Set the tool merge mode.
@@ -405,6 +423,21 @@ public class AguiAdapterConfig {
          */
         public Builder emitSubagentEventsAsNative(boolean emitSubagentEventsAsNative) {
             this.emitSubagentEventsAsNative = emitSubagentEventsAsNative;
+            return this;
+        }
+
+        /**
+         * Declare how the AG-UI front end fills {@code RunAgentInput.messages} on every run.
+         *
+         * <p>The declaration does not change how the adapter handles the request messages. The
+         * adapter publishes it on the RuntimeContext as a typed attribute; see {@link
+         * InputMessageMode}. Default is {@link InputMessageMode#FULL}.
+         *
+         * @param messageMode The message mode
+         * @return This builder
+         */
+        public Builder messageMode(InputMessageMode messageMode) {
+            this.messageMode = Objects.requireNonNull(messageMode, "messageMode cannot be null");
             return this;
         }
 

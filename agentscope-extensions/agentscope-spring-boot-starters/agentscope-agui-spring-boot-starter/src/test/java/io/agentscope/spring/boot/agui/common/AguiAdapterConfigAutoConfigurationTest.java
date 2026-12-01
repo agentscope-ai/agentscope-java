@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertIterableEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.agentscope.core.agent.InputMessageMode;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.agui.adapter.AguiAdapterConfig;
 import io.agentscope.core.agui.adapter.AguiAgentAdapterFactory;
@@ -84,6 +85,7 @@ class AguiAdapterConfigAutoConfigurationTest {
                 ctx -> {
                     AguiAdapterConfig config = mvcConfig(ctx.getBean(AguiMvcController.class));
                     assertFalse(config.isEmitTokenUsage());
+                    assertEquals(InputMessageMode.FULL, config.getMessageMode());
                     assertFalse(config.isBaseEventPropertiesEnricherEnabled());
                     assertTrue(config.getEventConverters().isEmpty());
                     assertTrue(config.getEventEnrichers().isEmpty());
@@ -138,6 +140,32 @@ class AguiAdapterConfigAutoConfigurationTest {
                             AguiAdapterConfig config =
                                     webFluxConfig(ctx.getBean(AguiWebFluxHandler.class));
                             assertTrue(config.isEmitTokenUsage());
+                        });
+    }
+
+    @Test
+    @DisplayName("Should bind message-mode property for MVC")
+    void testMvcMessageModeProperty() {
+        mvcContextRunner
+                .withPropertyValues("agentscope.agui.message-mode=INCREMENTAL")
+                .run(
+                        ctx -> {
+                            AguiAdapterConfig config =
+                                    mvcConfig(ctx.getBean(AguiMvcController.class));
+                            assertEquals(InputMessageMode.INCREMENTAL, config.getMessageMode());
+                        });
+    }
+
+    @Test
+    @DisplayName("Should bind message-mode property for WebFlux")
+    void testWebFluxMessageModeProperty() {
+        webFluxContextRunner
+                .withPropertyValues("agentscope.agui.message-mode=INCREMENTAL")
+                .run(
+                        ctx -> {
+                            AguiAdapterConfig config =
+                                    webFluxConfig(ctx.getBean(AguiWebFluxHandler.class));
+                            assertEquals(InputMessageMode.INCREMENTAL, config.getMessageMode());
                         });
     }
 

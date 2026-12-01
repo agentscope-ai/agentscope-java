@@ -66,7 +66,7 @@ Flux<AguiEvent> events = adapter.run(runAgentInput);
 
 The front end provides `RunAgentInput`, including `threadId`, `runId`, `messages`, `tools`, `state`, and related fields. The adapter converts AG-UI messages to AgentScope `Msg` objects, invokes v2 `streamEvents(...)`, and converts each `AgentEvent` to AG-UI events.
 
-Clients that resend the full message history against a server-side persisted context must additionally register `InputMessageDeduplicationMiddleware` on the agent — see [Server-Side Memory And Message Deduplication](#server-side-memory-and-message-deduplication).
+Declare how your front end fills `messages` with `messageMode` and pair it with a matching agent — see [Message History Modes](#message-history-modes).
 
 ## Event Mapping
 
@@ -203,6 +203,7 @@ When enabled, every `ModelCallEndEvent` with usage emits a `CUSTOM` event: `delt
 | `agui.state` | `RunAgentInput.state` |
 | `agui.forwardedProps` | `RunAgentInput.forwardedProps` |
 | `agui.resume` | `RunAgentInput.resume` |
+| `InputMessageMode` (typed attribute) | Declared `AguiAdapterConfig.messageMode` |
 
 Because `sessionId` always comes from `threadId`, the same agent instance remains isolated across AG-UI threads.
 
@@ -226,6 +227,7 @@ agentscope:
     emit-run-finished-after-error: false
     server-side-memory: false
     interrupt-on-disconnect: true
+    message-mode: FULL
 ```
 
 `interrupt-on-disconnect` controls whether an Agent run is interrupted when the MVC/WebFlux SSE
@@ -254,28 +256,66 @@ AguiRuntimeContextResolver runtimeContextResolver() {
 
 `forwardedProps` comes from the client request body and is suitable for UI options or frontend context. Do not treat it as a trusted identity source; server-side user identity should come from authentication or a server-side resolver.
 
-## Server-Side Memory And Message Deduplication
+## Message History Modes
 
-CopilotKit and most AG-UI clients resend the full message history on every turn; combined with server-side persisted context, the history duplicates each turn. `InputMessageDeduplicationMiddleware` (protocol-neutral) deduplicates this at the call boundary: the last persisted context message acts as the anchor — when it is found in the incoming list, the overlapping prefix is stripped.
+An AG-UI front end fills `RunAgentInput.messages` in one of two ways: it resends the whole conversation on every run, or it sends only the new messages of the current run and relies on the server for the rest. CopilotKit takes the second path through its `messageFilter` option (see [CopilotKit message history](https://docs.copilotkit.ai/backend/message-history)):
 
-```java
-import io.agentscope.core.middleware.InputMessageDeduplicationMiddleware;
-
-ReActAgent agent = ReActAgent.builder()
-        // ...
-        .middleware(new InputMessageDeduplicationMiddleware())
-        .build();
+```tsx
+<CopilotKit
+  runtimeUrl="/api/agui"
+  messageFilter={(messages) => messages.slice(-1)}
+>
 ```
 
-Registration is identical for `HarnessAgent`. The anchor is matched by message id first, then by a role + text + block-signature fallback; when neither matches, the input passes through unchanged (fail-open). A resend that strips to an empty list re-answers the last user message (regenerate semantics); with pending tool calls it stays empty, resuming the interrupted run. Same-turn system messages and tool call/result pairs are preserved.
+Declare which behavior your front end has with `messageMode` on `AguiAdapterConfig`:
 
-**Register it when** the client resends the full history and the server owns the conversation context through an `AgentStateStore` — including starter deployments with `server-side-memory: true`, and multi-replica deployments (the deduplication reads persisted state per call, no session affinity needed).
+```java
+import io.agentscope.core.agent.InputMessageMode;
+import io.agentscope.core.agui.adapter.AguiAdapterConfig;
 
-**Do not register it when** the frontend's full message list is the single source of truth (the server keeps no history, or you rebuild state from each request): deduplication would wrongly strip that prefix.
+AguiAdapterConfig config = AguiAdapterConfig.builder()
+    .messageMode(InputMessageMode.INCREMENTAL) // default: FULL
+    .build();
+```
 
-> **Migration for `server-side-memory: true`** — the old logic that trimmed requests to the last user message was removed (it dropped same-turn system/tool messages and misdetected some server-side memory setups); register `InputMessageDeduplicationMiddleware` on agents served with `server-side-memory: true`.
+The mode is a declaration, not a processing switch: the adapter passes the request messages to the agent unchanged in both modes. An agent that also keeps the conversation would append a `FULL` resend a second time, and one that keeps nothing would answer an `INCREMENTAL` request without its history, so pair each mode with a matching agent:
 
-Any transport with the same "full resend × persisted context" shape (A2A, custom HTTP/RPC) can register the same middleware.
+| Mode | The front end sends | The agent behind the adapter |
+| --- | --- | --- |
+| `FULL` (default) | The whole conversation on every run | Keeps no conversation of its own between requests, for example an agent built per request |
+| `INCREMENTAL` | Only the new messages of the current run | Keeps the earlier turns, for example through an `AgentStateStore` |
+
+The declared mode is also placed on the `RuntimeContext`, where agent-side code such as a middleware reads it with `ctx.get(InputMessageMode.class)`.
+
+> **Migration for `server-side-memory: true`** — earlier versions trimmed a resent transcript when `AgentResolver.hasMemory()` reported server-side memory. That trimming is removed, so with `server-side-memory: true`, either make the front end incremental or register your own deduplication middleware.
+
+### Deduplicate A Full History On The Server
+
+When a front end resends the whole history in front of an agent that must keep its conversation, the server has to find the overlap itself. AgentScope does not ship this; write a `MiddlewareBase` and rewrite the input in `onAgentStateReady`, which runs once the call's `AgentState` is ready and hands you the input as a private mutable copy. The idea is to use the agent's last persisted message as an anchor and keep only the input that follows it:
+
+```java
+class FullHistoryDedupMiddleware implements MiddlewareBase {
+
+    @Override
+    public Set<ExtensionPoint> activePoints() {
+        return EnumSet.of(ExtensionPoint.ON_AGENT_STATE_READY);
+    }
+
+    @Override
+    public void onAgentStateReady(
+            Agent agent, RuntimeContext ctx, AgentState state, List<Msg> input) {
+        List<Msg> persisted = state.getContext();
+        // Either list empty: return.
+        // Anchor: the last message of persisted, the last one the agent holds.
+        // Find the anchor in input, searching backwards by role and text: streamed
+        // assistant message ids differ from the persisted message ids.
+        // Not found: return and leave input unchanged.
+        // Found: replace input in place with the messages after the anchor.
+    }
+}
+```
+
+Register it with `.middleware(new FullHistoryDedupMiddleware())`, as for any middleware. The hook must stay fast and non-blocking, because an exception there fails the call. When nothing follows the anchor the input becomes empty, so decide what that should mean for a regenerate or a resumed tool run.
 
 ## Frontend Tools And Merge Mode
 
