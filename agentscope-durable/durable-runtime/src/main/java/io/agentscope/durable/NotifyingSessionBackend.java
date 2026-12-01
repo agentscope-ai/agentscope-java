@@ -41,7 +41,6 @@ import io.agentscope.durable.DurableTypes.LeaseControl;
 import io.agentscope.durable.DurableTypes.ModelCallPage;
 import io.agentscope.durable.DurableTypes.ModelCallView;
 import io.agentscope.durable.DurableTypes.OutputPage;
-import io.agentscope.durable.DurableTypes.RecoveryPolicy;
 import io.agentscope.durable.DurableTypes.RecoveryView;
 import io.agentscope.durable.DurableTypes.Restoration;
 import io.agentscope.durable.DurableTypes.RunPage;
@@ -427,7 +426,10 @@ final class NotifyingSessionBackend implements SessionBackend {
 
     @Override
     public ClaimOutcome claimOutcome(
-            ThreadKey session, String owner, Duration duration, RecoveryPolicy policy) {
+            ThreadKey session,
+            String owner,
+            Duration duration,
+            DurableTypes.RecoveryPolicy policy) {
         var result = delegate.claimOutcome(session, owner, duration, policy);
         if (result.lease() != null) changed(session.session());
         return result;
@@ -440,7 +442,10 @@ final class NotifyingSessionBackend implements SessionBackend {
 
     @Override
     public ClaimOutcome claimOutcome(
-            TurnDispatch dispatch, String owner, Duration duration, RecoveryPolicy policy) {
+            TurnDispatch dispatch,
+            String owner,
+            Duration duration,
+            DurableTypes.RecoveryPolicy policy) {
         var result = delegate.claimOutcome(dispatch, owner, duration, policy);
         if (result.lease() != null) changed(dispatch.thread().session());
         return result;

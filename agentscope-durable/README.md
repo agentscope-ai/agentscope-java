@@ -455,22 +455,7 @@ and runs with host permissions, not production isolation. Real queued runs also 
 RocketMQ 5, topics/groups and authorization. `--compile-only` checks packaging, not broker
 or end-to-end delivery; see each scenario README for infrastructure and configuration.
 
-## Build and check
-
-Java 17+ and Maven are required; isolated dependency checking also needs Python 3.
-From the repository root:
-
-```sh
-make -C agentscope-durable check
-make -C agentscope-durable independent
-```
-
-Normal checking covers build, formatting and tests. Isolation checking builds source
-dependencies in a separate Maven cache and audits dependency trees.
-Validate broker delivery, provider query/cancel
-behavior and recovery under host replacement in your deployment environment.
-Unqueryable or unverifiable external effects remain `UNKNOWN`; arbitrary external
-operations are not promised exactly-once execution.
+## Docker recovery regressions
 
 Run the Docker fault regression from the repository root with Docker, Python 3, Maven and a JDK on PATH:
 
@@ -504,6 +489,23 @@ to the surviving consumer after killing its peer before ACK.
 ```sh
 python3 agentscope-durable/scripts/docker-regression/compare_consumers.py
 ```
+
+## Build and check
+
+Java 17+ and Maven are required; isolated dependency checking also needs Python 3.
+From the repository root:
+
+```sh
+make -C agentscope-durable check
+make -C agentscope-durable independent
+```
+
+Normal checking covers build, formatting and tests. Isolation checking builds source
+dependencies in a separate Maven cache and audits dependency trees.
+Validate broker delivery, provider query/cancel
+behavior and recovery under host replacement in your deployment environment.
+Unqueryable or unverifiable external effects remain `UNKNOWN`; arbitrary external
+operations are not promised exactly-once execution.
 
 ## Usage and reference
 

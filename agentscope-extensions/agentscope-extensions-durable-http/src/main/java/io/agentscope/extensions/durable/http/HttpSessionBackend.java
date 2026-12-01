@@ -20,6 +20,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableProtocol.Endpoint;
+import io.agentscope.durable.DurableTypes;
 import io.agentscope.durable.DurableTypes.ActiveTurnCancellation;
 import io.agentscope.durable.DurableTypes.CheckpointMetadata;
 import io.agentscope.durable.DurableTypes.CheckpointView;
@@ -43,7 +44,6 @@ import io.agentscope.durable.DurableTypes.LeaseControl;
 import io.agentscope.durable.DurableTypes.ModelCallPage;
 import io.agentscope.durable.DurableTypes.ModelCallView;
 import io.agentscope.durable.DurableTypes.OutputPage;
-import io.agentscope.durable.DurableTypes.RecoveryPolicy;
 import io.agentscope.durable.DurableTypes.RecoveryView;
 import io.agentscope.durable.DurableTypes.Restoration;
 import io.agentscope.durable.DurableTypes.RunPage;
@@ -330,7 +330,10 @@ public final class HttpSessionBackend implements SessionBackend {
 
     @Override
     public ClaimOutcome claimOutcome(
-            ThreadKey session, String owner, Duration duration, RecoveryPolicy policy) {
+            ThreadKey session,
+            String owner,
+            Duration duration,
+            DurableTypes.RecoveryPolicy policy) {
         return as(
                 call(
                         "claim",

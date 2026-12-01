@@ -38,7 +38,6 @@ import io.agentscope.durable.DurableTypes.LeaseControl;
 import io.agentscope.durable.DurableTypes.ModelCallPage;
 import io.agentscope.durable.DurableTypes.ModelCallView;
 import io.agentscope.durable.DurableTypes.OutputPage;
-import io.agentscope.durable.DurableTypes.RecoveryPolicy;
 import io.agentscope.durable.DurableTypes.RecoveryView;
 import io.agentscope.durable.DurableTypes.Restoration;
 import io.agentscope.durable.DurableTypes.RunPage;
@@ -268,12 +267,15 @@ public interface SessionBackend extends AutoCloseable {
 
     /** Claims using the recovery policy pinned when a Turn first starts. */
     default ClaimOutcome claimOutcome(
-            ThreadKey thread, String owner, Duration duration, RecoveryPolicy policy) {
+            ThreadKey thread, String owner, Duration duration, DurableTypes.RecoveryPolicy policy) {
         return claimOutcome(thread, owner, duration);
     }
 
     default ClaimOutcome claimOutcome(
-            TurnDispatch dispatch, String owner, Duration duration, RecoveryPolicy policy) {
+            TurnDispatch dispatch,
+            String owner,
+            Duration duration,
+            DurableTypes.RecoveryPolicy policy) {
         return claimOutcome(dispatch, owner, duration);
     }
 

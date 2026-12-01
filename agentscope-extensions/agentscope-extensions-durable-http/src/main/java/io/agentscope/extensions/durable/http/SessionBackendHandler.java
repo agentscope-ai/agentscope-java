@@ -23,6 +23,7 @@ import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableProtocol;
 import io.agentscope.durable.DurableProtocol.Endpoint;
+import io.agentscope.durable.DurableTypes;
 import io.agentscope.durable.DurableTypes.Commit;
 import io.agentscope.durable.DurableTypes.ControlCommand;
 import io.agentscope.durable.DurableTypes.DelegationTarget;
@@ -31,7 +32,6 @@ import io.agentscope.durable.DurableTypes.ExecutionResult;
 import io.agentscope.durable.DurableTypes.Failure;
 import io.agentscope.durable.DurableTypes.HarnessSelector;
 import io.agentscope.durable.DurableTypes.Lease;
-import io.agentscope.durable.DurableTypes.RecoveryPolicy;
 import io.agentscope.durable.DurableTypes.Restoration;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.SessionSpec;
@@ -227,7 +227,10 @@ public final class SessionBackendHandler implements HttpHandler {
                                             text(p, "owner"),
                                             Duration.ofMillis(p.path("duration").asLong()),
                                             p.hasNonNull("policy")
-                                                    ? get(p, "policy", RecoveryPolicy.class)
+                                                    ? get(
+                                                            p,
+                                                            "policy",
+                                                            DurableTypes.RecoveryPolicy.class)
                                                     : null);
                     case "leaseControl" -> result = backend.leaseControl(lease);
                     case "pendingInputs" -> result = backend.pendingInputs(lease);
