@@ -405,6 +405,10 @@ class SandboxManagerIsolationTest {
                         IllegalArgumentException.class,
                         () -> new SandboxManager(client, stateStore, "  "));
         assertTrue(ex.getMessage().contains("must not be null or blank"));
+        // The null path is a distinct branch of the same check.
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new SandboxManager(client, stateStore, null));
     }
 
     /** A store mock whose agent id matches the given value, as real wiring always does. */
