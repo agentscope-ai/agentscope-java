@@ -169,18 +169,22 @@ def compile_probes(folder):
         folder,
     )
     jdbc_store = next((ROOT / "agentscope-extensions").rglob("JdbcRecordStore.java"))
-    site = "if (!absent) s.setString(3, value.toString());\n                }\n                s.executeUpdate();"
     jdbc_store = instrument(
         jdbc_store,
-        site,
-        site + "\n                CheckpointGate.written(part,value);",
+        'public void put(String part, JsonNode value) {',
+        'public void put(String part, JsonNode value) {\n            CheckpointGate.written(part, value);',
         folder,
     )
-    site = "c.commit();\n                return result;"
+    jdbc_store = instrument(
+        jdbc_store,
+        "                if (timing == null) connection.commit();",
+        "                CheckpointGate.flushed();\n                if (timing == null) connection.commit();",
+        folder,
+    )
     instrument(
         jdbc_store,
-        site,
-        "c.commit();\n                CheckpointGate.committed();\n                return result;",
+        "                return result;\n            } catch (SQLException | RuntimeException | Error error)",
+        "                CheckpointGate.committed();\n                return result;\n            } catch (SQLException | RuntimeException | Error error)",
         folder,
     )
     action_observations = instrument(
@@ -302,7 +306,7 @@ def exercise(folder):
         if kind == "result":
             received = sql(
                 "select payload::jsonb#>>'{result,state}',payload::jsonb->>'receivedSequence',"
-                "payload::jsonb->>'deliveredSequence' from durable_parts where record_key like 'queued:v4:%' and part_key like 'state:%' "
+                "payload::jsonb->>'deliveredSequence' from durable_parts where part_key like 'queued:v5:%:state:%' "
                 "and payload::jsonb#>>'{request,turnId}'='" + turn + "'"
             ).split("|")
             assert (
@@ -552,8 +556,9 @@ def exercise(folder):
 
     def pointer():
         row = sql(
-            "select payload::jsonb#>>'{inline,recoveryCursor}',payload::jsonb#>>'{inline,position}' from durable_parts where part_key like '%:checkpoint' and payload::jsonb#>>'{inline,recoveryCursor}' is not null"
-            " and record_key in (select record_key from durable_parts where part_key like 'turn:%'"
+            "select payload::jsonb#>>'{execution,replayAfter}',"
+            "payload::jsonb#>>'{execution,checkpointPosition}' from durable_records"
+            " where record_key in (select record_key from durable_parts where part_key like 'turn:%'"
             " and payload::jsonb#>>'{value,id}'='" + checkpoint_session_turn + "')"
         )
         cursor, position = map(int, row.split("|"))
@@ -565,7 +570,7 @@ def exercise(folder):
         if phase == "failed-ack":
             gate("model", "touch", "fail")
         turn = submit("checkpoint-" + phase)
-        barrier = "ack" if phase == "failed-ack" else phase
+        barrier = phase
         faulted = "checkpoint-" + phase
         java(
             faulted,

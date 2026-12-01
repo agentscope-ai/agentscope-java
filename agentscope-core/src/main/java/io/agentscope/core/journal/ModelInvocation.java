@@ -29,11 +29,6 @@ import reactor.core.publisher.Mono;
 /** Optional call-scoped host replay boundary. Invoking next preserves recording and model policy. */
 @FunctionalInterface
 public interface ModelInvocation {
-    /** Transport options for this recorded dispatch. The journal retains the original input. */
-    default GenerateOptions providerOptions(String callId, GenerateOptions options) {
-        return options;
-    }
-
     /** Resume an already selected fallback without reporting another provider failure. */
     default boolean resumingFallback(String purpose) {
         return false;
@@ -42,6 +37,11 @@ public interface ModelInvocation {
     /** Let the host distinguish a provider failure from a dispatch or reply protocol failure. */
     default boolean beginFallback(String purpose, Throwable cause) {
         return true;
+    }
+
+    /** Transport options for a recorded dispatch. The journal retains its original input. */
+    default GenerateOptions providerOptions(String callId, GenerateOptions options) {
+        return options;
     }
 
     /** Prepared input and stable identity for this model invocation. */

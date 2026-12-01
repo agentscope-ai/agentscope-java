@@ -19,7 +19,6 @@ package io.agentscope.durable;
 import io.agentscope.durable.DurableTypes.EventFilter;
 import io.agentscope.durable.DurableTypes.LiveEvent;
 import io.agentscope.durable.DurableTypes.PublicEvent;
-import io.agentscope.durable.DurableTypes.Snapshot;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -39,9 +38,8 @@ public final class SessionEventSubscription implements AutoCloseable {
     private final DurableSession session;
     private final EventFilter filter;
     private final String initialCursor;
-    private final Consumer<Snapshot> snapshots;
-    private final Consumer<PublicEvent> events;
-    private final Consumer<LiveEvent> liveEvents;
+    private final EventStreamOptions options;
+    private final Consumer<SessionStreamEvent> events;
     private final Consumer<Throwable> errors;
     private final Consumer<SessionEventSubscription> removed;
     private final ScheduledExecutorService scheduler;
@@ -66,11 +64,8 @@ public final class SessionEventSubscription implements AutoCloseable {
     SessionEventSubscription(
             DurableSession session,
             EventFilter filter,
-            String cursor,
-            boolean initialSnapshot,
-            Consumer<Snapshot> snapshots,
-            Consumer<PublicEvent> events,
-            Consumer<LiveEvent> liveEvents,
+            EventStreamOptions options,
+            Consumer<SessionStreamEvent> events,
             Consumer<Throwable> errors,
             ScheduledExecutorService scheduler,
             Duration pollInterval,
@@ -78,11 +73,10 @@ public final class SessionEventSubscription implements AutoCloseable {
             Consumer<SessionEventSubscription> removed) {
         this.session = Objects.requireNonNull(session);
         this.filter = Objects.requireNonNull(filter);
-        this.initialCursor = cursor;
-        this.snapshotPending = initialSnapshot;
-        this.snapshots = Objects.requireNonNull(snapshots);
+        this.options = Objects.requireNonNull(options);
+        this.initialCursor = options.cursor();
+        this.snapshotPending = options.startsFromSnapshot();
         this.events = Objects.requireNonNull(events);
-        this.liveEvents = liveEvents;
         this.errors = Objects.requireNonNull(errors);
         this.scheduler = Objects.requireNonNull(scheduler);
         this.pollMillis = pollInterval.toMillis();
@@ -93,7 +87,7 @@ public final class SessionEventSubscription implements AutoCloseable {
     void start() {
         synchronized (lifecycle) {
             if (closed) return;
-            if (liveEvents != null) {
+            if (!options.deltas().isEmpty()) {
                 try {
                     liveSubscription =
                             session.liveEvents()
@@ -102,6 +96,7 @@ public final class SessionEventSubscription implements AutoCloseable {
                                                 if (!closed
                                                         && session.key().equals(event.session())
                                                         && filter.matches(event)
+                                                        && options.accepts(event)
                                                         && live.offer(event)) {
                                                     changed();
                                                 }
@@ -157,7 +152,8 @@ public final class SessionEventSubscription implements AutoCloseable {
                                 initialCursor,
                                 snapshot -> {
                                     live.clear();
-                                    snapshots.accept(snapshot);
+                                    if (!options.deltas().isEmpty()) previews.seed(snapshot);
+                                    events.accept(new SessionStreamEvent.SnapshotReset(snapshot));
                                 },
                                 this::durable,
                                 this::changed);
@@ -201,7 +197,7 @@ public final class SessionEventSubscription implements AutoCloseable {
             LiveEvent event = live.poll();
             if (event == null || closed) break;
             if (!previews.accepts(event)) continue;
-            liveEvents.accept(event);
+            events.accept(SessionStreamEvent.from(event));
             delivered++;
         }
         return delivered;
@@ -209,7 +205,7 @@ public final class SessionEventSubscription implements AutoCloseable {
 
     private void durable(PublicEvent event) {
         previews.committed(event);
-        events.accept(event);
+        events.accept(new SessionStreamEvent.Committed(event));
     }
 
     /** Last successfully acknowledged cursor; persist event/snapshot cursors inside callbacks. */

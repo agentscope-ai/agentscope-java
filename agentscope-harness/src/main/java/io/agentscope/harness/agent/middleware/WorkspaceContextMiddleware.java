@@ -16,6 +16,7 @@
 package io.agentscope.harness.agent.middleware;
 
 import io.agentscope.core.agent.Agent;
+import io.agentscope.core.agent.AgentExecutionHost;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.context.ContextItem;
 import io.agentscope.harness.agent.context.WorkspaceContextMaterials;
@@ -41,6 +42,8 @@ import java.time.format.DateTimeFormatter;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
@@ -220,14 +223,26 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
 
     @Override
     public Mono<String> onSystemPrompt(Agent agent, RuntimeContext ctx, String currentPrompt) {
-        return Mono.fromCallable(
-                        () -> {
-                            RuntimeContext rc = ctx != null ? ctx : RuntimeContext.empty();
-                            String base = currentPrompt != null ? currentPrompt : "";
-                            collectWorkspaceMaterials(rc);
-                            return base;
-                        })
-                .subscribeOn(Schedulers.boundedElastic());
+        var host = ctx == null ? null : ctx.get(AgentExecutionHost.class);
+        Callable<String> prepare =
+                () -> {
+                    RuntimeContext rc = ctx != null ? ctx : RuntimeContext.empty();
+                    String base = currentPrompt != null ? currentPrompt : "";
+                    Supplier<String> assemble =
+                            () -> {
+                                collectWorkspaceMaterials(rc);
+                                return base;
+                            };
+                    Supplier<String> measured =
+                            host == null
+                                    ? assemble
+                                    : () -> host.measurePreparation("prompt.middleware", assemble);
+                    var filesystem = workspaceManager.getFilesystem();
+                    return filesystem == null ? measured.get() : filesystem.readSnapshot(measured);
+                };
+        return host == null
+                ? Mono.fromCallable(prepare).subscribeOn(Schedulers.boundedElastic())
+                : host.blockingPreparation("prompt.queue", prepare);
     }
 
     private void collectWorkspaceMaterials(RuntimeContext rc) {

@@ -51,7 +51,7 @@ import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableMessages.ToolResponse;
 import io.agentscope.durable.DurableTypes.Commit;
 import io.agentscope.durable.DurableTypes.EventInput;
-import io.agentscope.durable.DurableTypes.Frame;
+import io.agentscope.durable.DurableTypes.JournalAppend;
 import io.agentscope.durable.DurableTypes.Signal;
 import io.agentscope.durable.DurableTypes.ThreadSpec;
 import io.agentscope.durable.DurableTypes.TurnStatus;
@@ -120,16 +120,20 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 .block();
     }
 
+    /** Visibility of middleware-produced thinking previews and completed public messages. */
+    public record ThinkingPolicy(boolean preview, boolean save) {
+        static final ThinkingPolicy DISABLED = new ThinkingPolicy(false, false);
+    }
+
+    private final ThinkingPolicy thinking;
     private final Function<InvocationBinding, NativeAgent> factory;
     private final Map<String, String> executors;
     private final Map<String, ToolBinding> bindings;
     private final Map<String, NativeToolRecovery.Replay> replay;
     private final NativeToolRecovery.ModelCheck modelCheck;
-    private final QueuedModelRequest.Publisher publisher;
     private final ModelExecutions modelExecutions;
     private final String modelRoute;
     private final Duration replyTimeout;
-    private final boolean thinkingEvents;
     private final AgentScopeToolHooks toolHooks;
 
     private AgentScopeAdapter(
@@ -140,33 +144,30 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 factory,
                 executors,
                 bindings,
-                Map.of(),
-                null,
-                null,
                 null,
                 null,
                 ExecutionConfig.MODEL_DEFAULTS.getTimeout(),
-                true,
-                AgentScopeToolHooks.NONE);
+                AgentScopeToolHooks.NONE,
+                ThinkingPolicy.DISABLED,
+                Map.of(),
+                null);
     }
 
     private AgentScopeAdapter(
             Function<InvocationBinding, NativeAgent> factory,
             Map<String, String> executors,
             Map<String, ToolBinding> bindings,
-            Map<String, NativeToolRecovery.Replay> replay,
-            NativeToolRecovery.ModelCheck modelCheck,
-            QueuedModelRequest.Publisher publisher,
             ModelExecutions modelExecutions,
             String modelRoute,
             Duration replyTimeout,
-            boolean thinkingEvents,
-            AgentScopeToolHooks toolHooks) {
+            AgentScopeToolHooks toolHooks,
+            ThinkingPolicy thinking,
+            Map<String, NativeToolRecovery.Replay> replay,
+            NativeToolRecovery.ModelCheck modelCheck) {
         this.replay = Map.copyOf(replay);
         this.modelCheck = modelCheck;
-        this.thinkingEvents = thinkingEvents;
+        this.thinking = Objects.requireNonNull(thinking);
         this.replyTimeout = replyTimeout;
-        this.publisher = publisher;
         this.modelExecutions = modelExecutions;
         this.modelRoute = modelRoute;
         this.factory = factory;
@@ -181,30 +182,27 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 factory,
                 executors,
                 bindings,
-                replay,
-                modelCheck,
-                publisher,
                 modelExecutions,
                 modelRoute,
                 replyTimeout,
-                thinkingEvents,
-                hooks);
+                hooks,
+                thinking,
+                replay,
+                modelCheck);
     }
 
-    /** Publish native thinking presentation events to the replayable Session stream (default true). */
-    public AgentScopeAdapter withThinkingEvents(boolean enabled) {
+    public AgentScopeAdapter withThinking(ThinkingPolicy policy) {
         return new AgentScopeAdapter(
                 factory,
                 executors,
                 bindings,
-                replay,
-                modelCheck,
-                publisher,
                 modelExecutions,
                 modelRoute,
                 replyTimeout,
-                enabled,
-                toolHooks);
+                toolHooks,
+                policy,
+                replay,
+                modelCheck);
     }
 
     /** Configure native dispatches by tool name. Unlisted tools default to NEVER. */
@@ -216,38 +214,13 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 factory,
                 executors,
                 bindings,
-                policies,
-                check,
-                publisher,
                 modelExecutions,
                 modelRoute,
                 replyTimeout,
-                thinkingEvents,
-                toolHooks);
-    }
-
-    /** Dispatch reasoning model calls to a durable message queue. */
-    public AgentScopeAdapter withQueuedModel(QueuedModelRequest.Publisher publisher) {
-        return withQueuedModel(publisher, ExecutionConfig.MODEL_DEFAULTS.getTimeout());
-    }
-
-    /** Maximum time after broker acceptance to wait for missing frames, across owners. */
-    public AgentScopeAdapter withQueuedModel(
-            QueuedModelRequest.Publisher publisher, Duration replyTimeout) {
-        if (replyTimeout.toMillis() < 1)
-            throw new IllegalArgumentException("Model reply timeout must be positive");
-        return new AgentScopeAdapter(
-                factory,
-                executors,
-                bindings,
-                replay,
-                modelCheck,
-                Objects.requireNonNull(publisher),
-                null,
-                null,
-                replyTimeout,
-                thinkingEvents,
-                toolHooks);
+                toolHooks,
+                thinking,
+                policies,
+                check);
     }
 
     /** Hand off reasoning to a lease-based Model Worker. */
@@ -263,14 +236,13 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 factory,
                 executors,
                 bindings,
-                replay,
-                modelCheck,
-                null,
                 Objects.requireNonNull(executions),
                 DurableJson.text(route, "model route"),
                 replyTimeout,
-                thinkingEvents,
-                toolHooks);
+                toolHooks,
+                thinking,
+                replay,
+                modelCheck);
     }
 
     /** Registers schemas from the same immutable definitions used by the remote worker. */
@@ -359,6 +331,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                     var agent =
                             builder.journalEnabled(true)
                                     .threadJournalStore(invocation.journalStore())
+                                    .executionHostHandlesAsyncWork()
                                     .build();
                     try {
                         AgentScopeToolExecutor.registerSchemas(
@@ -445,42 +418,47 @@ public final class AgentScopeAdapter implements HarnessAdapter {
     public void execute(HarnessContext context) {
         if (pauseIfRequested(context)) return;
         if (context.draining()) return;
-        var log = new BackendThreadJournal(context, executors, bindings, replay, thinkingEvents);
-        var hooks =
-                new ToolHookJournal(
-                        toolHooks, context.frame().definition(), context.lease().turnId(), log);
-        var host =
-                new AgentScopeExecutionHost(
-                        context, log, publisher, modelExecutions, modelRoute, replyTimeout, hooks);
-        if (host.pending()) host.restoreEntry();
-        else if (completeInvocation(context, log)) return;
-        var observedFrame = context.frame();
-        var projection = JournalProjection.read(log);
-        if (hasNativeEvidence(observedFrame)
-                && log.hasUnsettledNativeTools(observedFrame.turn().turnId())) {
-            projection = resolveNativeToolOutcomes(context, log, projection);
-            if (projection == null) return;
+        var frame = context.initialFrame();
+        var turnId = context.lease().turnId();
+        BackendThreadJournal log;
+        try (var timing = PreparationTiming.start("journal.restore", turnId)) {
+            log = new BackendThreadJournal(context, executors, bindings, thinking, replay);
         }
-        var frame = context.frame();
-        var nativeCalls = new HashSet<>(projection.uncertainToolCalls());
-        frame.tools().forEach(tool -> nativeCalls.remove(tool.request().call().callId()));
+        var nativeCalls = new HashSet<String>();
         var dispatches = new ArrayList<NativeToolRecovery.Dispatch>();
-        if (!nativeCalls.isEmpty()) {
-            for (var event : log.scan(log.recoveryCursor(), log.head().seq())) {
-                if ("tool/dispatch".equals(event.type())
-                        && frame.turn().turnId().equals(event.turnId())
-                        && nativeCalls.contains(event.data().get("toolCallId"))
-                        && event.data().get("name") instanceof String) {
-                    var dispatch = NativeToolRecovery.dispatch(frame.definition().key(), event);
-                    if (dispatch.replay() == NativeToolRecovery.Replay.SAFE || modelCheck != null)
-                        dispatches.add(dispatch);
+        if (log.hasUnsettledNativeTools(turnId)) {
+            var projection = JournalProjection.read(log);
+            if (frame.signals().stream()
+                    .anyMatch(
+                            signal ->
+                                    WaitCondition.NATIVE_TOOL_RECONCILIATION.equals(
+                                            signal.key()))) {
+                if (resolveNativeToolOutcomes(context, log, projection) == null) return;
+            } else {
+                nativeCalls.addAll(projection.uncertainToolCalls());
+                frame.tools().forEach(tool -> nativeCalls.remove(tool.request().call().callId()));
+                for (var event : log.scan(log.recoveryPosition(), log.head().seq())) {
+                    if ("tool/dispatch".equals(event.type())
+                            && turnId.equals(event.turnId())
+                            && nativeCalls.contains(event.data().get("toolCallId"))) {
+                        var dispatch = NativeToolRecovery.dispatch(frame.definition().key(), event);
+                        if (dispatch.replay() == NativeToolRecovery.Replay.SAFE
+                                || modelCheck != null) dispatches.add(dispatch);
+                    }
+                }
+                if (!nativeCalls.isEmpty() && dispatches.isEmpty()) {
+                    parkNativeToolOutcomes(context, nativeCalls);
+                    return;
                 }
             }
         }
-        if (!nativeCalls.isEmpty() && dispatches.isEmpty()) {
-            parkNativeToolOutcomes(context, nativeCalls);
-            return;
-        }
+        var hooks =
+                new ToolHookJournal(toolHooks, frame.definition(), context.lease().turnId(), log);
+        var host =
+                new AgentScopeExecutionHost(
+                        context, log, modelExecutions, modelRoute, replyTimeout, hooks);
+        if (host.pending()) host.restoreEntry();
+        else if (completeInvocation(context, log, false)) return;
         var input = new ArrayList<Msg>();
         var results = new ArrayList<ToolResultBlock>();
         var confirmations = new ArrayList<ConfirmResult>();
@@ -502,7 +480,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
             if ("external_execution".equals(request.data().get("kind")) && execution.isPresent()) {
                 var result = execution.get().result();
                 if (!result.state().terminal()) {
-                    waitFor(context, null);
+                    waitFor(context, log, null);
                     return;
                 }
                 var tool = execution.get();
@@ -521,7 +499,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
             var signal =
                     frame.signals().stream().filter(s -> s.key().equals(signalKey)).findFirst();
             if (signal.isEmpty()) {
-                waitFor(context, new WaitCondition(signalKey, 0));
+                waitFor(context, log, new WaitCondition(signalKey, 0));
                 return;
             }
             if ("confirmation".equals(request.data().get("kind"))) {
@@ -569,12 +547,19 @@ public final class AgentScopeAdapter implements HarnessAdapter {
         if (!hasAppliedInput(log, frame.turn().turnId(), frame.turn().inputMessageId()))
             input.add(AgentScopeMessages.input(frame.input(), frame.turn().inputMessageId()));
         log.consuming(consumed);
+        String runId;
+        try (var timing = PreparationTiming.start("run.prepare", turnId)) {
+            runId =
+                    frame.invocationWorkspaceVersion() == null
+                            ? context.prepareRun().runId()
+                            : context.plannedRunId();
+        }
         var runtimeContext =
                 RuntimeContext.builder()
                         .userId(frame.definition().key().session().namespace())
                         .sessionId(frame.definition().key().session().sessionId())
                         .threadId(frame.definition().key().threadId())
-                        .runId(context.prepareRun().runId())
+                        .runId(runId)
                         .turnId(frame.turn().turnId())
                         .put(HarnessContext.class, context)
                         .put(AgentExecutionHost.class, host)
@@ -592,17 +577,21 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                                 "Agent tried to open a different Thread");
                     return log;
                 };
+        var workspace =
+                new DurableWorkspaceStore(
+                        context,
+                        host::resourceIdentity,
+                        host::resourceTimestamp,
+                        host::beforeWorkspaceMutation,
+                        log);
+        host.workspace(workspace);
+        var construction = PreparationTiming.start("agent.construct", turnId);
         try (var agent =
                 factory.apply(
                         new InvocationBinding(
-                                new Binding(
-                                        frame.definition(),
-                                        runtimeContext,
-                                        new DurableWorkspaceStore(
-                                                context,
-                                                host::resourceIdentity,
-                                                host::resourceTimestamp)),
+                                new Binding(frame.definition(), runtimeContext, workspace),
                                 logs))) {
+            if (construction != null) construction.close();
             if (agent.log(runtimeContext) != log)
                 throw new DurableException(
                         DurableException.Code.INCOMPATIBLE,
@@ -654,10 +643,19 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 if (!nativeCalls.isEmpty()) parkNativeToolOutcomes(context, nativeCalls);
                 return;
             }
+            // A view fixed by the claim can recover without a separate native start commit.
+            host.deferInvocationStart(workspace.pinInvocationWorkspace());
             agent.stream(List.copyOf(input), runtimeContext).blockLast();
         } catch (DurableException failure) {
             throw failure;
         } catch (RuntimeException failure) {
+            // Reactor and the native journal may wrap a Durable storage or fencing failure.
+            var seen = new HashSet<Throwable>();
+            for (Throwable cause = failure.getCause();
+                    cause != null && seen.add(cause);
+                    cause = cause.getCause()) {
+                if (cause instanceof DurableException durableFailure) throw durableFailure;
+            }
             // Use Core's provider-aware classification (429/5xx, transport/timeouts). The
             // framework Runtime stays independent of Core and still owns the retry budget.
             throw new DurableException(
@@ -676,33 +674,13 @@ public final class AgentScopeAdapter implements HarnessAdapter {
             return;
         }
         if (host.waitingForModel() != null) {
-            waitFor(context, host.waitingForModel());
+            waitFor(context, log, host.waitingForModel());
             return;
         }
         if (host.pending())
             throw new DurableException(
                     DurableException.Code.UNAVAILABLE, "Native finalization is incomplete");
-        if (completeInvocation(context, log)) return;
-        var invocation = latestInvocation(log, context.lease().turnId());
-        if (invocation != null
-                && invocation.outcome().status() == RunOutcome.Status.COMPLETED
-                && hasPendingInput(context.frame())) {
-            var latest = context.frame();
-            context.commit(
-                    new Commit(
-                            "continue:" + invocation.runId(),
-                            latest.turn().revision(),
-                            latest.checkpoint(),
-                            List.of(),
-                            List.of(),
-                            List.of(),
-                            List.of(),
-                            TurnStatus.RUNNING,
-                            null,
-                            null,
-                            null));
-            return;
-        }
+        if (completeInvocation(context, log, true)) return;
         var pending =
                 ThreadInteractions.pending(log).values().stream()
                         .filter(e -> context.lease().turnId().equals(e.turnId()))
@@ -717,12 +695,13 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                             && executors.containsKey(call.getName());
             waitFor(
                     context,
+                    log,
                     automatic
                             ? null
                             : new WaitCondition(
                                     "interaction:" + request.data().get("requestId"), 0));
         } else {
-            waitFor(context, new WaitCondition("continue", 0));
+            waitFor(context, log, new WaitCondition("continue", 0));
         }
     }
 
@@ -770,7 +749,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
         String runId = null;
         RunOutcome outcome = null;
         Msg output = null;
-        for (var event : log.scanMetadata(log.recoveryCursor(), log.head().seq())) {
+        for (var event : log.scanMetadata(log.recoveryPosition(), log.head().seq())) {
             if ("state/restored".equals(event.type())) {
                 runId = null;
                 outcome = null;
@@ -796,7 +775,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
 
     private static boolean hasAppliedInput(ThreadJournal log, String turnId, String inputId) {
         boolean applied = false;
-        for (var event : log.scanMetadata(log.recoveryCursor(), log.head().seq())) {
+        for (var event : log.scanMetadata(log.recoveryPosition(), log.head().seq())) {
             if ("state/restored".equals(event.type())) applied = false;
             if ("input/applied".equals(event.type())
                     && turnId.equals(event.turnId())
@@ -805,14 +784,14 @@ public final class AgentScopeAdapter implements HarnessAdapter {
         return applied;
     }
 
-    private static boolean hasPendingInput(Frame frame) {
-        return frame.signals().stream()
-                .anyMatch(signal -> Set.of("input:steer", "input:inject").contains(signal.key()));
+    private static JournalAppend preserveCheckpoint(BackendThreadJournal log) {
+        return new JournalAppend(log.head().seq(), List.of(), true, List.of(), 0);
     }
 
-    private static boolean completeInvocation(HarnessContext context, BackendThreadJournal log) {
-        var frame = context.frame();
-        var invocation = latestInvocation(log, frame.turn().turnId());
+    private static boolean completeInvocation(
+            HarnessContext context, BackendThreadJournal log, boolean continueIfPending) {
+        var turnId = context.lease().turnId();
+        var invocation = latestInvocation(log, turnId);
         if (invocation == null) return false;
         var outcome = invocation.outcome();
         if (outcome.status() != RunOutcome.Status.COMPLETED
@@ -822,18 +801,15 @@ public final class AgentScopeAdapter implements HarnessAdapter {
         if (outcome.status() == RunOutcome.Status.FAILED
                 && !GenerateReason.MAX_ITERATIONS.name().equals(outcome.reason())
                 && !GenerateReason.ALL_TOOLS_DENIED.name().equals(outcome.reason())) return false;
-        // A late accepted input belongs to the same task and needs another invocation.
-        if (outcome.status() == RunOutcome.Status.COMPLETED && hasPendingInput(frame)) return false;
-        var status =
-                outcome.status() == RunOutcome.Status.COMPLETED
-                        ? TurnStatus.SUCCEEDED
-                        : TurnStatus.FAILED;
+        boolean succeeded = outcome.status() == RunOutcome.Status.COMPLETED;
+        var status = succeeded ? TurnStatus.SUCCEEDED : TurnStatus.FAILED;
+        long revision = context.commitRevision();
         try {
             context.commit(
                     new Commit(
                             "native-finished:" + invocation.runId(),
-                            frame.turn().revision(),
-                            log.settledCheckpoint(frame.checkpoint()),
+                            revision,
+                            null,
                             List.of(),
                             List.of(),
                             List.of(),
@@ -845,16 +821,21 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                                             ? null
                                             : AgentScopeMessages.output(
                                                     invocation.output(),
-                                                    log.messageId(
-                                                            frame.turn().turnId(),
-                                                            invocation.output()))),
-                            status == TurnStatus.FAILED ? outcome.reason() : null));
+                                                    log.messageId(turnId, invocation.output()),
+                                                    log.savesThinking())),
+                            status == TurnStatus.FAILED ? outcome.reason() : null,
+                            preserveCheckpoint(log)));
         } catch (DurableException conflict) {
             if (conflict.code() != DurableException.Code.CONFLICT) throw conflict;
-            var latest = context.frame();
-            if (outcome.status() == RunOutcome.Status.COMPLETED && hasPendingInput(latest))
-                return false;
-            if (latest.turn().revision() == frame.turn().revision()) throw conflict;
+            var latest = context.pendingInputs();
+            if (succeeded && !latest.signals().isEmpty())
+                return continueInvocation(
+                        context,
+                        log,
+                        continueIfPending,
+                        invocation.runId(),
+                        latest.control().revision());
+            if (latest.control().revision() == revision) throw conflict;
             throw new DurableException(
                     DurableException.Code.UNAVAILABLE,
                     "Turn changed while settling the invocation; retry from current state",
@@ -863,7 +844,32 @@ public final class AgentScopeAdapter implements HarnessAdapter {
         return true;
     }
 
+    private static boolean continueInvocation(
+            HarnessContext context,
+            BackendThreadJournal log,
+            boolean continueIfPending,
+            String runId,
+            long revision) {
+        if (!continueIfPending) return false;
+        context.commit(
+                new Commit(
+                        "continue:" + runId,
+                        revision,
+                        null,
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        TurnStatus.RUNNING,
+                        null,
+                        null,
+                        null,
+                        preserveCheckpoint(log)));
+        return true;
+    }
+
     private static boolean pauseIfRequested(HarnessContext context) {
+        if (context.control().status() != TurnStatus.PAUSING) return false;
         var frame = context.frame();
         if (frame.turn().status() != TurnStatus.PAUSING) return false;
         context.commit(
@@ -882,13 +888,14 @@ public final class AgentScopeAdapter implements HarnessAdapter {
         return true;
     }
 
-    private static void waitFor(HarnessContext context, WaitCondition condition) {
-        var frame = context.frame();
+    private static void waitFor(
+            HarnessContext context, BackendThreadJournal log, WaitCondition condition) {
+        var control = context.verifyControl();
         context.commit(
                 new Commit(
                         "yield:" + UUID.randomUUID(),
-                        frame.turn().revision(),
-                        frame.checkpoint(),
+                        control.revision(),
+                        null,
                         List.of(),
                         List.of(),
                         List.of(),
@@ -896,20 +903,15 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                         TurnStatus.WAITING,
                         condition,
                         null,
-                        null));
-    }
-
-    private static boolean hasNativeEvidence(Frame frame) {
-        return frame.signals().stream()
-                .anyMatch(signal -> WaitCondition.NATIVE_TOOL_RECONCILIATION.equals(signal.key()));
+                        null,
+                        preserveCheckpoint(log)));
     }
 
     private JournalProjection resolveNativeToolOutcomes(
             HarnessContext context, BackendThreadJournal log, JournalProjection projection) {
-        var frame = context.frame();
-        var pending = new HashSet<>(projection.uncertainToolCalls());
-        frame.tools().forEach(tool -> pending.remove(tool.request().call().callId()));
+        var pending = projection.uncertainToolCalls();
         if (pending.isEmpty()) return projection;
+        var frame = context.frame();
         var evidence =
                 frame.signals().stream()
                         .filter(
@@ -1032,7 +1034,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
             throw new DurableException(
                     DurableException.Code.CONFLICT,
                     "External tool outcome requires reconciliation");
-        var log = new BackendThreadJournal(context, executors, bindings, replay, thinkingEvents);
+        var log = new BackendThreadJournal(context, executors, bindings, thinking, replay);
         var projection = JournalProjection.read(log);
         String turnId = context.lease().turnId();
         var thread = context.lease().thread();

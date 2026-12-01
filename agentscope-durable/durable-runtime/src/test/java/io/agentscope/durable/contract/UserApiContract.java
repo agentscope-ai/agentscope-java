@@ -57,6 +57,8 @@ import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.SessionBackend.ClaimStatus;
 import io.agentscope.durable.SessionEventClient;
 import io.agentscope.durable.SessionStreamEvent;
+import io.agentscope.durable.SessionStreamEvent.Committed;
+import io.agentscope.durable.SessionStreamEvent.SnapshotReset;
 import io.agentscope.durable.TurnDispatch;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -123,6 +125,7 @@ public abstract class UserApiContract {
         var created = session.snapshot().cursor();
         session.createThread("research", "agent");
         assertEquals(created, session.snapshot().cursor());
+        var researchStart = research.snapshot().cursor();
         research.close();
         var closed = session.snapshot().cursor();
         research.close();
@@ -131,7 +134,7 @@ public abstract class UserApiContract {
         var terminal = session.snapshot();
         session.close();
         assertEquals(terminal.cursor(), session.snapshot().cursor());
-        var events = session.events(null, 100).events();
+        var events = session.listEvents(null, 100).events();
         assertEquals(
                 List.of(
                         "session.created",
@@ -157,7 +160,7 @@ public abstract class UserApiContract {
         assertEquals(terminal.cursor(), replay.cursor());
         var filter = new EventFilter("research", null, null);
         var scoped = new EventProjection(key, filter);
-        research.events(null, 100).events().forEach(scoped::accept);
+        research.listEvents(null, 100).events().forEach(scoped::accept);
         assertEquals(research.snapshot().projection(), scoped.value());
         assertTrue(scoped.value().path("session").isNull());
         assertEquals(1, scoped.value().path("threads").size());
@@ -172,10 +175,10 @@ public abstract class UserApiContract {
             backend.pruneEvents(key, terminal.cursor());
             try (var reader =
                     new SessionEventClient(
-                            found, filter, initial.cursor(), scoped::reset, scoped::accept)) {
+                            found, filter, researchStart, scoped::reset, scoped::accept)) {
                 reader.poll();
                 assertEquals(found.snapshot(filter).projection(), scoped.value());
-                assertEquals(terminal.cursor(), reader.cursor());
+                assertEquals(found.snapshot(filter).cursor(), reader.cursor());
             }
         }
     }
@@ -191,7 +194,6 @@ public abstract class UserApiContract {
         assertEquals(TurnStatus.QUEUED, reacquired.status().status());
         assertEquals(first.turnId(), session.getTurn(first.turnId()).turnId());
         code(DurableException.Code.NOT_FOUND, () -> session.getTurn(second.turnId()));
-        code(DurableException.Code.CONFLICT, () -> research.submit("main-request", "main input"));
         code(DurableException.Code.CONFLICT, () -> first.cancel("main-request"));
         assertEquals(1, main.history(null, 10).items().size());
         assertEquals(main.history(null, 10), session.history(null, 10));
@@ -200,15 +202,38 @@ public abstract class UserApiContract {
         assertEquals(
                 "research", research.history(null, 10).items().get(0).path("threadId").asText());
         assertEquals(2, session.listThreads(null, 10).items().size());
-        var events = research.events(null, 100);
+        var events = research.listEvents(null, 100);
         assertTrue(events.events().stream().allMatch(event -> "research".equals(event.threadId())));
-        assertEquals(session.events(null, 100).cursor(), events.cursor());
+        assertEquals(research.snapshot().cursor(), events.cursor());
+        code(DurableException.Code.INVALID, () -> main.listEvents(events.cursor(), 100));
+        code(DurableException.Code.INVALID, () -> session.listEvents(events.cursor(), 100));
         assertEquals(1, research.snapshot().turns().size());
         reacquired.cancel("cancel-research");
-        code(
-                DurableException.Code.CONFLICT,
-                () -> main.submit("cancel-research", "changed operation"));
+        assertNotEquals(first.turnId(), research.submit("main-request", "main input").turnId());
+        assertEquals(
+                main.key(), main.submit("cancel-research", "other Thread's request").threadKey());
         assertEquals(TurnStatus.QUEUED, first.status().status());
+    }
+
+    @Test
+    void threadHistoryAndRetentionAreIndependentWithinTheSession() {
+        var main = session.mainThread();
+        var child = session.createThread("child", "agent");
+        main.submit("main-first", "one");
+        child.submit("child-first", "one");
+        var mainStart = main.snapshot().cursor();
+        var childStart = child.snapshot().cursor();
+        main.submit("main-second", "two");
+        child.submit("child-second", "two");
+
+        var forward = child.listEvents(childStart, 100).events();
+        var reverse = child.listEventsBefore(null, 1);
+        assertEquals(forward.get(forward.size() - 1), reverse.events().get(0));
+        code(DurableException.Code.INVALID, () -> main.listEventsBefore(reverse.cursor(), 10));
+        backend.pruneEvents(main.key(), main.snapshot().cursor());
+        code(DurableException.Code.CURSOR_EXPIRED, () -> main.listEvents(mainStart, 100));
+        assertEquals(forward, child.listEvents(childStart, 100).events());
+        assertEquals(reverse, child.listEventsBefore(null, 1));
     }
 
     @Test
@@ -292,7 +317,7 @@ public abstract class UserApiContract {
     }
 
     @Test
-    void filteredPagesRetainSessionCursorAndValidateTheCompleteRunScope() {
+    void filteredPagesRetainThreadCursorAndValidateTheCompleteRunScope() {
         var first = session.submit("first", "first input");
         var second = session.submit("second", "second input");
         var research = session.createThread("research", "agent");
@@ -300,7 +325,8 @@ public abstract class UserApiContract {
         var lease = claim();
         var run = backend.prepareRun(lease, "native");
         var filter = new EventFilter("main", first.turnId(), run.runId());
-        var start = session.snapshot().cursor();
+        var main = session.mainThread();
+        var start = main.snapshot().cursor();
         checkpoint(
                 lease,
                 TurnStatus.RUNNING,
@@ -332,8 +358,8 @@ public abstract class UserApiContract {
                 List.of());
         second.cancel("cancel-second");
         other.cancel("cancel-other");
-        var all = session.events(start, 100);
-        var filtered = session.events(filter, start, 100);
+        var all = main.listEvents(start, 100);
+        var filtered = session.listEvents(filter, start, 100);
         assertEquals(all.cursor(), filtered.cursor());
         assertEquals(all.highWatermark(), filtered.highWatermark());
         assertEquals(
@@ -349,25 +375,28 @@ public abstract class UserApiContract {
         assertEquals(
                 first.turnId(),
                 snapshot.projection().path("artifacts").path("file").path("turnId").asText());
-        assertEquals(session.snapshot().cursor(), snapshot.cursor());
-        var empty = session.events(filter, all.events().get(all.events().size() - 2).cursor(), 1);
+        assertEquals(main.snapshot().cursor(), snapshot.cursor());
+        var empty =
+                session.listEvents(filter, all.events().get(all.events().size() - 2).cursor(), 1);
         assertTrue(empty.events().isEmpty());
         assertEquals(all.cursor(), empty.cursor());
         code(
                 DurableException.Code.NOT_FOUND,
-                () -> session.events(new EventFilter("research", first.turnId(), null), null, 10));
+                () ->
+                        session.listEvents(
+                                new EventFilter("research", first.turnId(), null), null, 10));
         code(
                 DurableException.Code.NOT_FOUND,
                 () -> session.snapshot(new EventFilter("main", second.turnId(), run.runId())));
         code(
                 DurableException.Code.NOT_FOUND,
-                () -> session.events(new EventFilter("missing", null, null), null, 10));
+                () -> session.listEvents(new EventFilter("missing", null, null), null, 10));
         var projection = new EventProjection(key, filter);
-        session.events(filter, null, 100).events().forEach(projection::accept);
+        session.listEvents(filter, null, 100).events().forEach(projection::accept);
         assertEquals(snapshot.projection().toString(), projection.value().toString());
         code(
                 DurableException.Code.INVALID,
-                () -> projection.accept(second.events(null, 100).events().get(0)));
+                () -> projection.accept(second.listEvents(null, 100).events().get(0)));
     }
 
     @Test
@@ -377,7 +406,7 @@ public abstract class UserApiContract {
         session.createThread("research", "agent").submit("research", "research input");
         var lease = claim();
         var filter = new EventFilter("main", first.turnId(), null);
-        var old = first.events(null, 1).cursor();
+        var old = first.listEvents(null, 1).cursor();
         backend.pruneEvents(key, session.snapshot().cursor());
         var resets = new AtomicInteger();
         var callbacks = new AtomicInteger();
@@ -414,7 +443,7 @@ public abstract class UserApiContract {
             assertEquals(acknowledged, reader.cursor());
             assertEquals(1, reader.poll());
             assertEquals(2, callbacks.get());
-            assertEquals(session.snapshot().cursor(), reader.cursor());
+            assertEquals(first.snapshot().cursor(), reader.cursor());
             assertEquals(0, reader.poll());
         }
         assertEquals(1, first.snapshot().turns().size());
@@ -429,13 +458,15 @@ public abstract class UserApiContract {
         var delivered = new CountDownLatch(1);
         var observed = new AtomicReference<Snapshot>();
         try (var subscription =
-                session.observe(
-                        snapshot -> {
-                            observed.set(snapshot);
-                            delivered.countDown();
-                        },
-                        event -> {},
-                        filter)) {
+                session.subscribeEvents(
+                        filter,
+                        EventStreamOptions.builder().fromSnapshot().build(),
+                        event -> {
+                            if (event instanceof SnapshotReset reset) {
+                                observed.set(reset.snapshot());
+                                delivered.countDown();
+                            }
+                        })) {
             assertTrue(delivered.await(3, TimeUnit.SECONDS));
             assertEquals(
                     List.of(first.turnId()),
@@ -443,7 +474,8 @@ public abstract class UserApiContract {
             assertEquals(1, observed.get().projection().path("messages").size());
         }
         // The documented null-cursor replay remains unambiguous at the Java call site.
-        try (var subscription = session.observe(null, snapshot -> {}, event -> {})) {
+        try (var subscription =
+                session.subscribeEvents(EventStreamOptions.defaults(), event -> {})) {
             assertFalse(subscription.isClosed());
         }
         assertEquals(TurnStatus.QUEUED, first.status().status());
@@ -468,6 +500,25 @@ public abstract class UserApiContract {
         assertFalse(delivered.isEmpty());
         assertTrue(delivered.stream().allMatch(event -> selected.turnId().equals(event.turnId())));
         assertNotNull(cursor.get());
+    }
+
+    @Test
+    void streamCanStartFromAnExplicitScopedSnapshot() {
+        var selected = session.submit("selected", "selected");
+        session.submit("excluded", "excluded");
+        var seen = new ArrayList<SessionStreamEvent>();
+        try (var stream =
+                selected.streamEvents(EventStreamOptions.builder().fromSnapshot().build())) {
+            stream.forEach(seen::add, Duration.ofMillis(20), Duration.ofMillis(1));
+        }
+        assertEquals(List.of(new SnapshotReset(selected.snapshot())), seen);
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        EventStreamOptions.builder()
+                                .fromSnapshot()
+                                .after(selected.snapshot().cursor())
+                                .build());
     }
 
     private Lease claim() {
@@ -562,7 +613,7 @@ public abstract class UserApiContract {
         code(DurableException.Code.CONFLICT, () -> session.submit("one", "changed"));
         assertEquals(
                 List.of("session.created", "thread.created", "turn.queued", "message.completed"),
-                session.events(null, 10).events().stream().map(PublicEvent::type).toList());
+                session.listEvents(null, 10).events().stream().map(PublicEvent::type).toList());
         var messages = session.history(null, 10).items();
         assertEquals(1, messages.size());
         assertEquals("user", messages.get(0).path("message").path("role").asText());
@@ -721,13 +772,13 @@ public abstract class UserApiContract {
         assertEquals(before.path("message"), after.path("message"));
         assertTrue(queued.snapshot().projection().path("messages").isEmpty());
         var full = new EventProjection(key);
-        session.events(null, 100).events().forEach(full::accept);
+        session.listEvents(null, 100).events().forEach(full::accept);
         assertEquals(
                 DurableJson.parse(session.snapshot().projection().toString()),
                 DurableJson.parse(full.value().toString()));
         for (var turn : List.of(first, queued)) {
             var view = new EventProjection(key, new EventFilter("main", turn.turnId(), null));
-            turn.events(null, 100).events().forEach(view::accept);
+            turn.listEvents(null, 100).events().forEach(view::accept);
             assertEquals(
                     DurableJson.parse(turn.snapshot().projection().path("messages").toString()),
                     DurableJson.parse(view.value().path("messages").toString()));
@@ -803,6 +854,7 @@ public abstract class UserApiContract {
                 new TurnDispatch(
                         TurnDispatch.VERSION,
                         thread.key(),
+                        next.binding(),
                         queued.turnId(),
                         next.generation(),
                         queued.status().revision(),
@@ -1134,7 +1186,7 @@ public abstract class UserApiContract {
         assertFalse(progress.leaseHeld());
         assertTrue(progress.blockers().isEmpty());
         assertEquals(List.of(check), progress.verifications());
-        assertEquals(session.snapshot().cursor(), progress.cursor());
+        assertEquals(turn.snapshot().cursor(), progress.cursor());
         code(
                 DurableException.Code.NOT_FOUND,
                 () ->
@@ -1298,7 +1350,7 @@ public abstract class UserApiContract {
         assertTrue(
                 backend.claim(session.mainThread().key(), "replacement", Duration.ofSeconds(1))
                         .isPresent());
-        var events = session.events(null, 100).events();
+        var events = session.listEvents(null, 100).events();
         assertEquals(2, events.stream().filter(e -> "turn.paused".equals(e.type())).count());
         events.forEach(event -> DurableProtocol.validate("event", event));
     }
@@ -1400,27 +1452,33 @@ public abstract class UserApiContract {
     void observationTimeoutFilteringAndCloseDoNotCancelTasks() throws Exception {
         var first = session.submit("one", "one");
         var second = session.submit("two", "two");
-        var filtered = second.events(null, 1);
+        var filtered = second.listEvents(null, 1);
         assertTrue(filtered.events().isEmpty());
         assertNotNull(filtered.cursor());
-        var next = second.events(filtered.cursor(), 10);
+        var next = second.listEvents(filtered.cursor(), 10);
         assertEquals(2, next.events().size());
         var seen = new CountDownLatch(1);
-        try (var observation = session.observe(s -> seen.countDown(), e -> {})) {
+        try (var observation =
+                session.subscribeEvents(
+                        EventStreamOptions.builder().fromSnapshot().build(),
+                        event -> {
+                            if (event instanceof SnapshotReset) seen.countDown();
+                        })) {
             assertTrue(seen.await(5, TimeUnit.SECONDS));
             assertEquals(TurnStatus.QUEUED, first.status().status());
         }
         for (int i = 0; i < 2; i++) {
             var replayed = new CountDownLatch(2);
             try (var stream =
-                    session.stream(
-                            "one",
-                            DurableMessages.Input.text("one"),
-                            s -> {},
-                            e -> {
-                                assertEquals(first.turnId(), e.turnId());
-                                replayed.countDown();
+                    first.subscribeEvents(
+                            EventStreamOptions.defaults(),
+                            event -> {
+                                if (event instanceof Committed committed) {
+                                    assertEquals(first.turnId(), committed.event().turnId());
+                                    replayed.countDown();
+                                }
                             })) {
+                assertEquals(first.turnId(), session.submit("one", "one").turnId());
                 assertTrue(replayed.await(5, TimeUnit.SECONDS));
             }
         }

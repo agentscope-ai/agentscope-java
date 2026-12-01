@@ -149,20 +149,46 @@ public final class RecordedModels {
                         }
                         var last = new AtomicReference<ChatResponse>();
                         var usage = new AtomicReference<ChatUsage>();
-                        var requests = new RecordedModelRequests(recorder, callId, purpose);
-                        return Flux.usingWhen(
-                                admission
-                                        .then(
-                                                recorder.prepareModel(
+                        boolean observesAttempts = !handoff && delegate.observesProviderAttempts();
+                        var requests =
+                                new RecordedModelRequests(
+                                        recorder,
+                                        callId,
+                                        purpose,
+                                        attempt ->
+                                                recorder.prepareModelAttempt(
                                                         input,
                                                         callId,
                                                         purpose,
-                                                        context.getAgentState()))
+                                                        context.getAgentState(),
+                                                        attempt));
+                        return Flux.usingWhen(
+                                admission
+                                        .then(
+                                                handoff
+                                                        ? recorder.collectModelReply(
+                                                                input,
+                                                                callId,
+                                                                purpose,
+                                                                context.getAgentState())
+                                                        : observesAttempts
+                                                                ? Mono.empty()
+                                                                : recorder.prepareModel(
+                                                                        input,
+                                                                        callId,
+                                                                        purpose,
+                                                                        context.getAgentState()))
                                         .thenReturn(callId),
                                 id ->
                                         responses
                                                 .doOnNext(
                                                         chunk -> {
+                                                            if (observesAttempts
+                                                                    && requests.count() == 0)
+                                                                throw new JournalException(
+                                                                        "Model emitted without"
+                                                                            + " observing its"
+                                                                            + " provider attempt");
                                                             last.set(chunk);
                                                             if (chunk.getUsage() != null)
                                                                 usage.set(chunk.getUsage());
@@ -182,13 +208,19 @@ public final class RecordedModels {
                                                                         "modelHandoff", true);
                                                                 payload = resumedPayload;
                                                             }
-                                                            recorder.append("model/chunk", payload);
+                                                            recorder.observation(
+                                                                    "model/chunk", payload);
                                                         })
                                                 .contextWrite(
                                                         context ->
-                                                                context.put(
-                                                                        ModelRequestObserver.class,
-                                                                        requests)),
+                                                                observesAttempts
+                                                                        ? context.put(
+                                                                                ModelRequestObserver
+                                                                                        .class,
+                                                                                requests)
+                                                                        : context.delete(
+                                                                                ModelRequestObserver
+                                                                                        .class)),
                                 id ->
                                         end(
                                                 recorder,
@@ -204,6 +236,8 @@ public final class RecordedModels {
                                         JournalException.causedBy(error)
                                                         || error
                                                                 instanceof AgentExecutionHost.Paused
+                                                        || (observesAttempts
+                                                                && requests.count() == 0)
                                                 ? Mono.empty()
                                                 : end(
                                                         recorder,
@@ -216,16 +250,30 @@ public final class RecordedModels {
                                                         requests.count(),
                                                         error),
                                 id ->
-                                        end(
-                                                recorder,
-                                                id,
-                                                "cancelled",
-                                                last.get(),
-                                                requests.count() == 0
-                                                        ? usage.get()
-                                                        : requests.latestUsage(),
-                                                requests.count(),
-                                                null));
+                                        requests.cancel()
+                                                .then(
+                                                        Mono.defer(
+                                                                () ->
+                                                                        observesAttempts
+                                                                                        && requests
+                                                                                                        .count()
+                                                                                                == 0
+                                                                                ? Mono.empty()
+                                                                                : end(
+                                                                                        recorder,
+                                                                                        id,
+                                                                                        "cancelled",
+                                                                                        last.get(),
+                                                                                        requests
+                                                                                                                .count()
+                                                                                                        == 0
+                                                                                                ? usage
+                                                                                                        .get()
+                                                                                                : requests
+                                                                                                        .latestUsage(),
+                                                                                        requests
+                                                                                                .count(),
+                                                                                        null))));
                     });
         }
 
@@ -249,6 +297,7 @@ public final class RecordedModels {
             payload.put("usage", usage);
             if (last != null) {
                 payload.put("finishReason", last.getFinishReason());
+                if (last.getId() != null) payload.put("responseId", last.getId());
             }
             if (error != null) payload.put("errorType", error.getClass().getName());
             var policy = context.get(ModelCallPolicy.CONTEXT_KEY);

@@ -71,9 +71,11 @@ Java 是它的绑定；其他语言可使用自己的 Future/Promise、回调或
 | forkSession | session、threadId、position、target（SessionKey）、requestId | SessionView；同 namespace 内的新 Session，主 Thread 继承源绑定和所选 checkpoint |
 
 创建同身份/同参数幂等，改变定义或会话 metadata 冲突；关闭后重试原创建请求不会重新打开对象。
-提交和控制共用 Session + requestId 去重范围，摘要包括目标 Thread/Turn、操作和内容；改变任一项 CONFLICT。
+提交和 `control` 共用 `ThreadKey + requestId` 去重范围。同一 Thread 内，同一请求 ID 重试返回原回执，
+操作、目标 Turn 或内容变化返回 CONFLICT。同一 Session 的不同 Thread 可独立使用同一个 requestId。
+`cancelActiveTurns` 在 Session 范围保存回执。
 只凭 SessionKey/threadId/turnId 可跨进程重新查询；读操作不认领、不执行任务。
-Session 的 submit/call/stream 是主 Thread 的快捷入口，归一为同一 Thread 操作。
+Session 的 submit/call 是主 Thread 的快捷入口，归一为同一 Thread 操作。
 Session 的 getTurn/listTurns/history 也默认作用于主 Thread；指定其他 Thread 时必须先取得
 对应 Thread 句柄。协议请求始终携带显式 threadId，Session 快捷入口不会改变存储作用域。
 创建 Session/Thread 需要 Runtime 的 definition/definitionResolver；查询已有对象不需要本地 Agent。
@@ -95,7 +97,7 @@ PROVIDER_ATTEMPTS 表示共用请求边界的可观测重试；MODEL_CALL 表示
 `ControlCommand` 必须包含 turnId、requestId、kind、target、value、expectedRevision。
 不适用的 target/value 为 null。RESUME 的 expectedRevision 使用 Turn 修订号，EDIT_QUEUED 和
 STEER_QUEUED 使用输入版本，其他控制为 0。Java 方法隐藏这些内部填充值。
-以 Session + requestId 去重，摘要覆盖目标 Thread 和整个命令；相同请求返回最初回执，内容变化 CONFLICT。
+以 `ThreadKey + requestId` 去重，摘要覆盖整个命令。相同请求返回最初回执，命令变化返回 CONFLICT。
 校验、信号、用户消息和回执在同一权威事务中提交，不依赖客户端先读后写。
 
 | kind / Java 方法 | target / value | 状态约束与效果 |
@@ -115,7 +117,7 @@ STEER_QUEUED 使用输入版本，其他控制为 0。Java 方法隐藏这些内
 直到原响应被合法撤回。用户响应不能覆盖自动 Worker 结果。普通客户端无需拼接内部信号 key；
 Control.requestId 同时是 signalId，Interaction.id 是响应目标，Interaction.requestId 标识原生请求。
 
-控制回执 status=`accepted` 只表示已受理，cursor 是该事务后的 Session 位置。
+控制回执 status=`accepted` 表示已受理，cursor 是该事务后的所属 Thread 位置。
 公开操作 `editQueuedInput` 和 `convertQueuedToSteer` 的回执包含 `messageId` 和
 `inputRevision`。转换回执还提供 `sourceTurnId` 和目标 `turnId`。
 保留的 `x.model:` 命名空间模型回包控制，在 generation 被替换、调用已封存、Turn 已终态或取消时返回 status=`ignored`，消费者可确认这些投递。模型 generation begin 在事务内取得 epoch，collector 在派发工具前原子封存当前 epoch。
@@ -133,8 +135,8 @@ Input 为 `{schemaVersion, content[]}`，Message 为 `{schemaVersion, messageId,
 PublicEvent 包含 schemaVersion/eventId/session/threadId/turnId/runId/stepId/sequence/cursor/occurredAt/type/data。
 occurredAt 是存储事务的 Unix 毫秒时间，事件重放沿用原值。
 runId/stepId 按适用性为 null；任务受理不伪造执行身份，Step 事件必须关联所属 Run。
-sequence 是十进制字符串，cursor 不透明且绑定 Session；checkpoint 位置、输出字节 offset、
-Hands sequence 均不能代替它。用户公开视图不包含私有 checkpoint 或推理状态。
+sequence 是所读事件流的十进制位置，cursor 不透明且绑定 Thread 流或 Session 聚合流。
+checkpoint 位置、输出字节 offset 和 Hands sequence 各自独立。用户公开视图不包含私有 checkpoint 或推理状态。
 
 | 操作/事实 | 公共消息和事件 |
 | --- | --- |
@@ -160,12 +162,10 @@ signal.withdrawn 标记，历史仍可查询。Backend 的公开投影是 histor
 不会因 Run/Step 更换而改变 messageId；不同推理轮次使用不同消息。实际重新请求同一位置的
 模型时增加 attempt；回放已提交模型结果时保持 attempt，并以更高 revision 替换尚未完成的
 显示文本。最终内容修订也增加 revision；重复记录相同完成消息不再次发布。
-同一版本的 delta 累积；更高版本替换旧文本；completed 替代累积内容并携带完整 Message；
-已完成版本的迟到 delta 不能污染结果。支持 completed-only 的 Harness 可无增量。
-AgentScope 的公开文本取自 middleware 处理后的原生 presentation/text，与原生日志同事务提交；
-不直接公开模型原始 chunk 或私有推理。消息投影可携带关联的 runId/stepId，首次提交的 sequence
-用于历史排序，不能依赖快照对象字段的迭代顺序。
-blockId 不表示支持任意多块 patch。投影规则见 [projection-vector.json](projection-vector.json)。
+更高 attempt 或 revision 的持久事件替换已有消息投影。`message.completed` 携带完整公开内容。
+AgentScope 的公开文本取自 middleware 处理后的原生 presentation/text，与原生日志同事务提交。
+消息投影可携带关联的 runId/stepId，历史按首次提交的 sequence 排序。
+投影规则见 [projection-vector.json](projection-vector.json)。
 
 工具调用视图统一放在 snapshot.projection.tools，键为 `tool:` + hash([threadId, turnId, callId])，
 hash 使用同一 DurableJson 规范摘要。本地和 Hands 工具采用同一调用视图；只有真实外部执行
@@ -188,16 +188,14 @@ appliedAt 为 null，不虚构 Run/Step。
 
 | 调用事件 | 载荷与作用 |
 | --- | --- |
-| tool.call.arguments | callId、messageId、attempt、revision、text；已知时携带 name，后续无名称分片不清除已有名称；按消息版本组装 argumentsText，完整 arguments 到达后不再追加 |
 | tool.call.updated | callId、status；可附 name、arguments、messageId、content、reason。状态为 REQUESTED/RUNNING/WAITING/SUCCEEDED/FAILED/CANCELLED/DENIED/UNKNOWN |
 | tool.call.progress | callId、content；追加公开进度，不作为模型工具结果；终态后的迟到进度不重新打开调用 |
 
-参数生成阶段的视图状态为 GENERATING_ARGUMENTS。已有 tool.requested/dispatching/progress/
-result.accepted/result.applied/output 记录外部执行链路，并按 callId 合入同一视图，不为同一调用
-生成第二个工具卡片。UNKNOWN 表示执行结果不确定，不能解释为可安全重试或已取消。
+tool.requested/dispatching/progress/result.accepted/result.applied/output 记录外部执行链路，
+并按 callId 合入同一视图。UNKNOWN 表示执行结果不确定，不能解释为可安全重试或已取消。
 
 核心事件族：session.created/closed；thread.created/closed；turn.*；run.prepared/started/ended/lost；step.started/phase_changed/ended；signal.accepted/applied/withdrawn；interaction.requested/resolved；
-message.delta/completed；tool.call.arguments/updated/progress；tool.requested/dispatching/progress/result.accepted/result.applied；
+message.completed；tool.call.updated/progress；tool.requested/dispatching/progress/result.accepted/result.applied；
 tool.output/output.gap；artifact.published；checkpoint.restored；turn.recovery。
 
 持久输出事件记录封闭范围或缺口。客户端用带作用域的 executionId 调用 `toolOutput`，
@@ -217,24 +215,26 @@ closed 为 CLOSED；不携带 Turn/Run/Step，Session 事件的 threadId 为 nul
 不包含资源生命周期，projection.session 为 null、projection.threads 为空。需要父资源当前
 状态时使用 getSession/getThread，不把未订阅父事件的视图当作实时父状态。
 
-`session.observe(callbacks)` 先交付一致快照，再读对应 cursor 后事件；显式 cursor 重载从该位置
-重放，null 从保留开头。游标过期以快照重同步。回调成功才确认，失败重投；外部效果必须幂等。
+`session.subscribeEvents(options, callback)` 使用 `fromSnapshot()` 可先交付一致快照，再读其游标之后的事件。
+`after(cursor)` 从已保存位置重放，默认从保留开头读取。游标过期时交付 `SnapshotReset`。回调成功才确认，
+失败重投，外部效果必须幂等。
 `filter` 为 `{threadId, turnId, runId}`，字段均可为 null；省略 filter 表示整个 Session。
 非空 turnId 必须有 threadId，非空 runId 必须有 turnId；服务器校验完整归属，错误目标返回
 NOT_FOUND，缺少父身份返回 INVALID。过滤用于选择记录，不扩大宿主授予的 Session 访问权限。
 Java 使用 `EventFilter`；Thread/Turn 的快捷入口委托同一公共操作，直连和 HTTP 语义一致。
 
-limit 限制扫描的原始 Session 事件数，过滤页即使为空也推进原 cursor。
-`scannedSequence` 和 `highWatermarkSequence` 分别是已扫描位置和 Session 水位的十进制字符串。
-扫描位置达到或超过建立重放时捕获的水位后，即可进入实时阶段。
-快照保留原 Session sequence/cursor，只交付匹配范围的投影；Turn 快照不包含同 Thread 的其他
-任务。Run 快照保留所属 Turn 的逻辑状态，投影只包含当前关联该 Run 的记录；它不是历史时刻
-的完整任务快照。消息、工具、产物和交互的归属用于选择，不推断跨 Run 的隐式归属。
+每个 Thread 有独立序号、游标、水位和保留边界。指定 threadId 后，limit 限制该 Thread
+扫描的事件数，Turn 或 Run 的过滤页即使为空也可能推进游标。`scannedSequence` 和
+`highWatermarkSequence` 是所选流的扫描位置和水位的十进制字符串。扫描达到捕获的水位后
+即可进入实时阶段。未指定 Thread 的 Session 读取会在读侧合并各条流，使用保存各流位置的独立
+游标。聚合序号在读取时根据各流位置计算。续读使用同一条流的游标。
+Turn 快照仅包含该 Turn。Run 快照保留所属 Turn 的逻辑状态，以及当前关联该 Run 的投影记录。
+消息、工具、产物和交互按显式归属选择。
 
 使用 `new EventProjection(sessionKey, filter)` 消费过滤流，重同步使用同一 filter。
 Session 全流继续检查连续序号；过滤流允许稀疏序号，完整性由服务端 cursor 契约保障，不能根据
-序号间隔猜测丢事件。更换 filter 后仍从同一 cursor 读取意味着只获取后续事件；需要补齐此前
-被排除的记录时显式重新加载该范围快照。
+序号间隔猜测丢事件。同一 Thread 内更换过滤条件可以复用游标。切换事件流或补齐曾被过滤的
+记录时，重新加载相应范围的快照。
 
 SSE 查询接受 namespace/sessionId、cursor 及可选 threadId/turnId/runId，拒绝重复和未知参数。
 Last-Event-ID 优先于查询 cursor；身份和初始游标在发送 HTTP 200 前校验。`durable` 帧携带
@@ -250,11 +250,9 @@ fork 在目标 Session 时间线记录目标 Thread 的恢复；继承的原生�
 
 ## 5. 交付保证
 
-AgentScope 持久化 `message.completed`，默认也持久化 `reasoning.started`、`reasoning.delta` 和
-`reasoning.completed`。正文增量作为实时预览交付。思考事件携带 messageId、blockId、attempt 和 revision，
-仅 delta 携带 text。思考块不进入消息投影。消费者使用 Session 游标
-恢复读取，必要时获取一致性快照，不需要从私有原生日志重建状态。控制回执确认已受理，
-应用事件或最终 Turn 状态确认后续处理。用户输入不会获得系统权限。公开的思考内容来自 Harness 展示事件。
+公共 `message.completed` 事件持久化且可重放。按需订阅的 `message.delta` 和
+`tool.arguments.delta` 实时预览没有持久序号和游标。消费者使用同一事件流的游标恢复读取，必要时获取一致性快照，不需要从私有原生日志重建状态。控制回执确认已受理，
+应用事件或最终 Turn 状态确认后续处理。用户输入不会获得系统权限，公共事件不包含私有推理。
 
 ## 6. 能力、错误与恢复
 
@@ -331,11 +329,12 @@ Run/Step 来源和固定请求摘要在整个流程中保持不变。跨 Session
 | tool.delegation.cancel_requested | 父作用域；executionId、callId、可空 child。只确认取消意图，不宣称子任务已停止 |
 | turn.delegated | 子 Thread/Turn，Run/Step 为空；载荷为父引用，不把父 Run 错当成子 Run |
 
-正常结束后，子结果仍通过 Executor 的查询/结果交接进入父流程，与父 checkpoint 一起标记应用。
-查询可以按子 Turn 的 parent 或父工具的 child 重建关联，不依赖进程内对象或平台数据库。
+子 Thread 在提交终态时同时保存待投递结果。父 Thread 按 executionId 幂等写入收件箱，提交后才
+确认子 Thread 的记录。两次提交之间崩溃时可以重投。RocketMQ 通知路由到父 Thread；
+通知丢失或进程重启时通过持久索引补偿。本地无 MQ 模式复用同一套记录。父流程应用结果时，
+仍与父 checkpoint 一起提交。
 
 `DelegationTarget.detached=true` 表示受理独立运行的 Job。目标必须是父执行 ID 派生的专用
 子 Thread。父执行 ID 同时是 `jobId`。Backend 的 `job` 和 `awaitJob` 是特权操作，Job 查询
 限定在发起 Thread，等待登记绑定到已派发的 `await_job` 执行与冻结参数。
-首次登记时使用存储时钟计算等待期限。子 Turn 终态与等待结果快照及发起 Thread 的待办一起
-提交。超时只结束等待。已受理 Job 的生命周期由子 Turn 管理。
+首次登记时使用存储时钟计算等待期限。结果交付在发起 Thread 的事务中更新等待结果和调度记录。超时只结束等待。已受理 Job 的生命周期由子 Turn 管理。

@@ -22,26 +22,34 @@ import java.util.concurrent.CountDownLatch;
 /** Injected only in the test JVM. Pause at an uncommitted checkpoint or after its commit. */
 final class CheckpointGate {
     private static final String PHASE = System.getenv("CHECKPOINT_GATE");
-    private static final ThreadLocal<Boolean> switching = new ThreadLocal<>();
+    private static final ThreadLocal<String> pending = new ThreadLocal<>();
 
     static void written(String part, JsonNode value) {
-        if (PHASE == null || !part.endsWith(":checkpoint") || value == null) return;
-        var pointer = value.path("inline");
-        if (pointer.path("recoveryCursor").asLong()
-                > Long.parseLong(System.getenv("BASE_CURSOR"))) {
-            switching.set(true);
-            stopAt("cursor");
-        } else if (pointer.path("position").asLong()
-                > Long.parseLong(System.getenv("BASE_POSITION"))) {
-            stopAt("snapshot");
+        if (PHASE == null || value == null) return;
+        if ("failed-ack".equals(PHASE)
+                && part.startsWith("event:")
+                && "turn.failed".equals(value.path("type").asText())) pending.set("failed-ack");
+        if (!part.isEmpty() || "failed-ack".equals(pending.get())) return;
+        var state = value.path("execution");
+        if (state.isMissingNode()) return;
+        if (state.path("replayAfter").asLong() > Long.parseLong(System.getenv("BASE_CURSOR"))) {
+            pending.set("cursor");
+            return;
         }
+        if (state.path("checkpointPosition").asLong()
+                > Long.parseLong(System.getenv("BASE_POSITION"))) pending.set("snapshot");
+    }
+
+    static void flushed() {
+        String phase = pending.get();
+        if (phase != null) stopAt(phase);
     }
 
     static void committed() {
-        if (Boolean.TRUE.equals(switching.get())) {
-            switching.remove();
-            stopAt("ack");
-        }
+        String phase = pending.get();
+        pending.remove();
+        if ("cursor".equals(phase)) stopAt("ack");
+        if ("failed-ack".equals(phase)) stopAt(phase);
     }
 
     private static void stopAt(String phase) {

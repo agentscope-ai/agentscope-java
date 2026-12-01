@@ -183,7 +183,10 @@ class PublicHttpBoundaryTest {
                                         DurableException.class,
                                         () -> session.submit("request", "hello"))
                                 .code());
-                String original = backend.admission(key, "request").orElseThrow().turnId();
+                String original =
+                        backend.admission(new ThreadKey(key, "main"), "request")
+                                .orElseThrow()
+                                .turnId();
                 drop.set(false);
                 assertEquals(original, session.submit("request", "hello").turnId());
                 assertEquals(1, session.listTurns(null, 10).items().size());

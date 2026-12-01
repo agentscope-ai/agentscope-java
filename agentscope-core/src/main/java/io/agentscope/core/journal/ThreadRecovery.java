@@ -171,7 +171,7 @@ public final class ThreadRecovery {
         var calls = messages.get(index).getContentBlocks(ToolUseBlock.class);
         if (calls.isEmpty() || calls.size() != successful.size()) return false;
         var direct = new HashSet<String>();
-        for (var event : log.scanMetadata(log.recoveryCursor(), asOfSeq)) {
+        for (var event : log.scanMetadata(log.recoveryPosition(), asOfSeq)) {
             if ("tool/dispatch".equals(event.type()) && Objects.equals(turnId, event.turnId())) {
                 String id = (String) event.data().get("toolCallId");
                 if (Boolean.TRUE.equals(event.data().get("returnDirect"))) direct.add(id);

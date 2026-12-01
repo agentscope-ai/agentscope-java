@@ -378,7 +378,7 @@ class ToolExecutor {
                             InvocationRecorder recorder =
                                     InvocationRecorder.from(param.getRuntimeContext());
                             if (recorder != null)
-                                recorder.append(
+                                recorder.observation(
                                         "tool/chunk",
                                         Map.of(
                                                 "toolCallId",

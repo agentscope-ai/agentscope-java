@@ -182,16 +182,35 @@ final class DurableOperations {
                             backend.cancelActiveTurns(
                                     key, text(p, "requestId"), text(p, "threadId"));
                     case "interactions" -> backend.interactions(thread, p.path("turnId").asText());
-                    case "snapshot" -> filter(key, p).select(backend.snapshot(key));
-                    case "events" ->
-                            filter(key, p)
-                                    .select(
-                                            backend.events(
-                                                    key,
-                                                    text(p, "cursor"),
-                                                    p.path("limit").asInt()));
-                    case "eventsBefore" ->
-                            backend.eventsBefore(key, text(p, "cursor"), p.path("limit").asInt());
+                    case "snapshot" -> {
+                        var selector = filter(key, p);
+                        var scope = selector.threadId();
+                        yield selector.select(
+                                scope == null
+                                        ? backend.snapshot(key)
+                                        : backend.snapshot(new ThreadKey(key, scope)));
+                    }
+                    case "events" -> {
+                        var selector = filter(key, p);
+                        var cursor = text(p, "cursor");
+                        int limit = p.path("limit").asInt();
+                        var scope = selector.threadId();
+                        yield selector.select(
+                                scope == null
+                                        ? backend.events(key, cursor, limit)
+                                        : backend.events(new ThreadKey(key, scope), cursor, limit));
+                    }
+                    case "eventsBefore" -> {
+                        var selector = filter(key, p);
+                        var cursor = text(p, "cursor");
+                        int limit = p.path("limit").asInt();
+                        var scope = selector.threadId();
+                        yield selector.select(
+                                scope == null
+                                        ? backend.eventsBefore(key, cursor, limit)
+                                        : backend.eventsBefore(
+                                                new ThreadKey(key, scope), cursor, limit));
+                    }
                     case "checkpoints" ->
                             backend.checkpoints(
                                     thread, p.path("after").asLong(), p.path("limit").asInt());

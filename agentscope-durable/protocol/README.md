@@ -255,10 +255,11 @@ private state and execution authority and must not be exposed as public user RPC
 | `create / session / closeSession` | Create, read, and close Session resources |
 | `createThread / thread / threads / closeThread` | Manage Thread resources |
 | `sessions / listSessions` | Internal storage-key discovery / namespace-scoped public listing |
-| `submit / admission` | Admit work and query the original Session-scoped receipt |
+| `submit / admission` | Admit work and query the original Thread-scoped receipt |
 | `turn / turns / history / interactions / control / withdraw / cancel / signal` | Task reads and transactional controls |
 | `ready` | Select runnable work for supported Harness/version bindings |
 | `claim / renew / release` | Manage fenced Thread ownership; durations and delays are milliseconds |
+| `pendingInputs` | Reads lease controls and unapplied user input signals in one snapshot |
 | `prepareRun / run / runs / step / steps` | Prepare native invocations and read invocation history |
 | `modelCall / modelCalls` | Read model-call provenance and usage |
 | `frame / journal` | Read private recovery state under a lease |
@@ -310,10 +311,10 @@ AgentScope declares `TOOL_BOUNDARY` recovery and `DELTA` event delivery.
 Recovery operates on native journal boundaries, not on a serialized Java stack.
 Private Frames and native checkpoints never appear in public snapshots.
 
-The current Java transactional Session layout is format **21**. The Worker
-ledger uses format **3** and the Brain queued transport uses format **4**. These are internal storage
-formats, distinct from the `durable.v1` wire version; old unreleased layouts are
-rejected rather than silently upgraded.
+The current Java transactional Session layout is format **27**. The Model Worker
+ledger uses format **1**. These are internal storage formats distinct from the
+`durable.v1` wire version. A Model Worker publishes its terminal outcome and the
+complete result locator in the same commit as the Thread ready condition.
 
 ## Public content, events, and replay
 
@@ -323,7 +324,9 @@ audio, and video. Media sources are URLs with optional MIME type, or base64 data
 with a required MIME type. Arbitrary native objects are not accepted as prompts.
 
 The final AgentScope Turn output is a public Message containing schema version,
-message ID, role, and content. Native reasoning and private metadata are excluded.
+message ID, role, and content. When the AgentScope adapter enables saving thinking,
+the completed message can also include a `thinking` array of aggregated text blocks.
+Private metadata and provider replay context stay outside public messages.
 Artifact events publish references; URI access, storage, and retention remain
 host responsibilities, and publishing a reference does not upload a file.
 
@@ -332,10 +335,8 @@ Public event families include:
 - Session/Thread lifecycle and Turn admission, waiting, controls, recovery, and completion.
 - Run/Step lifecycle and model-call/request diagnostics.
 - Signal acceptance/application/withdrawal and interaction request/resolution.
-- `message.delta` and `message.completed`.
-- `reasoning.started`, `reasoning.delta` and `reasoning.completed` for replayable thinking blocks.
-- Tool argument generation, call updates/progress, dispatch, output, result acceptance,
-  and result application.
+- `message.completed`.
+- Tool call updates/progress, dispatch, output, result acceptance, and result application.
 - `artifact.published` and `checkpoint.restored`.
 
 Reserved events have schema-constrained payloads. Application events use
@@ -343,16 +344,18 @@ Reserved events have schema-constrained payloads. Application events use
 facts. Model-call diagnostics retain observed request identities and usage;
 missing usage stays unknown, and the records do not expose raw prompts or private reasoning.
 
-Snapshots contain Session information, Turns, projection, sequence, and cursor.
-The sequence is a string, including `"0"`. A projection resets from the snapshot,
-ignores already applied sequences, and resynchronizes when replay continuity is lost.
+Snapshots contain the selected resource projection, Turns, sequence, and cursor.
+With a Thread scope, these positions belong to that Thread and its retention boundary.
+Filtering by Turn or Run preserves positions in the owning Thread. The Session-wide
+read view merges the Thread streams and uses its own cursor. The sequence is a string,
+including `"0"`. Resynchronize with a snapshot of the same stream when its cursor expires.
 
-Messages are keyed by `messageId`. Newer attempt/revision replaces older partial
-presentation; completion replaces accumulated deltas, and late deltas cannot
-modify the completed version. Distinct reasoning rounds produce distinct assistant
-messages within one Turn. Logical IDs survive Run/Step changes. A new model request
-increments attempt; replay of a committed response retains attempt and advances
-revision when replacing partial presentation.
+Messages are keyed by `messageId`. A newer committed attempt or revision replaces the
+projected message. Distinct reasoning rounds produce distinct assistant messages
+within one Turn. Logical IDs survive Run/Step changes. A new model request increments
+attempt. Replaying a committed response retains attempt and advances revision when
+replacing incomplete presentation. Opted-in live `message.delta`,
+`thinking.delta` and `tool.arguments.delta` frames have no durable sequence or cursor.
 
 Tool views merge by `tool:` plus the canonical digest of
 `[threadId, turnId, callId]`. Native tool facts and external execution facts share
@@ -362,8 +365,8 @@ application position. `UNKNOWN` progress never implies terminal success.
 
 ### SSE observation
 
-The event handler accepts GET parameters `namespace`, `sessionId`, and `cursor`
-on the host-configured route. `Last-Event-ID` takes precedence over the query
+The event handler accepts GET parameters `namespace`, `sessionId` and `cursor`
+on the host-configured route, with optional `threadId`, `turnId` and `runId` scope. `Last-Event-ID` takes precedence over the query
 cursor. Each committed event uses its opaque cursor as the SSE `id` and
 `durable` as the event name.
 

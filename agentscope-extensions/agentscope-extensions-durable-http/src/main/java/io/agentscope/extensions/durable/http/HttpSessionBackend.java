@@ -39,6 +39,7 @@ import io.agentscope.durable.DurableTypes.HistoryPage;
 import io.agentscope.durable.DurableTypes.Interaction;
 import io.agentscope.durable.DurableTypes.JobView;
 import io.agentscope.durable.DurableTypes.Lease;
+import io.agentscope.durable.DurableTypes.LeaseControl;
 import io.agentscope.durable.DurableTypes.ModelCallPage;
 import io.agentscope.durable.DurableTypes.ModelCallView;
 import io.agentscope.durable.DurableTypes.OutputPage;
@@ -61,6 +62,7 @@ import io.agentscope.durable.DurableTypes.ThreadSpec;
 import io.agentscope.durable.DurableTypes.ThreadView;
 import io.agentscope.durable.DurableTypes.ToolExecution;
 import io.agentscope.durable.DurableTypes.ToolExecutionView;
+import io.agentscope.durable.DurableTypes.TurnInputs;
 import io.agentscope.durable.DurableTypes.TurnPage;
 import io.agentscope.durable.DurableTypes.TurnProgress;
 import io.agentscope.durable.DurableTypes.TurnReceipt;
@@ -203,11 +205,9 @@ public final class HttpSessionBackend implements SessionBackend {
     }
 
     @Override
-    public Optional<TurnReceipt> admission(SessionKey session, String requestId) {
+    public Optional<TurnReceipt> admission(ThreadKey thread, String requestId) {
         return Optional.ofNullable(
-                as(
-                        call("admission", "session", session, "requestId", requestId),
-                        TurnReceipt.class));
+                as(call("admission", "thread", thread, "requestId", requestId), TurnReceipt.class));
     }
 
     @Override
@@ -347,7 +347,23 @@ public final class HttpSessionBackend implements SessionBackend {
 
     @Override
     public void renew(Lease lease, Duration duration) {
-        call("renew", "lease", lease, "duration", duration.toMillis());
+        renewControl(lease, duration);
+    }
+
+    @Override
+    public LeaseControl leaseControl(Lease lease) {
+        return as(call("leaseControl", "lease", lease), LeaseControl.class);
+    }
+
+    @Override
+    public TurnInputs pendingInputs(Lease lease) {
+        return as(call("pendingInputs", "lease", lease), TurnInputs.class);
+    }
+
+    @Override
+    public LeaseControl renewControl(Lease lease, Duration duration) {
+        return as(
+                call("renew", "lease", lease, "duration", duration.toMillis()), LeaseControl.class);
     }
 
     @Override
@@ -464,6 +480,14 @@ public final class HttpSessionBackend implements SessionBackend {
     }
 
     @Override
+    public SessionResources.Snapshot resourceSnapshot(
+            Lease lease, SessionResources.Version version) {
+        return as(
+                call("resourceSnapshot", "lease", lease, "version", version),
+                SessionResources.Snapshot.class);
+    }
+
+    @Override
     public List<SessionResources.Value> checkpointResources(ThreadKey session, long position) {
         return Arrays.asList(
                 as(
@@ -555,6 +579,43 @@ public final class HttpSessionBackend implements SessionBackend {
     @Override
     public void cancel(ThreadKey session, String turnId, String requestId) {
         call("cancel", "thread", session, "turnId", turnId, "requestId", requestId);
+    }
+
+    @Override
+    public Snapshot snapshot(ThreadKey thread) {
+        return as(call("snapshot", "thread", thread), Snapshot.class);
+    }
+
+    @Override
+    public EventPage events(ThreadKey thread, String cursor, int limit) {
+        return as(
+                call("events", "thread", thread, "cursor", cursor, "limit", limit),
+                EventPage.class);
+    }
+
+    @Override
+    public List<ThreadResultDelivery> pendingThreadResults(int limit) {
+        return List.of(
+                as(call("pendingThreadResults", "limit", limit), ThreadResultDelivery[].class));
+    }
+
+    @Override
+    public DispatchSchedule deliverThreadResult(ThreadResultDelivery delivery) {
+        return as(
+                call("deliverThreadResult", "thread", delivery.target(), "delivery", delivery),
+                DispatchSchedule.class);
+    }
+
+    @Override
+    public EventPage eventsBefore(ThreadKey thread, String cursor, int limit) {
+        return as(
+                call("eventsBefore", "thread", thread, "cursor", cursor, "limit", limit),
+                EventPage.class);
+    }
+
+    @Override
+    public void pruneEvents(ThreadKey thread, String cursor) {
+        call("pruneEvents", "thread", thread, "throughCursor", cursor);
     }
 
     @Override
