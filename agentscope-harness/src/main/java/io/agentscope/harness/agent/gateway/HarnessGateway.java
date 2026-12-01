@@ -572,7 +572,7 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
                 return agent;
             }
         }
-        return resolveAgent(agentId);
+        return agentRegistry.get(agentId);
     }
 
     private static String resolveAgentId(HarnessAgent ha) {
@@ -697,12 +697,16 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
      *
      * <p>The owning id (the configured agent id, or the name when unset) is resolved even when the
      * agent was registered under a different gateway alias. A registered alias is also accepted.
-     * Missing or unknown ids use the default agent, matching the gateway's normal fallback behavior.
+     * Missing or blank ids use the default agent. Unknown nonblank owners produce an error without
+     * running any agent.
      *
      * @param userId the owning user id carried by the wakeup entry; may be null or blank
      * @param sessionId the session to wake up
      * @param agentId the owning agent id; null or blank selects the default agent
-     * @return the agent's response, or {@link Mono#empty()} if the session is unknown
+     * @return the agent's response, or {@link Mono#empty()} if the session is unknown or no default
+     *     agent is available for a missing owner
+     * @throws IllegalArgumentException emitted through the returned Mono when a nonblank owning
+     *     agent id cannot be resolved
      */
     @Override
     public Mono<Msg> runWakeup(String userId, String sessionId, String agentId) {
@@ -712,6 +716,14 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
             return Mono.empty();
         }
         HarnessAgent ha = resolveWakeupAgent(agentId);
+        if (ha == null && agentId != null && !agentId.isBlank()) {
+            return Mono.error(
+                    new IllegalArgumentException(
+                            "Unknown wakeup owner agentId: "
+                                    + agentId
+                                    + ", sessionId="
+                                    + sessionId));
+        }
         if (ha == null) {
             return Mono.empty();
         }

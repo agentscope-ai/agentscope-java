@@ -20,8 +20,16 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 import io.agentscope.core.ReActAgent;
+import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.journal.InMemoryThreadJournalStore;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
@@ -34,8 +42,10 @@ import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.state.InMemoryAgentStateStore;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.harness.agent.HarnessAgent;
+import io.agentscope.harness.agent.bus.MessageBus;
 import io.agentscope.harness.agent.bus.WorkspaceMessageBus;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
 import io.agentscope.harness.agent.gateway.channel.OutboundAddress;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -47,9 +57,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
+import reactor.test.StepVerifier;
 
 /** Normal agent-id routing must survive asynchronous subagent completion. */
 class HarnessGatewayWakeupRoutingTest {
@@ -82,6 +96,73 @@ class HarnessGatewayWakeupRoutingTest {
     @Test
     void agentsWithTheSameDisplayNameReceiveTheirOwnBackgroundCompletion() throws Exception {
         runBackgroundWorkflow("support", "support-route", false, "assistant");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void unknownOwnerFailsWithoutRunningAnyAgent(boolean withMessageBus) {
+        HarnessAgent defaultAgent = mock(HarnessAgent.class);
+        HarnessAgent supportAgent = mock(HarnessAgent.class);
+        MessageBus bus = withMessageBus ? mock(MessageBus.class) : null;
+        when(defaultAgent.getAgentId()).thenReturn("sales");
+        when(defaultAgent.getNamespaceAgentId()).thenReturn("sales");
+        when(supportAgent.getNamespaceAgentId()).thenReturn("support");
+
+        HarnessGateway gateway =
+                withMessageBus
+                        ? HarnessGateway.create(new ChannelManager(), bus)
+                        : HarnessGateway.create();
+        gateway.bindMainAgent(defaultAgent);
+        gateway.registerAgent("support-route", supportAgent);
+        var store = new InMemoryStore();
+        gateway.setBaseStore(store);
+        store.put(
+                List.of("gateway", "routes"),
+                "sess-routing",
+                OutboundAddress.direct("chatui", "user-42").toMap());
+        gateway.registerExternalSession("sess-routing", "gate-routing");
+
+        StepVerifier.create(gateway.runWakeup("user-42", "sess-routing", "removed-agent"))
+                .expectErrorMatches(
+                        error ->
+                                error instanceof IllegalArgumentException
+                                        && error.getMessage().contains("removed-agent")
+                                        && error.getMessage().contains("sess-routing"))
+                .verify(TIMEOUT);
+
+        verify(defaultAgent, never()).call(anyList(), any(RuntimeContext.class));
+        verify(defaultAgent, never()).streamEvents(anyList(), any(RuntimeContext.class));
+        verify(supportAgent, never()).call(anyList(), any(RuntimeContext.class));
+        verify(supportAgent, never()).streamEvents(anyList(), any(RuntimeContext.class));
+        if (bus != null) {
+            verifyNoInteractions(bus);
+        }
+    }
+
+    @ParameterizedTest
+    @NullAndEmptySource
+    @ValueSource(strings = {" ", "\t"})
+    void missingOwnerStillUsesDefaultAgent(String agentId) {
+        HarnessAgent defaultAgent = mock(HarnessAgent.class);
+        when(defaultAgent.getAgentId()).thenReturn("sales");
+        Msg reply = Msg.builder().role(MsgRole.ASSISTANT).textContent("default reply").build();
+        when(defaultAgent.call(anyList(), any(RuntimeContext.class))).thenReturn(Mono.just(reply));
+        HarnessGateway gateway = HarnessGateway.create();
+        gateway.bindMainAgent(defaultAgent);
+        var store = new InMemoryStore();
+        gateway.setBaseStore(store);
+        store.put(
+                List.of("gateway", "routes"),
+                "sess-legacy",
+                OutboundAddress.direct("chatui", "user-42").toMap());
+        gateway.registerExternalSession("sess-legacy", "gate-legacy");
+
+        StepVerifier.create(gateway.runWakeup("user-42", "sess-legacy", agentId))
+                .expectNext(reply)
+                .expectComplete()
+                .verify(TIMEOUT);
+
+        verify(defaultAgent).call(anyList(), any(RuntimeContext.class));
     }
 
     private void runBackgroundWorkflow(String ownerId) throws Exception {
