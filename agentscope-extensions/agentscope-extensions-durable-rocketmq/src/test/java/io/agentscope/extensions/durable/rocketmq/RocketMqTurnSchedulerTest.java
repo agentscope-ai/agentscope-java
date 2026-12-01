@@ -1,0 +1,1260 @@
+/*
+ * Copyright 2024-2026 the original author or authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.agentscope.extensions.durable.rocketmq;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.RETURNS_SELF;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import io.agentscope.durable.DelegationExecutor;
+import io.agentscope.durable.DurableJson;
+import io.agentscope.durable.DurableRuntime;
+import io.agentscope.durable.DurableTypes.Commit;
+import io.agentscope.durable.DurableTypes.ExecutionRequest;
+import io.agentscope.durable.DurableTypes.ExecutionResult;
+import io.agentscope.durable.DurableTypes.ExecutionState;
+import io.agentscope.durable.DurableTypes.SessionKey;
+import io.agentscope.durable.DurableTypes.ThreadBinding;
+import io.agentscope.durable.DurableTypes.ThreadKey;
+import io.agentscope.durable.DurableTypes.ToolCall;
+import io.agentscope.durable.DurableTypes.TurnStatus;
+import io.agentscope.durable.Executor;
+import io.agentscope.durable.HarnessAdapter;
+import io.agentscope.durable.HarnessContext;
+import io.agentscope.durable.SessionBackend;
+import io.agentscope.durable.SessionBackend.ClaimStatus;
+import io.agentscope.durable.SessionBackend.DispatchSchedule;
+import io.agentscope.durable.TurnDispatch;
+import io.agentscope.durable.TurnSchedulingStatistics.Source;
+import io.agentscope.durable.TurnSignal;
+import io.agentscope.extensions.durable.jdbc.LocalBackend;
+import io.agentscope.extensions.durable.rocketmq.RocketMqTopology.Subscription;
+import io.agentscope.extensions.durable.rocketmq.RocketMqTopology.SubscriptionMode;
+import io.agentscope.extensions.durable.rocketmq.RocketMqTopology.TopicType;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
+import org.apache.rocketmq.client.apis.ClientConfiguration;
+import org.apache.rocketmq.client.apis.ClientServiceProvider;
+import org.apache.rocketmq.client.apis.consumer.ConsumeResult;
+import org.apache.rocketmq.client.apis.consumer.FilterExpression;
+import org.apache.rocketmq.client.apis.consumer.LitePushConsumer;
+import org.apache.rocketmq.client.apis.consumer.LitePushConsumerBuilder;
+import org.apache.rocketmq.client.apis.consumer.MessageListener;
+import org.apache.rocketmq.client.apis.consumer.SimpleConsumer;
+import org.apache.rocketmq.client.apis.consumer.SimpleConsumerBuilder;
+import org.apache.rocketmq.client.apis.message.Message;
+import org.apache.rocketmq.client.apis.message.MessageView;
+import org.apache.rocketmq.client.apis.producer.Producer;
+import org.apache.rocketmq.client.apis.producer.ProducerBuilder;
+import org.apache.rocketmq.client.apis.producer.SendReceipt;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class RocketMqTurnSchedulerTest {
+    @TempDir Path directory;
+
+    @Test
+    void deploymentTopologyAndSdkUseTheSameGroupsAndConfiguredDispatchWait() throws Exception {
+        var topology = RocketMqTopology.turns("app");
+        assertEquals(
+                List.of(
+                        new Subscription(
+                                "app-turn-ready",
+                                "app-turn-ready-runner",
+                                TopicType.NORMAL,
+                                SubscriptionMode.WILDCARD),
+                        new Subscription(
+                                "app-turn-signal",
+                                "app-turn-signal",
+                                TopicType.LITE,
+                                SubscriptionMode.WILDCARD),
+                        new Subscription(
+                                "app-turn-owner",
+                                "app-turn-owner",
+                                TopicType.LITE,
+                                SubscriptionMode.EXPLICIT)),
+                topology.subscriptions());
+        assertEquals(
+                List.of(
+                        new Subscription(
+                                "app-echo-commands",
+                                "app-echo-worker",
+                                TopicType.LITE,
+                                SubscriptionMode.WILDCARD),
+                        new Subscription(
+                                "app-echo-controls",
+                                "app-echo-worker-controls",
+                                TopicType.LITE,
+                                SubscriptionMode.WILDCARD),
+                        new Subscription(
+                                "app-echo-updates",
+                                "app-echo-brain",
+                                TopicType.LITE,
+                                SubscriptionMode.WILDCARD)),
+                RocketMqTopology.route("app", "echo").subscriptions());
+        var config = ClientConfiguration.newBuilder().setEndpoints("localhost:8081").build();
+        var interval = Duration.ofSeconds(2);
+        var wait = Duration.ofSeconds(4);
+        assertEquals(
+                new RocketMqTurnScheduler.Options(interval, Duration.ofSeconds(5), 32, 32, wait),
+                new RocketMqTurnScheduler.Options(wait));
+        var options = new RocketMqTurnScheduler.Options(interval, interval, 1, 1, wait);
+        assertEquals(
+                Duration.ofSeconds(1),
+                new RocketMqTurnScheduler.Options(interval, interval, 1, 1).receiveWait());
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new RocketMqTurnScheduler.Options(interval, interval, 1, 1, Duration.ZERO));
+        var provider = mock(ClientServiceProvider.class);
+        var pulls = mock(SimpleConsumerBuilder.class, RETURNS_SELF);
+        var push = mock(LitePushConsumerBuilder.class, RETURNS_SELF);
+        var producer = mock(ProducerBuilder.class, RETURNS_SELF);
+        var publisher = mock(Producer.class);
+        var dispatch = mock(SimpleConsumer.class);
+        var signals = mock(LitePushConsumer.class);
+        when(provider.newSimpleConsumerBuilder()).thenReturn(pulls);
+        when(provider.newLitePushConsumerBuilder()).thenReturn(push);
+        when(provider.newProducerBuilder()).thenReturn(producer);
+        when(pulls.build()).thenReturn(dispatch);
+        when(push.build()).thenReturn(signals);
+        when(producer.build()).thenReturn(publisher);
+        when(dispatch.receive(eq(1), any()))
+                .thenAnswer(
+                        call -> {
+                            Thread.sleep(20);
+                            return List.of();
+                        });
+        try (var service = mockStatic(ClientServiceProvider.class);
+                var backend = LocalBackend.open(directory)) {
+            service.when(ClientServiceProvider::loadService).thenReturn(provider);
+            try (var scheduler = RocketMqTurnScheduler.create(config, "app", options)) {
+                scheduler.start(
+                        backend,
+                        "runner",
+                        ignored -> CompletableFuture.completedFuture(false),
+                        ignored -> {});
+                verify(pulls)
+                        .setSubscriptionExpressions(
+                                Map.of(topology.dispatch(), FilterExpression.SUB_ALL));
+                verify(pulls).setConsumerGroup(topology.runnerGroup());
+                verify(pulls).setAwaitDuration(wait);
+                verify(push).bindTopic(topology.signal());
+                verify(push).setConsumerGroup(topology.signalGroup());
+                verify(push).bindTopic(topology.ownerSignal());
+                verify(push).setConsumerGroup(topology.ownerGroup());
+                verify(signals).subscribeLite(RocketMqLiteRouting.owner("runner"));
+            }
+        }
+    }
+
+    @Test
+    void ownerSignalInterruptsADirectExecutorAndPreventsSiblingDispatch() throws Exception {
+        var topology = RocketMqTopology.turns("durable");
+        var sent = new LinkedBlockingQueue<Message>();
+        var listeners = new ConcurrentHashMap<String, MessageListener>();
+        var started = new CountDownLatch(1);
+        var interrupted = new CountDownLatch(1);
+        var starts = new AtomicInteger();
+        var stops = new AtomicInteger();
+        var adapter =
+                new HarnessAdapter() {
+                    @Override
+                    public Capabilities capabilities() {
+                        return new Capabilities(
+                                "1",
+                                RecoveryBoundary.CHECKPOINT,
+                                EventDelivery.COMPLETED,
+                                true,
+                                List.of("text"));
+                    }
+
+                    @Override
+                    public void execute(HarnessContext context) {
+                        var frame = context.frame();
+                        context.commit(
+                                new Commit(
+                                        "dispatch",
+                                        frame.turn().revision(),
+                                        DurableJson.value("checkpoint"),
+                                        List.of(
+                                                new ToolCall(
+                                                        "a",
+                                                        "direct",
+                                                        "first",
+                                                        DurableJson.value(null)),
+                                                new ToolCall(
+                                                        "b",
+                                                        "direct",
+                                                        "second",
+                                                        DurableJson.value(null))),
+                                        List.of(),
+                                        List.of(),
+                                        List.of(),
+                                        TurnStatus.WAITING,
+                                        null,
+                                        null,
+                                        null));
+                    }
+                };
+        Executor direct =
+                new Executor() {
+                    @Override
+                    public Capabilities capabilities() {
+                        return new Capabilities(true, true, true);
+                    }
+
+                    @Override
+                    public ExecutionResult startExecution(ExecutionRequest request) {
+                        starts.incrementAndGet();
+                        started.countDown();
+                        try {
+                            new CountDownLatch(1).await();
+                            throw new AssertionError(
+                                    "Expected cancellation to interrupt the original start");
+                        } catch (InterruptedException cancelled) {
+                            Thread.currentThread().interrupt();
+                            interrupted.countDown();
+                            return ExecutionResult.unknown("Start interrupted");
+                        }
+                    }
+
+                    @Override
+                    public ExecutionResult query(ExecutionRequest request, String handle) {
+                        return ExecutionResult.unknown("Outcome not confirmed");
+                    }
+
+                    @Override
+                    public ExecutionResult cancel(ExecutionRequest request, String handle) {
+                        stops.incrementAndGet();
+                        return new ExecutionResult(
+                                ExecutionState.CANCELLED, request.executionId(), null, null);
+                    }
+                };
+        try (var brain = transport(topology, sent, listeners);
+                var publisher = transport(topology, sent, listeners);
+                var backend = LocalBackend.open(directory);
+                var runtime =
+                        DurableRuntime.builder()
+                                .backend(backend.withWakeups(brain))
+                                .leaseDuration(Duration.ofMinutes(1))
+                                .harness("agent", "v1", adapter)
+                                .executor("direct", direct)
+                                .build();
+                var api =
+                        DurableRuntime.builder()
+                                .backend(backend.withWakeups(publisher))
+                                .definition("agent", "v1", "1")
+                                .build()) {
+            runtime.start();
+            var key = new SessionKey("tenant", "s");
+            var turn = api.createSession(key, "agent").mainThread().submit("run", "prompt");
+            assertTrue(started.await(5, TimeUnit.SECONDS));
+            turn.cancel("cancel");
+            assertTrue(interrupted.await(3, TimeUnit.SECONDS));
+            var outcome =
+                    turn.await(Duration.ofSeconds(5))
+                            .toCompletableFuture()
+                            .get(5, TimeUnit.SECONDS);
+            assertEquals(TurnStatus.CANCELLED, outcome.status());
+            assertEquals(1, starts.get());
+            assertEquals(1, stops.get());
+            assertNull(outcome.recovery());
+            assertNull(runtime.lastFailure(turn.threadKey()));
+        }
+    }
+
+    @Test
+    void stageConsumerAcknowledgesOnlyAfterTheDispatchCallbackSucceeds() throws Exception {
+        var client = mock(SimpleConsumer.class);
+        var message = mock(MessageView.class);
+        var result = new CompletableFuture<ConsumeResult>();
+        var entered = new CountDownLatch(1);
+        when(client.receive(eq(1), any()))
+                .thenReturn(List.of(message))
+                .thenAnswer(
+                        call -> {
+                            Thread.sleep(100);
+                            return List.of();
+                        });
+        try (var consumer =
+                new RocketMqStageConsumer(
+                        client,
+                        view -> {
+                            entered.countDown();
+                            return result.join();
+                        },
+                        1,
+                        1)) {
+            try {
+                assertTrue(entered.await(5, TimeUnit.SECONDS));
+                verify(client, never()).ack(message);
+                result.complete(ConsumeResult.SUCCESS);
+                verify(client, timeout(5000)).ack(message);
+            } finally {
+                result.complete(ConsumeResult.FAILURE);
+            }
+        }
+    }
+
+    @Test
+    void stageConsumerRefundsPartialAndEmptyBatchesAndWaitsForOwnership() throws Exception {
+        var client = mock(SimpleConsumer.class);
+        var first = mock(MessageView.class);
+        var second = mock(MessageView.class);
+        var requests = new LinkedBlockingQueue<Integer>();
+        var responses = new LinkedBlockingQueue<List<MessageView>>();
+        var entered = new CountDownLatch(2);
+        var firstDecision = new CompletableFuture<ConsumeResult>();
+        var secondDecision = new CompletableFuture<ConsumeResult>();
+        when(client.receive(anyInt(), any()))
+                .thenAnswer(
+                        call -> {
+                            requests.add(call.getArgument(0));
+                            return responses.take();
+                        });
+        try (var consumer =
+                new RocketMqStageConsumer(
+                        client,
+                        view -> {
+                            entered.countDown();
+                            return (view == first ? firstDecision : secondDecision).join();
+                        },
+                        3,
+                        3)) {
+            try {
+                assertEquals(3, requests.poll(2, TimeUnit.SECONDS));
+                responses.add(List.of(first, second));
+                assertTrue(entered.await(2, TimeUnit.SECONDS));
+                assertEquals(1, requests.poll(2, TimeUnit.SECONDS));
+                responses.add(List.of());
+                assertEquals(1, requests.poll(2, TimeUnit.SECONDS));
+                verify(client, never()).ack(any());
+                firstDecision.complete(ConsumeResult.SUCCESS);
+                secondDecision.complete(ConsumeResult.FAILURE);
+                verify(client, timeout(2000)).ack(first);
+                verify(client, never()).ack(second);
+                Integer batch = null;
+                for (int attempt = 0;
+                        attempt < 10 && !Integer.valueOf(3).equals(batch);
+                        attempt++) {
+                    responses.add(List.of());
+                    batch = requests.poll(2, TimeUnit.SECONDS);
+                    assertTrue(batch != null);
+                }
+                assertEquals(3, batch);
+            } finally {
+                firstDecision.complete(ConsumeResult.FAILURE);
+                secondDecision.complete(ConsumeResult.FAILURE);
+            }
+        }
+    }
+
+    @Test
+    void unresolvedHandoffIsNotAcknowledgedAndItsDispatchIsRepaired() throws Exception {
+        var topology = RocketMqTopology.turns("push-recovery");
+        var sent = new LinkedBlockingQueue<Message>();
+        var listeners = new ConcurrentHashMap<String, MessageListener>();
+        var dropped = new CompletableFuture<Boolean>();
+        var deliveries = new AtomicInteger();
+        var delivered = new CountDownLatch(1);
+        var options =
+                new RocketMqTurnScheduler.Options(
+                        Duration.ofMillis(40), Duration.ofMillis(200), 2, 2);
+        try (var scheduler = transport(topology, sent, listeners, options, message -> false);
+                var backend = LocalBackend.open(directory).withWakeups(scheduler);
+                var api =
+                        DurableRuntime.builder()
+                                .backend(backend)
+                                .definition("agent", "v1", "1")
+                                .build()) {
+            var thread = api.createSession(new SessionKey("tenant", "push"), "agent").mainThread();
+            scheduler.start(
+                    backend,
+                    "runner",
+                    dispatch -> {
+                        if (deliveries.incrementAndGet() == 1) {
+                            delivered.countDown();
+                            return dropped;
+                        }
+                        return CompletableFuture.completedFuture(
+                                backend.claim(dispatch, "recovery", Duration.ofSeconds(30))
+                                        .isPresent());
+                    },
+                    signal -> {});
+
+            var turn = thread.submit("first", "prompt");
+            var first = nextDispatch(sent, topology);
+            var listener = listeners.get(topology.dispatch());
+            var receipt = CompletableFuture.supplyAsync(() -> listener.consume(view(first)));
+            assertTrue(delivered.await(2, TimeUnit.SECONDS));
+            assertFalse(receipt.isDone());
+            assertEquals(TurnStatus.QUEUED, turn.status().status());
+
+            dropped.complete(false);
+            assertEquals(ConsumeResult.FAILURE, receipt.get(2, TimeUnit.SECONDS));
+            var replacement = nextDispatch(sent, topology);
+            assertEquals(first.getKeys(), replacement.getKeys());
+            assertEquals(ConsumeResult.SUCCESS, listener.consume(view(replacement)));
+            assertEquals(TurnStatus.RUNNING, turn.status().status());
+            assertEquals(2, deliveries.get());
+        } finally {
+            dropped.complete(false);
+        }
+    }
+
+    private static Message nextDispatch(
+            LinkedBlockingQueue<Message> messages, RocketMqTopology.Turn topology)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (System.nanoTime() < deadline) {
+            var message = messages.poll(100, TimeUnit.MILLISECONDS);
+            if (message != null && topology.dispatch().equals(message.getTopic())) return message;
+        }
+        throw new AssertionError("Turn dispatch was not published");
+    }
+
+    @Test
+    void dispatchUsesNormalTopicAndSignalsUseThreadLiteTopic() throws Exception {
+        var topology = RocketMqTopology.turns("durable");
+        var sent = new LinkedBlockingQueue<Message>();
+        var dispatched = new LinkedBlockingQueue<TurnDispatch>();
+        try (var scheduler = transport(topology, sent);
+                var backend = LocalBackend.open(directory).withWakeups(scheduler);
+                var api =
+                        DurableRuntime.builder()
+                                .backend(backend)
+                                .definition("agent", "v1", "1")
+                                .build()) {
+            var thread = api.createSession(new SessionKey("tenant", "s"), "agent").mainThread();
+            scheduler.start(
+                    backend,
+                    "runner",
+                    dispatch -> CompletableFuture.completedFuture(dispatched.offer(dispatch)),
+                    signal -> {});
+            var turn = thread.submit("id", "prompt");
+            var work = dispatched.poll(5, TimeUnit.SECONDS);
+            assertTrue(work != null, "Turn dispatch was not delivered");
+            assertEquals(turn.turnId(), work.turnId());
+            assertEquals(thread.key(), work.thread());
+            String route = RocketMqLiteRouting.thread(thread.key());
+            var first = sent.poll(5, TimeUnit.SECONDS);
+            var second = sent.poll(5, TimeUnit.SECONDS);
+            assertTrue(first != null && second != null);
+            boolean dispatchFirst = topology.dispatch().equals(first.getTopic());
+            var dispatchMessage = dispatchFirst ? first : second;
+            var signalMessage = dispatchFirst ? second : first;
+            assertEquals(topology.dispatch(), dispatchMessage.getTopic());
+            assertTrue(dispatchMessage.getLiteTopic().isEmpty());
+            assertTrue(dispatchMessage.getKeys().contains(work.id()));
+            assertEquals(topology.signal(), signalMessage.getTopic());
+            assertEquals(route, signalMessage.getLiteTopic().orElseThrow());
+            assertTrue(
+                    backend.pendingDispatch(thread.key()).isEmpty(), "reserved send is backed off");
+            var lease = backend.claim(work, "worker", Duration.ofSeconds(10)).orElseThrow();
+            assertEquals(turn.turnId(), lease.turnId());
+            assertEquals(TurnStatus.RUNNING, turn.status().status());
+            assertFalse(backend.reserveDispatch(work, Duration.ofSeconds(1)));
+            assertTrue(backend.claim(work, "another-worker", Duration.ofSeconds(10)).isEmpty());
+        }
+    }
+
+    @Test
+    void apiOnlyRuntimePublishesDispatchWithoutAConsumerOrSignalRoundTrip() throws Exception {
+        var topology = RocketMqTopology.turns("durable");
+        var sent = new LinkedBlockingQueue<Message>();
+        try (var scheduler = transport(topology, sent);
+                var backend = LocalBackend.open(directory).withWakeups(scheduler);
+                var api =
+                        DurableRuntime.builder()
+                                .backend(backend)
+                                .definition("agent", "v1", "1")
+                                .build()) {
+            var thread = api.createSession(new SessionKey("tenant", "s"), "agent").mainThread();
+            var turn = thread.submit("request", "prompt");
+            assertTrue(backend.capabilities().messageDrivenScheduling());
+            var message = sent.poll(5, TimeUnit.SECONDS);
+            assertTrue(message != null, "API-only host did not publish the committed dispatch");
+            if (topology.signal().equals(message.getTopic()))
+                message = sent.poll(5, TimeUnit.SECONDS);
+            assertTrue(message != null, "API-only host did not publish the committed dispatch");
+            assertEquals(topology.dispatch(), message.getTopic());
+            var dispatch =
+                    DurableJson.convert(
+                            DurableJson.parse(
+                                    StandardCharsets.UTF_8.decode(message.getBody()).toString()),
+                            TurnDispatch.class);
+            assertEquals(turn.turnId(), dispatch.turnId());
+            assertEquals(thread.key(), dispatch.thread());
+        }
+    }
+
+    @Test
+    void terminalHandoffPublishesAnAlreadyReservedSuccessorWithoutMovingItsDeadline()
+            throws Exception {
+        var topology = RocketMqTopology.turns("handoff");
+        var sent = new LinkedBlockingQueue<Message>();
+        try (var scheduler = transport(topology, sent);
+                var backend = LocalBackend.open(directory).withWakeups(scheduler);
+                var api =
+                        DurableRuntime.builder()
+                                .backend(backend)
+                                .definition("agent", "v1", "1")
+                                .build()) {
+            var thread =
+                    api.createSession(new SessionKey("tenant", "handoff"), "agent").mainThread();
+            var first = thread.submit("a", "turn A");
+            nextDispatch(sent, topology);
+            var owner = backend.claim(thread.key(), "brain", Duration.ofSeconds(20)).orElseThrow();
+            var second = thread.submit("b", "turn B");
+            assertEquals(TurnStatus.QUEUED, second.status().status());
+
+            var commit =
+                    new Commit(
+                            "finish-a",
+                            backend.frame(owner).turn().revision(),
+                            DurableJson.value(null),
+                            List.of(),
+                            List.of(),
+                            List.of(),
+                            List.of(),
+                            TurnStatus.SUCCEEDED,
+                            null,
+                            DurableJson.value("done"),
+                            null);
+            var update = backend.commitUpdate(owner, commit);
+            assertTrue(update.firstPublication());
+            assertEquals(first.turnId(), owner.turnId());
+            assertEquals(second.turnId(), update.schedule().dispatch().turnId());
+            var dispatch = update.schedule().dispatch();
+            assertEquals(0L, update.schedule().delayMillis());
+            var message = nextDispatch(sent, topology);
+            assertTrue(message.getKeys().contains(dispatch.id()));
+            assertTrue(backend.pendingDispatch(thread.key()).isEmpty());
+            assertFalse(backend.reserveDispatch(dispatch, Duration.ofSeconds(5)));
+            var retry = backend.commitUpdate(owner, commit);
+            assertEquals(update.receipt(), retry.receipt());
+            assertFalse(retry.firstPublication());
+            assertNull(retry.schedule());
+            assertEquals(
+                    second.turnId(),
+                    backend.claim(dispatch, "replacement", Duration.ofSeconds(20))
+                            .orElseThrow()
+                            .turnId());
+            assertTrue(backend.claim(dispatch, "duplicate", Duration.ofSeconds(20)).isEmpty());
+        }
+    }
+
+    @Test
+    void aSlowDispatchAcknowledgementDoesNotBlockAnotherThread() throws Exception {
+        var topology = RocketMqTopology.turns("durable");
+        var producer = mock(Producer.class);
+        var sends = new LinkedBlockingQueue<Message>();
+        var pending = new CompletableFuture<SendReceipt>();
+        when(producer.sendAsync(any()))
+                .thenAnswer(
+                        call -> {
+                            sends.add(call.getArgument(0));
+                            return pending;
+                        });
+        try (var scheduler =
+                        new RocketMqTurnScheduler(
+                                ClientServiceProvider.loadService(),
+                                null,
+                                topology,
+                                producer,
+                                listener -> () -> {},
+                                listener -> () -> {},
+                                route -> listener -> () -> {},
+                                new RocketMqTurnScheduler.Options(Duration.ofSeconds(1)));
+                var backend = LocalBackend.open(directory).withWakeups(scheduler);
+                var api =
+                        DurableRuntime.builder()
+                                .backend(backend)
+                                .definition("agent", "v1", "1")
+                                .build()) {
+            var first = api.createSession(new SessionKey("tenant", "first"), "agent").mainThread();
+            var second =
+                    api.createSession(new SessionKey("tenant", "second"), "agent").mainThread();
+            first.submit("input", "prompt");
+            var firstMessage = sends.poll(3, TimeUnit.SECONDS);
+            assertTrue(firstMessage != null);
+            second.submit("input", "prompt");
+            var secondMessage = sends.poll(3, TimeUnit.SECONDS);
+            assertTrue(secondMessage != null);
+            assertTrue(firstMessage.getLiteTopic().isEmpty());
+            assertTrue(secondMessage.getLiteTopic().isEmpty());
+            assertFalse(firstMessage.getKeys().equals(secondMessage.getKeys()));
+            assertFalse(pending.isDone());
+            pending.complete(null);
+        }
+    }
+
+    @Test
+    void reservedHandoffDoesNotWaitForAnotherThreadsReservation() throws Exception {
+        var topology = RocketMqTopology.turns("durable");
+        var sent = new LinkedBlockingQueue<Message>();
+        var backend = mock(SessionBackend.class);
+        var reserveEntered = new CountDownLatch(1);
+        var releaseReserve = new CountDownLatch(1);
+        var recovering = testDispatch(1);
+        var normal = testDispatch(2);
+        when(backend.reserveDispatch(eq(recovering), any()))
+                .thenAnswer(
+                        ignored -> {
+                            reserveEntered.countDown();
+                            assertTrue(releaseReserve.await(10, TimeUnit.SECONDS));
+                            return true;
+                        });
+        try (var scheduler =
+                transport(
+                        topology,
+                        sent,
+                        new ConcurrentHashMap<>(),
+                        new RocketMqTurnScheduler.Options(Duration.ofSeconds(1)),
+                        message -> true)) {
+            try {
+                scheduler.changed(
+                        backend, recovering.thread(), new DispatchSchedule(recovering, 0));
+                assertTrue(reserveEntered.await(5, TimeUnit.SECONDS));
+                scheduler.handedOff(backend, normal.thread(), new DispatchSchedule(normal, 0));
+                assertTrue(awaitDispatch(sent, topology, normal.id()));
+                assertEquals(1, releaseReserve.getCount());
+                verify(backend, never()).reserveDispatch(eq(normal), any());
+            } finally {
+                releaseReserve.countDown();
+            }
+            assertTrue(awaitDispatch(sent, topology, recovering.id()));
+        }
+    }
+
+    @Test
+    void aDispatchWaitsForSendCreditInsteadOfBeingDroppedUntilRepair() throws Exception {
+        var topology = RocketMqTopology.turns("durable");
+        var sent = new LinkedBlockingQueue<Message>();
+        var first = new CompletableFuture<SendReceipt>();
+        var others = new CompletableFuture<SendReceipt>();
+        var producer = mock(Producer.class);
+        when(producer.sendAsync(any()))
+                .thenAnswer(
+                        invocation -> {
+                            Message message = invocation.getArgument(0);
+                            sent.add(message);
+                            return message.getKeys().contains(testDispatch(0).id())
+                                    ? first
+                                    : others;
+                        });
+        try (var scheduler =
+                new RocketMqTurnScheduler(
+                        ClientServiceProvider.loadService(),
+                        null,
+                        topology,
+                        producer,
+                        listener -> () -> {},
+                        listener -> () -> {},
+                        route -> listener -> () -> {},
+                        new RocketMqTurnScheduler.Options(Duration.ofSeconds(1)))) {
+            for (int index = 0; index <= 128; index++) {
+                var dispatch = testDispatch(index);
+                scheduler.handedOff(null, dispatch.thread(), new DispatchSchedule(dispatch, 0));
+            }
+            for (int index = 0; index < 128; index++) {
+                var message = sent.poll(5, TimeUnit.SECONDS);
+                assertTrue(message != null && message.getKeys().contains(testDispatch(index).id()));
+            }
+            assertNull(sent.poll(100, TimeUnit.MILLISECONDS));
+            first.complete(null);
+            assertTrue(awaitDispatch(sent, topology, testDispatch(128).id()));
+            others.complete(null);
+        }
+    }
+
+    private static TurnDispatch testDispatch(int index) {
+        return new TurnDispatch(
+                TurnDispatch.VERSION,
+                new ThreadKey(new SessionKey("tenant", "session-" + index), "main"),
+                new ThreadBinding("agent", "v1", "1"),
+                "turn-" + index,
+                1,
+                0,
+                TurnDispatch.Reason.NEXT_HEAD);
+    }
+
+    private static boolean awaitDispatch(
+            LinkedBlockingQueue<Message> sent, RocketMqTopology.Turn topology, String key)
+            throws InterruptedException {
+        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        Message message;
+        while ((message = sent.poll(Math.max(0, end - System.nanoTime()), TimeUnit.NANOSECONDS))
+                != null) {
+            if (topology.dispatch().equals(message.getTopic()) && message.getKeys().contains(key))
+                return true;
+        }
+        return false;
+    }
+
+    @Test
+    void dispatchAndItsRepairContinueWhileAThreadHintIsBlocked() throws Exception {
+        var topology = RocketMqTopology.turns("durable");
+        var blocked = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var firstAttempt = new CountDownLatch(1);
+        var attempts = new AtomicInteger();
+        var received = new LinkedBlockingQueue<TurnDispatch>();
+        var options =
+                new RocketMqTurnScheduler.Options(
+                        Duration.ofMillis(30), Duration.ofSeconds(4), 32, 32);
+        try (var scheduler =
+                        transport(
+                                topology,
+                                new LinkedBlockingQueue<>(),
+                                new ConcurrentHashMap<>(),
+                                options,
+                                message -> {
+                                    if (topology.signal().equals(message.getTopic())) {
+                                        blocked.countDown();
+                                        try {
+                                            return release.await(10, TimeUnit.SECONDS);
+                                        } catch (InterruptedException interrupted) {
+                                            Thread.currentThread().interrupt();
+                                            return false;
+                                        }
+                                    }
+                                    if (!topology.dispatch().equals(message.getTopic()))
+                                        return true;
+                                    if (attempts.incrementAndGet() > 1) return true;
+                                    firstAttempt.countDown();
+                                    return false;
+                                });
+                var backend = LocalBackend.open(directory).withWakeups(scheduler);
+                var api =
+                        DurableRuntime.builder()
+                                .backend(backend)
+                                .definition("agent", "v1", "1")
+                                .build()) {
+            var thread = api.createSession(new SessionKey("tenant", "s"), "agent").mainThread();
+            scheduler.start(
+                    backend,
+                    "runner",
+                    dispatch -> CompletableFuture.completedFuture(received.offer(dispatch)),
+                    signal -> {});
+            scheduler.changed(backend, thread.key());
+            assertTrue(blocked.await(5, TimeUnit.SECONDS));
+            var turn = thread.submit("request", "prompt");
+            assertTrue(firstAttempt.await(2, TimeUnit.SECONDS), "Initial send must beat repair");
+            var dispatch = received.poll(7, TimeUnit.SECONDS);
+            assertTrue(dispatch != null, "The lost first delivery must be repaired");
+            assertEquals(turn.turnId(), dispatch.turnId());
+            assertTrue(attempts.get() >= 2);
+            assertEquals(1, release.getCount(), "The hint was still blocked during repair");
+            assertTrue(backend.claim(dispatch, "owner", Duration.ofSeconds(10)).isPresent());
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void acknowledgesCommittedClaimBeforeRecoveryAndKeepsThreadFifo() throws Exception {
+        var topology = RocketMqTopology.turns("durable");
+        var sent = new LinkedBlockingQueue<Message>();
+        var listeners = new ConcurrentHashMap<String, MessageListener>();
+        var recovering = new CountDownLatch(1);
+        var loadFrame = new CountDownLatch(1);
+        var started = new CountDownLatch(1);
+        var finish = new CountDownLatch(1);
+        var adapter =
+                new HarnessAdapter() {
+                    @Override
+                    public Capabilities capabilities() {
+                        return new Capabilities(
+                                "1",
+                                RecoveryBoundary.CHECKPOINT,
+                                EventDelivery.COMPLETED,
+                                false,
+                                List.of("text"));
+                    }
+
+                    @Override
+                    public void execute(HarnessContext context) throws InterruptedException {
+                        started.countDown();
+                        assertTrue(finish.await(8, TimeUnit.SECONDS));
+                        var frame = context.frame();
+                        context.commit(
+                                new Commit(
+                                        "finish",
+                                        frame.turn().revision(),
+                                        frame.checkpoint(),
+                                        List.of(),
+                                        List.of(),
+                                        List.of(),
+                                        List.of(),
+                                        TurnStatus.SUCCEEDED,
+                                        null,
+                                        DurableJson.value("done"),
+                                        null));
+                    }
+                };
+        try (var scheduler =
+                        transport(
+                                topology,
+                                sent,
+                                listeners,
+                                new RocketMqTurnScheduler.Options(
+                                        Duration.ofSeconds(2), Duration.ofSeconds(5), 32, 32),
+                                message -> !topology.dispatch().equals(message.getTopic()));
+                var store = LocalBackend.open(directory).withWakeups(scheduler);
+                var runtime =
+                        DurableRuntime.builder()
+                                .backend(blockRecovery(store, recovering, loadFrame))
+                                .harness("agent", "v1", adapter)
+                                .build()) {
+            runtime.start();
+            var thread = runtime.createSession(new SessionKey("tenant", "s"), "agent").mainThread();
+            var first = thread.submit("first", "first");
+            var second = thread.submit("second", "second");
+            var original = nextDispatch(sent, topology);
+            var receipt =
+                    CompletableFuture.supplyAsync(
+                            () -> listeners.get(topology.dispatch()).consume(view(original)));
+            assertTrue(recovering.await(5, TimeUnit.SECONDS));
+            assertEquals(ConsumeResult.SUCCESS, receipt.get(2, TimeUnit.SECONDS));
+            var duplicate =
+                    CompletableFuture.supplyAsync(
+                            () -> listeners.get(topology.dispatch()).consume(view(original)));
+            long admittedBy = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (runtime.schedulingStatistics().activeDispatchDuplicates() == 0
+                    && System.nanoTime() < admittedBy) Thread.sleep(10);
+            assertEquals(1, runtime.schedulingStatistics().activeDispatchDuplicates());
+            assertEquals(ConsumeResult.SUCCESS, duplicate.get(2, TimeUnit.SECONDS));
+            assertEquals(TurnStatus.RUNNING, first.status().status());
+            assertEquals(TurnStatus.QUEUED, second.status().status());
+            assertEquals(1L, started.getCount());
+            loadFrame.countDown();
+            assertTrue(started.await(5, TimeUnit.SECONDS));
+            finish.countDown();
+            assertEquals(
+                    TurnStatus.SUCCEEDED,
+                    first.await(Duration.ofSeconds(8))
+                            .toCompletableFuture()
+                            .get(8, TimeUnit.SECONDS)
+                            .status());
+            var next = nextDispatch(sent, topology);
+            assertEquals(
+                    ConsumeResult.SUCCESS, listeners.get(topology.dispatch()).consume(view(next)));
+            assertEquals(
+                    TurnStatus.SUCCEEDED,
+                    second.await(Duration.ofSeconds(8))
+                            .toCompletableFuture()
+                            .get(8, TimeUnit.SECONDS)
+                            .status());
+            assertFalse(original.getKeys().equals(next.getKeys()));
+            var claims = runtime.schedulingStatistics().claims().get(Source.MQ);
+            assertEquals(2L, claims.outcomes().get(ClaimStatus.ACQUIRED));
+            assertEquals(2, claims.discovery().count());
+            assertEquals(
+                    2, claims.discovery().bucketCounts().stream().mapToLong(Long::longValue).sum());
+            assertTrue(runtime.drain(Duration.ofSeconds(5)));
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (listeners.containsKey(topology.dispatch()) && System.nanoTime() < until)
+                Thread.sleep(10);
+            assertFalse(listeners.containsKey(topology.dispatch()));
+            assertTrue(listeners.containsKey(topology.signal()));
+        } finally {
+            loadFrame.countDown();
+            finish.countDown();
+        }
+    }
+
+    private static SessionBackend blockRecovery(
+            SessionBackend store, CountDownLatch recovering, CountDownLatch loadFrame) {
+        var backend = mock(SessionBackend.class, delegatesTo(store));
+        doAnswer(
+                        call -> {
+                            recovering.countDown();
+                            assertTrue(loadFrame.await(5, TimeUnit.SECONDS));
+                            return store.recover(call.getArgument(0));
+                        })
+                .when(backend)
+                .recover(any());
+        return backend;
+    }
+
+    @Test
+    void retryPublishesWhenDueWithRepairScanAsleep() throws Exception {
+        var topology = RocketMqTopology.turns("durable");
+        var sent = new LinkedBlockingQueue<Message>();
+        var dispatched = new LinkedBlockingQueue<TurnDispatch>();
+        var options =
+                new RocketMqTurnScheduler.Options(
+                        Duration.ofMinutes(5), Duration.ofSeconds(10), 32, 32);
+        try (var scheduler = transport(topology, sent, new ConcurrentHashMap<>(), options);
+                var backend = LocalBackend.open(directory).withWakeups(scheduler);
+                var api =
+                        DurableRuntime.builder()
+                                .backend(backend)
+                                .definition("agent", "v1", "1")
+                                .build()) {
+            scheduler.start(
+                    backend,
+                    "runner",
+                    dispatch -> CompletableFuture.completedFuture(dispatched.offer(dispatch)),
+                    signal -> {});
+            var thread = api.createSession(new SessionKey("tenant", "s"), "agent").mainThread();
+            thread.submit("retry", "prompt");
+            var first = dispatched.poll(5, TimeUnit.SECONDS);
+            assertTrue(first != null);
+            var lease = backend.claim(first, "runner:1", Duration.ofSeconds(20)).orElseThrow();
+
+            backend.release(lease, Duration.ofMillis(300));
+
+            var next = dispatched.poll(3, TimeUnit.SECONDS);
+            assertTrue(next != null, "The deadline must publish before the repair scan");
+            assertEquals(first.turnId(), next.turnId());
+            assertTrue(next.generation() > first.generation());
+            assertEquals(0, scheduler.statistics().repairPublications());
+        }
+    }
+
+    @Test
+    void apiHostRoutesCancellationToTheOwnerBeforeItsHeartbeat() throws Exception {
+        cancellationReachesOwner(false);
+    }
+
+    @Test
+    void missedOwnerNotificationIsRecoveredByHeartbeat() throws Exception {
+        cancellationReachesOwner(true);
+    }
+
+    private void cancellationReachesOwner(boolean dropOwnerNotification) throws Exception {
+        var topology = RocketMqTopology.turns("durable");
+        var sent = new LinkedBlockingQueue<Message>();
+        var listeners = new ConcurrentHashMap<String, MessageListener>();
+        var invoking = new CountDownLatch(1);
+        var interrupted = new CountDownLatch(1);
+        var adapter =
+                new HarnessAdapter() {
+                    @Override
+                    public Capabilities capabilities() {
+                        return new Capabilities(
+                                "1",
+                                RecoveryBoundary.CHECKPOINT,
+                                EventDelivery.COMPLETED,
+                                false,
+                                List.of("text"));
+                    }
+
+                    @Override
+                    public void execute(HarnessContext context) throws InterruptedException {
+                        invoking.countDown();
+                        try {
+                            Thread.sleep(60_000);
+                        } catch (InterruptedException cancelled) {
+                            interrupted.countDown();
+                            throw cancelled;
+                        }
+                    }
+                };
+        try (var brain = transport(topology, sent, listeners);
+                var publisher = transport(topology, sent, listeners);
+                var backend = LocalBackend.open(directory);
+                var runtime =
+                        DurableRuntime.builder()
+                                .backend(backend.withWakeups(brain))
+                                .leaseDuration(
+                                        dropOwnerNotification
+                                                ? Duration.ofSeconds(6)
+                                                : Duration.ofMinutes(1))
+                                .harness("agent", "v1", adapter)
+                                .build();
+                var api =
+                        DurableRuntime.builder()
+                                .backend(backend.withWakeups(publisher))
+                                .definition("agent", "v1", "1")
+                                .build()) {
+            runtime.start();
+            var key = new SessionKey("tenant", "s");
+            var turn = api.createSession(key, "agent").mainThread().submit("run", "prompt");
+            assertTrue(invoking.await(5, TimeUnit.SECONDS));
+            if (dropOwnerNotification) {
+                listeners
+                        .keySet()
+                        .removeIf(
+                                keyName ->
+                                        !keyName.equals(topology.dispatch())
+                                                && !keyName.equals(topology.signal()));
+            }
+            turn.cancel("cancel");
+
+            assertTrue(interrupted.await(dropOwnerNotification ? 8 : 3, TimeUnit.SECONDS));
+            var message =
+                    sent.stream()
+                            .filter(item -> topology.ownerSignal().equals(item.getTopic()))
+                            .findFirst()
+                            .orElseThrow();
+            var signal =
+                    DurableJson.convert(
+                            DurableJson.parse(
+                                    StandardCharsets.UTF_8.decode(message.getBody()).toString()),
+                            TurnSignal.class);
+            assertEquals(turn.turnId(), signal.turnId());
+            assertTrue(signal.cancellationRequested());
+            assertEquals(TurnStatus.CANCELLING, signal.status());
+            assertTrue(signal.sequence() > 0);
+            assertEquals(
+                    RocketMqLiteRouting.owner(signal.runnerId()),
+                    message.getLiteTopic().orElseThrow());
+            assertEquals(
+                    TurnStatus.CANCELLED,
+                    turn.await(Duration.ofSeconds(5))
+                            .toCompletableFuture()
+                            .get(5, TimeUnit.SECONDS)
+                            .status());
+        }
+    }
+
+    @Test
+    void repairCountsConfirmedDispatchForWorkWithoutWakeups() throws Exception {
+        var topology = RocketMqTopology.turns("durable");
+        var sent = new LinkedBlockingQueue<Message>();
+        try (var scheduler = transport(topology, sent);
+                var backend = LocalBackend.open(directory);
+                var runtime =
+                        DurableRuntime.builder()
+                                .backend(backend)
+                                .definition("agent", "v1", "1")
+                                .build()) {
+            var thread = runtime.createSession(new SessionKey("tenant", "s"), "agent").mainThread();
+            var turn = thread.submit("request", "prompt");
+            var dispatched = new LinkedBlockingQueue<TurnDispatch>();
+            scheduler.start(
+                    backend,
+                    "runner",
+                    dispatch -> CompletableFuture.completedFuture(dispatched.offer(dispatch)),
+                    signal -> {});
+            var work = dispatched.poll(8, TimeUnit.SECONDS);
+            assertTrue(work != null, "repair did not publish the pending dispatch");
+            assertEquals(turn.turnId(), work.turnId());
+            // The message callback can run before the producer receives the send response.
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (scheduler.statistics().repairPublications() == 0 && System.nanoTime() < deadline)
+                Thread.sleep(10);
+            assertEquals(1, scheduler.statistics().repairPublications());
+            assertTrue(scheduler.statistics().repairScans() >= 1);
+            assertEquals(0, scheduler.statistics().failedPublications());
+        }
+    }
+
+    @Test
+    void childResultRoutesToTheParentAndRecoversWhenTheHintIsDropped() throws Exception {
+        childResultDelivery(false);
+        childResultDelivery(true);
+    }
+
+    private void childResultDelivery(boolean dropHint) throws Exception {
+        var topology = RocketMqTopology.turns("result");
+        var sent = new LinkedBlockingQueue<Message>();
+        var listeners = new ConcurrentHashMap<String, MessageListener>();
+        var options =
+                new RocketMqTurnScheduler.Options(
+                        dropHint ? Duration.ofMillis(200) : Duration.ofSeconds(30),
+                        Duration.ofSeconds(5),
+                        32,
+                        32);
+        try (var scheduler = transport(topology, sent, listeners, options);
+                var backend =
+                        LocalBackend.open(directory.resolve(Boolean.toString(dropHint)))
+                                .withWakeups(scheduler);
+                var runtime =
+                        DurableRuntime.builder()
+                                .backend(backend)
+                                .definition("agent", "v1", "1")
+                                .build()) {
+            scheduler.start(
+                    backend,
+                    "runner",
+                    dispatch -> CompletableFuture.completedFuture(true),
+                    signal -> {});
+            var thread = runtime.createSession(new SessionKey("tenant", "s"), "agent").mainThread();
+            thread.submit("request", "prompt");
+            var owner = backend.claim(thread.key(), "parent", Duration.ofMinutes(1)).orElseThrow();
+            var call = new ToolCall("child-call", "delegate", "child", DurableJson.value(Map.of()));
+            backend.commit(
+                    owner,
+                    new Commit(
+                            "intent",
+                            backend.frame(owner).turn().revision(),
+                            DurableJson.value(null),
+                            List.of(call),
+                            List.of(),
+                            List.of(),
+                            List.of(),
+                            TurnStatus.RUNNING,
+                            null,
+                            null,
+                            null));
+            var request = backend.frame(owner).tools().get(0).request();
+            backend.beginDispatch(owner, request.executionId());
+            var executor = new DelegationExecutor(backend, "child", "v1", "1");
+            var launched = executor.startExecution(request);
+            var child = DelegationExecutor.childThread(request);
+            var lease = backend.claim(child, "child", Duration.ofMinutes(1)).orElseThrow();
+            if (dropHint) assertTrue(listeners.remove(topology.signal()) != null);
+            backend.commit(
+                    lease,
+                    new Commit(
+                            "result",
+                            backend.frame(lease).turn().revision(),
+                            DurableJson.value(null),
+                            List.of(),
+                            List.of(),
+                            List.of(),
+                            List.of(),
+                            TurnStatus.SUCCEEDED,
+                            null,
+                            DurableJson.value("complete"),
+                            null));
+
+            Message hint = null;
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(6);
+            while (hint == null && System.nanoTime() < deadline) {
+                var candidate = sent.poll(100, TimeUnit.MILLISECONDS);
+                if (candidate != null && candidate.getTag().orElse("").equals("thread-result"))
+                    hint = candidate;
+            }
+            assertTrue(hint != null, "child result hint was not sent");
+            assertEquals(topology.signal(), hint.getTopic());
+            assertEquals(
+                    RocketMqLiteRouting.thread(thread.key()), hint.getLiteTopic().orElseThrow());
+            assertEquals(List.of(launched.handle()), List.copyOf(hint.getKeys()));
+            while (!backend.pendingThreadResults(10).isEmpty() && System.nanoTime() < deadline)
+                Thread.sleep(10);
+            assertTrue(
+                    backend.pendingThreadResults(10).isEmpty(), "child result was not delivered");
+            assertEquals("complete", executor.query(request, launched.handle()).result().asText());
+            assertEquals(
+                    1,
+                    backend.events(thread.key(), null, 100).events().stream()
+                            .filter(event -> event.type().equals("tool.result.accepted"))
+                            .count());
+        }
+    }
+
+    private static RocketMqTurnScheduler transport(
+            RocketMqTopology.Turn topology, LinkedBlockingQueue<Message> sent) throws Exception {
+        return transport(topology, sent, new ConcurrentHashMap<>());
+    }
+
+    private static RocketMqTurnScheduler transport(
+            RocketMqTopology.Turn topology,
+            LinkedBlockingQueue<Message> sent,
+            Map<String, MessageListener> listeners)
+            throws Exception {
+        return transport(
+                topology,
+                sent,
+                listeners,
+                new RocketMqTurnScheduler.Options(
+                        Duration.ofSeconds(2), Duration.ofSeconds(5), 32, 32));
+    }
+
+    private static RocketMqTurnScheduler transport(
+            RocketMqTopology.Turn topology,
+            LinkedBlockingQueue<Message> sent,
+            Map<String, MessageListener> listeners,
+            RocketMqTurnScheduler.Options options)
+            throws Exception {
+        return transport(topology, sent, listeners, options, message -> true);
+    }
+
+    private static RocketMqTurnScheduler transport(
+            RocketMqTopology.Turn topology,
+            LinkedBlockingQueue<Message> sent,
+            Map<String, MessageListener> listeners,
+            RocketMqTurnScheduler.Options options,
+            Predicate<Message> deliver)
+            throws Exception {
+        var producer = mock(Producer.class);
+        when(producer.send(any()))
+                .thenAnswer(
+                        call -> {
+                            Message message = call.getArgument(0);
+                            sent.add(message);
+                            if (!deliver.test(message)) return null;
+                            String destination =
+                                    message.getTopic().equals(topology.ownerSignal())
+                                            ? message.getLiteTopic().orElseThrow()
+                                            : message.getTopic();
+                            var listener = listeners.get(destination);
+                            if (listener != null)
+                                CompletableFuture.runAsync(() -> listener.consume(view(message)));
+                            return null;
+                        });
+        when(producer.sendAsync(any()))
+                .thenAnswer(
+                        call -> {
+                            producer.send(call.getArgument(0));
+                            return CompletableFuture.completedFuture(null);
+                        });
+        return new RocketMqTurnScheduler(
+                ClientServiceProvider.loadService(),
+                null,
+                topology,
+                producer,
+                listener -> bind(listeners, topology.dispatch(), listener),
+                listener -> bind(listeners, topology.signal(), listener),
+                route -> listener -> bind(listeners, route, listener),
+                options);
+    }
+
+    private static MessageView view(Message message) {
+        var view = mock(MessageView.class);
+        when(view.getTopic()).thenReturn(message.getTopic());
+        when(view.getLiteTopic()).thenReturn(message.getLiteTopic());
+        when(view.getKeys()).thenReturn(message.getKeys());
+        when(view.getBody()).thenReturn(message.getBody());
+        when(view.getTag()).thenReturn(message.getTag());
+        return view;
+    }
+
+    private static AutoCloseable bind(
+            Map<String, MessageListener> listeners, String topic, MessageListener listener) {
+        listeners.put(topic, listener);
+        return () -> listeners.remove(topic, listener);
+    }
+}

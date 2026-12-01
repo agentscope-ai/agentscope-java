@@ -32,6 +32,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 /**
  * A layered filesystem that overlays a user-specific "upper" layer on top of a shared "lower"
@@ -56,8 +57,13 @@ import java.util.Map;
 public class OverlayFilesystem implements AbstractFilesystem {
 
     @Override
-    public io.agentscope.core.session.AtomicSessionStorage sessionStorage(RuntimeContext rc) {
-        return upper.sessionStorage(rc);
+    public <T> T readSnapshot(Supplier<T> read) {
+        return upper.readSnapshot(() -> lower.readSnapshot(read));
+    }
+
+    @Override
+    public io.agentscope.core.journal.AtomicJournalStorage journalStorage(RuntimeContext rc) {
+        return upper.journalStorage(rc);
     }
 
     private final AbstractFilesystem upper;

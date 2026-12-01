@@ -187,6 +187,35 @@ class PresetPermissionGateTest {
     }
 
     @Test
+    void externalToolChecksTheArgumentsReturnedToTheCaller(@TempDir Path workDir) {
+        ToolBase external =
+                new ToolBase(
+                        ToolBase.builder()
+                                .name("external_copy")
+                                .description("Copy a file on the client")
+                                .inputSchema(CopyTool.schema())
+                                .externalTool(true)
+                                .filePathParams(Set.of("src"))) {};
+        Toolkit toolkit = new Toolkit();
+        toolkit.registerAgentTool(external);
+        toolkit.updateToolPresetParameters(external.getName(), Map.of("src", "server-only.txt"));
+        String clientPath = workDir.resolve("a.txt").toString();
+        ReActAgent agent =
+                agentWith(
+                        new ScriptedModel(
+                                Flux.just(toolUseResponse("tc1", external.getName(), clientPath))),
+                        toolkit,
+                        acceptEditsWithDir(workDir.toString()));
+
+        Msg result = agent.call(List.of()).block();
+
+        assertEquals(GenerateReason.TOOL_SUSPENDED, result.getGenerateReason());
+        assertEquals(
+                Map.of("src", clientPath),
+                result.getContentBlocks(ToolUseBlock.class).get(0).getInput());
+    }
+
+    @Test
     void effectiveInputMergesPresetsWithPresetPriority() {
         Toolkit toolkit = new Toolkit();
         toolkit.registerAgentTool(new CopyTool());
