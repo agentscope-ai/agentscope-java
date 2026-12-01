@@ -298,6 +298,14 @@ An active invocation requires an application position; host settlement outside
 an invocation uses null. Result acceptance and native application are separate
 facts, and application may occur in a later Run.
 
+Optional `ToolCall.backgroundWake` marks independent execution on a queue
+that can atomically admit the operation. Both boolean values enable background
+execution; the value controls whether its completion may wake an idle parent.
+Omission preserves attached execution and its request digest. After the queue
+transaction commits, `tool.background.accepted` records the receipt boundary.
+The originating Turn applies a receipt, while the execution query and terminal
+events track the actual operation under the same execution ID.
+
 A non-null checkpoint is bound by `Frame.checkpointMetadata` to schema version
 `1`, Harness, definition version, state version, a decimal-string position, and
 its canonical digest. The position advances only when native state changes.

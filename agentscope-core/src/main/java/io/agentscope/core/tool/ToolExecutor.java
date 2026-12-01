@@ -18,6 +18,8 @@ package io.agentscope.core.tool;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.CapabilitySurface;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.agent.SubagentEventBus;
+import io.agentscope.core.event.AgentEventEmitter;
 import io.agentscope.core.journal.InvocationRecorder;
 import io.agentscope.core.journal.JournalException;
 import io.agentscope.core.message.ToolErrorKind;
@@ -27,6 +29,7 @@ import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ExecutionConfig;
 import io.agentscope.core.observation.ActionObservationException;
 import io.agentscope.core.observation.ActionObservations;
+import io.agentscope.core.observation.ActionObserver;
 import io.agentscope.core.shutdown.GracefulShutdownManager;
 import io.agentscope.core.tracing.TracerRegistry;
 import io.agentscope.core.util.ExceptionUtils;
@@ -671,13 +674,28 @@ class ToolExecutor {
 
         Function<ToolUseBlock, Mono<ToolResultBlock>> execute =
                 toolCall ->
-                        executeWithInfrastructure(
-                                        toolCall,
-                                        executionConfig,
-                                        agent,
-                                        agentRuntimeContext,
-                                        requestConfig,
-                                        executionCallback)
+                        Mono.deferContextual(
+                                        context -> {
+                                            var key = new ToolCallOffload.Key(toolCall);
+                                            ToolCallOffload offload =
+                                                    context.getOrDefault(key, null);
+                                            return offload == null
+                                                    ? executeWithInfrastructure(
+                                                            toolCall,
+                                                            executionConfig,
+                                                            agent,
+                                                            agentRuntimeContext,
+                                                            requestConfig,
+                                                            executionCallback)
+                                                    : executeOffloaded(
+                                                                    toolCall,
+                                                                    executionConfig,
+                                                                    agent,
+                                                                    agentRuntimeContext,
+                                                                    requestConfig,
+                                                                    offload)
+                                                            .contextWrite(c -> c.delete(key));
+                                        })
                                 // Both hooks sit outside the retry wrapper inside
                                 // executeWithInfrastructure, so one logical invocation fires
                                 // onStart/onResult exactly once even across retries.
@@ -720,6 +738,33 @@ class ToolExecutor {
             chunks.add(Flux.mergeSequential(safeBatch));
         }
         return Flux.concat(chunks).collectList();
+    }
+
+    private Mono<ToolResultBlock> executeOffloaded(
+            ToolUseBlock call,
+            ExecutionConfig config,
+            Agent agent,
+            RuntimeContext context,
+            ToolRequestConfig request,
+            ToolCallOffload offload) {
+        RuntimeContext detached = RuntimeContext.builder(context).build();
+        detached.put(InvocationRecorder.CONTEXT_KEY, null);
+        detached.put(ActionObserver.CONTEXT_KEY, null);
+        Mono<ToolResultBlock> execution =
+                executeWithInfrastructure(call, config, agent, detached, request, null)
+                        .contextWrite(
+                                c ->
+                                        c.delete(AgentEventEmitter.CONTEXT_KEY)
+                                                .delete(AgentEventEmitter.FORWARDING_CONTEXT_KEY)
+                                                .delete(SubagentEventBus.CONTEXT_KEY));
+        ToolCallParam receipt =
+                ToolCallParam.builder()
+                        .toolUseBlock(call)
+                        .agent(agent)
+                        .runtimeContext(context)
+                        .build();
+        return ActionObservations.observe(receipt, () -> offload.submit(execution))
+                .map(result -> result.withIdAndName(call.getId(), call.getName()));
     }
 
     /**

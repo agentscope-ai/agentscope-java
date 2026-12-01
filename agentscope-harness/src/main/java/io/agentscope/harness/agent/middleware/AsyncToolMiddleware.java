@@ -112,6 +112,7 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
 
                     Disposable sub =
                             next.apply(input)
+                                    .contextWrite(sink.contextView())
                                     .subscribe(
                                             event -> {
                                                 if (!timedOut.get()) {

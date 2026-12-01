@@ -61,6 +61,30 @@ Three invariants worth remembering:
 - Compaction, memory distillation, and background maintenance are throttled; they don't run every turn.
 - Core manages persistence: journal mode commits checkpoints; snapshot mode save legacy state. Harness selects the default log backend.
 
+## Run a tool call in the background
+
+For a standalone Harness, allow selected tools to run in the background by adding
+`backgroundTools("report_lookup")` to the builder. The list accepts registered
+local tools that allow concurrent calls and have no injected state or direct
+return. Use it for operations that can outlive the originating turn.
+
+For these tools, the model can pass `background: true` to receive an acceptance
+receipt with a `task_id` after permission checks. A batch can also contain
+ordinary foreground calls. Tool parameters, validation, interceptors and
+execution timeouts still apply. Omitting `background` uses foreground execution.
+
+Completion or failure reaches the next reasoning step. By default, a completion
+also requests a new turn if the session is idle and the host has connected a
+`WakeupDispatcher`. Use `wake_on_completion: false` on a call to collect the
+result later, or configure `backgroundToolWakeups(false)` to suppress proactive
+wakeups for all of these tools. Standalone execution runs in the current process.
+A persisted completion can be retrieved through the workspace message bus after
+restart. A process exit before completion can leave an operation with an
+unconfirmed outcome.
+
+See [Durable Runtime](/dev/en/docs/harness/durable#run-a-durable-tool-in-the-background)
+for independently recoverable execution.
+
 ## Repeated tool failures
 
 Built-in tools classify failures in `ToolResultBlock.metadata`:

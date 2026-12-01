@@ -95,6 +95,7 @@ import io.agentscope.harness.agent.memory.compaction.ToolResultEvictionConfig;
 import io.agentscope.harness.agent.middleware.AgentTraceMiddleware;
 import io.agentscope.harness.agent.middleware.AsyncToolMiddleware;
 import io.agentscope.harness.agent.middleware.AtPathExpansionMiddleware;
+import io.agentscope.harness.agent.middleware.BackgroundToolsMiddleware;
 import io.agentscope.harness.agent.middleware.CompactionMiddleware;
 import io.agentscope.harness.agent.middleware.ContextConventionsMiddleware;
 import io.agentscope.harness.agent.middleware.DynamicSubagentsMiddleware;
@@ -1594,6 +1595,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
 
         io.agentscope.harness.agent.bus.MessageBus messageBus;
         java.time.Duration asyncToolTimeout;
+        Set<String> backgroundTools = Set.of();
+        boolean backgroundToolWakeups = true;
         boolean executionHostHandlesAsyncWork;
         io.agentscope.harness.agent.bus.AsyncToolRegistry asyncToolRegistry;
 
@@ -2431,6 +2434,18 @@ public class HarnessAgent implements Agent, AutoCloseable {
             return this;
         }
 
+        /** Allow the model to choose background execution for each invocation of these local tools. */
+        public Builder backgroundTools(String... names) {
+            backgroundTools = Set.of(names);
+            return this;
+        }
+
+        /** Allow background calls to request an idle parent turn after completion. */
+        public Builder backgroundToolWakeups(boolean allowed) {
+            backgroundToolWakeups = allowed;
+            return this;
+        }
+
         /**
          * Sets the {@link io.agentscope.harness.agent.bus.AsyncToolRegistry} for tracking async tool
          * executions. Enables stale async tool detection and cleanup in
@@ -2919,6 +2934,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
             if (executionHostHandlesAsyncWork
                     && (messageBus != null
                             || asyncToolTimeout != null
+                            || !backgroundTools.isEmpty()
                             || asyncToolRegistry != null
                             || teamsModeClient != null
                             || taskRepository != null
@@ -3493,6 +3509,15 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 agentToolkit.registerMetaTool();
             }
             Set<String> coreInheritedNames = agentToolkit.getToolNames();
+            if (!backgroundTools.isEmpty())
+                inner.middleware(
+                        new BackgroundToolsMiddleware(
+                                backgroundTools,
+                                agentToolkit,
+                                messageBus,
+                                asyncToolRegistry,
+                                resolvedAgentId,
+                                backgroundToolWakeups));
 
             log.info(
                     "HarnessAgent '{}' built [workspace={}, filesystem={}, subagents={}]",

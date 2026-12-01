@@ -418,7 +418,8 @@ final class BackendThreadJournal implements ThreadJournal {
                 var call =
                         JsonUtils.getJsonCodec().convertValue(data.get("call"), ToolUseBlock.class);
                 String executor = executors.get(call.getName());
-                if (executor != null)
+                if (executor != null) {
+                    Object wake = call.getMetadata().get(RoutedBackgroundTools.WAKE_METADATA);
                     tools.add(
                             new ToolCall(
                                     call.getId(),
@@ -429,7 +430,9 @@ final class BackendThreadJournal implements ThreadJournal {
                                             ? bindings.get(call.getName()).digest()
                                             : null,
                                     new RunStepRef(
-                                            event.executionRunId(), (String) data.get("stepId"))));
+                                            event.executionRunId(), (String) data.get("stepId")),
+                                    wake instanceof Boolean value ? value : null));
+                }
             }
             if ("interaction/requested".equals(event.type())
                     || "interaction/resolved".equals(event.type())) {
