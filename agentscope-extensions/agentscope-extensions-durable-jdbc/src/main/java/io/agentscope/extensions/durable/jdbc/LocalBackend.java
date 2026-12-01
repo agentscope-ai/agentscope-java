@@ -30,14 +30,14 @@ import java.nio.file.StandardOpenOption;
 public final class LocalBackend {
     private LocalBackend() {}
 
-    /** Opens a local directory. New directories use files. Existing SQLite directories reopen in place. */
+    /** Opens a local SQLite directory with no external service. */
     public static SessionBackend open(Path directory) {
-        return open(directory, false);
+        return open(directory, true);
     }
 
-    /** Explicitly selects SQLite for a new or existing SQLite directory. */
-    public static SessionBackend sqlite(Path directory) {
-        return open(directory, true);
+    /** Opens a local directory backed entirely by files. */
+    public static SessionBackend file(Path directory) {
+        return open(directory, false);
     }
 
     private static synchronized SessionBackend open(Path directory, boolean sqlite) {
@@ -51,13 +51,13 @@ public final class LocalBackend {
                     var lock = channel.lock()) {
                 var database = directory.resolve("durable.db");
                 var records = directory.resolve("records");
-                boolean useDatabase = sqlite || Files.exists(database);
-                if (useDatabase && Files.exists(records))
+                if (sqlite && Files.exists(records))
                     throw new IllegalArgumentException("Directory already contains file records");
+                if (!sqlite && Files.exists(database))
+                    throw new IllegalArgumentException(
+                            "Directory already contains a SQLite database");
                 var store =
-                        useDatabase
-                                ? JdbcRecordStore.sqlite(database)
-                                : new FileRecordStore(records);
+                        sqlite ? JdbcRecordStore.sqlite(database) : new FileRecordStore(records);
                 return new TransactionalSessionBackend(
                                 store, new FileObjectStore(directory.resolve("objects")))
                         .withWakeups(Wakeups.local());

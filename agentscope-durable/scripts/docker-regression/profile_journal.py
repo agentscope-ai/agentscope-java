@@ -14,11 +14,25 @@ DESCRIPTOR = struct.Struct(">I32s")
 
 
 def profile(container, database, user, milestones, detail_turn=None):
-    # One statement gives the journal roots and the immutable chunks one MVCC view.
+    # One MVCC view. Return only metadata for inline values, which can be large.
     query = """
-        SELECT record_key, part_key, payload
+        SELECT record_key, part_key, octet_length(payload),
+               CASE
+                 WHEN record_key LIKE 'object:%' THEN payload
+                 WHEN part_key LIKE 'event:%' THEN
+                     json_build_object('turnId', payload::json ->> 'turnId')::text
+                 WHEN json_typeof(payload::json -> 'inline') = 'object' THEN
+                     json_build_object(
+                         'inline', json_build_object(
+                             'type', payload::json -> 'inline' ->> 'type',
+                             'turnId', payload::json -> 'inline' ->> 'turnId'),
+                         'inlineBytes', octet_length((payload::json -> 'inline')::text)
+                     )::text
+                 ELSE payload
+               END
           FROM durable_parts
-         WHERE part_key LIKE '%:journal:%' OR record_key LIKE 'object:%'
+         WHERE part_key LIKE '%:journal:%' OR part_key LIKE 'journal:%'
+            OR record_key LIKE 'object:%' OR part_key LIKE 'event:%'
          ORDER BY record_key, part_key
     """
     command = [
@@ -38,30 +52,34 @@ def profile(container, database, user, milestones, detail_turn=None):
         "-c",
         query,
     ]
-    objects = {}
+    object_parts = collections.defaultdict(dict)
+    event_bytes = collections.Counter()
     journal = []
     with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as process:
         for row in process.stdout:
-            record, part, payload = row.rstrip("\n").split("\t", 2)
+            record, part, length, payload = row.rstrip("\n").split("\t", 3)
+            length = int(length)
             if record.startswith("object:"):
-                if part == "chunk:0":
+                if part.startswith("chunk:"):
                     encoded = json.loads(payload)
                     data = (
                         zlib.decompress(base64.b64decode(encoded[1:]))
                         if encoded.startswith("~")
                         else base64.b64decode(encoded)
                     )
-                    objects[record.split("/", 1)[1]] = (
-                        data,
-                        len(payload.encode()),
+                    object_parts[record.rsplit("/", 1)[1]][int(part.split(":")[1])] = (
+                        data, length
                     )
+            elif part.startswith("event:"):
+                event = json.loads(payload)
+                event_bytes[event.get("turnId")] += length
             else:
                 journal.append(
                     (
                         record,
-                        part.split(":journal:", 1)[0],
+                        part.split("journal:", 1)[0],
                         json.loads(payload),
-                        len(payload.encode()),
+                        length,
                     )
                 )
         if process.wait():
@@ -69,6 +87,13 @@ def profile(container, database, user, milestones, detail_turn=None):
     if len({(record, prefix) for record, prefix, _, _ in journal}) != 1:
         raise ValueError("Use a database containing exactly one measured Thread")
 
+    objects = {
+        digest: (
+            b"".join(parts[index][0] for index in sorted(parts)),
+            sum(length for _, length in parts.values()),
+        )
+        for digest, parts in object_parts.items()
+    }
     usage = collections.defaultdict(int)
     manifests = set()
     turns = set()
@@ -86,6 +111,7 @@ def profile(container, database, user, milestones, detail_turn=None):
                 {
                     "turns": len(turns),
                     **totals,
+                    "public_events": sum(event_bytes[turn] for turn in turns),
                     "index_bytes_included": sum(objects[h][1] for h in manifests),
                 },
                 sort_keys=True,
@@ -121,8 +147,18 @@ def profile(container, database, user, milestones, detail_turn=None):
                 return match[1].decode()
 
             kind, turn = header(b"type"), header(b"turnId")
+            serialized_bytes = root["size"]
         else:
-            kind, turn = (stored["inline"][k] for k in ("type", "turnId"))
+            if stored.get("reference"):
+                digest = stored["reference"]["digest"]
+                references.add(digest)
+                payload = objects[digest][0]
+                serialized_bytes = len(payload)
+                event = json.loads(payload)
+            else:
+                event = stored["inline"]
+                serialized_bytes = stored["inlineBytes"]
+            kind, turn = event["type"], event["turnId"]
         if turn not in turns:
             if len(turns) in milestones:
                 report()
@@ -132,11 +168,7 @@ def profile(container, database, user, milestones, detail_turn=None):
                 kind, {"entries": 0, "serialized_bytes": 0, "new_stored_payload_bytes": 0}
             )
             row["entries"] += 1
-            if "chunked" in stored:
-                row["serialized_bytes"] += root["size"]
-            else:
-                inline = json.dumps(stored["inline"], separators=(",", ":"), ensure_ascii=False)
-                row["serialized_bytes"] += len(inline.encode())
+            row["serialized_bytes"] += serialized_bytes
             row["new_stored_payload_bytes"] += length + sum(
                 objects[key][1] for key in references if key not in usage
             )
