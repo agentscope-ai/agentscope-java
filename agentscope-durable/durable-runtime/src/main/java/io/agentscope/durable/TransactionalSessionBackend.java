@@ -16,6 +16,7 @@
 package io.agentscope.durable;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.agentscope.durable.DurableMessages.ToolResponse;
@@ -120,6 +121,9 @@ import java.util.stream.LongStream;
  * Each Thread owns its active Turn, journal, checkpoints and events in one storage scope.
  */
 public final class TransactionalSessionBackend implements SessionBackend {
+    /** Internal signal for terminal detached-work results. */
+    public static final String BACKGROUND_INPUT = "input:background";
+
     private static final String DISPATCH_QUEUE = "turn-dispatch";
     private static final int STATE_FORMAT = 27;
     private final RecordStore store;
@@ -279,6 +283,11 @@ public final class TransactionalSessionBackend implements SessionBackend {
         public Lifecycle status = Lifecycle.OPEN;
         public long admitted;
         public long settled;
+
+        /** Delivery IDs stay here until committed in a parent's native checkpoint. */
+        @JsonInclude(JsonInclude.Include.NON_EMPTY)
+        public Map<String, Boolean> backgroundInputs = new LinkedHashMap<>();
+
         public TurnData head;
         public CheckpointMetadata checkpointMetadata;
         public long checkpointPosition;
@@ -1790,6 +1799,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
                     long ready = readyAt(turn, now);
                     if (ready < 0) return ClaimOutcome.unavailable(ClaimStatus.WAITING);
                     if (ready > now) return ClaimOutcome.unavailable(ClaimStatus.NOT_DUE);
+                    if (!turn.cancel) attachBackgroundInputs(s, turn);
                     Long eligibleAt = s.thread.dispatchEligibleAt;
                     invocations(s, turn).abandon(now, true);
                     turn.owner = owner;
@@ -2246,6 +2256,8 @@ public final class TransactionalSessionBackend implements SessionBackend {
                         if (!r.consumed.contains(id)) {
                             r.consumed.add(id);
                             r.pendingInputs.remove(id);
+                            if (s.thread.backgroundInputs.remove(id) != null)
+                                s.tx.put("background-input:" + id, null);
                             append(
                                     s,
                                     r,
@@ -2414,6 +2426,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
                     if (next.terminal()) {
                         s.handoffPublicationGrace = grace;
                         stageThreadResult(s, r);
+                        if (!s.thread.backgroundInputs.isEmpty()) scheduleBackgroundWakeup(s);
                     }
                     CommitReceipt receipt =
                             new CommitReceipt(
@@ -2855,6 +2868,49 @@ public final class TransactionalSessionBackend implements SessionBackend {
                     return null;
                 });
         return schedule;
+    }
+
+    /** Called under the owning Thread's transaction after deduplicating the terminal result. */
+    private static void stageBackgroundCompletion(
+            State state, String executionId, JsonNode input, boolean wake) {
+        var thread = state.thread;
+        if (thread.status != Lifecycle.OPEN || thread.sessionClosed) return;
+        String id = "background:" + executionId;
+        if (thread.backgroundInputs.putIfAbsent(id, wake) != null) return;
+        state.tx.put("background-input:" + id, input);
+        var active = scheduleBackgroundWakeup(state);
+        if (active != null && !active.cancel) attachBackgroundInputs(state, active);
+    }
+
+    private static TurnData scheduleBackgroundWakeup(State state) {
+        var thread = state.thread;
+        if (thread.status != Lifecycle.OPEN || thread.sessionClosed) return null;
+        var active = current(state);
+        if (active == null && thread.backgroundInputs.containsValue(true)) {
+            var receipt =
+                    submit(
+                            state,
+                            thread.definition.key(),
+                            "background:" + UUID.randomUUID(),
+                            DurableJson.value(
+                                    DurableMessages.Input.text(
+                                            "Automated wakeup for completed background work.")));
+            active = requireTurn(state, receipt.turnId());
+            state.scheduleUnchanged = false;
+        }
+        return active;
+    }
+
+    private static void attachBackgroundInputs(State state, TurnData turn) {
+        for (String id : state.thread.backgroundInputs.keySet()) {
+            if (turn.signals.containsKey(id)) continue;
+            // A background result is available at the next reasoning boundary. It never resolves
+            // an unrelated tool wait, approval or pause, or advances a retry deadline.
+            turn.signals.put(
+                    id,
+                    new Signal(id, BACKGROUND_INPUT, state.tx.get("background-input:" + id), id));
+            turn.pendingInputs.add(id);
+        }
     }
 
     /** Follow unfinished delegation edges under the Session catalogue lock. */
