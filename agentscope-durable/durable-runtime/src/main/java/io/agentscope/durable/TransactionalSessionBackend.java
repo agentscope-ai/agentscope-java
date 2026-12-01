@@ -2426,7 +2426,6 @@ public final class TransactionalSessionBackend implements SessionBackend {
                     if (next.terminal()) {
                         s.handoffPublicationGrace = grace;
                         stageThreadResult(s, r);
-                        if (!s.thread.backgroundInputs.isEmpty()) scheduleBackgroundWakeup(s);
                     }
                     CommitReceipt receipt =
                             new CommitReceipt(
@@ -2436,6 +2435,8 @@ public final class TransactionalSessionBackend implements SessionBackend {
                                     cursor(s, s.sequence),
                                     r.owner == null);
                     r.receipts.put(command.commitId(), receipt);
+                    if (next.terminal() && !s.thread.backgroundInputs.isEmpty())
+                        scheduleBackgroundWakeup(s);
                     return receipt;
                 },
                 (state, receipt) ->
@@ -2887,6 +2888,8 @@ public final class TransactionalSessionBackend implements SessionBackend {
         if (thread.status != Lifecycle.OPEN || thread.sessionClosed) return null;
         var active = current(state);
         if (active == null && thread.backgroundInputs.containsValue(true)) {
+            // Preserve the result for a natural Turn if the admitted wakeup fails or is cancelled.
+            thread.backgroundInputs.replaceAll((id, wake) -> false);
             var receipt =
                     submit(
                             state,
