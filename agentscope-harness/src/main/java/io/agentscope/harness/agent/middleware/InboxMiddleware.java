@@ -38,7 +38,6 @@ import io.agentscope.harness.agent.context.ContextManifest;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.EnumSet;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -76,8 +75,6 @@ public class InboxMiddleware implements HarnessRuntimeMiddleware {
     private static final String METADATA_HINT_ID = "hintId";
     private static final Object PENDING_TASK_HINTS = new Object();
     private static final Object TASK_COMPLETION_BUS = new Object();
-
-    private record TaskCompletions(MessageBus bus, Set<String> ids) {}
 
     private final MessageBus messageBus;
     private final int maxDrainCount;
@@ -194,7 +191,6 @@ public class InboxMiddleware implements HarnessRuntimeMiddleware {
                             allHints.addAll(tuple.getT2());
 
                             var background = new LinkedHashMap<String, Msg>();
-                            var taskCompletions = new HashSet<String>();
                             for (BackgroundCompletion result : tuple.getT4()) {
                                 HintBlock hint = deserializeHintBlock(result.payload());
                                 if (hint == null) continue;
@@ -203,10 +199,8 @@ public class InboxMiddleware implements HarnessRuntimeMiddleware {
                                                 ? SubagentsMiddleware.projectTaskHint(
                                                         result.payload(), hint)
                                                 : null;
-                                if (taskHint != null) {
-                                    taskHints.add(taskHint);
-                                    taskCompletions.add(result.executionId());
-                                } else
+                                if (taskHint != null) taskHints.add(taskHint);
+                                else
                                     background.put(
                                             result.executionId(),
                                             notification(
@@ -220,9 +214,7 @@ public class InboxMiddleware implements HarnessRuntimeMiddleware {
                                                             context ->
                                                                     context.put(
                                                                             TASK_COMPLETION_BUS,
-                                                                            new TaskCompletions(
-                                                                                    messageBus,
-                                                                                    taskCompletions)));
+                                                                            messageBus));
                             if (allHints.isEmpty()) {
                                 return reason.apply(withTaskHints).doOnComplete(taskHints::clear);
                             }
@@ -343,11 +335,7 @@ public class InboxMiddleware implements HarnessRuntimeMiddleware {
         return Mono.deferContextual(
                 context -> {
                     if (!context.hasKey(TASK_COMPLETION_BUS)) return Mono.empty();
-                    TaskCompletions tasks = context.get(TASK_COMPLETION_BUS);
-                    return acknowledge(
-                            tasks.bus(),
-                            runtime,
-                            taskIds.stream().filter(tasks.ids()::contains).toList());
+                    return acknowledge(context.get(TASK_COMPLETION_BUS), runtime, taskIds);
                 });
     }
 
