@@ -327,6 +327,7 @@ public final class JdbcRecordStore implements RecordStore {
             }
             connection.setAutoCommit(false);
             try {
+                var transaction = new Scopes(connection, writable, timing);
                 if (writable && dialect == Dialect.POSTGRESQL) {
                     // Use the shorter of the database limit and the leases served by this host.
                     try (var statement =
@@ -343,7 +344,6 @@ public final class JdbcRecordStore implements RecordStore {
                         statement.execute();
                     }
                 }
-                var transaction = new Scopes(connection, writable, timing);
                 T result = action.apply(transaction.open(key));
                 if (writable) for (var parts : transaction.opened.values()) parts.flush();
                 if (timing == null) connection.commit();
