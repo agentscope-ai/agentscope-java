@@ -309,8 +309,8 @@ AgentScope declares `TOOL_BOUNDARY` recovery and `DELTA` event delivery.
 Recovery operates on native journal boundaries, not on a serialized Java stack.
 Private Frames and native checkpoints never appear in public snapshots.
 
-The current Java transactional Session layout is format **21**. The Worker
-ledger uses format **3** and the Brain queued transport uses format **4**. These are internal storage
+The current Java transactional Session layout is format **26**. The Worker
+ledger uses format **3** and the Brain queued transport uses format **5**. These are internal storage
 formats, distinct from the `durable.v1` wire version; old unreleased layouts are
 rejected rather than silently upgraded.
 
@@ -331,9 +331,8 @@ Public event families include:
 - Session/Thread lifecycle and Turn admission, waiting, controls, recovery, and completion.
 - Run/Step lifecycle and model-call/request diagnostics.
 - Signal acceptance/application/withdrawal and interaction request/resolution.
-- `message.delta` and `message.completed`.
-- Tool argument generation, call updates/progress, dispatch, output, result acceptance,
-  and result application.
+- `message.completed`.
+- Tool call updates/progress, dispatch, output, result acceptance, and result application.
 - `artifact.published` and `checkpoint.restored`.
 
 Reserved events have schema-constrained payloads. Application events use
@@ -347,12 +346,12 @@ Filtering by Turn or Run preserves positions in the owning Thread. The Session-w
 read view merges the Thread streams and uses its own cursor. The sequence is a string,
 including `"0"`. Resynchronize with a snapshot of the same stream when its cursor expires.
 
-Messages are keyed by `messageId`. Newer attempt/revision replaces older partial
-presentation; completion replaces accumulated deltas, and late deltas cannot
-modify the completed version. Distinct reasoning rounds produce distinct assistant
-messages within one Turn. Logical IDs survive Run/Step changes. A new model request
-increments attempt; replay of a committed response retains attempt and advances
-revision when replacing partial presentation.
+Messages are keyed by `messageId`. A newer committed attempt or revision replaces the
+projected message. Distinct reasoning rounds produce distinct assistant messages
+within one Turn. Logical IDs survive Run/Step changes. A new model request increments
+attempt. Replaying a committed response retains attempt and advances revision when
+replacing incomplete presentation. Opted-in live `message.delta` and
+`tool.arguments.delta` frames have no durable sequence or cursor.
 
 Tool views merge by `tool:` plus the canonical digest of
 `[threadId, turnId, callId]`. Native tool facts and external execution facts share

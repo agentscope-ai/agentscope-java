@@ -121,7 +121,7 @@ import java.util.stream.LongStream;
  */
 public final class TransactionalSessionBackend implements SessionBackend {
     private static final String DISPATCH_QUEUE = "turn-dispatch";
-    private static final int STATE_FORMAT = 25;
+    private static final int STATE_FORMAT = 26;
     private final RecordStore store;
     private final ObjectStore objects;
     private static final CommitPolicy NO_POLICY = (tx, definition, lease, commit) -> {};
@@ -813,7 +813,10 @@ public final class TransactionalSessionBackend implements SessionBackend {
 
     private static State decode(JsonNode value) {
         if (value == null || value.isNull()) return null;
-        if (value.path("format").asInt() != STATE_FORMAT)
+        var format = value.path("format");
+        if (!format.isIntegralNumber()
+                || !format.canConvertToInt()
+                || format.intValue() != STATE_FORMAT)
             throw error(DurableException.Code.INCOMPATIBLE, "Unsupported backend state version");
         return DurableJson.convert(value, State.class);
     }
@@ -1845,11 +1848,6 @@ public final class TransactionalSessionBackend implements SessionBackend {
     @Override
     public void renew(Lease lease, Duration duration) {
         renewControl(lease, duration);
-    }
-
-    @Override
-    public boolean renewAndCheckCancellation(Lease lease, Duration duration) {
-        return renewControl(lease, duration).cancellationRequested();
     }
 
     @Override
@@ -4614,8 +4612,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
             category = "messages";
             id = data.path("message").path("messageId").asText();
             records = s.messages;
-        } else if (event.type().equals("message.delta")
-                || event.type().equals("message.completed")) {
+        } else if (event.type().equals("message.completed")) {
             String messageId = event.data().path("messageId").asText();
             if (!s.messages.containsKey(messageId))
                 s.tx.put(

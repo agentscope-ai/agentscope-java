@@ -464,11 +464,6 @@ final class NotifyingSessionBackend implements SessionBackend {
     }
 
     @Override
-    public boolean renewAndCheckCancellation(Lease lease, Duration duration) {
-        return delegate.renewAndCheckCancellation(lease, duration);
-    }
-
-    @Override
     public LeaseControl leaseControl(Lease lease) {
         return delegate.leaseControl(lease);
     }

@@ -65,8 +65,10 @@ public final class BatchExecutor implements Executor {
                     "Batch children require durable admission and lookup");
     }
 
+    private static final int FORMAT = 1;
+
     public static final class State {
-        public int format = 1;
+        public int format = FORMAT;
         public ExecutionRequest request;
         public String digest;
         public Mode mode;
@@ -92,9 +94,11 @@ public final class BatchExecutor implements Executor {
     private static State read(RecordStore.Transaction tx, ExecutionRequest request) {
         var value = tx.get("");
         if (value == null) return null;
-        var state = DurableJson.convert(value, State.class);
-        if (state.format != 1)
+        var format = value.path("format");
+        if (!format.isIntegralNumber() || !format.canConvertToInt() || format.intValue() != FORMAT)
             throw new DurableException(DurableException.Code.INCOMPATIBLE, "Unknown batch format");
+
+        var state = DurableJson.convert(value, State.class);
         if (!state.digest.equals(DurableJson.hash(request)))
             throw new DurableException(DurableException.Code.CONFLICT, "Batch descriptor changed");
         return state;

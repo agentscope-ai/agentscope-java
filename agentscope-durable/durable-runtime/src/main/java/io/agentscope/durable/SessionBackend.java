@@ -307,28 +307,10 @@ public interface SessionBackend extends AutoCloseable {
     void renew(Lease lease, Duration duration);
 
     /** Read only the current owner's fenced state. */
-    default LeaseControl leaseControl(Lease lease) {
-        var observed = frame(lease);
-        return new LeaseControl(
-                observed.turn().status(),
-                observed.turn().cancellationRequested(),
-                observed.turn().revision(),
-                lease.expiresAt(),
-                observed.now(),
-                0);
-    }
+    LeaseControl leaseControl(Lease lease);
 
     /** Renew and return the committed control state. */
-    default LeaseControl renewControl(Lease lease, Duration duration) {
-        renew(lease, duration);
-        return leaseControl(lease);
-    }
-
-    /** Renews ownership and observes cancellation. A backend can perform both in one transaction. */
-    default boolean renewAndCheckCancellation(Lease lease, Duration duration) {
-        renew(lease, duration);
-        return turn(lease.thread(), lease.turnId()).cancellationRequested();
-    }
+    LeaseControl renewControl(Lease lease, Duration duration);
 
     void release(Lease lease, Duration delay);
 
@@ -375,13 +357,9 @@ public interface SessionBackend extends AutoCloseable {
         }
     }
 
-    default List<ThreadResultDelivery> pendingThreadResults(int limit) {
-        return List.of();
-    }
+    List<ThreadResultDelivery> pendingThreadResults(int limit);
 
-    default DispatchSchedule deliverThreadResult(ThreadResultDelivery delivery) {
-        throw new UnsupportedOperationException("Thread result delivery is unavailable");
-    }
+    DispatchSchedule deliverThreadResult(ThreadResultDelivery delivery);
 
     default CommitUpdate commitUpdate(Lease lease, Commit commit) {
         return new CommitUpdate(commit(lease, commit), null);

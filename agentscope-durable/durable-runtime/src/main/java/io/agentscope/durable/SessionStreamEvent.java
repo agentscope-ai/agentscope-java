@@ -77,7 +77,7 @@ public sealed interface SessionStreamEvent
         }
     }
 
-    /** A cursor expired and the consumer must replace its local durable projection. */
+    /** A consistent snapshot for initial observation or recovery from an expired cursor. */
     record SnapshotReset(Snapshot snapshot) implements SessionStreamEvent {
         public SnapshotReset {
             Objects.requireNonNull(snapshot);

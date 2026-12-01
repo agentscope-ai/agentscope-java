@@ -16,6 +16,7 @@
 package io.agentscope.durable.worker;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -28,6 +29,7 @@ import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableTypes.AppliedResult;
@@ -237,6 +239,32 @@ class QueuedExecutorTest {
     final ExecutionResult completed =
             new ExecutionResult(
                     ExecutionState.SUCCEEDED, "execution", DurableJson.value("done"), null);
+
+    @Test
+    void persistedQueueStateRequiresAnExplicitNumericFormat() {
+        try (var records = open(directory.resolve("format.db"))) {
+            var queue =
+                    singleQueue(
+                            "hands",
+                            records,
+                            mock(SessionBackend.class),
+                            command -> {},
+                            Duration.ofSeconds(1));
+            queue.startExecution(request);
+            assertEquals(ExecutionState.PENDING, queue.query(request, null).state());
+            String stateKey = "queued:v5:" + DurableJson.hash("hands") + ":state:execution";
+            records.transaction(
+                    request.thread().storageKey(),
+                    tx -> {
+                        var state = assertInstanceOf(ObjectNode.class, tx.get(stateKey).deepCopy());
+                        state.remove("format");
+                        tx.put(stateKey, state);
+                        return null;
+                    });
+            var error = assertThrows(DurableException.class, () -> queue.query(request, null));
+            assertEquals(DurableException.Code.INCOMPATIBLE, error.code());
+        }
+    }
 
     @Test
     void verifiedUnknownOutcomeFlowsThroughTheOriginalOutboxAndResultApplication() {

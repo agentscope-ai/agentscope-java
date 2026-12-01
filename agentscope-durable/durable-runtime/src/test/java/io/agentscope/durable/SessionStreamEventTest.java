@@ -108,7 +108,7 @@ class SessionStreamEventTest {
         when(handle.listEvents(eq(filter), any(), eq(100)))
                 .thenReturn(new EventPage(List.of(), "0", "0", "0", "0"));
         var executor = Executors.newSingleThreadScheduledExecutor();
-        var push = new LinkedBlockingQueue<LiveEvent>();
+        var push = new LinkedBlockingQueue<SessionStreamEvent>();
         var pulled = new ArrayList<LiveEvent>();
         var options = EventStreamOptions.builder().deltas(EventDeltaType.MESSAGE).build();
         try (var stream = new SessionEventStream(handle, filter, options);
@@ -116,10 +116,7 @@ class SessionStreamEventTest {
                         new SessionEventSubscription(
                                 handle,
                                 filter,
-                                null,
-                                false,
-                                snapshot -> {},
-                                event -> {},
+                                options,
                                 push::add,
                                 error -> {},
                                 executor,
@@ -144,7 +141,7 @@ class SessionStreamEventTest {
                     },
                     Duration.ofMillis(20));
             assertEquals(List.of(local), pulled);
-            assertEquals(local, push.poll(3, TimeUnit.SECONDS));
+            assertEquals(SessionStreamEvent.from(local), push.poll(3, TimeUnit.SECONDS));
             assertTrue(push.isEmpty());
         } finally {
             executor.shutdownNow();

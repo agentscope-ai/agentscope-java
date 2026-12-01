@@ -627,7 +627,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
     /** Keeps the AgentScope 2.0 state slot readable after a committed main-Thread checkpoint. */
     private Mono<Void> mirrorMainThreadState(CallExecution scope) {
         ThreadKey key = threadKey(scope.rc);
-        if (stateStore == null || !key.isMain()) return Mono.empty();
+        if (!usesStandaloneMainStateStore(scope.rc, key)) return Mono.empty();
         return Mono.<Void>fromRunnable(
                         () -> {
                             long expected =
@@ -651,7 +651,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
     private void mirrorMainThreadState(RuntimeContext context, AgentState state) {
         ThreadKey key = threadKey(context);
-        if (stateStore == null || !key.isMain()) return;
+        if (!usesStandaloneMainStateStore(context, key)) return;
         persistAgentStateCas(
                 key,
                 context.getUserId(),
@@ -659,6 +659,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 state,
                 slotVersions.getOrDefault(key.storagePath(), AgentStateStore.UNVERSIONED),
                 state.getContext().size());
+    }
+
+    private boolean usesStandaloneMainStateStore(RuntimeContext context, ThreadKey key) {
+        return stateStore != null && key.isMain() && context.get(AgentExecutionHost.class) == null;
     }
 
     private Mono<Void> saveStoredState(CallExecution scope) {
@@ -865,7 +869,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         InvocationRecorder activeRecorder = InvocationRecorder.from(context);
         if (activeRecorder != null) {
             loaded = activeRecorder.initial().restore();
-            if (loaded == null && key.isMain()) {
+            if (loaded == null && usesStandaloneMainStateStore(context, key)) {
                 VersionedState<AgentState> stored =
                         loadStoredAgentState(stateStore, key, context.getUserId(), key.sessionId());
                 if (stored.isPresent()) {
@@ -6265,7 +6269,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
     private AgentState initialState(RuntimeContext context) {
         ThreadKey key = threadKey(context);
-        if (key.isMain()) {
+        if (usesStandaloneMainStateStore(context, key)) {
             VersionedState<AgentState> stored =
                     loadStoredAgentState(
                             stateStore, key, context.getUserId(), context.getSessionId());

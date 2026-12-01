@@ -76,10 +76,12 @@ entries can appear on subsequent pages.
 | forkSession | session, threadId, position, target (SessionKey), requestId | SessionView; a new Session in the same namespace whose main Thread inherits the source binding and selected checkpoint |
 
 Creation with identical identity/parameters is idempotent; changed definitions or Session metadata conflict.
-Retrying creation after closure does not reopen the object. Admission and controls share Session + requestId
-deduplication, including target Thread/Turn, operation and content in the digest; any change is CONFLICT.
+Retrying creation after closure does not reopen the object. Admission and the `control` operation share
+`ThreadKey + requestId` for deduplication. Within a Thread, retrying the same request returns the original
+receipt. A change to the operation, target Turn or content returns CONFLICT. Different Threads in one
+Session can use the same requestId independently. The `cancelActiveTurns` receipt is scoped to the Session.
 SessionKey/threadId/turnId suffice for lookup from another process. Reads never claim/execute.
-Session submit/call/stream are primary Thread conveniences, normalized to the same operation.
+Session submit/call are primary Thread conveniences, normalized to the same operation.
 Session getTurn/listTurns/history also target the primary Thread by default. Callers obtain a
 specific Thread handle before addressing any other Thread. Protocol requests always carry an
 explicit threadId; Session conveniences do not change the storage scope.
@@ -111,8 +113,8 @@ neither raw model input nor private reasoning.
 ControlCommand contains turnId, requestId, kind, target, value, expectedRevision.
 Unused target/value are null. expectedRevision is the Turn revision for RESUME, the
 input revision for EDIT_QUEUED and STEER_QUEUED, and zero for other controls. Java methods hide
-these placeholders. Deduplicate Session + requestId using the target Thread and entire command
-digest. Identical retries return the original receipt; changed content is CONFLICT.
+these placeholders. Deduplicate by `ThreadKey + requestId` using the entire command digest.
+Identical retries return the original receipt. A changed command returns CONFLICT.
 Validation, signal, public input and receipt commit in one authoritative transaction.
 
 | kind / Java method | target / value | Condition and effect |
@@ -152,9 +154,10 @@ Input is `{schemaVersion, content[]}`; Message is `{schemaVersion, messageId, ro
 Content supports text/image/audio/video with URL/base64 sources; a URL does not promise upload/access.
 PublicEvent has schemaVersion/eventId/session/threadId/turnId/runId/stepId/sequence/cursor/occurredAt/type/data.
 occurredAt is the storage transaction timestamp in Unix milliseconds and stays the same during replay.
-runId/stepId are null when inapplicable; task admission does not invent invocation identity, and Step events identify their Run. sequence is a decimal
-string; cursor is opaque and Session-bound. Checkpoint positions, output byte offsets and Hands
-sequences are separate. Public views never expose native checkpoints or reasoning state.
+runId/stepId are null when inapplicable; task admission does not invent invocation identity, and Step
+events identify their Run. sequence is a decimal position in the selected stream. cursor is opaque
+and bound to a Thread stream or the merged Session stream. Checkpoint positions, output byte offsets
+and Hands sequences are separate. Public views never expose native checkpoints or reasoning state.
 
 | Operation/fact | Public messages and events |
 | --- | --- |
@@ -182,13 +185,10 @@ reasoning position within the Turn: a new Run/Step does not change messageId, wh
 round creates a different message. Actually requesting the model again at the same position increments
 attempt. Replaying a committed model response retains attempt and replaces incomplete presentation
 text with a higher revision. Final content edits also increment revision; recording the same completed
-message again emits no duplicate. Deltas accumulate within a version; newer versions replace older
-text; completed replaces accumulated content and carries full Message. Late deltas cannot change a
-completed version. Completed-only Harnesses need no deltas. AgentScope public text comes from native
-presentation/text after middleware processing, committed atomically with the journal, rather than raw
-model chunks or private reasoning. Message projections may include runId/stepId; their first committed
-sequence orders history, not iteration order of snapshot object fields. blockId does not imply arbitrary
-multi-block patches. See [projection-vector.json](projection-vector.json).
+message again emits no duplicate. A newer committed attempt or revision replaces the projected message.
+`message.completed` carries the complete public presentation. AgentScope commits the middleware-processed
+native presentation atomically with the journal. Message projections may include runId/stepId. The first
+committed sequence orders history. See [projection-vector.json](projection-vector.json).
 
 Tool-call views share snapshot.projection.tools, keyed by `tool:` + hash([threadId, turnId, callId])
 using the same DurableJson canonical digest. Local and Hands tools use the same call view; only real
@@ -214,18 +214,16 @@ replaces string appliedResults directly, without old-format readers or writers.
 
 | Call event | Payload and behavior |
 | --- | --- |
-| tool.call.arguments | callId, messageId, attempt, revision, text; include name when known and retain it across unnamed fragments; assemble argumentsText by message version and stop appending once full arguments arrive |
 | tool.call.updated | callId, status; optional name, arguments, messageId, content, reason. Status is REQUESTED/RUNNING/WAITING/SUCCEEDED/FAILED/CANCELLED/DENIED/UNKNOWN |
 | tool.call.progress | callId, content; append public progress without treating it as a model tool result; late progress does not reopen a terminal call |
 
-The argument-generation view has status GENERATING_ARGUMENTS. Existing tool.requested/dispatching/
-progress/result.accepted/result.applied/output facts describe external execution and merge by callId
-into the same view rather than creating another tool card. UNKNOWN means the execution outcome is
+The tool.requested/dispatching/progress/result.accepted/result.applied/output facts describe external
+execution and merge by callId into the same view. UNKNOWN means the execution outcome is
 unconfirmed, never that retrying is safe or cancellation is complete.
 
 Core event families: session.created/closed; thread.created/closed; turn.*; run.prepared/started/ended/lost; step.started/phase_changed/ended;
 signal.accepted/applied/withdrawn; interaction.requested/resolved;
-message.delta/completed; tool.call.arguments/updated/progress; tool.requested/dispatching/progress/result.accepted/result.applied;
+message.completed; tool.call.updated/progress; tool.requested/dispatching/progress/result.accepted/result.applied;
 tool.output/output.gap; artifact.published; checkpoint.restored; turn.recovery.
 
 Committed output events report sealed byte ranges or gaps. Clients can read accepted
@@ -248,10 +246,10 @@ Thread resource and sets projection.session to null. Turn/Run filters exclude re
 with projection.session null and projection.threads empty. Query getSession/getThread for current
 parent resources rather than treating a view without parent-event subscriptions as live parent state.
 
-session.observe(callbacks) delivers a consistent snapshot followed by events after its cursor.
-The explicit-cursor overload replays from that cursor; null starts at the retained beginning.
-Expired cursors resynchronize with snapshots. Successful callbacks acknowledge; failures redeliver,
-so external effects must be idempotent. `filter` is `{threadId, turnId, runId}`, with nullable fields; omitting it selects the entire Session.
+`session.subscribeEvents(options, callback)` with `fromSnapshot()` delivers a consistent snapshot
+followed by events after its cursor. Use `after(cursor)` to resume replay. By default, replay starts at
+the retained beginning. An expired cursor produces a `SnapshotReset`. Successful callbacks
+acknowledge and failed callbacks redeliver, so external effects must be idempotent. `filter` is `{threadId, turnId, runId}`, with nullable fields; omitting it selects the entire Session.
 A non-null turnId requires threadId, and runId requires turnId. Validate full ownership: wrong targets
 return NOT_FOUND and missing parent identities return INVALID. Selection does not extend the host's
 Session authorization. Java uses EventFilter; Thread/Turn shortcuts delegate to the same public
@@ -262,7 +260,8 @@ limit bounds scanned events on that Thread. An empty Turn or Run selection can s
 Thread's cursor. `scannedSequence` and `highWatermarkSequence` are decimal strings in the selected
 stream. Replay reaches a captured watermark when its scanned sequence reaches or passes it.
 The unfiltered Session view merges the streams at read time and encodes their offsets in a separate
-cursor. Resume with a cursor from the same stream.
+cursor. The merged sequence is computed from these offsets when reading. Resume with a cursor from
+the same stream.
 Turn snapshots exclude sibling Turns. Run snapshots retain their
 Turn's logical state and projection records currently associated with that Run; they are not complete
 historical task snapshots. Select messages, tools, artifacts and interactions by explicit associations
@@ -287,7 +286,8 @@ inherited native history is private recovery state, never fabricated past public
 
 ## 5. Delivery guarantees
 
-Public `message.delta` and `message.completed` events are persisted and replayable.
+Public `message.completed` events are persisted and replayable. Opted-in live `message.delta`
+and `tool.arguments.delta` previews have no durable sequence or cursor.
 Consumers resume with a cursor and snapshot from the same stream when necessary;
 they do not reconstruct state from private native logs. A control receipt confirms
 admission, while application events or the resulting Turn state confirm processing.

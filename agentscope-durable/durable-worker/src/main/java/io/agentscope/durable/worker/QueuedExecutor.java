@@ -79,8 +79,10 @@ public final class QueuedExecutor implements Executor {
                     "Retry interval and response timeout must be positive");
     }
 
+    private static final int FORMAT = 5;
+
     public static final class State {
-        public int format = 5;
+        public int format = FORMAT;
         public ExecutionRequest request;
         public String digest;
         public String batchId;
@@ -108,10 +110,11 @@ public final class QueuedExecutor implements Executor {
     private State read(RecordStore.Transaction tx, String id) {
         var value = tx.get(stateKey(id));
         if (value == null || value.isNull()) return null;
-        var state = DurableJson.convert(value, State.class);
-        if (state.format != 5)
+        var format = value.path("format");
+        if (!format.isIntegralNumber() || !format.canConvertToInt() || format.intValue() != FORMAT)
             throw failure(DurableException.Code.INCOMPATIBLE, "Unknown queue format");
-        return state;
+
+        return DurableJson.convert(value, State.class);
     }
 
     private static void same(State state, ExecutionRequest request) {

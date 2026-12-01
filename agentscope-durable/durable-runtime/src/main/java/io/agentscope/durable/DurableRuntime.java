@@ -26,14 +26,11 @@ import io.agentscope.durable.DurableTypes.Frame;
 import io.agentscope.durable.DurableTypes.HarnessSelector;
 import io.agentscope.durable.DurableTypes.Lease;
 import io.agentscope.durable.DurableTypes.LeaseControl;
-import io.agentscope.durable.DurableTypes.LiveEvent;
-import io.agentscope.durable.DurableTypes.PublicEvent;
 import io.agentscope.durable.DurableTypes.RecoveryPolicy;
 import io.agentscope.durable.DurableTypes.RunStepRef;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.SessionPage;
 import io.agentscope.durable.DurableTypes.SessionView;
-import io.agentscope.durable.DurableTypes.Snapshot;
 import io.agentscope.durable.DurableTypes.ThreadBinding;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.DurableTypes.ThreadSpec;
@@ -573,35 +570,19 @@ public final class DurableRuntime implements AutoCloseable {
         }
     }
 
-    SessionEventSubscription observe(
+    SessionEventSubscription subscribeEvents(
             DurableSession session,
             EventFilter filter,
-            String cursor,
-            boolean initialSnapshot,
-            Consumer<Snapshot> snapshots,
-            Consumer<PublicEvent> events) {
-        return observe(session, filter, cursor, initialSnapshot, snapshots, events, null);
-    }
-
-    SessionEventSubscription observe(
-            DurableSession session,
-            EventFilter filter,
-            String cursor,
-            boolean initialSnapshot,
-            Consumer<Snapshot> snapshots,
-            Consumer<PublicEvent> events,
-            Consumer<LiveEvent> liveEvents) {
+            EventStreamOptions options,
+            Consumer<SessionStreamEvent> events) {
         synchronized (subscriptions) {
             ensureOpen();
             var subscription =
                     new SessionEventSubscription(
                             session,
                             filter,
-                            cursor,
-                            initialSnapshot,
-                            snapshots,
+                            options,
                             events,
-                            liveEvents,
                             error -> reportError(session.key(), error),
                             observers,
                             observationInterval,

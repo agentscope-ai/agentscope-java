@@ -65,8 +65,10 @@ public final class TransactionalExecutionStore implements ExecutionStore {
         this.publications = Objects.requireNonNull(publications);
     }
 
+    private static final int FORMAT = 3;
+
     public static final class State {
-        public int format = 3;
+        public int format = FORMAT;
         public ExecutionRequest request;
         public String digest;
         public String owner;
@@ -96,9 +98,11 @@ public final class TransactionalExecutionStore implements ExecutionStore {
     private static State read(RecordStore.Transaction tx) {
         var value = tx.get("");
         if (value == null || value.isNull()) return null;
-        var state = DurableJson.convert(value, State.class);
-        if (state.format != 3)
+        var format = value.path("format");
+        if (!format.isIntegralNumber() || !format.canConvertToInt() || format.intValue() != FORMAT)
             throw failure(DurableException.Code.INCOMPATIBLE, "Unknown execution format");
+
+        var state = DurableJson.convert(value, State.class);
         state.tx = tx;
         return state;
     }

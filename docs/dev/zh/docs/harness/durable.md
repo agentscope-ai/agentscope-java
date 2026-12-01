@@ -357,17 +357,15 @@ Run/Step 更换而改变；重新调用模型时增加 attempt，重放已提交
 `LiveEvent` 预览，携带本次执行内的顺序以过滤滞后分片。持久游标、history、snapshot 和重放
 使用已提交的事实。模型私有推理
 仍不公开。history 按首次公共 sequence 排序；直接读取 snapshot 的 messages 映射时也应
-使用 sequence，不能依赖对象字段顺序。已有存储中的 `message.delta` 和
-`tool.call.arguments` 仍可读取，但 AgentScope 的新写入不再创建它们。
+使用 sequence 排序。
 
-工具调用统一保存在 snapshot 的 tools 投影中，按 Thread、Turn 和 callId 关联参数分片、
-进度与结果。参数分片可以省略尚未知晓的工具名称；最终完整参数到达后停止拼接。
+工具调用统一保存在 snapshot 的 tools 投影中，按 Thread、Turn 和 callId 关联完整参数、
+已提交的进度与结果。
 本地工具与远程 Hands 共用调用视图，只有真实外部执行携带 executionId。工具执行完成、
 结果接收和结果应用分别记录；恢复后仍展示真实工具输出，UNKNOWN 保留到结果被明确核实。
 
 `session.call(requestId, input, timeout)` 是 submit + await，返回 CompletionStage。消费事件时应先
-订阅或打开事件流，再调用 `submit`，这样快速完成的 Agent 也不会漏掉实时预览。旧的
-submit-and-observe `stream(...)` 快捷方法因为名称含混且只能在受理后连接，现已 deprecated。
+订阅或打开事件流，再调用 `submit`，以便接收快速完成的 Agent 的实时预览。
 同一 requestId 可安全重试；重复观察原 Turn 不重复提交。超时错误包含 Thread/Turn 身份。
 关闭订阅、取消 Future 或关闭 Runtime 都不会取消持久任务，只有显式 cancel 才会发起取消。
 这些短操作可能访问数据库/网络，Web 宿主须在非事件循环线程调用。
@@ -901,8 +899,9 @@ var subscription = runtime.getSession(session).subscribeEvents(
 ```
 
 默认先重放保留的持久历史，再持续接收新事件。恢复消费进度时传入
-`EventStreamOptions.builder().after(savedCursor).build()`；游标过期时交付
-`SnapshotReset`。只有当前连接需要渲染预览时才在同一个 options 中启用 delta。
+`EventStreamOptions.builder().after(savedCursor).build()`，游标过期时交付 `SnapshotReset`。
+首次建立投影时，使用 `EventStreamOptions.builder().fromSnapshot().build()` 先读取一致快照，再沿其游标继续。
+需要渲染预览的连接可在同一个 options 中启用 delta。
 
 创建和关闭 Session/Thread 会产生持久的 `session.created/closed`、`thread.created/closed`
 事件。创建 Session 同时创建主 Thread；重复相同操作不重复追加生命周期事件。
@@ -1053,7 +1052,7 @@ new NativeToolReconciliation(requestId, evidenceRef, List.of(result))
 在原生检查点应用核实结果，随后继续执行 Turn 或结清已受理的取消。原工具调用不会重跑。
 
 通用协议拒绝重复 JSON 字段、多根值正文和规范化后会丢精度的数字，精确大数用字符串。
-当前 Java Session 存储格式为 21。开发版不提供旧格式自动迁移。
+当前 Java Session 存储格式为 26。后端会拒绝格式不匹配的记录。
 
 ## Brain 与 Hands 共用冻结工具
 

@@ -33,10 +33,14 @@ public final class EventStreamOptions {
     }
 
     private final String cursor;
+    private final boolean fromSnapshot;
     private final Set<EventDeltaType> deltas;
 
     private EventStreamOptions(Builder builder) {
+        if (builder.fromSnapshot && builder.cursor != null)
+            throw new IllegalArgumentException("A snapshot start cannot also specify a cursor");
         cursor = builder.cursor;
+        fromSnapshot = builder.fromSnapshot;
         deltas = Collections.unmodifiableSet(EnumSet.copyOf(builder.deltas));
     }
 
@@ -65,12 +69,13 @@ public final class EventStreamOptions {
         };
     }
 
-    static EventStreamOptions legacy(String cursor) {
-        return builder().after(cursor).deltas(EventDeltaType.values()).build();
+    boolean startsFromSnapshot() {
+        return fromSnapshot;
     }
 
     public static final class Builder {
         private String cursor;
+        private boolean fromSnapshot;
         private final EnumSet<EventDeltaType> deltas = EnumSet.noneOf(EventDeltaType.class);
 
         private Builder() {}
@@ -78,6 +83,12 @@ public final class EventStreamOptions {
         /** Resume committed event delivery after this Durable cursor. Null starts at history. */
         public Builder after(String value) {
             cursor = value;
+            return this;
+        }
+
+        /** Start with a consistent snapshot of the requested scope, then follow its cursor. */
+        public Builder fromSnapshot() {
+            fromSnapshot = true;
             return this;
         }
 

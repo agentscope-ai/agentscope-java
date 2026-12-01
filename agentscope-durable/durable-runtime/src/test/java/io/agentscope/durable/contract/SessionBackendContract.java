@@ -1814,7 +1814,7 @@ public abstract class SessionBackendContract {
         var duration = Duration.ofSeconds(1);
         var lease = backend.claim(dispatch, "first", duration).orElseThrow();
         clock.addAndGet(500);
-        assertFalse(backend.renewAndCheckCancellation(lease, duration));
+        assertFalse(backend.renewControl(lease, duration).cancellationRequested());
         backend.frame(lease);
 
         clock.set(2000);
@@ -4211,7 +4211,7 @@ public abstract class SessionBackendContract {
                         List.of(
                                 new EventInput(
                                         "e1",
-                                        "message.delta",
+                                        "message.completed",
                                         DurableJson.value(
                                                 Map.of(
                                                         "messageId",
@@ -4224,7 +4224,7 @@ public abstract class SessionBackendContract {
                                                         "old"))),
                                 new EventInput(
                                         "e2",
-                                        "message.delta",
+                                        "message.completed",
                                         DurableJson.value(
                                                 Map.of(
                                                         "messageId",

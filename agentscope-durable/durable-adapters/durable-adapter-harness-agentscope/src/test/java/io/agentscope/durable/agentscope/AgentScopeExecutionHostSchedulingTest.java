@@ -175,7 +175,17 @@ class AgentScopeExecutionHostSchedulingTest {
                                 fact(
                                         2,
                                         DurableEventSchemas.MODEL_ACCEPTED,
-                                        Map.of("modelCallId", "call", "replyDeadline", 100L))),
+                                        Map.of(
+                                                "modelCallId",
+                                                "call",
+                                                "replyDeadline",
+                                                100L,
+                                                "idleMillis",
+                                                100L,
+                                                "sequence",
+                                                -1L,
+                                                "workerAttempt",
+                                                "0"))),
                         executions);
         var recorder = mock(InvocationRecorder.class);
         when(recorder.executionPosition()).thenReturn(new AgentExecutionPosition(0, 0));

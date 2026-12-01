@@ -48,11 +48,13 @@ import io.agentscope.durable.DurableTypes.ToolExecutionStatus;
 import io.agentscope.durable.DurableTypes.ToolOutputDelta;
 import io.agentscope.durable.DurableTypes.ToolOutputView;
 import io.agentscope.durable.DurableTypes.TurnStatus;
+import io.agentscope.durable.EventStreamOptions;
 import io.agentscope.durable.ExecutionMessages;
 import io.agentscope.durable.Executor;
 import io.agentscope.durable.LiveEvents;
 import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.SessionEventClient;
+import io.agentscope.durable.SessionStreamEvent.Committed;
 import io.agentscope.durable.TransactionalSessionBackend;
 import io.agentscope.durable.Wakeups;
 import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
@@ -885,11 +887,13 @@ class DurableHttpTest {
                                 .build();
                 var subscription =
                         runtime.getSession(key)
-                                .observe(
-                                        snapshot -> snapshotReady.countDown(),
+                                .subscribeEvents(
+                                        EventStreamOptions.builder().fromSnapshot().build(),
                                         event -> {
-                                            eventTypes.add(event.type());
-                                            delivered.countDown();
+                                            if (event instanceof Committed committed) {
+                                                eventTypes.add(committed.event().type());
+                                                delivered.countDown();
+                                            } else snapshotReady.countDown();
                                         })) {
             assertTrue(snapshotReady.await(3, TimeUnit.SECONDS));
             var turn = runtime.getSession(key).submit("observed", "hello");

@@ -418,19 +418,17 @@ and have no durable sequence or cursor. History, snapshots and replay contain th
 committed facts.
 Private reasoning remains excluded. History uses the first public sequence for ordering; consumers
 reading the snapshot messages map should also sort by sequence rather than relying on object field
-order. Existing stored `message.delta` and `tool.call.arguments` events remain readable for
-development-data compatibility, but new AgentScope writes do not create them.
+order.
 
-The snapshot tools projection associates argument fragments, progress and results by Thread,
-Turn and callId. Fragments may omit an unknown tool name; full arguments end fragment assembly.
-Local tools and remote Hands share a call view, while only external executions carry executionId.
+The snapshot tools projection associates complete arguments, committed progress and results by
+Thread, Turn and callId. Local tools and remote Hands share a call view. External executions
+carry executionId.
 Execution completion, result receipt and result application remain separate. Recovery preserves
 the actual output, and UNKNOWN remains until the outcome is explicitly reconciled.
 
 `session.call(requestId, input, timeout)` combines submit + await as a CompletionStage. For event
 delivery, subscribe or open the event stream before `submit`; this preserves live previews even for
-a fast Agent. The old submit-and-observe `stream(...)` shortcut is deprecated because its name was
-ambiguous and it could only attach after admission.
+a fast Agent.
 Retries use the same requestId; observing an existing Turn never resubmits. Timeout errors
 include Thread/Turn identity. Closing a subscription, cancelling a Future or closing
 Runtime never cancels durable work; cancellation is explicit. Short operations can
@@ -1043,9 +1041,10 @@ var subscription = runtime.getSession(session).subscribeEvents(
 ```
 
 The default subscription replays retained committed history, then tails new events. To restore a
-saved consumer position, pass `EventStreamOptions.builder().after(savedCursor).build()`; an expired
-cursor emits a `SnapshotReset`. Enable deltas on the same options only when the connection renders
-previews.
+saved consumer position, pass `EventStreamOptions.builder().after(savedCursor).build()`. An expired
+cursor emits a `SnapshotReset`. Use `EventStreamOptions.builder().fromSnapshot().build()` to start a
+new projection from a consistent snapshot and follow its cursor. Enable deltas when the connection
+renders previews.
 
 Creating or closing a Session/Thread produces persisted `session.created/closed` and
 `thread.created/closed` events. Session creation also creates its primary Thread; identical retries
@@ -1230,7 +1229,7 @@ and runs only subsequent work.
 
 The neutral protocol rejects duplicate JSON keys, multiple root values and numbers that
 lose decimal precision when canonicalized. Encode exact large numbers as strings.
-The Java Session storage layout is format 21. Prior development formats are not auto-migrated.
+The Java Session storage layout is format 26. The backend rejects records with a different format.
 
 ## Frozen tools on Brain and Hands
 

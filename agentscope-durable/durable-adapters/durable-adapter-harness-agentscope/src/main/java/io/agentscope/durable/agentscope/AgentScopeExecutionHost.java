@@ -369,8 +369,7 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
             }
             if (!durable.lease().turnId().equals(event.turnId())) continue;
             var data = event.data();
-            // A recorded local reply must replay against its original request, including on
-            // upgrade.
+            // A recorded local reply replays against its original request.
             if ("model/end".equals(event.type())
                     && "completed".equals(data.get("status"))
                     && data.containsKey(ModelCapture.OUTCOME)) replayingModelReply = true;
@@ -385,10 +384,9 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
             } else if (isQueued(data.get("modelCallId"))) {
                 if (DurableEventSchemas.MODEL_ACCEPTED.equals(event.type())) {
                     replyDeadline = ((Number) data.get("replyDeadline")).longValue();
-                    replyIdleMillis =
-                            ((Number) data.getOrDefault("idleMillis", replyIdleMillis)).longValue();
-                    replyProgress = ((Number) data.getOrDefault("sequence", -1L)).longValue();
-                    replyProgressAttempt = String.valueOf(data.getOrDefault("workerAttempt", "0"));
+                    replyIdleMillis = ((Number) data.get("idleMillis")).longValue();
+                    replyProgress = ((Number) data.get("sequence")).longValue();
+                    replyProgressAttempt = (String) data.get("workerAttempt");
                 }
             }
             // A completed response is still pending until the native state has applied it.
@@ -779,7 +777,11 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
                                                     "replyDeadline",
                                                     replyDeadline,
                                                     "idleMillis",
-                                                    replyIdleMillis),
+                                                    replyIdleMillis,
+                                                    "sequence",
+                                                    -1L,
+                                                    "workerAttempt",
+                                                    "0"),
                                             true);
                                     recorder.flushNow();
                                     waitingForModel =

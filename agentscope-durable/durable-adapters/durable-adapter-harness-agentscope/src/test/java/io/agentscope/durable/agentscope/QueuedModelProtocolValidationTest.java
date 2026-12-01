@@ -92,12 +92,29 @@ class QueuedModelProtocolValidationTest {
                                                     "replyDeadline",
                                                     deadline))));
         }
-        assertDoesNotThrow(
+        assertThrows(
+                IllegalArgumentException.class,
                 () ->
                         codecs.validate(
                                 event(
                                         DurableEventSchemas.MODEL_ACCEPTED,
                                         Map.of("modelCallId", "call", "replyDeadline", 1L))));
+        assertDoesNotThrow(
+                () ->
+                        codecs.validate(
+                                event(
+                                        DurableEventSchemas.MODEL_ACCEPTED,
+                                        Map.of(
+                                                "modelCallId",
+                                                "call",
+                                                "replyDeadline",
+                                                1L,
+                                                "idleMillis",
+                                                10L,
+                                                "sequence",
+                                                -1L,
+                                                "workerAttempt",
+                                                "0"))));
     }
 
     @Test
@@ -120,7 +137,17 @@ class QueuedModelProtocolValidationTest {
                                         0)),
                         event(
                                 DurableEventSchemas.MODEL_ACCEPTED,
-                                Map.of("modelCallId", "call", "replyDeadline", 10)))) {
+                                Map.of(
+                                        "modelCallId",
+                                        "call",
+                                        "replyDeadline",
+                                        10,
+                                        "idleMillis",
+                                        10L,
+                                        "sequence",
+                                        -1L,
+                                        "workerAttempt",
+                                        "0")))) {
             codecs.validate(record);
             codecs.applyExtension(state, record);
         }

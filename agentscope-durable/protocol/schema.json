@@ -1010,10 +1010,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "message.delta",
-                "message.completed"
-              ]
+              "const": "message.completed"
             },
             "data": {
               "type": "object",
@@ -1459,16 +1456,6 @@
             },
             "data": {
               "$ref": "#/$defs/toolCallUpdate"
-            }
-          }
-        },
-        {
-          "properties": {
-            "type": {
-              "const": "tool.call.arguments"
-            },
-            "data": {
-              "$ref": "#/$defs/toolCallArguments"
             }
           }
         },
@@ -2188,10 +2175,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "message.delta",
-                "message.completed"
-              ]
+              "const": "message.completed"
             },
             "data": {
               "type": "object",
@@ -2637,16 +2621,6 @@
             },
             "data": {
               "$ref": "#/$defs/toolCallUpdate"
-            }
-          }
-        },
-        {
-          "properties": {
-            "type": {
-              "const": "tool.call.arguments"
-            },
-            "data": {
-              "$ref": "#/$defs/toolCallArguments"
             }
           }
         },
@@ -6584,7 +6558,6 @@
         },
         "status": {
           "enum": [
-            "GENERATING_ARGUMENTS",
             "REQUESTED",
             "WAITING",
             "DISPATCHED",
@@ -11690,47 +11663,6 @@
         },
         "appliedAt": {
           "$ref": "#/$defs/runStepRef"
-        }
-      }
-    },
-    "toolCallArguments": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "callId",
-        "messageId",
-        "attempt",
-        "revision",
-        "text"
-      ],
-      "properties": {
-        "callId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 256
-        },
-        "name": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 256
-        },
-        "messageId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 256
-        },
-        "attempt": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 9007199254740991
-        },
-        "revision": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 9007199254740991
-        },
-        "text": {
-          "type": "string"
         }
       }
     },

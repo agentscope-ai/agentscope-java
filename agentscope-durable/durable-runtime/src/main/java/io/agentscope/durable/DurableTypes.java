@@ -683,7 +683,6 @@ public final class DurableTypes {
             DelegationLink delegation) {}
 
     public enum ToolExecutionStatus {
-        GENERATING_ARGUMENTS,
         REQUESTED,
         WAITING,
         DISPATCHED,

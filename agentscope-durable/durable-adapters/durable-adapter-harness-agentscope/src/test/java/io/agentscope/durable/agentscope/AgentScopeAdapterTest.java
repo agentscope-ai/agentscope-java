@@ -119,6 +119,7 @@ import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.SessionBackend.DispatchSchedule;
 import io.agentscope.durable.SessionEventClient;
 import io.agentscope.durable.SessionStreamEvent;
+import io.agentscope.durable.SessionStreamEvent.SnapshotReset;
 import io.agentscope.durable.TransactionalSessionBackend;
 import io.agentscope.durable.TurnScheduler;
 import io.agentscope.durable.Wakeups;
@@ -2382,16 +2383,17 @@ class AgentScopeAdapterTest {
             runtime.createSession(key, "agent").mainThread().view().definition();
             try (var observer =
                     runtime.getSession(key)
-                            .observe(
-                                    snapshot -> {
+                            .subscribeEvents(
+                                    EventStreamOptions.builder().fromSnapshot().build(),
+                                    event -> {
+                                        if (!(event instanceof SnapshotReset)) return;
                                         entered.countDown();
                                         try {
                                             assertTrue(release.await(30, TimeUnit.SECONDS));
                                         } catch (InterruptedException error) {
                                             throw new IllegalStateException(error);
                                         }
-                                    },
-                                    event -> {})) {
+                                    })) {
                 assertTrue(entered.await(30, TimeUnit.SECONDS));
                 var receipt = runtime.getSession(key).submit("request", "hello");
                 runtime.start();
