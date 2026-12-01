@@ -166,13 +166,16 @@ public class WorkspaceMessageBus implements MessageBus {
             String userId, String sessionId, String executionId) {
         return Mono.fromRunnable(
                 () -> {
-                    String path = completionDir(userId, sessionId) + "/" + digest(executionId);
-                    if (!fs.exists(RC, path + ".json")) return;
+                    String directory = completionDir(userId, sessionId);
+                    ensureDir(directory);
+                    String path = directory + "/" + digest(executionId);
+                    // A natural Turn may have consumed a workspace task result before its
+                    // publisher reaches the bus. The receipt also covers that later publication.
                     var write = fs.write(RC, path + ".ack", "");
                     if (!write.isSuccess() && !fs.exists(RC, path + ".ack"))
                         throw new IllegalStateException(
                                 "Failed to acknowledge completion " + executionId);
-                    fs.delete(RC, path + ".json");
+                    if (fs.exists(RC, path + ".json")) fs.delete(RC, path + ".json");
                 });
     }
 

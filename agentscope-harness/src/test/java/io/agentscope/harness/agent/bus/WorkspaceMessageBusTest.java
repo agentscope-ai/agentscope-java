@@ -110,6 +110,21 @@ class WorkspaceMessageBusTest {
     }
 
     @Test
+    void resultConsumedFromItsTaskRecordDoesNotWakeAfterLatePublication() {
+        bus.acknowledgeBackgroundCompletion("user", "session", "observed-before-notified").block();
+        bus.backgroundCompletion(
+                        "user",
+                        "session",
+                        "agent",
+                        "observed-before-notified",
+                        Map.of("hint", "already seen"),
+                        true)
+                .block();
+        assertTrue(bus.backgroundWakeups().block().isEmpty());
+        assertTrue(bus.backgroundCompletions("user", "session", 5).block().isEmpty());
+    }
+
+    @Test
     void pushAndDrainInOrder() {
         bus.queuePush("q1", Map.of("seq", 1)).block();
         bus.queuePush("q1", Map.of("seq", 2)).block();
