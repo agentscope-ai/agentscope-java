@@ -282,17 +282,20 @@ For a front end you cannot change, register `InputMessageDeduplicationMiddleware
 ```java
 import io.agentscope.core.agui.middleware.InputMessageDeduplicationMiddleware;
 
-HarnessAgent.Builder agentBuilder = HarnessAgent.builder()
+HarnessAgent agent = HarnessAgent.builder()
     .name("assistant")
     // ...
-    .middleware(new InputMessageDeduplicationMiddleware());
+    .middleware(new InputMessageDeduplicationMiddleware())
+    .build();
 ```
 
-The middleware looks for the newest message of the agent's conversation that the input repeats and hands the agent only the input after its counterpart. A conversation message is recognized in the input by the tool call or tool result ids it carries, by its text, or by its id when it has no text; assistant messages are matched by content, because the ids the stream gives them are not the persisted message ids. An incremental input is left unchanged. When the resent input carries nothing new, the last user message is handed over again under a new id, so the agent answers it again. Register it only on an agent that keeps its conversation across requests.
+The middleware looks for the newest message of the agent's conversation that the input repeats and hands the agent only the input after its counterpart. A conversation message is recognized in the input by the tool call id it carries, by its text, or by its id when it has no text; assistant messages are matched by content, because the ids the stream gives them are not the persisted message ids. The text of a user message alone is not enough, because a user may write the same words again: it counts as repeated only when the client also sends the same message id, or when the input repeats the reply or the tool call in front of it. An input that repeats nothing of the conversation is not cut. Resent reasoning is dropped. Tool results reach the agent only while it waits for them, and only those it waits for. When the input then carries a new user message and a tool call is still waiting for its result, the middleware adds a cancelled result for that call, so that the agent goes on with the new message instead of refusing the call. A call that waits for the user's approval is left as it is: the agent stays paused until the confirmation arrives. When the resent input carries nothing new and the agent is not waiting for a tool result, the last user message is handed over again under a new id, so the agent answers it again. A question that got no answer is not handed over again: the agent answers it from the conversation. Register it only on an agent that keeps its conversation across requests.
 
 > **Migration for `server-side-memory: true`** — earlier versions trimmed a resent transcript when `AgentResolver.hasMemory()` reported server-side memory. That trimming is removed: it cut the transcript at a fixed position that does not hold for every client, and the agent now receives the whole transcript on every run. Register `InputMessageDeduplicationMiddleware` to hand it only what is new.
 
-> **Front-end tools** — without the middleware, while the agent waits for a tool result, a resent result from an earlier round fails the run with `Invalid tool result IDs`, and every later request that carries it fails the same way. A front end that executes tools therefore needs to send only the messages of the current run, or to run against an agent with the middleware registered, which drops the results the agent is not waiting for.
+> **Front-end tools** — without the middleware, a resent tool call or result is added to the conversation again. On a `HarnessAgent` that fails the run with `Duplicate or missing tool call id`; on a `ReActAgent` the run fails with `Invalid tool result IDs` while the agent waits for a tool result, and every later request that carries the old result fails the same way. A front end that executes tools therefore needs to send only the messages of the current run, or to run against an agent with the middleware registered, which hands the agent only the results it is waiting for.
+
+> **Server-side tool calls** — a run that the server suspended on a tool call still has to be answered with a `resume` entry. The middleware does not replace it: it cancels a waiting call only when the input brings a new user message.
 
 ## Frontend Tools And Merge Mode
 

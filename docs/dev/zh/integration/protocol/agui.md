@@ -281,17 +281,20 @@ import { CopilotKit } from "@copilotkit/react-core/v2";
 ```java
 import io.agentscope.core.agui.middleware.InputMessageDeduplicationMiddleware;
 
-HarnessAgent.Builder agentBuilder = HarnessAgent.builder()
+HarnessAgent agent = HarnessAgent.builder()
     .name("assistant")
     // ...
-    .middleware(new InputMessageDeduplicationMiddleware());
+    .middleware(new InputMessageDeduplicationMiddleware())
+    .build();
 ```
 
-该中间件会找出 agent 会话中最新的、被输入重复的那条消息，只把它在输入中的对应消息之后的部分交给 agent。它按以下特征在输入中辨认会话消息：消息携带的 tool call id 或 tool result id、消息文本，以及消息没有文本时的消息 id；assistant 消息按内容匹配，因为流式返回给前端的消息 id 不是持久化的消息 id。增量输入保持不变。重发的输入没有带来新消息时，最后一条用户消息会以新的 id 再次交给 agent，由 agent 再回答一次。请只把它注册在跨请求保留会话的 agent 上。
+该中间件会找出 agent 会话中最新的、被输入重复的那条消息，只把它在输入中的对应消息之后的部分交给 agent。它按以下特征在输入中辨认会话消息：消息携带的 tool call id、消息文本，以及消息没有文本时的消息 id；assistant 消息按内容匹配，因为流式返回给前端的消息 id 不是持久化的消息 id。仅凭用户消息的文本不足以认定重复，因为用户可能把同样的话再写一遍：只有客户端同时发来相同的消息 id，或输入在它前面也重复了回复或 tool call，才算重复。没有重复会话内容的输入不会被裁剪。重发的 reasoning 消息会被丢弃。工具结果只在 agent 等待它时才会送达，且只送达它等待的那些。当输入带来了新的用户消息、而某个工具调用仍在等待结果时，中间件会为该调用补上一条已取消的结果，让 agent 继续处理新消息，而不是拒绝这次调用。等待用户审批的调用保持原样：agent 仍处于暂停状态，直到收到确认。重发的输入没有带来新消息、且 agent 未在等待工具结果时，最后一条用户消息会以新的 id 再次交给 agent，由 agent 再回答一次。尚未得到回答的问题不会再次交给 agent：agent 直接基于会话回答。请只把它注册在跨请求保留会话的 agent 上。
 
 > **`server-side-memory: true` 迁移提示** —— 此前只要 `AgentResolver.hasMemory()` 报告存在服务端记忆，重发的历史就会被裁剪。该裁剪逻辑已移除：它按固定位置裁剪，并非对每个客户端都成立；agent 现在每轮都会收到完整的历史。注册 `InputMessageDeduplicationMiddleware` 即可只把新消息交给 agent。
 
-> **前端工具** —— 未注册该中间件时，agent 等待工具结果期间，重发的更早轮次的结果会让本次运行以 `Invalid tool result IDs` 失败，之后每个带着它的请求都会同样失败。因此，会执行前端工具的前端需要只发送当前这一轮的消息，或者对接注册了该中间件的 agent——它会丢弃 agent 并不等待的工具结果。
+> **前端工具** —— 未注册该中间件时，重发的 tool call 或结果会再次进入会话。在 `HarnessAgent` 上这会让本次运行以 `Duplicate or missing tool call id` 失败；在 `ReActAgent` 上，agent 等待工具结果期间本次运行以 `Invalid tool result IDs` 失败，之后每个带着旧结果的请求都会同样失败。因此，会执行前端工具的前端需要只发送当前这一轮的消息，或者对接注册了该中间件的 agent——它只把 agent 正在等待的结果交给 agent。
+
+> **服务端工具调用** —— 服务端因工具调用而挂起的 run 仍需通过 `resume` 应答。中间件不能替代它：只有输入带来新的用户消息时，中间件才会取消等待中的调用。
 
 ## Frontend Tools 与合并模式
 
