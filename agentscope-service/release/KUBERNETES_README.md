@@ -26,8 +26,10 @@ helm upgrade --install service agentscope/agentscope-service \
 kubectl -n agentscope port-forward service/service-agentscope-gateway 18080:8080
 ```
 
-For an offline installation, replace `agentscope/agentscope-service` and
-`--version @SERVICE_VERSION@` with this bundle's `./agentscope-service-@SERVICE_VERSION@.tgz`.
+For offline installation, skip both `helm repo add` and `helm repo update`.
+In `helm upgrade --install`, replace `agentscope/agentscope-service` with
+`./agentscope-service-@SERVICE_VERSION@.tgz` from this bundle and omit the
+`--version @SERVICE_VERSION@` flag. Continue with the remaining flags and steps.
 Configure storage classes or existing claims in your values before production use.
 See the [production installation guide](https://java.agentscope.io/v2/en/service/kubernetes)
 for a complete values example and verification steps. If the registry requires authentication, create an image-pull Secret and
@@ -45,7 +47,9 @@ model credentials, HA, and zero-downtime database upgrades are not included.
 先准备外部 PostgreSQL，用应用数据库 owner 执行 `postgres-init.sql`；
 同时准备 Workspace 的 RWX 存储和 Artifact 的 RWO 存储。
 按上面的命令复制并填写私有 `service.env`，再创建 Secret，从公开 Helm 仓库安装指定版本。
-离线时，用本包的 Chart `.tgz` 替换仓库引用和版本参数；完整 values 示例与验证步骤见
+离线安装时，跳过 `helm repo add` 和 `helm repo update`。
+执行 `helm upgrade --install` 时改用本包的 `./agentscope-service-@SERVICE_VERSION@.tgz`，
+省略 `--version @SERVICE_VERSION@` 并保留其余参数和步骤。完整 values 示例与验证步骤见
 [生产安装指南](https://java.agentscope.io/v2/zh/service/kubernetes)。
 保留数据库密码和原 Vault 密钥，与数据库及文件备份一起保存。
 

@@ -26,8 +26,9 @@ Each component runs one replica with Recreate updates. The Chart runs standalone
 Prepare `production-values.yaml` with your storage classes or existing claims,
 public URL, Ingress and TLS. The [production installation guide](https://java.agentscope.io/v2/en/service/kubernetes)
 includes the versioned Secret/SQL downloads, values example and verification steps.
-For offline installation, use the Chart archive included in the Kubernetes Release
-bundle instead of the repository reference and version flag.
+For offline installation, skip both `helm repo add` and `helm repo update`.
+Run `helm upgrade --install` using the Chart archive from the Kubernetes Release bundle
+in place of `agentscope/agentscope-service`, with the remaining flags except `--version`.
 
 ## 中文
 
@@ -35,5 +36,7 @@ bundle instead of the repository reference and version flag.
 先准备 PostgreSQL 的 `cp`、`rt`、`dp` schema、配置 Secret，以及 Workspace 的 RWX 和
 Artifact 的 RWO 存储；在 `production-values.yaml` 配置实际 StorageClass、域名、Ingress 和 TLS。
 完整下载、配置和验证步骤见[生产安装指南](https://java.agentscope.io/v2/zh/service/kubernetes)。
-离线安装时，用 Kubernetes Release 包中的 Chart `.tgz` 替换仓库引用和版本参数。
+离线安装时，跳过 `helm repo add` 和 `helm repo update`。
+执行 `helm upgrade --install` 时，用 Kubernetes Release 包中的 Chart `.tgz` 替换
+`agentscope/agentscope-service`，省略 `--version`，保留其余参数。
 安装采用每组件单副本与 Recreate 更新，升级前备份数据库、数据卷和原密钥。
