@@ -399,4 +399,31 @@ class AgentSpawnToolResultStateTest {
                 tool.agentSpawn(context, null, "worker", "go", true, null, 1, null).block(),
                 ToolResultState.INTERRUPTED);
     }
+
+    @Test
+    void remoteTaskKeepsCompletionPolicyWhenSyncWaitExpires() {
+        AgentSpawnTool tool =
+                tool(
+                        SubagentDeclaration.builder()
+                                .name("worker")
+                                .description("worker")
+                                .url("http://unused.invalid")
+                                .build());
+        tool.setRemoteTransport(mock(RemoteSubagentTransport.class));
+        var completion = new CompletableFuture<String>();
+        var spec = ArgumentCaptor.forClass(TaskRunSpec.RemoteTaskRunSpec.class);
+        when(repository.putTask(
+                        eq(context), anyString(), eq("worker"), eq("parent"), spec.capture()))
+                .thenReturn(new BackgroundTask("remote", "worker", completion));
+
+        String result =
+                assertText(
+                        tool.agentSpawn(context, null, "worker", "go", true, null, 1, null, false)
+                                .block(Duration.ofSeconds(5)),
+                        ToolResultState.SUCCESS);
+        assertTrue(result.contains("status: timeout\ntask_id: "));
+        assertEquals(Boolean.FALSE, spec.getValue().wakeOnCompletion());
+        assertFalse(completion.isDone());
+        completion.complete("late result");
+    }
 }

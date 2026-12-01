@@ -20,6 +20,9 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.harness.agent.bus.WorkspaceMessageBus;
+import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.middleware.SubagentsMiddleware;
 import io.agentscope.harness.agent.subagent.protocol.RemoteAgentEvent;
 import io.agentscope.harness.agent.subagent.protocol.RemoteConfirmDecision;
 import io.agentscope.harness.agent.subagent.protocol.RemotePendingConfirm;
@@ -37,6 +40,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 /**
  * Remote polling + HITL awaiting_confirm toggle for {@link WorkspaceTaskRepository}, using a fake
@@ -170,6 +175,35 @@ class WorkspaceTaskRepositoryRemoteStreamingTest {
                 throw new AssertionError("Condition not met within 10 seconds");
             }
             Thread.sleep(50);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"inherit, false, 1", "true, false, 1", "false, false, 0", "true, true, 0"})
+    void resumedRemoteTaskHonorsPersistedCompletionPolicy(
+            String policy, boolean suppressed, int expectedWakeups) throws Exception {
+        RuntimeContext context = RuntimeContext.empty();
+        String session = "sess-resumed";
+        String taskId = "task-resumed";
+        var record = new TaskRecord(taskId, "worker", "test-agent", session, null);
+        record.setStatus(TaskStatus.RUNNING);
+        record.setTransportType("agent-protocol");
+        record.setRemoteBaseUrl("http://remote.test");
+        if (!policy.equals("inherit")) record.setWakeOnCompletion(Boolean.valueOf(policy));
+        if (suppressed) record.setCompletionCallbackSuppressed(true);
+        workspaceManager.writeTaskRecord(context, "test-agent", session, record);
+
+        FakeTransport transport = new FakeTransport(new AtomicInteger(), 0);
+        repo.setTransport(transport);
+        try (var bus = new WorkspaceMessageBus(new LocalFilesystem(tempDir, true, 10), "/bus")) {
+            SubagentsMiddleware.wireMessageBus(repo, bus, "test-agent");
+            BackgroundTask resumed = repo.getTask(context, session, taskId);
+            assertTrue(resumed.waitForCompletion(5000));
+            assertEquals("remote-ok", resumed.getResult());
+            assertFalse(transport.submitCalled);
+            assertEquals(expectedWakeups, bus.queueDrain("agentscope:wakeups", 10).block().size());
+            assertEquals(suppressed ? 0 : 1, bus.inboxDrain(session, 10).block().size());
+            assertEquals("remote-ok", repo.findPendingDeliveries(context, session).get(0).result());
         }
     }
 

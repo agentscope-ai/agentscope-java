@@ -125,6 +125,7 @@ public class SubagentsMiddleware implements HarnessRuntimeMiddleware {
 
             With timeout_seconds=0, work runs in the background. A sync timeout returns
             status: timeout_promoted and task_id: the task is already running. Do NOT retry it.
+            Set wake_on_completion=false to collect the result later without starting a new turn.
             Results may arrive as reminders in a later reasoning step. Continue independent work;
             use task_output(block=false) when the actual result is missing or truncated.
 
@@ -274,8 +275,8 @@ public class SubagentsMiddleware implements HarnessRuntimeMiddleware {
     /** Shares the completion callback between static and dynamic subagent routing. */
     public static void wireMessageBus(TaskRepository repository, MessageBus bus, String agentId) {
         if (bus == null) return;
-        repository.setCompletionCallback(
-                (rc, taskId, subAgentId, sessionId, result) -> {
+        TaskRepository.WakeupAwareTaskCompletionCallback callback =
+                (rc, taskId, subAgentId, sessionId, result, wakeOnCompletion) -> {
                     String userId = rc != null ? rc.getUserId() : null;
                     Map<String, Object> payload =
                             Map.of(
@@ -295,29 +296,35 @@ public class SubagentsMiddleware implements HarnessRuntimeMiddleware {
                                             + ") has completed.\n\nResult:\n\n"
                                             + (result != null ? result : "(no output)")
                                             + "</system-reminder>");
-                    bus.inboxPush(sessionId, payload)
-                            .onErrorResume(
-                                    error -> {
-                                        log.warn(
-                                                "Failed to signal task {} in the inbox",
-                                                taskId,
-                                                error);
-                                        return Mono.empty();
-                                    })
-                            .then(
-                                    bus.enqueueWakeup(
-                                            userId != null ? userId : "",
-                                            sessionId,
-                                            agentId != null ? agentId : ""))
-                            .subscribe(
-                                    unused -> {},
-                                    err ->
-                                            log.warn(
-                                                    "Failed to enqueue wakeup after task {}"
-                                                            + " completion: {}",
-                                                    taskId,
-                                                    err.getMessage()));
-                });
+                    Mono<Void> notification =
+                            bus.inboxPush(sessionId, payload)
+                                    .onErrorResume(
+                                            error -> {
+                                                log.warn(
+                                                        "Failed to signal task {} in the inbox",
+                                                        taskId,
+                                                        error);
+                                                return Mono.empty();
+                                            });
+                    if (!Boolean.FALSE.equals(wakeOnCompletion)) {
+                        notification =
+                                notification.then(
+                                        Mono.defer(
+                                                () ->
+                                                        bus.enqueueWakeup(
+                                                                userId != null ? userId : "",
+                                                                sessionId,
+                                                                agentId != null ? agentId : "")));
+                    }
+                    notification.subscribe(
+                            unused -> {},
+                            err ->
+                                    log.warn(
+                                            "Failed to enqueue wakeup after task {} completion",
+                                            taskId,
+                                            err));
+                };
+        repository.setCompletionCallback(callback);
     }
 
     /**

@@ -184,5 +184,39 @@ public interface TaskRepository {
                 String subAgentId,
                 String sessionId,
                 String result);
+
+        /** Receives the task's optional wakeup policy when the repository supports it. */
+        default void onCompleted(
+                RuntimeContext rc,
+                String taskId,
+                String subAgentId,
+                String sessionId,
+                String result,
+                Boolean wakeOnCompletion) {
+            onCompleted(rc, taskId, subAgentId, sessionId, result);
+        }
+    }
+
+    /** A callback whose inbox delivery and wakeup can be controlled independently. */
+    @FunctionalInterface
+    interface WakeupAwareTaskCompletionCallback extends TaskCompletionCallback {
+        @Override
+        default void onCompleted(
+                RuntimeContext rc,
+                String taskId,
+                String subAgentId,
+                String sessionId,
+                String result) {
+            onCompleted(rc, taskId, subAgentId, sessionId, result, null);
+        }
+
+        @Override
+        void onCompleted(
+                RuntimeContext rc,
+                String taskId,
+                String subAgentId,
+                String sessionId,
+                String result,
+                Boolean wakeOnCompletion);
     }
 }

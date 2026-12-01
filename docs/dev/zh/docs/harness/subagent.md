@@ -124,6 +124,14 @@ HarnessAgent.builder()
 - `timeout_seconds > 0`（默认 30，最大 600）—— **同步**调用，主 agent 在这一步 block 等待结果，结果作为工具结果返回。默认超时后会 **promote** 成后台任务（`status: timeout_promoted` + `task_id`），子 agent 继续跑。
 - `timeout_seconds = 0` —— **后台**调用，立即返回一个 `task_id`，子 agent 在后台跑。
 
+`agent_spawn` 和 `agent_send` 都支持按任务设置可选布尔参数 `wake_on_completion`。
+
+- 省略参数时沿用宿主的行为。没有该字段的旧任务记录也一样。
+- 设为 `true` 时，任务结束后可为处于空闲状态的父会话开启新一轮。宿主需要允许完成回调，并接入 `MessageBus` 和 `WakeupDispatcher`。父会话正在运行时继续当前轮。
+- 设为 `false` 时跳过唤醒。任务状态和结果仍可通过 `task_output` 查询，后续推理也仍可接收结果。
+
+本地任务同步超时后转入后台，或远程任务在同步等待超时后继续运行时，此设置同样生效。应用在运行上下文中设置的 `TaskRepository.SUPPRESS_COMPLETION_CALLBACK` 优先级更高，会抑制入箱提示和唤醒，已保存的结果仍可读取。
+
 本地子代理返回 `GenerateReason.MAX_ITERATIONS` 时，结果标注 `status: max_iterations`，明确说明已有内容只是部分结果，保留全部文本和文档引用。这同时适用于同步回复、后台结果以及超时转后台的结果。工具结果仍为成功，后台任务生命周期仍为 `COMPLETED`，表示执行已返回，不代表请求的工作全部完成。其他回复和继承的轮数预算不变。远程任务若协议未提供生成原因，不从回复文本猜测终止原因。
 
 **通过 `RuntimeContext` 强制同步。** 应用侧可在当前调用的 `RuntimeContext` 里放入 `AgentSpawnTool.CTX_FORCE_SYNC = true`，覆盖 LLM 的异步选择；可选再放 `CTX_FORCE_SYNC_TIMEOUT_SECONDS` 指定硬超时（秒）：

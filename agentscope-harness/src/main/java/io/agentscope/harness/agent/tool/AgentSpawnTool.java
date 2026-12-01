@@ -460,7 +460,12 @@ public class AgentSpawnTool implements AutoCloseable {
                                     response. Requires a gateway bridge to be configured.\
                                     """,
                             required = false)
-                    Boolean exposeToUser) {
+                    Boolean exposeToUser,
+            @ToolParam(
+                            name = "wake_on_completion",
+                            description = COMPLETION_WAKEUP_DESCRIPTION,
+                            required = false)
+                    Boolean wakeOnCompletion) {
 
         if (parentState == null && runtimeContext != null) {
             parentState = runtimeContext.getAgentState();
@@ -534,6 +539,7 @@ public class AgentSpawnTool implements AutoCloseable {
                             currentUserId,
                             task,
                             timeoutSeconds,
+                            wakeOnCompletion,
                             declOpt);
                 }
             } else {
@@ -571,6 +577,7 @@ public class AgentSpawnTool implements AutoCloseable {
                                 currentUserId,
                                 task,
                                 timeoutSeconds,
+                                wakeOnCompletion,
                                 declOpt);
                     }
                 }
@@ -665,6 +672,7 @@ public class AgentSpawnTool implements AutoCloseable {
                             currentUserId,
                             task,
                             timeoutSeconds,
+                            wakeOnCompletion,
                             declOpt);
                 }
 
@@ -709,6 +717,7 @@ public class AgentSpawnTool implements AutoCloseable {
                                 spawnInfo,
                                 task,
                                 timeoutSeconds,
+                                wakeOnCompletion,
                                 declOpt);
                 return withSubagentExposedEvent(
                         execution, subagentId, agentId, sessionId, canonLabel);
@@ -738,6 +747,28 @@ public class AgentSpawnTool implements AutoCloseable {
                 exposeToUser);
     }
 
+    /** Spawns a subagent using the host's default completion wakeup behavior. */
+    public Mono<ToolResultBlock> agentSpawn(
+            RuntimeContext runtimeContext,
+            AgentState parentState,
+            String agentId,
+            String task,
+            boolean reusable,
+            String label,
+            Integer timeoutSeconds,
+            Boolean exposeToUser) {
+        return agentSpawn(
+                runtimeContext,
+                parentState,
+                agentId,
+                task,
+                reusable,
+                label,
+                timeoutSeconds,
+                exposeToUser,
+                null);
+    }
+
     private Mono<ToolResultBlock> reuseManagedAgent(
             ManagedAgent managed,
             RuntimeContext runtimeContext,
@@ -745,6 +776,7 @@ public class AgentSpawnTool implements AutoCloseable {
             String currentUserId,
             String task,
             Integer timeoutSeconds,
+            Boolean wakeOnCompletion,
             Optional<SubagentDeclaration> declOpt) {
         if (!isAccessible(managed, runtimeContext, parentState)) {
             return Mono.just(ToolResultBlock.error("Unknown agent_key."));
@@ -776,8 +808,20 @@ public class AgentSpawnTool implements AutoCloseable {
             return Mono.just(ToolResultBlock.success(spawnInfo + "\nstatus: accepted (reused)"));
         }
         return execManagedTask(
-                managed, runtimeContext, parentState, spawnInfo, task, timeoutSeconds, declOpt);
+                managed,
+                runtimeContext,
+                parentState,
+                spawnInfo,
+                task,
+                timeoutSeconds,
+                wakeOnCompletion,
+                declOpt);
     }
+
+    private static final String COMPLETION_WAKEUP_DESCRIPTION =
+            "Request an idle parent turn when background work finishes, including after a sync"
+                    + " timeout. Set false to collect the result later. Omit to inherit the host's"
+                    + " behavior. Host restrictions apply.";
 
     @Tool(
             name = "agent_send",
@@ -817,7 +861,12 @@ public class AgentSpawnTool implements AutoCloseable {
                                     task_id. Default: 30. Max: 600.\
                                     """,
                             required = false)
-                    Integer timeoutSeconds) {
+                    Integer timeoutSeconds,
+            @ToolParam(
+                            name = "wake_on_completion",
+                            description = COMPLETION_WAKEUP_DESCRIPTION,
+                            required = false)
+                    Boolean wakeOnCompletion) {
 
         boolean hasKey = agentKey != null && !agentKey.isBlank();
         boolean hasLabel = label != null && !label.isBlank();
@@ -889,7 +938,20 @@ public class AgentSpawnTool implements AutoCloseable {
                 "agent_key: " + key,
                 message,
                 timeoutSeconds,
+                wakeOnCompletion,
                 declOpt);
+    }
+
+    /** Sends a follow-up using the host's default completion wakeup behavior. */
+    public Mono<ToolResultBlock> agentSend(
+            RuntimeContext runtimeContext,
+            AgentState parentState,
+            String agentKey,
+            String label,
+            String message,
+            Integer timeoutSeconds) {
+        return agentSend(
+                runtimeContext, parentState, agentKey, label, message, timeoutSeconds, null);
     }
 
     @Tool(
@@ -1465,6 +1527,7 @@ public class AgentSpawnTool implements AutoCloseable {
             String header,
             long timeoutMs,
             boolean forceSync,
+            Boolean wakeOnCompletion,
             Lease lease) {
 
         return Mono.deferContextual(
@@ -1547,6 +1610,7 @@ public class AgentSpawnTool implements AutoCloseable {
                                                         spawned.agentId(),
                                                         sink,
                                                         forceSync,
+                                                        wakeOnCompletion,
                                                         innerSub);
                                             } else {
                                                 sink.success(
@@ -1621,6 +1685,7 @@ public class AgentSpawnTool implements AutoCloseable {
             String agentId,
             reactor.core.publisher.MonoSink<ToolResultBlock> sink,
             boolean forceSync,
+            Boolean wakeOnCompletion,
             Disposable innerSub) {
 
         Throwable cause = err instanceof CompletionException ? err.getCause() : err;
@@ -1652,7 +1717,7 @@ public class AgentSpawnTool implements AutoCloseable {
                     taskId,
                     agentId,
                     parentSessionId,
-                    new TaskRunSpec.AdoptedTaskRunSpec(textFuture));
+                    new TaskRunSpec.AdoptedTaskRunSpec(textFuture, wakeOnCompletion));
             log.info(
                     "agent_spawn sync timeout after {}ms, promoted to async: agentId={}, taskId={}",
                     timeoutMs,
@@ -1973,6 +2038,7 @@ public class AgentSpawnTool implements AutoCloseable {
             String input,
             long timeoutMs,
             boolean forceSync,
+            Boolean wakeOnCompletion,
             Lease lease) {
         return Mono.deferContextual(
                 ctxView -> {
@@ -1990,6 +2056,7 @@ public class AgentSpawnTool implements AutoCloseable {
                                                     timeoutMs,
                                                     emitterOpt.orElse(null),
                                                     forceSync,
+                                                    wakeOnCompletion,
                                                     lease))
                             .doOnError(ignored -> lease.close())
                             .doFinally(
@@ -2021,13 +2088,19 @@ public class AgentSpawnTool implements AutoCloseable {
             long timeoutMs,
             AgentEventEmitter emitter,
             boolean forceSync,
+            Boolean wakeOnCompletion,
             Lease lease) {
         String taskId = "task_" + UUID.randomUUID();
         RemoteSubmitContext submitContext =
                 buildRemoteSubmitContext(runtimeContext, parentState, decl);
         TaskRunSpec spec =
                 new TaskRunSpec.RemoteTaskRunSpec(
-                        decl.getUrl(), decl.getHeaders(), agentId, input, submitContext);
+                        decl.getUrl(),
+                        decl.getHeaders(),
+                        agentId,
+                        input,
+                        submitContext,
+                        wakeOnCompletion);
         BackgroundTask bgTask;
         try {
             bgTask = taskRepository.putTask(runtimeContext, taskId, agentId, parentSessionId, spec);
@@ -2312,6 +2385,7 @@ public class AgentSpawnTool implements AutoCloseable {
             String header,
             String task,
             Integer timeoutSeconds,
+            Boolean wakeOnCompletion,
             Optional<SubagentDeclaration> declOpt) {
         return Mono.defer(
                 () -> {
@@ -2361,7 +2435,8 @@ public class AgentSpawnTool implements AutoCloseable {
                                                 spawned.agentId(),
                                                 capturedTask,
                                                 buildRemoteSubmitContext(
-                                                        runtimeContext, parentState, d));
+                                                        runtimeContext, parentState, d),
+                                                wakeOnCompletion);
                             } else {
                                 spec =
                                         new TaskRunSpec.LocalTaskRunSpec(
@@ -2379,7 +2454,8 @@ public class AgentSpawnTool implements AutoCloseable {
                                                     } finally {
                                                         lease.close();
                                                     }
-                                                });
+                                                },
+                                                wakeOnCompletion);
                             }
                             try {
                                 BackgroundTask bgTask =
@@ -2420,6 +2496,7 @@ public class AgentSpawnTool implements AutoCloseable {
                                     task.trim(),
                                     timeoutMs,
                                     forceSync,
+                                    wakeOnCompletion,
                                     lease);
                         }
 
@@ -2430,6 +2507,7 @@ public class AgentSpawnTool implements AutoCloseable {
                                 header,
                                 timeoutMs,
                                 forceSync,
+                                wakeOnCompletion,
                                 lease);
                     } catch (RuntimeException e) {
                         lease.close();
