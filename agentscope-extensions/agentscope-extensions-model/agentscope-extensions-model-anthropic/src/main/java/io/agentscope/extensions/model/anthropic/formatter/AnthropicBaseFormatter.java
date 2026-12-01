@@ -17,6 +17,7 @@ package io.agentscope.extensions.model.anthropic.formatter;
 
 import com.anthropic.models.messages.CacheControlEphemeral;
 import com.anthropic.models.messages.ContentBlockParam;
+import com.anthropic.models.messages.MessageContentParam;
 import com.anthropic.models.messages.MessageCreateParams;
 import com.anthropic.models.messages.MessageParam;
 import com.anthropic.models.messages.TextBlockParam;
@@ -63,11 +64,9 @@ public abstract class AnthropicBaseFormatter
             MessageCreateParams.Builder paramsBuilder,
             GenerateOptions options,
             GenerateOptions defaultOptions) {
-        // Save effective options for applyTools, including model-level defaults.
-        currentOptions.set(GenerateOptions.mergeOptions(options, defaultOptions));
-
-        // Apply other options
         AnthropicToolsHelper.applyOptions(paramsBuilder, options, defaultOptions);
+        // Save effective options for applyTools only after request option validation succeeds.
+        currentOptions.set(GenerateOptions.mergeOptions(options, defaultOptions));
     }
 
     /**
@@ -207,7 +206,10 @@ public abstract class AnthropicBaseFormatter
      */
     private static MessageParam markLastCacheableBlock(
             MessageParam message, CacheControlEphemeral cacheControl) {
-        MessageParam.Content content = message.content();
+        if (!message.isUser() && !message.isAssistant() && !message.isSystem()) {
+            return message;
+        }
+        MessageContentParam content = message.content();
 
         if (content.isString()) {
             TextBlockParam text =
@@ -215,28 +217,38 @@ public abstract class AnthropicBaseFormatter
                             .text(content.asString())
                             .cacheControl(cacheControl)
                             .build();
-            return message.toBuilder()
-                    .content(
-                            MessageParam.Content.ofBlockParams(
-                                    List.of(ContentBlockParam.ofText(text))))
-                    .build();
+            return withContentBlocks(message, List.of(ContentBlockParam.ofText(text)));
         }
 
-        if (content.isBlockParams()) {
-            List<ContentBlockParam> blocks = new ArrayList<>(content.asBlockParams());
+        if (content.isContentBlockParams()) {
+            List<ContentBlockParam> blocks = new ArrayList<>(content.asContentBlockParams());
             for (int i = blocks.size() - 1; i >= 0; i--) {
                 ContentBlockParam marked = withCacheControl(blocks.get(i), cacheControl);
                 if (marked == null) {
                     continue;
                 }
                 blocks.set(i, marked);
-                return message.toBuilder()
-                        .content(MessageParam.Content.ofBlockParams(blocks))
-                        .build();
+                return withContentBlocks(message, blocks);
             }
         }
 
         return message;
+    }
+
+    private static MessageParam withContentBlocks(
+            MessageParam message, List<ContentBlockParam> blocks) {
+        if (message.isUser()) {
+            return MessageParam.ofUser(
+                    message.asUser().toBuilder().contentOfContentBlockParams(blocks).build());
+        }
+        if (message.isAssistant()) {
+            return MessageParam.ofAssistant(
+                    message.asAssistant().toBuilder().contentOfContentBlockParams(blocks).build());
+        }
+        return MessageParam.ofSystem(
+                message.asSystem().toBuilder()
+                        .contentOfBlocks(blocks.stream().map(ContentBlockParam::asText).toList())
+                        .build());
     }
 
     /**
@@ -248,6 +260,10 @@ public abstract class AnthropicBaseFormatter
         if (block.isText()) {
             return ContentBlockParam.ofText(
                     block.asText().toBuilder().cacheControl(cacheControl).build());
+        }
+        if (block.isDocument()) {
+            return ContentBlockParam.ofDocument(
+                    block.asDocument().toBuilder().cacheControl(cacheControl).build());
         }
         if (block.isImage()) {
             return ContentBlockParam.ofImage(

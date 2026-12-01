@@ -51,7 +51,8 @@ final class ActiveRequestContext {
     private volatile AgentState boundState;
 
     /** IDs of the input messages accepted by this request, in caller order. */
-    private volatile List<String> inputMessageIds;
+    // A timeout can precede input binding. Only older checkpoints use null.
+    private volatile List<String> inputMessageIds = List.of();
 
     ActiveRequestContext(String requestId, ShutdownStateSaver saver, RunControl control) {
         this.requestId = requestId;
