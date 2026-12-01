@@ -42,6 +42,20 @@ Flux<ChatCompletionsChunk> stream = adapter.stream(agent, request);
 - 工具调用 → `delta.tool_calls[]`
 - 流结束 → 带 `finish_reason` 的 chunk
 
+## 消息内容
+
+`messages[].content` 支持 OpenAI 协议的两种写法：字符串，或 content part 数组。数组里的每个 part 按顺序转成一个 AgentScope 内容块：
+
+| content part | 转换结果 |
+| --- | --- |
+| `{"type": "text", "text": "..."}` | `TextBlock` |
+| `{"type": "image_url", "image_url": {"url": "https://..."}}` | 带 `URLSource` 的 `ImageBlock` |
+| `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}` | 带 `Base64Source` 的 `ImageBlock` |
+
+其他类型的 part（如 `input_audio`、`file`）和其他形式的图片地址（如本地路径、`file://` 地址）会在反序列化时失败，starter 对这类请求返回 HTTP 400。拒绝本地路径是为了不让客户端借此读取服务器上的文件。
+
+远程图片地址会原样交给 Agent 使用的模型。部分模型集成（如 Gemini、Ollama）会由服务器自己去下载这些图片；如果不受信任的客户端也能访问这个端点，请限制服务器的出站网络访问。
+
 ## 在 Spring Boot 里暴露 SSE
 
 最简单的方式是引入 starter（推荐），它会自动注册控制器。也可以自己写：

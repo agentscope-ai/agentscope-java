@@ -42,6 +42,20 @@ The adapter converts AgentScope's `Event` stream (including `REASONING` and `TOO
 - Tool calls → `delta.tool_calls[]`
 - Stream end → a chunk with `finish_reason`
 
+## Message content
+
+`messages[].content` accepts both forms of the OpenAI API: a string, or an array of content parts. Each part becomes one AgentScope content block, in order:
+
+| Content part | Converted to |
+| --- | --- |
+| `{"type": "text", "text": "..."}` | `TextBlock` |
+| `{"type": "image_url", "image_url": {"url": "https://..."}}` | `ImageBlock` with a `URLSource` |
+| `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}` | `ImageBlock` with a `Base64Source` |
+
+Any other part type (such as `input_audio` or `file`) and any other image URL (such as a local path or a `file://` URL) fails deserialization, which the starter returns as HTTP 400. Local paths are rejected so that a client cannot make the server read its own files.
+
+Remote image URLs are passed to the agent's model unchanged. Some model integrations, such as Gemini and Ollama, download them from your server, so restrict the server's outbound network access when untrusted clients can reach the endpoint.
+
 ## Expose as SSE in Spring Boot
 
 Easiest is the starter — it registers the controller. To do it manually:
