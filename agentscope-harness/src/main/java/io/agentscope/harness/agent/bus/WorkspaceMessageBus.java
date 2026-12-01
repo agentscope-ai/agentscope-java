@@ -22,9 +22,13 @@ import io.agentscope.harness.agent.filesystem.model.FileInfo;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
@@ -90,6 +94,113 @@ public class WorkspaceMessageBus implements MessageBus {
      */
     public WorkspaceMessageBus(AbstractFilesystem filesystem, String busRoot) {
         this(filesystem, busRoot, DEFAULT_POLL_INTERVAL);
+    }
+
+    @Override
+    public Mono<Void> backgroundCompletion(
+            String userId,
+            String sessionId,
+            String agentId,
+            String executionId,
+            Map<String, Object> payload,
+            boolean wake) {
+        return Mono.<Void>fromRunnable(
+                        () -> {
+                            String dir = completionDir(sessionId);
+                            String path = dir + "/" + digest(executionId);
+                            if (fs.exists(RC, path + ".ack")) return;
+                            ensureDir(dir);
+                            var result =
+                                    new BackgroundCompletion(
+                                            userId, sessionId, agentId, executionId, payload, wake);
+                            var write =
+                                    fs.write(
+                                            RC,
+                                            path + ".json",
+                                            JsonUtils.getJsonCodec().toJson(result));
+                            if (!write.isSuccess()
+                                    && !fs.exists(RC, path + ".json")
+                                    && !fs.exists(RC, path + ".ack")) {
+                                throw new IllegalStateException(
+                                        "Failed to persist completion " + executionId);
+                            }
+                        })
+                .then(
+                        Mono.defer(
+                                () ->
+                                        wake
+                                                ? publish("agentscope:wakeup_signal", Map.of())
+                                                : Mono.empty()));
+    }
+
+    @Override
+    public Mono<List<BackgroundCompletion>> backgroundCompletions(String sessionId, int max) {
+        return Mono.fromCallable(() -> readCompletions(completionDir(sessionId), false, max));
+    }
+
+    @Override
+    public Mono<List<BackgroundCompletion>> backgroundWakeups() {
+        return Mono.fromCallable(
+                () -> {
+                    String dir = busRoot + "/background";
+                    if (!fs.exists(RC, dir)) return List.of();
+                    var listing = fs.ls(RC, dir);
+                    if (!listing.isSuccess() || listing.entries() == null) return List.of();
+                    return listing.entries().stream()
+                            .filter(FileInfo::isDirectory)
+                            .flatMap(entry -> readCompletions(entry.path(), true, 1).stream())
+                            .toList();
+                });
+    }
+
+    @Override
+    public Mono<Boolean> hasBackgroundWakeup(String sessionId) {
+        return Mono.fromCallable(
+                () -> !readCompletions(completionDir(sessionId), true, 1).isEmpty());
+    }
+
+    @Override
+    public Mono<Void> acknowledgeBackgroundCompletion(String sessionId, String executionId) {
+        return Mono.fromRunnable(
+                () -> {
+                    String path = completionDir(sessionId) + "/" + digest(executionId);
+                    var write = fs.write(RC, path + ".ack", "");
+                    if (!write.isSuccess() && !fs.exists(RC, path + ".ack"))
+                        throw new IllegalStateException(
+                                "Failed to acknowledge completion " + executionId);
+                    fs.delete(RC, path + ".json");
+                });
+    }
+
+    private List<BackgroundCompletion> readCompletions(
+            String directory, boolean wakeOnly, int max) {
+        List<BackgroundCompletion> results = new ArrayList<>();
+        for (FileInfo file : listSorted(directory)) {
+            String path = file.path();
+            if (fs.exists(RC, path.substring(0, path.length() - ".json".length()) + ".ack"))
+                continue;
+            String content = readFileContent(path);
+            if (content == null) continue;
+            var result = JsonUtils.getJsonCodec().fromJson(content, BackgroundCompletion.class);
+            if (!wakeOnly || result.wake()) results.add(result);
+            if (results.size() >= max) break;
+        }
+        return results;
+    }
+
+    private String completionDir(String sessionId) {
+        return busRoot + "/background/" + digest(sessionId);
+    }
+
+    private static String digest(String value) {
+        try {
+            return HexFormat.of()
+                    .formatHex(
+                            MessageDigest.getInstance("SHA-256")
+                                    .digest(value.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException error) {
+            throw new IllegalStateException(error);
+        }
     }
 
     /**

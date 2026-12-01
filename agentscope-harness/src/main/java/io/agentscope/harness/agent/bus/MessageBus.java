@@ -44,6 +44,57 @@ import reactor.core.publisher.Mono;
  */
 public interface MessageBus extends AutoCloseable {
 
+    /** A terminal result addressed to the owning session. */
+    record BackgroundCompletion(
+            String userId,
+            String sessionId,
+            String agentId,
+            String executionId,
+            Map<String, Object> payload,
+            boolean wake) {}
+
+    /**
+     * Publishes a terminal result. Implementations with a persistent completion inbox override
+     * this and the corresponding list and acknowledgement methods.
+     */
+    default Mono<Void> backgroundCompletion(
+            String userId,
+            String sessionId,
+            String agentId,
+            String executionId,
+            Map<String, Object> payload,
+            boolean wake) {
+        return inboxPush(sessionId, payload)
+                .then(
+                        wake
+                                ? Mono.defer(() -> enqueueWakeup(userId, sessionId, agentId))
+                                : Mono.empty());
+    }
+
+    /** Returns unacknowledged results for a reasoning boundary. */
+    default Mono<List<BackgroundCompletion>> backgroundCompletions(String sessionId, int max) {
+        return Mono.just(List.of());
+    }
+
+    /** Returns wake candidates without consuming them. */
+    default Mono<List<BackgroundCompletion>> backgroundWakeups() {
+        return Mono.just(List.of());
+    }
+
+    /** Indicates whether a wakeup candidate is still pending for a session. */
+    default Mono<Boolean> hasBackgroundWakeup(String sessionId) {
+        return backgroundWakeups()
+                .map(
+                        results ->
+                                results.stream()
+                                        .anyMatch(result -> sessionId.equals(result.sessionId())));
+    }
+
+    /** Acknowledges a result after its notification has been persisted in conversation history. */
+    default Mono<Void> acknowledgeBackgroundCompletion(String sessionId, String executionId) {
+        return Mono.empty();
+    }
+
     // ---- Mode A: drain queue (at-most-once delivery) ----
 
     /**
