@@ -60,9 +60,9 @@ public class TaskReminderMiddleware implements MiddlewareBase {
             You have a `todo_write` tool that maintains a structured task list for this session.
             Use it for multi-step work: capture the plan as todos, keep exactly one task
             `in_progress`, and update the whole list as you make progress. Your current list (if
-            any) is available as the latest complete tool receipt or a `<TASK_STATE>` projection.
-            Use the latest state, not older statuses. These are agent-maintained progress records,
-            not independent evidence of successful verification.
+            any) is available from your latest `todo_write` call and receipt or a `<TASK_STATE>`
+            projection. Use the latest state, not older statuses. These are agent-maintained progress
+            records, not independent evidence of successful verification.
             Never infer task acceptance from all todos being completed.\
             """;
 

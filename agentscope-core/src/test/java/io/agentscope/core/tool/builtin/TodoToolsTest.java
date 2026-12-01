@@ -18,12 +18,17 @@ package io.agentscope.core.tool.builtin;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.spy;
 
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.Task;
+import io.agentscope.core.state.TaskContextState;
 import io.agentscope.core.state.TaskRequirement;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.tool.builtin.TodoTools.TodoItem;
@@ -86,12 +91,52 @@ class TodoToolsTest {
         AgentState state = AgentState.builder().build();
         ToolResultBlock result = tool.write(List.of(new TodoItem("Task", "pending", null)), state);
         String text = assertText(result, ToolResultState.SUCCESS);
+        assertEquals("Todo list updated (revision 1; 1 open).", text);
         assertEquals("tasksContext", result.getMetadata().get("context.state_key"));
         assertEquals(
                 state.getTasksContext().getRevision(),
                 result.getMetadata().get("context.state_revision"));
-        assertEquals("full", result.getMetadata().get("context.representation"));
-        assertEquals(text, tool.todoWrite(List.of(new TodoItem("Task", "pending", null)), state));
+        assertEquals("receipt", result.getMetadata().get("context.representation"));
+        String legacy = tool.todoWrite(List.of(new TodoItem("Task", "pending", null)), state);
+        assertEquals(TodoTools.render(state.getTasksContext().getTasks()), legacy);
+        assertTrue(legacy.contains("- [ ] Task"));
+    }
+
+    @Test
+    void receiptKeepsItsCommittedRevisionWhenStateAdvances() {
+        var state = stateWithInterleavedTaskReplacement();
+        var result = tool.write(List.of(new TodoItem("Original task", "pending", null)), state);
+
+        assertEquals(2, state.getTasksContext().getRevision());
+        assertEquals(1L, result.getMetadata().get("context.state_revision"));
+        assertEquals(
+                "Todo list updated (revision 1; 1 open).",
+                assertText(result, ToolResultState.SUCCESS));
+    }
+
+    @Test
+    void legacyChecklistRendersItsOwnUpdateWhenStateAdvances() {
+        var state = stateWithInterleavedTaskReplacement();
+        var checklist =
+                tool.todoWrite(List.of(new TodoItem("Original task", "pending", null)), state);
+
+        assertEquals("External task", state.getTasksContext().getTasks().get(0).getSubject());
+        assertEquals("1 open todo(s):\n- [ ] Original task", checklist);
+    }
+
+    private static AgentState stateWithInterleavedTaskReplacement() {
+        var context = spy(new TaskContextState());
+        var replacement =
+                Task.builder().subject("External task").description("External task").build();
+        doAnswer(
+                        invocation -> {
+                            invocation.callRealMethod();
+                            context.replaceTasks(List.of(replacement), 1);
+                            return null;
+                        })
+                .when(context)
+                .replaceTasks(anyList(), eq(0L));
+        return AgentState.builder().tasksContext(context).build();
     }
 
     @Test
@@ -124,7 +169,10 @@ class TodoToolsTest {
                                                 "[ERROR] investigate log entry", "pending", null)),
                                 state),
                         ToolResultState.SUCCESS);
-        assertTrue(text.contains("[ERROR] investigate log entry"));
+        assertEquals("Todo list updated (revision 1; 1 open).", text);
+        assertTrue(
+                TodoTools.render(state.getTasksContext().getTasks())
+                        .contains("[ERROR] investigate log entry"));
     }
 
     @Test
@@ -145,7 +193,8 @@ class TodoToolsTest {
         assertEquals(Task.State.IN_PROGRESS, tasks.get(0).getState());
         assertEquals("Investigate bug", tasks.get(0).getSubject());
         assertEquals("high", tasks.get(0).getMetadata().get("priority"));
-        assertTrue(out.contains("Investigate bug"));
+        assertEquals("Todo list updated (revision 1; 3 open).", out);
+        assertTrue(TodoTools.render(tasks).contains("Investigate bug"));
     }
 
     @Test
@@ -209,7 +258,28 @@ class TodoToolsTest {
         tool.write(List.of(new TodoItem("A", "pending", null)), state);
         String out = assertText(tool.write(List.of(), state), ToolResultState.SUCCESS);
         assertTrue(state.getTasksContext().getTasks().isEmpty());
-        assertTrue(out.toLowerCase().contains("cleared"));
+        assertEquals("Todo list cleared (revision 2).", out);
+    }
+
+    @Test
+    void missingTaskListDoesNotMatchTodoArguments() {
+        assertFalse(TodoTools.matchesTasks(List.of(), null));
+    }
+
+    @Test
+    void receiptCountsOnlyNonCompletedTasks() {
+        AgentState state = AgentState.builder().build();
+        tool.write(
+                List.of(
+                        new TodoItem("Done", "completed", null),
+                        new TodoItem("Active", "in_progress", null),
+                        new TodoItem("Next", "pending", null)),
+                state);
+        assertEquals(
+                "Todo list updated (revision 1; 2 open).",
+                TodoTools.receipt(
+                        state.getTasksContext().getRevision(), state.getTasksContext().getTasks()));
+        assertEquals("Todo list cleared (revision 4).", TodoTools.receipt(4, List.of()));
     }
 
     @Test
