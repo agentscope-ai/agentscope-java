@@ -151,6 +151,7 @@ import java.util.stream.StreamSupport;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -2950,6 +2951,149 @@ class AgentScopeAdapterTest {
             assertEquals(1, admissions.get());
             assertEquals(1, childModel.inputs.size());
             assertEquals(4, calls.get());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "true, true, true",
+        "true, false, false",
+        "false, true, false",
+        "cancel, true, true",
+        "omit, true, false",
+        "legacy, false, false"
+    })
+    void detachedJobCompletionPolicyReachesTheParentModel(
+            String policy, boolean hostAllowsWakeup, boolean shouldWake) {
+        var calls = new AtomicInteger();
+        var jobId = new AtomicReference<String>();
+        var delivered = new AtomicReference<List<Msg>>();
+        var model =
+                new Model() {
+                    @Override
+                    public String getModelName() {
+                        return "detached-completion";
+                    }
+
+                    @Override
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        int call = calls.getAndIncrement();
+                        if (call == 0) {
+                            Object field =
+                                    policy.equals("legacy")
+                                            ? "application-defined"
+                                            : policy.equals("cancel")
+                                                    || Boolean.parseBoolean(policy);
+                            return jobCall(
+                                    "start",
+                                    DelegatedJobExecutor.START,
+                                    policy.equals("omit")
+                                            ? Map.of("prompt", "child task")
+                                            : Map.of(
+                                                    "prompt",
+                                                    "child task",
+                                                    "wake_on_completion",
+                                                    field));
+                        }
+                        if (call == 1)
+                            jobId.set(jobResult(messages, "start").required("jobId").asText());
+                        else delivered.set(messages);
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .content(
+                                                List.of(
+                                                        TextBlock.builder()
+                                                                .text("parent reply")
+                                                                .build()))
+                                        .build());
+                    }
+                };
+        var parent =
+                AgentScopeAdapter.forReAct(
+                        binding -> {
+                            var toolkit = new Toolkit();
+                            toolkit.registerSchema(
+                                    ToolSchema.builder()
+                                            .name(DelegatedJobExecutor.START)
+                                            .description("dispatch child")
+                                            .parameters(Map.of("type", "object"))
+                                            .build());
+                            return ReActAgent.builder()
+                                    .name("job-parent")
+                                    .model(model)
+                                    .toolkit(toolkit)
+                                    .permissionContext(
+                                            PermissionContextState.builder()
+                                                    .mode(PermissionMode.BYPASS)
+                                                    .build());
+                        },
+                        Map.of(DelegatedJobExecutor.START, "jobs"));
+        var child = adapter(new ScriptedModel(false), PermissionMode.BYPASS, Map.of());
+        var thread = new ThreadKey(key, "main");
+        try (var backend = LocalBackend.open(directory.resolve("job-completion-policy"))) {
+            java.util.function.Function<ExecutionRequest, DelegationTarget> target =
+                    request ->
+                            new DelegationTarget(
+                                    new ThreadSpec(
+                                            DelegationExecutor.childThread(request),
+                                            new ThreadBinding(
+                                                    "child",
+                                                    "v1",
+                                                    AgentScopeCheckpointCodec.STATE_VERSION)),
+                                    request.call().arguments().path("prompt"));
+            var jobs =
+                    policy.equals("legacy")
+                            ? new DelegatedJobExecutor(backend, target)
+                            : new DelegatedJobExecutor(backend, target, hostAllowsWakeup);
+            try (var runtime =
+                    DurableRuntime.builder()
+                            .backend(backend)
+                            .harness("parent", "v1", parent)
+                            .harness("child", "v1", child)
+                            .executor("jobs", jobs)
+                            .releaseDelay(Duration.ZERO)
+                            .build()) {
+                var session = runtime.createSession(key, "parent");
+                var source = session.submit("start", "start work");
+                for (int index = 0; index < 6 && !source.status().status().terminal(); index++) {
+                    runtime.tick(thread);
+                    assertNull(runtime.lastFailure(thread));
+                }
+                assertEquals(TurnStatus.SUCCEEDED, source.status().status());
+                var job = backend.job(thread, jobId.get());
+                assertEquals(TurnStatus.QUEUED, job.status());
+                runtime.tick(job.child().thread());
+                assertNull(runtime.lastFailure(job.child().thread()));
+                assertEquals(TurnStatus.SUCCEEDED, backend.job(thread, jobId.get()).status());
+                assertEquals(shouldWake, backend.pendingDispatch(thread).isPresent());
+                boolean cancelWakeup = policy.equals("cancel");
+                if (cancelWakeup) {
+                    String wakeup = backend.pendingDispatch(thread).orElseThrow().turnId();
+                    backend.cancel(thread, wakeup, "cancel-automatic-turn");
+                    assertEquals(TurnStatus.CANCELLED, session.getTurn(wakeup).status().status());
+                    assertTrue(backend.pendingDispatch(thread).isEmpty());
+                }
+                String nextTurn =
+                        shouldWake && !cancelWakeup
+                                ? backend.pendingDispatch(thread).orElseThrow().turnId()
+                                : session.submit("manual", "continue").turnId();
+                runtime.tick(thread);
+                assertNull(runtime.lastFailure(thread));
+                assertEquals(TurnStatus.SUCCEEDED, session.getTurn(nextTurn).status().status());
+                assertEquals(3, calls.get());
+                var notices =
+                        delivered.get().stream()
+                                .filter(message -> message.getId().startsWith("background:"))
+                                .toList();
+                boolean explicit = !policy.equals("legacy") && !policy.equals("omit");
+                assertEquals(explicit ? 1 : 0, notices.size());
+                if (explicit) {
+                    assertTrue(notices.get(0).getTextContent().contains("done"));
+                    assertEquals(true, notices.get(0).getMetadata().get(Msg.METADATA_SYNTHETIC));
+                }
+                assertTrue(backend.pendingDispatch(thread).isEmpty());
+            }
         }
     }
 

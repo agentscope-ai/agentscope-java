@@ -35,6 +35,7 @@ import io.agentscope.harness.agent.subagent.task.TaskRepository;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -43,6 +44,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
+import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.Disposable;
@@ -66,6 +68,8 @@ import reactor.core.scheduler.Schedulers;
  * real result available to the LLM.
  */
 public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
+    private static final Pattern SUBAGENT_RECEIPT =
+            Pattern.compile("(?m)^status: (?:accepted|timeout_promoted)\\Rtask_id: \\S+$");
 
     private static final Logger log = LoggerFactory.getLogger(AsyncToolMiddleware.class);
 
@@ -252,9 +256,13 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
         }
 
         StringBuilder resultText = new StringBuilder();
+        Map<String, StringBuilder> resultsByCall = new HashMap<>();
         for (AgentEvent event : backgroundBuffer) {
             if (event instanceof ToolResultTextDeltaEvent delta) {
                 resultText.append(delta.getDelta());
+                resultsByCall
+                        .computeIfAbsent(delta.getToolCallId(), ignored -> new StringBuilder())
+                        .append(delta.getDelta());
             }
         }
 
@@ -290,7 +298,16 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
         }
         messageBus.inboxPush(sessionId, hintPayload).subscribe();
         if (subagentsOnly
-                && toolCalls.stream().allMatch(AsyncToolMiddleware::requestsQuietCompletion)) {
+                && toolCalls.stream()
+                        .allMatch(
+                                call ->
+                                        requestsQuietCompletion(call)
+                                                || SUBAGENT_RECEIPT
+                                                        .matcher(
+                                                                resultsByCall.getOrDefault(
+                                                                        call.getId(),
+                                                                        new StringBuilder()))
+                                                        .find())) {
             return;
         }
 

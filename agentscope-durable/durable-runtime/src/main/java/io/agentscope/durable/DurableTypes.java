@@ -733,13 +733,23 @@ public final class DurableTypes {
     }
 
     /** Frozen child binding and input; naming an existing Thread explicitly reuses its context. */
-    public record DelegationTarget(ThreadSpec child, JsonNode input, boolean detached) {
+    public record DelegationTarget(
+            ThreadSpec child,
+            JsonNode input,
+            boolean detached,
+            @JsonInclude(JsonInclude.Include.NON_NULL) Boolean wakeOnCompletion) {
         public DelegationTarget(ThreadSpec child, JsonNode input) {
-            this(child, input, false);
+            this(child, input, false, null);
+        }
+
+        public DelegationTarget(ThreadSpec child, JsonNode input, boolean detached) {
+            this(child, input, detached, null);
         }
 
         public DelegationTarget {
             Objects.requireNonNull(child);
+            if (!detached && wakeOnCompletion != null)
+                throw new IllegalArgumentException("Completion delivery requires a detached job");
             input = DurableJson.copy(input);
         }
     }

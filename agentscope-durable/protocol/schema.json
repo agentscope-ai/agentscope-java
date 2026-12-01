@@ -13184,6 +13184,9 @@
         "input": {},
         "detached": {
           "type": "boolean"
+        },
+        "wakeOnCompletion": {
+          "type": ["boolean", "null"]
         }
       }
     },

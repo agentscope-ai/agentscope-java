@@ -25,11 +25,14 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.networknt.schema.SchemaLocation;
 import com.networknt.schema.SchemaRegistry;
 import com.networknt.schema.SpecificationVersion;
+import io.agentscope.durable.DurableTypes.DelegationTarget;
 import io.agentscope.durable.DurableTypes.EventInput;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.PublicEvent;
 import io.agentscope.durable.DurableTypes.SessionKey;
+import io.agentscope.durable.DurableTypes.ThreadBinding;
 import io.agentscope.durable.DurableTypes.ThreadKey;
+import io.agentscope.durable.DurableTypes.ThreadSpec;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
@@ -38,6 +41,19 @@ import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 class DurableProtocolTest {
+    @Test
+    void omittedCompletionPolicyKeepsTheLegacyDelegationDigest() {
+        var thread = new ThreadKey(new SessionKey("tenant", "session"), "child");
+        var child = new ThreadSpec(thread, new ThreadBinding("harness", "v1", "1"));
+        var input = DurableJson.value("child input");
+        var old = DurableJson.value(Map.of("child", child, "input", input, "detached", true));
+        var target = new DelegationTarget(child, input, true);
+        assertEquals(DurableJson.hash(old), DurableJson.hash(target));
+        assertEquals(target, DurableJson.convert(old, DelegationTarget.class));
+        DurableProtocol.validate(
+                "delegationTarget", new DelegationTarget(child, input, true, false));
+    }
+
     @Test
     void toolExecutionLookupRequiresExactlyOneSelector() {
         var session = new SessionKey("tenant", "session");

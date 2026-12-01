@@ -431,13 +431,14 @@ class AgentSpawnToolResultStateTest {
                     tool.agentSpawn(context, null, "worker", "quiet", true, null, 0, null, false)
                             .block(),
                     ToolResultState.SUCCESS);
-            assertEquals(1, bus.inboxDrain("parent", 10).block().size());
-            assertTrue(bus.queueDrain("agentscope:wakeups", 10).block().isEmpty());
+            assertEquals(
+                    1, bus.backgroundCompletions(context.getUserId(), "parent", 10).block().size());
+            assertTrue(bus.backgroundWakeups().block().isEmpty());
             assertText(
                     tool.agentSpawn(context, null, "worker", "default", true, null, 0, null)
                             .block(),
                     ToolResultState.SUCCESS);
-            assertEquals(1, bus.queueDrain("agentscope:wakeups", 10).block().size());
+            assertEquals(1, bus.backgroundWakeups().block().size());
         }
     }
 

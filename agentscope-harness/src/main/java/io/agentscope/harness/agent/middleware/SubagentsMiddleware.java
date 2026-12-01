@@ -28,7 +28,6 @@ import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.middleware.AgentInput;
 import io.agentscope.core.middleware.ReasoningInput;
 import io.agentscope.harness.agent.bus.MessageBus;
-import io.agentscope.harness.agent.context.ContextManifest;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.subagent.AgentSpecLoader;
 import io.agentscope.harness.agent.subagent.DefaultAgentManager;
@@ -296,33 +295,21 @@ public class SubagentsMiddleware implements HarnessRuntimeMiddleware {
                                             + ") has completed.\n\nResult:\n\n"
                                             + (result != null ? result : "(no output)")
                                             + "</system-reminder>");
-                    Mono<Void> notification =
-                            bus.inboxPush(sessionId, payload)
-                                    .onErrorResume(
-                                            error -> {
-                                                log.warn(
-                                                        "Failed to signal task {} in the inbox",
-                                                        taskId,
-                                                        error);
-                                                return Mono.empty();
-                                            });
-                    if (!Boolean.FALSE.equals(wakeOnCompletion)) {
-                        notification =
-                                notification.then(
-                                        Mono.defer(
-                                                () ->
-                                                        bus.enqueueWakeup(
-                                                                userId != null ? userId : "",
-                                                                sessionId,
-                                                                agentId != null ? agentId : "")));
-                    }
-                    notification.subscribe(
-                            unused -> {},
-                            err ->
-                                    log.warn(
-                                            "Failed to enqueue wakeup after task {} completion",
-                                            taskId,
-                                            err));
+                    bus.backgroundCompletion(
+                                    userId != null ? userId : "",
+                                    sessionId,
+                                    agentId != null ? agentId : "",
+                                    taskId,
+                                    payload,
+                                    !Boolean.FALSE.equals(wakeOnCompletion))
+                            .subscribe(
+                                    unused -> {},
+                                    err ->
+                                            log.warn(
+                                                    "Failed to enqueue wakeup after task {}"
+                                                            + " completion",
+                                                    taskId,
+                                                    err));
                 };
         repository.setCompletionCallback(callback);
     }
@@ -433,13 +420,22 @@ public class SubagentsMiddleware implements HarnessRuntimeMiddleware {
                 new ArrayList<>(
                         prependToSystemMessage(
                                 input.messages(), renderSubagentSection(entries, sessionMode)));
-        Msg delivery = selectDeliveryReminder(rebuilt, pending, repository, rc);
+        var reminder = selectDeliveryReminder(rebuilt, pending, repository, rc);
+        Msg delivery = reminder.message();
         if (delivery != null) rebuilt.add(delivery);
         Msg stateMsg = buildSubagentStateMsg(entries, buildTaskSummary(repository, rc));
         if (stateMsg != null) rebuilt.add(stateMsg);
 
         Flux<AgentEvent> downstream =
-                next.apply(new ReasoningInput(rebuilt, input.tools(), input.options()));
+                InboxMiddleware.acknowledgeTasks(rc, reminder.alreadyDelivered())
+                        .thenMany(
+                                Flux.defer(
+                                        () ->
+                                                next.apply(
+                                                        new ReasoningInput(
+                                                                rebuilt,
+                                                                input.tools(),
+                                                                input.options()))));
         if (delivery == null || !(agent instanceof ReActAgent react)) return downstream;
 
         // A request projection survives compaction. Move it into regular history only after
@@ -466,19 +462,14 @@ public class SubagentsMiddleware implements HarnessRuntimeMiddleware {
                                         }
                                     }
                                 })
-                        .subscribeOn(Schedulers.boundedElastic());
+                        .subscribeOn(Schedulers.boundedElastic())
+                        .then(InboxMiddleware.acknowledgeTasks(rc, reminder.included()))
+                        .then(Mono.empty());
         return downstream
                 .doOnNext(
                         event -> {
                             if (event instanceof ModelCallStartEvent start) {
-                                var metadata = start.getMetadata();
-                                Object manifest =
-                                        metadata == null ? null : metadata.get("contextManifest");
-                                boolean included =
-                                        !(manifest instanceof ContextManifest compiled)
-                                                || compiled.items().stream()
-                                                        .map(ContextManifest.Item::sourceId)
-                                                        .anyMatch(delivery.getId()::equals);
+                                boolean included = InboxMiddleware.includedInModel(start, delivery);
                                 submittedCall.set(included ? start.getReplyId() : null);
                             } else if (event instanceof ModelCallEndEvent end
                                     && end.getReplyId().equals(submittedCall.get())) {
@@ -508,7 +499,10 @@ public class SubagentsMiddleware implements HarnessRuntimeMiddleware {
                 .build();
     }
 
-    private static Msg selectDeliveryReminder(
+    private record TaskReminder(
+            Msg message, List<String> included, List<String> alreadyDelivered) {}
+
+    private static TaskReminder selectDeliveryReminder(
             List<Msg> messages,
             List<TaskDelivery> pending,
             TaskRepository repository,
@@ -525,15 +519,30 @@ public class SubagentsMiddleware implements HarnessRuntimeMiddleware {
                     return true;
                 });
         pending.forEach(task -> hints.remove(task.taskId()));
-        hints.keySet().removeIf(taskId -> repository.isDelivered(rc, rc.getSessionId(), taskId));
-        if (hints.isEmpty()) return pending.isEmpty() ? null : buildDeliveryReminder(pending);
+        var alreadyDelivered =
+                hints.keySet().stream()
+                        .filter(taskId -> repository.isDelivered(rc, rc.getSessionId(), taskId))
+                        .toList();
+        hints.keySet().removeAll(alreadyDelivered);
+        var included =
+                new ArrayList<>(
+                        pending.stream()
+                                .limit(MAX_DELIVERIES_PER_REMINDER)
+                                .map(TaskDelivery::taskId)
+                                .toList());
+        included.addAll(hints.keySet());
+        if (hints.isEmpty())
+            return new TaskReminder(
+                    pending.isEmpty() ? null : buildDeliveryReminder(pending),
+                    included,
+                    alreadyDelivered);
         StringBuilder text = new StringBuilder();
         if (!pending.isEmpty()) text.append(renderTaskResults(pending));
         for (String hint : hints.values()) {
             if (!text.isEmpty()) text.append("\n\n");
             text.append(hint);
         }
-        return deliveryReminder(text.toString());
+        return new TaskReminder(deliveryReminder(text.toString()), included, alreadyDelivered);
     }
 
     /**

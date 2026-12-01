@@ -2828,6 +2828,19 @@ public final class TransactionalSessionBackend implements SessionBackend {
                                                 child.error()));
                                 state.scheduleUnchanged = false;
                             } else if (tool.delegation.target.detached()) {
+                                Boolean wake = tool.delegation.target.wakeOnCompletion();
+                                if (wake != null)
+                                    stageBackgroundCompletion(
+                                            state,
+                                            parent.executionId(),
+                                            DurableJson.value(
+                                                    DurableMessages.Input.text(
+                                                            "Background job "
+                                                                    + parent.executionId()
+                                                                    + " completed. Result: "
+                                                                    + DurableJson.value(
+                                                                            result.child()))),
+                                            wake);
                                 var waiting = current(state);
                                 if (waiting != null
                                         && waiting.jobWaitRegistered

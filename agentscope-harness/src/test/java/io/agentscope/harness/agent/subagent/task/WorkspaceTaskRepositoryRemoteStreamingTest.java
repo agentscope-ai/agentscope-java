@@ -201,8 +201,13 @@ class WorkspaceTaskRepositoryRemoteStreamingTest {
             assertTrue(resumed.waitForCompletion(5000));
             assertEquals("remote-ok", resumed.getResult());
             assertFalse(transport.submitCalled);
-            assertEquals(expectedWakeups, bus.queueDrain("agentscope:wakeups", 10).block().size());
-            assertEquals(suppressed ? 0 : 1, bus.inboxDrain(session, 10).block().size());
+            if (!suppressed)
+                awaitCondition(
+                        () -> !bus.backgroundCompletions(null, session, 10).block().isEmpty());
+            assertEquals(expectedWakeups, bus.backgroundWakeups().block().size());
+            assertEquals(
+                    suppressed ? 0 : 1,
+                    bus.backgroundCompletions(null, session, 10).block().size());
             assertEquals("remote-ok", repo.findPendingDeliveries(context, session).get(0).result());
         }
     }

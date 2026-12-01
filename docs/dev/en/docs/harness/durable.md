@@ -1404,3 +1404,19 @@ original wait deadline. Child completion commits the fact that makes the awaitin
 The waiting tool's progress includes the Job ID and deadline in epoch milliseconds.
 After admission, cancelling the caller or its wait leaves the Job running. To stop the Job,
 cancel its child Turn using the reference returned in the receipt.
+
+The two-argument `DelegatedJobExecutor` constructor treats `start_job` arguments as
+application input. To expose a per-job completion policy, use the three-argument constructor and
+declare optional boolean `wake_on_completion` in the `start_job` schema. The last constructor
+argument controls whether the host allows automatic parent Turns. Omit the field to inherit the
+target resolver's policy. Targets without a policy keep the original query and wait behavior.
+
+An explicit policy makes terminal status and output available in the parent Thread as automated
+context. `true` can admit a Turn after the parent Thread becomes idle if the host allows it.
+`false` leaves the result for a subsequent reasoning step. An existing wait for the same job
+still resolves regardless of the policy. Other waits and approvals keep their original conditions.
+
+Upgrade all processes that read the same Durable state before enabling this policy. Older
+processes cannot read persisted completion state created by the new policy. Register the
+policy-enabled executor under a new route and register the changed tool schema under a new
+Harness definition version. This keeps outstanding calls bound to their original contract.

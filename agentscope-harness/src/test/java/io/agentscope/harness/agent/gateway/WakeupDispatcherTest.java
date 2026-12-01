@@ -165,8 +165,8 @@ class WakeupDispatcherTest {
 
     @ParameterizedTest
     @CsvSource({
-        "inherit, false, false, 2",
-        "true, false, false, 2",
+        "inherit, false, false, 1",
+        "true, false, false, 1",
         "false, false, false, 0",
         "true, true, false, 0",
         "true, false, true, 0"
@@ -236,11 +236,18 @@ class WakeupDispatcherTest {
                 assertTrue(
                         text(output.taskOutput(ctx, taskId, false, null)).contains("child reply"));
             }
-            assertEquals(suppressed ? 0 : 2, messageBus.inboxDrain(sessionId, 10).block().size());
+            assertEquals(
+                    suppressed ? 0 : 2,
+                    messageBus.backgroundCompletions("owner", sessionId, 10).block().size());
 
             // Startup drains the queued completions synchronously.
             dispatcher.start();
             assertEquals(expectedWakeups, target.wokenSessions.size());
+            if (running) {
+                assertTrue(messageBus.hasBackgroundWakeup("owner", sessionId).block());
+                target.runningSessions.remove(sessionId);
+                assertTrue(target.awaitWakeup(1, 5, TimeUnit.SECONDS));
+            }
         } finally {
             repository.shutdown();
         }

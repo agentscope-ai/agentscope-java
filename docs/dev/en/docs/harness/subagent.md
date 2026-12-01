@@ -129,10 +129,14 @@ The parent creates a subagent with `agent_spawn`; the key knob is `timeout_secon
 Both `agent_spawn` and `agent_send` accept the optional boolean `wake_on_completion` per task.
 
 - Omit it to inherit the host's behavior. Existing task records without the field do the same.
-- Set it to `true` to request a new turn for an idle parent session when the task finishes. This requires the host to allow completion callbacks and wire the `MessageBus` and `WakeupDispatcher`. A running parent continues its existing turn.
+- Set it to `true` to request a new turn for an idle parent session when the task finishes. This requires the host to allow completion callbacks and wire the `MessageBus` and `WakeupDispatcher`. If the current turn sees the result on a later reasoning step, the dispatcher skips the wakeup. If the final model call started before the result arrived, the dispatcher can start a follow-up turn once the session is idle.
 - Set it to `false` to skip the wakeup. Task status and results remain available through `task_output` and are still eligible for delivery during subsequent reasoning.
 
-When `asyncToolTimeout` offloads several tool calls together, the batch skips its completion wakeup if every call is a subagent task that requested `false`. Another tool in the same batch can still wake the session. Custom task repositories using the five-argument completion callback should pass back the task's submission `RuntimeContext`; repositories restoring tasks can persist the policy and pass it directly to the six-argument callback.
+When `asyncToolTimeout` offloads a call, a subagent's acceptance or timeout-promotion receipt stays available in the inbox. The subagent's terminal result owns the wakeup. Another tool in the same batch can still wake the session. Custom task repositories using the five-argument completion callback should pass back the task's submission `RuntimeContext`. Repositories restoring tasks can persist the policy and pass it to the six-argument callback.
+
+This configuration applies to standalone Harness. When Durable owns execution, register the detached-job tools and configure their policy on `DelegatedJobExecutor`. See [Durable Harness](./durable).
+
+With a shared workspace bus, upgrade the dispatchers and the Harness processes that read the completion inbox before upgrading the processes that publish completions. Existing wakeup queue entries are still drained during the upgrade.
 
 The setting also applies when a local task is promoted after a synchronous timeout, or when a remote task keeps running after the synchronous wait expires. The application's `TaskRepository.SUPPRESS_COMPLETION_CALLBACK` runtime context flag takes precedence, suppressing both the inbox hint and the wakeup while keeping the stored result available.
 
