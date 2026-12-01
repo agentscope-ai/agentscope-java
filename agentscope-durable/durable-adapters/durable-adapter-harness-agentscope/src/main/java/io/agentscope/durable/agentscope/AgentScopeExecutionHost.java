@@ -28,6 +28,7 @@ import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.message.UserMessage;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.ChatUsage;
 import io.agentscope.core.model.GenerateOptions;
@@ -266,7 +267,11 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
                 signals.stream()
                         .filter(
                                 signal ->
-                                        Set.of("input:steer", "input:inject")
+                                        Set.of(
+                                                        "input:steer",
+                                                        "input:inject",
+                                                        TransactionalSessionBackend
+                                                                .BACKGROUND_INPUT)
                                                 .contains(signal.key()))
                         .toList();
         if (pending.isEmpty()) return;
@@ -280,6 +285,14 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
             String messageId =
                     signal.messageId() == null ? "signal:" + signal.id() : signal.messageId();
             var message = AgentScopeMessages.input(signal.value(), messageId);
+            if (TransactionalSessionBackend.BACKGROUND_INPUT.equals(signal.key())) {
+                message =
+                        UserMessage.builder()
+                                .id(messageId)
+                                .content(message.getContent())
+                                .metadata(Map.of(Msg.METADATA_SYNTHETIC, true))
+                                .build();
+            }
             if (known.add(message.getId())) state.contextMutable().add(message);
             ids.add(signal.id());
         }
