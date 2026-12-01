@@ -25,6 +25,7 @@ import io.agentscope.core.ReActAgent;
 import io.agentscope.core.event.AgentEndEvent;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentStartEvent;
+import io.agentscope.core.journal.InMemoryThreadJournalStore;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.Msg;
@@ -110,6 +111,19 @@ class ReActAgentPerSessionStateTest {
 
     private static int slotVersionCount(ReActAgent agent) throws Exception {
         return slotVersionsMap(agent).size();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static int stateCacheSize(ReActAgent agent) throws Exception {
+        Field field = ReActAgent.class.getDeclaredField("stateCache");
+        field.setAccessible(true);
+        return ((Map<String, AgentState>) field.get(agent)).size();
+    }
+
+    private static int permissionEngineCacheSize(ReActAgent agent) throws Exception {
+        Field field = ReActAgent.class.getDeclaredField("permissionEngineCache");
+        field.setAccessible(true);
+        return ((Map<?, ?>) field.get(agent)).size();
     }
 
     private static Long slotVersionOf(ReActAgent agent, String slot) throws Exception {
@@ -234,6 +248,86 @@ class ReActAgentPerSessionStateTest {
 
         assertNotSame(target, agent.getAgentState("u1", "sessA"));
         assertSame(other, agent.getAgentState("u1", "sessB"));
+    }
+
+    @Test
+    @DisplayName("evictStateCacheAfterCall drops a slot's cached state once its call ends")
+    void evictStateCacheAfterCallDropsSlotWhenCallEnds() throws Exception {
+        InMemoryAgentStateStore store = new InMemoryAgentStateStore();
+        ReActAgent agent =
+                ReActAgent.builder()
+                        .name("asst")
+                        .sysPrompt("hi")
+                        .model(new NoopModel())
+                        .stateStore(store)
+                        .evictStateCacheAfterCall(true)
+                        .build();
+
+        RuntimeContext ctxA = RuntimeContext.builder().userId("u1").sessionId("sessA").build();
+        RuntimeContext ctxB = RuntimeContext.builder().userId("u1").sessionId("sessB").build();
+        agent.call(List.of(userMsg("first")), ctxA).block(Duration.ofSeconds(5));
+        agent.call(List.of(userMsg("second")), ctxB).block(Duration.ofSeconds(5));
+
+        assertEquals(0, stateCacheSize(agent), "no served session may stay cached between calls");
+        assertEquals(0, slotVersionCount(agent), "versions are dropped with their state");
+        assertEquals(0, permissionEngineCacheSize(agent), "permission engines go with their slot");
+        List<String> history = allText(agent.getAgentState("u1", "sessA"));
+        assertTrue(history.contains("first"), "the evicted slot re-reads its turn from the store");
+        assertFalse(history.contains("second"), "another session's turn must not leak in");
+    }
+
+    @Test
+    @DisplayName("by default the state cached by a call stays between calls")
+    void stateCacheStaysBetweenCallsByDefault() throws Exception {
+        InMemoryAgentStateStore store = new InMemoryAgentStateStore();
+        ReActAgent agent = agent(store);
+        RuntimeContext ctx = RuntimeContext.builder().userId("u1").sessionId("sessA").build();
+
+        agent.call(List.of(userMsg("hello")), ctx).block(Duration.ofSeconds(5));
+
+        assertEquals(1, stateCacheSize(agent));
+        assertEquals(1, slotVersionCount(agent));
+    }
+
+    @Test
+    @DisplayName("evictStateCacheAfterCall keeps the cache when no store is configured")
+    void evictStateCacheAfterCallKeepsCacheWithoutStore() throws Exception {
+        ReActAgent agent =
+                ReActAgent.builder()
+                        .name("asst")
+                        .sysPrompt("hi")
+                        .model(new NoopModel())
+                        .evictStateCacheAfterCall(true)
+                        .build();
+        RuntimeContext ctx = RuntimeContext.builder().userId("u1").sessionId("sessA").build();
+
+        agent.call(List.of(userMsg("hello")), ctx).block(Duration.ofSeconds(5));
+
+        assertEquals(1, stateCacheSize(agent), "without a store the cache is the state holder");
+    }
+
+    @Test
+    @DisplayName(
+            "evictStateCacheAfterCall with a Thread journal drops the per-call permission engine"
+                    + " but keeps the journal baseline in the state cache")
+    void evictStateCacheAfterCallWithThreadJournalDropsPermissionEngine() throws Exception {
+        InMemoryAgentStateStore store = new InMemoryAgentStateStore();
+        ReActAgent agent =
+                ReActAgent.builder()
+                        .name("asst")
+                        .sysPrompt("hi")
+                        .model(new NoopModel())
+                        .stateStore(store)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
+                        .evictStateCacheAfterCall(true)
+                        .build();
+        RuntimeContext ctx = RuntimeContext.builder().userId("u1").sessionId("sessA").build();
+
+        agent.call(List.of(userMsg("hello")), ctx).block(Duration.ofSeconds(5));
+
+        assertEquals(0, permissionEngineCacheSize(agent), "the per-call engine goes with its slot");
+        List<String> history = allText(agent.getAgentState("u1", "sessA"));
+        assertTrue(history.contains("hello"), "the journalled turn is still readable");
     }
 
     @Test
