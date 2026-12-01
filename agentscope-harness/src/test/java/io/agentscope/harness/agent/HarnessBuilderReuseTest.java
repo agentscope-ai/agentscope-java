@@ -125,7 +125,11 @@ class HarnessBuilderReuseTest {
                                             Map.of(),
                                             "stop"));
                         });
-        var builder = builder(model);
+        // A store of this test's own. The default one lives under target/, so a run would carry
+        // the conversation of earlier runs into this one, and once that is long enough the
+        // first call compacts it, at the price of two more model calls.
+        var store = new InMemoryAgentStateStore();
+        var builder = builder(model).stateStore(store);
         try (var first = builder.build()) {
             first.call(
                             new UserMessage("Remember lifecycle-marker-73"),
@@ -282,6 +286,33 @@ class HarnessBuilderReuseTest {
         builder.distributedStore(newDistributedStore);
         try (var agent = builder.build()) {
             assertSame(newBaseStore, spec.store());
+        }
+    }
+
+    @Test
+    void aStoreInjectedByAnEarlierBuildIsKeptWhenALaterBuildFails() {
+        var remoteStore = mock(BaseStore.class);
+        var distributedStore = mock(DistributedStore.class);
+        when(distributedStore.agentStateStore()).thenReturn(mock(AgentStateStore.class));
+        when(distributedStore.baseStore()).thenReturn(remoteStore);
+        var spec = new RemoteFilesystemSpec();
+        var builder =
+                builder(mock(Model.class)).distributedStore(distributedStore).filesystem(spec);
+        HarnessAgent first = builder.build();
+        try {
+            assertSame(remoteStore, spec.store(), "the first build injects the remote store");
+
+            // A later build on the same builder fails after the auto-wiring, here because the
+            // caller switched to a local session store.
+            builder.stateStore(new InMemoryAgentStateStore());
+            assertThrows(IllegalStateException.class, builder::build);
+
+            assertSame(
+                    remoteStore,
+                    spec.store(),
+                    "a failed later build must leave the store an earlier build injected in place");
+        } finally {
+            first.close();
         }
     }
 
