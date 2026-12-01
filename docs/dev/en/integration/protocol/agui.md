@@ -72,6 +72,8 @@ Flux<AguiEvent> events = Flux.using(
 
 The front end provides `RunAgentInput`, including `threadId`, `runId`, `messages`, `tools`, `state`, and related fields. The adapter converts AG-UI messages to AgentScope `Msg` objects, invokes v2 `streamEvents(...)`, and converts each `AgentEvent` to AG-UI events.
 
+An agent that keeps its conversation across requests needs incremental input instead; see [Conversation History](#conversation-history).
+
 ## Event Mapping
 
 The v2 path consumes `AgentEvent`. Built-in converters handle semantic mapping, and unmapped events fall back to the official `RAW` event.
@@ -257,6 +259,53 @@ AguiRuntimeContextResolver runtimeContextResolver() {
 ```
 
 `forwardedProps` comes from the client request body and is suitable for UI options or frontend context. Do not treat it as a trusted identity source; server-side user identity should come from authentication or a server-side resolver.
+
+## Conversation History
+
+AgentScope handles `RunAgentInput.messages` as incremental input: every call appends the messages it receives to the agent's conversation, and nothing checks whether the agent already holds some of them. Send only the messages of the current run. An agent that is built per request holds no conversation, so for it a resent history is simply the conversation.
+
+CopilotKit resends the whole conversation on every run. Upgrade to CopilotKit 1.73.1 or later and use its `messageFilter` option, which decides what each run sends; CopilotKit repairs the tool call and result pairs that the filter splits (see [CopilotKit message history](https://docs.copilotkit.ai/backend/message-history)):
+
+```tsx
+import { CopilotKit } from "@copilotkit/react-core/v2";
+
+<CopilotKit
+  runtimeUrl="/api/agui"
+  messageFilter={(messages) => messages.slice(-1)}
+>
+  <YourApp />
+</CopilotKit>
+```
+
+For a front end you cannot change, write a `MiddlewareBase` and rewrite the input in `onAgentStateReady`. The hook runs once the call's `AgentState` is ready and hands you the input as a private mutable copy. The idea is to use the agent's last message as an anchor and keep only the input after it:
+
+```java
+class FullHistoryDedupMiddleware implements MiddlewareBase {
+
+    @Override
+    public Set<ExtensionPoint> activePoints() {
+        return EnumSet.of(ExtensionPoint.ON_AGENT_STATE_READY);
+    }
+
+    @Override
+    public void onAgentStateReady(
+            Agent agent, RuntimeContext ctx, AgentState state, List<Msg> input) {
+        List<Msg> persisted = state.getContext();
+        // Either list empty: return.
+        // Anchor: the last message of persisted, the last one the agent holds.
+        // Find the anchor in input, searching backwards by role and text. The ids the
+        // stream gives assistant messages are not the persisted message ids.
+        // Not found: return and leave input unchanged.
+        // Found: replace input in place with the messages after the anchor.
+    }
+}
+```
+
+Register it with `.middleware(new FullHistoryDedupMiddleware())`, as for any middleware. The hook must stay fast and non-blocking, because an exception there fails the call. When nothing follows the anchor the input becomes empty, so decide what that should mean for a regenerate or a resumed tool run.
+
+> **Migration for `server-side-memory: true`** — earlier versions trimmed a resent transcript when `AgentResolver.hasMemory()` reported server-side memory. That trimming is removed: it cut the transcript at a fixed position that does not hold for every client, and the agent now receives the whole transcript on every run.
+
+> **Front-end tools** — while the agent waits for a tool result, a resent result from an earlier round fails the run with `Invalid tool result IDs`, and every later request that carries it fails the same way. A front end that executes tools therefore needs to send only the messages of the current run.
 
 ## Frontend Tools And Merge Mode
 

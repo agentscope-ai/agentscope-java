@@ -23,6 +23,7 @@ import io.agentscope.durable.DurableTypes.ExecutionResult;
 import io.agentscope.durable.DurableTypes.ExecutionState;
 import io.agentscope.durable.DurableTypes.OutputPage;
 import io.agentscope.durable.ExecutionRecovery;
+import io.agentscope.durable.ExecutionThreads;
 import io.agentscope.durable.Executor;
 import io.agentscope.durable.store.RecordStore;
 import java.time.Duration;
@@ -148,26 +149,28 @@ public final class WorkerRuntime implements AutoCloseable {
         recoveryParallelism = builder.recoveryParallelism;
         errors = builder.errors;
         localExecutor = new LocalWorkerExecutor(this);
-        workers = Executors.newFixedThreadPool(parallelism, r -> daemon(r, "durable-executor"));
+        workers = ExecutionThreads.create(parallelism, "durable-executor", this::trackThread);
         recoveries =
-                Executors.newFixedThreadPool(
-                        recoveryParallelism, r -> daemon(r, "durable-execution-recovery"));
+                ExecutionThreads.create(
+                        recoveryParallelism, "durable-execution-recovery", this::trackThread);
     }
 
     private Thread daemon(Runnable action, String name) {
-        var thread =
-                new Thread(
-                        () -> {
-                            ownedThreads.add(Thread.currentThread());
-                            try {
-                                action.run();
-                            } finally {
-                                ownedThreads.remove(Thread.currentThread());
-                            }
-                        },
-                        name);
+        var thread = new Thread(trackThread(action), name);
         thread.setDaemon(true);
         return thread;
+    }
+
+    private Runnable trackThread(Runnable action) {
+        return () -> {
+            var thread = Thread.currentThread();
+            ownedThreads.add(thread);
+            try {
+                action.run();
+            } finally {
+                ownedThreads.remove(thread);
+            }
+        };
     }
 
     /**
@@ -255,7 +258,8 @@ public final class WorkerRuntime implements AutoCloseable {
 
     private void dispatch(boolean recovery) {
         int capacity = recovery ? recoveryParallelism : parallelism;
-        for (var key : store.ready(recovery, Math.max(100, capacity * 2))) {
+        int page = capacity == 0 ? 1000 : (int) Math.max(100, Math.min(1000, 2L * capacity));
+        for (var key : store.ready(recovery, page)) {
             if (!offer(key, recovery)) return;
         }
     }
@@ -266,7 +270,8 @@ public final class WorkerRuntime implements AutoCloseable {
             if (closed.get() || !accepting.get()) return false;
             if (active.contains(key)) return true;
             int count = recovery ? recovering.size() : active.size() - recovering.size();
-            if (count >= (recovery ? recoveryParallelism : parallelism)) return false;
+            int limit = recovery ? recoveryParallelism : parallelism;
+            if (limit > 0 && count >= limit) return false;
             active.add(key);
             if (recovery) recovering.add(key);
             try {
@@ -355,6 +360,7 @@ public final class WorkerRuntime implements AutoCloseable {
             return;
         }
         boolean retry = false;
+        boolean released = false;
         try {
             if (!work.attempted() && !work.cancellationRequested()) {
                 var denial = authorizeStart.apply(work.request());
@@ -369,8 +375,7 @@ public final class WorkerRuntime implements AutoCloseable {
                         DurableException.Code.INCOMPATIBLE, "Worker provider unavailable");
             if (!work.attempted() && !work.cancellationRequested())
                 provider.validateStart(work.request());
-            store.configureOutput(work, provider.capabilities().output());
-            var before = store.begin(work);
+            var before = store.begin(work, provider.capabilities().output());
             ExecutionResult result;
             providerCall.enter(before.cancellationRequested());
             try {
@@ -388,7 +393,7 @@ public final class WorkerRuntime implements AutoCloseable {
             if (!stopped.get() && !closed.get()) {
                 if (before.cancellationRequested() && !before.attempted() && !before.outputSealed())
                     store.appendOutput(work, new OutputPage(0, 0, "", 0, true, null));
-                store.update(work, result);
+                released = store.update(work, result);
                 if (provider.capabilities().output()
                         && !before.outputSealed()
                         && !(before.cancellationRequested() && !before.attempted())) {
@@ -402,7 +407,7 @@ public final class WorkerRuntime implements AutoCloseable {
                         } finally {
                             providerCall.leave();
                         }
-                        store.appendOutput(work, page);
+                        released = store.appendOutput(work, page);
                         if (page.terminal() || page.nextOffset() == offset) break;
                         offset = page.nextOffset();
                     }
@@ -415,7 +420,7 @@ public final class WorkerRuntime implements AutoCloseable {
             renewal.cancel(false);
             providerCalls.remove(key, providerCall);
             try {
-                if (!stopped.get() && !closed.get()) {
+                if (!released && !stopped.get() && !closed.get()) {
                     if (providerCall.requested() && !work.cancellationRequested())
                         store.release(work, Duration.ZERO);
                     else if (retry) store.defer(work, poll, retryMaximum);
@@ -614,15 +619,17 @@ public final class WorkerRuntime implements AutoCloseable {
             return this;
         }
 
+        /** Concurrent starts. Zero removes the slot limit. */
         public Builder parallelism(int value) {
-            if (value < 1) throw new IllegalArgumentException("Positive start capacity required");
+            if (value < 0) throw new IllegalArgumentException("Start capacity cannot be negative");
             parallelism = value;
             return this;
         }
 
+        /** Concurrent recovery steps. Zero removes the slot limit. */
         public Builder recoveryParallelism(int value) {
-            if (value < 1)
-                throw new IllegalArgumentException("Positive recovery capacity required");
+            if (value < 0)
+                throw new IllegalArgumentException("Recovery capacity cannot be negative");
             recoveryParallelism = value;
             return this;
         }

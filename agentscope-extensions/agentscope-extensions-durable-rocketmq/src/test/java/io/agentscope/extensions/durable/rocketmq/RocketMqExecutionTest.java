@@ -76,6 +76,7 @@ import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -277,6 +278,16 @@ class RocketMqExecutionTest {
                                                 > 0)
                                     throw new IllegalStateException("Command broker response lost");
                                 return null;
+                            });
+            when(producer.sendAsync(any()))
+                    .thenAnswer(
+                            call -> {
+                                try {
+                                    return CompletableFuture.completedFuture(
+                                            producer.send(call.getArgument(0)));
+                                } catch (Exception error) {
+                                    return CompletableFuture.failedFuture(error);
+                                }
                             });
         }
 

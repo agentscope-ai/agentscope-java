@@ -25,7 +25,9 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.networknt.schema.SchemaLocation;
 import com.networknt.schema.SchemaRegistry;
 import com.networknt.schema.SpecificationVersion;
+import io.agentscope.durable.DurableTypes.EventInput;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
+import io.agentscope.durable.DurableTypes.PublicEvent;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import java.net.URL;
@@ -146,6 +148,43 @@ class DurableProtocolTest {
                         DurableException.class,
                         () -> DurableProtocol.validate("eventInput", event));
         }
+    }
+
+    @Test
+    void presentationFragmentsAreOutsideThePersistentEventContract() {
+        var key = new SessionKey("tenant", "session");
+        var message = Map.of("messageId", "message", "attempt", 1, "revision", 0, "text", "x");
+        var arguments =
+                Map.of(
+                        "messageId",
+                        "message",
+                        "attempt",
+                        1,
+                        "revision",
+                        0,
+                        "text",
+                        "x",
+                        "callId",
+                        "tool");
+        Map.of("message.delta", message, "tool.call.arguments", arguments)
+                .forEach(
+                        (type, payload) -> {
+                            var data = DurableJson.value(payload);
+                            assertThrows(
+                                    DurableException.class,
+                                    () ->
+                                            DurableProtocol.validate(
+                                                    "eventInput",
+                                                    new EventInput("event", type, data)));
+                            assertThrows(
+                                    DurableException.class,
+                                    () ->
+                                            DurableProtocol.validate(
+                                                    "event",
+                                                    new PublicEvent(
+                                                            "1", "event", key, "main", "turn", null,
+                                                            null, "1", "cursor", 1, type, data)));
+                        });
     }
 
     @Test
