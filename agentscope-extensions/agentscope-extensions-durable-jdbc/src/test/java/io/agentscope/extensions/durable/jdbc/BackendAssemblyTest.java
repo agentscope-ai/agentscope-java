@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -53,6 +54,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.postgresql.ds.PGConnectionPoolDataSource;
 import org.postgresql.ds.PGSimpleDataSource;
 
 /** Complete adapters use the same application API, locally and on a real PostgreSQL server. */
@@ -113,6 +115,31 @@ class BackendAssemblyTest {
                     var statement = connection.createStatement()) {
                 statement.execute("DROP SCHEMA " + schema + " CASCADE");
             }
+    }
+
+    @Test
+    void snapshotDoesNotMakeTheNextPooledBorrowReadOnly() throws Exception {
+        assumeTrue(dataSource != null);
+        var pool = new PGConnectionPoolDataSource();
+        pool.setUrl(postgresUrl);
+        pool.setCurrentSchema(schema);
+        var physical = pool.getPooledConnection();
+        try {
+            var source = mock(DataSource.class);
+            when(source.getConnection()).thenAnswer(call -> physical.getConnection());
+            try (var pooled = PostgresBackend.builder().dataSource(source).build()) {
+                assertTrue(pooled.snapshot(session).turns().isEmpty());
+                var second = new SessionKey("application", "next");
+                pooled.create(
+                        new SessionSpec(
+                                second,
+                                new ThreadBinding("fixture", "v1", "1"),
+                                DurableJson.value(null)));
+                assertTrue(pooled.snapshot(second).turns().isEmpty());
+            }
+        } finally {
+            physical.close();
+        }
     }
 
     @Test
