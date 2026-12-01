@@ -28,6 +28,7 @@ public final class EventStreamOptions {
 
     public enum EventDeltaType {
         MESSAGE,
+        THINKING,
         TOOL_ARGUMENTS,
         TOOL_OUTPUT
     }
@@ -63,6 +64,7 @@ public final class EventStreamOptions {
     boolean accepts(LiveEvent event) {
         return switch (event.type()) {
             case "message.started", "message.delta" -> deltas.contains(EventDeltaType.MESSAGE);
+            case "thinking.delta" -> deltas.contains(EventDeltaType.THINKING);
             case "tool.arguments.delta" -> deltas.contains(EventDeltaType.TOOL_ARGUMENTS);
             case "tool.output.delta" -> deltas.contains(EventDeltaType.TOOL_OUTPUT);
             default -> false;

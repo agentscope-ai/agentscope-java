@@ -100,10 +100,15 @@ public final class AgentScopeAdapter implements HarnessAdapter {
         void close();
     }
 
+    /** Visibility of middleware-produced thinking previews and completed public messages. */
+    public record ThinkingPolicy(boolean preview, boolean save) {
+        static final ThinkingPolicy DISABLED = new ThinkingPolicy(false, false);
+    }
+
+    private final ThinkingPolicy thinking;
     private final Function<InvocationBinding, NativeAgent> factory;
     private final Map<String, String> executors;
     private final Map<String, ToolBinding> bindings;
-    private final QueuedModelRequest.Publisher publisher;
     private final ModelExecutions modelExecutions;
     private final String modelRoute;
     private final Duration replyTimeout;
@@ -119,22 +124,22 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 bindings,
                 null,
                 null,
-                null,
                 ExecutionConfig.MODEL_DEFAULTS.getTimeout(),
-                AgentScopeToolHooks.NONE);
+                AgentScopeToolHooks.NONE,
+                ThinkingPolicy.DISABLED);
     }
 
     private AgentScopeAdapter(
             Function<InvocationBinding, NativeAgent> factory,
             Map<String, String> executors,
             Map<String, ToolBinding> bindings,
-            QueuedModelRequest.Publisher publisher,
             ModelExecutions modelExecutions,
             String modelRoute,
             Duration replyTimeout,
-            AgentScopeToolHooks toolHooks) {
+            AgentScopeToolHooks toolHooks,
+            ThinkingPolicy thinking) {
+        this.thinking = Objects.requireNonNull(thinking);
         this.replyTimeout = replyTimeout;
-        this.publisher = publisher;
         this.modelExecutions = modelExecutions;
         this.modelRoute = modelRoute;
         this.factory = factory;
@@ -149,32 +154,23 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 factory,
                 executors,
                 bindings,
-                publisher,
                 modelExecutions,
                 modelRoute,
                 replyTimeout,
-                hooks);
+                hooks,
+                thinking);
     }
 
-    /** Dispatch reasoning model calls to a durable message queue. */
-    public AgentScopeAdapter withQueuedModel(QueuedModelRequest.Publisher publisher) {
-        return withQueuedModel(publisher, ExecutionConfig.MODEL_DEFAULTS.getTimeout());
-    }
-
-    /** Maximum time after broker acceptance to wait for missing frames, across owners. */
-    public AgentScopeAdapter withQueuedModel(
-            QueuedModelRequest.Publisher publisher, Duration replyTimeout) {
-        if (replyTimeout.toMillis() < 1)
-            throw new IllegalArgumentException("Model reply timeout must be positive");
+    public AgentScopeAdapter withThinking(ThinkingPolicy policy) {
         return new AgentScopeAdapter(
                 factory,
                 executors,
                 bindings,
-                Objects.requireNonNull(publisher),
-                null,
-                null,
+                modelExecutions,
+                modelRoute,
                 replyTimeout,
-                toolHooks);
+                toolHooks,
+                policy);
     }
 
     /** Hand off reasoning to a lease-based Model Worker. */
@@ -190,11 +186,11 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 factory,
                 executors,
                 bindings,
-                null,
                 Objects.requireNonNull(executions),
                 DurableJson.text(route, "model route"),
                 replyTimeout,
-                toolHooks);
+                toolHooks,
+                thinking);
     }
 
     /** Registers schemas from the same immutable definitions used by the remote worker. */
@@ -366,7 +362,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
         var turnId = context.lease().turnId();
         BackendThreadJournal log;
         try (var timing = PreparationTiming.start("journal.restore", turnId)) {
-            log = new BackendThreadJournal(context, executors, bindings);
+            log = new BackendThreadJournal(context, executors, bindings, thinking);
         }
         if (log.hasUnsettledNativeTools(turnId)
                 && resolveNativeToolOutcomes(context, log, JournalProjection.read(log)) == null)
@@ -375,7 +371,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 new ToolHookJournal(toolHooks, frame.definition(), context.lease().turnId(), log);
         var host =
                 new AgentScopeExecutionHost(
-                        context, log, publisher, modelExecutions, modelRoute, replyTimeout, hooks);
+                        context, log, modelExecutions, modelRoute, replyTimeout, hooks);
         if (host.pending()) host.restoreEntry();
         else if (completeInvocation(context, log, false)) return;
         var input = new ArrayList<Msg>();
@@ -693,7 +689,8 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                                             ? null
                                             : AgentScopeMessages.output(
                                                     invocation.output(),
-                                                    log.messageId(turnId, invocation.output()))),
+                                                    log.messageId(turnId, invocation.output()),
+                                                    log.savesThinking())),
                             status == TurnStatus.FAILED ? outcome.reason() : null,
                             preserveCheckpoint(log)));
         } catch (DurableException conflict) {
@@ -905,7 +902,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
             throw new DurableException(
                     DurableException.Code.CONFLICT,
                     "External tool outcome requires reconciliation");
-        var log = new BackendThreadJournal(context, executors, bindings);
+        var log = new BackendThreadJournal(context, executors, bindings, thinking);
         var projection = JournalProjection.read(log);
         String turnId = context.lease().turnId();
         var thread = context.lease().thread();

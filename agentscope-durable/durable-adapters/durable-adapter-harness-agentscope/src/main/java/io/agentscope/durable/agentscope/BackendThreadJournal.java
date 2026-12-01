@@ -76,24 +76,45 @@ final class BackendThreadJournal implements ThreadJournal {
     private final Set<String> unappliedToolCalls = new HashSet<>();
     private volatile String owner;
     private final Object presentation = new Object();
-    private final AgentScopeMessageEvents previews = new AgentScopeMessageEvents();
+    private final AgentScopeMessageEvents previews;
+    private final boolean thinkingPreviews;
     private final AgentScopeToolEvents toolPreviews = new AgentScopeToolEvents();
     private long previewSequence;
+    private final boolean saveThinking;
+    private volatile String completedRemoteStep;
+
+    boolean previewsThinking() {
+        return thinkingPreviews;
+    }
+
+    boolean savesThinking() {
+        return saveThinking;
+    }
+
+    void suppressCompletedModelPreviews(String step) {
+        completedRemoteStep = step;
+    }
+
     private final Map<String, ModelCapture> captures = new LinkedHashMap<>();
     private ObjectNode cached;
     private final long recoveryPosition;
     private SessionResources.Version workspaceVersion;
-    private AgentScopeMessageEvents messages = new AgentScopeMessageEvents();
+    private AgentScopeMessageEvents messages;
     private AgentScopeToolEvents toolEvents = new AgentScopeToolEvents();
 
     BackendThreadJournal(HarnessContext context, Map<String, String> executors) {
-        this(context, executors, Map.of());
+        this(context, executors, Map.of(), AgentScopeAdapter.ThinkingPolicy.DISABLED);
     }
 
     BackendThreadJournal(
             HarnessContext context,
             Map<String, String> executors,
-            Map<String, ToolBinding> bindings) {
+            Map<String, ToolBinding> bindings,
+            AgentScopeAdapter.ThinkingPolicy thinking) {
+        thinkingPreviews = thinking.preview();
+        saveThinking = thinking.save();
+        previews = new AgentScopeMessageEvents(thinking.save());
+        messages = new AgentScopeMessageEvents(thinking.save());
         this.bindings = bindings;
         DurableEventSchemas.ensureRegistered();
         this.context = context;
@@ -629,7 +650,13 @@ final class BackendThreadJournal implements ThreadJournal {
     @Override
     public boolean observe(Writer writer, Observation observation) {
         if ("model/chunk".equals(observation.type())) return true;
-        if (!"presentation/text".equals(observation.type())
+        boolean thinking = "presentation/thinking".equals(observation.type());
+        if (thinking && !thinkingPreviews) return true;
+        if (completedRemoteStep != null
+                && completedRemoteStep.equals(observation.data().get("stepId"))
+                && observation.type().startsWith("presentation/")) return true;
+        if (!thinking
+                && !"presentation/text".equals(observation.type())
                 && !"presentation/tool_arguments".equals(observation.type())
                 && !"tool/chunk".equals(observation.type())) return false;
         if (!writer.owner().equals(owner) || writer.epoch() != context.lease().epoch()) return true;

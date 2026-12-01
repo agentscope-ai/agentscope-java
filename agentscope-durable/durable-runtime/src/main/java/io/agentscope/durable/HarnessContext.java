@@ -138,12 +138,6 @@ public final class HarnessContext {
         }
     }
 
-    /** Atomically seal a model generation before allowing its result to execute tools. */
-    public void sealModelReply(DurableTypes.Signal signal) {
-        check();
-        backend.signal(lease.thread(), lease.turnId(), signal);
-    }
-
     /** Discard stale host evidence without marking it as applied. */
     public void rejectNativeToolReconciliation(Signal signal) {
         check();

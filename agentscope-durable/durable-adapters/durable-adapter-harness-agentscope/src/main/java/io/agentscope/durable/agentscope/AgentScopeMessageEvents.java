@@ -55,7 +55,12 @@ final class AgentScopeMessageEvents {
 
     private record Reference(String messageId, long attempt) {}
 
-    private record Version(long attempt, long revision, String replyId, String completedHash) {}
+    private record Version(
+            long attempt,
+            long revision,
+            String replyId,
+            String completedHash,
+            boolean textStarted) {}
 
     private final Map<String, Step> steps = new HashMap<>();
     private final Map<String, Reference> calls = new HashMap<>();
@@ -63,9 +68,18 @@ final class AgentScopeMessageEvents {
     private final Map<String, Version> versions = new HashMap<>();
     private final Map<String, String> collectors = new HashMap<>();
 
-    AgentScopeMessageEvents() {}
+    private final boolean saveThinking;
+
+    AgentScopeMessageEvents() {
+        this(false);
+    }
+
+    AgentScopeMessageEvents(boolean saveThinking) {
+        this.saveThinking = saveThinking;
+    }
 
     AgentScopeMessageEvents(AgentScopeMessageEvents source) {
+        this(source.saveThinking);
         steps.putAll(source.steps);
         calls.putAll(source.calls);
         nativeMessages.putAll(source.nativeMessages);
@@ -83,6 +97,10 @@ final class AgentScopeMessageEvents {
         return reference == null ? "message:" + key : reference.messageId();
     }
 
+    static String reasoningMessageId(String turnId, int iteration) {
+        return "message:" + DurableJson.hash(List.of(turnId, "reasoning", iteration));
+    }
+
     Output accept(JournalEvent event) {
         var data = DurableJson.value(event.data());
         String stepId = data.path("stepId").asText();
@@ -90,12 +108,7 @@ final class AgentScopeMessageEvents {
             steps.put(
                     stepId,
                     new Step(
-                            "message:"
-                                    + DurableJson.hash(
-                                            List.of(
-                                                    event.turnId(),
-                                                    "reasoning",
-                                                    data.path("iteration").asInt())),
+                            reasoningMessageId(event.turnId(), data.path("iteration").asInt()),
                             data.path("phase").asText()));
         } else if ("step/phase".equals(event.type()) && steps.containsKey(stepId)) {
             steps.put(stepId, new Step(steps.get(stepId).messageId(), data.path("phase").asText()));
@@ -121,7 +134,7 @@ final class AgentScopeMessageEvents {
                 return Output.none();
             }
             long attempt = previous == null ? 1 : Math.addExact(previous.attempt(), 1);
-            versions.put(id, new Version(attempt, 0, null, null));
+            versions.put(id, new Version(attempt, 0, null, null, false));
             calls.put(callId, new Reference(id, attempt));
         } else if ("model/chunk".equals(event.type()) || "model/end".equals(event.type())) {
             var reference = calls.get(data.path("modelCallId").asText());
@@ -145,12 +158,13 @@ final class AgentScopeMessageEvents {
             Msg message =
                     JsonUtils.getJsonCodec().convertValue(event.data().get("message"), Msg.class);
             String id = messageId(event.turnId(), message);
-            var publicMessage = AgentScopeMessages.output(message, id);
+            var publicMessage = AgentScopeMessages.output(message, id, saveThinking);
             if (publicMessage.content().isEmpty()
+                    && publicMessage.thinking().isEmpty()
                     && (!message.hasContentBlocks(ToolUseBlock.class)
                             || "run/output".equals(event.type()))) return Output.none();
             String hash = DurableJson.hash(publicMessage);
-            var version = versions.getOrDefault(id, new Version(0, 0, null, null));
+            var version = versions.getOrDefault(id, new Version(0, 0, null, null, false));
             var reference = nativeMessages.get(nativeKey(event.turnId(), message.getId()));
             if (reference != null && reference.attempt() < version.attempt()) return Output.none();
             if (Objects.equals(hash, version.completedHash())) return Output.none();
@@ -158,7 +172,13 @@ final class AgentScopeMessageEvents {
                     version.completedHash() == null
                             ? version.revision()
                             : Math.addExact(version.revision(), 1);
-            version = new Version(version.attempt(), revision, version.replyId(), hash);
+            version =
+                    new Version(
+                            version.attempt(),
+                            revision,
+                            version.replyId(),
+                            hash,
+                            version.textStarted());
             versions.put(id, version);
             var output = payload(id, version, message.getTextContent());
             output.set("message", DurableJson.value(publicMessage));
@@ -175,7 +195,11 @@ final class AgentScopeMessageEvents {
             versions.put(
                     reference.messageId(),
                     new Version(
-                            version.attempt(), Math.addExact(version.revision(), 1), null, null));
+                            version.attempt(),
+                            Math.addExact(version.revision(), 1),
+                            null,
+                            null,
+                            false));
         }
     }
 
@@ -192,7 +216,14 @@ final class AgentScopeMessageEvents {
         // model request. Replace the old partial output instead of appending it again.
         if (version.replyId() != null && !version.replyId().equals(replyId))
             revision = Math.addExact(revision, 1);
-        version = new Version(version.attempt(), revision, replyId, null);
+        boolean textStarted = !started && version.textStarted();
+        version =
+                new Version(
+                        version.attempt(),
+                        revision,
+                        replyId,
+                        null,
+                        textStarted || "presentation/text".equals(observation.type()));
         versions.put(step.messageId(), version);
         if ("presentation/tool_arguments".equals(observation.type())) {
             var output = payload(step.messageId(), version, data.path("text").asText());
@@ -202,8 +233,10 @@ final class AgentScopeMessageEvents {
         }
         var output = payload(step.messageId(), version, data.path("text").asText());
         if (data.hasNonNull("blockId")) output.set("blockId", data.get("blockId"));
+        if ("presentation/thinking".equals(observation.type()))
+            return Output.live(live(observation, "", "thinking.delta", output));
         var delta = live(observation, "", "message.delta", output);
-        if (!started) return Output.live(delta);
+        if (textStarted) return Output.live(delta);
         var start = payload(step.messageId(), version, "");
         start.remove("text");
         return Output.live(live(observation, ":start", "message.started", start), delta);

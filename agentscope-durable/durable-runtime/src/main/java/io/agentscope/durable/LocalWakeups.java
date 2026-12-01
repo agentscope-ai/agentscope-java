@@ -25,9 +25,6 @@ import java.util.function.Consumer;
 final class LocalWakeups implements Wakeups {
     private record Listener(Consumer<SessionKey> callback) {}
 
-    private record ModelListener(Consumer<ModelExecutions.Progress> callback) {}
-
-    private final CopyOnWriteArrayList<ModelListener> modelListeners = new CopyOnWriteArrayList<>();
     private final CopyOnWriteArrayList<Listener> listeners = new CopyOnWriteArrayList<>();
 
     @Override
@@ -50,32 +47,5 @@ final class LocalWakeups implements Wakeups {
         var listener = new Listener(Objects.requireNonNull(callback));
         listeners.add(listener);
         return () -> listeners.removeIf(current -> current == listener);
-    }
-
-    @Override
-    public boolean hasModelProgress() {
-        return true;
-    }
-
-    @Override
-    public void publishModel(ModelExecutions.Progress progress) {
-        Objects.requireNonNull(progress);
-        RuntimeException failure = null;
-        for (var listener : modelListeners) {
-            try {
-                listener.callback().accept(progress);
-            } catch (RuntimeException error) {
-                if (failure == null) failure = error;
-                else if (failure != error) failure.addSuppressed(error);
-            }
-        }
-        if (failure != null) throw failure;
-    }
-
-    @Override
-    public AutoCloseable subscribeModels(Consumer<ModelExecutions.Progress> callback) {
-        var listener = new ModelListener(Objects.requireNonNull(callback));
-        modelListeners.add(listener);
-        return () -> modelListeners.removeIf(current -> current == listener);
     }
 }

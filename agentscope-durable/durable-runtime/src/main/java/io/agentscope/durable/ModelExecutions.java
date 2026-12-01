@@ -17,8 +17,6 @@ package io.agentscope.durable;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import io.agentscope.durable.DurableTypes.ThreadKey;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Objects;
 
 /** The Agent's view of an asynchronous model execution. Operations perform blocking storage I/O. */
@@ -69,78 +67,23 @@ public interface ModelExecutions {
         }
     }
 
-    record View(
-            Status status, long generation, long nextSequence, Outcome outcome, long progressAt) {
+    record View(Status status, long generation, Outcome outcome, JsonNode response) {
         public boolean available() {
-            return nextSequence > 0 || outcome != null;
+            return outcome != null;
         }
     }
 
-    /** A batch cursor always points to the first sequence of a committed batch. */
-    record Batch(Key key, long generation, long firstSequence, List<JsonNode> chunks) {
-        public Batch {
-            Objects.requireNonNull(key, "key");
-            chunks = List.copyOf(chunks);
-            if (generation < 1
-                    || firstSequence < 0
-                    || chunks.isEmpty()
-                    || chunks.stream().anyMatch(chunk -> !chunk.isObject()))
-                throw new IllegalArgumentException("Invalid model output batch");
-        }
-
-        public long nextSequence() {
-            return Math.addExact(firstSequence, chunks.size());
-        }
-    }
-
-    /** An advisory, committed output watermark. The ledger still validates every batch. */
-    record Progress(Key key, long generation, long nextSequence, boolean terminal) {
-        public Progress {
+    /** One complete, immutable provider response. */
+    record Result(Key key, long generation, JsonNode response) {
+        public Result {
             Objects.requireNonNull(key);
-            if (generation < 0 || nextSequence < 0)
-                throw new IllegalArgumentException("Invalid model output watermark");
+            if (generation < 1 || response == null || !response.isObject())
+                throw new IllegalArgumentException("Invalid completed model response");
         }
-
-        public boolean follows(Progress previous) {
-            return previous == null
-                    || generation > previous.generation
-                    || generation == previous.generation
-                            && (nextSequence > previous.nextSequence
-                                    || nextSequence == previous.nextSequence
-                                            && terminal
-                                            && !previous.terminal);
-        }
-    }
-
-    record OutputWindow(View view, List<Batch> batches) {
-        public OutputWindow {
-            batches = List.copyOf(batches);
-        }
-    }
-
-    /** A dropped notification is repaired by reading the next contiguous committed range. */
-    default OutputWindow readWindow(Key key, long generation, long firstSequence, int limit) {
-        if (generation < 0 || firstSequence < 0 || limit < 1 || limit > 32)
-            throw new IllegalArgumentException("Invalid model output window");
-        var view = query(key);
-        var batches = new ArrayList<Batch>();
-        if (view != null && (generation == 0 || generation == view.generation())) {
-            long next = firstSequence;
-            while (batches.size() < limit && next < view.nextSequence()) {
-                var batch = readOutput(key, view.generation(), next);
-                if (batch == null) break;
-                next = batch.nextSequence();
-                batches.add(batch);
-            }
-        }
-        return new OutputWindow(view, batches);
     }
 
     void submit(Request request);
 
     /** Null before this request is admitted. */
     View query(Key key);
-
-    /** Null when the requested batch is not committed yet. */
-    Batch readOutput(Key key, long generation, long firstSequence);
 }

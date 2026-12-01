@@ -96,10 +96,12 @@ public sealed interface SessionStreamEvent
                             event.runId(),
                             event.stepId(),
                             data);
-            case "message.delta" ->
+            case "message.delta", "thinking.delta" ->
                     new EventDelta(
                             data.required("messageId").asText(),
-                            EventDeltaType.MESSAGE,
+                            "thinking.delta".equals(event.type())
+                                    ? EventDeltaType.THINKING
+                                    : EventDeltaType.MESSAGE,
                             data.path("blockId").asText(null),
                             event.threadId(),
                             event.turnId(),

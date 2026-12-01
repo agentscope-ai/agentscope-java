@@ -77,12 +77,6 @@ public final class DurableEventSchemas {
                             if (!(data.get("replyDeadline") instanceof Number deadline)
                                     || deadline.longValue() <= 0)
                                 throw new IllegalArgumentException("Invalid model reply deadline");
-                            if (!(data.get("idleMillis") instanceof Number idle)
-                                    || idle.longValue() <= 0
-                                    || !(data.get("sequence") instanceof Number sequence)
-                                    || sequence.longValue() < -1)
-                                throw new IllegalArgumentException("Invalid model reply progress");
-                            text(data, "workerAttempt");
                         },
                         (state, data) -> {}));
         registry.register(

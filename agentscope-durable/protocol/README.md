@@ -309,10 +309,10 @@ AgentScope declares `TOOL_BOUNDARY` recovery and `DELTA` event delivery.
 Recovery operates on native journal boundaries, not on a serialized Java stack.
 Private Frames and native checkpoints never appear in public snapshots.
 
-The current Java transactional Session layout is format **26**. The Worker
-ledger uses format **3** and the Brain queued transport uses format **5**. These are internal storage
-formats, distinct from the `durable.v1` wire version; old unreleased layouts are
-rejected rather than silently upgraded.
+The current Java transactional Session layout is format **27**. The Model Worker
+ledger uses format **1**. These are internal storage formats distinct from the
+`durable.v1` wire version. A Model Worker publishes its terminal outcome and the
+complete result locator in the same commit as the Thread ready condition.
 
 ## Public content, events, and replay
 
@@ -322,7 +322,9 @@ audio, and video. Media sources are URLs with optional MIME type, or base64 data
 with a required MIME type. Arbitrary native objects are not accepted as prompts.
 
 The final AgentScope Turn output is a public Message containing schema version,
-message ID, role, and content. Native reasoning and private metadata are excluded.
+message ID, role, and content. When the AgentScope adapter enables saving thinking,
+the completed message can also include a `thinking` array of aggregated text blocks.
+Private metadata and provider replay context stay outside public messages.
 Artifact events publish references; URI access, storage, and retention remain
 host responsibilities, and publishing a reference does not upload a file.
 
@@ -350,8 +352,8 @@ Messages are keyed by `messageId`. A newer committed attempt or revision replace
 projected message. Distinct reasoning rounds produce distinct assistant messages
 within one Turn. Logical IDs survive Run/Step changes. A new model request increments
 attempt. Replaying a committed response retains attempt and advances revision when
-replacing incomplete presentation. Opted-in live `message.delta` and
-`tool.arguments.delta` frames have no durable sequence or cursor.
+replacing incomplete presentation. Opted-in live `message.delta`,
+`thinking.delta` and `tool.arguments.delta` frames have no durable sequence or cursor.
 
 Tool views merge by `tool:` plus the canonical digest of
 `[threadId, turnId, callId]`. Native tool facts and external execution facts share

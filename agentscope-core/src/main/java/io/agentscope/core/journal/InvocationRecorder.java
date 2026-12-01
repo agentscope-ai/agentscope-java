@@ -24,6 +24,7 @@ import io.agentscope.core.event.ExternalExecutionResultEvent;
 import io.agentscope.core.event.RequireExternalExecutionEvent;
 import io.agentscope.core.event.RequireUserConfirmEvent;
 import io.agentscope.core.event.TextBlockDeltaEvent;
+import io.agentscope.core.event.ThinkingBlockDeltaEvent;
 import io.agentscope.core.event.ToolCallDeltaEvent;
 import io.agentscope.core.event.ToolResultEndEvent;
 import io.agentscope.core.event.UserConfirmResultEvent;
@@ -439,6 +440,11 @@ public final class InvocationRecorder {
 
     /** Give the host a separate presentation lane without assigning a durable sequence. */
     public void observation(String type, Map<String, Object> payload) {
+        observation(type, payload, true);
+    }
+
+    private void observation(
+            String type, Map<String, Object> payload, boolean recordWithoutLiveLane) {
         var data = new LinkedHashMap<>(payload);
         synchronized (this) {
             check();
@@ -447,14 +453,15 @@ public final class InvocationRecorder {
                 messageModelCalls.put(chunk.getId(), String.valueOf(data.get("modelCallId")));
         }
         if (!log.observe(
-                writer,
-                new ThreadJournal.Observation(
-                        UUID.randomUUID().toString(),
-                        System.currentTimeMillis(),
-                        type,
-                        runId,
-                        turnId,
-                        data))) append(type, data);
+                        writer,
+                        new ThreadJournal.Observation(
+                                UUID.randomUUID().toString(),
+                                System.currentTimeMillis(),
+                                type,
+                                runId,
+                                turnId,
+                                data))
+                && recordWithoutLiveLane) append(type, data);
     }
 
     // Map<String, Object> erases polymorphic block types in Jackson. Preserve their discriminator
@@ -1049,6 +1056,17 @@ public final class InvocationRecorder {
         // A forwarded child's requests belong to its own journal, never the parent's inbox.
         if (event.getExecution() != null && !runId.equals(event.getExecution().runId())) return;
         if (event.getSource() != null && !event.getSource().isBlank()) return;
+        if (event instanceof ThinkingBlockDeltaEvent delta) {
+            if (delta.getDelta() != null && !delta.getDelta().isEmpty())
+                observation(
+                        "presentation/thinking",
+                        Map.of(
+                                "replyId", delta.getReplyId(),
+                                "blockId", delta.getBlockId(),
+                                "text", delta.getDelta()),
+                        false);
+            return;
+        }
         if (event instanceof TextBlockDeltaEvent delta) {
             if (delta.getDelta() != null && !delta.getDelta().isEmpty())
                 observation(

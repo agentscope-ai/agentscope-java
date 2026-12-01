@@ -119,15 +119,16 @@ and keep provider I/O deferred.
 
 ### Run model reasoning in a Durable Worker
 
-Use `withModelExecutions` to hand off reasoning from a ReAct or Harness Agent to a
-`ModelWorker`. The Agent saves its recovery position before submitting a model
-request. The Worker claims a lease for the request's route, runs the provider and
-commits output in ordered batches. The first committed batch makes the original
-Turn runnable. Any compatible Runtime can replay committed batches and read
-subsequent ones using the same Session, Thread, Turn and model call IDs. Later
-Turns on the same Thread remain queued until the current Turn settles.
+Use `withModelExecutions` to hand off reasoning from a ReAct or Harness Agent to
+a `ModelWorker`. The Brain commits the recovery position and model request intent
+before handing off the call. The Worker claims the request by route, starts the
+provider under a lease, and aggregates chunks in memory. On completion, it stores
+the full result and atomically commits its reference, the terminal outcome and
+the ready condition for the waiting Thread. The Brain reads the completed result
+once and resumes the native loop at the saved position. Later Turns on the same
+Thread remain queued until the current Turn settles.
 
-For a local deployment, use SQLite for both records and output bytes:
+For a local deployment, use SQLite for both records and result bytes:
 
 ```java
 var records = JdbcRecordStore.sqlite(Path.of("./durable.db"));
@@ -150,77 +151,22 @@ Keep the Worker and Runtime running for the lifetime of their hosts and close
 them at shutdown. The resolver passed to `ModelExecutor.using` resolves the
 requested model name using the Worker's provider configuration.
 
-In a distributed deployment, share a transactional record database, such as
-PostgreSQL through `JdbcRecordStore`, across the Session backend, Agent and Worker.
-The database stores the execution state, output sequence and storage references.
-Supply a shared `S3ObjectStore` or `OssObjectStore` to both
-`TransactionalSessionBackend` and `ObjectModelOutputStore` so handed-off model
-chunks live in object storage. The Agent reads committed batches in sequence for the
-current generation. Direct calls keep partial responses in invocation memory and
-persist the completed response for replay. Use `RocketMqWakeups` to notify
-Workers and Runtimes of changes. A bounded check of committed progress repairs delayed
-or lost notifications.
+For separate hosts, share a transactional record database such as PostgreSQL and a
+durable object store such as `S3ObjectStore` or `OssObjectStore`. Configure
+`RocketMqWakeups` for delivery hints. If a hint is missing, the Worker can still
+discover admitted requests and the Brain can repair readiness from committed state.
+A custom `ModelOutputStore` must return a stable locator for the complete result and
+read it from another instance for as long as the Turn can be recovered.
 
-A custom `ModelOutputStore` can use a replayable message broker as its output
-store. Its `write` returns a stable locator, such as a topic, partition and offset.
-Its `read` must be able to retrieve that exact batch from another instance until
-the Turn no longer needs to resume. The runtime commits the locator only after
-the write succeeds. If a Worker loses its lease after starting a provider call,
-the execution settles as `UNKNOWN` and the Runtime can handle that outcome
-without automatically issuing a second provider call.
+If a Worker loses its lease after starting the provider and before committing a
+result, the execution becomes `UNKNOWN`. Recovery will not automatically repeat
+that provider call. A provider failure explicitly classified as retryable can
+consume the host retry budget and dispatch a new call on the same Turn. Configure
+the reply deadline using `withModelExecutions(executions, route, timeout)`.
 
-### Dispatch reasoning to a model queue
-
-Register `adapter.withQueuedModel(publisher)` as the harness for this definition. Both
-ReAct and Harness factories support this option. The publisher receives a
-`QueuedModelRequest` with the target Thread and Turn, call ID, model, prepared
-messages, tool schemas and generation options. Acknowledge only after the broker accepts the
-request. Recovery can repeat a send whose acknowledgement was lost, using the same call ID,
-and may trigger another provider request. Workers use their configured provider credentials.
-Harness memory and finalization model calls keep their own execution path.
-
-The adapter commits the prepared request and Agent recovery position before dispatch. Once
-dispatched, the Turn waits without holding its Runtime invocation. Replies resume the same
-Turn on any compatible Runtime that shares the backend. Later Turns on the same Thread
-can be submitted and remain queued behind it. To wake the waiting Turn, the reply consumer
-uses the original request's Thread and Turn:
-
-```java
-var turn = runtime.getSession(request.thread().session())
-        .getThread(request.thread().threadId()).getTurn(request.turnId());
-String deliveryId = java.util.UUID.randomUUID().toString();
-boolean accepted = QueuedModelRequest.begin(turn, request.callId(), deliveryId);
-```
-
-Call begin once before generation. If accepted is false, acknowledge the MQ delivery and return. Every frame from an accepted generation uses the same delivery ID.
-
-```java
-var signal = QueuedModelRequest.reply(
-        request.callId(), deliveryId, sequence, chatResponse, last);
-boolean stored = QueuedModelRequest.accept(turn, signal);
-```
-
-A false stored result is an authoritative ignored reply and can also be acknowledged.
-
-Start at sequence zero. A complete response uses a single terminal frame. For streaming,
-use consecutive sequence numbers and mark the last frame terminal. A terminal frame may
-omit the response if all chunks were sent earlier. Use `QueuedModelRequest.failure` for
-a terminal error. Acknowledge each broker delivery after the signal is persisted. Retrying
-the same frame uses the same signal ID and payload. The first frame wakes a compatible
-host, which displays ordered deltas and advances the ReAct loop after the terminal frame.
-
-By default, the adapter uses a five-minute idle timeout, initially measured from broker acceptance.
-Each newly consumed ordered frame renews the persisted deadline. Replaying frames after a Runtime replacement does not renew it.
-Set a different budget with `withQueuedModel(publisher, Duration.ofMinutes(15))`. The deadline
-is persisted across Runtime replacements. At the deadline, a missing frame fails the Turn with
-the call ID and expected sequence. A replacement can still process replies already available.
-If a collector dies after publishing a partial reply, its replacement replays the persisted
-chunks with the same message ID and attempt and a higher presentation revision. Clients replace
-the previous partial text when that revision starts.
-Malformed reply frames fail the Turn before later chunks can trigger tools.
-With a configured fallback model, a provider failure before the first response can dispatch the
-fallback as a separate call. A replacement host resumes that call. Suspending the host, an invalid
-frame, or a failure after the first response does not trigger another model dispatch.
+A Worker can optionally publish previews through `ModelWorker.Previews`. Supply a
+host-approved projector that returns only blocks safe for live viewers. The
+preview transport may lose a frame without affecting recovery or the final message.
 
 ## Reconnect and control tasks
 
@@ -533,12 +479,12 @@ Durable stores two event classes internally and exposes one typed SDK stream:
 | Delivery | Contract | Typical use |
 | --- | --- | --- |
 | `PublicEvent` | Persisted, sequenced, cursor-addressable and replayable | task state, completed messages, tool state, audit and recovery |
-| internal `LiveEvent` | Best effort, connection-time only, no cursor or replay | text and tool-argument previews |
+| internal `LiveEvent` | Best effort, connection-time only, no cursor or replay | text, thinking and tool-argument previews |
 
 Applications consume the sealed `SessionStreamEvent` union: `Committed` wraps a `PublicEvent`,
 `PreviewStarted` announces a preview, `EventDelta` carries an opted-in increment, and
 `SnapshotReset` replaces local durable state after resynchronization. Only `Committed` contains a
-Durable cursor. `EventStreamOptions.deltas(...)` enables message or tool-argument previews for one
+Durable cursor. `EventStreamOptions.deltas(...)` enables message, thinking or tool-argument previews for one
 stream connection; the default delivers durable facts only.
 
 ```java
@@ -554,6 +500,14 @@ try (var stream = session.streamEvents(options)) {
     stream.forEach(event -> render(event));
 }
 ```
+
+For AgentScope Agents, enable thinking previews on the adapter with
+`withThinking(new AgentScopeAdapter.ThinkingPolicy(true, false))` and subscribe with
+`EventDeltaType.THINKING`. Each `thinking.delta` is a live presentation frame with
+no durable cursor. The second policy flag allows the completed public message to
+include its aggregated `thinking` blocks. Both flags default to false and can be
+set independently. The public policy does not change the private provider context
+used for model recovery.
 
 `listEvents(cursor, limit)` always returns only persisted `PublicEvent` values. Durable applications
 do not consume Core/Harness `AgentEvent`, `JournalEvent` or the internal live transport type.
@@ -1229,7 +1183,7 @@ and runs only subsequent work.
 
 The neutral protocol rejects duplicate JSON keys, multiple root values and numbers that
 lose decimal precision when canonicalized. Encode exact large numbers as strings.
-The Java Session storage layout is format 26. The backend rejects records with a different format.
+The Java Session storage layout is format 27. The backend rejects records with a different format.
 
 ## Frozen tools on Brain and Hands
 
@@ -1450,26 +1404,3 @@ original wait deadline. Child completion commits the fact that makes the awaitin
 The waiting tool's progress includes the Job ID and deadline in epoch milliseconds.
 After admission, cancelling the caller or its wait leaves the Job running. To stop the Job,
 cancel its child Turn using the reference returned in the receipt.
-
-Publisher RuntimeExceptions represent unknown broker acceptance and use the bounded host recovery policy with the same call ID. Throw a DurableException with an explicit code for definite rejection. Reply consumers can use QueuedModelRequest.accept to persist replies and safely acknowledge late deliveries to completed or cancelling Turns. Duplicate provider billing after uncertain provider acceptance remains possible.
-
-Workers start each generation with `QueuedModelRequest.begin(turn, callId, deliveryId)`.
-Use a unique delivery ID for each replacement generation, and reuse it when retrying that
-generation's begin command. Check its boolean result before calling the provider. A false
-result means the call is sealed or the Turn has ended and the delivery can be acknowledged.
-Pass the delivery ID to the attempt-aware `reply` and `failure` overloads. The backend assigns
-begin commands a monotonic epoch inside its transaction. New attempts replace previously
-displayed partial text on the original Turn. Old-attempt replies return an ignored receipt
-and can be acknowledged, including conflicting late content. After receiving the ordered
-terminal frame, the collector atomically seals the winning attempt before allowing tool dispatch.
-A concurrent takeover forces collector recovery, and a sealed call rejects further takeovers.
-
-The Throwable failure overload classifies provider HTTP 429 and 5xx, I/O failures and timeouts
-as transient. Other HTTP statuses and unclassified errors are permanent. Workers can specify
-retryability explicitly. Transient errors consume the persisted host retry budget and dispatch
-a successor model call on the same Turn. Permanent errors retain the configured fallback
-behavior. The queue collector emits the standard model request started, usage and ended events
-through the core request observer. These events describe collector observation, and a collector
-replacement starts a new observation of persisted replies.
-
-Collectors subscribe to the configured backend wakeups before reading replies and unsubscribe on completion, failure or cancellation. Lost hints are repaired by bounded backoff polling up to one second. Beginning a worker generation keeps the Turn suspended until its first response arrives.

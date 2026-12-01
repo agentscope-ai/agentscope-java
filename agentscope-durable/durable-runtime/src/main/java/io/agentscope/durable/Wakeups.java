@@ -57,18 +57,6 @@ public interface Wakeups {
 
     AutoCloseable subscribe(Consumer<SessionKey> listener);
 
-    default void publishModel(ModelExecutions.Progress progress) {
-        publish(progress.key().thread().session());
-    }
-
-    default AutoCloseable subscribeModels(Consumer<ModelExecutions.Progress> listener) {
-        return () -> {};
-    }
-
-    default boolean hasModelProgress() {
-        return false;
-    }
-
     default boolean hasNotifications() {
         return true;
     }

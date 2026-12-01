@@ -703,6 +703,10 @@
           "items": {
             "$ref": "#/$defs/content"
           }
+        },
+        "thinking": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
         }
       }
     },

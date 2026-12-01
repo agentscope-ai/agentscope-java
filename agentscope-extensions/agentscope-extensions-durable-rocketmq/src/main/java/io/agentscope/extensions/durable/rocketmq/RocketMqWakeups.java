@@ -19,7 +19,6 @@ package io.agentscope.extensions.durable.rocketmq;
 import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableTypes.SessionKey;
-import io.agentscope.durable.ModelExecutions.Progress;
 import io.agentscope.durable.Wakeups;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -35,7 +34,6 @@ import org.apache.rocketmq.client.apis.producer.Producer;
 
 /** RocketMQ 5 gRPC transport. Host owns topic/ACL/provisioning and the supplied SDK clients. */
 public final class RocketMqWakeups implements Wakeups, AutoCloseable {
-    static final String MODEL_PROGRESS = "model-progress";
     private final ClientServiceProvider provider;
     private final Producer producer;
     private final SimpleConsumer consumer;
@@ -45,8 +43,6 @@ public final class RocketMqWakeups implements Wakeups, AutoCloseable {
     private record Listener<T>(Consumer<T> callback) {}
 
     private final CopyOnWriteArrayList<Listener<SessionKey>> listeners =
-            new CopyOnWriteArrayList<>();
-    private final CopyOnWriteArrayList<Listener<Progress>> modelListeners =
             new CopyOnWriteArrayList<>();
     private final Object lifecycle = new Object();
     private volatile boolean closed;
@@ -67,15 +63,6 @@ public final class RocketMqWakeups implements Wakeups, AutoCloseable {
 
     @Override
     public void publish(SessionKey session) {
-        send(session, session, null);
-    }
-
-    @Override
-    public void publishModel(Progress progress) {
-        send(progress.key().thread().session(), progress, MODEL_PROGRESS);
-    }
-
-    private void send(SessionKey session, Object payload, String tag) {
         if (closed) throw new IllegalStateException("Wakeups closed");
         try {
             var message =
@@ -83,10 +70,9 @@ public final class RocketMqWakeups implements Wakeups, AutoCloseable {
                             .setTopic(topic)
                             .setKeys(session.storageKey())
                             .setBody(
-                                    DurableJson.value(payload)
+                                    DurableJson.value(session)
                                             .toString()
                                             .getBytes(StandardCharsets.UTF_8));
-            if (tag != null) message.setTag(tag);
             producer.send(message.build());
         } catch (Exception error) {
             throw new DurableException(
@@ -95,18 +81,8 @@ public final class RocketMqWakeups implements Wakeups, AutoCloseable {
     }
 
     @Override
-    public boolean hasModelProgress() {
-        return true;
-    }
-
-    @Override
     public AutoCloseable subscribe(Consumer<SessionKey> listener) {
         return subscribe(listeners, listener);
-    }
-
-    @Override
-    public AutoCloseable subscribeModels(Consumer<Progress> listener) {
-        return subscribe(modelListeners, listener);
     }
 
     private <T> AutoCloseable subscribe(
@@ -134,8 +110,7 @@ public final class RocketMqWakeups implements Wakeups, AutoCloseable {
         try {
             while (!closed) {
                 synchronized (lifecycle) {
-                    while (!closed && listeners.isEmpty() && modelListeners.isEmpty())
-                        lifecycle.wait();
+                    while (!closed && listeners.isEmpty()) lifecycle.wait();
                 }
                 if (closed) return;
                 try {
@@ -149,15 +124,8 @@ public final class RocketMqWakeups implements Wakeups, AutoCloseable {
                             body.get(bytes);
                             var payload =
                                     DurableJson.parse(new String(bytes, StandardCharsets.UTF_8));
-                            boolean accepted =
-                                    message.getTag().filter(MODEL_PROGRESS::equals).isPresent()
-                                            ? deliver(
-                                                    modelListeners,
-                                                    DurableJson.convert(payload, Progress.class))
-                                            : deliver(
-                                                    listeners,
-                                                    DurableJson.convert(payload, SessionKey.class));
-                            if (accepted) consumer.ack(message);
+                            if (deliver(listeners, DurableJson.convert(payload, SessionKey.class)))
+                                consumer.ack(message);
                         } catch (Exception error) {
                             if (!closed) report(error);
                         }
@@ -204,7 +172,6 @@ public final class RocketMqWakeups implements Wakeups, AutoCloseable {
             if (closed) return;
             closed = true;
             listeners.clear();
-            modelListeners.clear();
             lifecycle.notifyAll();
             if (worker != null) worker.shutdownNow();
         }

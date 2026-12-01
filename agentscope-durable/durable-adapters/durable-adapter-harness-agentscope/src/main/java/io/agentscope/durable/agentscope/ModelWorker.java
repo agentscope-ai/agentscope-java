@@ -15,31 +15,50 @@
  */
 package io.agentscope.durable.agentscope;
 
+import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ThinkingBlock;
+import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.ExecutionConfig;
+import io.agentscope.core.util.JsonUtils;
 import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableException.Code;
 import io.agentscope.durable.DurableJson;
+import io.agentscope.durable.DurableTypes.LiveEvent;
+import io.agentscope.durable.LiveEvents;
 import io.agentscope.durable.ModelExecutionStore;
 import io.agentscope.durable.ModelExecutionStore.Lease;
-import io.agentscope.durable.ModelExecutions.Batch;
 import io.agentscope.durable.ModelExecutions.Outcome;
 import io.agentscope.durable.ModelExecutions.Status;
 import java.time.Duration;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiFunction;
 import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
-import reactor.core.publisher.Signal;
 import reactor.core.publisher.Sinks;
 import reactor.core.scheduler.Schedulers;
 
 /** An explicitly started, bounded Model Worker. One instance executes one call at a time. */
 public final class ModelWorker implements AutoCloseable {
+    /** The Worker host applies its display policy before a provider chunk reaches subscribers. */
+    public record Previews(
+            LiveEvents events,
+            BiFunction<QueuedModelRequest, ChatResponse, List<ContentBlock>> project) {
+        public Previews {
+            Objects.requireNonNull(events);
+            Objects.requireNonNull(project);
+        }
+    }
+
+    private final Previews previews;
     private final ModelExecutionStore store;
     private final String route;
     private final ModelExecutor executor;
@@ -61,6 +80,17 @@ public final class ModelWorker implements AutoCloseable {
             ModelExecutor executor,
             Duration leaseDuration,
             Duration pollInterval) {
+        this(store, route, executor, leaseDuration, pollInterval, null);
+    }
+
+    public ModelWorker(
+            ModelExecutionStore store,
+            String route,
+            ModelExecutor executor,
+            Duration leaseDuration,
+            Duration pollInterval,
+            Previews previews) {
+        this.previews = previews;
         this.store = Objects.requireNonNull(store, "store");
         this.route = DurableJson.text(route, "model route");
         this.executor = Objects.requireNonNull(executor, "executor");
@@ -119,7 +149,7 @@ public final class ModelWorker implements AutoCloseable {
             if (!request.executionKey().equals(key))
                 throw new DurableException(Code.INVALID, "Model payload identity differs");
         } catch (IllegalArgumentException | DurableException error) {
-            store.complete(lease, new Outcome(Status.FAILED, "Invalid model request", false));
+            store.complete(lease, new Outcome(Status.FAILED, "Invalid model request", false), null);
             return;
         }
         var heartbeat =
@@ -129,7 +159,7 @@ public final class ModelWorker implements AutoCloseable {
                             thread.setDaemon(true);
                             return thread;
                         });
-        var lost = Sinks.<Throwable>one();
+        var lost = Sinks.<Void>empty();
         long interval = leaseDuration.toMillis() / 3;
         try {
             store.begin(lease);
@@ -138,79 +168,117 @@ public final class ModelWorker implements AutoCloseable {
                         try {
                             store.renew(lease, leaseDuration);
                         } catch (RuntimeException error) {
-                            lost.tryEmitValue(error);
+                            lost.tryEmitEmpty();
+                            if (!(error instanceof DurableException failure
+                                    && failure.code() == Code.FENCED)) report(error);
                         }
                     },
                     interval,
                     interval,
                     TimeUnit.MILLISECONDS);
-            var next = new AtomicLong();
+            var capture = new ModelCapture();
+            var previewSequence = new AtomicLong();
             Flux.defer(() -> executor.execute(request))
+                    .doOnNext(
+                            chunk -> {
+                                capture.accept(chunk);
+                                publishPreview(request, lease.epoch(), previewSequence, chunk);
+                            })
                     .materialize()
-                    .bufferTimeout(32, Duration.ofMillis(25), true)
+                    .filter(signal -> !signal.isOnNext())
                     .concatMap(
-                            events ->
+                            signal ->
                                     Mono.fromRunnable(
                                                     () -> {
-                                                        var chunks =
-                                                                events.stream()
-                                                                        .filter(Signal::isOnNext)
-                                                                        .map(
-                                                                                event ->
-                                                                                        DurableJson
-                                                                                                .value(
-                                                                                                        event
-                                                                                                                .get()))
-                                                                        .toList();
-                                                        var batch =
-                                                                chunks.isEmpty()
-                                                                        ? null
-                                                                        : new Batch(
-                                                                                key,
-                                                                                lease.epoch(),
-                                                                                next.get(),
-                                                                                chunks);
-                                                        var end = events.get(events.size() - 1);
-                                                        Outcome outcome = null;
-                                                        if (end.isOnComplete())
-                                                            outcome =
+                                                        if (signal.isOnComplete()) {
+                                                            store.complete(
+                                                                    lease,
                                                                     new Outcome(
                                                                             Status.SUCCEEDED,
                                                                             null,
-                                                                            false);
-                                                        if (end.isOnError()) {
+                                                                            false),
+                                                                    DurableJson.parse(
+                                                                            JsonUtils.getJsonCodec()
+                                                                                    .toJson(
+                                                                                            capture
+                                                                                                    .finalResponse())));
+                                                        } else {
                                                             var error =
                                                                     Objects.requireNonNull(
-                                                                            end.getThrowable());
-                                                            outcome =
+                                                                            signal.getThrowable());
+                                                            store.complete(
+                                                                    lease,
                                                                     new Outcome(
                                                                             Status.FAILED,
                                                                             error.getClass()
                                                                                     .getSimpleName(),
                                                                             ExecutionConfig
                                                                                     .RETRYABLE_ERRORS
-                                                                                    .test(error));
-                                                        }
-                                                        if (batch != null) {
-                                                            if (outcome == null)
-                                                                store.append(lease, batch);
-                                                            else
-                                                                store.complete(
-                                                                        lease, batch, outcome);
-                                                            next.set(batch.nextSequence());
-                                                        } else if (outcome != null) {
-                                                            store.complete(lease, outcome);
+                                                                                    .test(error)),
+                                                                    null);
                                                         }
                                                     })
                                             .subscribeOn(Schedulers.boundedElastic()),
                             1)
-                    .takeUntilOther(
-                            Mono.firstWithSignal(
-                                    lost.asMono().flatMap(Mono::error), stopped.asMono()))
+                    .takeUntilOther(Mono.firstWithSignal(lost.asMono(), stopped.asMono()))
                     .then()
                     .block();
         } finally {
             heartbeat.shutdownNow();
+        }
+    }
+
+    private void publishPreview(
+            QueuedModelRequest request, long generation, AtomicLong sequence, ChatResponse chunk) {
+        var target = request.preview();
+        if (previews == null || target == null) return;
+        try {
+            for (var block : previews.project().apply(request, chunk)) {
+                String text;
+                String type;
+                String blockId;
+                if (block instanceof TextBlock value) {
+                    text = value.getText();
+                    type = "message.delta";
+                    blockId = "text";
+                } else if (target.thinking() && block instanceof ThinkingBlock value) {
+                    text = value.getThinking();
+                    type = "thinking.delta";
+                    blockId = "thinking";
+                } else continue;
+                if (text == null || text.isEmpty()) continue;
+                long position = sequence.incrementAndGet();
+                previews.events()
+                        .publish(
+                                new LiveEvent(
+                                        "1",
+                                        request.callId() + ":" + generation + ":" + position,
+                                        request.thread().session(),
+                                        request.thread().threadId(),
+                                        request.turnId(),
+                                        target.runId(),
+                                        target.stepId(),
+                                        System.currentTimeMillis(),
+                                        type,
+                                        DurableJson.value(
+                                                Map.of(
+                                                        "messageId",
+                                                        target.messageId(),
+                                                        "blockId",
+                                                        blockId,
+                                                        "text",
+                                                        text,
+                                                        "attempt",
+                                                        target.attempt(),
+                                                        "revision",
+                                                        0,
+                                                        "workerGeneration",
+                                                        generation,
+                                                        "previewSequence",
+                                                        position))));
+            }
+        } catch (RuntimeException error) {
+            report(error);
         }
     }
 

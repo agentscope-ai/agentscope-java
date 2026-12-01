@@ -2877,66 +2877,38 @@ public abstract class SessionBackendContract {
     }
 
     @Test
-    void intermediateModelBatchDoesNotWaitForTheThreadRowLock() throws Exception {
-        Assumptions.assumeTrue(store.capabilities().sharedAcrossHosts());
+    void modelCompletionIsAtomicAndAnIdenticalReceiptIsIdempotent() {
         var receipt = submit();
         var call = new ModelExecutions.Key(receipt.thread(), receipt.turnId(), "model-call");
         var ledger =
                 new TransactionalModelExecutionStore(
                         store,
                         new ModelOutputStore() {
-                            public JsonNode write(ModelExecutions.Batch batch) {
-                                return DurableJson.value(batch);
+                            public JsonNode write(ModelExecutions.Result result) {
+                                return DurableJson.value(result);
                             }
 
-                            public ModelExecutions.Batch read(JsonNode locator) {
-                                return DurableJson.convert(locator, ModelExecutions.Batch.class);
+                            public ModelExecutions.Result read(JsonNode locator) {
+                                return DurableJson.convert(locator, ModelExecutions.Result.class);
                             }
                         },
                         Wakeups.none());
         ledger.submit(new ModelExecutions.Request(call, "model", DurableJson.value(Map.of())));
         var lease = ledger.claim(call, "model-worker", Duration.ofMinutes(1)).orElseThrow();
         ledger.begin(lease);
-        var chunk = DurableJson.value(Map.of("content", "part"));
-        ledger.append(lease, new ModelExecutions.Batch(call, lease.epoch(), 0, List.of(chunk)));
-        var pool = Executors.newFixedThreadPool(2);
-        var locked = new CountDownLatch(1);
-        var unlock = new CountDownLatch(1);
-        try {
-            var owner =
-                    pool.submit(
-                            () ->
-                                    store.transaction(
-                                            call.thread().storageKey(),
-                                            tx -> {
-                                                locked.countDown();
-                                                try {
-                                                    assertTrue(unlock.await(10, TimeUnit.SECONDS));
-                                                } catch (InterruptedException error) {
-                                                    Thread.currentThread().interrupt();
-                                                    throw new AssertionError(error);
-                                                }
-                                                return null;
-                                            }));
-            assertTrue(locked.await(5, TimeUnit.SECONDS));
-            pool.submit(
-                            () ->
-                                    ledger.append(
-                                            lease,
-                                            new ModelExecutions.Batch(
-                                                    call, lease.epoch(), 1, List.of(chunk))))
-                    .get(3, TimeUnit.SECONDS);
-            assertEquals(2, ledger.query(call).nextSequence());
-            unlock.countDown();
-            owner.get(5, TimeUnit.SECONDS);
-        } finally {
-            unlock.countDown();
-            pool.shutdownNow();
-        }
+        assertFalse(ledger.query(call).available());
+        var result = DurableJson.value(Map.of("content", "complete"));
         var outcome = new ModelExecutions.Outcome(ModelExecutions.Status.SUCCEEDED, null, false);
-        ledger.complete(lease, outcome);
-        assertEquals(outcome, ledger.readWindow(call, lease.epoch(), 0, 5).view().outcome());
-        assertEquals(2, ledger.readWindow(call, lease.epoch(), 0, 5).batches().size());
+        ledger.complete(lease, outcome, result);
+        ledger.complete(lease, outcome, result);
+        var view = ledger.query(call);
+        assertEquals(outcome, view.outcome());
+        assertEquals(result, view.response());
+        code(
+                DurableException.Code.FENCED,
+                () ->
+                        ledger.complete(
+                                lease, outcome, DurableJson.value(Map.of("content", "changed"))));
     }
 
     @Test

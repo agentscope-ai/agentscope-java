@@ -39,6 +39,7 @@ import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.durable.DurableException;
+import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableTypes.Lease;
 import io.agentscope.durable.DurableTypes.LeaseControl;
 import io.agentscope.durable.DurableTypes.SessionKey;
@@ -71,8 +72,7 @@ class AgentScopeExecutionHostSchedulingTest {
                         new ThreadJournal.Head(
                                 ThreadJournal.FORMAT_VERSION, facts.size(), 1, "owner", 100, null));
         when(journal.scan(0, facts.size())).thenReturn(facts);
-        return new AgentScopeExecutionHost(
-                durable, journal, null, executions, "route", TIMEOUT, null);
+        return new AgentScopeExecutionHost(durable, journal, executions, "route", TIMEOUT, null);
     }
 
     @Test
@@ -163,7 +163,11 @@ class AgentScopeExecutionHostSchedulingTest {
                         ignored -> {
                             assertNotSame(caller, Thread.currentThread());
                             return new ModelExecutions.View(
-                                    ModelExecutions.Status.RUNNING, 1, 1, null, 0);
+                                    ModelExecutions.Status.SUCCEEDED,
+                                    1,
+                                    new ModelExecutions.Outcome(
+                                            ModelExecutions.Status.SUCCEEDED, null, false),
+                                    DurableJson.value(Map.of("id", "response")));
                         });
         var host =
                 host(
@@ -175,17 +179,7 @@ class AgentScopeExecutionHostSchedulingTest {
                                 fact(
                                         2,
                                         DurableEventSchemas.MODEL_ACCEPTED,
-                                        Map.of(
-                                                "modelCallId",
-                                                "call",
-                                                "replyDeadline",
-                                                100L,
-                                                "idleMillis",
-                                                100L,
-                                                "sequence",
-                                                -1L,
-                                                "workerAttempt",
-                                                "0"))),
+                                        Map.of("modelCallId", "call", "replyDeadline", 100L))),
                         executions);
         var recorder = mock(InvocationRecorder.class);
         when(recorder.executionPosition()).thenReturn(new AgentExecutionPosition(0, 0));

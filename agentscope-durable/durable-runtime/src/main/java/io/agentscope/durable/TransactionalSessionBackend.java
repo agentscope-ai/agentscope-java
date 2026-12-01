@@ -121,7 +121,7 @@ import java.util.stream.LongStream;
  */
 public final class TransactionalSessionBackend implements SessionBackend {
     private static final String DISPATCH_QUEUE = "turn-dispatch";
-    private static final int STATE_FORMAT = 26;
+    private static final int STATE_FORMAT = 27;
     private final RecordStore store;
     private final ObjectStore objects;
     private static final CommitPolicy NO_POLICY = (tx, definition, lease, commit) -> {};
@@ -400,7 +400,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
         return !turn.cancel && !turn.status.terminal();
     }
 
-    /** Commit readiness in the same transaction as the first recoverable output. */
+    /** Commit readiness in the same transaction as the completed result. */
     static void modelOutputReady(RecordStore.Transaction tx, ModelExecutions.Key key) {
         var state = load(tx);
         requireThread(state, key.thread());
@@ -1166,25 +1166,6 @@ public final class TransactionalSessionBackend implements SessionBackend {
                     String digest = DurableJson.hash(List.of(key, command));
                     String receiptKey = "control-receipt:" + DurableJson.hash(command.requestId());
                     TurnData turn = requireTurn(s, command.turnId());
-                    if (command.kind() == ControlKind.SIGNAL
-                            && command.target().startsWith("x.model:")
-                            && (turn.status.terminal()
-                                    || turn.cancel
-                                    || !ModelReplyProtocol.accepts(
-                                            turn.signals.values(),
-                                            new Signal(
-                                                    command.requestId(),
-                                                    command.target(),
-                                                    command.value()))))
-                        return new ControlUpdate(
-                                new CommandReceipt(
-                                        command.requestId(),
-                                        turn.id,
-                                        command.kind().name(),
-                                        "ignored",
-                                        cursor(s, s.sequence)),
-                                null,
-                                null);
                     if (s.commands.containsKey(identity)) {
                         equal(s.commands.get(identity), digest, "Command identity/content changed");
                         return new ControlUpdate(
@@ -1507,7 +1488,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
                 for (var target : targets)
                     blockers.add(
                             new TurnBlocker(BlockerKind.NATIVE_TOOL_RECONCILIATION, target, null));
-            } else if (wait.key().startsWith("x.model:")) {
+            } else if (wait.key().startsWith("model-ready:")) {
                 blockers.add(new TurnBlocker(BlockerKind.MODEL_REPLY, null, deadline(wait)));
             } else if (!turn.cancel) {
                 blockers.add(new TurnBlocker(BlockerKind.SIGNAL, wait.key(), deadline(wait)));
@@ -2364,12 +2345,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
                     }
                     TurnStatus previousStatus = r.status;
                     r.revision++;
-                    r.waiting =
-                            command.waiting() == null
-                                            || !command.waiting().key().startsWith("x.model:")
-                                    ? command.waiting()
-                                    : ModelReplyProtocol.waiting(
-                                            r.signals.values(), command.waiting());
+                    r.waiting = command.waiting();
                     if (r.cancel)
                         next = next.terminal() ? TurnStatus.CANCELLED : TurnStatus.CANCELLING;
                     r.output = DurableJson.copy(r.cancel ? null : command.output());
@@ -3518,18 +3494,9 @@ public final class TransactionalSessionBackend implements SessionBackend {
     }
 
     private static void acceptSignal(State s, TurnData r, Signal signal) {
-        if (!ModelReplyProtocol.accepts(r.signals.values(), signal)) return;
         Signal old = r.signals.get(signal.id());
         if (old != null) {
-            var stored = old.value().deepCopy();
-            if ("begin".equals(old.value().path("modelOperation").asText())
-                    && old.key().startsWith("x.model:")
-                    && stored instanceof com.fasterxml.jackson.databind.node.ObjectNode object)
-                object.remove("workerEpoch");
-            equal(
-                    DurableJson.hash(new Signal(old.id(), old.key(), stored)),
-                    DurableJson.hash(signal),
-                    "Signal content changed");
+            equal(DurableJson.hash(old), DurableJson.hash(signal), "Signal content changed");
             return;
         }
         if (r.withdrawn.contains(signal.id()))
@@ -3541,17 +3508,6 @@ public final class TransactionalSessionBackend implements SessionBackend {
             throw error(
                     DurableException.Code.CONFLICT,
                     "Turn is not accepting native tool reconciliation");
-        if (signal.key().startsWith("x.model:")
-                && "begin".equals(signal.value().path("modelOperation").asText())) {
-            var value = (com.fasterxml.jackson.databind.node.ObjectNode) signal.value().deepCopy();
-            value.put("workerEpoch", Math.addExact(s.sequence, 1));
-            signal = new Signal(signal.id(), signal.key(), value);
-            if (r.waiting != null
-                    && r.waiting
-                            .key()
-                            .startsWith("x.model:" + value.required("modelCallId").asText() + ":"))
-                r.waiting = new WaitCondition(signal.key(), r.waiting.deadline());
-        }
         r.signals.put(signal.id(), signal);
         if (("input:steer".equals(signal.key()) || "input:inject".equals(signal.key()))
                 && !r.withdrawn.contains(signal.id())) r.pendingInputs.add(signal.id());

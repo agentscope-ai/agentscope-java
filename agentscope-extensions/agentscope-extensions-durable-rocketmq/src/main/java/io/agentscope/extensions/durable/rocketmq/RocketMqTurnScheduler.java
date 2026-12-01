@@ -19,7 +19,6 @@ import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.ThreadKey;
-import io.agentscope.durable.ModelExecutions.Progress;
 import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.SessionBackend.DispatchSchedule;
 import io.agentscope.durable.SessionBackend.ThreadResultDelivery;
@@ -338,34 +337,6 @@ public final class RocketMqTurnScheduler implements TurnScheduler, AutoCloseable
     }
 
     @Override
-    public boolean hasModelProgress() {
-        return true;
-    }
-
-    @Override
-    public AutoCloseable subscribeModels(Consumer<Progress> listener) {
-        return local.subscribeModels(listener);
-    }
-
-    @Override
-    public void publishModel(Progress progress) {
-        local.publishModel(progress);
-        var route = RocketMqLiteRouting.thread(progress.key().thread());
-        enqueue(
-                signals,
-                () ->
-                        RocketMqLoop.send(
-                                provider,
-                                producer(),
-                                topology.signal(),
-                                route,
-                                route,
-                                progress,
-                                null,
-                                RocketMqWakeups.MODEL_PROGRESS));
-    }
-
-    @Override
     public void threadResultReady(ThreadResultDelivery delivery) {
         var route = RocketMqLiteRouting.thread(delivery.target());
         var queued =
@@ -553,15 +524,6 @@ public final class RocketMqTurnScheduler implements TurnScheduler, AutoCloseable
                                     RocketMqLiteRouting.thread(delivery.target()),
                                     delivery.turnId());
                             deliverThreadResult(backend, delivery);
-                            return;
-                        }
-                        if (message.getTag()
-                                .filter(RocketMqWakeups.MODEL_PROGRESS::equals)
-                                .isPresent()) {
-                            var progress = DurableJson.convert(payload, Progress.class);
-                            var route = RocketMqLiteRouting.thread(progress.key().thread());
-                            RocketMqLiteRouting.require(message, route, route);
-                            local.publishModel(progress);
                             return;
                         }
                         var thread = DurableJson.convert(payload, ThreadKey.class);

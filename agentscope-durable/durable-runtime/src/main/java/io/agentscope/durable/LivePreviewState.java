@@ -31,11 +31,11 @@ final class LivePreviewState {
     private final Set<String> completed = new LinkedHashSet<>();
     private final Map<List<String>, Preview> previews = new LinkedHashMap<>();
 
-    private record Preview(long epoch, long sequence) {}
+    private record Preview(long attempt, long epoch, long sequence) {}
 
     void committed(PublicEvent event) {
         switch (event.type()) {
-            case "turn.succeeded", "turn.failed", "turn.cancelled" ->
+            case "turn.succeeded", "turn.failed", "turn.cancelled", "turn.cancel_requested" ->
                     remember("turn:" + event.turnId());
             case "message.completed" ->
                     remember("message:" + event.data().path("messageId").asText());
@@ -60,7 +60,7 @@ final class LivePreviewState {
         if (completed.contains("turn:" + event.turnId())) return false;
         boolean visible =
                 switch (event.type()) {
-                    case "message.started", "message.delta" ->
+                    case "message.started", "message.delta", "thinking.delta" ->
                             !completed.contains("message:" + data.path("messageId").asText());
                     case "tool.arguments.delta" ->
                             !completed.contains("message:" + data.path("messageId").asText())
@@ -79,16 +79,26 @@ final class LivePreviewState {
                                                     event.threadId(), event.turnId(), data));
                     default -> false;
                 };
-        if (!visible || !data.has("ownerEpoch") || !data.has("previewSequence")) return visible;
-        var key = List.of(event.threadId(), event.turnId());
+        boolean remote = data.has("workerGeneration");
+        if (!visible || !data.has("previewSequence") || !remote && !data.has("ownerEpoch"))
+            return visible;
+        var key =
+                remote
+                        ? List.of(event.threadId(), event.turnId(), data.path("messageId").asText())
+                        : List.of(event.threadId(), event.turnId());
         var current =
                 new Preview(
-                        data.path("ownerEpoch").asLong(), data.path("previewSequence").asLong());
+                        remote ? data.path("attempt").asLong() : 0,
+                        data.path(remote ? "workerGeneration" : "ownerEpoch").asLong(),
+                        data.path("previewSequence").asLong());
         var previous = previews.get(key);
         if (previous != null
-                && (current.epoch() < previous.epoch()
-                        || current.epoch() == previous.epoch()
-                                && current.sequence() <= previous.sequence())) return false;
+                && (current.attempt() < previous.attempt()
+                        || current.attempt() == previous.attempt()
+                                && (current.epoch() < previous.epoch()
+                                        || current.epoch() == previous.epoch()
+                                                && current.sequence() <= previous.sequence())))
+            return false;
         previews.put(key, current);
         if (previews.size() > MAX_COMPLETIONS) {
             var oldest = previews.keySet().iterator();
