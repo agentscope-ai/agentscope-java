@@ -78,16 +78,17 @@ public interface ExecutionStore {
     /** Renews ownership and returns the current durable cancellation flag. */
     boolean renew(Work work, Duration lease);
 
-    Work begin(Work work);
+    /** Records provider capabilities together with the first start marker. */
+    Work begin(Work work, boolean outputEnabled);
 
     /** Records a business denial of an admitted call before its first provider attempt. */
     void denyStart(Work work, String reason);
 
-    void configureOutput(Work work, boolean enabled);
+    /** Returns whether terminal result and sealed output released ownership in this write. */
+    boolean appendOutput(Work work, OutputPage page);
 
-    void appendOutput(Work work, OutputPage page);
-
-    void update(Work work, ExecutionResult result);
+    /** Returns whether terminal result and sealed output released ownership in this write. */
+    boolean update(Work work, ExecutionResult result);
 
     /**
      * Host-only resolution of UNKNOWN under a claimed lease. The host must authorize the operator

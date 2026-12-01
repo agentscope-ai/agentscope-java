@@ -46,6 +46,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * {@link AbstractFilesystem} backed by a {@link BaseStore} (persistent, cross-thread).
@@ -62,6 +63,11 @@ import java.util.Set;
  * }</pre>
  */
 public class RemoteFilesystem implements AbstractFilesystem {
+
+    @Override
+    public <T> T readSnapshot(Supplier<T> read) {
+        return store.readSnapshot(read);
+    }
 
     private final BaseStore store;
     private final NamespaceFactory namespaceFactory;

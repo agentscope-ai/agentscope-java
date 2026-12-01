@@ -16,6 +16,8 @@
 package io.agentscope.durable;
 
 import io.agentscope.durable.DurableTypes.ThreadKey;
+import io.agentscope.durable.SessionBackend.DispatchSchedule;
+import java.time.Duration;
 import java.util.concurrent.CompletionStage;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -27,23 +29,52 @@ public interface TurnScheduler extends Wakeups {
         publish(thread);
     }
 
+    /** A scheduling hint captured in the mutation that generated it. */
+    default void changed(SessionBackend backend, ThreadKey thread, DispatchSchedule schedule) {
+        changed(backend, thread);
+    }
+
+    /** Delay before repairing the publisher's first attempt. */
+    default Duration initialPublicationGrace() {
+        return Duration.ZERO;
+    }
+
+    /** A newly admitted ready head whose dispatch and recovery deadline are already persisted. */
+    default void submitted(SessionBackend backend, ThreadKey thread, DispatchSchedule schedule) {
+        changed(backend, thread, schedule);
+    }
+
+    /** Publishes the already reserved successor of a committed terminal Turn. */
+    default void handedOff(SessionBackend backend, ThreadKey thread, DispatchSchedule schedule) {
+        changed(backend, thread, schedule);
+    }
+
     /** A committed control can also wake the current owner of the targeted Turn. */
     default void controlChanged(SessionBackend backend, ThreadKey thread, String turnId) {
         changed(backend, thread);
     }
 
-    /** Observe the recovery deadline written by a successful claim. */
-    default void claimed(SessionBackend backend, ThreadKey thread) {}
+    /** Dispatch a notice obtained from the transaction that changed its Turn. */
+    default void controlChanged(
+            SessionBackend backend, TurnSignal signal, DispatchSchedule schedule) {
+        controlChanged(backend, signal.thread(), signal.turnId());
+    }
 
     /**
-     * Starts one runner. A delivery can be acknowledged when the returned stage confirms a
-     * durable outcome or handoff. A false or failed stage leaves the delivery eligible for retry.
+     * Starts one runner. The returned stage confirms a durable outcome or committed ownership,
+     * before loading execution state. A false or failed stage must remain eligible for redelivery.
+     * The transport repairs missed publications and expired leases from the indexed dispatches.
      */
     AutoCloseable start(
             SessionBackend backend,
             String runnerId,
             Function<TurnDispatch, CompletionStage<Boolean>> advance,
             Consumer<TurnSignal> refresh);
+
+    /** Wake the receiver of a child result whose payload is already in the durable outbox. */
+    default void threadResultReady(SessionBackend.ThreadResultDelivery delivery) {
+        publish(delivery.target());
+    }
 
     /** Stop taking new dispatches while allowing committed work to be published. */
     default void quiesce() {}

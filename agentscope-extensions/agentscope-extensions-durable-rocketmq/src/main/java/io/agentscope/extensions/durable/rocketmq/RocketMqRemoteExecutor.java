@@ -21,6 +21,7 @@ import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableProtocol;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionResult;
+import io.agentscope.durable.DurableTypes.Lease;
 import io.agentscope.durable.DurableTypes.OutputPage;
 import io.agentscope.durable.ExecutionMessages.Event;
 import io.agentscope.durable.LiveEvents;
@@ -107,14 +108,14 @@ public final class RocketMqRemoteExecutor implements ManagedExecutor, BatchDispa
                         storage.records(),
                         backend,
                         batch ->
-                                loop.send(
+                                loop.sendAsync(
                                         topology.commands(),
                                         RocketMqLiteRouting.session(
                                                 batch.requests().get(0).session()),
                                         batch.batchId(),
                                         batch),
                         command ->
-                                loop.send(
+                                loop.sendAsync(
                                         topology.controls(),
                                         RocketMqLiteRouting.session(command.request().session()),
                                         command.commandId(),
@@ -136,7 +137,6 @@ public final class RocketMqRemoteExecutor implements ManagedExecutor, BatchDispa
                             RocketMqLiteRouting.execution(event.request()),
                             event.eventId());
                     executor.receive(event);
-                    wake(event.request());
                 },
                 () -> executor.tick(loop::report),
                 configuration.interval);
@@ -158,10 +158,10 @@ public final class RocketMqRemoteExecutor implements ManagedExecutor, BatchDispa
     }
 
     @Override
-    public void dispatchBatch(List<ExecutionRequest> requests) {
+    public void dispatchBatch(Lease lease, List<ExecutionRequest> requests) {
         bound().ensureOpen();
-        executor.stageBatch(requests);
-        requests.forEach(this::wake);
+        var batch = executor.stageBatch(lease, requests);
+        if (batch != null) loop.wake(batch.batchId(), () -> executor.publish(batch));
     }
 
     @Override

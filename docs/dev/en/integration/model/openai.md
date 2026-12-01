@@ -42,9 +42,9 @@ OpenAIChatModel model = OpenAIChatModel.builder()
 
 Streaming completes after a `[DONE]` frame or when the HTTP body ends after every requested choice has a terminal finish reason. An earlier EOF is reported as a failed model call so a durable run can apply its recovery policy.
 
-The managed OpenAI transport sends an HTTP/2 PING every 10 seconds to detect connections silently dropped by a gateway. It sends each POST once by default. The model also defaults to one attempt. A higher model attempt limit permits retries after HTTP 429 responses. Connection failures, timeouts, and 5xx responses are returned to the caller, where Durable can apply its own recovery policy and budget.
+AgentScope Core includes Reactor Netty as its default HTTP transport. OpenAI uses it for non-blocking stream reads. The transport probes quiet HTTP/2 connections after 10 seconds of inactivity and applies first-chunk and inter-chunk timeouts. Each streaming line can contain up to 4 MiB of UTF-8 data. It sends each POST once by default. The model defaults to one attempt and only retries HTTP 429 when a higher attempt limit is set. Durable can apply its recovery policy and budget to connection failures, timeouts, and 5xx responses.
 
-Customize the managed transport in Java with `OpenAIChatModel.httpTransportDefaults()` and pass the built configuration to `OpenAIChatModel.Builder.httpTransportConfig(...)`. Explicitly supplied transports and factory overrides use their own connection settings. Set a PING interval short enough to detect stale connections within your read budget. A zero interval disables PING.
+Use `OpenAIChatModel.httpTransportDefaults()` as a starting point for `.httpTransportConfig(...)`. A zero PING interval disables PING. For `.proxy(...)`, HTTP proxies must support CONNECT tunnels. An explicitly supplied `.httpTransport(...)` takes precedence, and application-wide factory overrides apply when the builder uses the default.
 
 ## Spring Boot
 

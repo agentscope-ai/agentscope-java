@@ -35,15 +35,48 @@ public interface RecordStore extends AutoCloseable {
 
     record Update<T>(JsonNode value, T result) {}
 
-    /** A transaction owns one scope. All parts and queue changes commit atomically with it. */
+    record Part(String key, JsonNode value) {}
+
+    /** Scope-local records and work entries commit together. Coordination may enlist more scopes. */
     interface Transaction {
+        /**
+         * Enlists another scope in this same transaction or snapshot. Writers acquire a shared
+         * catalogue scope before enlisting execution scopes. Execution-only operations use one scope.
+         */
+        default Transaction scope(String key) {
+            throw new UnsupportedOperationException(
+                    "This store does not support scoped coordination");
+        }
+
         long now();
 
         JsonNode get(String part);
 
+        /** Optionally load known point reads together within the current transaction. */
+        default void prefetch(List<String> parts) {}
+
         void put(String part, JsonNode value);
 
         List<String> keys(String prefix, String after, int limit);
+
+        default List<Part> parts(String prefix, String after, int limit) {
+            return keys(prefix, after, limit).stream().map(key -> new Part(key, get(key))).toList();
+        }
+
+        /** Latest part within a prefix at or before the inclusive key. */
+        default JsonNode floor(String prefix, String through) {
+            String after = null;
+            JsonNode latest = null;
+            while (true) {
+                var page = parts(prefix, after, 100);
+                for (var part : page) {
+                    if (part.key().compareTo(through) > 0) return latest;
+                    after = part.key();
+                    latest = part.value();
+                }
+                if (page.size() < 100) return latest;
+            }
+        }
 
         /**
          * Atomically schedules one item within this transaction's scope. Different items in the
@@ -55,6 +88,22 @@ public interface RecordStore extends AutoCloseable {
     record Work(String scope, String workId, long readyAt, JsonNode value) {}
 
     <T> T transaction(String scope, Function<Transaction, T> action);
+
+    /** Optional operation context for storage diagnostics. The identity contains no payload. */
+    default <T> T transaction(
+            String scope, String operation, String identity, Function<Transaction, T> action) {
+        return transaction(scope, action);
+    }
+
+    /** Reads a single committed version of a scope without changing any of its records. */
+    default <T> T snapshot(String scope, Function<Transaction, T> action) {
+        return transaction(scope, action);
+    }
+
+    /** One committed page of parts, without loading the scope root. */
+    default List<Part> readParts(String scope, String prefix, String after, int limit) {
+        return snapshot(scope, tx -> tx.parts(prefix, after, limit));
+    }
 
     default <T> T transact(String key, Function<Record, Update<T>> action) {
         return transaction(
