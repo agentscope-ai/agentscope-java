@@ -184,6 +184,16 @@ def compile_probes(folder):
         "c.commit();\n                CheckpointGate.committed();\n                return result;",
         folder,
     )
+    action_observations = instrument(
+        next((ROOT / "agentscope-core").rglob("ActionObservations.java")),
+        "return recorded;",
+        "return result == null || !\"1\".equals(System.getenv(\"HOLD_NATIVE_RESULT\"))"
+        "\n                                            ? recorded : recorded.doOnSuccess(ignored -> {"
+        "\n                                                System.out.println(\"NATIVE_RESULT_COMMITTED\");"
+        "\n                                                new java.util.concurrent.Semaphore(0).acquireUninterruptibly();"
+        "\n                                            });",
+        folder,
+    )
     (folder / "classes").mkdir()
     subprocess.run(
         [
@@ -198,6 +208,7 @@ def compile_probes(folder):
             loop,
             model,
             jdbc_store,
+            action_observations,
         ],
         cwd=folder,
         check=True,
@@ -354,12 +365,13 @@ def exercise(folder):
         "never-direct",
         "manual-direct",
         "cancel-direct",
+        "stored-direct",
     ):
         service = "native-" + scenario
         start(
             service,
             JRE,
-            mount,
+            [*mount, "-e", "HOLD_NATIVE_RESULT=1"] if scenario == "stored-direct" else mount,
             "java",
             "-Xmx256m",
             "-cp",
@@ -370,6 +382,17 @@ def exercise(folder):
         )
         count = "select count(*) from native_starts where scenario='" + scenario + "'"
         wait("native dispatch " + scenario, lambda: sql(count) == "1")
+        stored = scenario == "stored-direct"
+        if stored:
+            wait("native result committed before final answer",
+                 lambda: "NATIVE_RESULT_COMMITTED" in logs(service))
+            assert sql(
+                "select count(*) from durable_parts where part_key like 'event:%' "
+                "and payload::jsonb->>'type'='message.completed' "
+                "and payload::jsonb#>>'{data,text}'='receipt-7' "
+                "and payload::jsonb->>'turnId'=(select turn_id from native_starts "
+                "where scenario='stored-direct')"
+            ) == "0"
         docker("kill", name(service))
         operator = scenario in ("manual-direct", "cancel-direct")
         if operator:
@@ -383,7 +406,7 @@ def exercise(folder):
             raise AssertionError(report)
         assert sql(count) == ("2" if scenario.startswith("safe") else "1"), report
         assert report.count("MODEL_CHECK") == (
-            0 if scenario.startswith("safe") or operator else 1
+            0 if scenario.startswith("safe") or operator or stored else 1
         ), report
         if scenario.endswith("-direct"):
             assert logs(service).count("REASONING_REQUEST") == 1

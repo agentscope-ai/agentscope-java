@@ -665,8 +665,9 @@ class AgentScopeAdapterTest {
         }
     }
 
-    @Test
-    void completedModelSurvivesCrashBeforeStateApplication() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void completedModelSurvivesCrashBeforeFinalization(boolean checkpointAnswer) throws Exception {
         var model = new ScriptedModel(false);
         var crash = new AtomicBoolean();
         var armed = new AtomicBoolean();
@@ -685,8 +686,20 @@ class AgentScopeAdapterTest {
                                                                             JournalEvent.class))
                                                     .anyMatch(
                                                             event ->
-                                                                    event.type()
-                                                                            .equals("model/end"));
+                                                                    checkpointAnswer
+                                                                            ? "state/checkpoint"
+                                                                                            .equals(
+                                                                                                    event
+                                                                                                            .type())
+                                                                                    && "state_save"
+                                                                                            .equals(
+                                                                                                    event.data()
+                                                                                                            .get(
+                                                                                                                    "reason"))
+                                                                            : "model/end"
+                                                                                    .equals(
+                                                                                            event
+                                                                                                    .type()));
                                     if (armed.get()) {
                                         crash.set(true);
                                         throw new DurableException(
@@ -738,7 +751,9 @@ class AgentScopeAdapterTest {
                 assertEquals("done", answer.path("text").asText());
                 assertEquals(1, answer.path("attempt").asLong());
                 assertEquals(
-                        1, answer.path("revision").asLong(), "Replay replaces the partial stream");
+                        checkpointAnswer ? 0 : 1,
+                        answer.path("revision").asLong(),
+                        "A completed answer keeps its revision while replay replaces a preview");
                 var projection = new EventProjection(key);
                 for (var event : storage.events(key, null, 1000).events()) projection.accept(event);
                 assertEquals(

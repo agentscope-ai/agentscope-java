@@ -2734,7 +2734,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                     .toList();
                     for (var pair : pairs)
                         messages.add(
-                                buildReturnDirectPlaceholderMsg(pair.getKey(), pair.getValue()));
+                                buildReturnDirectPlaceholderMsg(
+                                        pair.getKey(),
+                                        pair.getValue()
+                                                .withState(pair.getValue().completedState())));
                     return Mono.just(finalizeReturnDirect(pairs, state.getReplyId()));
                 }
             }

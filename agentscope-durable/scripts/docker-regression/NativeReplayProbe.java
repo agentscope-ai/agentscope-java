@@ -139,7 +139,8 @@ public class NativeReplayProbe {
                                                                                             "receipt"));
                                                             insert.executeUpdate();
                                                         }
-                                                        if (old) Thread.sleep(Long.MAX_VALUE);
+                                                        if (old && !scenario.equals("stored-direct"))
+                                                            Thread.sleep(Long.MAX_VALUE);
                                                         return ToolResultBlock.text("receipt-7");
                                                     });
                                         }

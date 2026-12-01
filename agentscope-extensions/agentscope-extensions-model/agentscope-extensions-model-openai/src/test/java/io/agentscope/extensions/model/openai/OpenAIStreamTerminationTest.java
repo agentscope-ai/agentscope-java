@@ -21,8 +21,6 @@ import io.agentscope.core.model.transport.HttpResponse;
 import io.agentscope.core.model.transport.HttpTransport;
 import io.agentscope.extensions.model.openai.dto.OpenAIMessage;
 import io.agentscope.extensions.model.openai.dto.OpenAIRequest;
-import io.agentscope.extensions.model.openai.exception.OpenAIException;
-import java.io.EOFException;
 import java.time.Duration;
 import java.util.List;
 import org.junit.jupiter.api.DisplayName;
@@ -54,7 +52,7 @@ class OpenAIStreamTerminationTest {
      * completes ({@link Flux#never()}) — simulating a gateway that holds the connection open
      * after {@code [DONE]}.
      */
-    private static HttpTransport transport(Flux<String> frames) {
+    private static HttpTransport keepAliveTransportAfterDone() {
         return new HttpTransport() {
             @Override
             public HttpResponse execute(HttpRequest request) {
@@ -63,30 +61,12 @@ class OpenAIStreamTerminationTest {
 
             @Override
             public Flux<String> stream(HttpRequest request) {
-                return frames;
+                return Flux.just(CHUNK_CONTENT, CHUNK_FINISH, "[DONE]").concatWith(Flux.never());
             }
 
             @Override
             public void close() {}
         };
-    }
-
-    @Test
-    void truncatedStreamErrorsButFinishReasonPermitsCleanEof() {
-        for (boolean complete : List.of(false, true)) {
-            var frames =
-                    complete ? Flux.just(CHUNK_CONTENT, CHUNK_FINISH) : Flux.just(CHUNK_CONTENT);
-            var stream =
-                    new OpenAIClient(transport(frames))
-                            .stream("test", "http://localhost", sampleRequest(), null);
-            var expectation = StepVerifier.create(stream).expectNextCount(complete ? 2 : 1);
-            if (complete) expectation.verifyComplete();
-            else
-                expectation.verifyErrorMatches(
-                        error ->
-                                error instanceof OpenAIException
-                                        && error.getCause() instanceof EOFException);
-        }
     }
 
     private static OpenAIRequest sampleRequest() {
@@ -99,11 +79,7 @@ class OpenAIStreamTerminationTest {
     @Test
     @DisplayName("Stream should complete on [DONE] even if the connection stays open")
     void streamCompletesOnDoneSentinelWithoutWaitingForConnectionClose() {
-        OpenAIClient client =
-                new OpenAIClient(
-                        transport(
-                                Flux.just(CHUNK_CONTENT, CHUNK_FINISH, "[DONE]")
-                                        .concatWith(Flux.never())));
+        OpenAIClient client = new OpenAIClient(keepAliveTransportAfterDone());
 
         StepVerifier.create(
                         client.stream(

@@ -85,7 +85,10 @@ public final class ThreadRecovery {
                 else context.set(i, message.withContent(retained));
             }
             context.addAll(verifiedMessages);
-            if (complete && !outcomes.isEmpty() && returnsDirectly(log, projection, state)) {
+            if (complete
+                    && !outcomes.isEmpty()
+                    && returnsDirectly(
+                            log, projection.asOfSeq(), projection.positionTurnId(), state)) {
                 state.setReturnDirectTurn(projection.positionTurnId());
             }
             long seq = projection.asOfSeq();
@@ -152,14 +155,14 @@ public final class ThreadRecovery {
         }
     }
 
-    private static boolean returnsDirectly(
-            ThreadJournal log, JournalProjection projection, AgentState state) {
+    static boolean returnsDirectly(
+            ThreadJournal log, long asOfSeq, String turnId, AgentState state) {
         var messages = state.contextMutable();
         int index = messages.size() - 1;
         var successful = new HashSet<String>();
         while (index >= 0 && messages.get(index) instanceof ToolResultMessage message) {
             for (var result : message.getContentBlocks(ToolResultBlock.class)) {
-                if (result.getState() != ToolResultState.SUCCESS) return false;
+                if (result.completedState() != ToolResultState.SUCCESS) return false;
                 successful.add(result.getId());
             }
             index--;
@@ -168,9 +171,8 @@ public final class ThreadRecovery {
         var calls = messages.get(index).getContentBlocks(ToolUseBlock.class);
         if (calls.isEmpty() || calls.size() != successful.size()) return false;
         var direct = new HashSet<String>();
-        for (var event : log.scanMetadata(log.recoveryCursor(), projection.asOfSeq())) {
-            if ("tool/dispatch".equals(event.type())
-                    && Objects.equals(projection.positionTurnId(), event.turnId())) {
+        for (var event : log.scanMetadata(log.recoveryCursor(), asOfSeq)) {
+            if ("tool/dispatch".equals(event.type()) && Objects.equals(turnId, event.turnId())) {
                 String id = (String) event.data().get("toolCallId");
                 if (Boolean.TRUE.equals(event.data().get("returnDirect"))) direct.add(id);
                 else direct.remove(id);

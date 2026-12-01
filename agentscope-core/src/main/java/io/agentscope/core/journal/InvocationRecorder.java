@@ -793,7 +793,7 @@ public final class InvocationRecorder {
     /** Preserve a terminal model answer until this Run finishes. */
     public synchronized void reasoningCompleted(int iteration, Msg answer) {
         executionPosition = new AgentExecutionPosition(Math.addExact(iteration, 1), iteration);
-        if (pendingModelCallId != null && answer != null) modelAnswerId = answer.getId();
+        if (answer != null) modelAnswerId = answer.getId();
         pendingModelCallId = null;
     }
 
