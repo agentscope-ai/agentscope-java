@@ -69,7 +69,7 @@ public final class EventProjection {
         DurableProtocol.validate("event", event);
         if (sessionLifecycle(event.type()))
             requireSession(DurableJson.convert(event.data(), SessionView.class).key());
-        if (event.type().startsWith("thread.")) {
+        if (threadLifecycle(event.type())) {
             var key = DurableJson.convert(event.data(), ThreadView.class).definition().key();
             requireSession(key.session());
             if (!key.threadId().equals(event.threadId()))
@@ -91,7 +91,7 @@ public final class EventProjection {
                         event.eventId(), event.type(), event.data(), event.runId(), event.stepId()),
                 event.threadId(),
                 event.turnId(),
-                event.sequence(),
+                SessionEventCursor.projectionSequence(event),
                 event.occurredAt());
         if ("turn.converted".equals(event.type())
                 && Objects.equals(filter.turnId(), event.turnId())) {
@@ -115,6 +115,10 @@ public final class EventProjection {
         if (!session.equals(key))
             throw new DurableException(
                     DurableException.Code.INVALID, "Projection belongs to another session");
+    }
+
+    private static boolean threadLifecycle(String type) {
+        return "thread.created".equals(type) || "thread.closed".equals(type);
     }
 
     private static boolean sessionLifecycle(String type) {
@@ -172,7 +176,7 @@ public final class EventProjection {
             projection.set("session", d.deepCopy());
             return;
         }
-        if (event.type().startsWith("thread.")) {
+        if (threadLifecycle(event.type())) {
             projection.withObject("/threads").set(threadId, d.deepCopy());
             return;
         }
@@ -211,8 +215,7 @@ public final class EventProjection {
         }
         if (event.type().startsWith("tool."))
             applyTool(projection, event, threadId, turnId, sequence, occurredAt);
-        if (!event.type().equals("message.delta") && !event.type().equals("message.completed"))
-            return;
+        if (!event.type().equals("message.completed")) return;
         String id = DurableJson.text(d.path("messageId").asText(), "messageId");
         long attempt = d.path("attempt").asLong(0);
         long revision = d.path("revision").asLong(0);
@@ -222,16 +225,6 @@ public final class EventProjection {
                 && (previous.path("attempt").asLong() > attempt
                         || (previous.path("attempt").asLong() == attempt
                                 && previous.path("revision").asLong() > revision))) return;
-        boolean same =
-                previous != null
-                        && previous.path("attempt").asLong() == attempt
-                        && previous.path("revision").asLong() == revision;
-        if (same && previous.path("complete").asBoolean() && event.type().equals("message.delta"))
-            return;
-        String text =
-                event.type().equals("message.delta")
-                        ? (same ? previous.path("text").asText() : "") + d.path("text").asText()
-                        : d.path("text").asText();
         messages.set(
                 id,
                 DurableJson.value(
@@ -243,9 +236,9 @@ public final class EventProjection {
                                 "revision",
                                 revision,
                                 "text",
-                                text,
+                                d.path("text").asText(),
                                 "complete",
-                                event.type().equals("message.completed"))));
+                                true)));
         var message = (ObjectNode) messages.get(id);
         message.put("turnId", turnId);
         message.put("threadId", threadId);
@@ -300,22 +293,7 @@ public final class EventProjection {
                         ? (ObjectNode) DurableJson.value(Map.of())
                         : (ObjectNode) previous.path("data").deepCopy();
         String oldStatus = data.path("status").asText();
-        if (event.type().equals("tool.call.arguments")) {
-            if (data.has("arguments")) return;
-            long attempt = incoming.path("attempt").asLong();
-            long revision = incoming.path("revision").asLong();
-            long oldAttempt = data.path("attempt").asLong();
-            long oldRevision = data.path("revision").asLong();
-            if (oldAttempt > attempt || oldAttempt == attempt && oldRevision > revision) return;
-            String prefix =
-                    oldAttempt == attempt && oldRevision == revision
-                            ? data.path("argumentsText").asText()
-                            : "";
-            data.setAll((ObjectNode) incoming);
-            data.remove("text");
-            data.put("argumentsText", prefix + incoming.path("text").asText());
-            data.put("status", "GENERATING_ARGUMENTS");
-        } else if (event.type().equals("tool.call.progress")) {
+        if (event.type().equals("tool.call.progress")) {
             if (terminalTool(oldStatus)) return;
             data.put("callId", incoming.path("callId").asText());
             data.set("progress", incoming.path("content").deepCopy());
@@ -323,7 +301,7 @@ public final class EventProjection {
         } else {
             var oldContent = data.get("content");
             data.setAll((ObjectNode) incoming);
-            if (incoming.has("arguments") && !data.has("argumentsText"))
+            if (incoming.has("arguments"))
                 data.put("argumentsText", incoming.path("arguments").toString());
             if (event.type().equals("tool.requested")) {
                 var call = incoming.path("call");
@@ -347,9 +325,7 @@ public final class EventProjection {
                         "origin", DurableJson.value(new RunStepRef(event.runId(), event.stepId())));
             String status = data.path("status").asText();
             if (terminalTool(oldStatus) && !terminalTool(status)
-                    || "REQUESTED".equals(status)
-                            && !oldStatus.isEmpty()
-                            && !"GENERATING_ARGUMENTS".equals(oldStatus)) {
+                    || "REQUESTED".equals(status) && !oldStatus.isEmpty()) {
                 data.put("status", oldStatus);
                 if (oldContent != null) data.set("content", oldContent);
             }

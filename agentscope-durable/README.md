@@ -166,9 +166,10 @@ var current = turn.status();
 var history = session.history(null, 100);
 ```
 
-For continuous observation, `session.observe(onSnapshot, onEvent)` delivers a
-consistent snapshot followed by events. The overload taking a saved cursor resumes
-replay, and expired cursors trigger snapshot resynchronization. HTTP hosts expose
+For continuous observation, use `subscribeEvents` with
+`EventStreamOptions.builder().fromSnapshot().build()` to receive a consistent snapshot
+and then follow its cursor. Use `after(savedCursor)` to resume replay. Expired cursors
+trigger snapshot resynchronization. HTTP hosts expose
 the same model through SSE and `Last-Event-ID`. Message IDs and attempt/revision
 rules let clients replace partial output rather than append replayed text twice.
 Closing the stream stops observation; it does not cancel the task.
@@ -438,6 +439,11 @@ behavior and recovery under host replacement in your deployment environment.
 Unqueryable or unverifiable external effects remain `UNKNOWN`; arbitrary external
 operations are not promised exactly-once execution.
 
+To verify subscriber recovery against PostgreSQL with independent subscriber processes, run
+`agentscope-durable/scripts/subscriber-regression/run.sh`. The regression covers reconnecting with a
+Thread cursor after an acknowledged range is pruned, callbacks blocked during reset or preview
+backpressure, and suppression of stale previews for completed tools and long histories.
+
 ## Usage and reference
 
 - [Java usage guide](../docs/dev/en/docs/harness/durable.md): reconnect, control tasks,
@@ -445,12 +451,3 @@ operations are not promised exactly-once execution.
 - [Public interaction contract](protocol/public-interaction-contract.en.md): lifecycle,
   controls, messages and events.
 - [Protocol reference](protocol/README.md): schema, transport boundaries and conformance fixtures.
-
-### Subscriber recovery regression
-
-Run `agentscope-durable/scripts/subscriber-regression/run.sh` with Docker, Maven and a JDK.
-The regression uses PostgreSQL and separate subscriber processes to exercise a disconnect
-between displaying an answer and saving its cursor. It prunes the history, commits a new Turn
-during snapshot recovery and checks slow, filtered and healthy observers for stale previews.
-The fixture also checks an active Turn with a completed tool after snapshot restore and
-keeps an observer connected across 4,608 completions before replaying old previews.

@@ -195,7 +195,7 @@ public class Subscriber {
                 await(blocked);
                 for (int i = 0; i < 4096; i++)
                     publish(bus, control, controlTurn, "toolCallId", "burst", "burst");
-                var turn = session.submit("slow-fast", "Call echo");
+                var turn = session.mainThread().submit("slow-fast", "Call echo");
                 await(fastAnswer);
                 System.out.println("FAST_WHILE_BLOCKED " + turn.turnId());
             } finally {

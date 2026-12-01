@@ -45,7 +45,7 @@ public final class SessionEventStream implements AutoCloseable {
         /** No event was available before the stream waits for a change. */
         default void idle() {}
 
-        /** The supplied cursor expired and the consumer must replace its local projection. */
+        /** Initialize or replace the local projection at the snapshot cursor. */
         default void reset(Snapshot snapshot) {
             throw new DurableException(
                     DurableException.Code.CURSOR_EXPIRED, "Event stream requires a fresh snapshot");
@@ -54,16 +54,13 @@ public final class SessionEventStream implements AutoCloseable {
 
     private final DurableSession session;
     private final EventFilter filter;
+    private final Snapshot initialSnapshot;
     private final EventPage firstPage;
     private final PreviewBuffer live = new PreviewBuffer();
     private final AutoCloseable liveSubscription;
     private final AtomicBoolean started = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
     private volatile SessionEventClient reader;
-
-    SessionEventStream(DurableSession session, EventFilter filter, String cursor) {
-        this(session, filter, EventStreamOptions.legacy(cursor));
-    }
 
     SessionEventStream(DurableSession session, EventFilter filter, EventStreamOptions options) {
         this.session = Objects.requireNonNull(session);
@@ -77,7 +74,8 @@ public final class SessionEventStream implements AutoCloseable {
                                 .subscribe(
                                         event -> {
                                             if (!closed.get()
-                                                    && filter.matches(session.key(), event)
+                                                    && session.key().equals(event.session())
+                                                    && filter.matches(event)
                                                     && options.accepts(event)) live.offer(event);
                                         });
             } catch (RuntimeException error) {
@@ -85,7 +83,9 @@ public final class SessionEventStream implements AutoCloseable {
             }
         }
         try {
-            this.firstPage = session.listEvents(filter, options.cursor(), PAGE_SIZE);
+            initialSnapshot = options.startsFromSnapshot() ? session.snapshot(filter) : null;
+            String start = initialSnapshot == null ? options.cursor() : initialSnapshot.cursor();
+            firstPage = session.listEvents(filter, start, PAGE_SIZE);
             this.liveSubscription = subscription;
         } catch (RuntimeException error) {
             close(subscription);
@@ -155,14 +155,13 @@ public final class SessionEventStream implements AutoCloseable {
         SessionEventClient current = null;
         long until = duration == null ? 0 : System.nanoTime() + duration.toNanos();
         try {
+            if (initialSnapshot != null) sink.reset(initialSnapshot);
             for (var event : firstPage.events()) {
                 if (closed.get()) return;
                 sink.accept(event);
             }
-            if (Long.parseLong(firstPage.scannedSequence())
-                    >= Long.parseLong(firstPage.highWatermarkSequence())) {
-                live.drain(session, sink::live, closed::get);
-            }
+            boolean replayCaughtUp = Objects.equals(firstPage.cursor(), firstPage.highWatermark());
+            if (replayCaughtUp) live.drain(session, sink::live, closed::get);
             if (filter.threadId() != null) sink.cursor(firstPage.cursor());
             if (closed.get() || expired(until)) return;
             var reset = new AtomicBoolean();
@@ -183,8 +182,8 @@ public final class SessionEventStream implements AutoCloseable {
                 String before = current.cursor();
                 int delivered = current.poll();
                 if (reset.get()) return;
-                if (current.replayCaughtUp())
-                    delivered += live.drain(session, sink::live, closed::get);
+                replayCaughtUp = replayCaughtUp || current.replayCaughtUp();
+                if (replayCaughtUp) delivered += live.drain(session, sink::live, closed::get);
                 if (filter.threadId() != null) sink.cursor(current.cursor());
                 if (expired(until)) return;
                 if (delivered == 0 && Objects.equals(before, current.cursor())) {

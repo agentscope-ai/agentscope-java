@@ -24,6 +24,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.NullNode;
 import io.agentscope.durable.store.ObjectStore;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -51,10 +52,9 @@ public final class DurableJson {
         return MAPPER.valueToTree(value);
     }
 
-    /** Check a best-effort payload limit without allocating its full serialized representation. */
     static boolean fitsEncodedLimit(Object value, int maxBytes) {
         var counter =
-                new java.io.OutputStream() {
+                new OutputStream() {
                     private int remaining = maxBytes;
 
                     @Override

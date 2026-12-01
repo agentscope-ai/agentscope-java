@@ -18,6 +18,7 @@ package io.agentscope.durable;
 
 import io.agentscope.durable.DurableTypes.LiveEvent;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -28,6 +29,7 @@ final class PreviewBuffer {
     static final int MAX_ENCODED_BYTES = 64 * 1024;
     static final int BATCH = 32;
     private final ArrayBlockingQueue<LiveEvent> queue = new ArrayBlockingQueue<>(CAPACITY);
+    private final LivePreviewState order = new LivePreviewState();
 
     boolean offer(LiveEvent event) {
         return queue.remainingCapacity() > 0
@@ -39,9 +41,20 @@ final class PreviewBuffer {
         var batch = new ArrayList<LiveEvent>(BATCH);
         queue.drainTo(batch, BATCH);
         if (batch.isEmpty() || closed.getAsBoolean()) return 0;
-        for (var event : session.pendingPreviews(batch)) {
+        List<LiveEvent> pending;
+        try {
+            pending = session.pendingPreviews(batch);
+        } catch (RuntimeException error) {
+            System.getLogger(PreviewBuffer.class.getName())
+                    .log(
+                            System.Logger.Level.WARNING,
+                            "Preview eligibility lookup failed for Session " + session.key(),
+                            error);
+            return batch.size();
+        }
+        for (var event : pending) {
             if (closed.getAsBoolean()) break;
-            sink.accept(event);
+            if (order.accepts(event)) sink.accept(event);
         }
         return batch.size();
     }

@@ -173,6 +173,7 @@ class WorkspaceContextMiddlewareSandboxPromptTest {
 
     private AbstractSandboxFilesystem mockSandboxFilesystem() {
         AbstractSandboxFilesystem fs = mock(AbstractSandboxFilesystem.class);
+        when(fs.readSnapshot(any())).thenCallRealMethod();
         when(fs.id()).thenReturn("sandbox-test");
         when(fs.read(any(), anyString(), anyInt(), anyInt()))
                 .thenReturn(ReadResult.success(new FileData("", "utf-8")));

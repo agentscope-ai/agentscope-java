@@ -48,11 +48,13 @@ import io.agentscope.durable.DurableTypes.ToolExecutionStatus;
 import io.agentscope.durable.DurableTypes.ToolOutputDelta;
 import io.agentscope.durable.DurableTypes.ToolOutputView;
 import io.agentscope.durable.DurableTypes.TurnStatus;
+import io.agentscope.durable.EventStreamOptions;
 import io.agentscope.durable.ExecutionMessages;
 import io.agentscope.durable.Executor;
 import io.agentscope.durable.LiveEvents;
 import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.SessionEventClient;
+import io.agentscope.durable.SessionStreamEvent.Committed;
 import io.agentscope.durable.TransactionalSessionBackend;
 import io.agentscope.durable.Wakeups;
 import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
@@ -317,13 +319,16 @@ class DurableHttpTest {
 
     @Test
     void ssePreviewsRequireOptInAndUseTheLiveFrame() throws Exception {
+        var thread = new ThreadKey(key, "main");
+        var turn = remote.submit(thread, "preview", DurableJson.value("input"));
+        remote.claim(thread, "brain", Duration.ofSeconds(15)).orElseThrow();
         var preview =
                 new LiveEvent(
                         "1",
                         "preview",
                         key,
                         "main",
-                        "turn",
+                        turn.turnId(),
                         "run",
                         "step",
                         1,
@@ -635,12 +640,12 @@ class DurableHttpTest {
         var second = remote.submit(thread, "second", DurableJson.value("second"));
         remote.cancel(thread, second.turnId(), "cancel-second");
         String runCursor =
-                remote.events(key, null, 100).events().stream()
+                remote.events(thread, null, 100).events().stream()
                         .filter(e -> run.runId().equals(e.runId()))
                         .findFirst()
                         .orElseThrow()
                         .cursor();
-        String cursor = remote.snapshot(key).cursor();
+        String cursor = remote.snapshot(thread).cursor();
         String scope =
                 "/events?namespace=tenant&sessionId=session&threadId=main&turnId="
                         + first.turnId()
@@ -692,7 +697,7 @@ class DurableHttpTest {
                                 .build(),
                         HttpResponse.BodyHandlers.ofString());
         assertEquals(404, wrongParent.statusCode());
-        remote.pruneEvents(key, cursor);
+        remote.pruneEvents(thread, cursor);
         var expired =
                 http.send(
                         HttpRequest.newBuilder(base.resolve(scope))
@@ -885,11 +890,13 @@ class DurableHttpTest {
                                 .build();
                 var subscription =
                         runtime.getSession(key)
-                                .observe(
-                                        snapshot -> snapshotReady.countDown(),
+                                .subscribeEvents(
+                                        EventStreamOptions.builder().fromSnapshot().build(),
                                         event -> {
-                                            eventTypes.add(event.type());
-                                            delivered.countDown();
+                                            if (event instanceof Committed committed) {
+                                                eventTypes.add(committed.event().type());
+                                                delivered.countDown();
+                                            } else snapshotReady.countDown();
                                         })) {
             assertTrue(snapshotReady.await(3, TimeUnit.SECONDS));
             var turn = runtime.getSession(key).submit("observed", "hello");

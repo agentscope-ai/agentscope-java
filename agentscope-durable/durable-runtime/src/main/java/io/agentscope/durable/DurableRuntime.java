@@ -25,14 +25,12 @@ import io.agentscope.durable.DurableTypes.Failure;
 import io.agentscope.durable.DurableTypes.Frame;
 import io.agentscope.durable.DurableTypes.HarnessSelector;
 import io.agentscope.durable.DurableTypes.Lease;
-import io.agentscope.durable.DurableTypes.LiveEvent;
-import io.agentscope.durable.DurableTypes.PublicEvent;
+import io.agentscope.durable.DurableTypes.LeaseControl;
 import io.agentscope.durable.DurableTypes.RecoveryPolicy;
 import io.agentscope.durable.DurableTypes.RunStepRef;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.SessionPage;
 import io.agentscope.durable.DurableTypes.SessionView;
-import io.agentscope.durable.DurableTypes.Snapshot;
 import io.agentscope.durable.DurableTypes.ThreadBinding;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.DurableTypes.ThreadSpec;
@@ -41,6 +39,7 @@ import io.agentscope.durable.DurableTypes.TurnStatus;
 import io.agentscope.durable.DurableTypes.TurnView;
 import io.agentscope.durable.DurableTypes.WaitCondition;
 import io.agentscope.durable.SessionBackend.ClaimOutcome;
+import io.agentscope.durable.SessionBackend.ClaimStatus;
 import io.agentscope.durable.TurnSchedulingStatistics.Source;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -66,11 +65,18 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import jdk.jfr.Enabled;
+import jdk.jfr.Event;
+import jdk.jfr.EventType;
+import jdk.jfr.Name;
+import jdk.jfr.StackTrace;
+import jdk.jfr.Timestamp;
 
 /**
  * Unified public API, assembly and lifecycle owner for durable work. Observers never own its
@@ -102,7 +108,6 @@ public final class DurableRuntime implements AutoCloseable {
     private final AtomicBoolean accepting = new AtomicBoolean(true);
     private final Map<String, Executor> executors;
     private final Duration discoveryInterval;
-    private final Duration repairInterval;
     private final Duration releaseDelay;
     private final Duration observationInterval;
     private final Duration observationRetryInterval;
@@ -121,6 +126,7 @@ public final class DurableRuntime implements AutoCloseable {
     private final Set<Thread> ownedThreads = ConcurrentHashMap.newKeySet();
     private final ScheduledExecutorService timer =
             Executors.newScheduledThreadPool(2, r -> daemon(r, "durable-timer"));
+    private final ScheduledThreadPoolExecutor heartbeats;
     private final ExecutorService workers;
     private final ScheduledThreadPoolExecutor observers;
     private final Set<SessionEventSubscription> subscriptions = ConcurrentHashMap.newKeySet();
@@ -128,9 +134,53 @@ public final class DurableRuntime implements AutoCloseable {
     private final AtomicBoolean closed = new AtomicBoolean();
     private AutoCloseable wakeupSubscription;
 
+    @Name("io.agentscope.DurableTurnClaim")
+    @Enabled(false)
+    @StackTrace(false)
+    private static final class TurnClaimEvent extends Event {
+        private static final EventType TYPE = EventType.getEventType(TurnClaimEvent.class);
+        String turnId;
+        long generation;
+        String source;
+        String outcome = "ERROR";
+
+        @Timestamp(Timestamp.MILLISECONDS_SINCE_EPOCH)
+        long readyAt;
+
+        static TurnClaimEvent start(TurnDispatch dispatch, Source source) {
+            if (!TYPE.isEnabled()) return null;
+            var event = new TurnClaimEvent();
+            event.source = source.name();
+            if (dispatch != null) {
+                event.turnId = dispatch.turnId();
+                event.generation = dispatch.generation();
+            }
+            event.begin();
+            return event;
+        }
+
+        void finish(ClaimOutcome claim) {
+            outcome = claim.status().name();
+            if (claim.lease() != null) turnId = claim.lease().turnId();
+            if (claim.position() != null && claim.discoveryDelayMillis() != null)
+                readyAt = claim.position().now() - claim.discoveryDelayMillis();
+            commit();
+        }
+    }
+
+    @Name("io.agentscope.DurableFrameLoad")
+    @Enabled(false)
+    @StackTrace(false)
+    private static final class FrameLoadEvent extends Event {
+        private static final EventType TYPE = EventType.getEventType(FrameLoadEvent.class);
+        String turnId;
+        boolean recovered;
+    }
+
     private static final class Active {
         final AtomicBoolean stopped = new AtomicBoolean();
-        final AtomicBoolean refreshPending = new AtomicBoolean();
+        final AtomicReference<TurnSignal> controlNotice = new AtomicReference<>();
+        final AtomicReference<ObservedControl> controls = new AtomicReference<>();
         final TurnDispatch dispatch;
         final CompletableFuture<Boolean> completion = new CompletableFuture<>();
         volatile Thread thread;
@@ -138,11 +188,51 @@ public final class DurableRuntime implements AutoCloseable {
         volatile boolean invoking;
         Active next;
         boolean wakeAgain;
-        boolean acknowledge;
 
         Active(TurnDispatch dispatch) {
             this.dispatch = dispatch;
         }
+    }
+
+    private record ObservedControl(LeaseControl state, long requestAt) {
+        long now() {
+            return state.now() + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - requestAt);
+        }
+
+        LeaseControl current(TurnSignal notice) {
+            boolean newer = notice != null && notice.sequence() > state.sequence();
+            return new LeaseControl(
+                    newer ? notice.status() : state.status(),
+                    newer ? notice.cancellationRequested() : state.cancellationRequested(),
+                    newer ? notice.revision() : state.revision(),
+                    state.expiresAt(),
+                    now(),
+                    newer ? notice.sequence() : state.sequence());
+        }
+    }
+
+    private LeaseControl observeControl(Active invocation, Lease lease) {
+        var current = invocation.controls.get();
+        if (backend.wakeups() instanceof TurnScheduler
+                && current != null
+                && current.now() < current.state().expiresAt())
+            return current.current(invocation.controlNotice.get());
+        long startedAt = System.nanoTime();
+        var fetched = backend.leaseControl(lease);
+        updateControl(invocation, fetched, startedAt);
+        return invocation.controls.get().current(invocation.controlNotice.get());
+    }
+
+    private static void updateControl(Active invocation, LeaseControl state, long startedAt) {
+        invocation.controls.accumulateAndGet(
+                new ObservedControl(state, startedAt),
+                (old, fresh) ->
+                        old == null
+                                        || fresh.state().sequence() > old.state().sequence()
+                                        || fresh.state().sequence() == old.state().sequence()
+                                                && fresh.state().now() >= old.state().now()
+                                ? fresh
+                                : old);
     }
 
     private DurableRuntime(Builder b) {
@@ -167,9 +257,8 @@ public final class DurableRuntime implements AutoCloseable {
         harnesses = Map.copyOf(b.harnesses);
         versions = Map.copyOf(b.versions);
         resolvers = Map.copyOf(b.resolvers);
-        capacity = new Semaphore(b.parallelism);
+        capacity = new Semaphore(b.parallelism == 0 ? Integer.MAX_VALUE : b.parallelism);
         discoveryInterval = Objects.requireNonNullElse(b.pollInterval, DEFAULT_POLL);
-        repairInterval = b.repairInterval;
         releaseDelay = Objects.requireNonNullElse(b.releaseDelay, discoveryInterval);
         observationInterval =
                 b.observationInterval != null
@@ -188,15 +277,14 @@ public final class DurableRuntime implements AutoCloseable {
         retryableFailure = b.retryableFailure;
         liveEvents = b.liveEvents;
         if (discoveryInterval.toMillis() < 1
-                || repairInterval.toMillis() < 1
                 || releaseDelay.isNegative()
                 || observationInterval.toMillis() < 1
                 || observationRetryInterval.toMillis() < 1
                 || leaseDuration.toMillis() < 100
-                || parallelism < 1
+                || parallelism < 0
                 || b.observerParallelism < 1)
             throw new IllegalArgumentException(
-                    "Positive poll interval, lease >= 100ms and parallelism required");
+                    "Positive poll interval, lease >= 100ms and valid parallelism required");
         var boundExecutors = new LinkedHashMap<>(b.executors);
         var managedExecutors = new ArrayList<ManagedExecutor>();
         try {
@@ -218,7 +306,13 @@ public final class DurableRuntime implements AutoCloseable {
             throw failure;
         }
         executors = Map.copyOf(boundExecutors);
-        workers = Executors.newFixedThreadPool(parallelism, r -> daemon(r, "durable-worker"));
+        workers = ExecutionThreads.create(parallelism, "durable-worker", this::trackThread);
+        // Discovery may block in storage. Its delay must not consume the lease renewal budget.
+        heartbeats =
+                new ScheduledThreadPoolExecutor(
+                        parallelism == 0 ? 4 : Math.min(parallelism, 4),
+                        r -> daemon(r, "durable-heartbeat"));
+        heartbeats.setRemoveOnCancelPolicy(true);
         observers =
                 new ScheduledThreadPoolExecutor(
                         b.observerParallelism, r -> daemon(r, "durable-observer"));
@@ -391,24 +485,6 @@ public final class DurableRuntime implements AutoCloseable {
         return backend == null ? Wakeups.none() : backend.wakeups();
     }
 
-    List<LiveEvent> pendingPreviews(DurableSession session, List<LiveEvent> batch) {
-        var identities = batch.stream().map(DurableTypes.PreviewIdentity::of).toList();
-        List<Boolean> eligible =
-                backend != null
-                        ? backend.previewEligibility(session.key(), identities)
-                        : List.of(
-                                DurableJson.convert(
-                                        session.call(
-                                                "previewEligibility", "identities", identities),
-                                        Boolean[].class));
-        if (eligible.size() != batch.size())
-            throw new DurableException(
-                    DurableException.Code.INCOMPATIBLE, "Preview response length differs");
-        var pending = new java.util.ArrayList<LiveEvent>();
-        for (int i = 0; i < eligible.size(); i++) if (eligible.get(i)) pending.add(batch.get(i));
-        return pending;
-    }
-
     LiveEvents liveEvents() {
         return liveEvents;
     }
@@ -500,35 +576,19 @@ public final class DurableRuntime implements AutoCloseable {
         }
     }
 
-    SessionEventSubscription observe(
+    SessionEventSubscription subscribeEvents(
             DurableSession session,
             EventFilter filter,
-            String cursor,
-            boolean initialSnapshot,
-            Consumer<Snapshot> snapshots,
-            Consumer<PublicEvent> events) {
-        return observe(session, filter, cursor, initialSnapshot, snapshots, events, null);
-    }
-
-    SessionEventSubscription observe(
-            DurableSession session,
-            EventFilter filter,
-            String cursor,
-            boolean initialSnapshot,
-            Consumer<Snapshot> snapshots,
-            Consumer<PublicEvent> events,
-            Consumer<LiveEvent> liveEvents) {
+            EventStreamOptions options,
+            Consumer<SessionStreamEvent> events) {
         synchronized (subscriptions) {
             ensureOpen();
             var subscription =
                     new SessionEventSubscription(
                             session,
                             filter,
-                            cursor,
-                            initialSnapshot,
-                            snapshots,
+                            options,
                             events,
-                            liveEvents,
                             error -> reportError(session.key(), error),
                             observers,
                             observationInterval,
@@ -589,16 +649,10 @@ public final class DurableRuntime implements AutoCloseable {
                     reportError(null, error);
                 }
             }
-            long scanMillis =
-                    wakeups instanceof TurnScheduler
-                            ? repairInterval.toMillis()
-                            : discoveryInterval.toMillis();
-            Source source = wakeups instanceof TurnScheduler ? Source.REPAIR : Source.DATABASE;
-            timer.scheduleWithFixedDelay(
-                    () -> scanSafely(source),
-                    wakeups instanceof TurnScheduler ? scanMillis : 0,
-                    scanMillis,
-                    TimeUnit.MILLISECONDS);
+            if (!(wakeups instanceof TurnScheduler)) {
+                timer.scheduleWithFixedDelay(
+                        this::scanSafely, 0, discoveryInterval.toMillis(), TimeUnit.MILLISECONDS);
+            }
         }
     }
 
@@ -630,14 +684,7 @@ public final class DurableRuntime implements AutoCloseable {
     }
 
     private CompletionStage<Boolean> advance(TurnDispatch dispatch) {
-        ThreadSpec definition;
-        try {
-            definition = backend.thread(dispatch.thread()).definition();
-        } catch (DurableException error) {
-            if (error.code() == DurableException.Code.NOT_FOUND)
-                return CompletableFuture.completedFuture(true);
-            throw error;
-        }
+        var definition = dispatch.binding();
         if (!resolvers.containsKey(definition.harness())) {
             var registration =
                     versions.get(
@@ -658,30 +705,16 @@ public final class DurableRuntime implements AutoCloseable {
 
     private void refreshOwner(TurnSignal signal) {
         var invocation = active.get(signal.thread());
-        if (closed.get()
-                || invocation == null
-                || !signal.matches(invocation.lease)
-                || !invocation.refreshPending.compareAndSet(false, true)) return;
-        try {
-            timer.execute(
-                    () -> {
-                        invocation.refreshPending.set(false);
-                        if (active.get(signal.thread()) != invocation || !invocation.invoking)
-                            return;
-                        try {
-                            if (backend.ownerSignal(signal.thread(), signal.turnId())
-                                            .filter(signal::equals)
-                                            .isPresent()
-                                    && backend.turn(signal.thread(), signal.turnId())
-                                            .cancellationRequested())
-                                interruptActive(signal.thread(), invocation, true);
-                        } catch (RuntimeException error) {
-                            reportError(signal.thread().session(), error);
-                        }
-                    });
-        } catch (RejectedExecutionException stopped) {
-            invocation.refreshPending.set(false);
-        }
+        if (closed.get() || invocation == null || !signal.matches(invocation.lease)) return;
+        var known = invocation.controls.get();
+        if (known != null && signal.sequence() <= known.state().sequence()) return;
+        var previous =
+                invocation.controlNotice.getAndAccumulate(
+                        signal,
+                        (old, fresh) ->
+                                old == null || old.sequence() < fresh.sequence() ? fresh : old);
+        if (previous != null && signal.sequence() <= previous.sequence()) return;
+        if (signal.cancellationRequested()) interruptActive(signal.thread(), invocation, true);
     }
 
     private void interruptActive(ThreadKey key, Active invocation, boolean onlyWhileInvoking) {
@@ -749,7 +782,7 @@ public final class DurableRuntime implements AutoCloseable {
             wakeAgain = invocation.wakeAgain;
             active.notifyAll();
         }
-        invocation.completion.complete(invocation.acknowledge);
+        invocation.completion.complete(false);
         if (next != null) {
             if (!offer(key, next, Source.MQ)) next.completion.complete(false);
         } else if (wakeAgain) offer(key, null, Source.SESSION_HINT);
@@ -772,11 +805,13 @@ public final class DurableRuntime implements AutoCloseable {
         return true;
     }
 
-    private void scanSafely(Source source) {
+    private void scanSafely() {
         try {
-            if (closed.get() || !accepting.get() || capacity.availablePermits() == 0) return;
-            for (var definition : discover(null, source)) {
-                if (!offer(definition.key(), null, source)) return;
+            if (closed.get() || !accepting.get()) return;
+            deliverPendingThreadResults();
+            if (capacity.availablePermits() == 0) return;
+            for (var definition : discover(null, Source.DATABASE)) {
+                if (!offer(definition.key(), null, Source.DATABASE)) return;
             }
         } catch (Throwable e) {
             if (e instanceof VirtualMachineError fatal) throw fatal;
@@ -784,8 +819,18 @@ public final class DurableRuntime implements AutoCloseable {
         }
     }
 
+    private void deliverPendingThreadResults() {
+        for (var delivery : backend.pendingThreadResults(100)) {
+            try {
+                backend.deliverThreadResult(delivery);
+            } catch (RuntimeException error) {
+                reportError(delivery.target().session(), error);
+            }
+        }
+    }
+
     private List<ThreadSpec> discover(SessionKey key, Source source) {
-        int limit = Math.min(1000, parallelism);
+        int limit = parallelism == 0 ? 1000 : Math.min(1000, parallelism);
         try {
             var types = selectors();
             var ready =
@@ -817,6 +862,7 @@ public final class DurableRuntime implements AutoCloseable {
     public void tick(ThreadKey key) {
         ensureOpen();
         ensureExecution();
+        deliverPendingThreadResults();
         Active invocation = new Active(null);
         synchronized (active) {
             if (closed.get() || !accepting.get() || active.putIfAbsent(key, invocation) != null)
@@ -824,6 +870,7 @@ public final class DurableRuntime implements AutoCloseable {
         }
         try {
             process(key, invocation, null, Source.MANUAL);
+            deliverPendingThreadResults();
         } finally {
             synchronized (active) {
                 active.remove(key, invocation);
@@ -843,42 +890,54 @@ public final class DurableRuntime implements AutoCloseable {
         activeCall.thread = Thread.currentThread();
         String claimId = owner + ":" + UUID.randomUUID();
         ClaimOutcome claimed;
+        var claimEvent = TurnClaimEvent.start(dispatch, source);
         try {
             try {
                 claimed = claim(key, dispatch, claimId);
             } catch (DurableException error) {
+                if (dispatch != null && error.code() == DurableException.Code.NOT_FOUND) {
+                    if (claimEvent != null)
+                        claimEvent.finish(ClaimOutcome.unavailable(ClaimStatus.NO_WORK));
+                    activeCall.completion.complete(true);
+                    return;
+                }
                 if (error.code() != DurableException.Code.UNAVAILABLE) throw error;
                 claimed = claim(key, dispatch, claimId);
             }
         } catch (RuntimeException error) {
+            if (claimEvent != null) claimEvent.commit();
             scheduling.claimError(source);
             throw error;
         }
+        if (claimEvent != null) claimEvent.finish(claimed);
         scheduling.claim(source, claimed);
         Lease lease = claimed.lease();
         if (lease == null) {
-            activeCall.acknowledge =
+            activeCall.completion.complete(
                     switch (claimed.status()) {
                         case NO_WORK, STALE_DISPATCH, WAITING -> true;
                         default -> false;
-                    };
+                    });
             return;
         }
         activeCall.lease = lease;
+        // The claim has committed and made its lease deadline discoverable. Broker delivery
+        // only hands off ownership; recovery of an interrupted invocation belongs to the store.
+        activeCall.completion.complete(true);
+        HarnessContext context = null;
         ScheduledFuture<?> heartbeat = null;
         try {
             if (closed.get()) return;
             heartbeat =
-                    timer.scheduleWithFixedDelay(
+                    heartbeats.scheduleWithFixedDelay(
                             () -> {
                                 try {
                                     if (activeCall.stopped.get()) return;
-                                    backend.renew(lease, leaseDuration);
-                                    if (activeCall.invoking
-                                            && backend.turn(key, lease.turnId())
-                                                    .cancellationRequested()) {
+                                    long startedAt = System.nanoTime();
+                                    var control = backend.renewControl(lease, leaseDuration);
+                                    updateControl(activeCall, control, startedAt);
+                                    if (activeCall.invoking && control.cancellationRequested())
                                         interruptActive(key, activeCall, true);
-                                    }
                                 } catch (RuntimeException e) {
                                     interruptActive(key, activeCall, false);
                                 }
@@ -886,23 +945,50 @@ public final class DurableRuntime implements AutoCloseable {
                             Math.max(25, leaseDuration.toMillis() / 3),
                             Math.max(25, leaseDuration.toMillis() / 3),
                             TimeUnit.MILLISECONDS);
-            Frame frame = backend.frame(lease);
-            if (frame.turn().status() == TurnStatus.PAUSING) return;
-            if (!resolveTools(lease, frame.tools(), activeCall)) return;
-            frame = backend.frame(lease);
-            if (frame.turn().status() == TurnStatus.PAUSING || !accepting.get()) return;
-            if (frame.turn().cancellationRequested()) {
+            long frameStartedAt = System.nanoTime();
+            Frame frame = recoverFrame(claimed);
+            if (activeCall.stopped.get() || frame.turn().status() == TurnStatus.PAUSING) return;
+            if (!resolveTools(lease, frame, activeCall)) return;
+            var pending =
+                    frame.tools().stream()
+                            .filter(tool -> !tool.result().state().terminal())
+                            .toList();
+            if (!pending.isEmpty()
+                    && !frame.turn().cancellationRequested()
+                    && !recoveryStopped(frame.turn())
+                    && pending.stream()
+                            .allMatch(
+                                    tool ->
+                                            executors.get(tool.request().call().executor())
+                                                    instanceof BatchDispatchExecutor))
+                return; // The outbox owns retries and the result transaction makes the Thread
+            // ready.
+            if (!pending.isEmpty()) {
+                frameStartedAt = System.nanoTime();
+                frame = backend.frame(lease);
+            }
+            updateControl(
+                    activeCall,
+                    new LeaseControl(
+                            frame.turn().status(),
+                            frame.turn().cancellationRequested(),
+                            frame.turn().revision(),
+                            lease.expiresAt(),
+                            frame.now(),
+                            frame.controlSequence()),
+                    frameStartedAt);
+            var startupControl = activeCall.controls.get().current(activeCall.controlNotice.get());
+            if (frame.turn().status() == TurnStatus.PAUSING
+                    || startupControl.status() == TurnStatus.PAUSING
+                    || !accepting.get()) return;
+            context = context(activeCall, lease, frame);
+            if (frame.turn().cancellationRequested() || startupControl.cancellationRequested()) {
                 if (frame.tools().stream().allMatch(t -> t.result().state().terminal()))
-                    adapter(frame.definition())
-                            .settle(
-                                    new HarnessContext(
-                                            backend, lease, activeCall.stopped, liveEvents),
-                                    TurnStatus.CANCELLED,
-                                    null);
+                    adapter(frame.definition()).settle(context, TurnStatus.CANCELLED, null);
                 return;
             }
             if (recoveryStopped(frame.turn())) {
-                settleFailure(lease, frame, activeCall);
+                settleFailure(frame, context);
                 return;
             }
             if (frame.tools().stream()
@@ -912,9 +998,6 @@ public final class DurableRuntime implements AutoCloseable {
                     && (wait.deadline() == 0 || wait.deadline() > frame.now())
                     && frame.signals().stream()
                             .noneMatch(signal -> signal.key().equals(wait.key()))) return;
-            var context =
-                    new HarnessContext(
-                            backend, lease, activeCall.stopped, liveEvents, () -> !accepting.get());
             activeCall.invoking = true;
             adapter(frame.definition()).execute(context);
             activeCall.invoking = false;
@@ -953,8 +1036,10 @@ public final class DurableRuntime implements AutoCloseable {
                             backend.recordFailure(lease, failure);
                         }
                         var latest = backend.frame(lease);
-                        if (recoveryStopped(latest.turn()))
-                            settleFailure(lease, latest, activeCall);
+                        if (recoveryStopped(latest.turn())) {
+                            context = context(activeCall, lease, latest);
+                            settleFailure(latest, context);
+                        }
                     } catch (Exception recordingError) {
                         if (!(recordingError instanceof DurableException d
                                 && d.code() == DurableException.Code.FENCED))
@@ -966,15 +1051,29 @@ public final class DurableRuntime implements AutoCloseable {
             if (heartbeat != null) heartbeat.cancel(false);
             // Shutdown and cancellation can interrupt an invocation before it reaches release.
             Thread.interrupted();
-            try {
-                backend.release(lease, accepting.get() ? releaseDelay : Duration.ZERO);
-                activeCall.acknowledge = true;
-            } catch (DurableException e) {
-                if (e.code() == DurableException.Code.FENCED) activeCall.acknowledge = true;
-                else reportError(key.session(), e);
+            if (context == null || !context.ownershipReleased()) {
+                try {
+                    backend.release(lease, accepting.get() ? releaseDelay : Duration.ZERO);
+                } catch (DurableException e) {
+                    if (e.code() != DurableException.Code.FENCED) reportError(key.session(), e);
+                }
             }
             // Do not leak a cancellation interrupt into the next session on this pooled worker.
             Thread.interrupted();
+        }
+    }
+
+    private Frame recoverFrame(ClaimOutcome claimed) {
+        if (!FrameLoadEvent.TYPE.isEnabled()) return backend.recover(claimed);
+        var event = new FrameLoadEvent();
+        event.turnId = claimed.lease().turnId();
+        event.begin();
+        try {
+            var frame = backend.recover(claimed);
+            event.recovered = true;
+            return frame;
+        } finally {
+            event.commit();
         }
     }
 
@@ -982,15 +1081,23 @@ public final class DurableRuntime implements AutoCloseable {
         return turn.recovery() != null && !turn.recovery().retryAllowed();
     }
 
-    private void settleFailure(Lease lease, Frame frame, Active activeCall) throws Exception {
+    private HarnessContext context(Active activeCall, Lease lease, Frame frame) {
+        return new HarnessContext(
+                backend,
+                lease,
+                activeCall.stopped,
+                liveEvents,
+                () -> !accepting.get(),
+                frame,
+                () -> observeControl(activeCall, lease));
+    }
+
+    private void settleFailure(Frame frame, HarnessContext context) throws Exception {
         if (frame.turn().cancellationRequested()
                 || frame.turn().status() == TurnStatus.PAUSING
                 || frame.tools().stream().anyMatch(t -> !t.result().state().terminal())) return;
         adapter(frame.definition())
-                .settle(
-                        new HarnessContext(backend, lease, activeCall.stopped, liveEvents),
-                        TurnStatus.FAILED,
-                        frame.turn().recovery().message());
+                .settle(context, TurnStatus.FAILED, frame.turn().recovery().message());
     }
 
     private static boolean transientFailure(Throwable error) {
@@ -1016,7 +1123,9 @@ public final class DurableRuntime implements AutoCloseable {
         }
     }
 
-    private boolean resolveTools(Lease lease, List<ToolExecution> tools, Active activeCall) {
+    private boolean resolveTools(Lease lease, Frame frame, Active activeCall) {
+        var tools = frame.tools();
+        boolean stopping = frame.turn().cancellationRequested() || recoveryStopped(frame.turn());
         var batches = new LinkedHashMap<DispatchGroup, List<ToolExecution>>();
         var handled = new HashSet<DispatchGroup>();
         for (var tool : tools) {
@@ -1029,23 +1138,20 @@ public final class DurableRuntime implements AutoCloseable {
         for (var tool : tools) {
             if (tool.result().state().terminal()) continue;
             if (!accepting.get() || activeCall.stopped.get()) return false;
-            var current = backend.turn(lease.thread(), lease.turnId());
-            if (current.status() == TurnStatus.PAUSING) return false;
             var request = tool.request();
             var executor = executors.get(request.call().executor());
             if (executor == null)
                 throw new DurableException(
                         DurableException.Code.INCOMPATIBLE, "Executor is not registered");
-            boolean cancel = current.cancellationRequested() || recoveryStopped(current);
-            if (executor instanceof BatchDispatchExecutor batchExecutor) {
+            if (!stopping && executor instanceof BatchDispatchExecutor batchExecutor) {
                 var group = DispatchGroup.of(request);
-                if (handled.contains(group)) continue;
-                if (!cancel) {
-                    handled.add(group);
+                if (handled.add(group))
                     dispatchBatch(lease, batches.get(group), batchExecutor, activeCall);
-                    continue;
-                }
+                continue;
             }
+            var current = backend.turn(lease.thread(), lease.turnId());
+            if (current.status() == TurnStatus.PAUSING) return false;
+            boolean cancel = current.cancellationRequested() || recoveryStopped(current);
             resolve(lease, tool, executor, cancel, activeCall);
         }
         return !activeCall.stopped.get();
@@ -1056,25 +1162,20 @@ public final class DurableRuntime implements AutoCloseable {
             List<ToolExecution> tools,
             BatchDispatchExecutor executor,
             Active activeCall) {
+        if (!accepting.get() || activeCall.stopped.get()) return;
         var requests = new ArrayList<ExecutionRequest>();
         for (var tool : tools) {
-            if (!accepting.get() || activeCall.stopped.get()) return;
-            var before = prepareDispatch(lease, tool, executor);
-            if (before == null) return;
-            if (!before.result().state().terminal()) requests.add(before.request());
+            if (!tool.dispatchAttempted()) executor.validateStart(tool.request());
+            requests.add(tool.request());
         }
-        if (requests.isEmpty()) return;
-        activeCall.invoking = true;
         try {
+            executor.dispatchBatch(lease, List.copyOf(requests));
+        } catch (DurableException error) {
+            if (error.code() != DurableException.Code.CONFLICT) throw error;
             var current = backend.turn(lease.thread(), lease.turnId());
-            if (!accepting.get()
-                    || activeCall.stopped.get()
-                    || current.status() == TurnStatus.PAUSING
-                    || current.cancellationRequested()
-                    || recoveryStopped(current)) return;
-            executor.dispatchBatch(List.copyOf(requests));
-        } finally {
-            endProviderCall(activeCall);
+            if (!current.cancellationRequested()
+                    && current.status() != TurnStatus.PAUSING
+                    && !recoveryStopped(current)) throw error;
         }
     }
 
@@ -1168,6 +1269,7 @@ public final class DurableRuntime implements AutoCloseable {
                             if (a.thread != null) a.thread.interrupt();
                         });
         timer.shutdownNow();
+        heartbeats.shutdownNow();
         pendingWakeups.clear();
         workers.shutdownNow();
         if (wakeupSubscription != null)
@@ -1181,7 +1283,7 @@ public final class DurableRuntime implements AutoCloseable {
         if (!ownedThreads.contains(Thread.currentThread())) {
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
             try {
-                for (var executor : List.of(observers, timer, workers))
+                for (var executor : List.of(observers, timer, heartbeats, workers))
                     executor.awaitTermination(
                             Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
             } catch (InterruptedException interrupted) {
@@ -1203,19 +1305,21 @@ public final class DurableRuntime implements AutoCloseable {
     }
 
     private Thread daemon(Runnable r, String name) {
-        Thread t =
-                new Thread(
-                        () -> {
-                            ownedThreads.add(Thread.currentThread());
-                            try {
-                                r.run();
-                            } finally {
-                                ownedThreads.remove(Thread.currentThread());
-                            }
-                        },
-                        name);
+        Thread t = new Thread(trackThread(r), name);
         t.setDaemon(true);
         return t;
+    }
+
+    private Runnable trackThread(Runnable task) {
+        return () -> {
+            var thread = Thread.currentThread();
+            ownedThreads.add(thread);
+            try {
+                task.run();
+            } finally {
+                ownedThreads.remove(thread);
+            }
+        };
     }
 
     public static final class Builder {
@@ -1256,7 +1360,6 @@ public final class DurableRuntime implements AutoCloseable {
                 new LinkedHashMap<>();
         private final Map<String, Executor> executors = new LinkedHashMap<>();
         private Duration pollInterval;
-        private Duration repairInterval = Duration.ofSeconds(30);
         private Duration releaseDelay;
         private Duration observationInterval;
         private Duration observationRetryInterval;
@@ -1302,11 +1405,6 @@ public final class DurableRuntime implements AutoCloseable {
         }
 
         /** Periodic recovery scan on hosts configured with a TurnScheduler. */
-        public Builder repairInterval(Duration value) {
-            repairInterval = Objects.requireNonNull(value);
-            return this;
-        }
-
         /** Minimum delay before retrying work that releases its lease. */
         public Builder releaseDelay(Duration value) {
             releaseDelay = Objects.requireNonNull(value);
@@ -1351,6 +1449,7 @@ public final class DurableRuntime implements AutoCloseable {
             return this;
         }
 
+        /** Maximum concurrently admitted Threads. Zero removes the execution slot limit. */
         public Builder parallelism(int value) {
             parallelism = value;
             return this;

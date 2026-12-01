@@ -31,6 +31,7 @@ import io.agentscope.durable.DurableTypes.ExecutionResult;
 import io.agentscope.durable.DurableTypes.Failure;
 import io.agentscope.durable.DurableTypes.HarnessSelector;
 import io.agentscope.durable.DurableTypes.Lease;
+import io.agentscope.durable.DurableTypes.PreviewIdentity;
 import io.agentscope.durable.DurableTypes.Restoration;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.SessionSpec;
@@ -40,6 +41,7 @@ import io.agentscope.durable.DurableTypes.ThreadSpec;
 import io.agentscope.durable.ExecutionMessages;
 import io.agentscope.durable.Executor;
 import io.agentscope.durable.SessionBackend;
+import io.agentscope.durable.SessionBackend.ThreadResultDelivery;
 import io.agentscope.durable.SessionResources;
 import io.agentscope.durable.store.ObjectStore;
 import io.agentscope.durable.store.ObjectStore.Reference;
@@ -160,7 +162,7 @@ public final class SessionBackendHandler implements HttpHandler {
                     case "closeSession" -> result = backend.closeSession(key);
                     case "closeThread" -> result = backend.closeThread(thread);
                     case "admission" ->
-                            result = backend.admission(key, text(p, "requestId")).orElse(null);
+                            result = backend.admission(thread, text(p, "requestId")).orElse(null);
                     case "submit" ->
                             result = backend.submit(thread, text(p, "requestId"), p.get("input"));
                     case "sessions" ->
@@ -224,10 +226,12 @@ public final class SessionBackendHandler implements HttpHandler {
                                             thread,
                                             text(p, "owner"),
                                             Duration.ofMillis(p.path("duration").asLong()));
-                    case "renew" -> {
-                        backend.renew(lease, Duration.ofMillis(p.path("duration").asLong()));
-                        result = null;
-                    }
+                    case "leaseControl" -> result = backend.leaseControl(lease);
+                    case "pendingInputs" -> result = backend.pendingInputs(lease);
+                    case "renew" ->
+                            result =
+                                    backend.renewControl(
+                                            lease, Duration.ofMillis(p.path("duration").asLong()));
                     case "release" -> {
                         backend.release(lease, Duration.ofMillis(p.path("delay").asLong()));
                         result = null;
@@ -301,6 +305,17 @@ public final class SessionBackendHandler implements HttpHandler {
                                     backend.resource(
                                             lease,
                                             get(p, "request", SessionResources.Request.class));
+                    case "resourceSnapshot" ->
+                            result =
+                                    backend.resourceSnapshot(
+                                            lease,
+                                            p.path("version").isNull()
+                                                            || p.path("version").isMissingNode()
+                                                    ? null
+                                                    : get(
+                                                            p,
+                                                            "version",
+                                                            SessionResources.Version.class));
                     case "checkpointResources" ->
                             result =
                                     backend.checkpointResources(
@@ -345,21 +360,42 @@ public final class SessionBackendHandler implements HttpHandler {
                                     backend.previewEligibility(
                                             key,
                                             List.of(
-                                                    get(
-                                                            p,
-                                                            "identities",
-                                                            io.agentscope.durable.DurableTypes
-                                                                                    .PreviewIdentity
-                                                                            []
-                                                                    .class)));
-                    case "snapshot" -> result = backend.snapshot(key);
+                                                    DurableJson.convert(
+                                                            p.required("identities"),
+                                                            PreviewIdentity[].class)));
+                    case "snapshot" ->
+                            result =
+                                    thread == null
+                                            ? backend.snapshot(key)
+                                            : backend.snapshot(thread);
                     case "events" ->
                             result =
-                                    backend.events(key, text(p, "cursor"), p.path("limit").asInt());
+                                    thread == null
+                                            ? backend.events(
+                                                    key, text(p, "cursor"), p.path("limit").asInt())
+                                            : backend.events(
+                                                    thread,
+                                                    text(p, "cursor"),
+                                                    p.path("limit").asInt());
                     case "eventsBefore" ->
                             result =
-                                    backend.eventsBefore(
-                                            key, text(p, "cursor"), p.path("limit").asInt());
+                                    thread == null
+                                            ? backend.eventsBefore(
+                                                    key, text(p, "cursor"), p.path("limit").asInt())
+                                            : backend.eventsBefore(
+                                                    thread,
+                                                    text(p, "cursor"),
+                                                    p.path("limit").asInt());
+                    case "pendingThreadResults" ->
+                            result = backend.pendingThreadResults(p.path("limit").asInt());
+                    case "deliverThreadResult" -> {
+                        var delivery = get(p, "delivery", ThreadResultDelivery.class);
+                        if (!thread.equals(delivery.target())
+                                || !key.equals(delivery.source().session()))
+                            throw new DurableException(
+                                    DurableException.Code.INVALID, "Child result scope differs");
+                        result = backend.deliverThreadResult(delivery);
+                    }
                     case "checkpoints" ->
                             result =
                                     backend.checkpoints(
@@ -383,7 +419,8 @@ public final class SessionBackendHandler implements HttpHandler {
                         result = backend.restore(restoration);
                     }
                     case "pruneEvents" -> {
-                        backend.pruneEvents(key, text(p, "throughCursor"));
+                        if (thread == null) backend.pruneEvents(key, text(p, "throughCursor"));
+                        else backend.pruneEvents(thread, text(p, "throughCursor"));
                         result = null;
                     }
                     default ->

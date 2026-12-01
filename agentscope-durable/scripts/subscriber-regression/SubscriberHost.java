@@ -52,7 +52,7 @@ public final class SubscriberHost {
                     Thread.sleep(Long.MAX_VALUE);
                 } else if (args[0].equals("prune")) backend.pruneEvents(KEY, session.snapshot().cursor());
                 else {
-                    var turn = session.submit(args[0], "Call echo");
+                    var turn = session.mainThread().submit(args[0], "Call echo");
                     long end = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(60);
                     while (!turn.status().status().terminal() && System.nanoTime() < end) Thread.sleep(50);
                     if (turn.result().status() != TurnStatus.SUCCEEDED) throw new AssertionError(turn.result());

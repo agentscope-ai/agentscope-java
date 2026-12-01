@@ -78,9 +78,8 @@ public final class HttpTransportFactory {
     /**
      * Get the default HttpTransport instance.
      *
-     * <p>If no default has been set, a new JdkHttpTransport with default configuration
-     * will be created lazily. The default transport is automatically registered for
-     * cleanup on JVM shutdown.
+     * <p>The Reactor Netty transport is created lazily and registered for JVM shutdown cleanup
+     * when no application override has been set.
      *
      * @return the default HttpTransport instance
      */
@@ -88,7 +87,8 @@ public final class HttpTransportFactory {
         if (defaultTransport == null) {
             synchronized (lock) {
                 if (defaultTransport == null) {
-                    defaultTransport = new JdkHttpTransport();
+                    defaultTransport =
+                            new ReactorNettyHttpTransport(HttpTransportConfig.defaults());
                     managedTransports.add(defaultTransport);
                     log.debug("Created default HttpTransport: {}", defaultTransport);
                 }

@@ -172,8 +172,7 @@ public final class SessionEventClient implements AutoCloseable {
         if (closed.get()) return;
         snapshots.accept(snapshot);
         cursor = snapshot.cursor();
-        // Events may commit while the consumer is replacing its projection.
-        // Re-establish the replay boundary before releasing queued previews.
+        // Capture the replay boundary again after the snapshot callback returns.
         replayHighWatermark = null;
         replayCaughtUp = false;
     }
