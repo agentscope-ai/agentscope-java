@@ -452,3 +452,5 @@ Run `agentscope-durable/scripts/subscriber-regression/run.sh` with Docker, Maven
 The regression uses PostgreSQL and separate subscriber processes to exercise a disconnect
 between displaying an answer and saving its cursor. It prunes the history, commits a new Turn
 during snapshot recovery and checks slow, filtered and healthy observers for stale previews.
+The fixture also checks an active Turn with a completed tool after snapshot restore and
+keeps an observer connected across 4,608 completions before replaying old previews.

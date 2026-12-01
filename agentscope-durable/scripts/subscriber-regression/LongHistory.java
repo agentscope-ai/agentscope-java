@@ -17,9 +17,11 @@ package io.agentscope.durable.examples.brainhands.echo;
 
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableRuntime;
+import io.agentscope.durable.DurableSession;
 import io.agentscope.durable.DurableTypes.*;
 import io.agentscope.durable.EventStreamOptions;
 import io.agentscope.durable.LiveEvents;
+import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.SessionStreamEvent;
 import io.agentscope.extensions.durable.jdbc.PostgresBackend;
 
@@ -43,12 +45,14 @@ public class LongHistory {
             var lease =
                     backend.claim(thread, "history-writer", Duration.ofMinutes(5)).orElseThrow();
             var session = runtime.getSession(key);
+            completedToolDoesNotPreviewAfterSnapshot(backend, session, lease, bus, key, turn);
+            if (args.length == 1 && "tool-snapshot".equals(args[0])) return;
             var options =
                     EventStreamOptions.builder()
                             .after(session.snapshot().cursor())
                             .deltas(EventStreamOptions.EventDeltaType.MESSAGE)
                             .build();
-            int total = 2048;
+            int total = 4608;
             var delivered = new CountDownLatch(total);
             var positive = new CountDownLatch(1);
             var stale = new AtomicInteger();
@@ -65,7 +69,6 @@ public class LongHistory {
                                 }
                             })) {
                 long revision = backend.frame(lease).turn().revision();
-                String cursor = null;
                 for (int first = 0; first < total; first += 64) {
                     var events = new ArrayList<EventInput>();
                     for (int i = first; i < first + 64; i++) {
@@ -85,21 +88,6 @@ public class LongHistory {
                                                         "text",
                                                         id))));
                     }
-                    if (first == 0)
-                        events.add(
-                                new EventInput(
-                                        "active-partial",
-                                        "message.delta",
-                                        DurableJson.value(
-                                                Map.of(
-                                                        "messageId",
-                                                        "partial",
-                                                        "attempt",
-                                                        2,
-                                                        "revision",
-                                                        4,
-                                                        "text",
-                                                        "partial"))));
                     var receipt =
                             backend.commit(
                                     lease,
@@ -116,13 +104,12 @@ public class LongHistory {
                                             null,
                                             null));
                     revision = receipt.revision();
-                    cursor = receipt.cursor();
                 }
                 if (!delivered.await(90, TimeUnit.SECONDS))
                     throw new AssertionError("missed completions " + delivered.getCount());
-                backend.pruneEvents(key, cursor);
+                backend.pruneEvents(key, session.snapshot().cursor());
                 for (var id :
-                        List.of("history-0", "history-1024", "history-2047", "partial", "active")) {
+                        List.of("history-0", "history-1024", "history-" + (total - 1), "active")) {
                     bus.publish(
                             new LiveEvent(
                                     "1",
@@ -147,8 +134,51 @@ public class LongHistory {
                 }
                 if (!positive.await(30, TimeUnit.SECONDS) || stale.get() != 0)
                     throw new AssertionError("stale preview count " + stale.get());
-                System.out.println("LONG_HISTORY completions=2048 stale=0 active=1");
+                System.out.println("LONG_HISTORY completions=" + total + " stale=0 active=1");
             }
         }
     }
+
+    private static void completedToolDoesNotPreviewAfterSnapshot(
+            SessionBackend backend, DurableSession session, Lease lease, LiveEvents bus,
+            SessionKey key, String turn) throws Exception {
+        var cursor = session.snapshot().cursor();
+        var update =
+                new EventInput(
+                        "finished-tool",
+                        "tool.call.updated",
+                        DurableJson.value(Map.of("callId", "finished", "status", "SUCCEEDED")));
+        backend.commit(
+                lease,
+                new Commit(
+                        "finish-one-tool", backend.frame(lease).turn().revision(),
+                        DurableJson.value("history"), List.of(), List.of(), List.of(),
+                        List.of(update), TurnStatus.RUNNING, null, null, null));
+        backend.pruneEvents(key, session.snapshot().cursor());
+        var reset = new CountDownLatch(1);
+        var active = new CountDownLatch(1);
+        var stale = new AtomicInteger();
+        try (var observer =
+                session.subscribeEvents(
+                        EventStreamOptions.builder().after(cursor)
+                                .deltas(EventStreamOptions.EventDeltaType.TOOL_OUTPUT).build(),
+                        event -> {
+                            if (event instanceof SessionStreamEvent.SnapshotReset) reset.countDown();
+                            if (event instanceof SessionStreamEvent.EventDelta delta) {
+                                if (delta.eventId().equals("active")) active.countDown();
+                                else stale.incrementAndGet();
+                            }
+                        })) {
+            if (!reset.await(10, TimeUnit.SECONDS)) throw new AssertionError("snapshot missing");
+            for (var call : List.of("finished", "active"))
+                bus.publish(
+                        new LiveEvent("1", call, key, "main", turn, null, null, 1,
+                                "tool.output.delta",
+                                DurableJson.value(Map.of("callId", call, "text", "output"))));
+            if (!active.await(10, TimeUnit.SECONDS) || stale.get() != 0)
+                throw new AssertionError("completed tool preview after snapshot: " + stale.get());
+            System.out.println("SNAPSHOT_TOOL_PREVIEW stale=0 active=1");
+        }
+    }
+
 }

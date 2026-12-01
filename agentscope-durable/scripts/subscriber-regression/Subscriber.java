@@ -36,18 +36,18 @@ public class Subscriber {
     }
 
     private static void publish(LiveEvents bus, String turn, String field, String id, String text) {
-        publish(bus, SubscriberHost.KEY, turn, field, id, text);
+        publish(bus, new ThreadKey(SubscriberHost.KEY, "main"), turn, field, id, text);
     }
 
     private static void publish(
-            LiveEvents bus, SessionKey source, String turn, String field, String id, String text) {
+            LiveEvents bus, ThreadKey source, String turn, String field, String id, String text) {
         String type = field.equals("messageId") ? "message.delta" : "tool.arguments.delta";
         bus.publish(
                 new LiveEvent(
                         "1",
                         UUID.randomUUID().toString(),
-                        source,
-                        "main",
+                        source.session(),
+                        source.threadId(),
                         turn,
                         null,
                         null,
@@ -65,11 +65,11 @@ public class Subscriber {
                 var runtime = DurableRuntime.builder().backend(backend).liveEvents(bus).build()) {
             var session = runtime.getSession(SubscriberHost.KEY);
             if (args[0].equals("save")) {
-                Files.writeString(CURSOR, session.snapshot().cursor());
+                Files.writeString(CURSOR, session.mainThread().snapshot().cursor());
                 return;
             }
             if (args[0].equals("pressure")) {
-                pressure(session, bus, args[1]);
+                pressure(session, backend, bus, args[1]);
                 return;
             }
             var filter = new EventFilter("main", args[1], null);
@@ -128,7 +128,7 @@ public class Subscriber {
                                 }
                             })) {
                 await(finished);
-                String boundary = session.snapshot().cursor();
+                String boundary = session.snapshot(filter).cursor();
                 long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
                 while (!boundary.equals(sub.cursor())) {
                     if (System.nanoTime() > deadline)
@@ -139,15 +139,21 @@ public class Subscriber {
         }
     }
 
-    private static void pressure(DurableSession session, LiveEvents bus, String oldTurn)
+    private static void pressure(
+            DurableSession session, SessionBackend backend, LiveEvents bus, String oldTurn)
             throws Exception {
+        var control = new ThreadKey(SubscriberHost.KEY, "preview-control");
+        backend.createThread(new ThreadSpec(control, new ThreadBinding("fixture", "1", "1")));
+        var controlTurn = backend.submit(control, "preview", DurableJson.value("pressure")).turnId();
+        backend.claim(control, "preview-fixture", java.time.Duration.ofMinutes(5)).orElseThrow();
         var base = session.snapshot(new EventFilter("main", oldTurn, null));
         var options =
                 EventStreamOptions.builder()
-                        .after(base.cursor())
+                        .after(session.snapshot().cursor())
                         .deltas(
                                 EventStreamOptions.EventDeltaType.MESSAGE,
-                                EventStreamOptions.EventDeltaType.TOOL_ARGUMENTS)
+                                EventStreamOptions.EventDeltaType.TOOL_ARGUMENTS,
+                                EventStreamOptions.EventDeltaType.TOOL_OUTPUT)
                         .build();
         var blocked = new CountDownLatch(1);
         var release = new CountDownLatch(1);
@@ -185,10 +191,10 @@ public class Subscriber {
                                     if (answer(e)) fastAnswer.countDown();
                                 })) {
             try {
-                publish(bus, oldTurn, "toolCallId", "new", "block");
+                publish(bus, control, controlTurn, "toolCallId", "new", "block");
                 await(blocked);
                 for (int i = 0; i < 4096; i++)
-                    publish(bus, oldTurn, "toolCallId", "burst", "burst");
+                    publish(bus, control, controlTurn, "toolCallId", "burst", "burst");
                 var turn = session.submit("slow-fast", "Call echo");
                 await(fastAnswer);
                 System.out.println("FAST_WHILE_BLOCKED " + turn.turnId());
@@ -213,10 +219,15 @@ public class Subscriber {
                             "late");
             }
             publish(bus, oldTurn, "toolCallId", "echo-" + oldTurn, "late");
+            bus.publish(new LiveEvent(
+                    "1", "late-output", SubscriberHost.KEY, "main", oldTurn,
+                    null, null, 1, "tool.output.delta",
+                    DurableJson.value(Map.of("callId", "echo-" + oldTurn, "text", "late"))));
             publish(
                     bus,
-                    new SessionKey("other", SubscriberHost.KEY.sessionId()),
-                    oldTurn,
+                    new ThreadKey(new SessionKey("other", SubscriberHost.KEY.sessionId()),
+                            control.threadId()),
+                    controlTurn,
                     "toolCallId",
                     "new",
                     "late");
@@ -225,8 +236,8 @@ public class Subscriber {
                             "1",
                             "oversized",
                             SubscriberHost.KEY,
-                            "main",
-                            oldTurn,
+                            control.threadId(),
+                            controlTurn,
                             null,
                             null,
                             1,
@@ -239,7 +250,7 @@ public class Subscriber {
                                             "late",
                                             "padding",
                                             "x".repeat(70 * 1024)))));
-            publish(bus, oldTurn, "toolCallId", "new", "sentinel");
+            publish(bus, control, controlTurn, "toolCallId", "new", "sentinel");
             await(sentinel);
             if (stale.get() != 0) throw new AssertionError("stale previews " + stale);
             if (slowBurst.get() > 128) throw new AssertionError("slow queue exceeded capacity");
