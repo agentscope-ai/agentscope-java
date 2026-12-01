@@ -26,8 +26,10 @@ import static org.mockito.Mockito.when;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.middleware.ModelCallInput;
 import io.agentscope.core.middleware.ModelRequestPreparer;
 import io.agentscope.core.middleware.ReasoningInput;
@@ -159,6 +161,25 @@ class SubagentsMiddlewareHeadStabilityTest {
                 systemRunning.getTextContent().endsWith("</RUNTIME_STATE>"),
                 "volatile state merges last so the instruction prefix stays cacheable");
         assertEquals(
+                1,
+                systemRunning.getMetadata().get(MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS),
+                "compiled system must expose a separate stable cache prefix boundary");
+        assertEquals(2, systemRunning.getContent().size());
+        assertEquals(2, systemCompleted.getContent().size());
+        String stableBlockRunning = ((TextBlock) systemRunning.getContent().get(0)).getText();
+        String stableBlockCompleted = ((TextBlock) systemCompleted.getContent().get(0)).getText();
+        String volatileBlockRunning = ((TextBlock) systemRunning.getContent().get(1)).getText();
+        String volatileBlockCompleted = ((TextBlock) systemCompleted.getContent().get(1)).getText();
+        assertEquals(
+                stableBlockRunning,
+                stableBlockCompleted,
+                "stable system prefix block must stay byte-identical while task state changes");
+        assertFalse(stableBlockRunning.contains("Today's date"));
+        assertFalse(stableBlockRunning.contains("<RUNTIME_STATE>"));
+        assertTrue(volatileBlockRunning.contains("Today's date"));
+        assertTrue(volatileBlockRunning.contains("status: running"));
+        assertTrue(volatileBlockCompleted.contains("status: completed"));
+        assertEquals(
                 stablePrefix(systemRunning),
                 stablePrefix(systemCompleted),
                 "stable system sources must stay byte-identical while task state changes");
@@ -180,7 +201,7 @@ class SubagentsMiddlewareHeadStabilityTest {
                         ContextItem.instruction("rules", "test:rules", "Rules."),
                         ContextItem.runtimeState(
                                 "session_state",
-                                "harness:session-state",
+                                HarnessContextBuilder.SESSION_STATE_SOURCE_ID,
                                 false,
                                 "Today's date: Monday")));
         Model model = mock(Model.class);

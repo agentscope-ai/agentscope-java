@@ -92,7 +92,7 @@ agentBuilder.sysPrompt(
 
 Workspace material is loaded once per Agent call. It includes project rules, environment guidance, and reference material such as `MEMORY.md` and knowledge files. Editing one of these files during a tool call does not automatically reload the workspace context for the next reasoning step in that same call. Read a changed file explicitly through a tool when needed; the next Agent call loads workspace material again. Mode rules and current PLAN/BUILD state refresh at model boundaries, including transitions within a call.
 
-Harness merges framework-provided date/session facts and the subagent capability/status catalog into the leading System message, rather than presenting them as new user requests. Changes to these facts can change the system prefix and its cache reuse. The subagent catalog comes last within the System message, so a change to it leaves the instruction prefix cacheable and only the conversation after it loses cache reuse. Ordinary `ContextBlock.runtime(...)` data, reference material, team notices and delivered task results retain their existing data channels. Session facts remain optional under the input budget, and recompilation replaces their old projection without adding it to conversation history.
+Harness merges framework-provided date/session facts and the subagent capability/status catalog into the leading System message, rather than presenting them as new user requests. Stable instructions stay in the leading text block, while volatile session facts and the subagent catalog/status trail in a separate second text block marked with `MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS`. Automatic prefix caches and Anthropic explicit system caching (`AnthropicBaseFormatter`) therefore keep the unchanged instruction prefix cacheable when volatile state changes; only the volatile suffix and subsequent conversation messages lose cache reuse on steps where those facts change. Ordinary `ContextBlock.runtime(...)` data, reference material, team notices and delivered task results retain their existing data channels. Session facts remain optional under the input budget, and recompilation replaces their old projection without adding it to conversation history.
 
 <span id="add-dynamic-business-context" />
 
@@ -125,7 +125,7 @@ Sources must be read-only. Run tests and change business records through tools o
 
 The usual message order is **System → skill catalog → conversation → transient state → references**. When this order would leave an Assistant message last, Harness places the catalog after the conversation to keep a User message at the end. Tool schemas travel in separate request fields and also consume the input budget.
 
-System sources are combined into one text block, with a blank line between sources. Original text within each source is preserved, and rebuilding a request replaces framework material instead of duplicating it.
+Stable System sources are combined into one text block, with a blank line between sources; when volatile framework state (session facts or subagent status) is also present, it trails in a second text block so explicit system cache breakpoints stay on the stable prefix. Original text within each source is preserved, and rebuilding a request replaces framework material instead of duplicating it.
 
 | Material | How to supply it | Model placement |
 | --- | --- | --- |
