@@ -434,6 +434,46 @@ Background task state is written by default to `workspace/agents/<parentAgentId>
 - Task execution **pins to the creating node**, but any node can read the result and push it back to the parent;
 - Cancel from any node via `task_cancel` — the executing node polls the cancel flag and aborts.
 
+## Stopping a parent turn also stops its subagents
+
+A stop is recorded as an intent in shared storage and read by whichever instance holds the run, at its own execution boundaries. It therefore reaches a replica that received the request but owns nothing, and it reaches the remote children that turn spawned.
+
+| How you stop | Stops remote children | Notes |
+| --- | --- | --- |
+| Disposing the subscription (client disconnect, `AgentRun.cancel()`) | Yes | the tool subscription is disposed and the spawn tool cancels the task it submitted |
+| `gateway.cancel(sessionId, reason)` | Yes | callable from any replica; the result means "request recorded", not "stopped" |
+| `agent.interrupt(userId, sessionId)` / `interrupt(RuntimeContext)` | Yes | must name a session — `interrupt()` and `interrupt(Msg)` cannot file an intent |
+| `task_cancel(taskId)` | Not applicable | the reverse direction: stops one background task without touching the parent turn |
+
+`gateway.awaitStopped(sessionId, timeout)` waits for evidence and reports it in `CancelOutcome.confidence()`:
+
+- `turn_observed` — a running turn read the request and aborted at an execution boundary;
+- `run_gone` — the session held no run at all, sampled twice; this is a stop pressed between two turns, which previously only produced a timeout;
+- `not_confirmed` — neither was observed within the timeout.
+
+`run_gone` is reported only when the turn gate can see every replica. With a shared intent store behind a process-local gate, a session running on another replica reads as idle here, so the answer stays `not_confirmed` instead of claiming a stop.
+
+### Multi-replica setup
+
+Three things have to agree, and one store carries all of them: the routing table from external session id to gate key, the cancel intents, and the turn lease.
+
+```java
+gateway.enableClusterCoordination(baseStore);   // routing + intents + turn gate
+```
+
+Every replica must use the same backend, and that backend must support compare-and-set — the gate refuses to construct otherwise, because a lock two writers can both take is not a lock. The lease expires (30 seconds by default, renewed by a heartbeat), so a crashed instance cannot hold a session forever; a process that stalls longer than the lease can overlap with its successor, so set `.conflictPolicy(ConflictPolicy.FAIL)` and let a concurrent state write fail loudly. Waiting for a busy turn gives up after `acquireTimeout` (10 seconds) and fails the returned `Mono` / `Flux` with `TurnBusyException`; the caller can retry or back off instead of treating an empty result as success.
+
+The two leases are not the same size: the gate's is 30 seconds, the thread journal's writer lease is two minutes. A process stalled for between 30 seconds and two minutes lets a successor through the gate, and the journal then refuses it with `already has an active writer`. A deployment that cares about stalls should align the two, or retry on that error.
+
+Deployments that also call `agent.call(...)` directly, outside the gateway, need `agent.setCancelIntentStore(store)` as well: those calls never pass through the gateway.
+
+Remote children need their own shared registry — implement `ProtocolTaskRunStore` and extend `AbstractProtocolTaskRunRegistry`. The default in-process registry silently drops a cancel that lands on a replica which is not executing the task.
+
+### What a stop does not do
+
+- Background tasks (`timeout_seconds=0`) outlive the turn by design; stop them with `task_cancel`.
+- A confirmed stop means the parent turn stopped advancing. It does not mean remote children stopped, and it does not roll back model calls or tool writes that already happened.
+
 ## Delegating during Plan Mode
 
 When the parent is in Plan Mode, spawned subagents **automatically inherit the read-only restriction**. The child enters Plan Mode at spawn time, so it cannot perform write operations — the safety boundary is maintained across the delegation chain.
