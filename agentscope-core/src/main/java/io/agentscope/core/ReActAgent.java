@@ -3628,7 +3628,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             InvocationRecorder recorder = InvocationRecorder.from(rc);
             if (recorder == null) return Mono.empty();
             boolean deferred = recorder.pendingModelCallId() != null;
-            recorder.reasoningCompleted(iteration, answer);
+            // Only a host that implements model recovery can consume this continuation.
+            recorder.reasoningCompleted(
+                    iteration, rc.get(ModelInvocation.class) == null ? null : answer);
             return deferred ? recorder.checkpoint(state, "model_result_applied") : Mono.empty();
         }
 
