@@ -19,8 +19,10 @@ import com.fasterxml.jackson.databind.JsonNode;
 import io.agentscope.durable.DurableTypes.ActiveTurnCancellation;
 import io.agentscope.durable.DurableTypes.CheckpointMetadata;
 import io.agentscope.durable.DurableTypes.CheckpointView;
+import io.agentscope.durable.DurableTypes.CommandReceipt;
 import io.agentscope.durable.DurableTypes.Commit;
 import io.agentscope.durable.DurableTypes.CommitReceipt;
+import io.agentscope.durable.DurableTypes.ControlCommand;
 import io.agentscope.durable.DurableTypes.DelegationTarget;
 import io.agentscope.durable.DurableTypes.DelegationView;
 import io.agentscope.durable.DurableTypes.EventPage;
@@ -30,7 +32,9 @@ import io.agentscope.durable.DurableTypes.Failure;
 import io.agentscope.durable.DurableTypes.Frame;
 import io.agentscope.durable.DurableTypes.HarnessSelector;
 import io.agentscope.durable.DurableTypes.JobView;
+import io.agentscope.durable.DurableTypes.JournalHead;
 import io.agentscope.durable.DurableTypes.Lease;
+import io.agentscope.durable.DurableTypes.LeaseControl;
 import io.agentscope.durable.DurableTypes.ModelCallPage;
 import io.agentscope.durable.DurableTypes.ModelCallView;
 import io.agentscope.durable.DurableTypes.OutputPage;
@@ -51,6 +55,7 @@ import io.agentscope.durable.DurableTypes.ThreadSpec;
 import io.agentscope.durable.DurableTypes.ThreadView;
 import io.agentscope.durable.DurableTypes.ToolExecution;
 import io.agentscope.durable.DurableTypes.ToolExecutionView;
+import io.agentscope.durable.DurableTypes.TurnInputs;
 import io.agentscope.durable.DurableTypes.TurnProgress;
 import io.agentscope.durable.DurableTypes.TurnReceipt;
 import io.agentscope.durable.DurableTypes.TurnView;
@@ -62,6 +67,8 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
+import java.util.function.Function;
 
 /** Blocking atomic session commands. Hosts execute these calls on worker threads. */
 public interface SessionBackend extends AutoCloseable {
@@ -98,7 +105,7 @@ public interface SessionBackend extends AutoCloseable {
         return withWakeups(wakeups, NotifyingSessionBackend::logFailure);
     }
 
-    /** Notification and reporting failures cannot turn an acknowledged commit into a failure. */
+    /** Replaces the notification provider. Notification failures do not undo acknowledged commits. */
     default SessionBackend withWakeups(Wakeups wakeups, BiConsumer<SessionKey, Throwable> errors) {
         return new NotifyingSessionBackend(this, wakeups, errors);
     }
@@ -150,7 +157,34 @@ public interface SessionBackend extends AutoCloseable {
 
     TurnReceipt submit(ThreadKey session, String requestId, JsonNode input);
 
-    Optional<TurnReceipt> admission(SessionKey session, String requestId);
+    /** Host admission facts written alongside the accepted input, without external I/O. */
+    @FunctionalInterface
+    interface AdmissionPolicy {
+        void check(RecordStore.Transaction transaction, TurnReceipt receipt);
+    }
+
+    default TurnReceipt submit(
+            ThreadKey thread, String requestId, JsonNode input, AdmissionPolicy policy) {
+        return submitUpdate(thread, requestId, input, Duration.ZERO, policy).receipt();
+    }
+
+    record SubmissionUpdate(
+            TurnReceipt receipt, DispatchSchedule schedule, boolean firstPublication) {}
+
+    default SubmissionUpdate submitUpdate(
+            ThreadKey thread,
+            String requestId,
+            JsonNode input,
+            Duration publicationGrace,
+            AdmissionPolicy policy) {
+        if (policy != null)
+            throw new DurableException(
+                    DurableException.Code.INCOMPATIBLE, "Local admission storage required");
+        var receipt = submit(thread, requestId, input);
+        return new SubmissionUpdate(receipt, dispatchSchedule(thread).orElse(null), false);
+    }
+
+    Optional<TurnReceipt> admission(ThreadKey thread, String requestId);
 
     List<SessionView> sessions(String after, int limit);
 
@@ -196,11 +230,15 @@ public interface SessionBackend extends AutoCloseable {
         UNKNOWN
     }
 
-    /** The outcome and eligibility delay observed in the same transaction as the claim. */
-    record ClaimOutcome(ClaimStatus status, Lease lease, Long discoveryDelayMillis) {
-        static ClaimOutcome from(Optional<Lease> lease) {
-            return lease.map(value -> new ClaimOutcome(ClaimStatus.ACQUIRED, value, null))
-                    .orElseGet(() -> new ClaimOutcome(ClaimStatus.UNKNOWN, null, null));
+    /** Recovery coordinates captured atomically with the ownership claim. */
+    record ClaimPosition(
+            long now, JournalHead journalHead, SessionResources.Version resourceVersion) {}
+
+    /** A committed ownership decision, before loading the recovery frame. */
+    record ClaimOutcome(
+            ClaimStatus status, Lease lease, Long discoveryDelayMillis, ClaimPosition position) {
+        static ClaimOutcome unavailable(ClaimStatus status) {
+            return new ClaimOutcome(status, null, null, null);
         }
 
         public Optional<Lease> ownership() {
@@ -208,12 +246,23 @@ public interface SessionBackend extends AutoCloseable {
         }
     }
 
+    /** Loads the leased Thread after handoff, using the journal and workspace positions at claim. */
+    default Frame recover(ClaimOutcome claimed) {
+        var frame = frame(claimed.lease());
+        var position = claimed.position();
+        if (!position.journalHead().equals(frame.journalHead())) {
+            throw new DurableException(
+                    DurableException.Code.FENCED, "Journal position changed after claim");
+        }
+        return frame.atResourceVersion(position.resourceVersion());
+    }
+
     default ClaimOutcome claimOutcome(ThreadKey thread, String owner, Duration duration) {
-        return ClaimOutcome.from(claim(thread, owner, duration));
+        throw new UnsupportedOperationException("This backend does not host execution");
     }
 
     default ClaimOutcome claimOutcome(TurnDispatch dispatch, String owner, Duration duration) {
-        return ClaimOutcome.from(claim(dispatch, owner, duration));
+        throw new UnsupportedOperationException("This backend does not host execution");
     }
 
     /** Indexed publication backlog. A send receipt does not consume a dispatch. */
@@ -237,6 +286,14 @@ public interface SessionBackend extends AutoCloseable {
         return Optional.empty();
     }
 
+    record ControlUpdate(CommandReceipt receipt, TurnSignal signal, DispatchSchedule schedule) {}
+
+    /** The receipt and owner notice describe the same committed mutation when available. */
+    default ControlUpdate controlUpdate(ThreadKey thread, ControlCommand command) {
+        var receipt = control(thread, command);
+        return new ControlUpdate(receipt, null, dispatchSchedule(thread).orElse(null));
+    }
+
     /** Atomically reserves a publication attempt and schedules retry even after a successful send. */
     default boolean reserveDispatch(TurnDispatch dispatch, Duration retry) {
         throw new UnsupportedOperationException("Turn dispatch is not supported");
@@ -249,17 +306,80 @@ public interface SessionBackend extends AutoCloseable {
 
     void renew(Lease lease, Duration duration);
 
+    /** Read only the current owner's fenced state. */
+    LeaseControl leaseControl(Lease lease);
+
+    /** Renew and return the committed control state. */
+    LeaseControl renewControl(Lease lease, Duration duration);
+
     void release(Lease lease, Duration delay);
+
+    default DispatchSchedule releaseUpdate(Lease lease, Duration delay) {
+        release(lease, delay);
+        return null;
+    }
 
     /** Record at most one failure per lease epoch; replaying the same report returns its receipt. */
     RecoveryView recordFailure(Lease lease, Failure failure);
 
     Frame frame(Lease lease);
 
+    /** Read the current controls and pending user inputs under the same lease validation. */
+    TurnInputs pendingInputs(Lease lease);
+
     CommitReceipt commit(Lease lease, Commit commit);
+
+    record CommitUpdate(
+            CommitReceipt receipt,
+            DispatchSchedule schedule,
+            ThreadResultDelivery delivery,
+            boolean firstPublication) {
+        public CommitUpdate(
+                CommitReceipt receipt, DispatchSchedule schedule, ThreadResultDelivery delivery) {
+            this(receipt, schedule, delivery, false);
+        }
+
+        public CommitUpdate(CommitReceipt receipt, DispatchSchedule schedule) {
+            this(receipt, schedule, null);
+        }
+    }
+
+    /** Route and identity of a terminal child result durably staged by the source Thread. */
+    record ThreadResultDelivery(ThreadKey source, String turnId, ThreadKey target) {
+        public ThreadResultDelivery {
+            if (source == null
+                    || target == null
+                    || !source.session().equals(target.session())
+                    || source.equals(target))
+                throw new DurableException(
+                        DurableException.Code.INVALID, "Invalid child result route");
+            DurableJson.text(turnId, "turnId");
+        }
+    }
+
+    List<ThreadResultDelivery> pendingThreadResults(int limit);
+
+    DispatchSchedule deliverThreadResult(ThreadResultDelivery delivery);
+
+    default CommitUpdate commitUpdate(Lease lease, Commit commit) {
+        return new CommitUpdate(commit(lease, commit), null);
+    }
+
+    /** Lets a transport reserve the new ready head in the commit that makes it eligible. */
+    default CommitUpdate commitUpdate(Lease lease, Commit commit, Duration publicationGrace) {
+        return commitUpdate(lease, commit);
+    }
 
     /** Native journal entries after an exclusive position; reading requires current ownership. */
     List<JsonNode> journal(Lease lease, long after, int limit);
+
+    /**
+     * Reads the immutable range captured by a successful claim. In-process callers must use the
+     * head from that claim. Backends that cross a trust boundary can use the live lease read.
+     */
+    default List<JsonNode> replayJournal(Lease lease, JournalHead head, long after, int limit) {
+        return journal(lease, after, limit);
+    }
 
     Optional<CommitReceipt> receipt(ThreadKey session, String turnId, String commitId);
 
@@ -293,9 +413,32 @@ public interface SessionBackend extends AutoCloseable {
 
     JsonNode resource(Lease lease, SessionResources.Request request);
 
+    /** Load one committed workspace view. A null version selects the current view. */
+    SessionResources.Snapshot resourceSnapshot(Lease lease, SessionResources.Version version);
+
     List<SessionResources.Value> checkpointResources(ThreadKey session, long position);
 
     void acceptExecutionEvent(ExecutionMessages.Event event);
+
+    /** Stages a local transport batch with the fenced dispatch markers in the same Thread write. */
+    default <T> T stageExecutionBatch(
+            Lease lease,
+            List<ExecutionRequest> requests,
+            Executor.Capabilities capabilities,
+            BiFunction<RecordStore.Transaction, List<ExecutionRequest>, T> stage) {
+        throw new DurableException(
+                DurableException.Code.INCOMPATIBLE, "Local dispatch storage required");
+    }
+
+    record ExecutionUpdate(List<ExecutionMessages.Event> accepted, DispatchSchedule schedule) {}
+
+    /** Commits transport receipt progress and applies its contiguous events in one Thread write. */
+    default ExecutionUpdate acceptExecutionEvents(
+            ThreadKey thread,
+            Function<RecordStore.Transaction, List<ExecutionMessages.Event>> receive) {
+        throw new DurableException(
+                DurableException.Code.INCOMPATIBLE, "Local execution storage required");
+    }
 
     void acceptResult(ThreadKey session, String executionId, ExecutionResult result);
 
@@ -317,9 +460,15 @@ public interface SessionBackend extends AutoCloseable {
 
     Snapshot snapshot(SessionKey session);
 
+    Snapshot snapshot(ThreadKey thread);
+
     EventPage events(SessionKey session, String cursor, int limit);
 
+    EventPage events(ThreadKey thread, String cursor, int limit);
+
     EventPage eventsBefore(SessionKey session, String cursor, int limit);
+
+    EventPage eventsBefore(ThreadKey thread, String cursor, int limit);
 
     List<CheckpointMetadata> checkpoints(ThreadKey session, long after, int limit);
 
@@ -331,6 +480,8 @@ public interface SessionBackend extends AutoCloseable {
 
     /** Retain the projection while removing an acknowledged event prefix. */
     void pruneEvents(SessionKey session, String throughCursor);
+
+    void pruneEvents(ThreadKey thread, String throughCursor);
 
     @Override
     default void close() {}

@@ -26,6 +26,7 @@ import java.time.Duration;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -37,8 +38,10 @@ import org.apache.rocketmq.client.apis.ClientConfiguration;
 import org.apache.rocketmq.client.apis.ClientServiceProvider;
 import org.apache.rocketmq.client.apis.consumer.ConsumeResult;
 import org.apache.rocketmq.client.apis.consumer.MessageListener;
+import org.apache.rocketmq.client.apis.message.Message;
 import org.apache.rocketmq.client.apis.message.MessageView;
 import org.apache.rocketmq.client.apis.producer.Producer;
+import org.apache.rocketmq.client.apis.producer.SendReceipt;
 
 /** One LITE parent subscription and the publisher used by its adapter. */
 final class RocketMqLoop implements AutoCloseable {
@@ -141,6 +144,43 @@ final class RocketMqLoop implements AutoCloseable {
         send(provider, producer, topic, liteTopic, key, body, objects);
     }
 
+    void sendAsync(String topic, String liteTopic, String key, Object body) {
+        ensureOpen();
+        sendAsync(provider, producer, topic, liteTopic, key, body, objects)
+                .whenComplete(
+                        (receipt, error) -> {
+                            if (error != null && !closed) report(publicationFailure(error));
+                        });
+    }
+
+    static CompletableFuture<SendReceipt> sendAsync(
+            ClientServiceProvider provider,
+            Producer producer,
+            String topic,
+            String liteTopic,
+            String key,
+            Object body,
+            ObjectStore objects) {
+        return sendAsync(provider, producer, topic, liteTopic, key, body, objects, null);
+    }
+
+    static CompletableFuture<SendReceipt> sendAsync(
+            ClientServiceProvider provider,
+            Producer producer,
+            String topic,
+            String liteTopic,
+            String key,
+            Object body,
+            ObjectStore objects,
+            String tag) {
+        var message = message(provider, topic, liteTopic, key, body, objects, tag);
+        try {
+            return producer.sendAsync(message);
+        } catch (RuntimeException error) {
+            throw publicationFailure(error);
+        }
+    }
+
     static void send(
             ClientServiceProvider provider,
             Producer producer,
@@ -149,6 +189,40 @@ final class RocketMqLoop implements AutoCloseable {
             String key,
             Object body,
             ObjectStore objects) {
+        send(provider, producer, topic, liteTopic, key, body, objects, null);
+    }
+
+    static void send(
+            ClientServiceProvider provider,
+            Producer producer,
+            String topic,
+            String liteTopic,
+            String key,
+            Object body,
+            ObjectStore objects,
+            String tag) {
+        try {
+            producer.send(message(provider, topic, liteTopic, key, body, objects, tag));
+        } catch (DurableException error) {
+            throw error;
+        } catch (Exception error) {
+            throw publicationFailure(error);
+        }
+    }
+
+    private static DurableException publicationFailure(Throwable error) {
+        return new DurableException(
+                DurableException.Code.UNAVAILABLE, "RocketMQ publication unconfirmed", error);
+    }
+
+    private static Message message(
+            ClientServiceProvider provider,
+            String topic,
+            String liteTopic,
+            String key,
+            Object body,
+            ObjectStore objects,
+            String tag) {
         var value = DurableJson.value(body);
         byte[] bytes = value.toString().getBytes(StandardCharsets.UTF_8);
         if (bytes.length > MAX_BYTES) {
@@ -162,18 +236,10 @@ final class RocketMqLoop implements AutoCloseable {
                             .toString()
                             .getBytes(StandardCharsets.UTF_8);
         }
-        try {
-            producer.send(
-                    provider.newMessageBuilder()
-                            .setTopic(topic)
-                            .setLiteTopic(liteTopic)
-                            .setKeys(key)
-                            .setBody(bytes)
-                            .build());
-        } catch (Exception error) {
-            throw new DurableException(
-                    DurableException.Code.UNAVAILABLE, "RocketMQ publication unconfirmed", error);
-        }
+        var message = provider.newMessageBuilder().setTopic(topic).setKeys(key).setBody(bytes);
+        if (liteTopic != null) message.setLiteTopic(liteTopic);
+        if (tag != null) message.setTag(tag);
+        return message.build();
     }
 
     synchronized void start(

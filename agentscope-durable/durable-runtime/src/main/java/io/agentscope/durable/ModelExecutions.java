@@ -17,7 +17,6 @@ package io.agentscope.durable;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import io.agentscope.durable.DurableTypes.ThreadKey;
-import java.util.List;
 import java.util.Objects;
 
 /** The Agent's view of an asynchronous model execution. Operations perform blocking storage I/O. */
@@ -27,6 +26,10 @@ public interface ModelExecutions {
             Objects.requireNonNull(thread, "thread");
             DurableJson.text(turnId, "turnId");
             DurableJson.text(callId, "callId");
+        }
+
+        public String storageKey() {
+            return "model:" + DurableJson.hash(this);
         }
 
         public String wakeKey() {
@@ -64,26 +67,18 @@ public interface ModelExecutions {
         }
     }
 
-    record View(Status status, long generation, long nextSequence, Outcome outcome) {
+    record View(Status status, long generation, Outcome outcome, JsonNode response) {
         public boolean available() {
-            return nextSequence > 0 || outcome != null;
+            return outcome != null;
         }
     }
 
-    /** A batch cursor always points to the first sequence of a committed batch. */
-    record Batch(Key key, long generation, long firstSequence, List<JsonNode> chunks) {
-        public Batch {
-            Objects.requireNonNull(key, "key");
-            chunks = List.copyOf(chunks);
-            if (generation < 1
-                    || firstSequence < 0
-                    || chunks.isEmpty()
-                    || chunks.stream().anyMatch(chunk -> !chunk.isObject()))
-                throw new IllegalArgumentException("Invalid model output batch");
-        }
-
-        public long nextSequence() {
-            return Math.addExact(firstSequence, chunks.size());
+    /** One complete, immutable provider response. */
+    record Result(Key key, long generation, JsonNode response) {
+        public Result {
+            Objects.requireNonNull(key);
+            if (generation < 1 || response == null || !response.isObject())
+                throw new IllegalArgumentException("Invalid completed model response");
         }
     }
 
@@ -91,7 +86,4 @@ public interface ModelExecutions {
 
     /** Null before this request is admitted. */
     View query(Key key);
-
-    /** Null when the requested batch is not committed yet. */
-    Batch readOutput(Key key, long generation, long firstSequence);
 }

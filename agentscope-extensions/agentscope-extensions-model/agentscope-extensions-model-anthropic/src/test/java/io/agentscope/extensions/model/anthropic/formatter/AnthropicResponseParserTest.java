@@ -186,6 +186,7 @@ class AnthropicResponseParserTest extends AnthropicFormatterTestBase {
                                         .outputTokensDetails(Optional.empty())
                                         .serverToolUse(Optional.empty())
                                         .serviceTier(Optional.empty())
+                                        .speed(Optional.empty())
                                         .build())
                         .build();
 

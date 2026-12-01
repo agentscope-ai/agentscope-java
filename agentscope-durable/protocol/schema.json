@@ -167,7 +167,7 @@
           "maximum": 9007199254740991
         },
         "inputRevision": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
-        "inputMessageId": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "inputMessageId": { "type": ["string", "null"], "minLength": 1, "maxLength": 256 },
         "cancellationRequested": {
           "type": "boolean"
         },
@@ -703,6 +703,10 @@
           "items": {
             "$ref": "#/$defs/content"
           }
+        },
+        "thinking": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
         }
       }
     },
@@ -1010,10 +1014,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "message.delta",
-                "message.completed"
-              ]
+              "const": "message.completed"
             },
             "data": {
               "type": "object",
@@ -1120,6 +1121,7 @@
               "additionalProperties": false,
               "required": [],
               "properties": {
+                "source": { "const": "background" },
                 "requestId": {
                   "type": "string",
                   "minLength": 1,
@@ -1168,7 +1170,7 @@
         {
           "properties": {
             "type": {
-              "const": "session.activity_changed"
+              "enum": ["session.activity_changed", "thread.activity_changed"]
             },
             "data": {
               "$ref": "#/$defs/sessionActivity"
@@ -1459,16 +1461,6 @@
             },
             "data": {
               "$ref": "#/$defs/toolCallUpdate"
-            }
-          }
-        },
-        {
-          "properties": {
-            "type": {
-              "const": "tool.call.arguments"
-            },
-            "data": {
-              "$ref": "#/$defs/toolCallArguments"
             }
           }
         },
@@ -2141,8 +2133,7 @@
         },
         "cursor": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 256
+          "minLength": 1
         },
         "occurredAt": {
           "type": "integer",
@@ -2189,10 +2180,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "message.delta",
-                "message.completed"
-              ]
+              "const": "message.completed"
             },
             "data": {
               "type": "object",
@@ -2299,6 +2287,7 @@
               "additionalProperties": false,
               "required": [],
               "properties": {
+                "source": { "const": "background" },
                 "requestId": {
                   "type": "string",
                   "minLength": 1,
@@ -2347,7 +2336,7 @@
         {
           "properties": {
             "type": {
-              "const": "session.activity_changed"
+              "enum": ["session.activity_changed", "thread.activity_changed"]
             },
             "data": {
               "$ref": "#/$defs/sessionActivity"
@@ -2638,16 +2627,6 @@
             },
             "data": {
               "$ref": "#/$defs/toolCallUpdate"
-            }
-          }
-        },
-        {
-          "properties": {
-            "type": {
-              "const": "tool.call.arguments"
-            },
-            "data": {
-              "$ref": "#/$defs/toolCallArguments"
             }
           }
         },
@@ -3334,13 +3313,11 @@
         },
         "cursor": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 256
+          "minLength": 1
         },
         "highWatermark": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 256
+          "minLength": 1
         },
         "scannedSequence": {
           "type": "string",
@@ -3381,8 +3358,7 @@
         },
         "cursor": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 256
+          "minLength": 1
         }
       }
     },
@@ -3508,7 +3484,8 @@
         "commitId",
         "digest",
         "revision",
-        "cursor"
+        "cursor",
+        "ownershipReleased"
       ],
       "properties": {
         "commitId": {
@@ -3527,9 +3504,22 @@
         },
         "cursor": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 256
+          "minLength": 1
+        },
+        "ownershipReleased": {
+          "type": "boolean"
         }
+      }
+    },
+    "journalHead": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["branch", "position", "replayAfter", "commitId"],
+      "properties": {
+        "branch": { "type": "string", "minLength": 1 },
+        "position": { "type": "integer", "minimum": 0 },
+        "replayAfter": { "type": "integer", "minimum": 0 },
+        "commitId": { "type": ["string", "null"] }
       }
     },
     "frame": {
@@ -3543,7 +3533,10 @@
         "checkpointMetadata",
         "tools",
         "signals",
-        "now"
+        "now",
+        "journalHead",
+        "resourceVersion",
+        "controlSequence"
       ],
       "properties": {
         "definition": {
@@ -3575,6 +3568,21 @@
           "items": {
             "$ref": "#/$defs/signal"
           }
+        },
+        "journalHead": {"$ref": "#/$defs/journalHead"},
+        "resourceVersion": {
+          "$ref": "#/$defs/resourceVersion"
+        },
+        "invocationWorkspaceVersion": {
+          "anyOf": [
+            { "$ref": "#/$defs/resourceVersion" },
+            { "type": "null" }
+          ]
+        },
+        "controlSequence": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
         },
         "now": {
           "type": "integer",
@@ -3739,12 +3747,12 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
-            "session",
+            "thread",
             "requestId"
           ],
           "properties": {
-            "session": {
-              "$ref": "#/$defs/session"
+            "thread": {
+              "$ref": "#/$defs/thread"
             },
             "requestId": {
               "type": "string",
@@ -3963,13 +3971,28 @@
         "result": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["status", "lease", "discoveryDelayMillis"],
+          "required": ["status", "lease", "discoveryDelayMillis", "position"],
           "properties": {
             "status": {
               "enum": ["ACQUIRED", "REUSED", "NO_WORK", "LEASE_HELD", "NOT_DUE", "WAITING", "STALE_DISPATCH", "UNKNOWN"]
             },
             "lease": {
               "anyOf": [{"$ref": "#/$defs/lease"}, {"type": "null"}]
+            },
+            "position": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["now", "journalHead", "resourceVersion"],
+                  "properties": {
+                    "now": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+                    "journalHead": {"$ref": "#/$defs/journalHead"},
+                    "resourceVersion": {"$ref": "#/$defs/resourceVersion"}
+                  }
+                },
+                {"type": "null"}
+              ]
             },
             "discoveryDelayMillis": {
               "type": ["integer", "null"],
@@ -4015,22 +4038,76 @@
         }
       }
     },
-    "backend_renewResponse": {
+    "leaseControl": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "version",
-        "result"
-      ],
+      "required": ["status", "cancellationRequested", "revision", "expiresAt", "now", "sequence"],
       "properties": {
-        "version": {
-          "const": "durable.v1"
-        },
-        "result": {
-          "type": "null"
+        "status": {"$ref": "#/$defs/turnStatus"},
+        "cancellationRequested": {"type": "boolean"},
+        "revision": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "expiresAt": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "now": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "sequence": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
+      }
+    },
+    "backend_leaseControlRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "operation", "payload"],
+      "properties": {
+        "version": {"const": "durable.v1"},
+        "operation": {"const": "leaseControl"},
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["lease"],
+          "properties": {"lease": {"$ref": "#/$defs/lease"}}
         }
       }
     },
+    "backend_leaseControlResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "result"],
+      "properties": {
+        "version": {"const": "durable.v1"},
+        "result": {"$ref": "#/$defs/leaseControl"}
+      }
+    },
+    "backend_pendingInputsRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "operation", "payload"],
+      "properties": {
+        "version": {"const": "durable.v1"},
+        "operation": {"const": "pendingInputs"},
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["lease"],
+          "properties": {"lease": {"$ref": "#/$defs/lease"}}
+        }
+      }
+    },
+    "backend_pendingInputsResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "result"],
+      "properties": {
+        "version": {"const": "durable.v1"},
+        "result": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["control", "signals"],
+          "properties": {
+            "control": {"$ref": "#/$defs/leaseControl"},
+            "signals": {"type": "array", "items": {"$ref": "#/$defs/signal"}}
+          }
+        }
+      }
+    },
+    "backend_renewResponse": {"$ref": "#/$defs/backend_leaseControlResponse"},
     "backend_releaseRequest": {
       "type": "object",
       "additionalProperties": false,
@@ -4483,10 +4560,9 @@
         "payload": {
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "session"
-          ],
+          "oneOf": [{"required": ["session"]}, {"required": ["thread"]}],
           "properties": {
+            "thread": { "$ref": "#/$defs/thread" },
             "session": {
               "$ref": "#/$defs/session"
             }
@@ -4510,7 +4586,27 @@
         }
       }
     },
-    "backend_eventsBeforeRequest": { "$ref": "#/$defs/user_eventsBeforeRequest" },
+    "backend_eventsBeforeRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "operation", "payload"],
+      "properties": {
+        "version": { "const": "durable.v1" },
+        "operation": { "const": "eventsBefore" },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["cursor", "limit"],
+          "oneOf": [{"required": ["session"]}, {"required": ["thread"]}],
+          "properties": {
+            "session": { "$ref": "#/$defs/session" },
+            "thread": { "$ref": "#/$defs/thread" },
+            "cursor": { "type": ["string", "null"] },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 1000 }
+          }
+        }
+      }
+    },
     "backend_eventsBeforeResponse": { "$ref": "#/$defs/backend_eventsResponse" },
     "user_eventsBeforeRequest": {
       "type": "object",
@@ -4525,7 +4621,8 @@
           "required": ["session", "cursor", "limit"],
           "properties": {
             "session": { "$ref": "#/$defs/session" },
-            "cursor": { "type": ["string", "null"], "maxLength": 256 },
+            "cursor": { "type": ["string", "null"] },
+            "filter": { "$ref": "#/$defs/eventFilter" },
             "limit": { "type": "integer", "minimum": 1, "maximum": 1000 }
           }
         }
@@ -4551,10 +4648,11 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
-            "session",
             "limit"
           ],
+          "oneOf": [{"required": ["session"]}, {"required": ["thread"]}],
           "properties": {
+            "thread": { "$ref": "#/$defs/thread" },
             "session": {
               "$ref": "#/$defs/session"
             },
@@ -4612,17 +4710,17 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
-            "session",
             "throughCursor"
           ],
+          "oneOf": [{"required": ["session"]}, {"required": ["thread"]}],
           "properties": {
+            "thread": { "$ref": "#/$defs/thread" },
             "session": {
               "$ref": "#/$defs/session"
             },
             "throughCursor": {
               "type": "string",
-              "minLength": 1,
-              "maxLength": 256
+              "minLength": 1
             }
           }
         }
@@ -4674,6 +4772,12 @@
           "$ref": "#/$defs/backend_renewRequest"
         },
         {
+          "$ref": "#/$defs/backend_leaseControlRequest"
+        },
+        {
+          "$ref": "#/$defs/backend_pendingInputsRequest"
+        },
+        {
           "$ref": "#/$defs/backend_releaseRequest"
         },
         {
@@ -4709,6 +4813,8 @@
         {
           "$ref": "#/$defs/backend_pruneEventsRequest"
         },
+        { "$ref": "#/$defs/backend_pendingThreadResultsRequest" },
+        { "$ref": "#/$defs/backend_deliverThreadResultRequest" },
         {
           "$ref": "#/$defs/backend_readyRequest"
         },
@@ -4750,6 +4856,9 @@
         },
         {
           "$ref": "#/$defs/backend_resourceRequest"
+        },
+        {
+          "$ref": "#/$defs/backend_resourceSnapshotRequest"
         },
         {
           "$ref": "#/$defs/backend_checkpointResourcesRequest"
@@ -5586,6 +5695,88 @@
         }
       ]
     },
+    "threadResultDelivery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "turnId", "target"],
+      "properties": {
+        "source": { "$ref": "#/$defs/thread" },
+        "turnId": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "target": { "$ref": "#/$defs/thread" }
+      }
+    },
+    "backend_pendingThreadResultsRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "operation", "payload"],
+      "properties": {
+        "version": { "const": "durable.v1" },
+        "operation": { "const": "pendingThreadResults" },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["limit"],
+          "properties": { "limit": { "type": "integer", "minimum": 1, "maximum": 1000 } }
+        }
+      }
+    },
+    "backend_pendingThreadResultsResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "result"],
+      "properties": {
+        "version": { "const": "durable.v1" },
+        "result": { "type": "array", "items": { "$ref": "#/$defs/threadResultDelivery" } }
+      }
+    },
+    "backend_deliverThreadResultRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "operation", "payload"],
+      "properties": {
+        "version": { "const": "durable.v1" },
+        "operation": { "const": "deliverThreadResult" },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["thread", "delivery"],
+          "properties": {
+            "thread": { "$ref": "#/$defs/thread" },
+            "delivery": { "$ref": "#/$defs/threadResultDelivery" }
+          }
+        }
+      }
+    },
+    "backend_deliverThreadResultResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "result"],
+      "properties": {
+        "version": { "const": "durable.v1" },
+        "result": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["dispatch", "delayMillis"],
+          "properties": {
+            "dispatch": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["version", "thread", "binding", "turnId", "generation", "revision", "reason"],
+              "properties": {
+                "version": { "const": "3" },
+                "thread": { "$ref": "#/$defs/thread" },
+                "binding": { "$ref": "#/$defs/threadBinding" },
+                "turnId": { "type": "string", "minLength": 1, "maxLength": 256 },
+                "generation": { "type": "integer", "minimum": 1 },
+                "revision": { "type": "integer", "minimum": 0 },
+                "reason": { "enum": ["SUBMIT", "NEXT_HEAD", "STEER", "RESUME", "RESPONSE", "SIGNAL", "CONTROL", "TOOL_RESULT", "RECOVERY"] }
+              }
+            },
+            "delayMillis": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    },
     "backend_readyRequest": {
       "type": "object",
       "additionalProperties": false,
@@ -5665,6 +5856,16 @@
           "type": "array",
           "maxItems": 1000,
           "items": {}
+        },
+        "preserveCheckpoint": {
+          "type": "boolean"
+        },
+        "checkpointJournalPosition": { "type": "integer", "minimum": 1 },
+        "observedResults": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/appliedResult"
+          }
         }
       }
     },
@@ -5965,6 +6166,9 @@
           "$ref": "#/$defs/threadSpec"
         },
         "checkpoint": {},
+        "createSession": {
+          "type": "boolean"
+        },
         "journal": {
           "type": "array",
           "maxItems": 1000,
@@ -5997,6 +6201,7 @@
           "$ref": "#/$defs/checkpointMetadata"
         },
         "checkpoint": {},
+        "journalAnchor": { "type": "integer", "minimum": 1 },
         "journalPosition": {
           "type": "integer",
           "minimum": 0,
@@ -6359,7 +6564,6 @@
         },
         "status": {
           "enum": [
-            "GENERATING_ARGUMENTS",
             "REQUESTED",
             "WAITING",
             "DISPATCHED",
@@ -6720,6 +6924,57 @@
         }
       }
     },
+    "resourceVersion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "branch",
+        "position"
+      ],
+      "properties": {
+        "branch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "position": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "resourceSnapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "values"
+      ],
+      "properties": {
+        "version": {
+          "$ref": "#/$defs/resourceVersion"
+        },
+        "values": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/resourceValue"
+          }
+        }
+      }
+    },
+    "resourceMutation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "position"
+      ],
+      "properties": {
+        "position": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
     "resourceValue": {
       "type": "object",
       "additionalProperties": false,
@@ -6764,7 +7019,7 @@
       ],
       "properties": {
         "requestId": {
-          "type": "string",
+          "type": ["string", "null"],
           "minLength": 1,
           "maxLength": 256
         },
@@ -6813,6 +7068,13 @@
           "maximum": 1000000
         }
       }
+,
+      "if": {
+        "properties": { "operation": { "enum": ["PUT", "CAS", "DELETE"] } }
+      },
+      "then": {
+        "properties": { "requestId": { "type": "string" } }
+      }
     },
     "backend_resourceRequest": {
       "type": "object",
@@ -6858,7 +7120,70 @@
         "version": {
           "const": "durable.v1"
         },
-        "result": {}
+        "result": {
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/resourceMutation" },
+            { "$ref": "#/$defs/resourceValue" },
+            { "type": "array", "items": { "$ref": "#/$defs/resourceValue" } }
+          ]
+        }
+      }
+    },
+    "backend_resourceSnapshotRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "operation",
+        "payload"
+      ],
+      "properties": {
+        "version": {
+          "const": "durable.v1"
+        },
+        "operation": {
+          "const": "resourceSnapshot"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "lease",
+            "version"
+          ],
+          "properties": {
+            "lease": {
+              "$ref": "#/$defs/lease"
+            },
+            "version": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/resourceVersion"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    "backend_resourceSnapshotResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "result"
+      ],
+      "properties": {
+        "version": {
+          "const": "durable.v1"
+        },
+        "result": {
+          "$ref": "#/$defs/resourceSnapshot"
+        }
       }
     },
     "backend_checkpointResourcesRequest": {
@@ -7855,8 +8180,7 @@
         },
         "cursor": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 256
+          "minLength": 1
         }
       },
       "allOf": [
@@ -9004,6 +9328,73 @@
         }
       }
     },
+    "user_forkSessionRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "operation",
+        "payload"
+      ],
+      "properties": {
+        "version": {
+          "const": "durable.v1"
+        },
+        "operation": {
+          "const": "forkSession"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "session",
+            "position",
+            "target",
+            "requestId",
+            "threadId"
+          ],
+          "properties": {
+            "session": {
+              "$ref": "#/$defs/session"
+            },
+            "position": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "requestId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "threadId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "target": {
+              "$ref": "#/$defs/session"
+            }
+          }
+        }
+      }
+    },
+    "user_forkSessionResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "result"
+      ],
+      "properties": {
+        "version": {
+          "const": "durable.v1"
+        },
+        "result": {
+          "$ref": "#/$defs/sessionView"
+        }
+      }
+    },
     "userRequest": {
       "oneOf": [
         {
@@ -9071,6 +9462,9 @@
         },
         {
           "$ref": "#/$defs/user_forkRequest"
+        },
+        {
+          "$ref": "#/$defs/user_forkSessionRequest"
         },
         {
           "$ref": "#/$defs/user_getRunRequest"
@@ -9777,6 +10171,7 @@
         "reason"
       ],
       "properties": {
+        "prepareOnStart": { "type": "boolean" },
         "runId": {
           "type": "string",
           "minLength": 1,
@@ -11274,47 +11669,6 @@
         },
         "appliedAt": {
           "$ref": "#/$defs/runStepRef"
-        }
-      }
-    },
-    "toolCallArguments": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "callId",
-        "messageId",
-        "attempt",
-        "revision",
-        "text"
-      ],
-      "properties": {
-        "callId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 256
-        },
-        "name": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 256
-        },
-        "messageId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 256
-        },
-        "attempt": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 9007199254740991
-        },
-        "revision": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 9007199254740991
-        },
-        "text": {
-          "type": "string"
         }
       }
     },
@@ -12823,7 +13177,8 @@
       "required": [
         "child",
         "input",
-        "detached"
+        "detached",
+        "wakeOnCompletion"
       ],
       "properties": {
         "child": {
@@ -12831,6 +13186,9 @@
         },
         "input": {},
         "detached": {
+          "type": "boolean"
+        },
+        "wakeOnCompletion": {
           "type": "boolean"
         }
       }

@@ -62,7 +62,8 @@ final class DurableOperations {
                     "eventsBefore",
                     "checkpoints",
                     "restore",
-                    "fork");
+                    "fork",
+                    "forkSession");
     private final DurableRuntime runtime;
     private final SessionBackend backend;
 
@@ -181,16 +182,35 @@ final class DurableOperations {
                             backend.cancelActiveTurns(
                                     key, text(p, "requestId"), text(p, "threadId"));
                     case "interactions" -> backend.interactions(thread, p.path("turnId").asText());
-                    case "snapshot" -> filter(key, p).select(backend.snapshot(key));
-                    case "events" ->
-                            filter(key, p)
-                                    .select(
-                                            backend.events(
-                                                    key,
-                                                    text(p, "cursor"),
-                                                    p.path("limit").asInt()));
-                    case "eventsBefore" ->
-                            backend.eventsBefore(key, text(p, "cursor"), p.path("limit").asInt());
+                    case "snapshot" -> {
+                        var selector = filter(key, p);
+                        var scope = selector.threadId();
+                        yield selector.select(
+                                scope == null
+                                        ? backend.snapshot(key)
+                                        : backend.snapshot(new ThreadKey(key, scope)));
+                    }
+                    case "events" -> {
+                        var selector = filter(key, p);
+                        var cursor = text(p, "cursor");
+                        int limit = p.path("limit").asInt();
+                        var scope = selector.threadId();
+                        yield selector.select(
+                                scope == null
+                                        ? backend.events(key, cursor, limit)
+                                        : backend.events(new ThreadKey(key, scope), cursor, limit));
+                    }
+                    case "eventsBefore" -> {
+                        var selector = filter(key, p);
+                        var cursor = text(p, "cursor");
+                        int limit = p.path("limit").asInt();
+                        var scope = selector.threadId();
+                        yield selector.select(
+                                scope == null
+                                        ? backend.eventsBefore(key, cursor, limit)
+                                        : backend.eventsBefore(
+                                                new ThreadKey(key, scope), cursor, limit));
+                    }
                     case "checkpoints" ->
                             backend.checkpoints(
                                     thread, p.path("after").asLong(), p.path("limit").asInt());
@@ -202,14 +222,22 @@ final class DurableOperations {
                                             backend.thread(thread).definition(),
                                             p.path("expectedPosition").asLong(),
                                             p.path("requestId").asText()));
-                    case "fork" -> {
+                    case "fork", "forkSession" -> {
                         var source = backend.thread(thread).definition();
-                        var targetKey = DurableJson.convert(p.get("target"), ThreadKey.class);
+                        boolean createSession = "forkSession".equals(request.operation());
+                        var targetKey =
+                                createSession
+                                        ? new ThreadKey(
+                                                DurableJson.convert(
+                                                        p.get("target"), SessionKey.class),
+                                                "main")
+                                        : DurableJson.convert(p.get("target"), ThreadKey.class);
                         if (!key.namespace().equals(targetKey.session().namespace())
-                                || thread.equals(targetKey))
+                                || thread.equals(targetKey)
+                                || (createSession && key.equals(targetKey.session())))
                             throw new DurableException(
                                     DurableException.Code.INVALID,
-                                    "Fork requires a distinct Thread in the same namespace");
+                                    "Fork requires a distinct destination in the same namespace");
                         var target = new ThreadSpec(targetKey, source.binding());
                         runtime.restore(
                                 new CheckpointRestore(
@@ -217,8 +245,11 @@ final class DurableOperations {
                                         p.path("position").asLong(),
                                         target,
                                         0,
-                                        p.path("requestId").asText()));
-                        yield backend.thread(targetKey);
+                                        p.path("requestId").asText(),
+                                        createSession));
+                        yield createSession
+                                ? backend.session(targetKey.session())
+                                : backend.thread(targetKey);
                     }
                     default ->
                             throw new DurableException(

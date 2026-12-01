@@ -102,7 +102,8 @@ class EchoRoundTripTest {
                     () -> fixture.pump(false));
             assertThat(turn.status().status()).isEqualTo(TurnStatus.WAITING);
             assertThat(fixture.events).isEmpty();
-            assertThat(fixture.hands.pendingEvent(fixture.hands.keys(null, 10).get(0))).isPresent();
+            assertThat(fixture.hands.pendingEvents(fixture.hands.keys(null, 10).get(0), 1))
+                    .isNotEmpty();
             turnId = turn.turnId();
             assertThat(fixture.errors).isEmpty();
         }
@@ -216,13 +217,13 @@ class EchoRoundTripTest {
             worker.tick();
             if (publish) {
                 for (var execution : hands.keys(null, 100)) {
-                    while (hands.pendingEvent(execution).isPresent()) {
-                        var event = hands.pendingEvent(execution).orElseThrow();
+                    var batch = hands.pendingEvents(execution, 100);
+                    for (var event : batch) {
                         events.add(event);
                         queue.receive(event);
                         queue.receive(event);
-                        hands.published(event);
                     }
+                    hands.published(batch);
                 }
             }
         }
