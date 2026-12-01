@@ -18,6 +18,7 @@ package io.agentscope.harness.agent.bus;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
@@ -72,7 +73,8 @@ public interface MessageBus extends AutoCloseable {
     }
 
     /** Returns unacknowledged results for a reasoning boundary. */
-    default Mono<List<BackgroundCompletion>> backgroundCompletions(String sessionId, int max) {
+    default Mono<List<BackgroundCompletion>> backgroundCompletions(
+            String userId, String sessionId, int max) {
         return Mono.just(List.of());
     }
 
@@ -82,16 +84,21 @@ public interface MessageBus extends AutoCloseable {
     }
 
     /** Indicates whether a wakeup candidate is still pending for a session. */
-    default Mono<Boolean> hasBackgroundWakeup(String sessionId) {
+    default Mono<Boolean> hasBackgroundWakeup(String userId, String sessionId) {
         return backgroundWakeups()
                 .map(
                         results ->
                                 results.stream()
-                                        .anyMatch(result -> sessionId.equals(result.sessionId())));
+                                        .anyMatch(
+                                                result ->
+                                                        sessionId.equals(result.sessionId())
+                                                                && Objects.equals(
+                                                                        userId, result.userId())));
     }
 
     /** Acknowledges a result after its notification has been persisted in conversation history. */
-    default Mono<Void> acknowledgeBackgroundCompletion(String sessionId, String executionId) {
+    default Mono<Void> acknowledgeBackgroundCompletion(
+            String userId, String sessionId, String executionId) {
         return Mono.empty();
     }
 

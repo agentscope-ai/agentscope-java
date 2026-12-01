@@ -734,7 +734,7 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
                 () ->
                         source == null
                                 ? run.get()
-                                : source.hasBackgroundWakeup(sessionId)
+                                : source.hasBackgroundWakeup(userId, sessionId)
                                         .flatMap(pending -> pending ? run.get() : Mono.empty()));
     }
 
