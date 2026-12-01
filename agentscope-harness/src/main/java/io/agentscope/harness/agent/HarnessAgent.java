@@ -3231,7 +3231,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 }
             }
 
-            if (messageBus != null && asyncToolTimeout != null) {
+            if (messageBus != null && asyncToolTimeout != null && backgroundTools.isEmpty()) {
                 inner.middleware(
                         new AsyncToolMiddleware(messageBus, asyncToolTimeout, asyncToolRegistry));
             }
@@ -3518,6 +3518,9 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                 asyncToolRegistry,
                                 resolvedAgentId,
                                 backgroundToolWakeups));
+            if (!backgroundTools.isEmpty() && asyncToolTimeout != null)
+                inner.middleware(
+                        new AsyncToolMiddleware(messageBus, asyncToolTimeout, asyncToolRegistry));
 
             log.info(
                     "HarnessAgent '{}' built [workspace={}, filesystem={}, subagents={}]",

@@ -22,6 +22,9 @@ import reactor.core.publisher.Mono;
 /** An application-owned handoff for one approved tool invocation in an acting batch. */
 @FunctionalInterface
 public interface ToolCallOffload {
+    /** RuntimeContext key for calls paired with an acting middleware's timeout placeholders. */
+    String PLACEHOLDER_CALLS_CONTEXT_KEY = "agentscope.tool.placeholderCalls";
+
     /**
      * Accept the prepared execution and return the result to put in this turn. The implementation
      * owns its subscription once accepted. The execution retains toolkit validation, interceptors,
@@ -29,6 +32,10 @@ public interface ToolCallOffload {
      */
     Mono<ToolResultBlock> submit(Mono<ToolResultBlock> execution);
 
-    /** Reactor context key for installing a handoff for this exact tool use. */
-    record Key(ToolUseBlock call) {}
+    /** Identifies a tool use across argument normalization and permission evaluation. */
+    record Key(String id, String name) {
+        public Key(ToolUseBlock call) {
+            this(call.getId(), call.getName());
+        }
+    }
 }

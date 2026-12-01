@@ -710,6 +710,37 @@ class ToolExecutor {
                                                 executionCallback.onResult(toolCall, result);
                                         });
 
+        return Mono.deferContextual(
+                context -> {
+                    var background = new ArrayList<ToolUseBlock>();
+                    var foreground = new ArrayList<ToolUseBlock>();
+                    for (var call : toolCalls) {
+                        if (context.hasKey(new ToolCallOffload.Key(call))) background.add(call);
+                        else foreground.add(call);
+                    }
+                    if (background.isEmpty())
+                        return executeBatch(toolCalls, parallel, requestConfig, execute);
+                    // Handoffs may overlap foreground calls. Keep the existing concurrency rules
+                    // for
+                    // foreground work and restore declaration order when returning the full batch.
+                    return Flux.merge(
+                                    Flux.fromIterable(background).flatMap(execute),
+                                    executeBatch(foreground, parallel, requestConfig, execute)
+                                            .flatMapMany(Flux::fromIterable))
+                            .collectMap(ToolResultBlock::getId)
+                            .map(
+                                    results ->
+                                            toolCalls.stream()
+                                                    .map(call -> results.get(call.getId()))
+                                                    .toList());
+                });
+    }
+
+    private Mono<List<ToolResultBlock>> executeBatch(
+            List<ToolUseBlock> toolCalls,
+            boolean parallel,
+            ToolRequestConfig requestConfig,
+            Function<ToolUseBlock, Mono<ToolResultBlock>> execute) {
         // Sequential mode: nothing to partition, run in declared order.
         if (!parallel) {
             List<Mono<ToolResultBlock>> monos = toolCalls.stream().map(execute).toList();

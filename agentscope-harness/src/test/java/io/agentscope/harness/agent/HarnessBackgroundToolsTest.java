@@ -37,6 +37,7 @@ import io.agentscope.core.permission.PermissionDecision;
 import io.agentscope.core.tool.ToolBase;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.Toolkit;
+import io.agentscope.core.tool.ToolkitConfig;
 import io.agentscope.harness.agent.bus.MessageBus;
 import io.agentscope.harness.agent.bus.WorkspaceMessageBus;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
@@ -169,6 +170,60 @@ class HarnessBackgroundToolsTest {
             assertTrue(events.stream().anyMatch(RequireUserConfirmEvent.class::isInstance));
             assertEquals(0, calls.get());
             assertTrue(bus.backgroundWakeups().block(TEST_TIMEOUT).isEmpty());
+        }
+    }
+
+    @Test
+    void legacyBatchTimeoutKeepsTheProactiveReceiptWhenForegroundOffloads() {
+        var background = Sinks.<ToolResultBlock>one();
+        var foreground = Sinks.<ToolResultBlock>one();
+        var toolkit = new Toolkit(ToolkitConfig.builder().parallel(false).build());
+        toolkit.registerAgentTool(tool("work", true, param -> background.asMono()));
+        toolkit.registerAgentTool(tool("foreground", true, param -> foreground.asMono()));
+        var model =
+                new ScriptedModel(
+                        List.of(
+                                use("fg", "foreground", Map.of("value", "b")),
+                                use(
+                                        "bg",
+                                        "work",
+                                        Map.of(
+                                                "value",
+                                                "a",
+                                                "background",
+                                                true,
+                                                "wake_on_completion",
+                                                false))));
+        var bus = bus();
+        try (var agent =
+                HarnessAgent.builder()
+                        .name("background-mixed-timeout")
+                        .model(model)
+                        .workspace(workspace)
+                        .toolkit(toolkit)
+                        .messageBus(bus)
+                        .backgroundTools("work")
+                        .asyncToolTimeout(Duration.ofSeconds(1))
+                        .build()) {
+            run(agent);
+            var results =
+                    model.latest.get().stream()
+                            .flatMap(msg -> msg.getContentBlocks(ToolResultBlock.class).stream())
+                            .toList();
+            assertEquals(1, results.stream().filter(result -> result.getId().equals("bg")).count());
+            assertTrue(
+                    results.stream()
+                            .filter(result -> result.getId().equals("bg"))
+                            .flatMap(result -> result.getOutput().stream())
+                            .anyMatch(
+                                    block ->
+                                            block instanceof TextBlock text
+                                                    && text.getText()
+                                                            .contains("status: accepted")));
+            assertTrue(results.stream().anyMatch(result -> result.getId().equals("fg")));
+        } finally {
+            foreground.tryEmitValue(ToolResultBlock.success("legacy finished"));
+            background.tryEmitValue(ToolResultBlock.success("explicit finished"));
         }
     }
 

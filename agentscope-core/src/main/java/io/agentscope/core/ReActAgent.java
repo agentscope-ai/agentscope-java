@@ -152,6 +152,7 @@ import io.agentscope.core.state.ToolContextState;
 import io.agentscope.core.state.VersionedState;
 import io.agentscope.core.tool.AgentTool;
 import io.agentscope.core.tool.ToolBase;
+import io.agentscope.core.tool.ToolCallOffload;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.ToolExecutionCallback;
 import io.agentscope.core.tool.ToolExecutionContext;
@@ -4118,7 +4119,31 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                         actingStopRequested.compareAndSet(null, rs);
                                                     }
                                                 })
-                                        .then(Mono.defer(() -> Mono.just(resultHolder.get())));
+                                        .then(
+                                                Mono.fromSupplier(
+                                                        () -> {
+                                                            var results = resultHolder.get();
+                                                            Set<ToolCallOffload.Key> placeholders =
+                                                                    rc.get(
+                                                                            ToolCallOffload
+                                                                                    .PLACEHOLDER_CALLS_CONTEXT_KEY);
+                                                            if (placeholders == null)
+                                                                return results;
+                                                            rc.put(
+                                                                    ToolCallOffload
+                                                                            .PLACEHOLDER_CALLS_CONTEXT_KEY,
+                                                                    null);
+                                                            return results.stream()
+                                                                    .filter(
+                                                                            entry ->
+                                                                                    !placeholders
+                                                                                            .contains(
+                                                                                                    new ToolCallOffload
+                                                                                                            .Key(
+                                                                                                            entry
+                                                                                                                    .getKey())))
+                                                                    .toList();
+                                                        }));
                             })
                     .flatMap(
                             results -> {
