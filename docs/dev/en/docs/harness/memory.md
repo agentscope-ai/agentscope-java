@@ -301,7 +301,7 @@ Entering maintenance does not necessarily call the model: consolidation skips th
 
 Consolidation still requires a complete, non-empty, text-only result within the configured memory-body budget before replacing `MEMORY.md`. It advances the watermark marking processed ledger entries only after confirming the write by reading the file back. If confirmation fails, the body may already have been written, but the watermark stays unchanged so the next maintenance pass retries those entries. Do not interpret a write attempt alone as a completed consolidation.
 
-The consolidation input is bounded the same way: the current `MEMORY.md` keeps only its leading 60,000 characters and the new ledger entries only their trailing 60,000 characters (the `MEMORY.md` cap is never below its body target, so a memory within target is not cut). Earlier ledger entries cut here are never merged, because the watermark moves past them.
+The consolidation input is bounded too. The current `MEMORY.md` keeps only its leading 60,000 characters (never below its body target, so a memory within target is not cut). New ledger entries are merged oldest first, at most 60,000 characters per run; a single entry larger than that is merged head-truncated. When the cap cuts the batch, the watermark stays where it was and the state file records the ledger position to resume at, so the next maintenance runs merge the remaining entries before the watermark advances. No entry is skipped: it is only deferred to a later run.
 
 All thresholds are tunable via `.memory(MemoryConfig.builder()...)`, though most projects don't need to touch them.
 
