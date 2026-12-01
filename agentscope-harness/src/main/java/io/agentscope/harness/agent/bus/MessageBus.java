@@ -154,6 +154,17 @@ public interface MessageBus extends AutoCloseable {
         return queuePeek("agentscope:inbox:" + sessionId);
     }
 
+    /** Checks legacy inbox messages and unacknowledged completions for the owning slot. */
+    default Mono<Boolean> inboxHasMessages(String userId, String sessionId) {
+        return inboxHasMessages(sessionId)
+                .flatMap(
+                        present ->
+                                present
+                                        ? Mono.just(true)
+                                        : backgroundCompletions(userId, sessionId, 1)
+                                                .map(results -> !results.isEmpty()));
+    }
+
     // ---- Mode C: replay log (multi-consumer, externally bounded) ----
 
     /**
