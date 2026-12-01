@@ -1129,17 +1129,43 @@ class InputMessageDeduplicationMiddlewareTest {
         }
 
         @Test
-        @DisplayName("a call without input still resumes the waiting call")
+        @DisplayName("a call without input still resumes a pending local call")
         void aCallWithoutInputStillResumesTheWaitingCall() {
-            ScriptedModel model = new ScriptedModel(List.of(() -> Flux.just(toolUse("call_1"))));
-            ReActAgent agent = agent(model, frontEndToolkit(), true);
-            agent.call(List.of(user("hello")), CONTEXT).block(TIMEOUT);
+            AtomicInteger runs = new AtomicInteger();
+            Toolkit toolkit = new Toolkit();
+            toolkit.registerAgentTool(
+                    new ToolBase(
+                            ToolBase.builder()
+                                    .name("lookup")
+                                    .description("local lookup")
+                                    .inputSchema(
+                                            Map.of("type", "object", "properties", Map.of()))) {
+                        @Override
+                        public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
+                            runs.incrementAndGet();
+                            return Mono.just(ToolResultBlock.text("found"));
+                        }
+                    });
+            ScriptedModel model = new ScriptedModel(List.of(() -> Flux.just(textResponse("done"))));
+            ReActAgent agent = agent(model, toolkit, true);
+            agent.updateAgentState(
+                    CONTEXT,
+                    "seed_pending_local_call",
+                    state -> {
+                        state.contextMutable().add(user("hello"));
+                        state.contextMutable()
+                                .add(
+                                        AssistantMessage.builder()
+                                                .name("asst")
+                                                .content(List.of(use("call_1", Map.of())))
+                                                .build());
+                    });
 
             List<AgentEvent> events =
                     agent.streamEvents(List.of(), CONTEXT).collectList().block(TIMEOUT);
 
-            assertEquals(GenerateReason.TOOL_SUSPENDED, resultOf(events).getGenerateReason());
-            assertEquals(1, requests(events));
+            assertEquals(GenerateReason.MODEL_STOP, resultOf(events).getGenerateReason());
+            assertEquals(1, runs.get());
         }
 
         @Test
