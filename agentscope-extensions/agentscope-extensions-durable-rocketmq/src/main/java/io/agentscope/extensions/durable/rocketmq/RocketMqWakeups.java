@@ -124,7 +124,7 @@ public final class RocketMqWakeups implements Wakeups, AutoCloseable {
                             body.get(bytes);
                             var payload =
                                     DurableJson.parse(new String(bytes, StandardCharsets.UTF_8));
-                            if (deliver(listeners, DurableJson.convert(payload, SessionKey.class)))
+                            if (deliver(DurableJson.convert(payload, SessionKey.class)))
                                 consumer.ack(message);
                         } catch (Exception error) {
                             if (!closed) report(error);
@@ -140,9 +140,11 @@ public final class RocketMqWakeups implements Wakeups, AutoCloseable {
         }
     }
 
-    private <T> boolean deliver(List<Listener<T>> listeners, T payload) {
+    private boolean deliver(SessionKey payload) {
+        var targets = List.copyOf(listeners);
+        if (targets.isEmpty()) return false;
         boolean accepted = true;
-        for (var target : listeners) {
+        for (var target : targets) {
             try {
                 target.callback().accept(payload);
             } catch (RuntimeException error) {

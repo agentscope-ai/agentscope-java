@@ -152,6 +152,7 @@ public final class SessionEventSubscription implements AutoCloseable {
                                 initialCursor,
                                 snapshot -> {
                                     live.clear();
+                                    if (!options.deltas().isEmpty()) previews.seed(snapshot);
                                     events.accept(new SessionStreamEvent.SnapshotReset(snapshot));
                                 },
                                 this::durable,

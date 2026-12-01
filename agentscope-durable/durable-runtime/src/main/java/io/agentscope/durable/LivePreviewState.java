@@ -17,6 +17,7 @@ package io.agentscope.durable;
 
 import io.agentscope.durable.DurableTypes.LiveEvent;
 import io.agentscope.durable.DurableTypes.PublicEvent;
+import io.agentscope.durable.DurableTypes.Snapshot;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -32,6 +33,21 @@ final class LivePreviewState {
     private final Map<List<String>, Preview> previews = new LinkedHashMap<>();
 
     private record Preview(long attempt, long epoch, long sequence) {}
+
+    void seed(Snapshot snapshot) {
+        for (var turn : snapshot.turns()) {
+            if (turn.status().terminal() || turn.cancellationRequested())
+                remember("turn:" + turn.turnId());
+        }
+        snapshot.projection()
+                .path("messages")
+                .forEach(
+                        message -> {
+                            if (message.path("complete").asBoolean()
+                                    && message.hasNonNull("messageId"))
+                                remember("message:" + message.get("messageId").asText());
+                        });
+    }
 
     void committed(PublicEvent event) {
         switch (event.type()) {

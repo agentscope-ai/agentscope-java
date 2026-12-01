@@ -87,6 +87,8 @@ public final class SessionEventStream implements AutoCloseable {
         }
         try {
             initialSnapshot = options.startsFromSnapshot() ? session.snapshot(filter) : null;
+            if (initialSnapshot != null && !options.deltas().isEmpty())
+                previews.seed(initialSnapshot);
             String start = initialSnapshot == null ? options.cursor() : initialSnapshot.cursor();
             firstPage = session.listEvents(filter, start, PAGE_SIZE);
             this.liveSubscription = subscription;
