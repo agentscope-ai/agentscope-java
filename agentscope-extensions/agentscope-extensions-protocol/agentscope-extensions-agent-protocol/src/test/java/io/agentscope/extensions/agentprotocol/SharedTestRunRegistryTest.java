@@ -201,11 +201,38 @@ class SharedTestRunRegistryTest {
     }
 
     @Test
-    void requestCancelWithNothingRunningIsIgnored() {
+    void requestCancelWithNothingRunningIsRecordedForTheNextAcquisition() {
         assertEquals(
                 ProtocolTaskRunRegistry.CancelRequestResult.NO_LIVE_RUN,
                 registry.requestCancel("missing"));
-        assertFalse(registry.isCancelled("missing"));
+        assertTrue(
+                registry.isCancelled("missing"),
+                "the intent must survive until a run can observe it");
+    }
+
+    @Test
+    void cancelRecordedBeforeAcquisitionSurvivesUntilTheRunObservesIt() {
+        assertEquals(
+                ProtocolTaskRunRegistry.CancelRequestResult.NO_LIVE_RUN,
+                registry.requestCancel("t-before"));
+
+        ProtocolTaskLease lease = registry.tryAcquire("t-before", TTL).orElseThrow();
+        assertTrue(registry.isCancelled("t-before"));
+
+        registry.release(lease);
+        assertFalse(registry.isCancelled("t-before"));
+    }
+
+    @Test
+    void expiredCancelIntentReadsAsNotCancelled() {
+        assertEquals(
+                ProtocolTaskRunRegistry.CancelRequestResult.NO_LIVE_RUN,
+                registry.requestCancel("t-expired"));
+        assertTrue(registry.isCancelled("t-expired"));
+
+        clock.advance(Duration.ofMinutes(1).plusSeconds(1));
+
+        assertFalse(registry.isCancelled("t-expired"));
     }
 
     @Test

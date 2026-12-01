@@ -61,6 +61,7 @@ final class SharedTestRunRegistry implements ProtocolTaskRunRegistry {
 
     private static final String STATE = "state";
     private static final String ACTIVE = "active";
+    private static final String INTENT = "intent";
     private static final String RELEASED = "released";
     private static final String OWNER_ID = "owner_id";
     private static final String LEASE_ID = "lease_id";
@@ -157,11 +158,15 @@ final class SharedTestRunRegistry implements ProtocolTaskRunRegistry {
                 }
                 continue;
             }
+            Map<String, Object> candidateValue = encode(candidate);
+            if (liveIntent(current.value(), now)) {
+                candidateValue = withCancel(candidateValue);
+            }
             ProtocolTaskLease held = decode(key, current.value());
             if (held != null && held.expiresAt().isAfter(now)) {
                 return false;
             }
-            if (store.putIfVersion(LEASES, key, encode(candidate), current.version())) {
+            if (store.putIfVersion(LEASES, key, candidateValue, current.version())) {
                 return true;
             }
         }
@@ -251,15 +256,14 @@ final class SharedTestRunRegistry implements ProtocolTaskRunRegistry {
             return CancelRequestResult.NOT_RECORDED;
         }
         Runnable handler = cancelHandlers.get(taskId);
-        if (handler == null && find(taskId).isEmpty()) {
-            // Nothing is running for this task here, and no handler can deliver the intent later.
+        boolean liveRun = find(taskId).isPresent();
+        if (!recordCancel(taskId)) {
             return CancelRequestResult.NOT_RECORDED;
         }
-        boolean recorded = recordCancel(taskId);
         if (handler != null) {
             handler.run();
         }
-        return recorded || handler != null
+        return liveRun || handler != null
                 ? CancelRequestResult.SIGNALLED
                 : CancelRequestResult.NO_LIVE_RUN;
     }
@@ -270,7 +274,8 @@ final class SharedTestRunRegistry implements ProtocolTaskRunRegistry {
             return false;
         }
         StoreItem item = store.get(LEASES, taskId);
-        return decode(taskId, item == null ? null : item.value()) != null
+        return item != null
+                && expiresAt(item.value()).isAfter(clock.instant())
                 && cancelRequested(item.value());
     }
 
@@ -285,11 +290,14 @@ final class SharedTestRunRegistry implements ProtocolTaskRunRegistry {
     private boolean recordCancel(String taskId) {
         for (int attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
             StoreItem current = store.get(LEASES, taskId);
-            if (decode(taskId, current == null ? null : current.value()) == null) {
-                return false;
+            Map<String, Object> next;
+            long expectedVersion = current == null ? 0L : current.version();
+            if (current == null || decode(taskId, current.value()) == null) {
+                next = intentOnly();
+            } else {
+                next = withCancel(current.value());
             }
-            if (store.putIfVersion(
-                    LEASES, taskId, withCancel(current.value()), current.version())) {
+            if (store.putIfVersion(LEASES, taskId, next, expectedVersion)) {
                 return true;
             }
         }
@@ -342,8 +350,30 @@ final class SharedTestRunRegistry implements ProtocolTaskRunRegistry {
         return updated;
     }
 
+    private Map<String, Object> intentOnly() {
+        long now = clock.millis();
+        Map<String, Object> value = new LinkedHashMap<>();
+        value.put(STATE, INTENT);
+        value.put(EXPIRES_AT, now + DEFAULT_LEASE_TTL.toMillis());
+        value.put(CANCEL_REQUESTED_AT, now);
+        return value;
+    }
+
     private static boolean cancelRequested(Map<String, Object> value) {
         return value != null && value.get(CANCEL_REQUESTED_AT) instanceof Number;
+    }
+
+    private static boolean liveIntent(Map<String, Object> value, Instant now) {
+        return value != null
+                && INTENT.equals(value.get(STATE))
+                && value.get(EXPIRES_AT) instanceof Number expiresAt
+                && Instant.ofEpochMilli(expiresAt.longValue()).isAfter(now);
+    }
+
+    private static Instant expiresAt(Map<String, Object> value) {
+        return value != null && value.get(EXPIRES_AT) instanceof Number expiresAt
+                ? Instant.ofEpochMilli(expiresAt.longValue())
+                : Instant.EPOCH;
     }
 
     private static ProtocolTaskLease decode(String key, Map<String, Object> value) {
