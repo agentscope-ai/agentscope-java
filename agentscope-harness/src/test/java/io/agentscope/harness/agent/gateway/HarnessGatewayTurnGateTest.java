@@ -17,11 +17,14 @@ package io.agentscope.harness.agent.gateway;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.RuntimeContext;
@@ -44,6 +47,45 @@ import reactor.core.publisher.Signal;
 
 /** Checks that each subscription owns only the turn lease it acquired. */
 class HarnessGatewayTurnGateTest {
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void busyGateIsPropagatedAsAnError(boolean streaming) {
+        HarnessGateway gateway = HarnessGateway.create();
+        gateway.setSessionTurnGate(
+                new SessionTurnGate() {
+                    @Override
+                    public TurnLease acquire(String key) throws TurnBusyException {
+                        throw new TurnBusyException(key);
+                    }
+
+                    @Override
+                    public boolean isRunning(String key) {
+                        return true;
+                    }
+                });
+        HarnessAgent agent = mock(HarnessAgent.class);
+        when(agent.getName()).thenReturn("busy-gate-test");
+        gateway.bindMainAgent(agent);
+        MsgContext context = new MsgContext("chatui", null, "busy", null, null, Map.of());
+
+        Signal<?> result =
+                streaming
+                        ? gateway.runStream(context, List.of(), null)
+                                .materialize()
+                                .blockLast(Duration.ofSeconds(5))
+                        : gateway.run(context, List.of())
+                                .flux()
+                                .materialize()
+                                .blockLast(Duration.ofSeconds(5));
+
+        assertNotNull(result);
+        assertTrue(result.isOnError());
+        TurnBusyException error = assertInstanceOf(TurnBusyException.class, result.getThrowable());
+        assertEquals(context.canonicalKey(), error.getGateKey());
+        verify(agent, never()).call(anyList(), any(RuntimeContext.class));
+        verify(agent, never()).streamEvents(anyList(), any(RuntimeContext.class));
+    }
 
     @ParameterizedTest
     @CsvSource({

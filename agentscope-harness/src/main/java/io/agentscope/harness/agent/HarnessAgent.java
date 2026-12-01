@@ -19,6 +19,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.AgentBase;
+import io.agentscope.core.agent.AgentExecutionHost;
 import io.agentscope.core.agent.AgentRun;
 import io.agentscope.core.agent.CapabilityResolver;
 import io.agentscope.core.agent.CapabilitySurface;
@@ -67,6 +68,9 @@ import io.agentscope.harness.agent.context.ContextSources;
 import io.agentscope.harness.agent.context.HarnessContextBuilder;
 import io.agentscope.harness.agent.context.LearnedContextWindows;
 import io.agentscope.harness.agent.context.TaskContextOptions;
+import io.agentscope.harness.agent.coordination.CancelAwareExecutionHost;
+import io.agentscope.harness.agent.coordination.CancelIntent;
+import io.agentscope.harness.agent.coordination.CancelIntentStore;
 import io.agentscope.harness.agent.coordination.LocalPeriodicGate;
 import io.agentscope.harness.agent.coordination.PeriodicGate;
 import io.agentscope.harness.agent.coordination.StoreBackedPeriodicGate;
@@ -524,6 +528,12 @@ public class HarnessAgent implements Agent, AutoCloseable {
         delegate.replacePermissionContext(userId, sessionId, permissionContext);
     }
 
+    /** Replaces the permission context for the session identified by {@code ctx}. */
+    public void replacePermissionContext(
+            RuntimeContext ctx, PermissionContextState permissionContext) {
+        delegate.replacePermissionContext(ctx, permissionContext);
+    }
+
     @Override
     public void close() {
         try {
@@ -652,6 +662,11 @@ public class HarnessAgent implements Agent, AutoCloseable {
         return delegate.getAgentState();
     }
 
+    /** Returns the permission context for the session identified by {@code ctx}. */
+    public PermissionContextState getPermissionContext(RuntimeContext ctx) {
+        return delegate.getAgentState(ctx).getPermissionContext();
+    }
+
     @Override
     public String getName() {
         return delegate.getName();
@@ -667,8 +682,108 @@ public class HarnessAgent implements Agent, AutoCloseable {
         return delegate.getDescription();
     }
 
+    /**
+     * Notified before an interrupt is applied, so the hosting layer can record what it is stopping.
+     *
+     * <p>An interrupt is cooperative: it sets a flag on the running turn and does not, by itself,
+     * reach remote children. Recording it as a cancel intent is what lets a remote subagent notice.
+     */
+    @FunctionalInterface
+    public interface InterruptListener {
+
+        /**
+         * @param userId the user whose session is being interrupted, may be {@code null}
+         * @param sessionId the session being interrupted
+         */
+        void onInterrupt(String userId, String sessionId);
+    }
+
+    private volatile InterruptListener interruptListener;
+
+    /**
+     * Intent store used to record session-scoped interrupts.
+     *
+     * <p>Set this when the agent is driven without a {@code HarnessGateway}. A gateway installs its
+     * own listener and knows the canonical gate key, so it takes precedence; this field is the
+     * fallback that keeps "stop" meaningful for a bare {@code HarnessAgent}.
+     */
+    private volatile CancelIntentStore cancelIntentStore;
+
+    /** How long an interrupt-recorded intent stays readable when nobody consumes it. */
+    private static final java.time.Duration INTERRUPT_INTENT_TTL = java.time.Duration.ofMinutes(5);
+
+    /**
+     * Registers the listener notified before each interrupt. {@code null} disables the hook, which
+     * is the default: an interrupt then behaves exactly as before.
+     */
+    public void setInterruptListener(InterruptListener interruptListener) {
+        this.interruptListener = interruptListener;
+    }
+
+    /**
+     * Installs the store an interrupt writes its cancel intent to, so a remote child notices a stop
+     * even when no gateway is involved.
+     *
+     * <p>The same store is put on every call's {@link RuntimeContext}, and an {@link
+     * AgentExecutionHost} that reads it at execution boundaries is installed alongside it. Without
+     * this, an interrupt only stops local work: the blocking remote wait never reaches a check.
+     *
+     * @param cancelIntentStore store to use, or {@code null} to disable the wiring
+     */
+    public void setCancelIntentStore(CancelIntentStore cancelIntentStore) {
+        this.cancelIntentStore = cancelIntentStore;
+    }
+
+    /** The store installed by {@link #setCancelIntentStore}, or {@code null}. */
+    public CancelIntentStore getCancelIntentStore() {
+        return cancelIntentStore;
+    }
+
+    /**
+     * Records a session-scoped interrupt as a cancel intent.
+     *
+     * <p>An installed listener wins: a host knows the gate key the turn runs under, which may
+     * differ from the session id, and a mismatched key would file the intent where nothing reads
+     * it. Without a listener the session id is used directly, matching the fallback in {@code
+     * AgentSpawnTool.cancelGateKey}.
+     */
+    private void notifyInterrupt(String userId, String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return;
+        }
+        InterruptListener listener = this.interruptListener;
+        if (listener != null) {
+            try {
+                listener.onInterrupt(userId, sessionId);
+            } catch (RuntimeException e) {
+                // Recording the intent must never block the stop itself.
+                log.warn("Interrupt listener failed for session {}: {}", sessionId, e.getMessage());
+            }
+            return;
+        }
+        CancelIntentStore store = this.cancelIntentStore;
+        if (store == null) {
+            return;
+        }
+        try {
+            store.request(
+                            sessionId,
+                            CancelIntent.sessionScoped("agent-interrupt", INTERRUPT_INTENT_TTL))
+                    .subscribe(
+                            ignored -> {},
+                            error ->
+                                    log.warn(
+                                            "Recording interrupt intent for {} failed: {}",
+                                            sessionId,
+                                            error.getMessage()));
+        } catch (RuntimeException e) {
+            log.warn("Recording interrupt intent for {} failed: {}", sessionId, e.getMessage());
+        }
+    }
+
     @Override
     public void interrupt() {
+        // No session is named here; the caller that knows it must use a session-scoped overload.
         delegate.interrupt();
     }
 
@@ -683,6 +798,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
      * @param ctx runtime context identifying the session to interrupt
      */
     public void interrupt(RuntimeContext ctx) {
+        notifyInterrupt(
+                ctx == null ? null : ctx.getUserId(), ctx == null ? null : ctx.getSessionId());
         delegate.interrupt(ctx);
     }
 
@@ -694,6 +811,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
      * @param msg optional user message to attach to the interrupt signal
      */
     public void interrupt(RuntimeContext ctx, Msg msg) {
+        notifyInterrupt(
+                ctx == null ? null : ctx.getUserId(), ctx == null ? null : ctx.getSessionId());
         delegate.interrupt(ctx, msg);
     }
 
@@ -704,6 +823,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
      * @param sessionId session identity; {@code null} or blank uses the default session id
      */
     public void interrupt(String userId, String sessionId) {
+        notifyInterrupt(userId, sessionId);
         delegate.interrupt(userId, sessionId);
     }
 
@@ -712,6 +832,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
      * associated user message.
      */
     public void interrupt(String userId, String sessionId, Msg msg) {
+        notifyInterrupt(userId, sessionId);
         delegate.interrupt(userId, sessionId, msg);
     }
 
@@ -1202,13 +1323,14 @@ public class HarnessAgent implements Agent, AutoCloseable {
             RuntimeContext effective, Function<RuntimeContext, Mono<Msg>> inner) {
         return Mono.using(
                         () -> {
-                            RuntimeContext eff = prepareCapabilitySurface(effective);
+                            RuntimeContext eff =
+                                    prepareCancelCoordination(prepareCapabilitySurface(effective));
                             if (sandboxLifecycleMw != null) {
                                 sandboxLifecycleMw.acquireForCall(eff);
                             }
                             return eff;
                         },
-                        inner,
+                        eff -> clearStaleIntent(eff).then(inner.apply(eff)),
                         eff -> {
                             if (sandboxLifecycleMw != null) {
                                 sandboxLifecycleMw.releaseForCall(eff);
@@ -1226,13 +1348,14 @@ public class HarnessAgent implements Agent, AutoCloseable {
             RuntimeContext effective, Function<RuntimeContext, Flux<Event>> inner) {
         return Flux.using(
                         () -> {
-                            RuntimeContext eff = prepareCapabilitySurface(effective);
+                            RuntimeContext eff =
+                                    prepareCancelCoordination(prepareCapabilitySurface(effective));
                             if (sandboxLifecycleMw != null) {
                                 sandboxLifecycleMw.acquireForCall(eff);
                             }
                             return eff;
                         },
-                        eff -> inner.apply(eff),
+                        eff -> clearStaleIntent(eff).thenMany(inner.apply(eff)),
                         eff -> {
                             if (sandboxLifecycleMw != null) {
                                 sandboxLifecycleMw.releaseForCall(eff);
@@ -1245,13 +1368,14 @@ public class HarnessAgent implements Agent, AutoCloseable {
             RuntimeContext effective, Function<RuntimeContext, Flux<AgentEvent>> inner) {
         return Flux.using(
                         () -> {
-                            RuntimeContext eff = prepareCapabilitySurface(effective);
+                            RuntimeContext eff =
+                                    prepareCancelCoordination(prepareCapabilitySurface(effective));
                             if (sandboxLifecycleMw != null) {
                                 sandboxLifecycleMw.acquireForCall(eff);
                             }
                             return eff;
                         },
-                        eff -> inner.apply(eff),
+                        eff -> clearStaleIntent(eff).thenMany(inner.apply(eff)),
                         eff -> {
                             if (sandboxLifecycleMw != null) {
                                 sandboxLifecycleMw.releaseForCall(eff);
@@ -1298,6 +1422,84 @@ public class HarnessAgent implements Agent, AutoCloseable {
         RuntimeContext target =
                 present == null ? effective : RuntimeContext.builder().from(effective).build();
         target.put(CapabilitySurface.class, surface);
+        return target;
+    }
+
+    /**
+     * Adds the per-call cancel wiring: the store a remote spawn reads its cancel intent from, and a
+     * host that consults it at every execution boundary.
+     *
+     * <p>This is the gateway-free counterpart of {@code
+     * HarnessGateway.installCancelCoordination}. A bare {@code HarnessAgent} otherwise starts a call
+     * with neither, so a stop could not reach a remote child at all.
+     *
+     * <p>The caller's context is copied rather than mutated: callers reuse one {@code
+     * RuntimeContext} across calls, and writing into it would leak one call's wiring into the next.
+     * An existing host is decorated, not replaced, so a durable execution host keeps its behaviour.
+     */
+    /**
+     * Discards a cancel intent left behind by an earlier turn of the same session.
+     *
+     * <p>Without this, a single stop would keep killing every later call for the intent's whole
+     * lifetime: a session-scoped intent matches whichever run is current. A gateway already clears
+     * on its own path and puts its store on the context, so this only acts when this agent owns the
+     * store — which is exactly the gateway-free case.
+     *
+     * <p>The fence is the moment this turn starts, not "now": an intent filed after that belongs to
+     * this turn and must survive, otherwise a stop racing with the start would be erased.
+     */
+    Mono<Void> clearStaleIntent(RuntimeContext effective) {
+        CancelIntentStore store = this.cancelIntentStore;
+        if (store == null || effective == null) {
+            return Mono.empty();
+        }
+        String gateKey = CancelAwareExecutionHost.gateKey(effective);
+        if (gateKey == null) {
+            return Mono.empty();
+        }
+        java.time.Instant turnStartedAt = java.time.Instant.now();
+        return store.clearBefore(gateKey, turnStartedAt)
+                .onErrorResume(
+                        error -> {
+                            log.warn(
+                                    "Could not clear stale cancel intent for {}: {}",
+                                    gateKey,
+                                    error.getMessage());
+                            return Mono.empty();
+                        });
+    }
+
+    /**
+     * Puts this agent's cancel-intent store and a boundary-checking host on the per-call context, so
+     * a deployment that calls {@code agent.call(...)} directly gets the same cancellation the
+     * gateway provides.
+     *
+     * <p>A context is only left alone when someone is already <em>watching</em> the store it
+     * carries, meaning a cancel-aware host is present: that pair belongs to the gateway (or to an
+     * outer agent), and splitting the write target from the read target would file intents where
+     * nothing looks. A store without such a host is a different situation — an in-process subagent
+     * inherits its parent's store while the parent's host is deliberately cleared — and re-wiring
+     * it to this agent's store is what makes the subagent's own stop reach its remote grandchildren.
+     * A remote subagent never sees this context at all: it runs in another process.
+     */
+    RuntimeContext prepareCancelCoordination(RuntimeContext effective) {
+        CancelIntentStore store = this.cancelIntentStore;
+        if (store == null || effective == null) {
+            return effective;
+        }
+        CancelIntentStore inherited = effective.get(CancelIntentStore.class);
+        AgentExecutionHost existing = effective.get(AgentExecutionHost.class);
+        if (inherited != null && existing instanceof CancelAwareExecutionHost) {
+            // Already coordinated: whoever installed this pair is the one reading it.
+            return effective;
+        }
+        RuntimeContext target = RuntimeContext.builder().from(effective).build();
+        target.put(CancelIntentStore.class, store);
+        target.put(
+                AgentExecutionHost.class,
+                existing instanceof CancelAwareExecutionHost
+                        ? existing
+                        : new CancelAwareExecutionHost(store, existing));
         return target;
     }
 

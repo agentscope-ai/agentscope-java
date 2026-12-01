@@ -87,6 +87,20 @@ public interface BaseStore {
     }
 
     /**
+     * Conditional delete: removes the item only when its current version matches {@code
+     * expectedVersion}.
+     *
+     * <p>The default returns {@code false} so existing store implementations remain compatible.
+     * Callers must fall back to an expired compare-and-set tombstone rather than an unconditional
+     * delete: deleting after re-reading has the same stale-read race as a read-modify-write.
+     *
+     * @return {@code true} if the item was deleted, {@code false} if it was absent or changed
+     */
+    default boolean deleteIfVersion(List<String> namespace, String key, long expectedVersion) {
+        return false;
+    }
+
+    /**
      * Search for items within a namespace with pagination.
      *
      * @param namespace hierarchical namespace path

@@ -18,6 +18,7 @@ package io.agentscope.harness.agent.gateway;
 import com.fasterxml.jackson.core.type.TypeReference;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Agent;
+import io.agentscope.core.agent.AgentExecutionHost;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentResultEvent;
@@ -25,12 +26,19 @@ import io.agentscope.core.message.Msg;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.bus.MessageBus;
+import io.agentscope.harness.agent.coordination.CancelAwareExecutionHost;
+import io.agentscope.harness.agent.coordination.CancelIntent;
+import io.agentscope.harness.agent.coordination.CancelIntentStore;
+import io.agentscope.harness.agent.coordination.CancelOutcome;
+import io.agentscope.harness.agent.coordination.InMemoryCancelIntentStore;
+import io.agentscope.harness.agent.coordination.StoreBackedCancelIntentStore;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
 import io.agentscope.harness.agent.gateway.channel.ChannelRuntimeContextRequest;
 import io.agentscope.harness.agent.gateway.channel.ChannelRuntimeContextResolver;
 import io.agentscope.harness.agent.gateway.channel.InboundMessage;
 import io.agentscope.harness.agent.gateway.channel.OutboundAddress;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.List;
@@ -39,6 +47,8 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
@@ -68,9 +78,15 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
     private static final List<String> SESSION_NAMESPACE = List.of("gateway", "sessions");
     private static final List<String> ROUTE_NAMESPACE = List.of("gateway", "routes");
 
+    /** Sampling interval while waiting for stop evidence. */
+    private static final Duration STOP_PROBE_INTERVAL = Duration.ofMillis(200);
+
     private final ChannelManager channelManager;
     private final MessageBus messageBus;
     private volatile SessionTurnGate sessionTurnGate = new LocalSessionTurnGate();
+
+    /** Warns once when run visibility is local while stops are shared; see {@link #trustRunGone}. */
+    private final AtomicBoolean runGoneUnavailableWarned = new AtomicBoolean();
 
     private final AtomicReference<HarnessAgent> mainAgent = new AtomicReference<>();
     private final ConcurrentHashMap<String, HarnessAgent> agentRegistry = new ConcurrentHashMap<>();
@@ -106,6 +122,13 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
      * caches are written through on update and consulted on cache miss (cross-node recovery).
      */
     private volatile BaseStore baseStore;
+
+    /**
+     * Where cancel requests are recorded. Process-local by default; replace with a {@link
+     * StoreBackedCancelIntentStore} so a request handled by an instance that owns no run still
+     * reaches the instance that does.
+     */
+    private volatile CancelIntentStore cancelIntentStore = new InMemoryCancelIntentStore();
 
     /**
      * Optional resolver that supplies / replaces the caller {@link RuntimeContext} before gateway
@@ -157,10 +180,232 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
         return runtimeContextResolver;
     }
 
+    /**
+     * Replaces the cancel-intent store. Pass a {@link
+     * io.agentscope.harness.agent.coordination.StoreBackedCancelIntentStore} when more than one
+     * instance can receive a cancel request for the same session.
+     */
+    public void setCancelIntentStore(CancelIntentStore cancelIntentStore) {
+        if (cancelIntentStore != null) {
+            this.cancelIntentStore = cancelIntentStore;
+        }
+    }
+
+    /** Returns the cancel-intent store currently in use. */
+    public CancelIntentStore getCancelIntentStore() {
+        return cancelIntentStore;
+    }
+
+    /**
+     * Asks the turn of {@code sessionId} to stop, from whichever instance receives the request.
+     *
+     * <p>The request is recorded as an intent and answered immediately; it does not wait for the
+     * turn to end. The instance holding the run discovers the intent at its next model/tool
+     * boundary and aborts, which is the only way a request handled by a node that owns nothing can
+     * take effect.
+     *
+     * <p>Because the intent is session-scoped, a turn that starts later must clear it — {@link
+     * #withGatedTurn} does that on entry, so a stop cannot leak into the next turn.
+     *
+     * @param sessionId the session whose turn should stop
+     * @param reason diagnostic label recorded with the intent
+     * @return always a value; {@link CancelOutcome#accepted()} when the intent was recorded
+     */
+    public Mono<CancelOutcome> cancel(String sessionId, String reason) {
+        return cancel(sessionId, null, reason);
+    }
+
+    /**
+     * Asks a specific run of {@code sessionId} to stop. A non-blank {@code runId} fences the intent
+     * so it can never stop a later turn of the same session.
+     */
+    public Mono<CancelOutcome> cancel(String sessionId, String runId, String reason) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return Mono.just(CancelOutcome.rejected(null, "sessionId is required"));
+        }
+        String label = reason == null || reason.isBlank() ? "gateway" : reason;
+        // resolveSessionGateKey may read the durable store, so keep it off the caller's thread.
+        return Mono.fromCallable(() -> resolveSessionGateKey(sessionId))
+                .subscribeOn(Schedulers.boundedElastic())
+                .defaultIfEmpty(sessionId)
+                .flatMap(
+                        gateKey -> {
+                            CancelIntent intent =
+                                    runId == null || runId.isBlank()
+                                            ? CancelIntent.sessionScoped(
+                                                    label, CancelIntent.DEFAULT_TTL)
+                                            : CancelIntent.runScoped(
+                                                    runId, label, CancelIntent.DEFAULT_TTL);
+                            return cancelIntentStore.request(gateKey, intent).thenReturn(gateKey);
+                        })
+                .map(
+                        gateKey -> {
+                            log.info(
+                                    "Cancel requested for session={} gateKey={} reason={}",
+                                    sessionId,
+                                    gateKey,
+                                    label);
+                            return CancelOutcome.accepted(gateKey);
+                        });
+    }
+
+    /**
+     * Waits for evidence that the turn of {@code sessionId} is no longer running.
+     *
+     * <p>{@link #cancel} only proves the request was filed. This method looks for one of two pieces
+     * of evidence, strongest first:
+     *
+     * <ul>
+     *   <li>{@code turn_observed} — a running turn read the intent and aborted at an execution
+     *       boundary. Preferred, because it names the turn that stopped;
+     *   <li>{@code run_gone} — the session held no run at all, sampled twice to ride out the gap
+     *       between one turn releasing its slot and the next acquiring it. Without this, a stop
+     *       requested between two turns waits out the whole timeout and reports "not confirmed"
+     *       for a session that was already idle.
+     * </ul>
+     *
+     * <p>{@code run_gone} is reported only when the gate can see the whole cluster (see {@link
+     * SessionTurnGate#isDistributed()}). With a shared intent store behind a process-local gate a
+     * session running elsewhere reads as idle here, and claiming "stopped" would be worse than
+     * saying "not confirmed". Neither answer proves remote children stopped — that is a separate
+     * fact owned by the subagent side — nor that already-performed work was rolled back.
+     *
+     * @param sessionId session whose turn was asked to stop
+     * @param timeout how long to wait; {@code null} means 5 seconds
+     * @return a confirmed outcome, or {@code notConfirmed} on timeout
+     */
+    public Mono<CancelOutcome> awaitStopped(String sessionId, Duration timeout) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return Mono.just(CancelOutcome.rejected(null, "sessionId is required"));
+        }
+        Duration limit =
+                timeout == null || timeout.isZero() || timeout.isNegative()
+                        ? Duration.ofSeconds(5)
+                        : timeout;
+        boolean trustRunGone = trustRunGone();
+        return Mono.fromCallable(() -> resolveSessionGateKey(sessionId))
+                .subscribeOn(Schedulers.boundedElastic())
+                .defaultIfEmpty(sessionId)
+                .flatMap(
+                        gateKey ->
+                                Flux.interval(Duration.ZERO, STOP_PROBE_INTERVAL)
+                                        .concatMap(tick -> probeStop(gateKey, trustRunGone))
+                                        .scan(StopProbe.START, StopProbe::next)
+                                        .skip(1)
+                                        .filter(StopProbe::isVerdict)
+                                        .next()
+                                        .map(probe -> probe.verdict(gateKey))
+                                        .timeout(limit)
+                                        .onErrorResume(
+                                                TimeoutException.class,
+                                                error ->
+                                                        Mono.just(
+                                                                CancelOutcome.notConfirmed(
+                                                                        gateKey,
+                                                                        "no evidence of a stop"
+                                                                                + " within "
+                                                                                + limit.toMillis()
+                                                                                + "ms")))
+                                        .onErrorResume(
+                                                error ->
+                                                        Mono.just(
+                                                                CancelOutcome.notConfirmed(
+                                                                        gateKey,
+                                                                        "status lookup failed: "
+                                                                                + error
+                                                                                        .getMessage()))));
+    }
+
+    /**
+     * Takes one sample of both signals. A failing run lookup is treated as "still running" so an
+     * infrastructure hiccup can never be reported as a confirmed stop.
+     */
+    private Mono<StopProbe> probeStop(String gateKey, boolean trustRunGone) {
+        Mono<Boolean> observed =
+                cancelIntentStore
+                        .find(gateKey)
+                        .map(found -> found.isPresent() && found.get().isConsumed())
+                        .onErrorReturn(false);
+        Mono<Boolean> running =
+                trustRunGone
+                        ? Mono.fromCallable(() -> sessionTurnGate.isRunning(gateKey))
+                                .subscribeOn(Schedulers.boundedElastic())
+                                .onErrorReturn(true)
+                        : Mono.just(true);
+        return Mono.zip(observed, running).map(t -> new StopProbe(t.getT1(), t.getT2(), 0));
+    }
+
+    /**
+     * Whether "not running on this instance" may be reported as "nothing is running".
+     *
+     * <p>Two local mechanisms agree on a single process, so the answer is trustworthy. A shared
+     * intent store behind a process-local gate does not: stops travel between instances while run
+     * visibility does not.
+     */
+    private boolean trustRunGone() {
+        if (sessionTurnGate.isDistributed() || !cancelIntentStore.isDistributed()) {
+            return true;
+        }
+        if (runGoneUnavailableWarned.compareAndSet(false, true)) {
+            log.warn(
+                    "Stops are shared across instances but run visibility is not: {} is"
+                            + " process-local while the intent store is shared. Confirmation will"
+                            + " report turn_observed only; install a distributed SessionTurnGate to"
+                            + " also confirm run_gone.",
+                    sessionTurnGate.getClass().getSimpleName());
+        }
+        return false;
+    }
+
+    /** One sample of "was the request observed?" and "is anything running?". */
+    private record StopProbe(boolean observed, boolean running, int idleStreak) {
+
+        /** Seed for {@code scan}: nothing observed, assumed running, no idle samples yet. */
+        static final StopProbe START = new StopProbe(false, true, 0);
+
+        /** Consecutive idle samples required before the session counts as gone. */
+        private static final int IDLE_SAMPLES = 2;
+
+        static StopProbe next(StopProbe previous, StopProbe sample) {
+            if (sample.observed()) {
+                return new StopProbe(true, sample.running(), 0);
+            }
+            return new StopProbe(
+                    false, sample.running(), sample.running() ? 0 : previous.idleStreak() + 1);
+        }
+
+        boolean isVerdict() {
+            return observed || idleStreak >= IDLE_SAMPLES;
+        }
+
+        CancelOutcome verdict(String gateKey) {
+            return observed
+                    ? CancelOutcome.confirmed(gateKey, CancelOutcome.CONFIDENCE_TURN_OBSERVED)
+                    : CancelOutcome.runGone(gateKey);
+        }
+    }
+
+    /**
+     * Records an interrupt as a cancel intent, so stopping through {@code agent.interrupt(...)}
+     * reaches remote children too. A no-op when no store is configured.
+     */
+    private HarnessAgent.InterruptListener intentRecordingListener() {
+        return (userId, sessionId) ->
+                cancel(sessionId, null, "agent-interrupt")
+                        .subscribe(
+                                outcome -> {},
+                                error ->
+                                        log.warn(
+                                                "Recording interrupt intent for {} failed: {}",
+                                                sessionId,
+                                                error.getMessage()));
+    }
+
     @Override
     public void bindMainAgent(HarnessAgent agent) {
         Objects.requireNonNull(agent, "agent");
         mainAgent.set(agent);
+        agent.setInterruptListener(intentRecordingListener());
         String id = resolveAgentId(agent);
         agentRegistry.put(id, agent);
         defaultAgentId = id;
@@ -170,6 +415,7 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
     public void registerAgent(String agentId, HarnessAgent agent) {
         Objects.requireNonNull(agentId, "agentId");
         Objects.requireNonNull(agent, "agent");
+        agent.setInterruptListener(intentRecordingListener());
         agentRegistry.put(agentId, agent);
     }
 
@@ -319,7 +565,7 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
             rtcBuilder.put("msgContext", ctx);
         }
         if (gateKey != null) {
-            rtcBuilder.put("gateKey", gateKey);
+            rtcBuilder.put(CancelAwareExecutionHost.GATE_KEY_CONTEXT_KEY, gateKey);
         }
         if (outboundAddress != null) {
             rtcBuilder.put("outboundAddress", outboundAddress);
@@ -327,7 +573,25 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
         if (ctx != null && ctx.userId() != null && !ctx.userId().isBlank()) {
             rtcBuilder.userId(ctx.userId());
         }
+        installCancelCoordination(rtcBuilder, base);
         return rtcBuilder.build();
+    }
+
+    /**
+     * Adds the per-turn cancel wiring to a context: the store the turn reads its cancel intent from,
+     * and the host that reads it at every boundary. An existing host is decorated, not replaced, so
+     * a durable execution host keeps its own behaviour.
+     */
+    private void installCancelCoordination(RuntimeContext.Builder builder, RuntimeContext base) {
+        builder.put(CancelIntentStore.class, cancelIntentStore);
+        AgentExecutionHost existing = base == null ? null : base.get(AgentExecutionHost.class);
+        if (existing instanceof CancelAwareExecutionHost aware) {
+            builder.put(AgentExecutionHost.class, aware);
+            return;
+        }
+        builder.put(
+                AgentExecutionHost.class,
+                new CancelAwareExecutionHost(cancelIntentStore, existing));
     }
 
     /**
@@ -464,8 +728,48 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
     }
 
     /**
+     * Wires every piece this gateway needs in order to work across instances, over one store.
+     *
+     * <p>Three things have to agree, and each one fails quietly on its own:
+     *
+     * <ul>
+     *   <li><b>session routing</b> ({@link #setBaseStore}) — the mapping from an external session
+     *       id to its canonical gate key. Without it, a stop that lands on another instance cannot
+     *       resolve the same key the owning turn uses, so it writes an intent nobody reads;
+     *   <li><b>cancel intents</b> ({@link #setCancelIntentStore}) — without a shared store a stop
+     *       only reaches the instance that received it;
+     *   <li><b>turn ownership</b> ({@link #setSessionTurnGate}) — without a shared gate two replicas
+     *       can run the same session concurrently, and {@code awaitStopped} can never answer
+     *       {@code run_gone} because it only sees this instance.
+     * </ul>
+     *
+     * <p>Call it before the gateway starts serving traffic. All replicas must point at the same
+     * underlying backend — not merely an equivalent one — and that backend must support
+     * compare-and-set, which {@link StoreBackedSessionTurnGate} enforces by refusing to construct
+     * otherwise: a lease two writers can both take is not a lock.
+     *
+     * <p>This covers turns driven through the gateway. A deployment that <em>also</em> calls {@code
+     * HarnessAgent.call(...)} directly needs {@code agent.setCancelIntentStore(store)} as well,
+     * because those calls never pass through the gateway.
+     *
+     * @param store shared versioned store, typically the same one backing the agent's workspace
+     */
+    public void enableClusterCoordination(BaseStore store) {
+        Objects.requireNonNull(store, "store");
+        setBaseStore(store);
+        setCancelIntentStore(new StoreBackedCancelIntentStore(store));
+        setSessionTurnGate(new StoreBackedSessionTurnGate(store));
+    }
+
+    /**
      * Installs the {@link SessionTurnGate} used to serialize concurrent turns per session. Defaults
      * to {@link LocalSessionTurnGate} when not set.
+     *
+     * <p>A multi-instance deployment should install {@link StoreBackedSessionTurnGate} over the same
+     * store the rest of the gateway uses. Two things depend on it: a second replica then cannot
+     * start a turn another one is already running, and {@code awaitStopped} may answer {@code
+     * run_gone} — with a process-local gate it can only see this instance and refuses to translate
+     * "idle here" into "stopped".
      *
      * @param gate turn gate implementation; ignored when {@code null}
      */
@@ -473,6 +777,11 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
         if (gate != null) {
             this.sessionTurnGate = gate;
         }
+    }
+
+    /** Returns the gate currently deciding which turns may run. */
+    public SessionTurnGate getSessionTurnGate() {
+        return sessionTurnGate;
     }
 
     /**
@@ -703,11 +1012,12 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
         RuntimeContext.Builder rtcBuilder =
                 RuntimeContext.builder()
                         .sessionId(sessionId)
-                        .put("gateKey", gateKey)
+                        .put(CancelAwareExecutionHost.GATE_KEY_CONTEXT_KEY, gateKey)
                         .put("outboundAddress", resolveRoute(sessionId));
         if (userId != null && !userId.isBlank()) {
             rtcBuilder.userId(userId);
         }
+        installCancelCoordination(rtcBuilder, null);
         RuntimeContext rtc = rtcBuilder.build();
 
         if (messageBus == null) {
@@ -755,17 +1065,33 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
                             try {
                                 lease = sessionTurnGate.acquire(gateKey);
                             } catch (TurnBusyException e) {
-                                log.debug(
-                                        "Skipping turn for {}: gate busy ({})",
-                                        gateKey,
-                                        e.getMessage());
-                                return Mono.empty();
+                                log.debug("Turn for {} is busy ({})", gateKey, e.getMessage());
+                                return Mono.error(e);
                             } catch (InterruptedException e) {
                                 Thread.currentThread().interrupt();
                                 return Mono.error(new IllegalStateException(e));
                             }
                             // Lease ownership belongs to this subscription, including cancellation.
-                            return Mono.defer(turn).doFinally(sig -> lease.close());
+                            // A new turn discards intents left by earlier turns, but only those: a
+                            // cancel that arrives after this point is aimed at this turn and must
+                            // survive. A plain clear would erase a stop that raced with the start,
+                            // and the turn would then run as if nobody had asked it to stop.
+                            Instant turnStartedAt = Instant.now();
+                            return cancelIntentStore
+                                    .clearBefore(gateKey, turnStartedAt)
+                                    .onErrorResume(
+                                            e -> {
+                                                // Leaving a stale intent kills the next turn, so a
+                                                // silent failure here is worse than a noisy one.
+                                                log.warn(
+                                                        "Could not clear stale cancel intent for"
+                                                                + " {}: {}",
+                                                        gateKey,
+                                                        e.getMessage());
+                                                return Mono.empty();
+                                            })
+                                    .then(Mono.defer(turn))
+                                    .doFinally(sig -> lease.close());
                         })
                 .subscribeOn(Schedulers.boundedElastic());
     }
@@ -777,16 +1103,28 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
                             try {
                                 lease = sessionTurnGate.acquire(gateKey);
                             } catch (TurnBusyException e) {
-                                log.debug(
-                                        "Skipping stream for {}: gate busy ({})",
-                                        gateKey,
-                                        e.getMessage());
-                                return Flux.empty();
+                                log.debug("Stream for {} is busy ({})", gateKey, e.getMessage());
+                                return Flux.error(e);
                             } catch (InterruptedException e) {
                                 Thread.currentThread().interrupt();
                                 return Flux.error(new IllegalStateException(e));
                             }
-                            return Flux.defer(stream).doFinally(sig -> lease.close());
+                            // Same fence as the non-streaming path: a stop filed after this point
+                            // belongs to this stream and must not be discarded by the cleanup.
+                            Instant turnStartedAt = Instant.now();
+                            return cancelIntentStore
+                                    .clearBefore(gateKey, turnStartedAt)
+                                    .onErrorResume(
+                                            e -> {
+                                                log.warn(
+                                                        "Could not clear stale cancel intent for"
+                                                                + " {}: {}",
+                                                        gateKey,
+                                                        e.getMessage());
+                                                return Mono.empty();
+                                            })
+                                    .thenMany(Flux.defer(stream))
+                                    .doFinally(sig -> lease.close());
                         })
                 .subscribeOn(Schedulers.boundedElastic());
     }
