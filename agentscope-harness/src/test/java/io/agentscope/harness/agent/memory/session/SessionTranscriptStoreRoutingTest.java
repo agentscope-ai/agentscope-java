@@ -24,12 +24,15 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.middleware.AgentInput;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.Model;
+import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.AgentStateStore;
 import io.agentscope.core.state.InMemoryAgentStateStore;
 import io.agentscope.harness.agent.HarnessAgent;
@@ -40,6 +43,7 @@ import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
 import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
+import io.agentscope.harness.agent.middleware.TranscriptMiddleware;
 import io.agentscope.harness.agent.testing.HarnessQuiescence;
 import io.agentscope.harness.agent.transcript.ObjectStoreTranscriptStore;
 import io.agentscope.harness.agent.transcript.TranscriptRef;
@@ -49,6 +53,7 @@ import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -105,13 +110,48 @@ class SessionTranscriptStoreRoutingTest {
 
     /** The sessions route of {@code agent-a} as {@code RemoteFilesystemSpec} registers it. */
     private AbstractFilesystem compositeWithSessionsRoute(InMemoryStore store) {
+        return compositeWithSessionsRoute(store, "agent-a");
+    }
+
+    /** The sessions route of {@code agentId} as {@code RemoteFilesystemSpec} registers it. */
+    private AbstractFilesystem compositeWithSessionsRoute(InMemoryStore store, String agentId) {
         RemoteFilesystem sessionsRoute =
                 new RemoteFilesystem(
-                        store, List.of("agents", "agent-a", "users", "user-1", "sessions"));
+                        store, List.of("agents", agentId, "users", "user-1", "sessions"));
         LocalFilesystem defaultBackend =
                 new LocalFilesystem(workspace, false, 10, rc -> List.of("u1"));
         return new CompositeFilesystem(
-                defaultBackend, Map.of("agents/agent-a/sessions/", sessionsRoute));
+                defaultBackend, Map.of("agents/" + agentId + "/sessions/", sessionsRoute));
+    }
+
+    /** An agent that has said something, as the middleware sees it at the end of a call. */
+    private static Agent agentNamed(String name) {
+        Agent agent = mock(Agent.class);
+        when(agent.getName()).thenReturn(name);
+        when(agent.getAgentState())
+                .thenReturn(AgentState.builder().context(List.of(message("m1", "hello"))).build());
+        return agent;
+    }
+
+    /**
+     * Runs the middleware the way the agent's chain does. The transcript is written once this
+     * returns.
+     */
+    private static void runTranscript(
+            TranscriptMiddleware middleware, Agent agent, String sessionId) {
+        middleware
+                .onAgent(
+                        agent,
+                        RuntimeContext.builder().userId("user-1").sessionId(sessionId).build(),
+                        new AgentInput(List.of()),
+                        input -> Flux.empty())
+                .blockLast(Duration.ofSeconds(10));
+    }
+
+    /** Whether a transcript segment reached the sessions route of {@code agentId}. */
+    private boolean segmentsUnder(InMemoryStore store, String agentId) {
+        return store.search(List.of("agents", agentId), 50, 0).stream()
+                .anyMatch(SessionTranscriptStoreRoutingTest::isSegment);
     }
 
     private static void append(SessionTranscriptWriter writer, String agentId, String sessionId) {
@@ -189,6 +229,58 @@ class SessionTranscriptStoreRoutingTest {
         awaitMirror();
 
         assertEquals(List.of("tenant-x/agent-qa-display/session-1"), store.segmentPrefixes);
+    }
+
+    @Test
+    void aBlankRoutingId_fallsBackToTheCallersId() throws Exception {
+        InMemoryStore store = new InMemoryStore();
+        AbstractFilesystem composite = compositeWithSessionsRoute(store);
+        try (WorkspaceManager wm = new WorkspaceManager(workspace, composite)) {
+            ObjectStoreTranscriptStore transcriptStore = new ObjectStoreTranscriptStore(composite);
+            SessionTranscriptWriter writer =
+                    new SessionTranscriptWriter(wm, transcriptStore, "default", "  ");
+            append(writer, "agent-a", "session-1");
+        }
+
+        awaitMirror();
+
+        assertTrue(
+                segmentsUnder(store, "agent-a"),
+                "a blank routing id is no routing id: the segments must be keyed on the caller's");
+        assertFalse(workspaceHas("events"), "segments must not stay on the default backend");
+    }
+
+    @Test
+    void aMiddlewareWithoutARoutingId_keysTheSegmentsOnTheAgentsName() throws Exception {
+        InMemoryStore store = new InMemoryStore();
+        AbstractFilesystem composite = compositeWithSessionsRoute(store, "agent-qa-display");
+        try (WorkspaceManager wm = new WorkspaceManager(workspace, composite)) {
+            TranscriptMiddleware middleware =
+                    new TranscriptMiddleware(
+                            wm, new ObjectStoreTranscriptStore(composite), "default");
+            runTranscript(middleware, agentNamed("agent-qa-display"), "session-1");
+        }
+
+        awaitMirror();
+
+        assertTrue(
+                segmentsUnder(store, "agent-qa-display"),
+                "without a routing id the segments must be keyed on the agent's name");
+        assertFalse(workspaceHas("events"), "segments must not stay on the default backend");
+    }
+
+    @Test
+    void aMiddlewareWithoutATranscriptStore_writesTheLocalSessionLogOnly() throws Exception {
+        try (WorkspaceManager wm = new WorkspaceManager(workspace)) {
+            runTranscript(
+                    new TranscriptMiddleware(wm), agentNamed("agent-qa-display"), "session-1");
+        }
+
+        awaitMirror();
+
+        assertTrue(
+                workspaceHas("session-1.log.jsonl"),
+                "without a transcript store the local session log is all that is written");
     }
 
     @Test
