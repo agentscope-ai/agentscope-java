@@ -19,9 +19,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.journal.InMemoryThreadJournalStore;
+import io.agentscope.core.journal.JournalException;
 import io.agentscope.core.journal.JournalProjection;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.TextBlock;
@@ -33,6 +36,7 @@ import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.permission.PermissionContextState;
 import io.agentscope.core.permission.PermissionMode;
 import io.agentscope.core.state.AgentState;
+import io.agentscope.core.state.AgentStateStore;
 import io.agentscope.core.state.ConcurrentSessionModificationException;
 import io.agentscope.core.state.ConflictPolicy;
 import io.agentscope.core.state.InMemoryAgentStateStore;
@@ -189,8 +193,119 @@ class JournalMirrorCrossInstanceCasTest {
         assertTrue(a.getStateConflictCount() > 0);
     }
 
+    @Test
+    void detachedWorkingCopyReloadsMirrorVersionAfterAnotherInstanceWrites() {
+        var a = agent(new CaptureModel(), true);
+        var b = agent(new CaptureModel(), true);
+        call(a, 0);
+        call(b, 1);
+
+        AgentState working = a.getAgentState(context);
+        working.setSummary("edited-by-a");
+        a.saveAgentState(context);
+
+        assertEquals(0, a.getStateConflictCount());
+        assertEquals(List.of(0L, 1L, 2L), states.writes);
+        assertEquals("edited-by-a", a.inspectThreadState(context).state().getSummary());
+        assertEquals("edited-by-a", storedState(a).getSummary());
+
+        working.setSummary("saved-again");
+        a.saveAgentState(context);
+        assertEquals("saved-again", a.inspectThreadState(context).state().getSummary());
+        assertEquals("saved-again", storedState(a).getSummary());
+        call(a, 2);
+        assertEquals(0, a.getStateConflictCount());
+        assertPersistedHistory(a, true);
+    }
+
+    @Test
+    void detachedWorkingCopyReloadsAnAbsentMirrorVersion() {
+        var a = agent(new CaptureModel(), true);
+        call(a, 0);
+        states.delete(
+                context.getUserId(),
+                context.getSessionId(),
+                a.threadKey(context).stateEntry("agent_state"));
+
+        a.getAgentState(context).setSummary("after-deletion");
+        a.saveAgentState(context);
+
+        assertEquals(0, a.getStateConflictCount());
+        assertEquals("after-deletion", a.inspectThreadState(context).state().getSummary());
+        assertEquals("after-deletion", storedState(a).getSummary());
+    }
+
+    @Test
+    void detachedWorkingCopyStillRejectsAnInterveningJournalWrite() {
+        var a = agent(new CaptureModel(), true);
+        var b = agent(new CaptureModel(), true);
+        call(a, 0);
+        a.getAgentState(context).setSummary("stale-edit");
+        call(b, 1);
+        var latest = b.inspectThreadState(context);
+        long mirrorVersion = storedVersion(b);
+        String mirrorState = storedState(b).toJson();
+
+        assertThrows(JournalException.class, () -> a.saveAgentState(context));
+
+        var after = b.inspectThreadState(context);
+        assertEquals(latest.asOfSeq(), after.asOfSeq());
+        assertEquals(latest.state().toJson(), after.state().toJson());
+        assertEquals(mirrorVersion, storedVersion(b));
+        assertEquals(mirrorState, storedState(b).toJson());
+    }
+
+    @Test
+    void detachedWorkingCopyStillDetectsAnInterveningMirrorWrite() {
+        var a = agent(new CaptureModel(), true);
+        call(a, 0);
+        a.getAgentState(context).setSummary("working-copy-edit");
+        AgentState external = a.inspectThreadState(context).state();
+        external.setSummary("external-edit");
+        states.save(
+                context.getUserId(),
+                context.getSessionId(),
+                a.threadKey(context).stateEntry("agent_state"),
+                external);
+        long mirrorVersion = storedVersion(a);
+
+        assertThrows(ConcurrentSessionModificationException.class, () -> a.saveAgentState(context));
+
+        assertEquals(1, a.getStateConflictCount());
+        assertEquals(mirrorVersion, storedVersion(a));
+        assertEquals("external-edit", storedState(a).getSummary());
+    }
+
+    @Test
+    void hostedCallsAndAdministrativeUpdatesDoNotAccessTheStandaloneMirror() {
+        var mirror = mock(AgentStateStore.class);
+        var a =
+                ReActAgent.builder()
+                        .name("stable-agent")
+                        .model(new CaptureModel())
+                        .stateStore(mirror)
+                        .threadJournalStore(journals)
+                        .conflictPolicy(ConflictPolicy.FAIL)
+                        .build();
+        AgentExecutionHost host = (runtime, result, next) -> next.get();
+        var hosted = RuntimeContext.builder(context).put(AgentExecutionHost.class, host).build();
+        assertNotNull(a.call(List.of(new UserMessage("hosted-call")), hosted).block(WAIT));
+
+        a.getAgentState(hosted).setSummary("working-copy-edit");
+        a.saveAgentState(hosted);
+        a.updateAgentState(hosted, "admin-edit", state -> state.setSummary("admin-edit"));
+
+        assertEquals("admin-edit", a.inspectThreadState(hosted).state().getSummary());
+        verifyNoInteractions(mirror);
+    }
+
     private ReActAgent agent(Model model, boolean withJournal) {
-        var builder = ReActAgent.builder().name("stable-agent").model(model).stateStore(states);
+        var builder =
+                ReActAgent.builder()
+                        .name("stable-agent")
+                        .model(model)
+                        .stateStore(states)
+                        .conflictPolicy(ConflictPolicy.FAIL);
         if (withJournal) builder.threadJournalStore(journals);
         return builder.build();
     }
@@ -206,6 +321,15 @@ class JournalMirrorCrossInstanceCasTest {
                         agent.threadKey(context).stateEntry("agent_state"),
                         AgentState.class)
                 .version();
+    }
+
+    private AgentState storedState(ReActAgent agent) {
+        return states.get(
+                        context.getUserId(),
+                        context.getSessionId(),
+                        agent.threadKey(context).stateEntry("agent_state"),
+                        AgentState.class)
+                .orElseThrow();
     }
 
     private void assertPersistedHistory(ReActAgent agent, boolean withJournal) {

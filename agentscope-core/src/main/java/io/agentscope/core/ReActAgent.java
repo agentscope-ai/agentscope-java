@@ -6252,7 +6252,15 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
     private AgentState nativeWorkingCopy(RuntimeContext ctx) {
         ThreadStateAccess.Snapshot snapshot = inspectThreadState(ctx);
-        nativeStateCopies.put(slotKey(ctx), snapshot);
+        ThreadKey key = threadKey(ctx);
+        String slot = key.storagePath();
+        if (usesStandaloneMainStateStore(ctx, key)) {
+            slotVersions.put(
+                    slot,
+                    loadStoredAgentState(stateStore, key, ctx.getUserId(), key.sessionId())
+                            .version());
+        }
+        nativeStateCopies.put(slot, snapshot);
         return snapshot.state();
     }
 
