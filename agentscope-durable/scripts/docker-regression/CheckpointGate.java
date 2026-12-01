@@ -24,6 +24,10 @@ final class CheckpointGate {
     private static final String PHASE = System.getenv("CHECKPOINT_GATE");
     private static final ThreadLocal<String> pending = new ThreadLocal<>();
 
+    static void begin() {
+        pending.remove();
+    }
+
     static void written(String part, JsonNode value) {
         if (PHASE == null || value == null) return;
         if ("failed-ack".equals(PHASE)
@@ -42,7 +46,7 @@ final class CheckpointGate {
 
     static void flushed() {
         String phase = pending.get();
-        if (phase != null) stopAt(phase);
+        if ("snapshot".equals(phase) || "cursor".equals(phase)) stopAt(phase);
     }
 
     static void committed() {

@@ -177,6 +177,13 @@ def compile_probes(folder):
     )
     jdbc_store = instrument(
         jdbc_store,
+        "                var transaction = new Scopes(connection, writable, timing);",
+        "                CheckpointGate.begin();\n"
+        "                var transaction = new Scopes(connection, writable, timing);",
+        folder,
+    )
+    jdbc_store = instrument(
+        jdbc_store,
         "                if (timing == null) connection.commit();",
         "                CheckpointGate.flushed();\n                if (timing == null) connection.commit();",
         folder,
@@ -597,7 +604,8 @@ def exercise(folder):
                 + turn
                 + "' and payload::jsonb->>'type'='turn.failed'"
             )
-            assert failed == "1" and counts(turn) == "1|0|0"
+            actual = counts(turn)
+            assert (failed, actual) == ("1", "1|0|0"), (turn, failed, actual)
             done(submit("after-failure"))
         else:
             done(turn)
