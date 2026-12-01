@@ -34,6 +34,9 @@ import io.agentscope.harness.agent.subagent.task.TaskStatus;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -118,6 +121,38 @@ class WorkspaceProtocolTaskRepositoryTest {
                         .workspaceManager()
                         .getWorkspace()
                         .normalize());
+    }
+
+    /**
+     * The workspace repository is the single-instance default, so its enumeration is what makes an
+     * operator sweep possible without a shared store. Ordering is by last update, newest first.
+     */
+    @Test
+    void listsRecordsNewestFirstAndFiltersByStatus() {
+        TaskRecord older = record("t-old", TaskStatus.COMPLETED);
+        older.setLastUpdatedAt(Instant.parse("2026-01-01T00:00:00Z"));
+        taskRepository.save(older);
+        TaskRecord newer = record("t-new", TaskStatus.FAILED);
+        newer.setLastUpdatedAt(Instant.parse("2026-01-02T00:00:00Z"));
+        taskRepository.save(newer);
+
+        List<TaskRecord> all = taskRepository.list(Set.of(), 10, 0);
+        assertEquals(2, all.size());
+        assertEquals("t-new", all.get(0).getTaskId(), "newest update first");
+
+        List<TaskRecord> failedOnly = taskRepository.list(Set.of(TaskStatus.FAILED), 10, 0);
+        assertEquals(1, failedOnly.size());
+        assertEquals("t-new", failedOnly.get(0).getTaskId());
+
+        List<TaskRecord> secondPage = taskRepository.list(Set.of(), 1, 1);
+        assertEquals(1, secondPage.size());
+        assertEquals("t-old", secondPage.get(0).getTaskId());
+    }
+
+    private static TaskRecord record(String taskId, TaskStatus status) {
+        TaskRecord record = new TaskRecord(taskId, "worker", "parent", "parent-session", "conv-1");
+        record.setStatus(status);
+        return record;
     }
 
     private static void awaitStatus(AgentProtocolTaskStore store, String taskId, String status)

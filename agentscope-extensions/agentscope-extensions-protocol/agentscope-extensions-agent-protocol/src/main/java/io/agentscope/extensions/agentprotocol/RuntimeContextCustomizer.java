@@ -46,6 +46,12 @@ import org.slf4j.LoggerFactory;
  * <p>Customizers run after the namespaced injection and in bean order, so a later one overrides an
  * earlier one. They are trusted: unlike {@link #flatten(String...)}, a hand-written customizer may
  * write any key, including framework-reserved ones.
+ *
+ * <p>The one exception is the session identity. {@code sessionId} is decided at submission time and
+ * is used there to register session ownership and to take the round lease; a value written by a
+ * customizer is overwritten once all customizers finish. To run in a named session, pass it in
+ * {@code context.session_id} with the submission — a customizer cannot move a run, because the lock
+ * would still point at the session the caller declared.
  */
 @FunctionalInterface
 public interface RuntimeContextCustomizer {

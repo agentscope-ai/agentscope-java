@@ -24,8 +24,10 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Persistent metadata for a background subagent task, stored as JSON in the workspace under
- * {@code agents/<parentAgentId>/tasks/<parentSessionId>.json}.
+ * Persistent metadata for a background subagent task. The repository that stores a record decides
+ * its partition: the workspace repository derives it from {@code parentAgentId} / {@code
+ * parentSessionId} ({@code agents/<parentAgentId>/tasks/<parentSessionId>.json}), while other
+ * repositories may use a fixed bucket and only carry these fields for reporting.
  *
  * <p>This is the authoritative truth source for task state. In-memory {@link BackgroundTask}
  * handles are a local performance overlay; {@code TaskRecord} survives across JVM restarts and
@@ -71,6 +73,16 @@ public class TaskRecord {
      * Status remains {@link TaskStatus#RUNNING} so barriers keep waiting.
      */
     private boolean awaitingConfirm;
+
+    /**
+     * When this pause started, or {@code null} when the task is not paused.
+     *
+     * <p>A pause deadline has to be measured from the pause, not from the last write: any writer
+     * that refreshes the record (an operator script, a late transition) would otherwise push the
+     * deadline out and extend a pause nobody is answering. Records written before this field
+     * existed have no value, so a reader falls back to {@link #lastUpdatedAt}.
+     */
+    private Instant pausedAt;
 
     private List<RemotePendingConfirm> pendingConfirms;
 
@@ -247,6 +259,14 @@ public class TaskRecord {
     /** Whether this task is executed via the HTTP task protocol. */
     public boolean isAgentProtocolTransport() {
         return transportType != null && "agent-protocol".equalsIgnoreCase(transportType);
+    }
+
+    public Instant getPausedAt() {
+        return pausedAt;
+    }
+
+    public void setPausedAt(Instant pausedAt) {
+        this.pausedAt = pausedAt;
     }
 
     public boolean isAwaitingConfirm() {
