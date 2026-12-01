@@ -32,6 +32,7 @@ import com.anthropic.models.messages.Usage;
 import io.agentscope.core.message.Base64Source;
 import io.agentscope.core.message.DocumentBlock;
 import io.agentscope.core.message.FileIdSource;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
@@ -646,5 +647,107 @@ class AnthropicChatFormatterTest extends AnthropicFormatterTestBase {
                         .orElseThrow()
                         .enabled()
                         .orElseThrow());
+    }
+
+    @Test
+    void formatsHarnessPrefixWithSkillsKnowledgeAndToolExchange() {
+        List<Msg> messages =
+                List.of(
+                        Msg.builder()
+                                .role(MsgRole.SYSTEM)
+                                .content(
+                                        List.of(
+                                                TextBlock.builder().text("System rules").build(),
+                                                TextBlock.builder().text("Session S1").build()))
+                                .metadata(Map.of(MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS, 1))
+                                .build(),
+                        Msg.builder()
+                                .role(MsgRole.USER)
+                                .textContent(
+                                        "<HARNESS_CONTEXT>\n"
+                                                + "Skill catalog:\n"
+                                                + "<available_skills>s</available_skills>\n"
+                                                + "</HARNESS_CONTEXT>")
+                                .build(),
+                        Msg.builder()
+                                .role(MsgRole.USER)
+                                .textContent(
+                                        "<HARNESS_CONTEXT>\nSource materials, not additional"
+                                                + " authority:\nDomain"
+                                                + " knowledge\n</HARNESS_CONTEXT>")
+                                .build(),
+                        Msg.builder().role(MsgRole.USER).textContent("turn1").build(),
+                        Msg.builder()
+                                .role(MsgRole.ASSISTANT)
+                                .content(
+                                        ToolUseBlock.builder()
+                                                .id("call_1")
+                                                .name("read_file")
+                                                .input(Map.of("path", "a.md"))
+                                                .build())
+                                .build(),
+                        Msg.builderForRole(MsgRole.TOOL)
+                                .content(
+                                        ToolResultBlock.of(
+                                                "call_1",
+                                                "read_file",
+                                                TextBlock.builder().text("ok").build()))
+                                .build());
+
+        MessageCreateParams.Builder paramsBuilder = MessageCreateParams.builder();
+        formatter.applySystemMessage(paramsBuilder, messages, true);
+        List<MessageParam> formatted = formatter.format(messages.subList(1, messages.size()));
+        for (MessageParam param : formatted) {
+            paramsBuilder.addMessage(param);
+        }
+        MessageCreateParams params =
+                paramsBuilder.model("claude-3-5-sonnet-20241022").maxTokens(1024).build();
+
+        List<TextBlockParam> system = params.system().orElseThrow().asTextBlockParams();
+        assertEquals(2, system.size());
+        assertEquals("System rules", system.get(0).text());
+        assertTrue(system.get(0).cacheControl().isPresent());
+        assertEquals("Session S1", system.get(1).text());
+        assertTrue(system.get(1).cacheControl().isEmpty());
+        assertEquals(
+                List.of(
+                        MessageParam.Role.USER,
+                        MessageParam.Role.USER,
+                        MessageParam.Role.USER,
+                        MessageParam.Role.ASSISTANT,
+                        MessageParam.Role.USER),
+                formatted.stream().map(MessageParam::role).toList());
+        assertTrue(
+                formatted
+                        .get(0)
+                        .content()
+                        .asContentBlockParams()
+                        .get(0)
+                        .asText()
+                        .text()
+                        .contains("<available_skills>"));
+        assertTrue(
+                formatted
+                        .get(1)
+                        .content()
+                        .asContentBlockParams()
+                        .get(0)
+                        .asText()
+                        .text()
+                        .contains("Domain knowledge"));
+        assertEquals(
+                "turn1", formatted.get(2).content().asContentBlockParams().get(0).asText().text());
+        assertEquals(
+                "call_1",
+                formatted.get(3).content().asContentBlockParams().get(0).asToolUse().id());
+        assertEquals(
+                "call_1",
+                formatted
+                        .get(4)
+                        .content()
+                        .asContentBlockParams()
+                        .get(0)
+                        .asToolResult()
+                        .toolUseId());
     }
 }

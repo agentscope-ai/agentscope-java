@@ -106,4 +106,4 @@ Core 也会分类工具查找、可用性和参数校验失败，scope 使用工
 
 ## 模型输入的统一构建
 
-Harness 在最终模型调用前统一组织 System 指令、技能目录、对话、临时状态和参考材料。动态业务信息通过 `contextSource` 接入。配置、默认行为和限制见[上下文管理](/dev/zh/docs/harness/context)。
+Harness 在最终模型调用前统一组织 System 指令、技能目录、工作区知识、对话、临时状态和其他参考材料。动态业务信息通过 `contextSource` 接入。配置、默认行为和限制见[上下文管理](/dev/zh/docs/harness/context)。

@@ -24,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.atLeast;
@@ -38,12 +39,14 @@ import io.agentscope.core.agent.AgentRun;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.journal.InvocationRecorder;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.middleware.MiddlewareBase;
+import io.agentscope.core.middleware.ReasoningInput;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.ExecutionConfig;
 import io.agentscope.core.model.GenerateOptions;
@@ -60,16 +63,19 @@ import io.agentscope.core.state.AgentStateStore;
 import io.agentscope.core.state.ConflictPolicy;
 import io.agentscope.core.state.InMemoryAgentStateStore;
 import io.agentscope.core.tool.AgentTool;
+import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.tool.ToolkitConfig;
 import io.agentscope.harness.agent.artifact.ArtifactDeliveryResult;
 import io.agentscope.harness.agent.context.ContextBlock;
+import io.agentscope.harness.agent.context.ContextItem;
 import io.agentscope.harness.agent.context.ContextPolicy;
 import io.agentscope.harness.agent.context.ContextSelectionPolicy;
 import io.agentscope.harness.agent.context.ContextSource;
 import io.agentscope.harness.agent.context.ContextSources;
 import io.agentscope.harness.agent.context.HarnessContextBuilder;
 import io.agentscope.harness.agent.context.TaskContextOptions;
+import io.agentscope.harness.agent.context.WorkspaceContextMaterials;
 import io.agentscope.harness.agent.example.support.InMemorySandboxClient;
 import io.agentscope.harness.agent.example.support.InMemorySandboxFilesystemSpec;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
@@ -109,6 +115,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -741,6 +748,394 @@ class HarnessAgentTest {
                 List.of(MsgRole.SYSTEM, MsgRole.USER, MsgRole.ASSISTANT, MsgRole.USER),
                 continuation.stream().map(Msg::getRole).toList());
         assertTrue(continuation.get(3).getTextContent().contains("<available_skills>"));
+    }
+
+    @Test
+    void workspaceKnowledgePrecedesGrowingConversationAndChangingRuntimeState() throws IOException {
+        writeWorkspaceSkill("Catalog entry");
+        Path knowledgeDir = workspace.resolve(WorkspaceConstants.KNOWLEDGE_DIR);
+        Files.createDirectories(knowledgeDir.resolve("a"));
+        Files.writeString(knowledgeDir.resolve(WorkspaceConstants.KNOWLEDGE_MD), "Domain spec v1");
+        Files.writeString(knowledgeDir.resolve("z-guide.md"), "Z guide body");
+        Files.writeString(knowledgeDir.resolve("a/api.md"), "API body");
+        Files.writeString(
+                workspace.resolve(WorkspaceConstants.MEMORY_MD), "Remembered user preference");
+
+        List<List<Msg>> inputs = new CopyOnWriteArrayList<>();
+        AtomicInteger step = new AtomicInteger();
+        Model scriptedModel =
+                new Model() {
+                    @Override
+                    public String getModelName() {
+                        return "scripted-knowledge-model";
+                    }
+
+                    @Override
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        inputs.add(List.copyOf(messages));
+                        int n = step.getAndIncrement();
+                        if (n == 0 || n == 1) {
+                            String callId = "tc-" + (n + 1);
+                            return Flux.just(
+                                    new ChatResponse(
+                                            "scripted-" + n,
+                                            List.of(
+                                                    ToolUseBlock.builder()
+                                                            .id(callId)
+                                                            .name("probe")
+                                                            .input(Map.of())
+                                                            .build()),
+                                            null,
+                                            Map.of(),
+                                            "tool_use"));
+                        }
+                        return Flux.just(
+                                new ChatResponse(
+                                        "scripted-" + n,
+                                        List.of(
+                                                TextBlock.builder()
+                                                        .text(n == 2 ? "turn1-done" : "turn2-done")
+                                                        .build()),
+                                        null,
+                                        Map.of(),
+                                        "stop"));
+                    }
+                };
+        AgentTool probeTool =
+                new AgentTool() {
+                    @Override
+                    public String getName() {
+                        return "probe";
+                    }
+
+                    @Override
+                    public String getDescription() {
+                        return "Probe tool";
+                    }
+
+                    @Override
+                    public Map<String, Object> getParameters() {
+                        return Map.of("type", "object", "properties", Map.of());
+                    }
+
+                    @Override
+                    public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
+                        return Mono.just(
+                                ToolResultBlock.of(
+                                        param.getToolUseBlock().getId(),
+                                        "probe",
+                                        TextBlock.builder().text("probe-ok").build()));
+                    }
+                };
+        Toolkit toolkit = new Toolkit();
+        toolkit.registerAgentTool(probeTool);
+
+        AtomicInteger buildNumber = new AtomicInteger();
+        ContextSource buildStatus =
+                request ->
+                        Mono.just(
+                                List.of(
+                                        ContextBlock.runtime(
+                                                "status",
+                                                "Build " + buildNumber.incrementAndGet())));
+        InMemoryAgentStateStore stateStore = new InMemoryAgentStateStore();
+        RuntimeContext context = RuntimeContext.builder().sessionId("knowledge-prefix").build();
+        Msg firstTurn = userText("first turn");
+        Msg secondTurn = userText("second turn");
+
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("knowledge-prefix-test")
+                        .sysPrompt("Help with the domain.")
+                        .model(scriptedModel)
+                        .toolkit(toolkit)
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .journalEnabled(false)
+                        .stateStore(stateStore)
+                        .enableLongTermMemory()
+                        .disableMemoryHooks()
+                        .enableTaskList()
+                        .disableSubagents()
+                        .disableCompaction()
+                        .contextSource("build", buildStatus)
+                        .build()) {
+            agent.call(firstTurn, context).block(Duration.ofSeconds(20));
+
+            Files.writeString(
+                    knowledgeDir.resolve(WorkspaceConstants.KNOWLEDGE_MD), "Domain spec v2");
+            Files.writeString(knowledgeDir.resolve("b-extra.md"), "Extra body");
+            agent.call(secondTurn, context).block(Duration.ofSeconds(20));
+        }
+
+        assertEquals(4, inputs.size());
+        List<Msg> req0 = inputs.get(0);
+        List<Msg> req1 = inputs.get(1);
+        List<Msg> req2 = inputs.get(2);
+        List<Msg> req3 = inputs.get(3);
+
+        String stablePrefix = ((TextBlock) req0.get(0).getContent().get(0)).getText();
+        assertTrue(stablePrefix.contains("Help with the domain."));
+        assertFalse(stablePrefix.contains("harness:session-state"));
+        assertFalse(stablePrefix.contains("Domain spec"));
+        for (List<Msg> req : inputs) {
+            assertEquals(MsgRole.SYSTEM, req.get(0).getRole());
+            assertFalse(req.get(0).getTextContent().contains("Domain spec"));
+            assertEquals(
+                    1,
+                    req.get(0).getMetadata().get(MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS));
+            assertEquals(2, req.get(0).getContent().size());
+            assertEquals(stablePrefix, ((TextBlock) req.get(0).getContent().get(0)).getText());
+            assertTrue(
+                    ((TextBlock) req.get(0).getContent().get(1))
+                            .getText()
+                            .contains("harness:session-state"));
+        }
+
+        for (List<Msg> req : List.of(req0, req1, req2)) {
+            assertTrue(req.get(1).getTextContent().contains("<available_skills>"));
+            assertEquals(MsgRole.USER, req.get(2).getRole());
+            assertEquals(
+                    "workspace_knowledge",
+                    req.get(2).getMetadata().get(Msg.METADATA_REMINDER_KIND));
+            assertTrue(req.get(2).getTextContent().contains("Domain spec v1"));
+            assertFalse(req.get(2).getTextContent().contains("Remembered user preference"));
+            assertFalse(req.get(2).getTextContent().contains("Build "));
+            assertEquals(firstTurn.getId(), req.get(3).getId());
+        }
+
+        // Prefix through workspace_knowledge is byte-identical across multi-step tool calls.
+        for (int i = 0; i < 3; i++) {
+            assertEquals(req0.get(i).getTextContent(), req1.get(i).getTextContent());
+            assertEquals(req0.get(i).getTextContent(), req2.get(i).getTextContent());
+        }
+
+        String apiPath = Path.of("knowledge", "a", "api.md").toString();
+        String zGuidePath = Path.of("knowledge", "z-guide.md").toString();
+        String req0Knowledge = req0.get(2).getTextContent();
+        assertTrue(req0Knowledge.indexOf(apiPath) >= 0);
+        assertTrue(req0Knowledge.indexOf(zGuidePath) > req0Knowledge.indexOf(apiPath));
+
+        // Verify tool_use / tool_result adjacency with no reference message interleaved.
+        assertEquals(MsgRole.ASSISTANT, req2.get(4).getRole());
+        assertEquals(MsgRole.TOOL, req2.get(5).getRole());
+        assertEquals(MsgRole.ASSISTANT, req2.get(6).getRole());
+        assertEquals(MsgRole.TOOL, req2.get(7).getRole());
+        assertTrue(req2.get(8).getTextContent().contains("Build 3"));
+        assertTrue(req2.get(0).getTextContent().contains("harness:session-state"));
+        assertFalse(req2.get(8).getTextContent().contains("harness:session-state"));
+        assertEquals(
+                "workspace_materials", req2.get(9).getMetadata().get(Msg.METADATA_REMINDER_KIND));
+        assertTrue(req2.get(9).getTextContent().contains("Remembered user preference"));
+
+        // Next call immediately reflects updated knowledge without altering persisted history.
+        assertEquals(req0.get(0).getTextContent(), req3.get(0).getTextContent());
+        assertEquals(req0.get(1).getTextContent(), req3.get(1).getTextContent());
+        String req3Knowledge = req3.get(2).getTextContent();
+        assertTrue(req3Knowledge.contains("Domain spec v2"));
+        String bExtraPath = Path.of("knowledge", "b-extra.md").toString();
+        assertTrue(req3Knowledge.indexOf(apiPath) >= 0);
+        assertTrue(req3Knowledge.indexOf(bExtraPath) > req3Knowledge.indexOf(apiPath));
+        assertTrue(req3Knowledge.indexOf(zGuidePath) > req3Knowledge.indexOf(bExtraPath));
+
+        // Conversation slice [3..8] in req2 matches [3..8] in req3 before secondTurn at index 9.
+        assertEquals(
+                req2.subList(3, 8).stream().map(Msg::getId).toList(),
+                req3.subList(3, 8).stream().map(Msg::getId).toList());
+        assertEquals(MsgRole.ASSISTANT, req3.get(8).getRole());
+        assertEquals(secondTurn.getId(), req3.get(9).getId());
+        assertTrue(req3.get(10).getTextContent().contains("Build 4"));
+        assertTrue(req3.get(11).getTextContent().contains("Remembered user preference"));
+
+        AgentState persisted =
+                stateStore
+                        .get(null, "knowledge-prefix", "agent_state", AgentState.class)
+                        .orElseThrow();
+        assertNotNull(persisted);
+        assertFalse(
+                persisted.getContext().stream()
+                        .anyMatch(
+                                m ->
+                                        Boolean.TRUE.equals(
+                                                m.getMetadata().get(Msg.METADATA_SYNTHETIC))));
+    }
+
+    @Test
+    void workspaceKnowledgeIsIsolatedAcrossUsersAndRefreshesOnSessionResume() {
+        InMemoryStore store = new InMemoryStore();
+        RecordingModel model = new RecordingModel();
+        AgentStateStore stateStore =
+                mock(AgentStateStore.class, delegatesTo(new InMemoryAgentStateStore()));
+        HarnessAgent.Builder builder =
+                HarnessAgent.builder()
+                        .name("tenant-knowledge")
+                        .sysPrompt("Help with tenant docs.")
+                        .model(model)
+                        .workspace(workspace)
+                        .filesystem(
+                                new RemoteFilesystemSpec(store).isolationScope(IsolationScope.USER))
+                        .journalEnabled(false)
+                        .stateStore(stateStore)
+                        .disableMemoryHooks()
+                        .disableSubagents()
+                        .disableCompaction();
+
+        RuntimeContext aliceCtx =
+                RuntimeContext.builder().userId("alice").sessionId("s-alice").build();
+        RuntimeContext bobCtx = RuntimeContext.builder().userId("bob").sessionId("s-bob").build();
+
+        try (HarnessAgent writer = builder.build()) {
+            writer.getWorkspaceManager()
+                    .writeUtf8WorkspaceRelative(
+                            aliceCtx, "knowledge/KNOWLEDGE.md", "ALICE_KNOWLEDGE_V1");
+            writer.getWorkspaceManager()
+                    .writeUtf8WorkspaceRelative(aliceCtx, "knowledge/alice-doc.md", "alice detail");
+            writer.getWorkspaceManager()
+                    .writeUtf8WorkspaceRelative(
+                            bobCtx, "knowledge/KNOWLEDGE.md", "BOB_KNOWLEDGE_V1");
+            writer.getWorkspaceManager()
+                    .writeUtf8WorkspaceRelative(bobCtx, "knowledge/bob-doc.md", "bob detail");
+        }
+
+        Msg aliceTurn1 = userText("alice turn 1");
+        Msg bobTurn1 = userText("bob turn 1");
+        try (HarnessAgent agent = builder.build()) {
+            agent.call(aliceTurn1, aliceCtx).block(Duration.ofSeconds(20));
+            agent.call(bobTurn1, bobCtx).block(Duration.ofSeconds(20));
+            agent.getWorkspaceManager()
+                    .writeUtf8WorkspaceRelative(
+                            aliceCtx, "knowledge/KNOWLEDGE.md", "ALICE_KNOWLEDGE_V2");
+        }
+
+        Msg aliceTurn2 = userText("alice turn 2");
+        try (HarnessAgent resumed = builder.build()) {
+            resumed.call(aliceTurn2, aliceCtx).block(Duration.ofSeconds(20));
+        }
+
+        assertEquals(3, model.inputs().size());
+        List<Msg> aliceReq1 = model.inputs().get(0);
+        List<Msg> bobReq1 = model.inputs().get(1);
+        List<Msg> aliceReq2 = model.inputs().get(2);
+
+        String aliceK1 = aliceReq1.get(1).getTextContent();
+        assertTrue(aliceK1.contains("ALICE_KNOWLEDGE_V1"));
+        assertTrue(aliceK1.contains("alice-doc.md"));
+        assertFalse(aliceK1.contains("BOB_KNOWLEDGE"));
+        assertFalse(aliceK1.contains("bob-doc.md"));
+        assertEquals(aliceTurn1.getId(), aliceReq1.get(2).getId());
+
+        String bobK1 = bobReq1.get(1).getTextContent();
+        assertTrue(bobK1.contains("BOB_KNOWLEDGE_V1"));
+        assertTrue(bobK1.contains("bob-doc.md"));
+        assertFalse(bobK1.contains("ALICE_KNOWLEDGE"));
+        assertFalse(bobK1.contains("alice-doc.md"));
+        assertEquals(bobTurn1.getId(), bobReq1.get(2).getId());
+
+        String aliceK2 = aliceReq2.get(1).getTextContent();
+        assertTrue(aliceK2.contains("ALICE_KNOWLEDGE_V2"));
+        assertFalse(aliceK2.contains("ALICE_KNOWLEDGE_V1"));
+        assertFalse(aliceK2.contains("BOB_KNOWLEDGE"));
+        assertEquals(aliceTurn1.getId(), aliceReq2.get(2).getId());
+        assertEquals(MsgRole.ASSISTANT, aliceReq2.get(3).getRole());
+        assertEquals(aliceTurn2.getId(), aliceReq2.get(4).getId());
+    }
+
+    @Test
+    void emptyContinuationKeepsKnowledgeAtEndAfterAssistantHistory() throws IOException {
+        MiddlewareBase injectKnowledge =
+                new MiddlewareBase() {
+                    @Override
+                    public Set<ExtensionPoint> activePoints() {
+                        return EnumSet.of(ExtensionPoint.ON_REASONING);
+                    }
+
+                    @Override
+                    public Flux<AgentEvent> onReasoning(
+                            Agent agent,
+                            RuntimeContext ctx,
+                            ReasoningInput input,
+                            Function<ReasoningInput, Flux<AgentEvent>> next) {
+                        WorkspaceContextMaterials.register(
+                                ctx,
+                                List.of(
+                                        new ContextItem(
+                                                "knowledge",
+                                                HarnessContextBuilder.KNOWLEDGE_SOURCE_ID,
+                                                "Domain spec")));
+                        return next.apply(input);
+                    }
+                };
+
+        RecordingModel knowledgeOnlyModel = new RecordingModel();
+        RuntimeContext kOnlyCtx =
+                RuntimeContext.builder().sessionId("knowledge-only-continuation").build();
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("knowledge-continuation")
+                        .sysPrompt("Help with domain.")
+                        .model(knowledgeOnlyModel)
+                        .workspace(workspace)
+                        .journalEnabled(false)
+                        .stateStore(new InMemoryAgentStateStore())
+                        .disableMemoryHooks()
+                        .disableSubagents()
+                        .disableWorkspaceContext()
+                        .middleware(injectKnowledge)
+                        .build()) {
+            agent.call(userText("start"), kOnlyCtx).block(Duration.ofSeconds(20));
+            agent.call(List.of(), kOnlyCtx).block(Duration.ofSeconds(20));
+        }
+
+        assertEquals(2, knowledgeOnlyModel.inputs().size());
+        List<Msg> kOnlyContinuation = knowledgeOnlyModel.inputs().get(1);
+        assertEquals(
+                List.of(MsgRole.SYSTEM, MsgRole.USER, MsgRole.ASSISTANT, MsgRole.USER),
+                kOnlyContinuation.stream().map(Msg::getRole).toList());
+        assertEquals(
+                "workspace_knowledge",
+                kOnlyContinuation.get(3).getMetadata().get(Msg.METADATA_REMINDER_KIND));
+        assertTrue(kOnlyContinuation.get(3).getTextContent().contains("Domain spec"));
+
+        writeWorkspaceSkill("Catalog entry");
+        RecordingModel bothModel = new RecordingModel();
+        RuntimeContext bothCtx =
+                RuntimeContext.builder().sessionId("skill-knowledge-continuation").build();
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("skill-knowledge-continuation")
+                        .sysPrompt("Help with domain.")
+                        .model(bothModel)
+                        .workspace(workspace)
+                        .journalEnabled(false)
+                        .stateStore(new InMemoryAgentStateStore())
+                        .disableMemoryHooks()
+                        .disableSubagents()
+                        .disableWorkspaceContext()
+                        .middleware(injectKnowledge)
+                        .build()) {
+            agent.call(userText("start"), bothCtx).block(Duration.ofSeconds(20));
+            agent.call(List.of(), bothCtx).block(Duration.ofSeconds(20));
+        }
+
+        assertEquals(2, bothModel.inputs().size());
+        List<Msg> bothContinuation = bothModel.inputs().get(1);
+        assertEquals(
+                List.of(
+                        MsgRole.SYSTEM,
+                        MsgRole.USER,
+                        MsgRole.USER,
+                        MsgRole.ASSISTANT,
+                        MsgRole.USER),
+                bothContinuation.stream().map(Msg::getRole).toList());
+        assertEquals(
+                "skill_catalog",
+                bothContinuation.get(1).getMetadata().get(Msg.METADATA_REMINDER_KIND));
+        assertTrue(bothContinuation.get(1).getTextContent().contains("<available_skills>"));
+        assertEquals(
+                "workspace_knowledge",
+                bothContinuation.get(4).getMetadata().get(Msg.METADATA_REMINDER_KIND));
+        assertTrue(bothContinuation.get(4).getTextContent().contains("Domain spec"));
     }
 
     private void writeWorkspaceSkill(String description) throws IOException {
