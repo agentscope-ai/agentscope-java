@@ -16,6 +16,7 @@
 package io.agentscope.extensions.model.openaiofficial;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -47,6 +48,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Public Agent -> public provider -> real SDK -> local HTTP, without private mapper calls. */
 class ResponsesOrderedReplayTest {
@@ -167,6 +169,74 @@ class ResponsesOrderedReplayTest {
                         "outgoing HTTP history must preserve every encrypted item");
             } finally {
                 agent.close();
+            }
+        }
+    }
+
+    @ParameterizedTest(name = "stream={0}")
+    @ValueSource(booleans = {false, true})
+    void unsupportedOutputSkipsWholeSnapshotAndFallsBackToSingleReasoningItem(boolean streaming)
+            throws Exception {
+        try (var server = new MockWebServer()) {
+            server.start();
+            var first = new ArrayList<>(output(2));
+            first.add(
+                    2,
+                    Map.of(
+                            "type", "future_output",
+                            "id", "unsupported_first",
+                            "status", "completed"));
+            server.enqueue(reply(streaming, first, "resp_first"));
+            server.enqueue(
+                    reply(
+                            streaming,
+                            List.of(message("msg_second", "second answer")),
+                            "resp_second"));
+            var ctx =
+                    RuntimeContext.builder()
+                            .userId("fallback-user")
+                            .sessionId("fallback-session")
+                            .build();
+            try (var agent = agent(model(server, streaming))) {
+                Msg result =
+                        agent.call(List.of(user("first question")), ctx)
+                                .block(Duration.ofSeconds(15));
+                assertNotNull(result);
+                assertEquals("first answer", result.getTextContent());
+                assertFalse(
+                        result.getMetadata()
+                                .containsKey(OpenAIOfficialConstants.MD_RESPONSE_REPLAY),
+                        "One unsupported output item must prevent capture of the entire snapshot");
+                assertNotNull(server.takeRequest(5, TimeUnit.SECONDS));
+
+                Msg followup =
+                        agent.call(List.of(user("continue")), ctx).block(Duration.ofSeconds(15));
+                assertNotNull(followup);
+                assertEquals("second answer", followup.getTextContent());
+                var nextRequest = server.takeRequest(5, TimeUnit.SECONDS);
+                assertNotNull(nextRequest);
+                @SuppressWarnings("unchecked")
+                var input =
+                        (List<Map<String, Object>>)
+                                object(nextRequest.getBody().readUtf8()).get("input");
+                assertEquals(
+                        List.of("opaque_first"),
+                        input.stream()
+                                .filter(item -> "reasoning".equals(item.get("type")))
+                                .map(item -> item.get("encrypted_content"))
+                                .toList(),
+                        "Legacy fallback replays only the first encrypted reasoning item");
+                assertFalse(
+                        input.stream().anyMatch(item -> "future_output".equals(item.get("type"))));
+                assertTrue(
+                        input.stream()
+                                .anyMatch(item -> "first answer".equals(item.get("content"))));
+                assertEquals(
+                        1,
+                        input.stream()
+                                .filter(item -> "web_search_call".equals(item.get("type")))
+                                .count());
+                assertEquals(2, server.getRequestCount());
             }
         }
     }
