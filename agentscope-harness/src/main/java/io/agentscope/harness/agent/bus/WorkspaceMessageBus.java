@@ -106,7 +106,7 @@ public class WorkspaceMessageBus implements MessageBus {
             boolean wake) {
         return Mono.<Void>fromRunnable(
                         () -> {
-                            String dir = completionDir(sessionId);
+                            String dir = completionDir(userId, sessionId);
                             String path = dir + "/" + digest(executionId);
                             if (fs.exists(RC, path + ".ack")) return;
                             ensureDir(dir);
@@ -134,8 +134,10 @@ public class WorkspaceMessageBus implements MessageBus {
     }
 
     @Override
-    public Mono<List<BackgroundCompletion>> backgroundCompletions(String sessionId, int max) {
-        return Mono.fromCallable(() -> readCompletions(completionDir(sessionId), false, max));
+    public Mono<List<BackgroundCompletion>> backgroundCompletions(
+            String userId, String sessionId, int max) {
+        return Mono.fromCallable(
+                () -> readCompletions(completionDir(userId, sessionId), false, max));
     }
 
     @Override
@@ -154,16 +156,18 @@ public class WorkspaceMessageBus implements MessageBus {
     }
 
     @Override
-    public Mono<Boolean> hasBackgroundWakeup(String sessionId) {
+    public Mono<Boolean> hasBackgroundWakeup(String userId, String sessionId) {
         return Mono.fromCallable(
-                () -> !readCompletions(completionDir(sessionId), true, 1).isEmpty());
+                () -> !readCompletions(completionDir(userId, sessionId), true, 1).isEmpty());
     }
 
     @Override
-    public Mono<Void> acknowledgeBackgroundCompletion(String sessionId, String executionId) {
+    public Mono<Void> acknowledgeBackgroundCompletion(
+            String userId, String sessionId, String executionId) {
         return Mono.fromRunnable(
                 () -> {
-                    String path = completionDir(sessionId) + "/" + digest(executionId);
+                    String path = completionDir(userId, sessionId) + "/" + digest(executionId);
+                    if (!fs.exists(RC, path + ".json")) return;
                     var write = fs.write(RC, path + ".ack", "");
                     if (!write.isSuccess() && !fs.exists(RC, path + ".ack"))
                         throw new IllegalStateException(
@@ -188,8 +192,9 @@ public class WorkspaceMessageBus implements MessageBus {
         return results;
     }
 
-    private String completionDir(String sessionId) {
-        return busRoot + "/background/" + digest(sessionId);
+    private String completionDir(String userId, String sessionId) {
+        String user = userId == null || userId.isBlank() ? "" : userId;
+        return busRoot + "/background/" + digest(user.length() + ":" + user + sessionId);
     }
 
     private static String digest(String value) {

@@ -96,7 +96,7 @@ public class WakeupDispatcher implements AutoCloseable {
         default Mono<Msg> runBackgroundWakeup(
                 String userId, String sessionId, MessageBus messageBus) {
             return messageBus
-                    .hasBackgroundWakeup(sessionId)
+                    .hasBackgroundWakeup(userId, sessionId)
                     .flatMap(pending -> pending ? runWakeup(userId, sessionId) : Mono.empty());
         }
     }
