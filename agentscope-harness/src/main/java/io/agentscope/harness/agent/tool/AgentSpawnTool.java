@@ -19,6 +19,7 @@ import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.EventSource;
 import io.agentscope.core.agent.EventType;
+import io.agentscope.core.agent.ExecutionIdentity;
 import io.agentscope.core.agent.RunOutcome;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.agent.StreamOptions;
@@ -43,6 +44,9 @@ import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.ToolParam;
 import io.agentscope.core.tool.ToolSuspendException;
 import io.agentscope.harness.agent.HarnessAgent;
+import io.agentscope.harness.agent.coordination.CancelAwareExecutionHost;
+import io.agentscope.harness.agent.coordination.CancelIntent;
+import io.agentscope.harness.agent.coordination.CancelIntentStore;
 import io.agentscope.harness.agent.gateway.SessionIdUtils;
 import io.agentscope.harness.agent.gateway.SubagentGatewayBridge;
 import io.agentscope.harness.agent.gateway.channel.OutboundAddress;
@@ -56,9 +60,12 @@ import io.agentscope.harness.agent.subagent.protocol.RemotePendingConfirm;
 import io.agentscope.harness.agent.subagent.protocol.RemoteStreamDetail;
 import io.agentscope.harness.agent.subagent.task.AgentProtocolTransport;
 import io.agentscope.harness.agent.subagent.task.BackgroundTask;
+import io.agentscope.harness.agent.subagent.task.RemoteSessionAwaitingConfirmException;
+import io.agentscope.harness.agent.subagent.task.RemoteSessionBusyException;
 import io.agentscope.harness.agent.subagent.task.RemoteSubagentTransport;
 import io.agentscope.harness.agent.subagent.task.RemoteSubmitContext;
 import io.agentscope.harness.agent.subagent.task.RemoteTarget;
+import io.agentscope.harness.agent.subagent.task.RemoteTaskFinishedException;
 import io.agentscope.harness.agent.subagent.task.RemoteTaskStatus;
 import io.agentscope.harness.agent.subagent.task.TaskRepository;
 import io.agentscope.harness.agent.subagent.task.TaskRunSpec;
@@ -73,9 +80,13 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -234,12 +245,55 @@ public class AgentSpawnTool implements AutoCloseable {
     /** Short poll interval used while waiting for a remote sync task, to detect awaiting_confirm promptly. */
     private static final long REMOTE_CONFIRM_POLL_MS = 1_000L;
 
+    /** Bound one cancel-intent lookup so it cannot dominate a remote polling slice. */
+    private static final long CANCEL_LOOKUP_TIMEOUT_MS = 250L;
+
+    /**
+     * Dispatch lane for cancellation work. Cancelling a remote task touches the workspace store and,
+     * for some transports, the network; doing that on the thread that observed the cancel would
+     * block it — and that thread may be a reactive event loop.
+     */
+    /**
+     * Worker count for cancels. More than one because a single slow backend would otherwise hold
+     * up every other stop: cancelling talks to the task store and, for remote tasks, the transport,
+     * either of which can block for seconds.
+     */
+    private static final int CANCEL_DISPATCH_THREADS = 4;
+
+    /** Backlog bound; cancels are best-effort, so shedding a few beats blocking the caller. */
+    private static final int CANCEL_DISPATCH_QUEUE = 256;
+
+    private static final ExecutorService CANCEL_DISPATCH =
+            new ThreadPoolExecutor(
+                    CANCEL_DISPATCH_THREADS,
+                    CANCEL_DISPATCH_THREADS,
+                    60L,
+                    TimeUnit.SECONDS,
+                    new ArrayBlockingQueue<>(CANCEL_DISPATCH_QUEUE),
+                    r -> {
+                        Thread thread = new Thread(r, "agentscope-subagent-cancel");
+                        thread.setDaemon(true);
+                        return thread;
+                    },
+                    (task, executor) ->
+                            log.warn(
+                                    "Cancel dispatch queue is full; dropping one cancellation."
+                                            + " The remote task keeps running until its own timeout"
+                                            + " or an explicit task_cancel"));
+
     private final DefaultAgentManager agentManager;
     private final TaskRepository taskRepository;
     private final int parentSpawnDepth;
     private volatile SubagentGatewayBridge gatewayBridge;
     private volatile RemoteSubagentTransport remoteTransport = new AgentProtocolTransport();
 
+    /**
+     * One spawned subagent.
+     *
+     * <p>{@code sessionId} is the child's conversation, the same value for every follow-up. It is
+     * what {@code agent_send} sends to a remote child so the server keeps the conversation, which
+     * is why no per-turn task id has to be remembered here.
+     */
     private record SpawnedAgent(
             String key,
             String agentId,
@@ -1883,13 +1937,47 @@ public class AgentSpawnTool implements AutoCloseable {
     }
 
     /**
+     * Id of the agent that owns the current call, read from the {@link ExecutionIdentity} the running
+     * agent publishes into its per-call context.
+     *
+     * <p>The component is the invocation's {@code journalAgentId} — {@code name} when the agent has
+     * one, its {@code agentId} otherwise — which is the identity the framework treats as stable: it
+     * names the state directory and travels on every {@link io.agentscope.core.event.AgentEvent}.
+     * Reading {@code Agent#getAgentId()} instead would report a random UUID for the common case of an
+     * agent configured by name only.
+     *
+     * @return the caller's id, or {@code null} when the call is not bound to an execution (a host
+     *     invoking the tool directly)
+     */
+    private static String callerAgentId(RuntimeContext runtimeContext) {
+        if (runtimeContext == null) {
+            return null;
+        }
+        Object identity = runtimeContext.get(ExecutionIdentity.CONTEXT_KEY);
+        return identity instanceof ExecutionIdentity execution ? execution.agentId() : null;
+    }
+
+    /**
      * Builds submission metadata for a remote task (streaming preference, parent identity, denied
      * permission rules, caller-defined attributes).
      */
     private RemoteSubmitContext buildRemoteSubmitContext(
             RuntimeContext runtimeContext, AgentState parentState, SubagentDeclaration decl) {
+        return buildRemoteSubmitContext(runtimeContext, parentState, decl, null);
+    }
+
+    /**
+     * As {@link #buildRemoteSubmitContext(RuntimeContext, AgentState, SubagentDeclaration)}, with
+     * {@code sessionId} naming the child conversation the submission runs in.
+     */
+    private RemoteSubmitContext buildRemoteSubmitContext(
+            RuntimeContext runtimeContext,
+            AgentState parentState,
+            SubagentDeclaration decl,
+            String sessionId) {
         String userId = runtimeContext != null ? runtimeContext.getUserId() : null;
         String parentSessionId = runtimeContext != null ? runtimeContext.getSessionId() : null;
+        String parentAgentId = callerAgentId(runtimeContext);
         boolean stream = decl != null && decl.isRemoteStreaming();
         String detail =
                 stream
@@ -1897,7 +1985,9 @@ public class AgentSpawnTool implements AutoCloseable {
                         : RemoteStreamDetail.STATUS.wireValue();
         return RemoteSubmitContext.builder().userId(userId).parentSessionId(parentSessionId).stream(
                         stream)
+                .parentAgentId(parentAgentId)
                 .detail(detail)
+                .sessionId(sessionId)
                 .denyRules(collectParentDenyRules(parentState, Optional.ofNullable(decl)))
                 .attributes(collectRemoteContextAttributes(runtimeContext, decl))
                 .build();
@@ -1962,6 +2052,10 @@ public class AgentSpawnTool implements AutoCloseable {
     /**
      * Reactive entry for remote sync execution. Captures {@link AgentEventEmitter} from Reactor
      * Context before blocking on the remote task.
+     *
+     * <p>{@code sessionId} is the child's conversation. The submission carries it so the run lands
+     * in that session instead of opening a new one; {@code agentKey} is only used for logging and
+     * event tagging.
      */
     private Mono<ToolResultBlock> runRemoteSyncReactive(
             RuntimeContext runtimeContext,
@@ -1973,10 +2067,23 @@ public class AgentSpawnTool implements AutoCloseable {
             String input,
             long timeoutMs,
             boolean forceSync,
+            String sessionId,
+            String agentKey,
             Lease lease) {
         return Mono.deferContextual(
                 ctxView -> {
                     Optional<AgentEventEmitter> emitterOpt = AgentEventEmitter.fromContext(ctxView);
+                    // The task id is minted here, not inside the blocking call, so the cancel path
+                    // below can name the exact task it must stop.
+                    String taskId = "task_" + UUID.randomUUID();
+                    // Read from the RuntimeContext, not the Reactor Context: the runtime context
+                    // holds typed attributes, and the Reactor Context only carries the whole
+                    // RuntimeContext under one key, so a typed lookup there always misses.
+                    CancelIntentStore cancelStore =
+                            runtimeContext == null
+                                    ? null
+                                    : runtimeContext.get(CancelIntentStore.class);
+                    String gateKey = cancelGateKey(runtimeContext);
                     return Mono.fromCallable(
                                     () ->
                                             runRemoteSync(
@@ -1990,11 +2097,26 @@ public class AgentSpawnTool implements AutoCloseable {
                                                     timeoutMs,
                                                     emitterOpt.orElse(null),
                                                     forceSync,
-                                                    lease))
+                                                    sessionId,
+                                                    agentKey,
+                                                    lease,
+                                                    taskId,
+                                                    cancelStore,
+                                                    gateKey))
                             .doOnError(ignored -> lease.close())
                             .doFinally(
                                     signal -> {
                                         if (signal == SignalType.CANCEL) {
+                                            // Nobody is waiting for the reply, so stop the remote
+                                            // work too. Off the cancelling thread: cancelling reads
+                                            // and writes the workspace store and may call the
+                                            // transport.
+                                            cancelRemoteAfterCancel(
+                                                    runtimeContext,
+                                                    parentSessionId,
+                                                    taskId,
+                                                    cancelStore,
+                                                    gateKey);
                                             lease.close();
                                         }
                                     });
@@ -2021,10 +2143,30 @@ public class AgentSpawnTool implements AutoCloseable {
             long timeoutMs,
             AgentEventEmitter emitter,
             boolean forceSync,
-            Lease lease) {
-        String taskId = "task_" + UUID.randomUUID();
+            String sessionId,
+            String agentKey,
+            Lease lease,
+            String taskId,
+            CancelIntentStore cancelStore,
+            String gateKey) {
+        // A stop can arrive before this call ever submitted. Consulting the intent first is what
+        // makes "cancel before create" safe: the intent does not need a task record to exist.
+        if (isCancelRequested(cancelStore, gateKey)) {
+            log.info(
+                    "agent_spawn remote task not submitted: session {} already cancelled"
+                            + " (agentId={})",
+                    parentSessionId,
+                    agentId);
+            lease.close();
+            return ToolResultBlock.text(
+                            header
+                                    + "\nstatus: cancelled"
+                                    + "\nThe turn was cancelled before the subagent was dispatched,"
+                                    + " so no remote task was created.")
+                    .withState(ToolResultState.INTERRUPTED);
+        }
         RemoteSubmitContext submitContext =
-                buildRemoteSubmitContext(runtimeContext, parentState, decl);
+                buildRemoteSubmitContext(runtimeContext, parentState, decl, sessionId);
         TaskRunSpec spec =
                 new TaskRunSpec.RemoteTaskRunSpec(
                         decl.getUrl(), decl.getHeaders(), agentId, input, submitContext);
@@ -2066,7 +2208,26 @@ public class AgentSpawnTool implements AutoCloseable {
 
             long deadlineMs = System.currentTimeMillis() + Math.max(timeoutMs, 0L);
             while (true) {
+                // A cancel recorded by any instance is observed here: this loop is the only place
+                // that can stop a remote call while it is blocked waiting for the child. Checked
+                // before the wait rather than after, so a stop ends the call at the next slice
+                // boundary instead of one slice later. The cancel itself is dispatched, not
+                // performed inline — it touches the store and the transport, and this thread must
+                // return promptly.
                 long remaining = deadlineMs - System.currentTimeMillis();
+                long cancelLookupBudget =
+                        Math.min(CANCEL_LOOKUP_TIMEOUT_MS, Math.max(1L, remaining));
+                if (isCancelRequested(cancelStore, gateKey, cancelLookupBudget)) {
+                    cancelRemoteAfterCancel(
+                            runtimeContext, parentSessionId, taskId, cancelStore, gateKey);
+                    return ToolResultBlock.text(
+                                    header
+                                            + "\nstatus: cancelled\ntask_id: "
+                                            + taskId
+                                            + "\nnote: cancellation was requested; the remote"
+                                            + " task may take up to one in-flight call to stop")
+                            .withState(ToolResultState.INTERRUPTED);
+                }
                 if (remaining <= 0) {
                     if (forceSync) {
                         taskRepository.cancelTask(runtimeContext, parentSessionId, taskId);
@@ -2122,6 +2283,58 @@ public class AgentSpawnTool implements AutoCloseable {
             TaskStatus ts = bgTask.getTaskStatus();
             if (ts == TaskStatus.FAILED) {
                 Exception err = bgTask.getError();
+                if (err instanceof RemoteSessionAwaitingConfirmException paused) {
+                    // Nothing was delivered: the session's previous turn is waiting for a
+                    // confirmation decision and will not finish on its own. Waiting with
+                    // task_output cannot help; the caller must resume or cancel that turn.
+                    // Report the child by agent_key only: the session is an internal handle and a
+                    // conflict report must not echo it.
+                    StringBuilder awaiting =
+                            new StringBuilder("agent_key: " + agentKey)
+                                    .append("\nstatus: awaiting_confirm");
+                    if (paused.pendingTaskId() != null) {
+                        awaiting.append("\ntask_id: ").append(paused.pendingTaskId());
+                    }
+                    awaiting.append(
+                            "\nThe subagent is waiting for confirmation of a pending tool call, so"
+                                    + " this message was not delivered. Resume that turn with the"
+                                    + " confirmation decisions, or cancel it, then send again.");
+                    return ToolResultBlock.error(awaiting.toString());
+                }
+                if (err instanceof RemoteSessionBusyException busy) {
+                    // Nothing was delivered: the child still has a live turn. The allocated task
+                    // id does not exist remotely, so the actionable fact is the running turn —
+                    // waiting on it with task_output is what unblocks the next send.
+                    StringBuilder stillRunning =
+                            new StringBuilder("agent_key: " + agentKey)
+                                    .append("\nstatus: still_running");
+                    if (busy.taskId() != null) {
+                        stillRunning.append("\ntask_id: ").append(busy.taskId());
+                    }
+                    stillRunning.append(
+                            "\nThe subagent has not finished its previous turn, so this message was"
+                                    + " not delivered. Wait for that turn with task_output("
+                                    + "task_id='<the task id returned by the previous send>') or"
+                                    + " wait_async_results(task_ids=[...]), then send again.");
+                    return ToolResultBlock.error(stillRunning.toString());
+                }
+                if (err instanceof RemoteTaskFinishedException spent) {
+                    // Nothing was delivered: the task id is spent. Waiting on it cannot help, and
+                    // reusing it will be rejected again, so the only way forward is a new id.
+                    StringBuilder finished =
+                            new StringBuilder("agent_key: " + agentKey)
+                                    .append("\nstatus: task_finished");
+                    if (spent.taskId() != null) {
+                        finished.append("\ntask_id: ").append(spent.taskId());
+                    }
+                    finished.append(
+                            "\n"
+                                + "That task id has already finished, so this message was not"
+                                + " delivered. A finished task id cannot be reused: continue the"
+                                + " child with agent_send by agent_key or label, or create a new"
+                                + " subagent with agent_spawn.");
+                    return ToolResultBlock.error(finished.toString());
+                }
                 String msg = err != null ? err.getMessage() : "remote task failed";
                 return ToolResultBlock.text(header + "\nstatus: error\nerror: " + msg)
                         .withState(ToolResultState.ERROR);
@@ -2148,6 +2361,81 @@ public class AgentSpawnTool implements AutoCloseable {
             } catch (IOException e) {
                 log.debug("Closing remote event stream failed: {}", e.getMessage());
             }
+        }
+    }
+
+    /**
+     * Gate key a cancel intent is filed under: the gateway records it per turn, and a direct caller
+     * falls back to the session id.
+     *
+     * <p>Delegates to {@link CancelAwareExecutionHost#gateKey(RuntimeContext)} so the writer and the
+     * reader of an intent can never disagree about its key.
+     */
+    static String cancelGateKey(RuntimeContext runtimeContext) {
+        return CancelAwareExecutionHost.gateKey(runtimeContext);
+    }
+
+    /**
+     * Whether a stop has been requested for the turn. Absent wiring reads as "not cancelled", so an
+     * unconfigured deployment behaves exactly as before.
+     */
+    static boolean isCancelRequested(CancelIntentStore store, String gateKey) {
+        return isCancelRequested(store, gateKey, CANCEL_LOOKUP_TIMEOUT_MS);
+    }
+
+    static boolean isCancelRequested(CancelIntentStore store, String gateKey, long timeoutMillis) {
+        if (store == null || gateKey == null) {
+            return false;
+        }
+        Future<Optional<CancelIntent>> lookup = store.find(gateKey).toFuture();
+        try {
+            // Deliberately not Mono.block(): this runs inside an already-blocking call, and block()
+            // throws on a non-blocking thread (a reactive event loop), which would silently disable
+            // cancellation there.
+            Optional<CancelIntent> found =
+                    lookup.get(Math.max(1L, timeoutMillis), TimeUnit.MILLISECONDS);
+            return found != null && found.isPresent();
+        } catch (InterruptedException e) {
+            lookup.cancel(true);
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (Exception e) {
+            lookup.cancel(true);
+            // A lookup failure must not fabricate a cancellation.
+            log.debug("Cancel intent lookup failed for {}: {}", gateKey, e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * Stops the remote task of a call nobody waits for any more.
+     *
+     * <p>Dispatch is asynchronous because cancelling reads and writes the workspace store and may
+     * call the transport; the caller is often a reactive thread that must not block.
+     */
+    private void cancelRemoteAfterCancel(
+            RuntimeContext runtimeContext,
+            String parentSessionId,
+            String taskId,
+            CancelIntentStore cancelStore,
+            String gateKey) {
+        try {
+            CANCEL_DISPATCH.execute(
+                    () -> {
+                        try {
+                            taskRepository.cancelTask(runtimeContext, parentSessionId, taskId);
+                            log.info(
+                                    "Cancelled remote subagent task after its caller stopped"
+                                            + " waiting: taskId={} gateKey={}",
+                                    taskId,
+                                    gateKey);
+                        } catch (RuntimeException e) {
+                            log.warn(
+                                    "Remote cancel failed for task {}: {}", taskId, e.getMessage());
+                        }
+                    });
+        } catch (RuntimeException e) {
+            log.warn("Could not dispatch cancel for task {}: {}", taskId, e.getMessage());
         }
     }
 
@@ -2361,7 +2649,10 @@ public class AgentSpawnTool implements AutoCloseable {
                                                 spawned.agentId(),
                                                 capturedTask,
                                                 buildRemoteSubmitContext(
-                                                        runtimeContext, parentState, d));
+                                                        runtimeContext,
+                                                        parentState,
+                                                        d,
+                                                        spawned.sessionId()));
                             } else {
                                 spec =
                                         new TaskRunSpec.LocalTaskRunSpec(
@@ -2420,6 +2711,8 @@ public class AgentSpawnTool implements AutoCloseable {
                                     task.trim(),
                                     timeoutMs,
                                     forceSync,
+                                    spawned.sessionId(),
+                                    spawned.key(),
                                     lease);
                         }
 
