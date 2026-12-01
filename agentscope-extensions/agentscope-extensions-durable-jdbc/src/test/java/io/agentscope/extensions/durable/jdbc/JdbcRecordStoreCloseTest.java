@@ -16,6 +16,7 @@
 package io.agentscope.extensions.durable.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -33,8 +34,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * {@code close()} must not return while a connection borrowed from the store is still in use,
- * otherwise the in-flight write races with whatever teardown the caller performs next.
+ * {@code close()} waits for connections borrowed beforehand to be returned, so callers releasing
+ * resources do not race an in-flight durable write. The wait is bounded: it gives up and warns
+ * rather than blocking forever when a write outlives the budget.
  */
 class JdbcRecordStoreCloseTest {
 
@@ -72,7 +74,7 @@ class JdbcRecordStoreCloseTest {
                                             "session",
                                             tx -> {
                                                 started.countDown();
-                                                hold();
+                                                hold(HOLD_MILLIS);
                                                 tx.put("", DurableJson.value("written"));
                                                 committed.set(true);
                                                 return null;
@@ -113,6 +115,63 @@ class JdbcRecordStoreCloseTest {
     }
 
     @Test
+    void closeReturnsOnTimeoutWithABorrowStillInFlight() throws Exception {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        CountDownLatch started = new CountDownLatch(1);
+        AtomicBoolean wrote = new AtomicBoolean(false);
+        try {
+            // Outlasts the drain budget, so close() has no choice but to give up on this borrow.
+            var transaction =
+                    executor.submit(
+                            () ->
+                                    store.transaction(
+                                            "session",
+                                            tx -> {
+                                                started.countDown();
+                                                hold(JdbcRecordStore.DRAIN_TIMEOUT_MILLIS + 3_000);
+                                                tx.put("", DurableJson.value("late"));
+                                                wrote.set(true);
+                                                return null;
+                                            }));
+            assertTrue(started.await(5, TimeUnit.SECONDS), "transaction did not start");
+
+            long closedAt = System.nanoTime();
+            store.close();
+            long drainMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - closedAt);
+
+            // Bounded in both directions: it really waited out the budget, then returned instead
+            // of blocking until the outstanding write finished.
+            assertTrue(
+                    drainMillis >= JdbcRecordStore.DRAIN_TIMEOUT_MILLIS,
+                    "close() returned after " + drainMillis + "ms without exhausting its budget");
+            assertTrue(
+                    drainMillis < JdbcRecordStore.DRAIN_TIMEOUT_MILLIS + 3_000,
+                    "close() blocked for " + drainMillis + "ms on a borrow it should abandon");
+            // The documented limitation: a write started before close() may outlive it.
+            assertFalse(wrote.get(), "close() timed out but the in-flight write had finished");
+
+            assertNull(transaction.get(30, TimeUnit.SECONDS));
+            assertTrue(wrote.get(), "the abandoned write never completed");
+        } finally {
+            executor.shutdown();
+            assertTrue(executor.awaitTermination(30, TimeUnit.SECONDS));
+        }
+
+        // Giving up on the borrow leaves the store intact: the late write is durable after all.
+        var reopened = newStore();
+        try {
+            reopened.transaction(
+                    "session",
+                    tx -> {
+                        assertEquals("late", tx.get("").asText());
+                        return null;
+                    });
+        } finally {
+            reopened.close();
+        }
+    }
+
+    @Test
     void closeStillRejectsOperationsStartedAfterIt() {
         store.close();
         assertThrows(
@@ -136,9 +195,9 @@ class JdbcRecordStoreCloseTest {
     }
 
     /** Holds the borrowed connection open, then lets the transaction finish on its own. */
-    private void hold() {
+    private void hold(long millis) {
         try {
-            Thread.sleep(HOLD_MILLIS);
+            Thread.sleep(millis);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }

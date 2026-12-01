@@ -91,8 +91,17 @@ public final class JdbcRecordStore implements RecordStore {
         Connection open() throws SQLException;
     }
 
-    /** Matches the caller's own close budget, so draining cannot out-block whoever closes us. */
-    private static final long DRAIN_TIMEOUT_MILLIS = 5_000;
+    /**
+     * Bounds this store's drain only. It is independent of the 5s executor budget in
+     * {@code DurableRuntime.close()}, which leaves backends to the caller, so a host closing both
+     * sequentially pays up to twice this. No bound applies to the operations the drain waits for:
+     * a transaction runs whatever the caller's action does, plus {@code synchronous=FULL} fsyncs
+     * and up to 10s of SQLite lock waiting, so a write may legitimately outlast the drain.
+     *
+     * <p>Package-private rather than private so the drain-timeout test pins its borrow to the
+     * budget production actually uses instead of duplicating the number.
+     */
+    static final long DRAIN_TIMEOUT_MILLIS = 5_000;
 
     private static final System.Logger log = System.getLogger(JdbcRecordStore.class.getName());
 
@@ -255,8 +264,14 @@ public final class JdbcRecordStore implements RecordStore {
     }
 
     /**
-     * Prevents new operations, then waits (bounded) for connections borrowed beforehand to be
-     * returned, so callers can release resources without racing an in-flight durable write.
+     * Prevents new operations, then makes a bounded best-effort attempt to wait for connections
+     * borrowed beforehand to be returned.
+     *
+     * <p>This is a mitigation, not a guarantee: the drain gives up after {@link
+     * #DRAIN_TIMEOUT_MILLIS} and logs a warning rather than throwing, and nothing bounds how long
+     * an operation that is already running may take, so a durable write may still be in flight
+     * when this returns. Callers must not treat a returned {@code close()} as proof that every
+     * handle is released before deleting the underlying files.
      */
     @Override
     public void close() {
