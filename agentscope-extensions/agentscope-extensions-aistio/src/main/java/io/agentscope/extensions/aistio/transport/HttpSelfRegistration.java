@@ -66,6 +66,7 @@ public final class HttpSelfRegistration implements AutoCloseable {
     private final long heartbeatIntervalMs;
 
     private final AtomicBoolean registered = new AtomicBoolean(false);
+    private final AtomicBoolean closed = new AtomicBoolean(false);
     private final AtomicReference<String> registeredInstanceId = new AtomicReference<>();
     private final AtomicLong generation = new AtomicLong();
     private final AtomicReference<RegisteredIdentity> identity = new AtomicReference<>();
@@ -109,6 +110,7 @@ public final class HttpSelfRegistration implements AutoCloseable {
         if (scheduler != null) {
             return;
         }
+        closed.set(false);
         scheduler =
                 Executors.newSingleThreadScheduledExecutor(
                         r -> {
@@ -134,23 +136,24 @@ public final class HttpSelfRegistration implements AutoCloseable {
         identityListener = listener == null ? ignored -> {} : listener;
     }
 
+    /**
+     * Stops the heartbeats and deregisters the instance. What to deregister is decided by the
+     * registered instance id, not by {@link #registered}: a heartbeat that failed shortly before
+     * clears that flag before it registers again, and the instance would stay registered (#3132).
+     */
     @Override
     public void close() {
+        closed.set(true);
         if (scheduler != null) {
             scheduler.shutdownNow();
             scheduler = null;
         }
-        if (!registered.get()) {
+        String id = registeredInstanceId.get();
+        if (id == null || id.isBlank()) {
             return;
         }
         try {
-            String id = registeredInstanceId.get();
-            if (id != null && !id.isBlank()) {
-                request(
-                        "DELETE",
-                        "/api/v1/dataplanes/" + id,
-                        Map.of("generation", generation.get()));
-            }
+            request("DELETE", "/api/v1/dataplanes/" + id, Map.of("generation", generation.get()));
             LOG.info(() -> "aistio: unregistered instance " + instanceKey);
         } catch (Exception e) {
             LOG.log(Level.FINE, "aistio: unregister failed", e);
@@ -193,6 +196,11 @@ public final class HttpSelfRegistration implements AutoCloseable {
     }
 
     private void tryRegister() {
+        if (closed.get()) {
+            // A heartbeat interrupted by close() gets here by its failure path. Registering again
+            // now would leave the instance registered after it was deregistered (#3132).
+            return;
+        }
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("tenant", tenant);
         body.put("agentKey", agentKey);
