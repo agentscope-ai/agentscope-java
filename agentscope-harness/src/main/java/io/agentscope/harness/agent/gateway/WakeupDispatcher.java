@@ -91,6 +91,14 @@ public class WakeupDispatcher implements AutoCloseable {
         default Mono<Msg> runWakeup(String userId, String sessionId) {
             return runWakeup(sessionId);
         }
+
+        /** Runs only while a durable completion still needs attention. */
+        default Mono<Msg> runBackgroundWakeup(
+                String userId, String sessionId, MessageBus messageBus) {
+            return messageBus
+                    .hasBackgroundWakeup(sessionId)
+                    .flatMap(pending -> pending ? runWakeup(userId, sessionId) : Mono.empty());
+        }
     }
 
     public WakeupDispatcher(MessageBus messageBus, WakeupTarget target) {
@@ -131,13 +139,19 @@ public class WakeupDispatcher implements AutoCloseable {
         try {
             List<BusEntry> entries =
                     messageBus.queueDrain("agentscope:wakeups", MAX_DRAIN_COUNT).block();
-            if (entries == null || entries.isEmpty()) {
-                return;
+            if (entries != null) {
+                for (BusEntry entry : entries) {
+                    dispatch(entry.payload());
+                }
             }
-
-            for (BusEntry entry : entries) {
-                dispatch(entry.payload());
-            }
+            var completions = messageBus.backgroundWakeups().block();
+            if (completions != null)
+                for (var completion : completions)
+                    if (!target.isSessionRunning(completion.sessionId()))
+                        launch(
+                                completion.sessionId(),
+                                target.runBackgroundWakeup(
+                                        completion.userId(), completion.sessionId(), messageBus));
         } catch (Exception e) {
             log.warn("WakeupDispatcher: drainAndDispatch failed", e);
         }
@@ -166,17 +180,19 @@ public class WakeupDispatcher implements AutoCloseable {
                 sessionId,
                 userId,
                 agentId);
-        target.runWakeup(userId, sessionId)
-                .subscribe(
-                        msg ->
-                                log.debug(
-                                        "WakeupDispatcher: wakeup run completed for session {}",
-                                        sessionId),
-                        err ->
-                                log.warn(
-                                        "WakeupDispatcher: wakeup run failed for session {}",
-                                        sessionId,
-                                        err));
+        launch(sessionId, target.runWakeup(userId, sessionId));
+    }
+
+    private void launch(String sessionId, Mono<Msg> wakeup) {
+        wakeup.subscribe(
+                msg ->
+                        log.debug(
+                                "WakeupDispatcher: wakeup run completed for session {}", sessionId),
+                err ->
+                        log.warn(
+                                "WakeupDispatcher: wakeup run failed for session {}",
+                                sessionId,
+                                err));
     }
 
     private static String getString(Map<String, Object> map, String key) {
