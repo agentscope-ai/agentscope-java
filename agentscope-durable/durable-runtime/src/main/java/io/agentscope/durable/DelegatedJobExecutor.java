@@ -33,31 +33,21 @@ public final class DelegatedJobExecutor implements Executor {
 
     private final SessionBackend backend;
     private final Function<ExecutionRequest, DelegationTarget> targets;
-    private final boolean completionPolicyEnabled;
     private final boolean allowCompletionWakeups;
+
+    /** Uses the same completion policy with automatic parent Turns disabled by the host. */
+    public DelegatedJobExecutor(
+            SessionBackend backend, Function<ExecutionRequest, DelegationTarget> targets) {
+        this(backend, targets, false);
+    }
 
     /** The start target must use DelegationExecutor.childThread(request). */
     public DelegatedJobExecutor(
-            SessionBackend backend, Function<ExecutionRequest, DelegationTarget> targets) {
-        this(backend, targets, false, false);
-    }
-
-    /** Enables the completion policy and optionally allows it to admit new parent Turns. */
-    public DelegatedJobExecutor(
             SessionBackend backend,
             Function<ExecutionRequest, DelegationTarget> targets,
-            boolean allowCompletionWakeups) {
-        this(backend, targets, true, allowCompletionWakeups);
-    }
-
-    private DelegatedJobExecutor(
-            SessionBackend backend,
-            Function<ExecutionRequest, DelegationTarget> targets,
-            boolean completionPolicyEnabled,
             boolean allowCompletionWakeups) {
         this.backend = Objects.requireNonNull(backend);
         this.targets = Objects.requireNonNull(targets);
-        this.completionPolicyEnabled = completionPolicyEnabled;
         this.allowCompletionWakeups = allowCompletionWakeups;
     }
 
@@ -69,32 +59,26 @@ public final class DelegatedJobExecutor implements Executor {
     @Override
     public ExecutionResult startExecution(ExecutionRequest request) {
         if (!START.equals(request.call().name())) return observe(request);
-        Boolean requested = null;
-        if (completionPolicyEnabled) {
-            var field = request.call().arguments().path("wake_on_completion");
-            if (!field.isMissingNode() && !field.isBoolean())
-                return new ExecutionResult(
-                        ExecutionState.FAILED, null, null, "wake_on_completion must be a boolean");
-            if (field.isBoolean()) requested = field.booleanValue();
-        }
-        Boolean policy = requested;
+        var field = request.call().arguments().path("wake_on_completion");
+        if (!field.isMissingNode() && !field.isBoolean())
+            return new ExecutionResult(
+                    ExecutionState.FAILED, null, null, "wake_on_completion must be a boolean");
         return receipt(
                 backend.delegation(request)
                         .orElseGet(
                                 () -> {
                                     var target = targets.apply(request);
-                                    Boolean wake = null;
-                                    if (completionPolicyEnabled)
-                                        wake = policy == null ? target.wakeOnCompletion() : policy;
+                                    boolean wake =
+                                            field.isMissingNode()
+                                                    ? target.wakeOnCompletion()
+                                                    : field.booleanValue();
                                     return backend.delegate(
                                             request,
                                             new DelegationTarget(
                                                     target.child(),
                                                     target.input(),
                                                     true,
-                                                    wake == null
-                                                            ? null
-                                                            : (allowCompletionWakeups && wake)));
+                                                    allowCompletionWakeups && wake));
                                 }));
     }
 

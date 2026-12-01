@@ -734,21 +734,18 @@ public final class DurableTypes {
 
     /** Frozen child binding and input; naming an existing Thread explicitly reuses its context. */
     public record DelegationTarget(
-            ThreadSpec child,
-            JsonNode input,
-            boolean detached,
-            @JsonInclude(JsonInclude.Include.NON_NULL) Boolean wakeOnCompletion) {
+            ThreadSpec child, JsonNode input, boolean detached, boolean wakeOnCompletion) {
         public DelegationTarget(ThreadSpec child, JsonNode input) {
-            this(child, input, false, null);
+            this(child, input, false, false);
         }
 
         public DelegationTarget(ThreadSpec child, JsonNode input, boolean detached) {
-            this(child, input, detached, null);
+            this(child, input, detached, false);
         }
 
         public DelegationTarget {
             Objects.requireNonNull(child);
-            if (!detached && wakeOnCompletion != null)
+            if (!detached && wakeOnCompletion)
                 throw new IllegalArgumentException("Completion delivery requires a detached job");
             input = DurableJson.copy(input);
         }
@@ -764,6 +761,12 @@ public final class DurableTypes {
         public JobView {
             output = DurableJson.copy(output);
         }
+    }
+
+    /** Bounded child result passed to the originating Thread at a reasoning boundary. */
+    public record BackgroundCompletion(
+            String jobId, DelegationLink child, TurnStatus status, String summary) {
+        public static final String SIGNAL_KEY = "input:background";
     }
 
     /** Result application and its checkpoint are committed together, possibly in a later Run. */

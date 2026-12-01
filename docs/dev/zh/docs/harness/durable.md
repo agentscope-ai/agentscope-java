@@ -1201,15 +1201,14 @@ Session 后端，注册子 Harness，再将以下三个工具的 Schema 路由�
 受理后的 Job 独立运行，取消调用方 Turn 或等待只结束
 调用方的工作。停止 Job 时，以回执中的子 Turn 为取消目标。
 
-双参数的 `DelegatedJobExecutor` 构造器将 `start_job` 的参数交给应用解释。要启用任务级
-完成策略，请使用三参数构造器，并在 `start_job` 的 Schema 中声明可选布尔字段
-`wake_on_completion`。构造器的最后一个参数控制宿主是否允许自动发起父 Turn。省略该字段时，
-沿用启动目标解析器提供的策略。目标未提供策略时，保留原有查询与等待行为。
+在 `start_job` 的工具 Schema 中声明可选布尔字段 `wake_on_completion`，调用方即可选择是否
+唤醒父 Agent。省略该字段时沿用启动目标解析器的设置，解析器未指定时默认为 `false`。
+将 `DelegatedJobExecutor` 的第三个构造参数设为 `true` 后，宿主才允许自动受理父 Turn。
 
-显式设置后，终态与结果会作为自动化上下文进入父 Thread。宿主允许时，`true` 可在父 Thread
-空闲后发起新的 Turn。设为 `false` 时，结果留到后续推理读取。已在等待同一 Job 的 Turn
-仍会在任务完成时恢复，其他等待和审批沿用各自的条件。
+父 Thread 的自动通知包含 Job ID、子 Thread 和 Turn、终态和限长预览。通过 `get_job` 读取完整
+输出。若 `await_job` 已应用同一终态结果，该提交同时确认通知。等待超时后仍可收到通知。
+其他等待和审批沿用各自的条件。
 
-启用该策略前，先升级所有读取同一份 Durable 状态的进程。旧版本无法读取新策略写入的完成状态。
-为启用策略的执行器注册新的路由，并将修改后的工具 Schema 注册到新的 Harness 定义版本，让未结清的
-调用继续使用原绑定。
+开启唤醒后，父 Thread 在下一次推理读取通知，或在队列空闲时启动后台 Turn。已排队的用户 Turn
+优先。取消该用户 Turn 后仍可触发唤醒。后台 Turn 无用户输入，其 `turn.queued` 事件使用
+`data.source = "background"`。取消后台 Turn 后，下一次用户 Turn 仍可读取尚未消费的结果。

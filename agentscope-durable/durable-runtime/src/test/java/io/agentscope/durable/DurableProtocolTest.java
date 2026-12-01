@@ -42,16 +42,20 @@ import org.junit.jupiter.api.Test;
 
 class DurableProtocolTest {
     @Test
-    void omittedCompletionPolicyKeepsTheLegacyDelegationDigest() {
+    void detachedJobCompletionPolicyIsPartOfTheTargetContract() {
         var thread = new ThreadKey(new SessionKey("tenant", "session"), "child");
         var child = new ThreadSpec(thread, new ThreadBinding("harness", "v1", "1"));
         var input = DurableJson.value("child input");
-        var old = DurableJson.value(Map.of("child", child, "input", input, "detached", true));
-        var target = new DelegationTarget(child, input, true);
-        assertEquals(DurableJson.hash(old), DurableJson.hash(target));
-        assertEquals(target, DurableJson.convert(old, DelegationTarget.class));
-        DurableProtocol.validate(
-                "delegationTarget", new DelegationTarget(child, input, true, false));
+        var target = new DelegationTarget(child, input, true, true);
+        DurableProtocol.validate("delegationTarget", target);
+        assertEquals(
+                target, DurableJson.convert(DurableJson.value(target), DelegationTarget.class));
+        assertThrows(
+                DurableException.class,
+                () ->
+                        DurableProtocol.validate(
+                                "delegationTarget",
+                                Map.of("child", child, "input", input, "detached", true)));
     }
 
     @Test

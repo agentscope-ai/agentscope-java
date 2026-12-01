@@ -1405,18 +1405,18 @@ The waiting tool's progress includes the Job ID and deadline in epoch millisecon
 After admission, cancelling the caller or its wait leaves the Job running. To stop the Job,
 cancel its child Turn using the reference returned in the receipt.
 
-The two-argument `DelegatedJobExecutor` constructor treats `start_job` arguments as
-application input. To expose a per-job completion policy, use the three-argument constructor and
-declare optional boolean `wake_on_completion` in the `start_job` schema. The last constructor
-argument controls whether the host allows automatic parent Turns. Omit the field to inherit the
-target resolver's policy. Targets without a policy keep the original query and wait behavior.
+Declare optional boolean `wake_on_completion` in the `start_job` tool schema to let the caller
+choose whether to wake the parent. Omission uses the target resolver's value, which defaults to
+`false` when the resolver does not specify it. Pass `true` as the third constructor argument to
+`DelegatedJobExecutor` to let the host admit automatic parent Turns.
 
-An explicit policy makes terminal status and output available in the parent Thread as automated
-context. `true` can admit a Turn after the parent Thread becomes idle if the host allows it.
-`false` leaves the result for a subsequent reasoning step. An existing wait for the same job
-still resolves regardless of the policy. Other waits and approvals keep their original conditions.
+The parent Thread receives an automated notice with the Job ID, child Thread and Turn, terminal
+status, and a bounded preview. Read the full output with `get_job`. If an `await_job` call applies
+that terminal outcome, the same commit acknowledges the notice. An expired wait leaves the notice
+available. Other waits and approvals keep their original conditions.
 
-Upgrade all processes that read the same Durable state before enabling this policy. Older
-processes cannot read persisted completion state created by the new policy. Register the
-policy-enabled executor under a new route and register the changed tool schema under a new
-Harness definition version. This keeps outstanding calls bound to their original contract.
+With wakeup enabled, the parent processes the notice on its next reasoning step or starts a
+background Turn when its queue becomes empty. A queued user Turn has priority. Cancelling that
+user Turn preserves the wakeup. A background Turn has no user input and its `turn.queued` event
+reports `data.source = "background"`. Cancelling the background Turn leaves any unconsumed results
+available at the next user Turn.

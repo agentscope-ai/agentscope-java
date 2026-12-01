@@ -38,6 +38,7 @@ import io.agentscope.core.state.AgentState;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
+import io.agentscope.durable.DurableTypes.BackgroundCompletion;
 import io.agentscope.durable.DurableTypes.Signal;
 import io.agentscope.durable.DurableTypes.TurnInputs;
 import io.agentscope.durable.DurableTypes.TurnStatus;
@@ -270,8 +271,7 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
                                         Set.of(
                                                         "input:steer",
                                                         "input:inject",
-                                                        TransactionalSessionBackend
-                                                                .BACKGROUND_INPUT)
+                                                        BackgroundCompletion.SIGNAL_KEY)
                                                 .contains(signal.key()))
                         .toList();
         if (pending.isEmpty()) return;
@@ -284,15 +284,12 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
         for (var signal : pending) {
             String messageId =
                     signal.messageId() == null ? "signal:" + signal.id() : signal.messageId();
-            var message = AgentScopeMessages.input(signal.value(), messageId);
-            if (TransactionalSessionBackend.BACKGROUND_INPUT.equals(signal.key())) {
-                message =
-                        UserMessage.builder()
-                                .id(messageId)
-                                .content(message.getContent())
-                                .metadata(Map.of(Msg.METADATA_SYNTHETIC, true))
-                                .build();
-            }
+            var message =
+                    BackgroundCompletion.SIGNAL_KEY.equals(signal.key())
+                            ? backgroundMessage(
+                                    messageId,
+                                    DurableJson.convert(signal.value(), BackgroundCompletion.class))
+                            : AgentScopeMessages.input(signal.value(), messageId);
             if (known.add(message.getId())) state.contextMutable().add(message);
             ids.add(signal.id());
         }
@@ -309,6 +306,24 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
             }
             throw conflict;
         }
+    }
+
+    private static Msg backgroundMessage(String id, BackgroundCompletion completion) {
+        return UserMessage.builder()
+                .id(id)
+                .textContent(
+                        "Automated background result for job %s (child Thread %s, Turn %s): %s."
+                                        .formatted(
+                                                completion.jobId(),
+                                                completion.child().thread().threadId(),
+                                                completion.child().turnId(),
+                                                completion.status())
+                                + (completion.summary().isEmpty()
+                                        ? ""
+                                        : "\n" + completion.summary())
+                                + "\nUse get_job for the full result.")
+                .metadata(Map.of(Msg.METADATA_SYNTHETIC, true, "backgroundCompletion", completion))
+                .build();
     }
 
     void workspace(DurableWorkspaceStore workspace) {
