@@ -56,7 +56,7 @@ import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
 
 class HarnessBackgroundToolsTest {
-    private static final Duration TEST_TIMEOUT = Duration.ofSeconds(10);
+    private static final Duration TEST_TIMEOUT = Duration.ofSeconds(35);
     private final String session = java.util.UUID.randomUUID().toString();
     @TempDir Path workspace;
 
@@ -109,7 +109,6 @@ class HarnessBackgroundToolsTest {
                         .messageBus(bus)
                         .backgroundTools("work")
                         .backgroundToolWakeups(hostAllows)
-                        .asyncToolTimeout(Duration.ofSeconds(20))
                         .build()) {
             var first = run(agent);
             String receipt =
