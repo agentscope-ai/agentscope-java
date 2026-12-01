@@ -45,7 +45,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
-import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.Disposable;
@@ -146,12 +145,22 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
                                     .contextWrite(sink.contextView())
                                     .subscribe(
                                             event -> {
-                                                if (offloaded.get() == null) {
+                                                var pending = offloaded.get();
+                                                if (pending == null) {
                                                     if (event instanceof ToolResultEndEvent end)
                                                         settled.add(end.getToolCallId());
                                                     sink.next(event);
                                                     expire.run();
-                                                } else {
+                                                } else if (event
+                                                                instanceof
+                                                                ToolResultTextDeltaEvent delta
+                                                        && pending.stream()
+                                                                .anyMatch(
+                                                                        call ->
+                                                                                call.getId()
+                                                                                        .equals(
+                                                                                                delta
+                                                                                                        .getToolCallId()))) {
                                                     backgroundBuffer.add(event);
                                                 }
                                             },
@@ -214,7 +223,7 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
         if (ctx != null && state != null)
             ctx.put(
                     ToolCallOffload.PLACEHOLDER_CALLS_CONTEXT_KEY,
-                    toolCalls.stream().map(ToolCallOffload.Key::new).collect(Collectors.toSet()));
+                    Set.copyOf(toolCalls.stream().map(ToolCallOffload.Key::new).toList()));
 
         String sessionId = ctx != null ? ctx.getSessionId() : null;
         for (ToolUseBlock toolCall : toolCalls) {
@@ -272,10 +281,8 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
         }
 
         StringBuilder resultText = new StringBuilder();
-        var ids = toolCalls.stream().map(ToolUseBlock::getId).collect(Collectors.toSet());
         for (AgentEvent event : backgroundBuffer) {
-            if (event instanceof ToolResultTextDeltaEvent delta
-                    && ids.contains(delta.getToolCallId())) {
+            if (event instanceof ToolResultTextDeltaEvent delta) {
                 resultText.append(delta.getDelta());
             }
         }
