@@ -1200,3 +1200,15 @@ Session 后端，注册子 Harness，再将以下三个工具的 Schema 路由�
 结果交付在发起 Thread 的事务中更新等待结果和调度记录。等待工具的进度包含 Job ID 和毫秒时间戳格式的期限。
 受理后的 Job 独立运行，取消调用方 Turn 或等待只结束
 调用方的工作。停止 Job 时，以回执中的子 Turn 为取消目标。
+
+在 `start_job` 的工具 Schema 中声明可选布尔字段 `wake_on_completion`，调用方即可选择是否
+唤醒父 Agent。省略该字段时沿用启动目标解析器的设置，解析器未指定时默认为 `false`。
+将 `DelegatedJobExecutor` 的第三个构造参数设为 `true` 后，宿主才允许自动受理父 Turn。
+
+父 Thread 的自动通知包含 Job ID、子 Thread 和 Turn、终态和限长预览。通过 `get_job` 读取完整
+输出。若 `await_job` 已应用同一终态结果，该提交同时确认通知。等待超时后仍可收到通知。
+其他等待和审批沿用各自的条件。
+
+开启唤醒后，父 Thread 在下一次推理读取通知，或在队列空闲时启动后台 Turn。已排队的用户 Turn
+优先。取消该用户 Turn 后仍可触发唤醒。后台 Turn 无用户输入，其 `turn.queued` 事件使用
+`data.source = "background"`。取消后台 Turn 后，下一次用户 Turn 仍可读取尚未消费的结果。
