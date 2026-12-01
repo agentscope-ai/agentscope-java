@@ -30,14 +30,16 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
 import java.util.stream.Stream;
 
-/** Local filesystem records. A scope snapshot publishes its parts and ready work together. */
+/** Local filesystem records. One atomic snapshot commits all enlisted scopes. */
 final class FileRecordStore implements RecordStore {
     private final Path root;
+    private final Path snapshot;
     private volatile boolean closed;
 
     public void close() {
@@ -54,6 +56,7 @@ final class FileRecordStore implements RecordStore {
     FileRecordStore(Path directory) {
         try {
             root = Files.createDirectories(directory).toRealPath();
+            snapshot = root.resolve("state.json");
         } catch (IOException failure) {
             throw unavailable(failure);
         }
@@ -63,24 +66,58 @@ final class FileRecordStore implements RecordStore {
         return new Capabilities("files", true, false);
     }
 
+    @Override
     public <T> T transaction(String scope, Function<Transaction, T> action) {
-        ensureOpen();
-        var path = root.resolve(DurableJson.digest(scope) + ".json");
         return locked(
-                path,
                 () -> {
-                    var state =
-                            Files.exists(path)
-                                    ? read(path)
-                                    : DurableJson.value(
-                                            Map.of(
-                                                    "scope", scope, "parts", Map.of(), "queues",
-                                                    Map.of()));
-                    var tx = new Tx((ObjectNode) state);
-                    T result = action.apply(tx);
-                    if (tx.changed) publish(path, state);
+                    var state = load();
+                    var batch = new Batch(state, true);
+                    T result = action.apply(batch.scope(scope));
+                    if (batch.apply()) publish(snapshot, state);
                     return result;
                 });
+    }
+
+    @Override
+    public <T> T snapshot(String scope, Function<Transaction, T> action) {
+        return scan(state -> action.apply(new Batch(state, false).scope(scope)));
+    }
+
+    private static final class Batch {
+        final ObjectNode state;
+        final boolean writable;
+        final long now = System.currentTimeMillis();
+        final Map<String, Tx> opened = new LinkedHashMap<>();
+
+        Batch(ObjectNode state, boolean writable) {
+            this.state = state;
+            this.writable = writable;
+        }
+
+        Tx scope(String scope) {
+            return opened.computeIfAbsent(
+                    scope,
+                    key -> {
+                        var record = (ObjectNode) state.get(key);
+                        if (record == null) {
+                            record = (ObjectNode) DurableJson.value(Map.of());
+                            record.putObject("parts");
+                            record.putObject("queues");
+                        }
+                        return new Tx(this, record);
+                    });
+        }
+
+        boolean apply() {
+            boolean changed = false;
+            for (var entry : opened.entrySet()) {
+                if (entry.getValue().changed) {
+                    state.set(entry.getKey(), entry.getValue().record);
+                    changed = true;
+                }
+            }
+            return changed;
+        }
     }
 
     @FunctionalInterface
@@ -88,11 +125,12 @@ final class FileRecordStore implements RecordStore {
         T run() throws IOException;
     }
 
-    private <T> T locked(Path path, LockedOperation<T> operation) {
-        synchronized (locks[Math.floorMod(path.hashCode(), locks.length)]) {
+    private <T> T locked(LockedOperation<T> operation) {
+        ensureOpen();
+        synchronized (locks[Math.floorMod(snapshot.hashCode(), locks.length)]) {
             try (var channel =
                             FileChannel.open(
-                                    root.resolve(path.getFileName() + ".lock"),
+                                    root.resolve("state.lock"),
                                     StandardOpenOption.CREATE,
                                     StandardOpenOption.WRITE);
                     var lock = channel.lock()) {
@@ -104,18 +142,26 @@ final class FileRecordStore implements RecordStore {
     }
 
     private static final class Tx implements Transaction {
-        final long now = System.currentTimeMillis();
+        final Batch batch;
+        final ObjectNode record;
         final ObjectNode parts;
         final ObjectNode queues;
         boolean changed;
 
-        Tx(ObjectNode state) {
-            parts = (ObjectNode) state.required("parts");
-            queues = (ObjectNode) state.required("queues");
+        Tx(Batch batch, ObjectNode record) {
+            this.batch = batch;
+            this.record = record;
+            parts = (ObjectNode) record.required("parts");
+            queues = (ObjectNode) record.required("queues");
+        }
+
+        @Override
+        public Transaction scope(String scope) {
+            return batch.scope(scope);
         }
 
         public long now() {
-            return now;
+            return batch.now;
         }
 
         public JsonNode get(String part) {
@@ -124,6 +170,7 @@ final class FileRecordStore implements RecordStore {
         }
 
         public void put(String part, JsonNode value) {
+            if (!batch.writable) throw new IllegalStateException("Snapshot is read-only");
             if (value == null || value.isNull()) changed |= parts.remove(part) != null;
             else if (!value.equals(parts.get(part))) {
                 parts.set(part, value.deepCopy());
@@ -140,6 +187,7 @@ final class FileRecordStore implements RecordStore {
         }
 
         public void schedule(String queue, String id, long at, JsonNode value) {
+            if (!batch.writable) throw new IllegalStateException("Snapshot is read-only");
             if (at < 0) {
                 if (queues.get(queue) instanceof ObjectNode items) {
                     changed |= items.remove(id) != null;
@@ -153,8 +201,9 @@ final class FileRecordStore implements RecordStore {
         }
     }
 
-    private static JsonNode read(Path path) throws IOException {
-        return DurableJson.parse(Files.readString(path));
+    private ObjectNode load() throws IOException {
+        if (!Files.exists(snapshot)) return (ObjectNode) DurableJson.value(Map.of());
+        return (ObjectNode) DurableJson.parse(Files.readString(snapshot));
     }
 
     private void publish(Path path, JsonNode state) throws IOException {
@@ -184,15 +233,8 @@ final class FileRecordStore implements RecordStore {
         }
     }
 
-    private <T> T scan(Function<Stream<JsonNode>, T> query) {
-        ensureOpen();
-        try (var files = Files.list(root)) {
-            return query.apply(
-                    files.filter(p -> p.getFileName().toString().endsWith(".json"))
-                            .map(path -> locked(path, () -> read(path))));
-        } catch (IOException e) {
-            throw unavailable(e);
-        }
+    private <T> T scan(Function<ObjectNode, T> query) {
+        return locked(() -> query.apply(load()));
     }
 
     private static int limit(int limit) {
@@ -209,10 +251,11 @@ final class FileRecordStore implements RecordStore {
 
     public List<String> keys(String prefix, String after, int limit) {
         return scan(
-                records ->
+                state ->
                         page(
-                                records.filter(r -> r.path("parts").has(""))
-                                        .map(r -> r.required("scope").asText()),
+                                state.properties().stream()
+                                        .filter(entry -> entry.getValue().path("parts").has(""))
+                                        .map(Map.Entry::getKey),
                                 prefix,
                                 after,
                                 limit));
@@ -220,44 +263,43 @@ final class FileRecordStore implements RecordStore {
 
     @Override
     public List<Work> ready(String queue, int limit) {
-        return scan(records -> readyPage(records, queue, limit));
+        return ready(queue, null, limit);
     }
 
     @Override
     public List<Work> ready(String queue, String scope, int limit) {
-        if (scope == null) return ready(queue, limit);
-        ensureOpen();
-        var path = root.resolve(DurableJson.digest(scope) + ".json");
-        return locked(
-                path,
-                () ->
-                        readyPage(
-                                Files.exists(path) ? Stream.of(read(path)) : Stream.empty(),
-                                queue,
-                                limit));
+        return scan(
+                state -> {
+                    var records =
+                            scope == null
+                                    ? state.properties().stream()
+                                    : state.has(scope)
+                                            ? Stream.of(Map.entry(scope, state.get(scope)))
+                                            : Stream.<Map.Entry<String, JsonNode>>empty();
+                    long now = System.currentTimeMillis();
+                    return records.flatMap(
+                                    entry -> readyWork(queue, entry.getKey(), entry.getValue()))
+                            .filter(work -> work.readyAt() <= now)
+                            .sorted(
+                                    Comparator.comparingLong(Work::readyAt)
+                                            .thenComparing(Work::scope)
+                                            .thenComparing(Work::workId))
+                            .limit(limit(limit))
+                            .toList();
+                });
     }
 
-    private static List<Work> readyPage(Stream<JsonNode> records, String queue, int limit) {
-        long now = System.currentTimeMillis();
-        return records.flatMap(
-                        record ->
-                                record.path("queues").path(queue).properties().stream()
-                                        .map(
-                                                item ->
-                                                        new Work(
-                                                                record.required("scope").asText(),
-                                                                item.getKey(),
-                                                                item.getValue()
-                                                                        .required("at")
-                                                                        .asLong(),
-                                                                item.getValue().required("value"))))
-                .filter(work -> work.readyAt() <= now)
-                .sorted(
-                        Comparator.comparingLong(Work::readyAt)
-                                .thenComparing(Work::scope)
-                                .thenComparing(Work::workId))
-                .limit(limit(limit))
-                .toList();
+    private static Stream<Work> readyWork(String queue, String scope, JsonNode record) {
+        return record.path("queues").path(queue).properties().stream()
+                .map(
+                        item -> {
+                            var value = item.getValue();
+                            return new Work(
+                                    scope,
+                                    item.getKey(),
+                                    value.required("at").asLong(),
+                                    value.required("value"));
+                        });
     }
 
     private static DurableException unavailable(IOException e) {

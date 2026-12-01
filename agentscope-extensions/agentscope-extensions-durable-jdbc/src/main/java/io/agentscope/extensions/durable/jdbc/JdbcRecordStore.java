@@ -25,16 +25,59 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
+import jdk.jfr.Enabled;
+import jdk.jfr.Event;
+import jdk.jfr.EventType;
+import jdk.jfr.Name;
+import jdk.jfr.StackTrace;
+import jdk.jfr.Timespan;
 
 /** SQLite/PostgreSQL transactions, with database time and no platform schema dependencies. */
 public final class JdbcRecordStore implements RecordStore {
+    private static final String POSTGRES_TIME =
+            "CAST(EXTRACT(EPOCH FROM clock_timestamp())*1000 AS BIGINT)";
+    private static final String SQLITE_TIME =
+            "CAST((julianday('now') - 2440587.5)*86400000 AS INTEGER)";
+    private static final String POSTGRES_FLUSH =
+            """
+            WITH scope AS (SELECT ?::text AS key),
+                parts AS (SELECT * FROM unnest(?::text[],?::text[]) AS p(part_key,payload)),
+                work AS (SELECT * FROM unnest(?::text[],?::text[],?::bigint[],?::text[])
+                    AS w(queue,work_id,ready_at,payload)),
+                put_parts AS (
+                    INSERT INTO durable_parts(record_key,part_key,payload)
+                    SELECT scope.key,p.part_key,p.payload FROM scope,parts p WHERE p.payload IS NOT NULL
+                    ON CONFLICT(record_key,part_key) DO UPDATE SET payload=excluded.payload),
+                delete_parts AS (
+                    DELETE FROM durable_parts d USING scope,parts p
+                    WHERE d.record_key=scope.key AND d.part_key=p.part_key AND p.payload IS NULL),
+                put_work AS (
+                    INSERT INTO durable_work(queue,record_key,work_id,ready_at,payload)
+                    SELECT w.queue,scope.key,w.work_id,w.ready_at,w.payload FROM scope,work w
+                    WHERE w.ready_at>=0
+                    ON CONFLICT(queue,record_key,work_id) DO UPDATE
+                    SET ready_at=excluded.ready_at,payload=excluded.payload
+                    WHERE durable_work.ready_at<>excluded.ready_at
+                        OR durable_work.payload<>excluded.payload),
+                delete_work AS (
+                    DELETE FROM durable_work d USING scope,work w
+                    WHERE d.record_key=scope.key AND d.queue=w.queue AND d.work_id=w.work_id
+                        AND w.ready_at<0)
+            UPDATE durable_records d SET payload=? FROM scope
+            WHERE d.record_key=scope.key AND d.payload IS DISTINCT FROM ?
+            """;
+
     public enum Dialect {
         SQLITE,
         POSTGRESQL
@@ -168,64 +211,272 @@ public final class JdbcRecordStore implements RecordStore {
 
     @Override
     public <T> T transaction(String key, Function<Transaction, T> action) {
-        if (key == null || key.length() > 512)
-            throw new IllegalArgumentException("Invalid record key");
-        try (Connection c = connect()) {
-            c.setAutoCommit(false);
+        return transact(key, action, true, null);
+    }
+
+    @Override
+    public <T> T transaction(
+            String key, String operation, String identity, Function<Transaction, T> action) {
+        return transact(key, action, true, TransactionTiming.create(operation, identity));
+    }
+
+    @Override
+    public <T> T snapshot(String key, Function<Transaction, T> action) {
+        return transact(key, action, false, null);
+    }
+
+    @Override
+    public List<Part> readParts(String scope, String prefix, String after, int limit) {
+        checkKey(scope, 512, "record key");
+        try (var connection = connect()) {
+            return readParts(new Scopes(connection, false, null), scope, prefix, after, limit);
+        } catch (SQLException error) {
+            throw unavailable(error);
+        }
+    }
+
+    private List<Part> readParts(
+            Scopes scopes, String scope, String prefix, String after, int limit) {
+        checkLimit(limit);
+        String end = prefixEnd(prefix);
+        try (var statement =
+                scopes.connection.prepareStatement(
+                        "SELECT part_key,payload FROM durable_parts WHERE record_key=? AND "
+                                + keyRange(orderedKey("part_key"), end))) {
+            statement.setString(1, scope);
+            bindRange(statement, 2, prefix, end, after, limit);
+            try (var rows =
+                    scopes.query(
+                            statement,
+                            scopes.timing == null ? null : "part.scan." + partType(prefix))) {
+                var page = new ArrayList<Part>();
+                while (rows.next())
+                    page.add(new Part(rows.getString(1), DurableJson.parse(rows.getString(2))));
+                return List.copyOf(page);
+            }
+        } catch (SQLException error) {
+            throw unavailable(error);
+        }
+    }
+
+    @Name("io.agentscope.DurableJdbcWrite")
+    @Enabled(false)
+    @StackTrace(false)
+    private static final class TransactionTiming extends Event {
+        private static final EventType TYPE = EventType.getEventType(TransactionTiming.class);
+        String operation;
+        String identity;
+        String outcome = "failed";
+        @Timespan long borrowNanos;
+        @Timespan long holdNanos;
+        @Timespan long commitNanos;
+        String statements;
+        private transient StringBuilder steps = new StringBuilder();
+
+        static TransactionTiming create(String operation, String identity) {
+            if (!TYPE.isEnabled()) return null;
+            var event = new TransactionTiming();
+            event.operation = operation;
+            event.identity = identity;
+            event.begin();
+            return event;
+        }
+
+        void sql(String label, long started) {
+            if (!steps.isEmpty()) steps.append(',');
+            steps.append(label).append(':').append(System.nanoTime() - started);
+        }
+
+        void finish() {
+            statements = steps.toString();
+            commit();
+        }
+    }
+
+    private Connection borrow(TransactionTiming timing) throws SQLException {
+        if (timing == null) return connect();
+        long started = System.nanoTime();
+        try {
+            return connect();
+        } finally {
+            timing.borrowNanos = System.nanoTime() - started;
+        }
+    }
+
+    private <T> T transact(
+            String key,
+            Function<Transaction, T> action,
+            boolean writable,
+            TransactionTiming timing) {
+        long borrowedAt = 0;
+        try (Connection connection = borrow(timing)) {
+            if (timing != null) borrowedAt = System.nanoTime();
+            if (!writable && dialect == Dialect.POSTGRESQL) {
+                connection.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
+                connection.setReadOnly(true);
+            }
+            connection.setAutoCommit(false);
             try {
-                try (var s =
-                        c.prepareStatement(
-                                "INSERT INTO durable_records(record_key,payload) VALUES (?,NULL) ON"
-                                        + " CONFLICT(record_key) DO NOTHING")) {
-                    s.setString(1, key);
-                    s.executeUpdate();
-                }
-                try (var s =
-                        c.prepareStatement(
-                                "SELECT payload FROM durable_records WHERE record_key=?"
-                                        + (dialect == Dialect.POSTGRESQL ? " FOR UPDATE" : ""))) {
-                    s.setString(1, key);
-                    try (var rs = s.executeQuery()) {
-                        if (!rs.next()) throw new SQLException("Missing transaction record");
+                var transaction = new Scopes(connection, writable, timing);
+                T result = action.apply(transaction.open(key));
+                if (writable) for (var parts : transaction.opened.values()) parts.flush();
+                if (timing == null) connection.commit();
+                else {
+                    long started = System.nanoTime();
+                    try {
+                        connection.commit();
+                        timing.outcome = "committed";
+                    } finally {
+                        timing.commitNanos = System.nanoTime() - started;
                     }
                 }
-                T result = action.apply(new Parts(c, key, time(c)));
-                c.commit();
                 return result;
-            } catch (SQLException | RuntimeException | Error e) {
+            } catch (SQLException | RuntimeException | Error error) {
                 try {
-                    c.rollback();
+                    connection.rollback();
                 } catch (SQLException rollback) {
-                    e.addSuppressed(rollback);
+                    error.addSuppressed(rollback);
                 }
-                throw e;
+                throw error;
             }
-        } catch (SQLException e) {
-            throw unavailable(e);
+        } catch (SQLException error) {
+            throw unavailable(error);
+        } finally {
+            if (timing != null) {
+                if (borrowedAt != 0) timing.holdNanos = System.nanoTime() - borrowedAt;
+                else timing.outcome = "borrow_failed";
+                timing.finish();
+            }
         }
     }
 
-    private long time(Connection c) throws SQLException {
-        String sql =
-                dialect == Dialect.SQLITE
-                        ? "SELECT CAST((julianday('now') - 2440587.5)*86400000 AS INTEGER)"
-                        : "SELECT CAST(EXTRACT(EPOCH FROM clock_timestamp())*1000 AS BIGINT)";
-        try (var s = c.createStatement();
-                var rs = s.executeQuery(sql)) {
-            rs.next();
-            return rs.getLong(1);
+    private final class Scopes {
+        private final Connection connection;
+        private final boolean writable;
+        private final TransactionTiming timing;
+        private final Map<String, Parts> opened = new LinkedHashMap<>();
+
+        private Scopes(Connection connection, boolean writable, TransactionTiming timing) {
+            this.connection = connection;
+            this.writable = writable;
+            this.timing = timing;
+        }
+
+        private ResultSet query(PreparedStatement statement, String label) throws SQLException {
+            long started = timing == null ? 0 : System.nanoTime();
+            try {
+                return statement.executeQuery();
+            } finally {
+                if (timing != null) timing.sql(label, started);
+            }
+        }
+
+        private void write(PreparedStatement statement, String label, boolean batch)
+                throws SQLException {
+            long started = timing == null ? 0 : System.nanoTime();
+            try {
+                if (batch) statement.executeBatch();
+                else statement.executeUpdate();
+            } finally {
+                if (timing != null) timing.sql(label, started);
+            }
+        }
+
+        private Parts open(String key) throws SQLException {
+            if (key == null || key.length() > 512)
+                throw new IllegalArgumentException("Invalid record key");
+            var existing = opened.get(key);
+            if (existing != null) return existing;
+
+            LockedRecord record;
+            if (writable) {
+                record = dialect == Dialect.POSTGRESQL ? lockRecord(this, key) : null;
+                if (record == null) {
+                    // The insert also starts a SQLite write transaction before its first read.
+                    try (var statement =
+                            connection.prepareStatement(
+                                    "INSERT INTO durable_records(record_key,payload) VALUES"
+                                            + " (?,NULL) ON CONFLICT(record_key) DO NOTHING")) {
+                        statement.setString(1, key);
+                        write(statement, "root.create", false);
+                    }
+                    record = lockRecord(this, key);
+                    if (record == null) throw new SQLException("Missing transaction record");
+                }
+            } else {
+                try (var statement =
+                        connection.prepareStatement(
+                                "SELECT (SELECT payload FROM durable_records WHERE record_key=?), "
+                                        + clockExpression())) {
+                    statement.setString(1, key);
+                    try (var rows = statement.executeQuery()) {
+                        rows.next();
+                        record = new LockedRecord(rows.getString(1), rows.getLong(2));
+                    }
+                }
+            }
+            var parts = new Parts(this, key, record.now(), record.payload());
+            opened.put(key, parts);
+            return parts;
         }
     }
+
+    private record LockedRecord(String payload, long now) {}
+
+    private LockedRecord lockRecord(Scopes scopes, String key) throws SQLException {
+        // The outer expression is evaluated after the CTE has obtained the lock.
+        String sql =
+                dialect == Dialect.POSTGRESQL
+                        ? "WITH locked AS (SELECT payload FROM durable_records WHERE record_key=?"
+                                + " FOR UPDATE) SELECT payload, "
+                                + POSTGRES_TIME
+                                + " FROM locked"
+                        : "SELECT payload, "
+                                + SQLITE_TIME
+                                + " FROM durable_records WHERE record_key=?";
+        try (var statement = scopes.connection.prepareStatement(sql)) {
+            statement.setString(1, key);
+            try (var rows = scopes.query(statement, "root.lock")) {
+                return rows.next() ? new LockedRecord(rows.getString(1), rows.getLong(2)) : null;
+            }
+        }
+    }
+
+    private String clockExpression() {
+        return dialect == Dialect.POSTGRESQL ? POSTGRES_TIME : SQLITE_TIME;
+    }
+
+    private record WorkIdentity(String queue, String id) {}
+
+    private record ScheduledWork(long readyAt, String payload) {}
 
     private final class Parts implements Transaction {
+        private final Scopes scopes;
         private final Connection connection;
         private final String scope;
         private final long now;
+        private final String originalRoot;
+        private String rootPayload;
+        private final Map<String, String> reads = new LinkedHashMap<>();
+        private final Map<String, String> writes = new LinkedHashMap<>();
+        private final Map<WorkIdentity, ScheduledWork> work = new LinkedHashMap<>();
 
-        Parts(Connection connection, String scope, long now) {
-            this.connection = connection;
+        Parts(Scopes scopes, String scope, long now, String rootPayload) {
+            this.scopes = scopes;
+            this.connection = scopes.connection;
             this.scope = scope;
             this.now = now;
+            this.rootPayload = rootPayload;
+            this.originalRoot = rootPayload;
+        }
+
+        @Override
+        public Transaction scope(String key) {
+            try {
+                return scopes.open(key);
+            } catch (SQLException error) {
+                throw unavailable(error);
+            }
         }
 
         public long now() {
@@ -233,53 +484,147 @@ public final class JdbcRecordStore implements RecordStore {
         }
 
         public JsonNode get(String part) {
-            try (var s =
+            if (part.isEmpty()) return rootPayload == null ? null : DurableJson.parse(rootPayload);
+            if (reads.containsKey(part)) {
+                String payload = reads.get(part);
+                return payload == null ? null : DurableJson.parse(payload);
+            }
+            try (var statement =
                     connection.prepareStatement(
-                            part.isEmpty()
-                                    ? "SELECT payload FROM durable_records WHERE record_key=?"
-                                    : "SELECT payload FROM durable_parts WHERE record_key=? AND"
-                                            + " part_key=?")) {
-                s.setString(1, scope);
-                if (!part.isEmpty()) s.setString(2, part);
-                try (var rs = s.executeQuery()) {
-                    if (!rs.next()) return null;
-                    String value = rs.getString(1);
-                    return value == null ? null : DurableJson.parse(value);
+                            "SELECT payload FROM durable_parts WHERE record_key=? AND"
+                                    + " part_key=?")) {
+                statement.setString(1, scope);
+                statement.setString(2, part);
+                try (var rows =
+                        scopes.query(
+                                statement,
+                                scopes.timing == null ? null : "part.get." + partType(part))) {
+                    String payload = rows.next() ? rows.getString(1) : null;
+                    reads.put(part, payload);
+                    return payload == null ? null : DurableJson.parse(payload);
                 }
+            } catch (SQLException error) {
+                throw unavailable(error);
+            }
+        }
+
+        @Override
+        public void prefetch(List<String> parts) {
+            var missing =
+                    parts.stream()
+                            .filter(part -> !part.isEmpty() && !reads.containsKey(part))
+                            .distinct()
+                            .toList();
+            // Keep bound parameters within SQLite and PostgreSQL limits.
+            for (int start = 0; start < missing.size(); start += 256) {
+                var batch = missing.subList(start, Math.min(start + 256, missing.size()));
+                String parameters = String.join(",", Collections.nCopies(batch.size(), "?"));
+                try (var statement =
+                        connection.prepareStatement(
+                                "SELECT part_key,payload FROM durable_parts WHERE record_key=?"
+                                        + " AND part_key IN ("
+                                        + parameters
+                                        + ")")) {
+                    statement.setString(1, scope);
+                    for (int i = 0; i < batch.size(); i++) statement.setString(i + 2, batch.get(i));
+                    try (var rows = scopes.query(statement, "part.prefetch")) {
+                        while (rows.next()) reads.put(rows.getString(1), rows.getString(2));
+                    }
+                    for (String part : batch) reads.putIfAbsent(part, null);
+                } catch (SQLException error) {
+                    throw unavailable(error);
+                }
+            }
+        }
+
+        public void put(String part, JsonNode value) {
+            requireWritable();
+            if (part.length() > 512)
+                throw new IllegalArgumentException("Part key exceeds 512 characters");
+            String payload = value == null || value.isNull() ? null : value.toString();
+            if (part.isEmpty()) rootPayload = payload;
+            else {
+                writes.put(part, payload);
+                reads.put(part, payload);
+            }
+        }
+
+        private void requireWritable() {
+            if (!scopes.writable)
+                throw new IllegalStateException("Cannot mutate a read-only snapshot");
+        }
+
+        private void flushParts() {
+            if (writes.isEmpty()) return;
+            try (var upsert =
+                            connection.prepareStatement(
+                                    "INSERT INTO durable_parts(record_key,part_key,payload)"
+                                            + " VALUES (?,?,?) ON CONFLICT(record_key,part_key) DO"
+                                            + " UPDATE SET payload=excluded.payload");
+                    var delete =
+                            connection.prepareStatement(
+                                    "DELETE FROM durable_parts WHERE record_key=? AND"
+                                            + " part_key=?")) {
+                for (var entry : writes.entrySet()) {
+                    String payload = entry.getValue();
+                    var statement = payload == null ? delete : upsert;
+                    statement.setString(1, scope);
+                    statement.setString(2, entry.getKey());
+                    if (payload != null) statement.setString(3, payload);
+                    statement.addBatch();
+                }
+                scopes.write(upsert, "part.upsert", true);
+                scopes.write(delete, "part.delete", true);
+                writes.clear();
             } catch (SQLException e) {
                 throw unavailable(e);
             }
         }
 
-        public void put(String part, JsonNode value) {
-            if (part.length() > 512)
-                throw new IllegalArgumentException("Part key exceeds 512 characters");
-            boolean absent = value == null || value.isNull();
-            String sql =
-                    part.isEmpty()
-                            ? "UPDATE durable_records SET payload=? WHERE record_key=?"
-                            : absent
-                                    ? "DELETE FROM durable_parts WHERE record_key=? AND part_key=?"
-                                    : "INSERT INTO durable_parts(record_key,part_key,payload)"
-                                            + " VALUES (?,?,?) ON CONFLICT(record_key,part_key) DO"
-                                            + " UPDATE SET payload=excluded.payload";
-            try (var s = connection.prepareStatement(sql)) {
-                if (part.isEmpty()) {
-                    s.setString(1, absent ? null : value.toString());
-                    s.setString(2, scope);
-                } else {
-                    s.setString(1, scope);
-                    s.setString(2, part);
-                    if (!absent) s.setString(3, value.toString());
+        private void flush() throws SQLException {
+            if (dialect == Dialect.POSTGRESQL) {
+                flushPostgres();
+                return;
+            }
+            flushParts();
+            flushWork();
+            if (!Objects.equals(originalRoot, rootPayload)) {
+                try (var statement =
+                        connection.prepareStatement(
+                                "UPDATE durable_records SET payload=? WHERE record_key=?")) {
+                    statement.setString(1, rootPayload);
+                    statement.setString(2, scope);
+                    scopes.write(statement, "root.update", false);
                 }
-                s.executeUpdate();
-            } catch (SQLException e) {
-                throw unavailable(e);
+            }
+        }
+
+        private void flushPostgres() throws SQLException {
+            if (writes.isEmpty() && work.isEmpty() && Objects.equals(originalRoot, rootPayload))
+                return;
+            try (var statement = connection.prepareStatement(POSTGRES_FLUSH)) {
+                statement.setString(1, scope);
+                statement.setObject(2, writes.keySet().toArray(String[]::new));
+                statement.setObject(3, writes.values().toArray(String[]::new));
+                statement.setObject(
+                        4, work.keySet().stream().map(WorkIdentity::queue).toArray(String[]::new));
+                statement.setObject(
+                        5, work.keySet().stream().map(WorkIdentity::id).toArray(String[]::new));
+                statement.setObject(
+                        6, work.values().stream().map(ScheduledWork::readyAt).toArray(Long[]::new));
+                statement.setObject(
+                        7,
+                        work.values().stream().map(ScheduledWork::payload).toArray(String[]::new));
+                statement.setString(8, rootPayload);
+                statement.setString(9, rootPayload);
+                scopes.write(statement, "mutation.flush", false);
+                writes.clear();
             }
         }
 
         public List<String> keys(String prefix, String after, int limit) {
             checkLimit(limit);
+            flushParts();
             String key = orderedKey("part_key");
             String end = prefixEnd(prefix);
             try (var s =
@@ -288,7 +633,10 @@ public final class JdbcRecordStore implements RecordStore {
                                     + keyRange(key, end))) {
                 s.setString(1, scope);
                 bindRange(s, 2, prefix, end, after, limit);
-                try (var rs = s.executeQuery()) {
+                try (var rs =
+                        scopes.query(
+                                s,
+                                scopes.timing == null ? null : "part.keys." + partType(prefix))) {
                     var keys = new ArrayList<String>();
                     while (rs.next()) keys.add(rs.getString(1));
                     return List.copyOf(keys);
@@ -298,32 +646,90 @@ public final class JdbcRecordStore implements RecordStore {
             }
         }
 
-        public void schedule(String queue, String workId, long readyAt, JsonNode value) {
-            checkKey(queue, 256, "queue");
-            checkKey(workId, 512, "workId");
-            if (readyAt >= 0) Objects.requireNonNull(value, "work value");
+        @Override
+        public List<Part> parts(String prefix, String after, int limit) {
+            flushParts();
+            return JdbcRecordStore.this.readParts(scopes, scope, prefix, after, limit);
+        }
+
+        @Override
+        public JsonNode floor(String prefix, String through) {
+            flushParts();
+            String key = orderedKey("part_key");
             try (var s =
                     connection.prepareStatement(
-                            readyAt < 0
-                                    ? "DELETE FROM durable_work WHERE queue=? AND record_key=?"
-                                            + " AND work_id=?"
-                                    : "INSERT INTO"
-                                          + " durable_work(queue,record_key,work_id,ready_at,payload)"
-                                          + " VALUES (?,?,?,?,?) ON"
-                                          + " CONFLICT(queue,record_key,work_id) DO UPDATE SET"
-                                          + " ready_at=excluded.ready_at,payload=excluded.payload")) {
-                s.setString(1, queue);
-                s.setString(2, scope);
-                s.setString(3, workId);
-                if (readyAt >= 0) {
-                    s.setLong(4, readyAt);
-                    s.setString(5, value.toString());
+                            "SELECT payload FROM durable_parts WHERE record_key=? AND "
+                                    + key
+                                    + ">=? AND "
+                                    + key
+                                    + "<=? ORDER BY "
+                                    + key
+                                    + " DESC LIMIT 1")) {
+                s.setString(1, scope);
+                s.setString(2, prefix);
+                s.setString(3, through);
+                try (var rows =
+                        scopes.query(
+                                s,
+                                scopes.timing == null ? null : "part.floor." + partType(prefix))) {
+                    return rows.next() ? DurableJson.parse(rows.getString(1)) : null;
                 }
-                s.executeUpdate();
             } catch (SQLException e) {
                 throw unavailable(e);
             }
         }
+
+        public void schedule(String queue, String workId, long readyAt, JsonNode value) {
+            requireWritable();
+            checkKey(queue, 256, "queue");
+            checkKey(workId, 512, "workId");
+            if (readyAt >= 0) Objects.requireNonNull(value, "work value");
+            work.put(
+                    new WorkIdentity(queue, workId),
+                    new ScheduledWork(readyAt, readyAt < 0 ? null : value.toString()));
+        }
+
+        private void flushWork() throws SQLException {
+            if (work.isEmpty()) return;
+            try (var upsert =
+                            connection.prepareStatement(
+                                    "INSERT INTO"
+                                        + " durable_work(queue,record_key,work_id,ready_at,payload)"
+                                        + " VALUES (?,?,?,?,?) ON"
+                                        + " CONFLICT(queue,record_key,work_id) DO UPDATE SET"
+                                        + " ready_at=excluded.ready_at,payload=excluded.payload"
+                                        + " WHERE durable_work.ready_at<>excluded.ready_at OR"
+                                        + " durable_work.payload<>excluded.payload");
+                    var delete =
+                            connection.prepareStatement(
+                                    "DELETE FROM durable_work WHERE queue=? AND record_key=? AND"
+                                            + " work_id=?")) {
+                for (var entry : work.entrySet()) {
+                    var scheduled = entry.getValue();
+                    var statement = scheduled.readyAt() < 0 ? delete : upsert;
+                    statement.setString(1, entry.getKey().queue());
+                    statement.setString(2, scope);
+                    statement.setString(3, entry.getKey().id());
+                    if (scheduled.readyAt() >= 0) {
+                        statement.setLong(4, scheduled.readyAt());
+                        statement.setString(5, scheduled.payload());
+                    }
+                    statement.addBatch();
+                }
+                scopes.write(upsert, "work.upsert", true);
+                scopes.write(delete, "work.delete", true);
+            }
+        }
+    }
+
+    private static String partType(String part) {
+        int first = part.indexOf(':');
+        if (first < 0) return "part";
+        if (!part.startsWith("thread-data:") && !part.startsWith("turn-data:"))
+            return part.substring(0, first);
+        int second = part.indexOf(':', first + 1);
+        int third = part.indexOf(':', second + 1);
+        return third < 0 ? "data" : part.substring(second + 1, third);
     }
 
     @Override
@@ -340,13 +746,14 @@ public final class JdbcRecordStore implements RecordStore {
                 var s =
                         c.prepareStatement(
                                 "SELECT record_key,work_id,ready_at,payload FROM durable_work"
-                                        + " WHERE queue=? AND ready_at<=?"
+                                        + " WHERE queue=? AND ready_at<=(SELECT "
+                                        + clockExpression()
+                                        + ")"
                                         + scopeFilter
                                         + " ORDER BY ready_at,record_key,work_id LIMIT ?")) {
             s.setString(1, queue);
-            s.setLong(2, time(c));
-            if (scope != null) s.setString(3, scope);
-            s.setInt(scope == null ? 3 : 4, limit);
+            if (scope != null) s.setString(2, scope);
+            s.setInt(scope == null ? 2 : 3, limit);
             try (var rs = s.executeQuery()) {
                 var result = new ArrayList<Work>();
                 while (rs.next())

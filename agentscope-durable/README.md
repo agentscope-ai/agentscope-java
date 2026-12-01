@@ -166,9 +166,10 @@ var current = turn.status();
 var history = session.history(null, 100);
 ```
 
-For continuous observation, `session.observe(onSnapshot, onEvent)` delivers a
-consistent snapshot followed by events. The overload taking a saved cursor resumes
-replay, and expired cursors trigger snapshot resynchronization. HTTP hosts expose
+For continuous observation, use `subscribeEvents` with
+`EventStreamOptions.builder().fromSnapshot().build()` to receive a consistent snapshot
+and then follow its cursor. Use `after(savedCursor)` to resume replay. Expired cursors
+trigger snapshot resynchronization. HTTP hosts expose
 the same model through SSE and `Last-Event-ID`. Message IDs and attempt/revision
 rules let clients replace partial output rather than append replayed text twice.
 Closing the stream stops observation; it does not cancel the task.
@@ -398,8 +399,9 @@ Infrastructure extensions all live in [`../agentscope-extensions`](../agentscope
 | [durable-mcp](../agentscope-extensions/agentscope-extensions-durable-mcp) | MCP connections and explicit recovery extensions |
 
 `LocalBackend.open(directory)` uses SQLite without an external database service.
-Choose `LocalBackend.file(directory)` for a pure-file backend. It rewrites one scope
-per commit and scans scope files for ready work. PostgreSQL requires a service and an explicit dependency
+Choose `LocalBackend.file(directory)` for a pure-file backend. Each commit atomically
+replaces the complete record snapshot in `records/state.json`. Use SQLite for
+larger local stores. PostgreSQL requires a service and an explicit dependency
 on the optional `org.postgresql:postgresql` driver. Applications own models, pools,
 credentials, resource authorization and host lifecycle.
 

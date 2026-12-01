@@ -38,6 +38,7 @@ import java.util.Map;
 final class ModelCapture {
     static final String OUTCOME = "durableModelOutcome";
     private static final long MAX_BYTES = 16L * 1024 * 1024;
+    private final Map<String, Object> request;
     private final String replayHash;
     private final ReasoningContext content = new ReasoningContext("durable");
     private final List<ContentBlock> additional = new ArrayList<>();
@@ -46,6 +47,11 @@ final class ModelCapture {
     private String id;
     private String finishReason;
     private long bytes;
+
+    ModelCapture() {
+        this.request = Map.of();
+        this.replayHash = null;
+    }
 
     ModelCapture(
             String model,
@@ -60,8 +66,9 @@ final class ModelCapture {
         data.put("messages", messages);
         data.put("tools", tools);
         data.put("options", options);
+        this.request = freeze(data);
         this.replayHash = replayHash;
-        if (JsonUtils.getJsonCodec().toJson(data).length() > MAX_BYTES)
+        if (JsonUtils.getJsonCodec().toJson(request).length() > MAX_BYTES)
             throw new DurableException(
                     DurableException.Code.INVALID, "Model request exceeds capture limit");
     }
@@ -106,25 +113,28 @@ final class ModelCapture {
 
     synchronized Map<String, Object> freeze(String status) {
         var outcome = new LinkedHashMap<String, Object>();
+        outcome.put("request", request);
         outcome.put("replayHash", replayHash);
         if (usage != null) outcome.put("usage", freeze(usage));
         if (finishReason != null) outcome.put("finishReason", finishReason);
-        if ("completed".equals(status)) {
-            var message = content.buildFinalMessage();
-            var blocks = new ArrayList<ContentBlock>();
-            if (message != null) blocks.addAll(message.getContent());
-            blocks.addAll(additional);
-            var response =
-                    ChatResponse.builder()
-                            .id(id)
-                            .content(blocks)
-                            .usage(usage)
-                            .metadata(metadata)
-                            .finishReason(finishReason)
-                            .build();
-            outcome.put("responses", List.of(freeze(response)));
-        } else outcome.put("responses", List.of());
+        outcome.put(
+                "responses",
+                "completed".equals(status) ? List.of(freeze(finalResponse())) : List.of());
         return freeze(outcome);
+    }
+
+    synchronized ChatResponse finalResponse() {
+        var message = content.buildFinalMessage();
+        var blocks = new ArrayList<ContentBlock>();
+        if (message != null) blocks.addAll(message.getContent());
+        blocks.addAll(additional);
+        return ChatResponse.builder()
+                .id(id)
+                .content(blocks)
+                .usage(usage)
+                .metadata(metadata)
+                .finishReason(finishReason)
+                .build();
     }
 
     @SuppressWarnings("unchecked")

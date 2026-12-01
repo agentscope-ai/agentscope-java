@@ -46,6 +46,7 @@ public final class ModelContextWindows {
 
     public static final Map<String, Integer> DASHSCOPE =
             Map.ofEntries(
+                    Map.entry("qwen4-max", 1_000_000),
                     // Qwen3.8 series
                     Map.entry("qwen3.8", 1_000_000),
                     // Qwen3.7 series

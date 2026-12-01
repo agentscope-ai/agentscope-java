@@ -33,16 +33,16 @@ Broker ACL 与认证；这不是生产凭据配置。
 两个应用默认使用 `mq-namespace=durable-sandbox`，与 echo 工具场景隔离。
 可用 `durable.brain-hands-tool-in-sandbox.receive-wait` 配置 Brain 的 dispatch 长轮询
 等待时间，默认值为 `1s`。按
-[Durable LiteTopic 配置](../../../../docs/dev/zh/docs/harness/durable.md) 创建以下 LITE 父 Topic：
+[Durable LiteTopic 配置](../../../../docs/dev/zh/docs/harness/durable.md) 创建以下 Topic。
 
-- `durable-sandbox-turn-dispatch`
+- `durable-sandbox-turn-ready`（NORMAL）
 - `durable-sandbox-turn-signal`
 - `durable-sandbox-turn-owner`
 - `durable-sandbox-hands-commands`
 - `durable-sandbox-hands-controls`
 - `durable-sandbox-hands-updates`
 
-为每个父 Topic 配置 Shared 消费组及生产和消费权限。owner 组使用显式订阅，其余使用 wildcard。
+为每个 Topic 配置消费组及收发权限。LITE 的 owner 组使用显式订阅，其他 LITE 组使用 wildcard。
 两个应用必须使用
 相同 MQ namespace、业务 namespace 和 session ID；不要让独立 Brain 数据库混用同一消费组。
 

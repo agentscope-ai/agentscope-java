@@ -124,7 +124,7 @@ public final class RecordObjectStore implements ObjectStore {
         byte[] hit = cached(reference);
         if (hit != null) return hit.clone();
         byte[] loaded =
-                records.transaction(
+                records.snapshot(
                         "object:" + reference.key(),
                         tx -> {
                             var existing = tx.get("");

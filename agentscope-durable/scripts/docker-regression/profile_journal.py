@@ -124,21 +124,21 @@ def profile(container, database, user, milestones, detail_turn=None):
         if "chunked" in stored:
             root = stored["chunked"]
             key = root["reference"]["digest"]
-            references.add(key)
-            if root["levels"]:
-                index_references.add(key)
+            def visit(digest, level):
+                data = objects[digest][0]
+                if digest in references:
+                    return
+                references.add(digest)
+                if level:
+                    index_references.add(digest)
+                    for _, child in DESCRIPTOR.iter_unpack(data):
+                        visit(child.hex(), level - 1)
+
+            visit(key, root["levels"])
             index = objects[key][0]
-            for level in range(root["levels"], 0, -1):
-                keys = [digest.hex() for _, digest in DESCRIPTOR.iter_unpack(index)]
-                references.update(keys)
-                if level > 1:
-                    index_references.update(keys)
-                # The first leaf holds the journal envelope. Avoid reconstructing the history.
-                index = (
-                    objects[keys[0]][0]
-                    if level == 1
-                    else b"".join(objects[k][0] for k in keys)
-                )
+            for _ in range(root["levels"]):
+                _, child = DESCRIPTOR.unpack_from(index)
+                index = objects[child.hex()][0]
 
             def header(field):
                 match = re.search(rb'"' + field + rb'":"([^"]+)"', index)

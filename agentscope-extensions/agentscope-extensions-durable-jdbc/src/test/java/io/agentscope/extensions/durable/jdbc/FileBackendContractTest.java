@@ -17,6 +17,7 @@
 package io.agentscope.extensions.durable.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.durable.DurableJson;
@@ -46,6 +47,13 @@ public class FileBackendContractTest extends SessionBackendContract {
         try (var store = openStore()) {
             int count = store.transaction("counter", tx -> tx.get("").asInt());
             assertEquals(40, count);
+            store.snapshot(
+                    "counter",
+                    tx -> {
+                        assertEquals(40, tx.scope("mirror").get("").asInt());
+                        assertNull(tx.scope("unfinished").get(""));
+                        return null;
+                    });
             assertTrue(store.ready("unfinished", 1).isEmpty());
         }
     }
@@ -73,8 +81,12 @@ public class FileBackendContractTest extends SessionBackendContract {
                             tx.put(
                                     "",
                                     DurableJson.value(previous == null ? 1 : previous.asInt() + 1));
+                            tx.scope("mirror").put("", tx.get(""));
                             if (args[1].equals("crash")) {
-                                tx.schedule("unfinished", "one", 0, DurableJson.value("pending"));
+                                var unfinished = tx.scope("unfinished");
+                                unfinished.put("", DurableJson.value("pending"));
+                                unfinished.schedule(
+                                        "unfinished", "one", 0, DurableJson.value("pending"));
                                 Runtime.getRuntime().halt(73);
                             }
                             return null;
