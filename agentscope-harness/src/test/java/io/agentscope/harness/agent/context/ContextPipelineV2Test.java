@@ -30,6 +30,7 @@ import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.ImageBlock;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
@@ -418,11 +419,23 @@ class ContextPipelineV2Test {
         }
         messages.add(projection);
         var input = new ModelCallInput(messages, List.of(), null, model(10000));
+        Msg expectedProjection =
+                projection.withMetadata(
+                        Map.of(
+                                Msg.METADATA_SYNTHETIC,
+                                true,
+                                Msg.METADATA_REMINDER_KIND,
+                                "subagent_state",
+                                MessageMetadataKeys.CACHE_CONTROL,
+                                Boolean.FALSE));
         var plain =
                 new HarnessContextBuilder(ContextPolicy.defaults(), null, null)
                         .prepare(mock(Agent.class), rc, input, "plain", Purpose.REASONING)
                         .block();
-        assertEquals(messages, plain.messages());
+        assertEquals(
+                messages.subList(0, messages.size() - 1),
+                plain.messages().subList(0, messages.size() - 1));
+        assertEquals(expectedProjection, plain.messages().get(plain.messages().size() - 1));
         var calls = new AtomicInteger();
         var prepared =
                 new HarnessContextBuilder(
@@ -439,7 +452,7 @@ class ContextPipelineV2Test {
                                         .get("context.covered_messages"))
                         .contains(notice.getId()));
         assertFalse(state.contextMutable().contains(projection));
-        assertEquals(projection, prepared.messages().get(prepared.messages().size() - 1));
+        assertEquals(expectedProjection, prepared.messages().get(prepared.messages().size() - 1));
     }
 
     @ParameterizedTest

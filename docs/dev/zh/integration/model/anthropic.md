@@ -68,6 +68,17 @@ GenerateOptions legacyOptions = GenerateOptions.builder()
 
 如果 HTTP 错误包含服务端错误码或请求 ID，AgentScope 会在失败信息中附上可用的字段。
 
+## 提示词缓存（Prompt caching）
+
+可以通过单次请求的选项或 `defaultOptions` 设置 `GenerateOptions.builder().cacheControl(true).build()` 开启自动缓存断点，也可在 `AnthropicChatModel.builder()` 上通过 `cacheTtl("1h")` 配置 TTL（默认为 Anthropic 5 分钟 ephemeral 缓存）。开启后，AgentScope 会为最后一个非延迟加载的客户端工具定义、前置系统提示词以及最近一条可缓存的对话消息打上 `cache_control` 断点，并在工具、system 与消息之间严格遵守 Anthropic 的 4 断点上限。
+
+可通过消息元数据 `MessageMetadataKeys.CACHE_CONTROL` 进行消息级覆盖：
+
+- `true`：即使未开启全局 `GenerateOptions.cacheControl`，也会显式为该消息（或首条 `SYSTEM` 提示词）添加 `cache_control`。
+- `false`：将该消息（或首条 `SYSTEM` 提示词）排除在缓存之外；开启自动缓存时，断点会倒序回退到之前最近一条可缓存消息（例如自动跳过 Harness 尾部瞬态投影和纯 Thinking 消息）。
+
+当 `GenerateOptions.cacheControl` 为 `null` 或 `false` 时，不会输出任何自动 `cache_control` 标记。
+
 ## 服务端工具
 
 Anthropic 内置工具由 Anthropic 在模型服务端执行，不会进入 AgentScope 本地 Toolkit。使用 SDK

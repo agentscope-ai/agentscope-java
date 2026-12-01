@@ -74,6 +74,26 @@ factories. Start-of-conversation system instructions continue to use the top-lev
 When the service includes an error code or request ID in an HTTP failure,
 AgentScope includes the available fields in the reported error.
 
+## Prompt caching
+
+Enable automatic prompt-caching breakpoints per request or via `defaultOptions` with
+`GenerateOptions.builder().cacheControl(true).build()`, and optionally configure `cacheTtl("1h")` on
+`AnthropicChatModel.builder()` (defaulting to Anthropic's 5-minute ephemeral cache). When enabled,
+AgentScope marks the last eager client tool definition, the leading system prompt, and the latest
+cacheable conversation message, while enforcing Anthropic's 4-breakpoint limit across tools, system,
+and messages.
+
+You can override caching at the message level with `MessageMetadataKeys.CACHE_CONTROL`:
+
+- `true` explicitly places `cache_control` on that message (or leading `SYSTEM` prompt) even when
+  `GenerateOptions.cacheControl` is not enabled.
+- `false` excludes that message (or leading `SYSTEM` prompt) from `cache_control` and causes
+  automatic placement to fall back backward to the latest preceding cacheable message (including
+  skipping Harness trailing transient projections and thinking-only messages).
+
+When `GenerateOptions.cacheControl` is `null` or `false`, no automatic `cache_control` markers are
+emitted.
+
 ## Server-side tools
 
 Anthropic built-in tools run on Anthropic's infrastructure instead of the local AgentScope toolkit.

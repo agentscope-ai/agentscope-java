@@ -140,6 +140,8 @@ Framework origin does not by itself make a message transient. Persisted subagent
 
 Persisted notifications are recognized by message ID, including after copying or deserialization. This does not make request-only content or metadata edits durable: a compacted model view replaces working history only when that view still matches the canonical conversation.
 
+For explicit prompt caching (`GenerateOptions.cacheControl(true)`), Harness marks request-only projections placed after durable conversation history—including a skill catalog moved to the end to avoid a trailing assistant message—with `MessageMetadataKeys.CACHE_CONTROL = false` on the request copy while preserving any caller-supplied value and leaving durable history untouched. Anthropic, DashScope, and OpenAI-compatible formatters scan backward past excluded (`false`) or non-cacheable tail messages so the automatic conversation breakpoint lands on the latest cacheable durable message; when `GenerateOptions.cacheControl` is not enabled, wire output is unchanged.
+
 Tags such as `TASK_STATE`, `RUNTIME_STATE`, and `HARNESS_CONTEXT` identify purpose and origin. They help the model interpret content, but do not authorize an action or isolate untrusted instructions. Tool schemas describe callable tools; [permissions](/dev/en/docs/building-blocks/permission-system) separately decide whether execution may proceed. Filtering tools or omitting a source from the current request does not erase information already present in conversation history.
 
 ## Keep the task visible during long work

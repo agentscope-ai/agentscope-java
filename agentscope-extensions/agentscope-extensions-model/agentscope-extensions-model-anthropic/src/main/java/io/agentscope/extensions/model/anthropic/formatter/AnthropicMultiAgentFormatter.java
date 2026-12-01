@@ -28,6 +28,7 @@ import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.GenerateOptions;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -57,7 +58,6 @@ public class AnthropicMultiAgentFormatter extends AnthropicBaseFormatter {
 
     private final AnthropicMediaConverter mediaConverter;
     private final String conversationHistoryPrompt;
-    private boolean isFirstAgentMessageGroup = true;
 
     /** Create an AnthropicMultiAgentFormatter with default conversation history prompt. */
     public AnthropicMultiAgentFormatter() {
@@ -76,8 +76,19 @@ public class AnthropicMultiAgentFormatter extends AnthropicBaseFormatter {
 
     @Override
     public List<MessageParam> doFormat(List<Msg> msgs) {
+        return formatWithCacheControl(msgs, null, 0);
+    }
+
+    @Override
+    protected List<MessageParam> doFormat(List<Msg> msgs, GenerateOptions options) {
+        return formatWithCacheControl(msgs, options, reservedCacheMarkers());
+    }
+
+    private List<MessageParam> formatWithCacheControl(
+            List<Msg> msgs, GenerateOptions options, int reservedMarkers) {
         List<MessageParam> result = new ArrayList<>();
-        this.isFirstAgentMessageGroup = true;
+        List<Boolean> cacheDirectives = new ArrayList<>();
+        boolean isFirstAgentMessageGroup = true;
 
         // Group messages
         List<MessageGroup> groups = groupMessages(msgs);
@@ -86,14 +97,26 @@ public class AnthropicMultiAgentFormatter extends AnthropicBaseFormatter {
             switch (group.type) {
                 case SYSTEM -> {
                     Msg systemMsg = group.messages.get(0);
-                    result.addAll(messageConverter.convert(List.of(systemMsg)));
+                    result.addAll(messageConverter.convert(List.of(systemMsg), cacheDirectives));
                 }
-                case TOOL_SEQUENCE -> result.addAll(formatToolSequence(group.messages));
-                case AGENT_CONVERSATION -> result.addAll(formatAgentConversation(group.messages));
+                case TOOL_SEQUENCE ->
+                        result.addAll(formatToolSequence(group.messages, cacheDirectives));
+                case AGENT_CONVERSATION -> {
+                    List<MessageParam> conversationParams =
+                            formatAgentConversation(group.messages, isFirstAgentMessageGroup);
+                    isFirstAgentMessageGroup = false;
+                    if (!conversationParams.isEmpty()) {
+                        Boolean directive = lastExplicitCacheDirective(group.messages);
+                        result.addAll(conversationParams);
+                        for (int i = 0; i < conversationParams.size(); i++) {
+                            cacheDirectives.add(directive);
+                        }
+                    }
+                }
             }
         }
 
-        return result;
+        return applyCacheControlPolicy(result, cacheDirectives, options, reservedMarkers);
     }
 
     @Override
@@ -176,14 +199,13 @@ public class AnthropicMultiAgentFormatter extends AnthropicBaseFormatter {
     }
 
     /** Format tool sequence (tool calls and results). */
-    private List<MessageParam> formatToolSequence(List<Msg> messages) {
-        return messageConverter.convert(messages);
+    private List<MessageParam> formatToolSequence(
+            List<Msg> messages, List<Boolean> cacheDirectives) {
+        return messageConverter.convert(messages, cacheDirectives);
     }
 
     /** Format agent conversation messages with history tags. */
-    private List<MessageParam> formatAgentConversation(List<Msg> messages) {
-        boolean isFirst = isFirstAgentMessageGroup;
-        isFirstAgentMessageGroup = false;
+    private List<MessageParam> formatAgentConversation(List<Msg> messages, boolean isFirst) {
 
         String prompt = isFirst ? conversationHistoryPrompt : "";
 

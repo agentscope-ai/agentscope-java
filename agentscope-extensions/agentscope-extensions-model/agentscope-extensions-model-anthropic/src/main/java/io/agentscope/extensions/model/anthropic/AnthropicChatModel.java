@@ -22,8 +22,12 @@ import com.anthropic.errors.AnthropicServiceException;
 import com.anthropic.models.messages.MessageCreateParams;
 import com.anthropic.models.messages.MessageParam;
 import com.anthropic.models.messages.RawMessageStreamEvent;
+import io.agentscope.core.formatter.AbstractBaseFormatter;
+import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.model.ChatModelBase;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
@@ -36,6 +40,7 @@ import io.agentscope.core.model.transport.ProxyConfig;
 import io.agentscope.core.tool.search.ToolSearchMode;
 import io.agentscope.extensions.model.anthropic.formatter.AnthropicBaseFormatter;
 import io.agentscope.extensions.model.anthropic.formatter.AnthropicChatFormatter;
+import io.agentscope.extensions.model.anthropic.formatter.AnthropicMultiAgentFormatter;
 import io.agentscope.extensions.model.anthropic.formatter.AnthropicResponseParser;
 import io.agentscope.extensions.model.anthropic.formatter.AnthropicToolsHelper;
 import io.agentscope.extensions.model.anthropic.tool.AnthropicServerTool;
@@ -315,16 +320,23 @@ public class AnthropicChatModel extends ChatModelBase {
                                     conversationMessages = messages.subList(1, messages.size());
                                 }
 
-                                // Use formatter to convert Msg to Anthropic
-                                // MessageParam
-                                List<MessageParam> formattedMessages =
-                                        formatter.format(conversationMessages);
-
-                                // Apply automatic cache control strategy
-                                // (marks the last message to cache the conversation prefix)
-                                if (cacheControlEnabled) {
+                                // Use formatter to convert Msg to Anthropic MessageParam
+                                List<MessageParam> formattedMessages;
+                                if (usesRequestScopedCacheControl(formatter)) {
+                                    int reservedMarkers =
+                                            countNonMessageCacheMarkers(
+                                                    messages, tools, cacheControlEnabled);
                                     formattedMessages =
-                                            formatter.applyCacheControl(formattedMessages);
+                                            formatter.format(
+                                                    conversationMessages,
+                                                    effectiveOptions,
+                                                    reservedMarkers);
+                                } else {
+                                    formattedMessages = formatter.format(conversationMessages);
+                                    if (cacheControlEnabled) {
+                                        formattedMessages =
+                                                formatter.applyCacheControl(formattedMessages);
+                                    }
                                 }
 
                                 for (MessageParam param : formattedMessages) {
@@ -393,6 +405,76 @@ public class AnthropicChatModel extends ChatModelBase {
                         modelName,
                         "anthropic")
                 .onErrorMap(this::describeServiceError);
+    }
+
+    private static boolean usesRequestScopedCacheControl(AnthropicBaseFormatter formatter) {
+        Class<?> clazz = formatter.getClass();
+        if (clazz == AnthropicChatFormatter.class || clazz == AnthropicMultiAgentFormatter.class) {
+            return true;
+        }
+        Class<?> oneArgDeclarer = findDoFormatDeclarer(clazz, List.class);
+        Class<?> twoArgDeclarer = findDoFormatDeclarer(clazz, List.class, GenerateOptions.class);
+        if (twoArgDeclarer == null || twoArgDeclarer == AbstractBaseFormatter.class) {
+            return false;
+        }
+        return oneArgDeclarer == null || oneArgDeclarer.isAssignableFrom(twoArgDeclarer);
+    }
+
+    private static Class<?> findDoFormatDeclarer(Class<?> start, Class<?>... parameterTypes) {
+        for (Class<?> current = start; current != null; current = current.getSuperclass()) {
+            try {
+                current.getDeclaredMethod("doFormat", parameterTypes);
+                return current;
+            } catch (NoSuchMethodException ignored) {
+                // Walk up superclass chain
+            }
+        }
+        return null;
+    }
+
+    private static int countNonMessageCacheMarkers(
+            List<Msg> messages, List<ToolSchema> tools, boolean cacheControlEnabled) {
+        int markers = 0;
+        if (hasSystemCacheMarker(messages, cacheControlEnabled)) {
+            markers++;
+        }
+        if (cacheControlEnabled && tools != null) {
+            for (ToolSchema tool : tools) {
+                if (!Boolean.TRUE.equals(tool.getDeferLoading())) {
+                    markers++;
+                    break;
+                }
+            }
+        }
+        return markers;
+    }
+
+    private static boolean hasSystemCacheMarker(List<Msg> messages, boolean cacheControlEnabled) {
+        if (messages == null || messages.isEmpty()) {
+            return false;
+        }
+        Msg first = messages.get(0);
+        if (first.getRole() != MsgRole.SYSTEM) {
+            return false;
+        }
+        boolean hasText = false;
+        for (ContentBlock block : first.getContent()) {
+            if (block instanceof TextBlock tb && tb.getText() != null && !tb.getText().isEmpty()) {
+                hasText = true;
+                break;
+            }
+        }
+        if (!hasText) {
+            return false;
+        }
+        Object directive =
+                first.getMetadata() == null
+                        ? null
+                        : first.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL);
+        if (directive instanceof Boolean value) {
+            return value;
+        }
+        return cacheControlEnabled;
     }
 
     private Throwable describeServiceError(Throwable error) {

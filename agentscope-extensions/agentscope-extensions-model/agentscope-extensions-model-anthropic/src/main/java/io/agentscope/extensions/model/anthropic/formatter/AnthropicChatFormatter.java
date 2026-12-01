@@ -19,7 +19,9 @@ import com.anthropic.models.messages.Message;
 import com.anthropic.models.messages.MessageParam;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.GenerateOptions;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -38,7 +40,19 @@ public class AnthropicChatFormatter extends AnthropicBaseFormatter {
 
     @Override
     public List<MessageParam> doFormat(List<Msg> msgs) {
-        return messageConverter.convert(msgs);
+        return formatWithCacheControl(msgs, null, 0);
+    }
+
+    @Override
+    protected List<MessageParam> doFormat(List<Msg> msgs, GenerateOptions options) {
+        return formatWithCacheControl(msgs, options, reservedCacheMarkers());
+    }
+
+    private List<MessageParam> formatWithCacheControl(
+            List<Msg> msgs, GenerateOptions options, int reservedMarkers) {
+        List<Boolean> cacheDirectives = new ArrayList<>();
+        List<MessageParam> formatted = messageConverter.convert(msgs, cacheDirectives);
+        return applyCacheControlPolicy(formatted, cacheDirectives, options, reservedMarkers);
     }
 
     @Override

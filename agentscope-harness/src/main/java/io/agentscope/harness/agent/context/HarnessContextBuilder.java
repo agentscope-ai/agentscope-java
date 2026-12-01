@@ -18,6 +18,7 @@ package io.agentscope.harness.agent.context;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.AgentExecutionHost;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.ToolResultBlock;
@@ -512,7 +513,7 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                                             kind))
                             .build());
         }
-        return layout(copy(input, List.copyOf(messages)), canonical);
+        return layout(copy(input, List.copyOf(messages)), canonical, false);
     }
 
     private static String materialKind(ContextItem item) {
@@ -546,6 +547,11 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
 
     /** Stable layout: system, skills, conversation, pending deliveries, state, references. */
     private static ModelCallInput layout(ModelCallInput input, List<Msg> canonical) {
+        return layout(input, canonical, true);
+    }
+
+    private static ModelCallInput layout(
+            ModelCallInput input, List<Msg> canonical, boolean markTrailingCacheControl) {
         List<Msg> ordered = new ArrayList<>();
         List<Msg> systems =
                 input.messages().stream().filter(msg -> msg.getRole() == MsgRole.SYSTEM).toList();
@@ -595,19 +601,37 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
             }
         }
         int afterSystem = systems.isEmpty() ? 0 : 1;
-        ordered.addAll(deliveries);
-        ordered.addAll(state);
-        ordered.addAll(references);
+        for (Msg delivery : deliveries) {
+            ordered.add(markTrailingCacheControl ? excludeFromAutoCache(delivery) : delivery);
+        }
+        for (Msg entry : state) {
+            ordered.add(markTrailingCacheControl ? excludeFromAutoCache(entry) : entry);
+        }
+        for (Msg reference : references) {
+            ordered.add(markTrailingCacheControl ? excludeFromAutoCache(reference) : reference);
+        }
         if (catalog != null) {
             // A trailing assistant message can be interpreted as a prefill.
             int end = ordered.size();
+            boolean moveToEnd = end > 0 && ordered.get(end - 1).getRole() == MsgRole.ASSISTANT;
             ordered.add(
-                    end > 0 && ordered.get(end - 1).getRole() == MsgRole.ASSISTANT
-                            ? end
-                            : afterSystem,
-                    catalog);
+                    moveToEnd ? end : afterSystem,
+                    moveToEnd && markTrailingCacheControl
+                            ? excludeFromAutoCache(catalog)
+                            : catalog);
         }
         return copy(input, List.copyOf(ordered));
+    }
+
+    private static Msg excludeFromAutoCache(Msg msg) {
+        Map<String, Object> existing = msg.getMetadata();
+        if (existing != null && existing.containsKey(MessageMetadataKeys.CACHE_CONTROL)) {
+            return msg;
+        }
+        Map<String, Object> updated =
+                existing == null ? new LinkedHashMap<>() : new LinkedHashMap<>(existing);
+        updated.put(MessageMetadataKeys.CACHE_CONTROL, Boolean.FALSE);
+        return msg.withMetadata(updated);
     }
 
     private ModelCallInput project(ModelCallInput input, ProjectionSnapshot state) {

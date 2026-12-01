@@ -77,6 +77,10 @@ public class AnthropicMessageConverter {
      * @return List of MessageParam for Anthropic API
      */
     public List<MessageParam> convert(List<Msg> messages) {
+        return convert(messages, null);
+    }
+
+    List<MessageParam> convert(List<Msg> messages, List<Boolean> cacheDirectives) {
         List<MessageParam> result = new ArrayList<>();
 
         for (int i = 0; i < messages.size(); ) {
@@ -85,6 +89,9 @@ public class AnthropicMessageConverter {
                 MessageParam param = convertMessageContent(msg, msg.getContent());
                 if (param != null) {
                     result.add(param);
+                    if (cacheDirectives != null) {
+                        cacheDirectives.add(AnthropicBaseFormatter.cacheControlDirective(msg));
+                    }
                 }
                 i++;
                 continue;
@@ -92,9 +99,14 @@ public class AnthropicMessageConverter {
 
             List<ContentBlockParam> toolResults = new ArrayList<>();
             List<ContentBlockParam> trailingContent = new ArrayList<>();
+            Boolean mergedDirective = null;
             int end = i;
             do {
                 msg = messages.get(end);
+                Boolean directive = AnthropicBaseFormatter.cacheControlDirective(msg);
+                if (directive != null) {
+                    mergedDirective = directive;
+                }
                 List<ContentBlock> nonToolBlocks = new ArrayList<>();
                 for (ContentBlock block : msg.getContent()) {
                     if (block instanceof ToolResultBlock tr && !tr.isServerTool()) {
@@ -107,6 +119,9 @@ public class AnthropicMessageConverter {
                 if (regular != null) {
                     if (msg.getRole() == MsgRole.ASSISTANT) {
                         result.add(regular);
+                        if (cacheDirectives != null) {
+                            cacheDirectives.add(directive);
+                        }
                     } else {
                         trailingContent.addAll(regular.content().asContentBlockParams());
                     }
@@ -119,6 +134,9 @@ public class AnthropicMessageConverter {
 
             toolResults.addAll(trailingContent);
             result.add(MessageParam.ofUserOfContentBlockParams(toolResults));
+            if (cacheDirectives != null) {
+                cacheDirectives.add(mergedDirective);
+            }
         }
         return result;
     }
@@ -315,7 +333,7 @@ public class AnthropicMessageConverter {
      * Extract system message content if present in the first message.
      */
     public String extractSystemMessage(List<Msg> messages) {
-        if (messages.isEmpty()) {
+        if (messages == null || messages.isEmpty()) {
             return null;
         }
 

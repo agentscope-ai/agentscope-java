@@ -22,12 +22,16 @@ import com.anthropic.models.messages.MessageCreateParams;
 import com.anthropic.models.messages.MessageParam;
 import com.anthropic.models.messages.TextBlockParam;
 import io.agentscope.core.formatter.AbstractBaseFormatter;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.extensions.model.anthropic.tool.AnthropicServerTool;
 import java.util.ArrayList;
 import java.util.List;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Abstract base formatter for Anthropic API with shared logic for handling Anthropic-specific
@@ -43,10 +47,19 @@ import java.util.List;
 public abstract class AnthropicBaseFormatter
         extends AbstractBaseFormatter<MessageParam, Object, MessageCreateParams.Builder> {
 
+    private static final Logger log = LoggerFactory.getLogger(AnthropicBaseFormatter.class);
+    static final int MAX_CACHE_MARKERS = 4;
+
     protected final AnthropicMessageConverter messageConverter;
 
     /** Thread-local storage for generation options (passed from applyOptions to applyTools). */
     private final ThreadLocal<GenerateOptions> currentOptions = new ThreadLocal<>();
+
+    /**
+     * Thread-local storage for non-message cache markers already reserved on the request (e.g.,
+     * tools and system prompt).
+     */
+    private final ThreadLocal<Integer> currentReservedCacheMarkers = new ThreadLocal<>();
 
     protected AnthropicBaseFormatter() {
         this.messageConverter = new AnthropicMessageConverter(this::convertToolResultToString);
@@ -121,7 +134,8 @@ public abstract class AnthropicBaseFormatter
      *
      * <p>When {@code cacheControlEnabled} is true, the system prompt is sent as a text block
      * carrying <code>cache_control: {"type": "ephemeral"}</code> so long system prompts can be
-     * cached by Anthropic.
+     * cached by Anthropic. An explicit {@link MessageMetadataKeys#CACHE_CONTROL} boolean on the
+     * first system message overrides {@code cacheControlEnabled}.
      *
      * @param paramsBuilder Anthropic request parameters builder
      * @param messages All messages including potential system message
@@ -136,7 +150,7 @@ public abstract class AnthropicBaseFormatter
             return;
         }
 
-        if (cacheControlEnabled) {
+        if (shouldCacheSystemMessage(messages, cacheControlEnabled)) {
             paramsBuilder.systemOfTextBlockParams(
                     List.of(
                             TextBlockParam.builder()
@@ -146,6 +160,63 @@ public abstract class AnthropicBaseFormatter
         } else {
             paramsBuilder.system(systemMessage);
         }
+    }
+
+    /**
+     * Format AgentScope messages using request-scoped generation options while accounting for
+     * cache-control breakpoints already reserved on tools and system prompts.
+     *
+     * @param msgs list of AgentScope messages
+     * @param options request-scoped generation options; may be {@code null}
+     * @param reservedCacheMarkers number of cache breakpoints already placed outside messages
+     * @return formatted Anthropic messages
+     */
+    public List<MessageParam> format(
+            List<Msg> msgs, GenerateOptions options, int reservedCacheMarkers) {
+        currentReservedCacheMarkers.set(Math.max(0, reservedCacheMarkers));
+        try {
+            return format(msgs, options);
+        } finally {
+            currentReservedCacheMarkers.remove();
+        }
+    }
+
+    int reservedCacheMarkers() {
+        Integer reserved = currentReservedCacheMarkers.get();
+        return reserved != null ? reserved : 0;
+    }
+
+    static Boolean cacheControlDirective(Msg msg) {
+        if (msg == null || msg.getMetadata() == null) {
+            return null;
+        }
+        Object directive = msg.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL);
+        return directive instanceof Boolean value ? value : null;
+    }
+
+    static Boolean lastExplicitCacheDirective(List<Msg> messages) {
+        if (messages == null) {
+            return null;
+        }
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            Boolean directive = cacheControlDirective(messages.get(i));
+            if (directive != null) {
+                return directive;
+            }
+        }
+        return null;
+    }
+
+    static boolean shouldCacheSystemMessage(List<Msg> messages, boolean cacheControlEnabled) {
+        if (messages != null
+                && !messages.isEmpty()
+                && messages.get(0).getRole() == MsgRole.SYSTEM) {
+            Boolean directive = cacheControlDirective(messages.get(0));
+            if (directive != null) {
+                return directive;
+            }
+        }
+        return cacheControlEnabled;
     }
 
     /** Shared ephemeral cache control marker for prompt caching. */
@@ -197,6 +268,121 @@ public abstract class AnthropicBaseFormatter
         List<MessageParam> result = new ArrayList<>(formattedMessages);
         result.set(lastIdx, marked);
         return result;
+    }
+
+    List<MessageParam> applyCacheControlPolicy(
+            List<MessageParam> formattedMessages,
+            List<Boolean> cacheDirectives,
+            GenerateOptions options,
+            int reservedMarkers) {
+        if (formattedMessages == null || formattedMessages.isEmpty()) {
+            return formattedMessages;
+        }
+        if (cacheDirectives == null || formattedMessages.size() != cacheDirectives.size()) {
+            throw new IllegalStateException(
+                    "Cache-control directives do not match formatted messages");
+        }
+
+        CacheControlEphemeral cacheControl = buildCacheControl(this.cacheTtl);
+        List<MessageParam> result = new ArrayList<>(formattedMessages);
+        boolean updated = false;
+        for (int i = 0; i < result.size(); i++) {
+            if (Boolean.TRUE.equals(cacheDirectives.get(i))) {
+                MessageParam original = result.get(i);
+                MessageParam marked = markLastCacheableBlock(original, cacheControl);
+                if (marked != original) {
+                    result.set(i, marked);
+                    updated = true;
+                }
+            }
+        }
+
+        List<MessageParam> working = updated ? result : formattedMessages;
+        return applyAutomaticCacheControl(working, cacheDirectives, options, reservedMarkers);
+    }
+
+    List<MessageParam> applyAutomaticCacheControl(
+            List<MessageParam> formattedMessages,
+            List<Boolean> cacheDirectives,
+            GenerateOptions options,
+            int reservedMarkers) {
+        if (formattedMessages == null
+                || formattedMessages.isEmpty()
+                || options == null
+                || !Boolean.TRUE.equals(options.getCacheControl())) {
+            return formattedMessages;
+        }
+        if (cacheDirectives == null || formattedMessages.size() != cacheDirectives.size()) {
+            throw new IllegalStateException(
+                    "Cache-control directives do not match formatted messages");
+        }
+
+        int totalMarkers = Math.max(0, reservedMarkers) + countCacheMarkers(formattedMessages);
+        if (totalMarkers > MAX_CACHE_MARKERS) {
+            log.warn(
+                    "Request contains {} explicit cache_control markers; provider limit is {};"
+                            + " skipping automatic markers",
+                    totalMarkers,
+                    MAX_CACHE_MARKERS);
+            return formattedMessages;
+        }
+        if (totalMarkers >= MAX_CACHE_MARKERS) {
+            return formattedMessages;
+        }
+
+        CacheControlEphemeral cacheControl = buildCacheControl(this.cacheTtl);
+        for (int i = formattedMessages.size() - 1; i >= 0; i--) {
+            Boolean directive = cacheDirectives.get(i);
+            if (Boolean.TRUE.equals(directive)) {
+                break;
+            }
+            if (Boolean.FALSE.equals(directive)) {
+                continue;
+            }
+            MessageParam original = formattedMessages.get(i);
+            MessageParam marked = markLastCacheableBlock(original, cacheControl);
+            if (marked != original) {
+                List<MessageParam> result = new ArrayList<>(formattedMessages);
+                result.set(i, marked);
+                return result;
+            }
+        }
+        return formattedMessages;
+    }
+
+    private static int countCacheMarkers(List<MessageParam> messages) {
+        int count = 0;
+        for (MessageParam message : messages) {
+            MessageContentParam content = message.content();
+            if (!content.isContentBlockParams()) {
+                continue;
+            }
+            for (ContentBlockParam block : content.asContentBlockParams()) {
+                if (hasCacheControl(block)) {
+                    count++;
+                }
+            }
+        }
+        return count;
+    }
+
+    private static boolean hasCacheControl(ContentBlockParam block) {
+        if (block.isText()) {
+            return block.asText().cacheControl().isPresent();
+        }
+        if (block.isDocument()) {
+            return block.asDocument().cacheControl().isPresent();
+        }
+        if (block.isImage()) {
+            return block.asImage().cacheControl().isPresent();
+        }
+        if (block.isToolUse()) {
+            return block.asToolUse().cacheControl().isPresent();
+        }
+        if (block.isToolResult()) {
+            return block.asToolResult().cacheControl().isPresent();
+        }
+        return false;
     }
 
     /**

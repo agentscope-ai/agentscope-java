@@ -523,12 +523,25 @@ public class DashScopeChatFormatter
         }
 
         LinkedHashSet<Integer> candidates = new LinkedHashSet<>();
-        int lastIndex = messages.size() - 1;
-        if (shouldAutoCache(directives.get(lastIndex))) {
-            candidates.add(lastIndex);
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            DashScopeMessage message = messages.get(i);
+            if ("system".equals(message.getRole())) {
+                continue;
+            }
+            Boolean directive = directives.get(i);
+            if (Boolean.TRUE.equals(directive)) {
+                break;
+            }
+            if (shouldAutoCache(directive) && hasCacheableContent(message)) {
+                candidates.add(i);
+                break;
+            }
         }
         for (int i = 0; i < messages.size(); i++) {
-            if ("system".equals(messages.get(i).getRole()) && shouldAutoCache(directives.get(i))) {
+            DashScopeMessage message = messages.get(i);
+            if ("system".equals(message.getRole())
+                    && shouldAutoCache(directives.get(i))
+                    && hasCacheableContent(message)) {
                 candidates.add(i);
             }
         }
@@ -540,6 +553,24 @@ public class DashScopeChatFormatter
             setCacheControlOnContent(messages.get(index));
             markerCount++;
         }
+    }
+
+    private static boolean hasCacheableContent(DashScopeMessage message) {
+        if (message == null) {
+            return false;
+        }
+        Object content = message.getContent();
+        if (content instanceof String) {
+            return true;
+        }
+        if (content instanceof List<?> parts) {
+            for (int i = parts.size() - 1; i >= 0; i--) {
+                if (parts.get(i) instanceof DashScopeContentPart) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static boolean shouldAutoCache(Boolean directive) {
