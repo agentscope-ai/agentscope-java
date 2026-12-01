@@ -509,6 +509,8 @@ for (var tc : externalEvent.getToolCalls()) {
 
 **3. Resume the agent** — feed the results back as the next `call`'s input message. After the results are validated, they are injected into the agent context and the agent emits `ExternalExecutionResultEvent`; its `getReplyId()` matches the earlier `RequireExternalExecutionEvent#getReplyId()`. Reasoning then continues from where it paused.
 
+Results may arrive separately. Returning one result leaves the other external calls suspended with their original requests and reply ID; they are not dispatched again. Reasoning resumes once all pending tool results are available. With native journaling or state snapshots saved after suspension, this also holds after rebuilding the agent with the same storage and conversation context.
+
 
 <Tip>
 
