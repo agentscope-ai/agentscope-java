@@ -538,6 +538,28 @@ public class OpenAIMessageConverter {
     }
 
     /**
+     * Whether metadata contains at least one reasoning detail that can be emitted in a request.
+     *
+     * @param metadata ThinkingBlock metadata
+     * @return true when replayable reasoning details are present
+     */
+    static boolean hasReplayableReasoningDetails(Map<String, Object> metadata) {
+        if (metadata == null) {
+            return false;
+        }
+        Object detailsObj = metadata.get(ThinkingBlock.METADATA_REASONING_DETAILS);
+        if (!(detailsObj instanceof List<?> list) || list.isEmpty()) {
+            return false;
+        }
+        for (Object item : list) {
+            if (toRequestReasoningDetail(item) != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Copies an {@link OpenAIReasoningDetail} from metadata for a request.
      *
      * <p>After a JSON state persistence round-trip the typed detail object is restored as a {@code

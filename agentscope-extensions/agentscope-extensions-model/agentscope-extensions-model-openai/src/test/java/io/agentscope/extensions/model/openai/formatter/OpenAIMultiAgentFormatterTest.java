@@ -17,6 +17,7 @@ package io.agentscope.extensions.model.openai.formatter;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.message.Msg;
@@ -241,6 +242,32 @@ class OpenAIMultiAgentFormatterTest {
         assertEquals("AB", result.get(0).getReasoningContent());
         assertNotNull(result.get(0).getReasoningDetails());
         assertEquals("encrypted-signature", result.get(0).getReasoningDetails().get(0).getData());
+    }
+
+    @Test
+    @DisplayName("Should merge empty reasoning details on a later thinking block")
+    void testEmptyReasoningDetailsOnLaterThinkingBlockMerge() {
+        Map<String, Object> metadata = new HashMap<>();
+        metadata.put(ThinkingBlock.METADATA_REASONING_DETAILS, List.of());
+
+        Msg msg =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(
+                                List.of(
+                                        ThinkingBlock.builder().thinking("A").build(),
+                                        ThinkingBlock.builder()
+                                                .thinking("B")
+                                                .metadata(metadata)
+                                                .build()))
+                        .build();
+
+        List<OpenAIMessage> result = formatter.format(List.of(msg));
+
+        assertEquals(1, result.size());
+        assertEquals("user", result.get(0).getRole());
+        assertNull(result.get(0).getReasoningDetails());
+        assertTrue(result.get(0).getContentAsString().contains("[Thinking]: B"));
     }
 
     @Test

@@ -193,8 +193,7 @@ public class OpenAIMultiAgentFormatter extends OpenAIChatFormatter {
      */
     private boolean hasReasoningDetails(Msg msg) {
         for (ThinkingBlock tb : msg.getContentBlocks(ThinkingBlock.class)) {
-            if (tb.getMetadata() != null
-                    && tb.getMetadata().containsKey(ThinkingBlock.METADATA_REASONING_DETAILS)) {
+            if (OpenAIMessageConverter.hasReplayableReasoningDetails(tb.getMetadata())) {
                 return true;
             }
         }
