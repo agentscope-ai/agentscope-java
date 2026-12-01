@@ -389,25 +389,6 @@ public final class SkillFileSystemHelper {
         }
     }
 
-    /**
-     * Lists the relative paths under a skill directory that can serve as resources
-     * (SKILL.md and hidden files excluded), for the load tool's not-found listing and for
-     * the visible-skill-set fingerprint.
-     */
-    public static List<String> listResourceRelPaths(Path skillDir) {
-        List<String> out = new ArrayList<>();
-        try (Stream<Path> walk = Files.walk(skillDir)) {
-            walk.filter(Files::isRegularFile)
-                    .filter(p -> !p.getFileName().toString().startsWith("."))
-                    .filter(p -> !p.getFileName().toString().equals(SKILL_FILE_NAME))
-                    .forEach(p -> out.add(skillDir.relativize(p).toString().replace('\\', '/')));
-        } catch (IOException e) {
-            logger.warn("Failed to list resources of: {}", skillDir, e);
-        }
-        out.sort(Comparator.naturalOrder());
-        return out;
-    }
-
     private static String sha256Hex(String content) {
         try {
             java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");

@@ -320,7 +320,7 @@ public class AgentSkill {
     }
 
     /**
-    /**
+     * /**
      * Digest of the SKILL.md body (present on head-only instances; null when the body is
      * resident and consumers can compute it from getSkillContent themselves).
      */
