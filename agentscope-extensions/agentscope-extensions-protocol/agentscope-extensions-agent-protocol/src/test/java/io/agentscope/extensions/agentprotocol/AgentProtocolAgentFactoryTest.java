@@ -17,10 +17,13 @@ package io.agentscope.extensions.agentprotocol;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.RuntimeContext;
@@ -29,6 +32,9 @@ import io.agentscope.core.event.AgentResultEvent;
 import io.agentscope.core.event.AgentStartEvent;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.permission.PermissionBehavior;
+import io.agentscope.core.permission.PermissionContextState;
+import io.agentscope.core.permission.PermissionRule;
 import io.agentscope.harness.agent.HarnessAgent;
 import java.nio.file.Path;
 import java.util.HashMap;
@@ -85,6 +91,86 @@ class AgentProtocolAgentFactoryTest {
         assertFalse(req.resume());
         assertEquals("acme", req.contextString("tenant"));
         assertEquals("INC-1001", req.contextValue("ticket_id"));
+    }
+
+    @Test
+    void factorySeesTheConversationSessionAcrossTurns() throws Exception {
+        AgentProtocolTaskStore store = storeWithRoutingFactory();
+
+        store.submit("t-1", "writer", "first turn", Map.of("session_id", "sub-7f3a"));
+        awaitCondition(() -> "success".equals(store.snapshot("t-1").get("status")), 30_000);
+        store.submit("t-2", "writer", "second turn", Map.of("session_id", "sub-7f3a"));
+        awaitCondition(() -> "success".equals(store.snapshot("t-2").get("status")), 30_000);
+
+        assertEquals(2, seenRequests.size());
+        AgentRequest first = seenRequests.get(0);
+        AgentRequest second = seenRequests.get(1);
+        assertEquals("sub-7f3a", first.sessionId());
+        assertEquals(
+                first.sessionId(),
+                second.sessionId(),
+                "both turns of one conversation must report the same session");
+        assertNotEquals(first.taskId(), second.taskId(), "each turn keeps its own task id");
+    }
+
+    @Test
+    void parentDenyRulesAreAppliedBeforeTheRemoteRun() throws Exception {
+        PermissionContextState current = PermissionContextState.builder().build();
+        when(researcher.getPermissionContext(any(RuntimeContext.class))).thenReturn(current);
+        AgentProtocolTaskStore store = storeWithRoutingFactory();
+
+        store.submit(
+                "t-deny",
+                "researcher",
+                "run a denied tool",
+                Map.of(
+                        "deny_rules",
+                        List.of(
+                                Map.of(
+                                        "tool_name",
+                                        "bash",
+                                        "rule_content",
+                                        "rm*",
+                                        "behavior",
+                                        "deny",
+                                        "source",
+                                        "parent"))));
+        assertEquals("success", store.waitFor("t-deny", 5_000).get("status"));
+
+        org.mockito.ArgumentCaptor<PermissionContextState> captor =
+                org.mockito.ArgumentCaptor.forClass(PermissionContextState.class);
+        verify(researcher).replacePermissionContext(any(RuntimeContext.class), captor.capture());
+        PermissionRule rule = captor.getValue().getDenyRules().get("bash").get(0);
+        assertEquals(PermissionBehavior.DENY, rule.behavior());
+        assertEquals("rm*", rule.ruleContent());
+    }
+
+    @Test
+    void malformedDenyRulesRejectSubmission() {
+        AgentProtocolTaskStore store = storeWithRoutingFactory();
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        store.submit(
+                                "t-invalid-deny",
+                                "researcher",
+                                "run",
+                                Map.of(
+                                        "deny_rules",
+                                        List.of(
+                                                Map.of(
+                                                        "tool_name",
+                                                        "bash",
+                                                        "behavior",
+                                                        "allow")))));
+    }
+
+    @Test
+    void requestWithoutASessionFallsBackToItsTaskId() {
+        AgentRequest req = new AgentRequest("t-solo", "a", "in", null, null, false, Map.of());
+
+        assertEquals("t-solo", req.sessionId());
     }
 
     @Test

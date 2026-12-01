@@ -29,15 +29,60 @@ public final class AgentProtocolConstants {
     /** Synthetic parent agent id for {@code agents/&lt;id&gt;/tasks/} paths. */
     public static final String PROTOCOL_AGENT_ID = "_agentscope_protocol";
 
-    /** Single session bucket file holding all protocol tasks as a task-id map. */
+    /**
+     * Control-plane session name holding protocol task records.
+     *
+     * <p>The default repository keeps every task in this one bucket ({@code
+     * agents/<agent-id>/tasks/_tasks.json}), matching the layout earlier releases wrote, so an
+     * in-place upgrade reads the records that are already there. The value also stays the {@code
+     * parent_session_id} of a record built without submission context.
+     */
     public static final String PROTOCOL_SESSION_ID = "_tasks";
 
     /**
      * Field inside the submission {@code context} that carries caller-defined attributes. Keeping
      * them nested separates them from the protocol's own context fields ({@code user_id},
-     * {@code parent_session_id}, {@code stream}, {@code detail}, {@code deny_rules}).
+     * {@code parent_session_id}, {@code parent_agent_id}, {@code stream}, {@code detail},
+     * {@code deny_rules}, {@code session_id}).
      */
     public static final String CONTEXT_ATTRIBUTES_FIELD = "attributes";
+
+    /** Field inside the submission {@code context} naming the submitting user. */
+    public static final String CONTEXT_USER_ID_FIELD = "user_id";
+
+    /** Field inside the submission {@code context} naming the caller's own session, for tracing. */
+    public static final String CONTEXT_PARENT_SESSION_ID_FIELD = "parent_session_id";
+
+    /** Field inside the submission {@code context} selecting the event detail level. */
+    public static final String CONTEXT_DETAIL_FIELD = "detail";
+
+    /**
+     * Field inside the submission {@code context} carrying parent-side tool deny rules. The
+     * protocol run applies them to the target session before the first model/tool step.
+     */
+    public static final String CONTEXT_DENY_RULES_FIELD = "deny_rules";
+
+    /**
+     * Field inside the submission {@code context} naming the agent session the run executes in.
+     *
+     * <p>The caller owns this value: it picks one when the child conversation starts and repeats it
+     * for every follow-up, so the agent sees the stored conversation plus the new input as its next
+     * turn. Each submission still keeps its own task id, record, result and event stream — only the
+     * conversation is shared. Absent, the run opens a session named after its own {@code task_id},
+     * which keeps every submission isolated. See {@link AgentProtocolTaskStore#submit(String,
+     * String, String, Map)}.
+     */
+    public static final String CONTEXT_SESSION_ID_FIELD = "session_id";
+
+    /**
+     * Field inside the submission {@code context} naming the agent that issued the submission.
+     *
+     * <p>Descriptive only, like {@code parent_session_id}: it never decides routing or which session
+     * a run executes in. It is copied onto the task record's {@code parent_agent_id} only when {@link
+     * AgentProtocolProperties#isUseCallerParentIdentity()} is enabled; otherwise the record keeps
+     * naming the protocol control-plane namespace.
+     */
+    public static final String CONTEXT_PARENT_AGENT_ID_FIELD = "parent_agent_id";
 
     /**
      * {@link io.agentscope.core.agent.RuntimeContext} key holding the whole {@code

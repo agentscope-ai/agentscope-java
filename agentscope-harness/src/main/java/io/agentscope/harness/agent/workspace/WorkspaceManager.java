@@ -574,8 +574,13 @@ public class WorkspaceManager implements AutoCloseable {
      * <p>Reads the existing map, merges or inserts the record keyed by {@code taskId}, then
      * writes the updated map back. Acquires a per-file {@link ReentrantLock} to prevent
      * concurrent read-modify-write races when multiple tasks share the same session file.
+     *
+     * <p>Returns whether the record was written. A terminal record is not overwritten by a
+     * different status, and a recorded cancellation is not dropped by a non-terminal write, so a
+     * caller that needs to know what is stored must check the result instead of assuming its own
+     * value won.
      */
-    public void writeTaskRecord(
+    public boolean writeTaskRecord(
             RuntimeContext rc, String agentId, String sessionId, TaskRecord record) {
         if (agentId == null
                 || agentId.isBlank()
@@ -583,11 +588,11 @@ public class WorkspaceManager implements AutoCloseable {
                 || sessionId.isBlank()
                 || record == null
                 || record.getTaskId() == null) {
-            return;
+            return false;
         }
         String rel = taskRecordPath(agentId, sessionId);
         registerTaskScope(rc, agentId);
-        mutateTaskMap(
+        return mutateTaskMap(
                 rc,
                 rel,
                 map -> {
@@ -611,6 +616,32 @@ public class WorkspaceManager implements AutoCloseable {
                     map.put(record.getTaskId(), record);
                     return true;
                 });
+    }
+
+    /**
+     * Removes one {@link TaskRecord} from {@code agents/<agentId>/tasks/<sessionId>.json}.
+     *
+     * <p>Archival counterpart of {@link #writeTaskRecord}: same per-file lock and compare-and-set
+     * loop, so a delete cannot interleave with a concurrent write of another task in the same
+     * session file. The session file stays in place even when it becomes empty — removing it would
+     * race with a writer that has not created its record yet, and an empty map reads back as "no
+     * records" anyway.
+     *
+     * @return whether a record was there to remove
+     */
+    public boolean deleteTaskRecord(
+            RuntimeContext rc, String agentId, String sessionId, String taskId) {
+        if (agentId == null
+                || agentId.isBlank()
+                || sessionId == null
+                || sessionId.isBlank()
+                || taskId == null
+                || taskId.isBlank()) {
+            return false;
+        }
+        String rel = taskRecordPath(agentId, sessionId);
+        registerTaskScope(rc, agentId);
+        return mutateTaskMap(rc, rel, map -> map.remove(taskId) != null);
     }
 
     private AbstractFilesystem taskFilesystem(String rel) {

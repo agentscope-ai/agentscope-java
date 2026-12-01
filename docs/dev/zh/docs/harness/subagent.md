@@ -432,6 +432,46 @@ ChatUiChannel chat = agent.channel(ChatUiChannel.create());  // 恢复能力自�
 - 任务执行**粘在创建节点**，但完成结果会被任意节点读到、并能正常推送回父 agent；
 - 想取消可以从任意节点调 `task_cancel`——执行节点轮询取消标记后中止。
 
+## 停止父轮次会同时停掉子 agent
+
+停止被记录成共享存储里的一条意图，由持有该轮运行的实例在执行边界上自行读取。因此它既能到达"收到了请求但并不持有运行"的副本，也能沿着这一轮派出的远端子任务传下去。
+
+| 停止方式 | 是否停掉远端子孙任务 | 说明 |
+| --- | --- | --- |
+| 取消订阅（客户端断开、`AgentRun.cancel()`） | 是 | 工具订阅被 dispose，spawn 工具取消它提交的任务 |
+| `gateway.cancel(sessionId, reason)` | 是 | 任意副本可调；返回值表示"请求已记录"，不是"已停止" |
+| `agent.interrupt(userId, sessionId)` / `interrupt(RuntimeContext)` | 是 | 必须带会话——`interrupt()` 与 `interrupt(Msg)` 无法确定写哪条意图 |
+| `task_cancel(taskId)` | 不适用 | 反方向：只停某一个后台任务，不影响父轮次 |
+
+`gateway.awaitStopped(sessionId, timeout)` 会等证据，并把结果放在 `CancelOutcome.confidence()` 里：
+
+- `turn_observed`——某个正在运行的轮次读到请求并在执行边界上中止；
+- `run_gone`——该会话根本没有运行（连续两次采样）；这是"停止按在两轮之间"的情况，以前只能等到超时；
+- `not_confirmed`——超时内两者都没有。
+
+`run_gone` 只在会话闸门能看见全部副本时才报告。共享意图存储配进程内闸门时，跑在别的副本上的会话说成空闲，此时宁可回答 `not_confirmed`，也不谎称已停。
+
+### 多副本接线
+
+有三样东西必须一致，由同一个 store 承载：外部 sessionId 到 gateKey 的路由表、取消意图、轮次租约。
+
+```java
+gateway.enableClusterCoordination(baseStore);   // 路由表 + 意图 + 会话闸门
+```
+
+所有副本必须指向同一个后端，且该后端要支持 compare-and-set——不满足时闸门直接拒绝构造，因为两个写者都能拿到的锁不是锁。租约默认 30 秒过期、由心跳续期，所以实例崩溃不会永久占住会话；但停顿超过租约的进程可能与继任者重叠，建议配 `.conflictPolicy(ConflictPolicy.FAIL)`，让并发写显式失败。等锁默认 10 秒超时，超出后返回的 `Mono` / `Flux` 以 `TurnBusyException` 失败；调用方应据此重试或退避，不能把空结果当成成功。
+
+注意两个租约的量级不同：闸门 30 秒，thread journal 的写租约 2 分钟。实例停顿 30 秒到 2 分钟之间，新轮次能拿到闸门，却会被 journal 以 `already has an active writer` 拒绝。对停顿敏感的场景把两者调成同一量级，或者让调用方重试。
+
+如果还有代码直接调 `agent.call(...)`（不经过网关），另需 `agent.setCancelIntentStore(store)`——那条路径不会经过网关。
+
+远端子 agent 还需要它自己的共享登记簿：实现 `ProtocolTaskRunStore` 并继承 `AbstractProtocolTaskRunRegistry`。默认的进程内实现遇到"取消落在非执行副本"时会静默丢弃。
+
+### 停止不做什么
+
+- 后台任务（`timeout_seconds=0`）按设计活过这一轮，要用 `task_cancel` 停；
+- 确认只代表父轮次不再推进，不代表远端子任务已停，也不回滚已经发生的模型调用与工具写入。
+
 ## 在 Plan Mode 下委派子 agent
 
 父 agent 在 Plan Mode 时 spawn 的子 agent 会**自动继承只读限制**——子 agent 在 spawn 时就会被置入 Plan Mode，无法执行写操作，安全边界在委派链上不会断。

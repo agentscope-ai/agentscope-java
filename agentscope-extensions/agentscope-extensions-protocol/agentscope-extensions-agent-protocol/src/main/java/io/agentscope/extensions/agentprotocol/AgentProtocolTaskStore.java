@@ -5,7 +5,7 @@
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
  *
- *     http://www.apache.org/licenses/LICENSE-2.0
+ *      http://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
@@ -15,70 +15,92 @@
  */
 package io.agentscope.extensions.agentprotocol;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import io.agentscope.core.agent.RuntimeContext;
-import io.agentscope.core.event.AgentEvent;
-import io.agentscope.core.event.AgentResultEvent;
-import io.agentscope.core.event.ConfirmResult;
-import io.agentscope.core.formatter.DocumentReferenceRenderer;
-import io.agentscope.core.message.GenerateReason;
-import io.agentscope.core.message.Msg;
-import io.agentscope.core.message.MsgRole;
-import io.agentscope.core.message.ToolCallState;
-import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.harness.agent.HarnessAgent;
-import io.agentscope.harness.agent.subagent.protocol.RemoteAgentEvent;
 import io.agentscope.harness.agent.subagent.protocol.RemoteConfirmDecision;
-import io.agentscope.harness.agent.subagent.protocol.RemoteEventCodec;
-import io.agentscope.harness.agent.subagent.protocol.RemoteEventType;
 import io.agentscope.harness.agent.subagent.protocol.RemotePendingConfirm;
 import io.agentscope.harness.agent.subagent.task.TaskRecord;
 import io.agentscope.harness.agent.subagent.task.TaskStatus;
 import java.time.Duration;
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import reactor.core.publisher.Flux;
 
 /**
- * In-memory execution handles with control-plane {@link TaskRecord} persistence.
+ * The Agent Protocol control plane: accepts a submission, resumes a paused turn, cancels a task, and
+ * answers status queries.
  *
- * <p>Each run resolves its {@link HarnessAgent} through the {@link AgentFactory}, which receives
- * the submission context and can therefore route per task. For concurrent task execution, return a
- * new instance per call (e.g. a Spring prototype-scoped bean); a shared instance requires the agent
- * to be configured with {@code checkRunning(false)}.
+ * <p>This class is the seam between HTTP and the four things that outlive a request. It owns the
+ * decision points; the mechanics live in three collaborators:
  *
- * <p>Task metadata is stored via {@link ProtocolTaskRepository} (a dedicated control-plane path),
- * not via any execution agent's workspace. Caller-supplied {@code context.attributes} reach the
- * run through its {@link RuntimeContext}; see {@link RuntimeContextCustomizer} for controlling how.
+ * <ul>
+ *   <li>{@link ProtocolTaskRecords} — every write to a task record, plus the two reads that settle a
+ *       dead run or an abandoned pause;
+ *   <li>{@link ProtocolTaskRun} — one execution: lease renewal, cancellation, the agent call;
+ *   <li>{@link ProtocolTaskView} — the JSON a client sees.
+ * </ul>
+ *
+ * <p>Why the seams sit there: a submission is a transaction over three collaborators (record,
+ * submission metadata, session ownership) and must decide in one place what a rejection means; an
+ * execution is a long-lived background job with its own timers; a projection changes when the wire
+ * format changes, not when the coordination protocol does. Splitting along those lines keeps each
+ * file readable without inventing a layer that only forwards calls.
+ *
+ * <p><b>What a deployment must provide.</b> The collaborators default to process-local
+ * implementations. A multi-instance deployment needs two of them shared — the record repository and
+ * the run registry — and {@code agent-protocol.sweep-interval-ms} to turn on the optional convergence
+ * timer. A single process needs neither.
+ *
+ * <p><b>Resume across instances</b> additionally requires the agent's session state to be reachable
+ * there, i.e. a shared workspace or a persistent store. The same holds for a continuation: the
+ * session it reuses is stored on the task record, so the repository must be shared for another
+ * instance to resolve it.
  */
-public final class AgentProtocolTaskStore {
+public final class AgentProtocolTaskStore implements AutoCloseable {
 
     private static final Logger log = LoggerFactory.getLogger(AgentProtocolTaskStore.class);
-    private static final ObjectMapper JSON = new ObjectMapper();
-    static final int TASK_LOCK_STRIPE_COUNT = 64;
 
-    /** Sentinel returned when the agent paused for HITL confirmation. */
-    static final String AWAITING_CONFIRM_SENTINEL = "__awaiting_confirm__";
+    /**
+     * Error reported for a task settled by a reader because it had no live run lease. Kept here so
+     * existing call sites keep compiling; the value lives with the repair that writes it.
+     */
+    static final String OWNER_LOST_ERROR = ProtocolTaskRecords.OWNER_LOST_ERROR;
 
-    private final AgentFactory agentFactory;
-    private final ProtocolTaskRepository taskRepository;
+    private static final long RESUME_LEASE_POLL_MS = 10L;
+
+    /**
+     * Threads backing lease renewal and cancellation polling, derived from the machine rather than
+     * fixed.
+     *
+     * <p>Both jobs are one scheduled task per running run, and both call a shared registry over the
+     * network when one is configured, so a fixed small pool becomes the throughput ceiling: a slow
+     * renewal queues behind the others, the lease expires, and the read-side repair settles a task
+     * that is still running. With {@code n} threads and {@code p} renewals per second per task, the
+     * supported concurrency is roughly {@code n / (p * renewalLatency)} — the pool has to grow with
+     * the deployment, not stay at two.
+     */
+    private static final int SCHEDULER_THREADS =
+            Math.max(4, Math.min(32, Runtime.getRuntime().availableProcessors()));
+
+    private final AtomicProtocolTaskRepository repository;
     private final AgentProtocolEventBus eventBus;
+    private final ProtocolTaskContextStore contextStore;
+    private final ProtocolSessionRegistry sessionRegistry;
+    private final ProtocolTaskRunRegistry runRegistry;
     private final AgentProtocolProperties properties;
-    private final List<RuntimeContextCustomizer> runtimeContextCustomizers;
+    private final ProtocolTaskRecords records;
+    private final ProtocolTaskRun run;
+    private final ProtocolTaskView view;
+    private final Duration leaseTtl;
+    private final long resumeLeaseWaitMs;
+
     private final ExecutorService executor =
             Executors.newCachedThreadPool(
                     r -> {
@@ -88,11 +110,37 @@ public final class AgentProtocolTaskStore {
                         return t;
                     });
 
-    private final Map<String, CompletableFuture<String>> futures = new ConcurrentHashMap<>();
-    private final Map<String, SubmitContext> submitContexts = new ConcurrentHashMap<>();
+    /**
+     * Renews the leases of all live runs. More than one thread because a shared registry answers
+     * {@code renew} over the network: a single slow renewal must not delay the heartbeat of every
+     * other task, which would let their leases expire and be taken over while still running.
+     */
+    private final ScheduledExecutorService leaseHeartbeat =
+            Executors.newScheduledThreadPool(
+                    SCHEDULER_THREADS,
+                    r -> {
+                        Thread t = new Thread(r);
+                        t.setDaemon(true);
+                        t.setName("agent-protocol-lease-heartbeat");
+                        return t;
+                    });
 
-    /** Fixed stripes bound lock storage while serializing submit and resume transitions. */
-    private final Object[] taskLocks = createTaskLockStripes();
+    /**
+     * Reads the cancellation intent of every live run.
+     *
+     * <p>Separate from {@link #leaseHeartbeat} because the periods differ by an order of magnitude:
+     * sharing its threads with a poll that fires every {@code cancel-check-interval-ms} would let
+     * the poll starve lease renewal, and a starved renewal costs a live run its ownership.
+     */
+    private final ScheduledExecutorService cancelWatcher =
+            Executors.newScheduledThreadPool(
+                    SCHEDULER_THREADS,
+                    r -> {
+                        Thread t = new Thread(r);
+                        t.setDaemon(true);
+                        t.setName("agent-protocol-cancel-watch");
+                        return t;
+                    });
 
     public AgentProtocolTaskStore(
             AgentFactory agentFactory,
@@ -108,16 +156,128 @@ public final class AgentProtocolTaskStore {
             AgentProtocolEventBus eventBus,
             AgentProtocolProperties properties,
             List<RuntimeContextCustomizer> runtimeContextCustomizers) {
-        this.agentFactory = Objects.requireNonNull(agentFactory, "agentFactory");
-        this.taskRepository = Objects.requireNonNull(taskRepository, "taskRepository");
+        this(
+                agentFactory,
+                taskRepository,
+                eventBus,
+                properties,
+                runtimeContextCustomizers,
+                InMemoryProtocolTaskRunRegistry.inMemory(),
+                BaseStoreProtocolTaskContextStore.inMemory(),
+                BaseStoreProtocolSessionRegistry.inMemory());
+    }
+
+    /** Keeps the process-local session registry, i.e. a single-instance deployment. */
+    public AgentProtocolTaskStore(
+            AgentFactory agentFactory,
+            ProtocolTaskRepository taskRepository,
+            AgentProtocolEventBus eventBus,
+            AgentProtocolProperties properties,
+            List<RuntimeContextCustomizer> runtimeContextCustomizers,
+            ProtocolTaskRunRegistry runRegistry,
+            ProtocolTaskContextStore contextStore) {
+        this(
+                agentFactory,
+                taskRepository,
+                eventBus,
+                properties,
+                runtimeContextCustomizers,
+                runRegistry,
+                contextStore,
+                BaseStoreProtocolSessionRegistry.inMemory());
+    }
+
+    /**
+     * @param runRegistry execution ownership and cancellation; must be shared across instances to
+     *     coordinate {@code submit}, {@code resume} and {@code cancel}
+     * @param contextStore submission metadata re-read on {@code resume}; must be shared for a
+     *     {@code resume} served elsewhere to keep {@code detail} and {@code user_id}
+     * @param sessionRegistry ownership record for client-named sessions; must be shared for a
+     *     session opened on one instance to be verifiable on another
+     */
+    public AgentProtocolTaskStore(
+            AgentFactory agentFactory,
+            ProtocolTaskRepository taskRepository,
+            AgentProtocolEventBus eventBus,
+            AgentProtocolProperties properties,
+            List<RuntimeContextCustomizer> runtimeContextCustomizers,
+            ProtocolTaskRunRegistry runRegistry,
+            ProtocolTaskContextStore contextStore,
+            ProtocolSessionRegistry sessionRegistry) {
+        Objects.requireNonNull(agentFactory, "agentFactory");
+        this.repository =
+                AtomicProtocolTaskRepository.adapt(
+                        Objects.requireNonNull(taskRepository, "taskRepository"));
         this.eventBus = eventBus != null ? eventBus : new AgentProtocolTaskEventBus();
         this.properties = properties != null ? properties : new AgentProtocolProperties();
-        this.runtimeContextCustomizers =
+        List<RuntimeContextCustomizer> customizers =
                 runtimeContextCustomizers == null
                         ? List.of()
                         : List.copyOf(runtimeContextCustomizers);
+        this.runRegistry = Objects.requireNonNull(runRegistry, "runRegistry");
+        this.contextStore = Objects.requireNonNull(contextStore, "contextStore");
+        this.sessionRegistry =
+                sessionRegistry != null
+                        ? sessionRegistry
+                        : BaseStoreProtocolSessionRegistry.inMemory();
+        warnOnSplitCollaborators(
+                this.repository,
+                this.eventBus,
+                runRegistry,
+                this.contextStore,
+                this.sessionRegistry);
+        this.leaseTtl = Duration.ofMillis(Math.max(1_000L, this.properties.getRunLeaseTtlMs()));
+        Duration heartbeatInterval =
+                Duration.ofMillis(
+                        Math.max(
+                                250L,
+                                Math.min(
+                                        this.properties.getRunHeartbeatIntervalMs(),
+                                        leaseTtl.toMillis() / 2)));
+        // A shared registry answers over the network, so this must not run per event. A
+        // non-positive interval disables polling: a deployment that never cancels over the protocol
+        // should not pay two registry reads per second per running task. Cancellation then only
+        // takes effect through the per-event fast path, which is why the default stays on.
+        long configuredCancelCheck = this.properties.getCancelCheckIntervalMs();
+        long cancelCheckIntervalMs =
+                configuredCancelCheck <= 0 ? 0L : Math.max(50L, configuredCancelCheck);
+        Duration confirmTimeout =
+                Duration.ofMillis(Math.max(1_000L, this.properties.getConfirmTimeoutMs()));
+        long configuredRunTimeout = this.properties.getRunTimeoutMs();
+        Duration runTimeout =
+                configuredRunTimeout <= 0 ? Duration.ZERO : Duration.ofMillis(configuredRunTimeout);
+        this.resumeLeaseWaitMs =
+                Math.min(30_000L, Math.max(100L, this.properties.getResumeLeaseWaitMs()));
+
+        this.records =
+                new ProtocolTaskRecords(
+                        this.repository,
+                        this.contextStore,
+                        this.runRegistry,
+                        this.eventBus,
+                        this.properties,
+                        leaseTtl,
+                        confirmTimeout);
+        this.run =
+                new ProtocolTaskRun(
+                        agentFactory,
+                        this.eventBus,
+                        this.properties,
+                        customizers,
+                        this.runRegistry,
+                        this.contextStore,
+                        this.records,
+                        executor,
+                        leaseHeartbeat,
+                        cancelWatcher,
+                        leaseTtl,
+                        heartbeatInterval,
+                        cancelCheckIntervalMs,
+                        runTimeout);
+        this.view = new ProtocolTaskView(this.records, this.repository, this.runRegistry);
     }
 
+    /** Single-instance defaults: local event bus, in-memory registry, metadata and session tables. */
     public AgentProtocolTaskStore(
             AgentFactory agentFactory, ProtocolTaskRepository taskRepository) {
         this(
@@ -127,77 +287,234 @@ public final class AgentProtocolTaskStore {
                 new AgentProtocolProperties());
     }
 
+    /** Convenience for one fixed agent serving every task. */
     public AgentProtocolTaskStore(
             HarnessAgent harnessAgent, ProtocolTaskRepository taskRepository) {
         this(AgentFactory.fixed(harnessAgent), taskRepository);
     }
 
+    /** The event bus runs publish to; exposed so a test or a probe can subscribe. */
     public AgentProtocolEventBus eventBus() {
         return eventBus;
     }
 
-    /**
-     * Starts a background task. Idempotent while running: if a non-terminal task with the same id
-     * already exists, returns without starting a duplicate run.
-     *
-     * @throws IllegalStateException if the task id already completed (HTTP 409)
-     */
+    /** Submits a task in an isolated session named after its own id. */
     public void submit(String taskId, String agentId, String input) {
-        submit(taskId, agentId, input, null);
+        submit(taskId, agentId, input, Map.of());
     }
 
+    /**
+     * Accepts a task and starts it asynchronously.
+     *
+     * <p>The session comes from {@code context.session_id} when the caller names one; otherwise it is
+     * the task id, which isolates the submission. A named session is verified against its owner pair
+     * (user, agent) on every use, so another user cannot open a conversation in a namespace that is
+     * not theirs.
+     *
+     * <p>The record, the submission metadata and the session pointer are written in that order, and
+     * any later step failing unwinds the earlier ones — the run only starts once all three exist,
+     * because a resume needs all three.
+     *
+     * @throws IllegalStateException if this task id already finished, or another turn still owns the
+     *     session or is awaiting confirmation (HTTP 409)
+     * @throws IllegalArgumentException if the session belongs to another user or agent (HTTP 400)
+     */
     public void submit(String taskId, String agentId, String input, Map<String, Object> context) {
-        Object lock = taskLockFor(taskId);
-        synchronized (lock) {
-            Optional<TaskRecord> existing = taskRepository.find(taskId);
-            if (existing.isPresent() && existing.get().getStatus().isTerminal()) {
-                throw new IllegalStateException("task_id already finished: " + taskId);
+        Optional<TaskRecord> existing = repository.find(taskId);
+        if (existing.isPresent()) {
+            TaskRecord record = existing.get();
+            if (record.getStatus().isTerminal()) {
+                throw new TaskAlreadyFinishedException(taskId);
             }
-            CompletableFuture<String> prior = futures.get(taskId);
-            if (prior != null && !prior.isDone()) {
-                return;
+            if (record.isAwaitingConfirm()) {
+                // A submission without context.session_id runs in a session named after its own
+                // task id, and the current-turn pointer is never written for such a session. The
+                // pause still owns that conversation, so reject the repeat here: createTask would
+                // otherwise drop the confirmations it is waiting for, restarting a turn nobody can
+                // answer.
+                throw new SessionAwaitingConfirmException(
+                        ProtocolTaskView.sessionIdOf(record),
+                        taskId,
+                        records.confirmDeadline(record));
             }
-
-            SubmitContext ctx = SubmitContext.from(context);
-            submitContexts.put(taskId, ctx);
-
-            TaskRecord pending =
-                    new TaskRecord(
-                            taskId,
-                            agentId != null ? agentId : "default",
-                            AgentProtocolConstants.PROTOCOL_AGENT_ID,
-                            AgentProtocolConstants.PROTOCOL_SESSION_ID,
-                            null);
-            pending.setStatus(TaskStatus.PENDING);
-            persist(pending);
-
-            CompletableFuture<String> f =
-                    CompletableFuture.supplyAsync(
-                            () -> runAgent(taskId, agentId, input, ctx, null), executor);
-            futures.put(taskId, f);
-            f.whenComplete((r, ex) -> futures.remove(taskId, f));
         }
+        Optional<ProtocolTaskLease> acquired =
+                runRegistry.tryAcquire(ProtocolTaskLeases.taskKey(taskId), leaseTtl);
+        if (acquired.isEmpty()) {
+            // A live run owns the task; a repeated submit must not start a second one.
+            return;
+        }
+        ProtocolTaskLease taskLease = acquired.get();
+        ProtocolTaskLease sessionLease = null;
+        boolean started = false;
+        try {
+            // No second terminal check here: createTask below refuses anything that is not
+            // pending, and it reports the same 409 from the record it actually read — one fewer
+            // full read of the control plane on the path every submission takes.
+            ProtocolTaskContext ctx = ProtocolTaskContext.from(context);
+            String sessionId = resolveSessionId(taskId, agentId, ctx);
+            requireSessionNotAwaitingConfirm(sessionId);
+            sessionLease = acquireSession(sessionId, taskId);
+            final List<ProtocolTaskLease> runLeases =
+                    ProtocolTaskLeases.both(taskLease, sessionLease);
+
+            TaskRecord pending = records.newRecord(taskId, agentId, sessionId, ctx);
+            pending.setStatus(TaskStatus.PENDING);
+            if (!records.createTask(pending)) {
+                throw records.isTerminal(taskId)
+                        ? new TaskAlreadyFinishedException(taskId)
+                        : new IllegalStateException("task record is no longer pending: " + taskId);
+            }
+            // Retained only once the control-plane record exists: when the persist above fails the
+            // run never starts, and an entry written first would be left behind forever.
+            contextStore.save(taskId, ctx);
+            // Bound before the run starts, and only here: a turn that later pauses is already the
+            // session's current turn, so no pause-time write has to be relied on. A submission
+            // without a client-named session gets its own id as the session, which nobody can
+            // share, so there is nothing to point at and no entry to accumulate.
+            if (!sessionId.equals(taskId)) {
+                sessionRegistry.bindCurrentTurn(sessionId, taskId);
+            }
+
+            run.schedule(taskId, agentId, input, ctx, null, runLeases, sessionId);
+            started = true;
+        } finally {
+            if (!started) {
+                contextStore.clear(taskId);
+                ProtocolTaskLeases.release(runRegistry, taskLease, sessionLease);
+            }
+        }
+    }
+
+    /**
+     * Resolves the session one run executes in.
+     *
+     * <p>A caller-named session wins: the value travels with the submission so a follow-up lands in
+     * the conversation it names, without the caller having to remember a task id. The first use
+     * registers the owner pair (user, agent), and every later use is verified against it — a
+     * mismatch is rejected instead of silently opening an empty conversation in another namespace.
+     *
+     * <p>Without {@code context.session_id} the session is the task's own id, which keeps every
+     * submission isolated. That is also what a client written before sessions existed gets.
+     *
+     * @throws IllegalArgumentException if the session belongs to another user or agent
+     */
+    private String resolveSessionId(String taskId, String agentId, ProtocolTaskContext ctx) {
+        String requested = ctx.sessionId();
+        if (requested == null || requested.isBlank()) {
+            return taskId;
+        }
+        String sessionId = requested.trim();
+        sessionRegistry.registerOrVerify(sessionId, ctx.userId(), agentId, ctx.parentAgentId());
+        return sessionId;
+    }
+
+    /**
+     * Claims {@code taskId} for a resume, waiting briefly while the paused run is still unwinding.
+     *
+     * <p>A pause is written before the run hands its leases back, so that no submission can slip into
+     * the session in between. The other side of that ordering is this wait: a client that reacts to
+     * the record can arrive while the previous run still holds the lease. That run is finishing, not
+     * running, so waiting is correct — but only for a bounded time, and only when the record really
+     * is paused. A lease held by a task that is not paused belongs to a live run and fails
+     * immediately.
+     *
+     * @throws IllegalStateException when the task stays owned by a live run
+     */
+    private ProtocolTaskLease acquireForResume(String taskId) {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(resumeLeaseWaitMs);
+        while (true) {
+            Optional<ProtocolTaskLease> acquired =
+                    runRegistry.tryAcquire(ProtocolTaskLeases.taskKey(taskId), leaseTtl);
+            if (acquired.isPresent()) {
+                return acquired.get();
+            }
+            boolean unwinding =
+                    repository.find(taskId).map(TaskRecord::isAwaitingConfirm).orElse(false);
+            if (!unwinding || System.nanoTime() >= deadline) {
+                throw new IllegalStateException("task run is in progress: " + taskId);
+            }
+            try {
+                Thread.sleep(RESUME_LEASE_POLL_MS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("interrupted while waiting for task " + taskId, e);
+            }
+        }
+    }
+
+    /**
+     * Refuses a submission while the session's previous turn is still paused for confirmation.
+     *
+     * <p>A paused turn owns its session even though it holds no lease: the decisions it waits for
+     * were produced against the state it paused in, so letting another turn advance that state first
+     * would apply them to a conversation that moved on. The caller's escape hatch is to cancel the
+     * pending task, which releases the session.
+     *
+     * @throws SessionAwaitingConfirmException when the pause is still live
+     */
+    private void requireSessionNotAwaitingConfirm(String sessionId) {
+        Optional<String> current = sessionRegistry.currentTurn(sessionId);
+        if (current.isEmpty()) {
+            return;
+        }
+        Optional<TaskRecord> previous = repository.find(current.get());
+        if (previous.isEmpty() || !previous.get().isAwaitingConfirm()) {
+            // The pointer names a finished turn, or one whose record is gone: the session is free.
+            return;
+        }
+        TaskRecord paused = previous.get();
+        java.time.Instant deadline = records.confirmDeadline(paused);
+        if (deadline != null && deadline.isAfter(java.time.Instant.now())) {
+            throw new SessionAwaitingConfirmException(sessionId, paused.getTaskId(), deadline);
+        }
+        if (!records.settleConfirmTimeout(paused.getTaskId())) {
+            // Someone is resuming it right now; the deadline expired but the turn still owns the
+            // session until that attempt settles it.
+            throw new SessionAwaitingConfirmException(sessionId, paused.getTaskId(), deadline);
+        }
+    }
+
+    /**
+     * Takes the writer slot for {@code sessionId}: one run per conversation at a time.
+     *
+     * <p>This is a second, coarser lease than the per-task one. The task lease answers "is this
+     * submission already running", which is not enough once several task ids can share a session:
+     * two concurrent turns would both hold their own task lease and interleave their writes.
+     *
+     * @throws SessionBusyException when another run currently owns the session
+     */
+    private ProtocolTaskLease acquireSession(String sessionId, String taskId) {
+        Optional<ProtocolTaskLease> held =
+                runRegistry.tryAcquire(ProtocolTaskLeases.sessionKey(sessionId), leaseTtl);
+        if (held.isEmpty()) {
+            throw new SessionBusyException(sessionId, taskId);
+        }
+        return held.get();
     }
 
     /**
      * Resumes a task paused for HITL confirmation with the given decisions.
      *
-     * <p>The {@code awaiting_confirm} record is the pause signal: the paused run persists it
-     * before its future completes and performs no further agent work afterwards, so a client may
-     * legitimately call this while that future is still unwinding (a fast poll of {@link
-     * #snapshot} or the REQUIRE_CONFIRM event lands in that window). The record, re-validated
-     * under a per-task lock, is therefore what decides — the lock also keeps concurrent resumes
-     * from double-starting the next run.
+     * <p>The {@code awaiting_confirm} record is the pause signal: the paused run persists it before
+     * it stops and releases its lease, so a client may legitimately call this while that run is
+     * still unwinding (a fast poll of {@link #snapshot} or the REQUIRE_CONFIRM event lands in that
+     * window). The record, re-validated after the lease is taken, is therefore what decides; the
+     * lease is what keeps two instances from starting the next run at the same time.
      *
-     * @throws IllegalStateException if the task is not awaiting confirmation
+     * @throws IllegalStateException if another run holds the task, or it is not awaiting confirmation
+     * @throws SessionBusyException if the session still has a running turn; the task stays awaiting
+     *     confirmation, so the same call succeeds once that turn finishes
      */
     public void resume(String taskId, List<RemoteConfirmDecision> decisions) {
         if (!properties.isHitlEnabled()) {
             throw new IllegalStateException("HITL is disabled on this server");
         }
-        Object lock = taskLockFor(taskId);
-        synchronized (lock) {
-            Optional<TaskRecord> existing = taskRepository.find(taskId);
+        ProtocolTaskLease taskLease = acquireForResume(taskId);
+        ProtocolTaskLease sessionLease = null;
+        boolean started = false;
+        try {
+            Optional<TaskRecord> existing = repository.find(taskId);
             if (existing.isEmpty() || !existing.get().isAwaitingConfirm()) {
                 throw new IllegalStateException("task is not awaiting confirmation: " + taskId);
             }
@@ -205,472 +522,256 @@ public final class AgentProtocolTaskStore {
 
             List<RemotePendingConfirm> pending =
                     rec.getPendingConfirms() != null ? rec.getPendingConfirms() : List.of();
-            List<ConfirmResult> confirmResults = toConfirmResults(pending, decisions);
+            List<io.agentscope.core.event.ConfirmResult> confirmResults =
+                    run.toConfirmResults(pending, decisions);
 
-            rec.setAwaitingConfirm(false);
-            rec.setPendingConfirms(null);
-            rec.setStatus(TaskStatus.RUNNING);
-            persist(rec);
-
-            SubmitContext ctx = submitContexts.getOrDefault(taskId, SubmitContext.empty());
             String agentId = rec.getSubAgentId();
             String dummyInput = ""; // resume uses confirm metadata, not a new user prompt
-            CompletableFuture<String> f =
-                    CompletableFuture.supplyAsync(
-                            () -> runAgent(taskId, agentId, dummyInput, ctx, confirmResults),
-                            executor);
-            futures.put(taskId, f);
-            f.whenComplete((r, ex) -> futures.remove(taskId, f));
-        }
-    }
+            String sessionId = ProtocolTaskView.sessionIdOf(rec);
+            if (records.confirmExpired(rec)) {
+                // The deadline passed while the client was deciding. Settle it here rather than
+                // resuming a turn nobody bounded.
+                records.endTimedOutTurn(taskId, rec);
+                throw new IllegalStateException("confirmation timed out: " + taskId);
+            }
+            // Claim the session before the record stops reading as awaiting_confirm: a busy session
+            // is transient, so a rejected resume must leave the task resumable. Persisting first
+            // would strand a RUNNING record that no run ever settles.
+            sessionLease = acquireSession(sessionId, taskId);
 
-    private Object taskLockFor(String taskId) {
-        return taskLocks[Math.floorMod(taskId.hashCode(), taskLocks.length)];
-    }
-
-    private static Object[] createTaskLockStripes() {
-        Object[] locks = new Object[TASK_LOCK_STRIPE_COUNT];
-        Arrays.setAll(locks, ignored -> new Object());
-        return locks;
-    }
-
-    private String runAgent(
-            String taskId,
-            String agentId,
-            String input,
-            SubmitContext submitCtx,
-            List<ConfirmResult> confirmResults) {
-        try {
-            updateRunning(taskId, agentId);
-            AgentRequest request =
-                    new AgentRequest(
+            records.update(
                             taskId,
-                            agentId,
-                            input,
-                            submitCtx.userId(),
-                            submitCtx.parentSessionId(),
-                            confirmResults != null,
-                            submitCtx.raw());
-            RuntimeContext ctx = buildRuntimeContext(request);
-
-            Msg.Builder msgBuilder =
-                    Msg.builder().role(MsgRole.USER).textContent(input != null ? input : "");
-            if (confirmResults != null && !confirmResults.isEmpty()) {
-                Map<String, Object> meta = new HashMap<>();
-                meta.put(Msg.METADATA_CONFIRM_RESULTS, confirmResults);
-                msgBuilder.metadata(meta);
-            }
-            Msg msg = msgBuilder.build();
-
-            HarnessAgent agent = agentFactory.create(request);
-            if (agent == null) {
-                throw new IllegalStateException(
-                        "AgentFactory returned no agent for agent_id=" + agentId);
-            }
-            AtomicReference<Msg> resultRef = new AtomicReference<>();
-            String detail = submitCtx.detail();
-
-            Flux<AgentEvent> events = agent.streamEvents(msg, ctx);
-            events.doOnNext(
-                            event -> {
-                                if (event instanceof AgentResultEvent resultEvent) {
-                                    resultRef.set(resultEvent.getResult());
+                            current -> {
+                                if (!current.isAwaitingConfirm()) {
+                                    throw new IllegalStateException(
+                                            "task is not awaiting confirmation: " + taskId);
                                 }
-                                if (!properties.isStreamingEnabled()) {
-                                    return;
+                                if (records.confirmExpired(current)) {
+                                    throw new IllegalStateException(
+                                            "confirmation timed out: " + taskId);
                                 }
-                                RemoteEventCodec.fromAgentEvent(event)
-                                        .filter(dto -> RemoteEventCodec.matchesDetail(dto, detail))
-                                        .ifPresent(
-                                                dto -> {
-                                                    dto.setAgentId(agentId);
-                                                    eventBus.publish(taskId, dto);
-                                                });
+                                current.setAwaitingConfirm(false);
+                                current.setPausedAt(null);
+                                current.setPendingConfirms(null);
+                                current.setStatus(TaskStatus.RUNNING);
+                                return Optional.of(current);
                             })
-                    .blockLast(Duration.ofHours(2));
+                    .orElseThrow(
+                            () ->
+                                    new IllegalStateException(
+                                            "task is not awaiting confirmation: " + taskId));
 
-            Msg reply = resultRef.get();
-            if (reply != null
-                    && reply.getGenerateReason() == GenerateReason.PERMISSION_ASKING
-                    && properties.isHitlEnabled()) {
-                List<RemotePendingConfirm> pending = extractPendingConfirms(reply);
-                markAwaitingConfirm(taskId, agentId, pending);
-                RemoteAgentEvent require = new RemoteAgentEvent();
-                require.setType(RemoteEventType.REQUIRE_CONFIRM);
-                require.setAgentId(agentId);
-                require.setPendingConfirms(pending);
-                require.setStatus("awaiting_confirm");
-                eventBus.publish(taskId, require);
-                return AWAITING_CONFIRM_SENTINEL;
+            ProtocolTaskContext ctx = submitContext(taskId);
+            run.schedule(
+                    taskId,
+                    agentId,
+                    dummyInput,
+                    ctx,
+                    confirmResults,
+                    ProtocolTaskLeases.both(taskLease, sessionLease),
+                    sessionId);
+            started = true;
+        } finally {
+            if (!started) {
+                ProtocolTaskLeases.release(runRegistry, taskLease, sessionLease);
             }
-
-            // The task result is a string, so a delivered document cannot travel as a block;
-            // render a reference instead of storing an empty reply.
-            String text = DocumentReferenceRenderer.renderMessageText(reply);
-            clearSubmitContext(taskId);
-            update(taskId, TaskStatus.COMPLETED, text, null, agentId, false, null);
-            publishStatus(taskId, agentId, "success", null);
-            eventBus.complete(taskId);
-            return text;
-        } catch (Exception e) {
-            String err = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-            log.warn("Protocol task {} failed", taskId, e);
-            clearSubmitContext(taskId);
-            update(taskId, TaskStatus.FAILED, null, err, agentId, false, null);
-            RemoteAgentEvent error = new RemoteAgentEvent();
-            error.setType(RemoteEventType.RUN_ERROR);
-            error.setAgentId(agentId);
-            error.setError(err);
-            error.setStatus("error");
-            eventBus.publish(taskId, error);
-            eventBus.complete(taskId);
-            throw new RuntimeException(e);
         }
     }
 
     /**
-     * Builds the agent's runtime context for one run: session/user identity, the caller's {@code
-     * context.attributes} under {@link AgentProtocolConstants#RUNTIME_CONTEXT_ATTRIBUTES_KEY}, and
-     * whatever the registered {@link RuntimeContextCustomizer}s add on top.
-     *
-     * <p>Attributes stay behind a single namespaced key by default so that no caller-supplied name
-     * can shadow a key the framework reads (e.g. {@code agentId}); promoting individual attributes
-     * to their own keys is an explicit opt-in through a customizer.
+     * Submission metadata for {@code taskId}. A shared {@link ProtocolTaskContextStore} keeps it
+     * across instances; when an implementation no longer has it (expiry, restart) the run still
+     * proceeds with the documented defaults rather than failing a resume the client cannot retry
+     * differently.
      */
-    private RuntimeContext buildRuntimeContext(AgentRequest request) {
-        RuntimeContext.Builder builder = RuntimeContext.builder().sessionId(request.taskId());
-        if (request.userId() != null) {
-            builder.userId(request.userId());
+    private ProtocolTaskContext submitContext(String taskId) {
+        Optional<ProtocolTaskContext> stored = contextStore.find(taskId);
+        if (stored.isEmpty()) {
+            log.warn(
+                    "No submit context retained for task {}; resuming with default detail and no"
+                            + " user identity",
+                    taskId);
+            return ProtocolTaskContext.empty();
         }
-        Map<String, Object> attributes = request.attributes();
-        if (!attributes.isEmpty()) {
-            builder.put(AgentProtocolConstants.RUNTIME_CONTEXT_ATTRIBUTES_KEY, attributes);
-        }
-        for (RuntimeContextCustomizer customizer : runtimeContextCustomizers) {
-            customizer.customize(request, builder);
-        }
-        return builder.build();
+        return stored.get();
     }
 
-    private void publishStatus(String taskId, String agentId, String status, String error) {
-        RemoteAgentEvent evt = new RemoteAgentEvent();
-        evt.setType(RemoteEventType.STATUS);
-        evt.setAgentId(agentId);
-        evt.setStatus(status);
-        evt.setError(error);
-        eventBus.publish(taskId, evt);
-    }
-
-    private void markAwaitingConfirm(
-            String taskId, String agentId, List<RemotePendingConfirm> pending) {
-        Optional<TaskRecord> prev = taskRepository.find(taskId);
-        TaskRecord r =
-                prev.orElseGet(
-                        () ->
-                                new TaskRecord(
-                                        taskId,
-                                        agentId != null ? agentId : "default",
-                                        AgentProtocolConstants.PROTOCOL_AGENT_ID,
-                                        AgentProtocolConstants.PROTOCOL_SESSION_ID,
-                                        null));
-        r.setStatus(TaskStatus.RUNNING);
-        r.setAwaitingConfirm(true);
-        r.setPendingConfirms(pending);
-        r.touch();
-        persist(r);
-    }
-
-    private static List<RemotePendingConfirm> extractPendingConfirms(Msg reply) {
-        List<RemotePendingConfirm> pending = new ArrayList<>();
-        for (ToolUseBlock block : reply.getContentBlocks(ToolUseBlock.class)) {
-            if (block.getState() == ToolCallState.ASKING) {
-                pending.add(
-                        new RemotePendingConfirm(
-                                block.getId(), block.getName(), toJsonQuiet(block.getInput())));
-            }
+    /**
+     * Requests cancellation. The intent reaches the instance that owns the run, which stops
+     * cooperatively; the terminal {@code CANCELLED} record is written here, so the task already reads
+     * as cancelled for any client on any instance.
+     */
+    public void cancel(String taskId) {
+        ProtocolTaskRunRegistry.CancelRequestResult result =
+                runRegistry.requestCancel(ProtocolTaskLeases.taskKey(taskId));
+        if (result == ProtocolTaskRunRegistry.CancelRequestResult.NOT_RECORDED) {
+            throw new IllegalStateException(
+                    "failed to persist cancellation intent for task " + taskId);
         }
-        if (pending.isEmpty()) {
-            // Fall back to all tool uses if state wasn't stamped
-            for (ToolUseBlock block : reply.getContentBlocks(ToolUseBlock.class)) {
-                pending.add(
-                        new RemotePendingConfirm(
-                                block.getId(), block.getName(), toJsonQuiet(block.getInput())));
-            }
+        records.markCancelled(taskId);
+        eventBus.complete(taskId);
+        contextStore.clear(taskId);
+        if (result == ProtocolTaskRunRegistry.CancelRequestResult.NO_LIVE_RUN) {
+            log.debug("Cancellation recorded for task {} with no live run", taskId);
         }
-        return pending;
     }
 
-    private static List<ConfirmResult> toConfirmResults(
-            List<RemotePendingConfirm> pending, List<RemoteConfirmDecision> decisions) {
-        Map<String, RemoteConfirmDecision> byId = new HashMap<>();
-        if (decisions != null) {
-            for (RemoteConfirmDecision d : decisions) {
-                if (d.getToolCallId() != null) {
-                    byId.put(d.getToolCallId(), d);
-                }
-            }
-        }
-        List<ConfirmResult> results = new ArrayList<>();
-        for (RemotePendingConfirm p : pending) {
-            RemoteConfirmDecision decision = byId.get(p.getToolCallId());
-            boolean approved = decision != null && decision.isApproved();
-            Map<String, Object> input = parseInputQuiet(p.getToolInputJson());
-            ToolUseBlock toolCall =
-                    ToolUseBlock.builder()
-                            .id(p.getToolCallId())
-                            .name(p.getToolName())
-                            .input(input)
-                            .build();
-            results.add(
-                    new ConfirmResult(
-                            approved,
-                            toolCall,
-                            null,
-                            decision == null ? null : decision.getReason()));
-        }
-        return results;
+    /** Visible for tests — whether submission metadata is still retained for {@code taskId}. */
+    boolean hasSubmitContext(String taskId) {
+        return contextStore.find(taskId).isPresent();
     }
 
-    private void persist(TaskRecord r) {
-        taskRepository.save(r);
+    /** Visible for tests — creates a record without starting a run. */
+    boolean createTask(TaskRecord pending) {
+        return records.createTask(pending);
     }
 
-    private void updateRunning(String taskId, String agentId) {
-        update(taskId, TaskStatus.RUNNING, null, null, agentId, false, null);
+    /** Visible for tests — the clamped resume lease wait actually used by {@link #resume}. */
+    long resumeLeaseWaitMs() {
+        return resumeLeaseWaitMs;
     }
 
-    private void update(
-            String taskId,
-            TaskStatus status,
-            String result,
-            String error,
-            String agentId,
-            boolean awaitingConfirm,
-            List<RemotePendingConfirm> pendingConfirms) {
-        Optional<TaskRecord> prev = taskRepository.find(taskId);
-        TaskRecord r =
-                prev.orElseGet(
-                        () ->
-                                new TaskRecord(
-                                        taskId,
-                                        agentId != null ? agentId : "default",
-                                        AgentProtocolConstants.PROTOCOL_AGENT_ID,
-                                        AgentProtocolConstants.PROTOCOL_SESSION_ID,
-                                        null));
-        r.setSubAgentId(agentId != null ? agentId : r.getSubAgentId());
-        r.setStatus(status);
-        r.setAwaitingConfirm(awaitingConfirm);
-        r.setPendingConfirms(pendingConfirms);
-        if (result != null) {
-            r.setResult(result);
-        }
-        if (error != null) {
-            r.setErrorMessage(error);
-        }
-        persist(r);
-    }
-
+    /** Protocol snapshot for {@code taskId}: status, result, error and pending confirmations. */
     public Map<String, Object> snapshot(String taskId) {
-        Map<String, Object> m = new LinkedHashMap<>();
-        m.put("task_id", taskId);
-        Optional<TaskRecord> rec = taskRepository.find(taskId);
-        if (rec.isEmpty()) {
-            m.put("status", "error");
-            m.put("error", "task not found");
-            return m;
-        }
-        TaskRecord r = rec.get();
-        m.put("status", mapStatus(r));
-        if (r.getErrorMessage() != null) {
-            m.put("error", r.getErrorMessage());
-        }
-        if (r.getStatus() == TaskStatus.COMPLETED && r.getResult() != null) {
-            m.put("result", r.getResult());
-        }
-        if (r.isAwaitingConfirm() && r.getPendingConfirms() != null) {
-            m.put("pending_confirms", r.getPendingConfirms());
-        }
-        CompletableFuture<String> f = futures.get(taskId);
-        if (f != null
-                && !f.isDone()
-                && !r.isAwaitingConfirm()
-                && (r.getStatus() == TaskStatus.RUNNING || r.getStatus() == TaskStatus.PENDING)) {
-            m.put("status", "running");
-        }
-        return m;
+        return view.snapshot(taskId);
     }
 
     /**
      * Blocks until the task reaches a terminal state or the timeout elapses. Does not complete while
      * awaiting confirmation — returns {@code awaiting_confirm} so the client can resume.
+     *
+     * <p>The stored record is the source of truth, so this works whichever instance runs the task.
      */
     public Map<String, Object> waitFor(String taskId, long timeoutMs) throws Exception {
-        long deadline = timeoutMs > 0 ? System.currentTimeMillis() + timeoutMs : Long.MAX_VALUE;
-
-        CompletableFuture<String> f = futures.get(taskId);
-        if (f != null) {
-            try {
-                if (timeoutMs > 0) {
-                    f.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
-                } else {
-                    f.get();
-                }
-            } catch (java.util.concurrent.TimeoutException e) {
-                Map<String, Object> tout = new LinkedHashMap<>();
-                tout.put("status", "error");
-                tout.put("error", "wait timeout after " + timeoutMs + " ms");
-                return tout;
-            } catch (Exception ignored) {
-                // terminal state will be read from workspace below
-            }
-        }
-
-        int attempt = 0;
-        while (System.currentTimeMillis() < deadline) {
-            Optional<TaskRecord> rec = taskRepository.find(taskId);
-            if (rec.isEmpty()) {
-                Map<String, Object> err = new LinkedHashMap<>();
-                err.put("status", "error");
-                err.put("error", "task not found");
-                return err;
-            }
-            TaskRecord r = rec.get();
-            if (r.isAwaitingConfirm()) {
-                Map<String, Object> out = new LinkedHashMap<>();
-                out.put("status", "awaiting_confirm");
-                if (r.getPendingConfirms() != null) {
-                    out.put("pending_confirms", r.getPendingConfirms());
-                }
-                return out;
-            }
-            if (r.getStatus().isTerminal()) {
-                Map<String, Object> out = new LinkedHashMap<>();
-                out.put("status", mapStatus(r));
-                if (r.getStatus() == TaskStatus.COMPLETED) {
-                    out.put("result", r.getResult() != null ? r.getResult() : "");
-                } else if (r.getStatus() == TaskStatus.FAILED) {
-                    out.put("error", r.getErrorMessage());
-                }
-                return out;
-            }
-            long remaining = deadline - System.currentTimeMillis();
-            if (remaining <= 0) {
-                break;
-            }
-            long sleepMs =
-                    Math.min(Math.min(5_000L, remaining), 200L * (1L << Math.min(attempt++, 4)));
-            Thread.sleep(sleepMs);
-        }
-
-        Map<String, Object> tout = new LinkedHashMap<>();
-        tout.put("status", "error");
-        tout.put("error", "wait timeout after " + timeoutMs + " ms");
-        return tout;
-    }
-
-    public void cancel(String taskId) {
-        CompletableFuture<String> f = futures.get(taskId);
-        if (f != null) {
-            f.cancel(true);
-        }
-        Optional<TaskRecord> rec = taskRepository.find(taskId);
-        if (rec.isPresent()) {
-            TaskRecord r = rec.get();
-            r.setCancelRequested(true);
-            r.setAwaitingConfirm(false);
-            if (!r.getStatus().isTerminal()) {
-                r.setStatus(TaskStatus.CANCELLED);
-            }
-            persist(r);
-        }
-        eventBus.complete(taskId);
-        clearSubmitContext(taskId);
+        return view.waitFor(taskId, timeoutMs);
     }
 
     /**
-     * Drops in-memory submit metadata for {@code taskId}. Kept during {@code awaiting_confirm} so
-     * {@link #resume} can reuse detail/userId, and cleared only on terminal completion/cancel.
+     * Settles every open record that no run can settle, and reports how many it converged.
+     *
+     * <p>This is the same read-side repair {@link #snapshot} performs, applied in bulk so a timer can
+     * drive it. It exists because convergence otherwise depends on somebody reading: an instance
+     * that dies leaves rows nobody asks about, and a pause nobody answers blocks its session.
+     *
+     * <p>{@code offset} is not convenience — it is what keeps the sweep honest. Enumeration starts at
+     * a caller-chosen position, so a deployment with more open tasks than one batch can walk them
+     * across ticks instead of re-examining the same first page forever. A batch of live records would
+     * otherwise hide every record behind it.
+     *
+     * <p>A repository that cannot enumerate throws {@link UnsupportedOperationException}; the timer
+     * logs that once instead of every tick.
+     *
+     * @return how many records were examined, and how many are terminal as a result
      */
-    private void clearSubmitContext(String taskId) {
-        submitContexts.remove(taskId);
-    }
-
-    /** Visible for tests — whether a submit context is still retained for {@code taskId}. */
-    boolean hasSubmitContext(String taskId) {
-        return submitContexts.containsKey(taskId);
-    }
-
-    private static String mapStatus(TaskRecord r) {
-        if (r.isAwaitingConfirm()) {
-            return "awaiting_confirm";
+    SweepOutcome sweep(int batchSize, int offset) {
+        if (batchSize <= 0) {
+            return new SweepOutcome(0, 0);
         }
-        return switch (r.getStatus()) {
-            case PENDING -> "pending";
-            case RUNNING -> "running";
-            case COMPLETED -> "success";
-            case FAILED -> "error";
-            case CANCELLED -> "cancelled";
+        List<TaskRecord> open =
+                repository.list(
+                        Set.of(TaskStatus.PENDING, TaskStatus.RUNNING),
+                        batchSize,
+                        Math.max(0, offset));
+        int settled = 0;
+        for (TaskRecord record : open) {
+            Optional<TaskRecord> after = records.findRepaired(record.getTaskId());
+            if (after.isPresent() && after.get().getStatus().isTerminal()) {
+                settled++;
+            }
+        }
+        return new SweepOutcome(open.size(), settled);
+    }
+
+    /** Convenience for a caller that walks the whole space in one pass. */
+    int sweep(int batchSize) {
+        return sweep(batchSize, 0).settled();
+    }
+
+    /**
+     * What one sweep examined and settled.
+     *
+     * <p>{@code examined} is what tells a caller whether it reached the end of the enumeration: a
+     * short page means the next offset is past it, so the cursor can start over.
+     */
+    record SweepOutcome(int examined, int settled) {}
+
+    /**
+     * Stops accepting new runs and interrupts the active ones. Leases are released by the interrupted
+     * runs themselves, so another instance can pick the tasks up after the lease TTL.
+     */
+    @Override
+    public void close() {
+        leaseHeartbeat.shutdownNow();
+        cancelWatcher.shutdownNow();
+        executor.shutdownNow();
+    }
+
+    static String taskLeaseKey(String taskId) {
+        return ProtocolTaskLeases.taskKey(taskId);
+    }
+
+    static String sessionLeaseKey(String sessionId) {
+        return ProtocolTaskLeases.sessionKey(sessionId);
+    }
+
+    /**
+     * Reports a collaborator set that disagrees about whether its state is shared.
+     *
+     * <p>This is a diagnostic, deliberately not a gate. Two facts make a gate impossible to get
+     * right: nothing at runtime can prove how many processes read the same store, and no interface
+     * can be probed for atomicity — both are properties of the implementation and the deployment,
+     * not of the wiring. An earlier version rejected a mixed set, which refused a valid
+     * single-process deployment while implying that an all-local set was safe merely because it was
+     * consistent. It is not: one process already advances a record from several threads, which is
+     * why {@link AtomicProtocolTaskRepository#update} is required for shared deployments.
+     *
+     * <p>What the wiring does know is the split, and that is what an operator needs to see before
+     * meeting it in production. The log names both sides and the consequence of running more than
+     * one process with that combination; a single process is unaffected, which is exactly why this
+     * cannot be an error.
+     */
+    private static void warnOnSplitCollaborators(
+            ProtocolTaskRepository taskRepository,
+            AgentProtocolEventBus eventBus,
+            ProtocolTaskRunRegistry runRegistry,
+            ProtocolTaskContextStore contextStore,
+            ProtocolSessionRegistry sessionRegistry) {
+        List<String> names =
+                List.of(
+                        "ProtocolTaskRepository",
+                        "ProtocolTaskRunRegistry",
+                        "ProtocolTaskContextStore",
+                        "ProtocolSessionRegistry",
+                        "AgentProtocolEventBus");
+        boolean[] sharedFlags = {
+            taskRepository.isDistributed(),
+            runRegistry.isDistributed(),
+            contextStore.isDistributed(),
+            sessionRegistry.isDistributed(),
+            eventBus.isDistributed()
         };
-    }
 
-    private static String toJsonQuiet(Object value) {
-        if (value == null) {
-            return null;
+        List<String> shared = new java.util.ArrayList<>();
+        List<String> local = new java.util.ArrayList<>();
+        for (int i = 0; i < names.size(); i++) {
+            (sharedFlags[i] ? shared : local).add(names.get(i));
         }
-        try {
-            return JSON.writeValueAsString(value);
-        } catch (JsonProcessingException e) {
-            return String.valueOf(value);
+        if (shared.isEmpty() || local.isEmpty()) {
+            return;
         }
-    }
-
-    @SuppressWarnings("unchecked")
-    private static Map<String, Object> parseInputQuiet(String json) {
-        if (json == null || json.isBlank()) {
-            return Map.of();
-        }
-        try {
-            Object parsed = JSON.readValue(json, Object.class);
-            if (parsed instanceof Map<?, ?> map) {
-                Map<String, Object> out = new HashMap<>();
-                for (Map.Entry<?, ?> e : map.entrySet()) {
-                    if (e.getKey() != null) {
-                        out.put(String.valueOf(e.getKey()), e.getValue());
-                    }
-                }
-                return out;
-            }
-            return Map.of("raw", parsed);
-        } catch (JsonProcessingException e) {
-            return Map.of("raw", json);
-        }
-    }
-
-    /**
-     * Parsed protocol fields plus the {@code raw} submission map, which is handed to the {@link
-     * AgentFactory} so custom context keys survive routing on both submit and resume.
-     */
-    private record SubmitContext(
-            String userId, String parentSessionId, String detail, Map<String, Object> raw) {
-        static SubmitContext empty() {
-            return new SubmitContext(null, null, "status", Map.of());
-        }
-
-        static SubmitContext from(Map<String, Object> raw) {
-            if (raw == null || raw.isEmpty()) {
-                return empty();
-            }
-            String userId = stringVal(raw.get("user_id"));
-            String parentSessionId = stringVal(raw.get("parent_session_id"));
-            String detail = stringVal(raw.get("detail"));
-            if (detail == null || detail.isBlank()) {
-                detail = "status";
-            }
-            return new SubmitContext(userId, parentSessionId, detail, raw);
-        }
-
-        private static String stringVal(Object v) {
-            return v == null ? null : String.valueOf(v);
-        }
+        log.warn(
+                "Agent Protocol collaborators disagree on whether state is shared: shared={},"
+                        + " local={}. With more than one process this wiring breaks cross-instance"
+                        + " semantics: shared task records next to process-local run leases let two"
+                        + " instances start the same task, and a process-local event bus hides"
+                        + " events from subscribers on another instance. A single process is"
+                        + " unaffected. To complete the wiring, declare a shared"
+                        + " ProtocolTaskRunRegistry bean and a shared AgentProtocolEventBus bean"
+                        + " (ProtocolStores deliberately covers only the three state"
+                        + " collaborators). Whether more than one process serves this"
+                        + " protocol is a deployment property the framework cannot verify, so the"
+                        + " split is reported instead of rejected.",
+                shared,
+                local);
     }
 }

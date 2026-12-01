@@ -82,6 +82,23 @@ public class InMemoryStore implements BaseStore {
     }
 
     @Override
+    public boolean deleteIfVersion(List<String> namespace, String key, long expectedVersion) {
+        String ck = compoundKey(namespace, key);
+        boolean[] deleted = {false};
+        store.compute(
+                ck,
+                (k, existing) -> {
+                    long currentVersion = (existing != null) ? existing.version() : 0L;
+                    if (currentVersion != expectedVersion) {
+                        return existing;
+                    }
+                    deleted[0] = true;
+                    return null;
+                });
+        return deleted[0];
+    }
+
+    @Override
     public List<StoreItem> search(List<String> namespace, int limit, int offset) {
         String prefix = namespacePrefix(namespace);
         List<StoreItem> matches = new ArrayList<>();

@@ -186,10 +186,10 @@ class WorkspaceTaskRepositoryRemoteStreamingTest {
         }
 
         @Override
-        public void writeTaskRecord(
+        public boolean writeTaskRecord(
                 RuntimeContext rc, String agentId, String sessionId, TaskRecord record) {
             writeCount.incrementAndGet();
-            super.writeTaskRecord(rc, agentId, sessionId, record);
+            return super.writeTaskRecord(rc, agentId, sessionId, record);
         }
     }
 

@@ -18,8 +18,9 @@ package io.agentscope.harness.agent.gateway;
 /**
  * Thrown when a session turn gate cannot be acquired because another turn holds the lock.
  *
- * <p>{@link HarnessGateway} maps this to an empty {@link reactor.core.publisher.Mono} so duplicate
- * wakeup or concurrent inbound requests for the same session are skipped rather than queued.
+ * <p>{@link HarnessGateway} propagates this as a stream error so callers can retry, back off, or
+ * surface a busy response. Completing with an empty stream is reserved for genuine no-op outcomes,
+ * never for work that was not executed.
  */
 public final class TurnBusyException extends Exception {
 

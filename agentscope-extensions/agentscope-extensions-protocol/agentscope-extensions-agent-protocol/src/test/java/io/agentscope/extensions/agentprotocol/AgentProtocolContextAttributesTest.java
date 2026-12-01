@@ -117,6 +117,30 @@ class AgentProtocolContextAttributesTest {
         assertEquals("t-4", ctx.get("task"));
     }
 
+    /**
+     * The session decides which conversation is loaded <em>and</em> which one the round lease was
+     * taken on. A customizer runs after that decision, so it must not be able to move the run to a
+     * different session: the lock would stay on the declared one and two runs could write the same
+     * history.
+     */
+    @Test
+    void aCustomizerCannotMoveTheRunToAnotherSession() throws Exception {
+        RuntimeContextCustomizer hijack = (request, builder) -> builder.sessionId("somewhere-else");
+        AgentProtocolTaskStore store = store(List.of(hijack));
+
+        Map<String, Object> context = new HashMap<>();
+        context.put("user_id", "u-1");
+        context.put("session_id", "conv-1");
+
+        store.submit("t-session", "worker", "go", context);
+        RuntimeContext ctx = awaitRun(store, "t-session");
+
+        assertEquals(
+                "conv-1",
+                ctx.getSessionId(),
+                "the submitted session must win: ownership and the round lease were taken on it");
+    }
+
     @Test
     void agentRequestExposesNestedAttributesOnly() {
         Map<String, Object> context = new HashMap<>();

@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
@@ -32,6 +33,7 @@ import io.agentscope.harness.agent.subagent.protocol.RemoteAgentEvent;
 import io.agentscope.harness.agent.subagent.protocol.RemoteConfirmDecision;
 import io.agentscope.harness.agent.subagent.protocol.RemoteEventType;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
@@ -67,7 +69,7 @@ class AgentProtocolControllerTest {
 
         assertEquals(HttpStatus.OK, resp.getStatusCode());
         assertEquals("t1", resp.getBody().get("task_id"));
-        assertEquals("pending", resp.getBody().get("status"));
+        assertEquals("accepted", resp.getBody().get("status"));
         verify(store).submit(eq("t1"), eq("worker"), eq("hello"), eq(context));
     }
 
@@ -78,6 +80,116 @@ class AgentProtocolControllerTest {
 
         assertEquals(HttpStatus.BAD_REQUEST, resp.getStatusCode());
         assertTrue(String.valueOf(resp.getBody().get("error")).contains("task_id"));
+    }
+
+    @Test
+    void submit_reportsBusySessionWithStructuredConflict() {
+        doThrow(new SessionBusyException("conv-1", "t-new"))
+                .when(store)
+                .submit(eq("t-new"), eq("worker"), eq("next"), anyMap());
+
+        ResponseEntity<Map<String, Object>> resp =
+                controller.submit(
+                        Map.of(
+                                "task_id", "t-new",
+                                "agent_id", "worker",
+                                "input", "next",
+                                "context", Map.of("session_id", "conv-1")));
+
+        assertEquals(HttpStatus.CONFLICT, resp.getStatusCode());
+        assertEquals("session_busy", resp.getBody().get("status"));
+        assertEquals("conv-1", resp.getBody().get("session_id"));
+        assertFalse(resp.getBody().containsKey("pending_task_id"));
+    }
+
+    @Test
+    void submit_reportsAwaitingConfirmWithPendingTaskAndDeadline() {
+        Instant expiresAt = Instant.parse("2026-11-22T00:00:00Z");
+        doThrow(new SessionAwaitingConfirmException("conv-1", "t-paused", expiresAt))
+                .when(store)
+                .submit(eq("t-new"), eq("worker"), eq("next"), anyMap());
+
+        ResponseEntity<Map<String, Object>> resp =
+                controller.submit(
+                        Map.of(
+                                "task_id", "t-new",
+                                "agent_id", "worker",
+                                "input", "next",
+                                "context", Map.of("session_id", "conv-1")));
+
+        assertEquals(HttpStatus.CONFLICT, resp.getStatusCode());
+        assertEquals("awaiting_confirm", resp.getBody().get("status"));
+        assertEquals("conv-1", resp.getBody().get("session_id"));
+        assertEquals("t-paused", resp.getBody().get("pending_task_id"));
+        assertEquals(expiresAt.toString(), resp.getBody().get("confirm_expires_at"));
+    }
+
+    @Test
+    void submit_reportsSessionOwnershipMismatchAsBadRequest() {
+        doThrow(new IllegalArgumentException("session_owner_mismatch"))
+                .when(store)
+                .submit(eq("t-new"), eq("worker"), eq("next"), anyMap());
+
+        ResponseEntity<Map<String, Object>> resp =
+                controller.submit(
+                        Map.of(
+                                "task_id", "t-new",
+                                "agent_id", "worker",
+                                "input", "next",
+                                "context", Map.of("session_id", "conv-1")));
+
+        assertEquals(HttpStatus.BAD_REQUEST, resp.getStatusCode());
+        assertEquals("session_owner_mismatch", resp.getBody().get("error"));
+    }
+
+    @Test
+    void submit_keepsLegacyConflictShapeForGenericStateFailures() {
+        doThrow(new IllegalStateException("task_id already finished"))
+                .when(store)
+                .submit(eq("t-new"), eq("worker"), eq("next"), anyMap());
+
+        ResponseEntity<Map<String, Object>> resp =
+                controller.submit(
+                        Map.of(
+                                "task_id", "t-new",
+                                "agent_id", "worker",
+                                "input", "next",
+                                "context", Map.of()));
+
+        assertEquals(HttpStatus.CONFLICT, resp.getStatusCode());
+        assertFalse(resp.getBody().containsKey("status"));
+        assertEquals("task_id already finished", resp.getBody().get("error"));
+    }
+
+    @Test
+    void submit_reportsASpentTaskIdSeparatelyFromABusySession() {
+        doThrow(new TaskAlreadyFinishedException("t-old"))
+                .when(store)
+                .submit(eq("t-old"), eq("worker"), eq("next"), anyMap());
+
+        ResponseEntity<Map<String, Object>> resp =
+                controller.submit(
+                        Map.of(
+                                "task_id", "t-old",
+                                "agent_id", "worker",
+                                "input", "next",
+                                "context", Map.of()));
+
+        assertEquals(HttpStatus.CONFLICT, resp.getStatusCode());
+        assertEquals("task_finished", resp.getBody().get("status"));
+        assertEquals("t-old", resp.getBody().get("task_id"));
+        assertEquals("task_id already finished: t-old", resp.getBody().get("error"));
+    }
+
+    /** The endpoint takes seconds; the store takes milliseconds. Getting that wrong waits 1000x. */
+    @Test
+    void waitForTranslatesSecondsToMillis() throws Exception {
+        when(store.waitFor("t1", 5_000L)).thenReturn(Map.of("status", "success"));
+
+        Map<String, Object> out = controller.waitFor("t1", 5);
+
+        assertEquals("success", out.get("status"));
+        verify(store).waitFor("t1", 5_000L);
     }
 
     @Test

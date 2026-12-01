@@ -117,6 +117,42 @@ public final class AgentProtocolTaskClient {
                         .POST(HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(body)));
         applyHeaders(b, headers);
         HttpResponse<String> resp = http.send(b.build(), HttpResponse.BodyHandlers.ofString());
+        if (resp.statusCode() == 409) {
+            // Nothing was started. The server distinguishes three conflicts, and they need
+            // different actions: a paused turn (awaiting_confirm) must be resumed or cancelled, a
+            // running one (session_busy) can be waited on, and a spent task id (task_finished) can
+            // only be replaced. A 409 without a status — an older server or a generic conflict —
+            // stays a busy report.
+            String busySession = context != null ? context.sessionId() : null;
+            String reportedTask = null;
+            String status = null;
+            String pendingTask = null;
+            String expiresAt = null;
+            try {
+                JsonNode conflict = JSON.readTree(resp.body());
+                if (conflict.hasNonNull("session_id")) {
+                    busySession = conflict.get("session_id").asText();
+                }
+                if (conflict.hasNonNull("task_id")) {
+                    reportedTask = conflict.get("task_id").asText();
+                }
+                status = conflict.path("status").asText(null);
+                pendingTask = conflict.path("pending_task_id").asText(null);
+                expiresAt = conflict.path("confirm_expires_at").asText(null);
+            } catch (IOException ignored) {
+                // The server always answers a 409 with a JSON body. This branch only runs when an
+                // intermediary (proxy, gateway, older server) returns something unparseable; no
+                // status is available then, so fall through and report a busy turn with no task id.
+            }
+            if ("task_finished".equals(status)) {
+                throw new RemoteTaskFinishedException(reportedTask, resp.body());
+            }
+            if ("awaiting_confirm".equals(status)) {
+                throw new RemoteSessionAwaitingConfirmException(
+                        busySession, pendingTask, expiresAt, resp.body());
+            }
+            throw new RemoteSessionBusyException(busySession, reportedTask, resp.body());
+        }
         if (resp.statusCode() >= 400) {
             throw new IOException(
                     "submitTask failed: HTTP " + resp.statusCode() + " body=" + resp.body());

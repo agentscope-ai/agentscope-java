@@ -32,7 +32,8 @@ public interface SessionTurnGate {
      * @return a lease that must be closed to release the slot
      * @throws InterruptedException if the waiting thread is interrupted
      * @throws TurnBusyException if the slot is held and the implementation uses a short acquire
-     *     timeout (distributed gates)
+     *     timeout (distributed gates); the gateway propagates this as a stream error so callers can
+     *     retry or back off
      */
     TurnLease acquire(String key) throws InterruptedException, TurnBusyException;
 
@@ -40,8 +41,28 @@ public interface SessionTurnGate {
      * Non-blocking check: returns {@code true} when a turn is currently held for the given key.
      * Used by {@link WakeupDispatcher} to skip sessions that are already active.
      *
+     * <p>It also answers "is this session running anywhere?" for stop confirmation. When {@link
+     * #isDistributed()} is {@code false}, a {@code false} return only means "not running on this
+     * instance", which must not be reported to a caller as "nothing is running".
+     *
      * @param key canonical gate key
      * @return {@code true} when a turn is in progress for the key
      */
     boolean isRunning(String key);
+
+    /**
+     * Whether {@link #isRunning(String)} sees every instance that may hold a turn.
+     *
+     * <p>{@link LocalSessionTurnGate}, the default, is process-local: with several instances a
+     * session running on another one reads as idle here. Callers that turn "not running" into a
+     * positive answer (see {@code CancelOutcome#CONFIDENCE_RUN_GONE}) must check this flag first,
+     * otherwise they report a healthy session as stopped. Same contract as {@code
+     * ProtocolTaskRunRegistry#isDistributed()}.
+     *
+     * @return {@code false} for a process-local implementation, {@code true} when the answer covers
+     *     the whole cluster
+     */
+    default boolean isDistributed() {
+        return false;
+    }
 }

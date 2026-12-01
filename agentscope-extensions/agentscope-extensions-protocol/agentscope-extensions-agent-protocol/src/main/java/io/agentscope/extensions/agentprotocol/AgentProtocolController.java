@@ -71,8 +71,42 @@ public class AgentProtocolController {
             store.submit(taskId, agentId, input, context);
             Map<String, Object> ok = new LinkedHashMap<>();
             ok.put("task_id", taskId);
-            ok.put("status", "pending");
+            // "accepted", not "pending": submit also returns immediately when a live run already
+            // owns this id, so the only fact established here is that the submission was taken.
+            // Clients read the real status from GET /tasks/{id} or the event stream.
+            ok.put("status", "accepted");
             return ResponseEntity.ok(ok);
+        } catch (IllegalArgumentException e) {
+            // The caller named a session it does not own, or supplied an unusable id.
+            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+        } catch (SessionAwaitingConfirmException e) {
+            // The session's previous turn is paused for confirmation. Report the pending task and
+            // its deadline: waiting on the session does not help, cancelling that task does.
+            Map<String, Object> conflict = new LinkedHashMap<>();
+            conflict.put("error", e.getMessage());
+            conflict.put("status", "awaiting_confirm");
+            conflict.put("session_id", e.sessionId());
+            conflict.put("pending_task_id", e.pendingTaskId());
+            if (e.expiresAt() != null) {
+                conflict.put("confirm_expires_at", e.expiresAt().toString());
+            }
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(conflict);
+        } catch (SessionBusyException e) {
+            // The session has a live turn. Report which session is busy so the caller can wait for
+            // that turn instead of retrying the submission.
+            Map<String, Object> conflict = new LinkedHashMap<>();
+            conflict.put("error", e.getMessage());
+            conflict.put("status", "session_busy");
+            conflict.put("session_id", e.sessionId());
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(conflict);
+        } catch (TaskAlreadyFinishedException e) {
+            // The id is spent: neither waiting nor retrying can start it. The caller needs a new
+            // task id, which is a different action than waiting for a busy turn.
+            Map<String, Object> conflict = new LinkedHashMap<>();
+            conflict.put("error", e.getMessage());
+            conflict.put("status", "task_finished");
+            conflict.put("task_id", e.taskId());
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(conflict);
         } catch (IllegalStateException e) {
             return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("error", e.getMessage()));
         }
