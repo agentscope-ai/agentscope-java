@@ -261,7 +261,7 @@ AguiRuntimeContextResolver runtimeContextResolver() {
 
 ## 会话历史
 
-AgentScope 把 `RunAgentInput.messages` 当作增量输入处理：每次调用都把收到的消息追加到 agent 的会话里，不检查其中是否已有 agent 持有的内容。请只发送当前这一轮的消息。每个请求新建的 agent 不持有会话，对它来说重发的历史就是会话本身。
+AgentScope 把 `RunAgentInput.messages` 当作增量输入处理：每次调用都把收到的消息追加到 agent 的会话里，默认不检查其中是否已有 agent 持有的内容。请只发送当前这一轮的消息。每个请求新建的 agent 不持有会话，对它来说重发的历史就是会话本身。
 
 CopilotKit 每轮都会重发整个会话。请升级到 CopilotKit 1.73.1 或更高版本，用它的 `messageFilter` 选项决定每次 run 实际发送哪些消息；CopilotKit 会修复被过滤器拆开的 tool call 与 result 配对（参见 [CopilotKit 消息历史](https://docs.copilotkit.ai/backend/message-history)）：
 
@@ -276,35 +276,22 @@ import { CopilotKit } from "@copilotkit/react-core/v2";
 </CopilotKit>
 ```
 
-对于无法修改的前端，请编写一个 `MiddlewareBase`，在 `onAgentStateReady` 中改写输入。该钩子在本次调用的 `AgentState` 就绪后触发，并把输入以私有可变副本的形式交给你。思路是以 agent 的最后一条消息为 anchor，只保留输入中它之后的消息：
+对于无法修改的前端，请注册 `InputMessageDeduplicationMiddleware`。它在 `onAgentStateReady` 中运行，时点在本次调用的 `AgentState` 就绪之后，会把输入替换为 agent 尚未持有的消息：
 
 ```java
-class FullHistoryDedupMiddleware implements MiddlewareBase {
+import io.agentscope.core.agui.middleware.InputMessageDeduplicationMiddleware;
 
-    @Override
-    public Set<ExtensionPoint> activePoints() {
-        return EnumSet.of(ExtensionPoint.ON_AGENT_STATE_READY);
-    }
-
-    @Override
-    public void onAgentStateReady(
-            Agent agent, RuntimeContext ctx, AgentState state, List<Msg> input) {
-        List<Msg> persisted = state.getContext();
-        // 任一列表为空：直接返回。
-        // anchor：persisted 的最后一条消息，即 agent 持有的最后一条消息。
-        // 在 input 中倒序查找 anchor，按 role 和文本匹配。流式返回的 assistant
-        // 消息 id 不是持久化的消息 id，不能用来匹配。
-        // 未找到：直接返回，input 保持不变。
-        // 找到：用 anchor 之后的消息原地替换 input。
-    }
-}
+HarnessAgent.Builder agentBuilder = HarnessAgent.builder()
+    .name("assistant")
+    // ...
+    .middleware(new InputMessageDeduplicationMiddleware());
 ```
 
-像注册其他中间件一样，用 `.middleware(new FullHistoryDedupMiddleware())` 把它挂到 agent 上。钩子必须快速返回且不能阻塞，其中抛出的异常会让本次调用失败。anchor 之后没有消息时输入会变成空列表，需要为「重新生成」或「等待工具结果的续跑」决定这种情况应如何处理。
+该中间件会找出 agent 会话中最新的、被输入重复的那条消息，只把它在输入中的对应消息之后的部分交给 agent。它按以下特征在输入中辨认会话消息：消息携带的 tool call id 或 tool result id、消息文本，以及消息没有文本时的消息 id；assistant 消息按内容匹配，因为流式返回给前端的消息 id 不是持久化的消息 id。增量输入保持不变。重发的输入没有带来新消息时，最后一条用户消息会以新的 id 再次交给 agent，由 agent 再回答一次。请只把它注册在跨请求保留会话的 agent 上。
 
-> **`server-side-memory: true` 迁移提示** —— 此前只要 `AgentResolver.hasMemory()` 报告存在服务端记忆，重发的历史就会被裁剪。该裁剪逻辑已移除：它按固定位置裁剪，并非对每个客户端都成立；agent 现在每轮都会收到完整的历史。
+> **`server-side-memory: true` 迁移提示** —— 此前只要 `AgentResolver.hasMemory()` 报告存在服务端记忆，重发的历史就会被裁剪。该裁剪逻辑已移除：它按固定位置裁剪，并非对每个客户端都成立；agent 现在每轮都会收到完整的历史。注册 `InputMessageDeduplicationMiddleware` 即可只把新消息交给 agent。
 
-> **前端工具** —— agent 等待工具结果期间，重发的更早轮次的结果会让本次运行以 `Invalid tool result IDs` 失败，之后每个带着它的请求都会同样失败。因此，会执行前端工具的前端需要只发送当前这一轮的消息。
+> **前端工具** —— 未注册该中间件时，agent 等待工具结果期间，重发的更早轮次的结果会让本次运行以 `Invalid tool result IDs` 失败，之后每个带着它的请求都会同样失败。因此，会执行前端工具的前端需要只发送当前这一轮的消息，或者对接注册了该中间件的 agent——它会丢弃 agent 并不等待的工具结果。
 
 ## Frontend Tools 与合并模式
 
