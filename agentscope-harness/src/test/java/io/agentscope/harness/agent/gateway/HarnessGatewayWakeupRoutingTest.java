@@ -58,6 +58,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
@@ -99,8 +100,8 @@ class HarnessGatewayWakeupRoutingTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void unknownOwnerFailsWithoutRunningAnyAgent(boolean withMessageBus) {
+    @CsvSource({"false, false", "true, false", "false, true", "true, true"})
+    void unknownOwnerFailsWithoutRunningAnyAgent(boolean withMessageBus, boolean background) {
         HarnessAgent defaultAgent = mock(HarnessAgent.class);
         HarnessAgent supportAgent = mock(HarnessAgent.class);
         MessageBus bus = withMessageBus ? mock(MessageBus.class) : null;
@@ -122,7 +123,13 @@ class HarnessGatewayWakeupRoutingTest {
                 OutboundAddress.direct("chatui", "user-42").toMap());
         gateway.registerExternalSession("sess-routing", "gate-routing");
 
-        StepVerifier.create(gateway.runWakeup("user-42", "sess-routing", "removed-agent"))
+        MessageBus source = bus != null ? bus : mock(MessageBus.class);
+        Mono<Msg> wakeup =
+                background
+                        ? gateway.runBackgroundWakeup(
+                                "user-42", "sess-routing", "removed-agent", source)
+                        : gateway.runWakeup("user-42", "sess-routing", "removed-agent");
+        StepVerifier.create(wakeup)
                 .expectErrorMatches(
                         error ->
                                 error instanceof IllegalArgumentException
@@ -134,9 +141,7 @@ class HarnessGatewayWakeupRoutingTest {
         verify(defaultAgent, never()).streamEvents(anyList(), any(RuntimeContext.class));
         verify(supportAgent, never()).call(anyList(), any(RuntimeContext.class));
         verify(supportAgent, never()).streamEvents(anyList(), any(RuntimeContext.class));
-        if (bus != null) {
-            verifyNoInteractions(bus);
-        }
+        verifyNoInteractions(source);
     }
 
     @ParameterizedTest
@@ -252,15 +257,19 @@ class HarnessGatewayWakeupRoutingTest {
             assertEquals(0, modelFor(other(ownerId), salesModel, supportModel).inputs.size());
 
             // The worker finishes only after the user-facing turn has ended. The SDK's own
-            // TaskRepository completion callback writes the inbox result and wakeup entry.
+            // TaskRepository completion callback writes the background completion.
             assertEquals(
                     Sinks.EmitResult.OK, workerResult.tryEmitValue(textResponse("worker", RESULT)));
             long deadline = System.nanoTime() + TIMEOUT.toNanos();
-            while (!Boolean.TRUE.equals(bus.queuePeek("agentscope:wakeups").block(TIMEOUT))) {
-                assertTrue(System.nanoTime() < deadline, "Task completion did not enqueue wakeup");
+            while (!Boolean.TRUE.equals(
+                    bus.hasBackgroundWakeup("user-42", sessionId).block(TIMEOUT))) {
+                assertTrue(
+                        System.nanoTime() < deadline,
+                        "Task completion did not create a pending wakeup");
                 Thread.sleep(10);
             }
-            assertTrue(Boolean.TRUE.equals(bus.inboxHasMessages(sessionId).block(TIMEOUT)));
+            assertTrue(
+                    Boolean.TRUE.equals(bus.inboxHasMessages("user-42", sessionId).block(TIMEOUT)));
 
             // Initial drain is the documented recovery path for queued background completions.
             // Starting after the queued entry exists makes this independent of polling timing.
@@ -281,6 +290,14 @@ class HarnessGatewayWakeupRoutingTest {
                         @Override
                         public Mono<Msg> runWakeup(String userId, String id) {
                             return runWakeup(userId, id, null);
+                        }
+
+                        @Override
+                        public Mono<Msg> runBackgroundWakeup(
+                                String userId, String id, String agentId, MessageBus source) {
+                            return gateway.runBackgroundWakeup(userId, id, agentId, source)
+                                    .doOnError(wakeupError::set)
+                                    .doFinally(signal -> wakeupTerminated.countDown());
                         }
 
                         @Override
