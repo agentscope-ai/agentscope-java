@@ -2195,7 +2195,11 @@ public class HarnessAgent implements Agent, AutoCloseable {
             return this;
         }
 
-        /** Optional override for the session {@link TranscriptStore} (segmented append store). */
+        /**
+         * Optional override for the session {@link TranscriptStore} (segmented append store). Its
+         * segments keep the key layout of the store, {@code {tenant}/{agentId}/{sessionId}}; see
+         * {@link #transcriptTenant(String)}.
+         */
         public Builder transcriptStore(TranscriptStore transcriptStore) {
             this.transcriptStore = transcriptStore;
             return this;
@@ -2204,11 +2208,11 @@ public class HarnessAgent implements Agent, AutoCloseable {
         /**
          * Tenant segment used in transcript object keys (default {@code "default"}).
          *
-         * <p>Applies only to a {@link TranscriptStore} that is not the default object-store one.
-         * The default {@code ObjectStoreTranscriptStore} keys segments as {@code
-         * agents/{agentId}/sessions/{sessionId}/events/...}, on the builder's {@code agentId}, so
-         * that they reach the sessions route of a remote filesystem; that layout has no tenant
-         * segment (#2918).
+         * <p>Applies to every {@link TranscriptStore} the builder is given, the object-store one
+         * included. The object store the builder installs itself when there is none keys its
+         * segments as {@code agents/{agentId}/sessions/{sessionId}/events/...} instead, on the
+         * builder's {@code agentId}, so that they reach the sessions route of a remote filesystem;
+         * that layout has no tenant segment (#2918).
          */
         public Builder transcriptTenant(String transcriptTenant) {
             this.transcriptTenant = transcriptTenant;
@@ -2494,7 +2498,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 if (effectiveTranscriptStore == null) {
                     if (wsManager.getFilesystem() != null) {
                         effectiveTranscriptStore =
-                                new ObjectStoreTranscriptStore(wsManager.getFilesystem());
+                                ObjectStoreTranscriptStore.onSessionsRoute(
+                                        wsManager.getFilesystem());
                     } else {
                         effectiveTranscriptStore =
                                 new FilesystemTranscriptStore(

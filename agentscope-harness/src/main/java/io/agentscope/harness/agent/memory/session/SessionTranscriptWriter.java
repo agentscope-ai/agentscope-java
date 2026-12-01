@@ -98,15 +98,16 @@ public class SessionTranscriptWriter {
 
     /**
      * Chooses the {@link TranscriptRef} whose segment keys land on the routes {@code
-     * RemoteFilesystemSpec} registers. The object-store implementation writes through {@code
-     * AbstractFilesystem}: a ref laid out as {@code {tenant}/{agentId}/{sessionId}} matches none
-     * of those routes, so its segments fall through to the default backend and never reach the
-     * distributed store (#2918). {@code agents/{agentId}/sessions/{sessionId}} does match, keyed
-     * on the id the routes were built with. Other {@link TranscriptStore} implementations keep
-     * the tenant layout.
+     * RemoteFilesystemSpec} registers. The object store the agent installs for its workspace
+     * filesystem writes through {@code AbstractFilesystem}: a ref laid out as {@code
+     * {tenant}/{agentId}/{sessionId}} matches none of those routes, so its segments fall through
+     * to the default backend and never reach the distributed store (#2918). {@code
+     * agents/{agentId}/sessions/{sessionId}} does match, keyed on the id the routes were built
+     * with. That is the one store keyed this way: one supplied to the builder keeps the tenant
+     * layout it was configured with, and so does every other {@link TranscriptStore}.
      */
     private TranscriptRef transcriptRef(String agentId, String sessionId) {
-        if (transcriptStore instanceof ObjectStoreTranscriptStore) {
+        if (transcriptStore instanceof ObjectStoreTranscriptStore ost && ost.isOnSessionsRoute()) {
             String routeId =
                     routingAgentId != null && !routingAgentId.isBlank() ? routingAgentId : agentId;
             return new TranscriptRef(

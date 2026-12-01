@@ -68,11 +68,17 @@ import reactor.core.publisher.Flux;
  * keyed so that they land on the sessions route {@code RemoteFilesystemSpec} registers ({@code
  * agents/{agentId}/sessions/}). Keyed as {@code {tenant}/{agentId}/{sessionId}/events/...} they
  * match no route and stay on the default backend, which is the local disk.
+ *
+ * <p>Only the store the builder installs itself is keyed that way. One supplied through {@code
+ * transcriptStore(...)} keeps the tenant layout, whatever its class.
  */
 @HarnessQuiescence
 class SessionTranscriptStoreRoutingTest {
 
     @TempDir Path workspace;
+
+    /** Backend of a transcript store the builder is given, separate from the workspace. */
+    @TempDir Path backend;
 
     /** Key of a transcript segment as {@link ObjectStoreTranscriptStore} names it. */
     private static final Pattern SEGMENT = Pattern.compile(".*/events/\\d+-\\d+-[^.]+\\.jsonl");
@@ -162,6 +168,39 @@ class SessionTranscriptStoreRoutingTest {
                 sessionId);
     }
 
+    /** Appends one message per id, so that two writers on one session still have something to flush. */
+    private static void append(
+            SessionTranscriptWriter writer,
+            String agentId,
+            String sessionId,
+            String... messageIds) {
+        List<Msg> messages = new ArrayList<>();
+        for (String id : messageIds) {
+            messages.add(message(id, "text-" + id));
+        }
+        writer.appendMessages(
+                RuntimeContext.builder().userId("user-1").sessionId(sessionId).build(),
+                messages,
+                agentId,
+                sessionId);
+    }
+
+    /**
+     * Directories holding transcript segments below {@code root}, relative to it and with {@code /}
+     * separators on every host. The directory is the key layout up to {@code events}.
+     */
+    private static List<String> segmentDirectories(Path root) throws Exception {
+        try (var files = Files.walk(root)) {
+            return files.filter(Files::isRegularFile)
+                    .map(path -> root.relativize(path).toString().replace('\\', '/'))
+                    .filter(SEGMENT.asMatchPredicate())
+                    .map(path -> path.substring(0, path.lastIndexOf('/')))
+                    .distinct()
+                    .sorted()
+                    .toList();
+        }
+    }
+
     /** The mirror upload is asynchronous; wait for it instead of racing the mirror executor. */
     private static void awaitMirror() throws InterruptedException {
         assertTrue(
@@ -180,7 +219,8 @@ class SessionTranscriptStoreRoutingTest {
         InMemoryStore store = new InMemoryStore();
         AbstractFilesystem composite = compositeWithSessionsRoute(store);
         try (WorkspaceManager wm = new WorkspaceManager(workspace, composite)) {
-            ObjectStoreTranscriptStore transcriptStore = new ObjectStoreTranscriptStore(composite);
+            ObjectStoreTranscriptStore transcriptStore =
+                    ObjectStoreTranscriptStore.onSessionsRoute(composite);
             // The route was built with "agent-a", the caller passes a display name: only the
             // routing id can hit it.
             SessionTranscriptWriter writer =
@@ -202,7 +242,8 @@ class SessionTranscriptStoreRoutingTest {
         InMemoryStore store = new InMemoryStore();
         AbstractFilesystem composite = compositeWithSessionsRoute(store);
         try (WorkspaceManager wm = new WorkspaceManager(workspace, composite)) {
-            ObjectStoreTranscriptStore transcriptStore = new ObjectStoreTranscriptStore(composite);
+            ObjectStoreTranscriptStore transcriptStore =
+                    ObjectStoreTranscriptStore.onSessionsRoute(composite);
             SessionTranscriptWriter writer =
                     new SessionTranscriptWriter(wm, transcriptStore, "default");
             append(writer, "agent-a", "session-1");
@@ -236,7 +277,8 @@ class SessionTranscriptStoreRoutingTest {
         InMemoryStore store = new InMemoryStore();
         AbstractFilesystem composite = compositeWithSessionsRoute(store);
         try (WorkspaceManager wm = new WorkspaceManager(workspace, composite)) {
-            ObjectStoreTranscriptStore transcriptStore = new ObjectStoreTranscriptStore(composite);
+            ObjectStoreTranscriptStore transcriptStore =
+                    ObjectStoreTranscriptStore.onSessionsRoute(composite);
             SessionTranscriptWriter writer =
                     new SessionTranscriptWriter(wm, transcriptStore, "default", "  ");
             append(writer, "agent-a", "session-1");
@@ -257,7 +299,7 @@ class SessionTranscriptStoreRoutingTest {
         try (WorkspaceManager wm = new WorkspaceManager(workspace, composite)) {
             TranscriptMiddleware middleware =
                     new TranscriptMiddleware(
-                            wm, new ObjectStoreTranscriptStore(composite), "default");
+                            wm, ObjectStoreTranscriptStore.onSessionsRoute(composite), "default");
             runTranscript(middleware, agentNamed("agent-qa-display"), "session-1");
         }
 
@@ -319,6 +361,113 @@ class SessionTranscriptStoreRoutingTest {
                 store.search(List.of("agents", "Agent QA Display"), 200, 0).isEmpty(),
                 "segments must not be keyed on the display name");
         assertFalse(workspaceHas("events"), "segments must not stay on the local disk");
+    }
+
+    /**
+     * The segment directories below {@code root} with what precedes {@code from} removed, so that
+     * the namespace of a backend does not have to be spelled out. What remains is the key layout.
+     */
+    private static List<String> segmentLayouts(Path root, String from) throws Exception {
+        return segmentDirectories(root).stream()
+                .map(dir -> dir.contains(from) ? dir.substring(dir.indexOf(from)) : dir)
+                .toList();
+    }
+
+    @Test
+    void aStoreSuppliedToTheBuilderKeepsItsPrefixAndTheTenantLayout() throws Exception {
+        InMemoryStore store = new InMemoryStore();
+        AbstractFilesystem composite = compositeWithSessionsRoute(store);
+        try (WorkspaceManager wm = new WorkspaceManager(workspace, composite)) {
+            // A store of the caller's own, with a prefix of its own, behind the same routes. Its
+            // readers look for segments where they have always been, so the key must not change.
+            ObjectStoreTranscriptStore supplied =
+                    new ObjectStoreTranscriptStore(
+                            composite, RuntimeContext.empty(), "tenants/acme");
+            SessionTranscriptWriter writer =
+                    new SessionTranscriptWriter(wm, supplied, "team-a", "agent-a");
+            append(writer, "agent-a", "session-1");
+        }
+
+        awaitMirror();
+
+        assertFalse(
+                segmentsUnder(store, "agent-a"),
+                "a supplied store must not be keyed on the sessions route");
+        assertEquals(
+                List.of("tenants/acme/team-a/agent-a/session-1/events"),
+                segmentLayouts(workspace, "tenants/acme/"));
+    }
+
+    @Test
+    void tenantsOfASuppliedStoreKeepSeparateNamespaces() throws Exception {
+        AbstractFilesystem composite = compositeWithSessionsRoute(new InMemoryStore());
+        try (WorkspaceManager wm = new WorkspaceManager(workspace, composite)) {
+            // One store behind one prefix: the same agent and session for two tenants.
+            ObjectStoreTranscriptStore supplied =
+                    new ObjectStoreTranscriptStore(composite, RuntimeContext.empty(), "shared");
+            append(
+                    new SessionTranscriptWriter(wm, supplied, "team-a", "agent-a"),
+                    "agent-a",
+                    "session-1",
+                    "m1");
+            append(
+                    new SessionTranscriptWriter(wm, supplied, "team-b", "agent-a"),
+                    "agent-a",
+                    "session-1",
+                    "m2");
+        }
+
+        awaitMirror();
+
+        assertEquals(
+                List.of(
+                        "shared/team-a/agent-a/session-1/events",
+                        "shared/team-b/agent-a/session-1/events"),
+                segmentLayouts(workspace, "shared/"),
+                "the tenant must still separate transcripts of the same agent and session");
+    }
+
+    @Test
+    void segmentsOfABuiltAgentWithASuppliedStoreKeepTheTenantLayout() throws Exception {
+        InMemoryStore store = new InMemoryStore();
+        var builder =
+                HarnessAgent.builder()
+                        .name("Agent QA Display")
+                        .agentId("agent-qa")
+                        .model(stubModel("done"))
+                        .workspace(workspace)
+                        .filesystem(new RemoteFilesystemSpec(store))
+                        .transcriptStore(
+                                new ObjectStoreTranscriptStore(new LocalFilesystem(backend)))
+                        .transcriptTenant("team-a")
+                        // Remote filesystems require a non-local session store.
+                        .stateStore(
+                                mock(
+                                        AgentStateStore.class,
+                                        delegatesTo(new InMemoryAgentStateStore())))
+                        .disableMemoryHooks();
+        try (var agent = builder.build()) {
+            agent.call(
+                            userMsg("hello"),
+                            RuntimeContext.builder().userId("alice").sessionId("s-1").build())
+                    .block();
+        }
+
+        awaitMirror();
+
+        // The workspace filesystem uploads the segments, as it does for every object store; on
+        // it, only a key under agents/{agentId}/sessions/ would reach the store of the route.
+        assertFalse(
+                store
+                        .search(List.of("agents", "agent-qa", "users", "alice", "sessions"), 200, 0)
+                        .stream()
+                        .anyMatch(item -> isSegment(item)),
+                "a supplied store must not be keyed on the sessions route");
+        // The middleware runs on the inner agent, so the tenant layout is keyed on the agent's
+        // name, as it was before the sessions route existed.
+        assertEquals(
+                List.of("team-a/Agent QA Display/s-1/events"),
+                segmentLayouts(workspace, "team-a/"));
     }
 
     /** Records the refs segments are appended under and keeps nothing. */
