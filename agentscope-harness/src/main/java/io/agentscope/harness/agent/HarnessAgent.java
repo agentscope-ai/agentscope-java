@@ -3122,12 +3122,14 @@ public class HarnessAgent implements Agent, AutoCloseable {
             if (!disableAtPathExpansion) {
                 inner.middleware(new AtPathExpansionMiddleware(wsManager));
             }
+            ThreadJournalStore activeJournal = null;
             if (journalEnabled) {
-                inner.journalAgentId(resolvedAgentId);
-                inner.threadJournalStore(
+                activeJournal =
                         threadJournalStore != null
                                 ? threadJournalStore
-                                : new WorkspaceThreadJournalStore(wsManager));
+                                : new WorkspaceThreadJournalStore(wsManager);
+                inner.journalAgentId(resolvedAgentId);
+                inner.threadJournalStore(activeJournal);
             }
             Model memoryModel = memoryConfig.model() != null ? memoryConfig.model() : model;
             if (memoryModel != null && !effectiveDisableMemoryHooks) {
@@ -3183,7 +3185,9 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                     compactionConfig.getModel(),
                                     compactionConfig,
                                     learnedWindows,
-                                    memoryEnabled);
+                                    memoryEnabled,
+                                    disableMemoryTools ? null : activeJournal,
+                                    resolvedAgentId);
                     inner.middleware(compactionHook.overflowRecovery());
                 }
             }
@@ -3294,12 +3298,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
             }
             // Thread tools expose the native journal, not long-term memory; they stay available
             // unless explicitly opted out.
-            if (journalEnabled && !disableMemoryTools) {
-                agentToolkit.registerTool(
-                        new ThreadHistoryTool(
-                                threadJournalStore != null
-                                        ? threadJournalStore
-                                        : new WorkspaceThreadJournalStore(wsManager)));
+            if (activeJournal != null && !disableMemoryTools) {
+                agentToolkit.registerTool(new ThreadHistoryTool(activeJournal));
             }
             WorkspacePathNormalizer pathNormalizer;
             if (filesystem instanceof OverlayFilesystem ov

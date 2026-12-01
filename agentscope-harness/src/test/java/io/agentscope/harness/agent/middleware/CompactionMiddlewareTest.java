@@ -18,6 +18,9 @@ package io.agentscope.harness.agent.middleware;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -28,15 +31,18 @@ import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.AgentBase;
 import io.agentscope.core.agent.AgentRun;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.agent.ThreadKey;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.interruption.InterruptContext;
 import io.agentscope.core.journal.InMemoryThreadJournalStore;
+import io.agentscope.core.journal.InvocationRecorder;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.middleware.ModelCallInput;
 import io.agentscope.core.middleware.ReasoningInput;
 import io.agentscope.core.model.ChatModelBase;
@@ -50,6 +56,7 @@ import io.agentscope.core.tool.ToolParam;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
+import io.agentscope.harness.agent.memory.compaction.ConversationCompactor;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -754,6 +761,473 @@ class CompactionMiddlewareTest {
 
         assertTrue(names.contains("protected_output"));
         assertFalse(names.contains("ordinary_output"));
+    }
+
+    @Test
+    void defaultsUseProportionalWatermarkAndTailWithoutEagerPruning() {
+        CompactionConfig defaults = CompactionConfig.builder().build();
+        assertNull(defaults.getPruneConfig());
+        assertEquals(0, defaults.getTriggerMessages());
+        assertEquals(0, defaults.getTriggerTokens());
+        assertEquals(0.80, defaults.getTriggerRatio());
+        assertEquals(0.10, defaults.getKeepTokensRatio());
+        assertEquals(100, defaults.resolveForConversationBudget(1_000).getKeepTokens());
+        assertEquals(100_000, defaults.resolveForConversationBudget(1_000_000).getKeepTokens());
+        assertEquals(
+                128_000,
+                defaults.resolveForConversationBudget(defaults.standaloneBudget(0))
+                        .getTriggerTokens());
+        assertEquals(
+                8_000,
+                CompactionConfig.builder()
+                        .keepTokensMax(8_000)
+                        .build()
+                        .resolveForConversationBudget(1_000_000)
+                        .getKeepTokens());
+    }
+
+    @Test
+    void triggerRatioRejectsNonPositiveOverOneAndNonFiniteValues() {
+        for (double invalid :
+                new double[] {
+                    0.0, -0.1, 1.01, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY
+                }) {
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> CompactionConfig.builder().triggerRatio(invalid),
+                    () -> "Expected rejection for triggerRatio=" + invalid);
+        }
+        assertEquals(0.80, CompactionConfig.builder().triggerRatio(0.80).build().getTriggerRatio());
+        assertEquals(1.0, CompactionConfig.builder().triggerRatio(1.0).build().getTriggerRatio());
+    }
+
+    @Test
+    void effectiveConfigCopiesPreserveTriggerRatio() {
+        CompactionConfig base =
+                CompactionConfig.builder()
+                        .triggerRatio(0.80)
+                        .prune(CompactionConfig.PruneConfig.defaults())
+                        .build();
+        assertEquals(0.80, base.withEffective(800, 200).getTriggerRatio());
+        assertEquals(0.80, base.withPruneExclusions(Set.of("read_file")).getTriggerRatio());
+    }
+
+    @Test
+    void prepareCandidateAndStandaloneReasoningScaleBudgetByTriggerRatio() {
+        CompactionConfig ratio85 =
+                CompactionConfig.builder()
+                        .triggerRatio(0.85)
+                        .keepMessages(1)
+                        .keepTokens(0)
+                        .flushBeforeCompact(false)
+                        .build();
+        CompactionConfig ratio80 =
+                CompactionConfig.builder()
+                        .triggerRatio(0.80)
+                        .keepMessages(1)
+                        .keepTokens(0)
+                        .flushBeforeCompact(false)
+                        .build();
+
+        List<Msg> below85 = List.of(userMessage("a".repeat(800)), userMessage("b".repeat(40)));
+        List<Msg> at85 = List.of(userMessage("a".repeat(800)), userMessage("b".repeat(50)));
+
+        CompactionMiddleware mw85 =
+                new CompactionMiddleware(null, new SuccessfulSummaryModel(), ratio85);
+        CompactionMiddleware.Candidate cBelow =
+                mw85.prepareCandidate(
+                                agent(),
+                                RuntimeContext.empty(),
+                                new ModelCallInput(below85, List.of(), null, mock(Model.class)),
+                                1_000,
+                                below85,
+                                CompactionMiddlewareTest::textVolume,
+                                m -> textVolume(List.of(m)))
+                        .block();
+        assertNotNull(cBelow);
+        assertEquals(below85, cBelow.history());
+
+        CompactionMiddleware.Candidate cAt =
+                mw85.prepareCandidate(
+                                agent(),
+                                RuntimeContext.empty(),
+                                new ModelCallInput(at85, List.of(), null, mock(Model.class)),
+                                1_000,
+                                at85,
+                                CompactionMiddlewareTest::textVolume,
+                                m -> textVolume(List.of(m)))
+                        .block();
+        assertNotNull(cAt);
+        assertEquals(ConversationCompactor.SUMMARY_MSG_NAME, cAt.history().get(0).getName());
+
+        // Standalone onReasoning path: window=25_000, reserved=20_000 => budget=5_000 => 80%=4_000
+        Model standaloneModel = mock(Model.class);
+        when(standaloneModel.getModelName()).thenReturn("standalone");
+        when(standaloneModel.getContextWindowSize()).thenReturn(25_000);
+        when(standaloneModel.stream(any(), any(), any()))
+                .thenReturn(
+                        Flux.just(
+                                ChatResponse.builder()
+                                        .content(
+                                                List.of(
+                                                        TextBlock.builder()
+                                                                .text("summary")
+                                                                .build()))
+                                        .build()));
+        ReActAgent reactAgent = agent();
+        when(reactAgent.getModel(any())).thenReturn(standaloneModel);
+        // ContextTokenEstimator.approximate() counts ~2.5 chars/token, so 11_000 chars ~= 4_400
+        // tokens (>4_000 at 0.80, <5_000 at 1.0)
+        List<Msg> standaloneMsgs =
+                List.of(userMessage("x".repeat(11_000)), userMessage("continue"));
+        AgentState stateAt80 = AgentState.builder().context(standaloneMsgs).build();
+        RuntimeContext rcAt80 = RuntimeContext.builder().agentState(stateAt80).build();
+        CompactionMiddleware mwStandalone =
+                new CompactionMiddleware(
+                        null,
+                        null,
+                        CompactionConfig.builder()
+                                .triggerRatio(0.80)
+                                .reserved(20_000)
+                                .keepMessages(1)
+                                .keepTokens(0)
+                                .flushBeforeCompact(false)
+                                .build());
+        List<Msg> seen = new ArrayList<>();
+        mwStandalone
+                .onReasoning(
+                        reactAgent,
+                        rcAt80,
+                        new ReasoningInput(standaloneMsgs, List.of(), null),
+                        next -> {
+                            seen.addAll(next.messages());
+                            return Flux.empty();
+                        })
+                .blockLast();
+        assertEquals(ConversationCompactor.SUMMARY_MSG_NAME, seen.get(0).getName());
+
+        AgentState stateAt100 = AgentState.builder().context(standaloneMsgs).build();
+        RuntimeContext rcAt100 = RuntimeContext.builder().agentState(stateAt100).build();
+        List<Msg> seenAt100 = new ArrayList<>();
+        new CompactionMiddleware(
+                        null,
+                        null,
+                        CompactionConfig.builder()
+                                .triggerRatio(1.0)
+                                .reserved(20_000)
+                                .keepMessages(1)
+                                .keepTokens(0)
+                                .flushBeforeCompact(false)
+                                .build())
+                .onReasoning(
+                        reactAgent,
+                        rcAt100,
+                        new ReasoningInput(standaloneMsgs, List.of(), null),
+                        next -> {
+                            seenAt100.addAll(next.messages());
+                            return Flux.empty();
+                        })
+                .blockLast();
+        assertEquals(standaloneMsgs, seenAt100);
+        assertEquals(
+                ConversationCompactor.SUMMARY_MSG_NAME,
+                new CompactionMiddleware(null, new SuccessfulSummaryModel(), ratio80)
+                        .prepareCandidate(
+                                agent(),
+                                RuntimeContext.empty(),
+                                new ModelCallInput(below85, List.of(), null, mock(Model.class)),
+                                1_000,
+                                below85,
+                                CompactionMiddlewareTest::textVolume,
+                                m -> textVolume(List.of(m)))
+                        .block()
+                        .history()
+                        .get(0)
+                        .getName());
+    }
+
+    @Test
+    void explicitTriggerTokensOverridesTriggerRatio() {
+        CompactionConfig explicitHigher =
+                CompactionConfig.builder()
+                        .triggerTokens(950)
+                        .triggerRatio(0.50)
+                        .keepMessages(1)
+                        .keepTokens(0)
+                        .flushBeforeCompact(false)
+                        .build();
+        CompactionMiddleware middleware =
+                new CompactionMiddleware(null, new SuccessfulSummaryModel(), explicitHigher);
+        List<Msg> history = List.of(userMessage("a".repeat(800)), userMessage("b".repeat(100)));
+
+        CompactionMiddleware.Candidate candidate =
+                middleware
+                        .prepareCandidate(
+                                agent(),
+                                RuntimeContext.empty(),
+                                new ModelCallInput(history, List.of(), null, mock(Model.class)),
+                                1_000,
+                                history,
+                                CompactionMiddlewareTest::textVolume,
+                                m -> textVolume(List.of(m)))
+                        .block();
+
+        assertNotNull(candidate);
+        assertEquals(history, candidate.history());
+    }
+
+    @Test
+    void defaultConfigKeepsLargeToolHistoryAppendOnlyBelowWatermark() {
+        List<Msg> history = new ArrayList<>();
+        for (int i = 0; i < 30; i++) {
+            String id = "call-" + i;
+            history.add(
+                    Msg.builder()
+                            .role(MsgRole.ASSISTANT)
+                            .content(
+                                    ToolUseBlock.builder()
+                                            .id(id)
+                                            .name("execute")
+                                            .input(Map.of())
+                                            .build())
+                            .build());
+            history.add(toolResultMessage(id, "execute", "x".repeat(2_500)));
+        }
+        history.add(userMessage("continue"));
+
+        CompactionMiddleware middleware =
+                new CompactionMiddleware(
+                        null, new SuccessfulSummaryModel(), CompactionConfig.builder().build());
+        ModelCallInput input = new ModelCallInput(history, List.of(), null, mock(Model.class));
+
+        CompactionMiddleware.Candidate candidate =
+                middleware
+                        .prepareCandidate(
+                                agent(),
+                                RuntimeContext.empty(),
+                                input,
+                                1_000_000,
+                                history,
+                                CompactionMiddlewareTest::textVolume,
+                                m -> textVolume(List.of(m)))
+                        .block();
+
+        assertNotNull(candidate);
+        assertSame(input, candidate.input());
+        assertEquals(history, candidate.history());
+    }
+
+    @Test
+    void overflowRecoveryForcesCompactionWithDefaultConfig() {
+        AtomicInteger calls = new AtomicInteger();
+        ChatModelBase model =
+                new ChatModelBase() {
+                    @Override
+                    public String getModelName() {
+                        return "overflow-default-config";
+                    }
+
+                    @Override
+                    protected Flux<ChatResponse> doStream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        if (calls.getAndIncrement() == 0) {
+                            return Flux.error(new IllegalStateException("context_length_exceeded"));
+                        }
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .content(
+                                                List.of(
+                                                        TextBlock.builder()
+                                                                .text("recovered")
+                                                                .build()))
+                                        .build());
+                    }
+                };
+        CompactionMiddleware middleware =
+                new CompactionMiddleware(
+                        null, new SuccessfulSummaryModel(), CompactionConfig.builder().build());
+        ReActAgent reactAgent =
+                ReActAgent.builder()
+                        .name("overflow-default-test")
+                        .model(model)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
+                        .middleware(middleware.overflowRecovery())
+                        .build();
+        RuntimeContext ctx = context("user", "overflow-default-session");
+        var run =
+                reactAgent.prepareCall(
+                        List.of(userMessage("old context" + PAD), userMessage("latest request")),
+                        ctx);
+
+        assertEquals("recovered", run.stream().blockLast(Duration.ofSeconds(10)).getTextContent());
+        assertEquals(2, calls.get());
+        assertEquals(AgentRun.Status.COMPLETED, run.status());
+    }
+
+    @Test
+    void zeroTokenTailClampUsesSingleMessageFallbackAndHonorsExplicitMessageMode() {
+        CompactionConfig maxZero = CompactionConfig.builder().keepTokensMax(0).build();
+        CompactionConfig resolvedMaxZero = maxZero.resolveForConversationBudget(1_000_000);
+        assertEquals(0, resolvedMaxZero.getKeepTokens());
+        assertEquals(1, resolvedMaxZero.getKeepMessages());
+
+        CompactionConfig tight =
+                CompactionConfig.builder().build().resolveForRequestBudget(1, 1_000, 900);
+        assertEquals(0, tight.getKeepTokens());
+        assertEquals(1, tight.getKeepMessages());
+
+        CompactionConfig explicitMessageMode =
+                CompactionConfig.builder()
+                        .keepTokens(0)
+                        .keepMessages(5)
+                        .build()
+                        .resolveForRequestBudget(1_000, 1_000, 0);
+        assertEquals(0, explicitMessageMode.getKeepTokens());
+        assertEquals(5, explicitMessageMode.getKeepMessages());
+
+        CompactionConfig lowerTrigger =
+                CompactionConfig.builder()
+                        .triggerTokens(100_000)
+                        .build()
+                        .resolveForRequestBudget(900_000, 1_000_000, 10_000);
+        assertEquals(100_000, lowerTrigger.getTriggerTokens());
+        assertEquals(50_000, lowerTrigger.getKeepTokens());
+    }
+
+    @Test
+    void truncationFallbackHandlesNullJournalAgentIdAndBlankSessionAndDefaultSession() {
+        InMemoryThreadJournalStore store = new InMemoryThreadJournalStore();
+        Model truncatedSummary =
+                new ChatModelBase() {
+                    @Override
+                    public String getModelName() {
+                        return "truncated-summary";
+                    }
+
+                    @Override
+                    protected Flux<ChatResponse> doStream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        return Flux.just(ChatResponse.builder().finishReason("length").build());
+                    }
+                };
+        CompactionConfig cfg =
+                CompactionConfig.builder()
+                        .triggerTokens(10)
+                        .keepTokens(0)
+                        .keepMessages(1)
+                        .flushBeforeCompact(false)
+                        .build();
+
+        // 1. Public 7-arg constructor with journalAgentId == null falls back to agent.getName().
+        Msg oldMsg = userMessage("old-" + PAD);
+        Msg latestMsg = userMessage("latest");
+        List<Msg> history = List.of(oldMsg, latestMsg);
+        AgentState mockState = AgentState.builder().context(history).build();
+        RuntimeContext rc =
+                RuntimeContext.builder()
+                        .userId("user")
+                        .sessionId("session")
+                        .agentState(mockState)
+                        .build();
+        var mockJournal =
+                store.open(new ThreadKey("user", "compaction-test-agent", "session", "main"), rc);
+        var mockRecorder = new InvocationRecorder(mockJournal, "turn-1");
+        try {
+            rc.put(InvocationRecorder.CONTEXT_KEY, mockRecorder);
+            mockRecorder.captureState(mockState, "test");
+            mockRecorder.flush().block();
+            CompactionMiddleware middleware =
+                    new CompactionMiddleware(null, truncatedSummary, cfg, null, false, store, null);
+            CompactionMiddleware.Candidate candidate =
+                    middleware
+                            .prepareCandidate(
+                                    agent(),
+                                    rc,
+                                    new ModelCallInput(history, List.of(), null, mock(Model.class)),
+                                    1_000,
+                                    history,
+                                    CompactionMiddlewareTest::textVolume,
+                                    m -> textVolume(List.of(m)))
+                            .block();
+            assertNotNull(candidate);
+            assertEquals(2, candidate.history().size());
+            assertTrue(
+                    candidate
+                            .history()
+                            .get(0)
+                            .getTextContent()
+                            .contains("agentId=\"compaction-test-agent\", sessionId=\"session\""));
+            assertSame(latestMsg, candidate.history().get(1));
+
+            // 2. Blank sessionId skips fallback cleanly without throwing.
+            RuntimeContext blankRc =
+                    RuntimeContext.builder()
+                            .userId("user")
+                            .sessionId("   ")
+                            .agentState(mockState)
+                            .build();
+            blankRc.put(InvocationRecorder.CONTEXT_KEY, mockRecorder);
+            CompactionMiddleware.Candidate blankCandidate =
+                    middleware
+                            .prepareCandidate(
+                                    agent(),
+                                    blankRc,
+                                    new ModelCallInput(history, List.of(), null, mock(Model.class)),
+                                    1_000,
+                                    history,
+                                    CompactionMiddlewareTest::textVolume,
+                                    m -> textVolume(List.of(m)))
+                            .block();
+            assertNotNull(blankCandidate);
+            assertEquals(history, blankCandidate.history());
+        } finally {
+            mockRecorder.close();
+        }
+
+        // 3. ReActAgent with defaultSessionId and null sessionId in RuntimeContext uses threadKey.
+        ReActAgent reactAgent =
+                ReActAgent.builder()
+                        .name("react-default")
+                        .defaultSessionId("custom-default-session")
+                        .model(truncatedSummary)
+                        .threadJournalStore(store)
+                        .build();
+        AgentState reactState = AgentState.builder().context(history).build();
+        RuntimeContext emptySessionRc =
+                RuntimeContext.builder().userId("user").agentState(reactState).build();
+        var reactJournal = store.open(reactAgent.threadKey(emptySessionRc), emptySessionRc);
+        var reactRecorder = new InvocationRecorder(reactJournal, "turn-2");
+        try {
+            emptySessionRc.put(InvocationRecorder.CONTEXT_KEY, reactRecorder);
+            reactRecorder.captureState(reactState, "test");
+            reactRecorder.flush().block();
+            CompactionMiddleware middleware =
+                    new CompactionMiddleware(null, truncatedSummary, cfg, null, false, store, null);
+            CompactionMiddleware.Candidate candidate =
+                    middleware
+                            .prepareCandidate(
+                                    reactAgent,
+                                    emptySessionRc,
+                                    new ModelCallInput(history, List.of(), null, truncatedSummary),
+                                    1_000,
+                                    history,
+                                    CompactionMiddlewareTest::textVolume,
+                                    m -> textVolume(List.of(m)))
+                            .block();
+            assertNotNull(candidate);
+            assertEquals(2, candidate.history().size());
+            assertTrue(
+                    candidate
+                            .history()
+                            .get(0)
+                            .getTextContent()
+                            .contains(
+                                    "agentId=\"react-default\","
+                                            + " sessionId=\"custom-default-session\""));
+            assertSame(latestMsg, candidate.history().get(1));
+        } finally {
+            reactRecorder.close();
+        }
     }
 
     static final class PruneDeclarationTools {

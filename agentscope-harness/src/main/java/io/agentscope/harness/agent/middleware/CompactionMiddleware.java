@@ -22,8 +22,12 @@ import com.fasterxml.jackson.databind.ObjectReader;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.agent.ThreadKey;
 import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.journal.InvocationRecorder;
 import io.agentscope.core.journal.JournalException;
+import io.agentscope.core.journal.ThreadHistory;
+import io.agentscope.core.journal.ThreadJournalStore;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.middleware.ModelCallInput;
@@ -54,6 +58,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 /**
  * Middleware that performs conversation compaction before each LLM reasoning call.
@@ -62,7 +67,7 @@ import reactor.core.publisher.Mono;
  * <ol>
  *   <li>Long-term memories are flushed from the prefix via {@link MemoryFlushManager}.</li>
  *   <li>The native session log retains the complete conversation before compaction.</li>
- *   <li>The prefix is distilled into a structured summary via one LLM call.</li>
+ *   <li>The prefix is distilled into a structured summary.</li>
  *   <li>The agent's working {@link AgentState#contextMutable() context} is replaced with
  *       {@code [summaryMsg] + preservedTail}.</li>
  *   <li>The downstream {@link ReasoningInput} is rebuilt with
@@ -70,10 +75,12 @@ import reactor.core.publisher.Mono;
  * </ol>
  *
  * <p>When {@link CompactionConfig#getTriggerTokens()} is 0 (dynamic mode, the default), the
- * effective trigger threshold is computed as {@code model.getContextWindowSize() - reserved}.
+ * effective trigger scales the final request compiler's model window or input cap by {@link
+ * CompactionConfig#getTriggerRatio()} (default {@value CompactionConfig#DEFAULT_TRIGGER_RATIO}).
+ * Standalone middleware scales {@code model.getContextWindowSize() - reserved}.
  * A window learned from a previous overflow error (see {@link LearnedContextWindows}) is used
- * in place of an unreported one; when neither exists, falls back to
- * {@link CompactionConfig#FALLBACK_TRIGGER_TOKENS}.
+ * in place of an unreported one. Without either, standalone compaction uses
+ * {@link CompactionConfig#FALLBACK_TRIGGER_TOKENS} as its budget before applying the ratio.
  */
 public class CompactionMiddleware implements HarnessRuntimeMiddleware {
 
@@ -94,6 +101,8 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
     private final CompactionConfig config;
     private final LearnedContextWindows learnedWindows;
     private final boolean memoryEnabled;
+    private final ThreadJournalStore recoveryJournal;
+    private final String journalAgentId;
 
     public CompactionMiddleware(
             WorkspaceManager workspaceManager, Model model, CompactionConfig config) {
@@ -115,11 +124,25 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
             CompactionConfig config,
             LearnedContextWindows learnedWindows,
             boolean memoryEnabled) {
+        this(workspaceManager, model, config, learnedWindows, memoryEnabled, null, null);
+    }
+
+    /** Uses the Harness thread journal to verify recoverability before truncating history. */
+    public CompactionMiddleware(
+            WorkspaceManager workspaceManager,
+            Model model,
+            CompactionConfig config,
+            LearnedContextWindows learnedWindows,
+            boolean memoryEnabled,
+            ThreadJournalStore recoveryJournal,
+            String journalAgentId) {
         this.workspaceManager = workspaceManager;
         this.model = model;
         this.config = config;
         this.learnedWindows = learnedWindows;
         this.memoryEnabled = memoryEnabled;
+        this.recoveryJournal = recoveryJournal;
+        this.journalAgentId = journalAgentId;
     }
 
     /** Narrow declaration: subclasses overriding more hooks must extend this set. */
@@ -135,11 +158,7 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
             ReasoningInput input,
             Function<ReasoningInput, Flux<AgentEvent>> next) {
         Model executionModel = effectiveModel(agent, ctx);
-        int window = windowOf(executionModel);
-        int budget =
-                window > 0
-                        ? Math.max(1, window - config.getReserved())
-                        : CompactionConfig.FALLBACK_TRIGGER_TOKENS;
+        int budget = config.standaloneBudget(windowOf(executionModel));
         return prepare(
                         agent,
                         ctx,
@@ -254,7 +273,9 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                                                                     config.isFlushBeforeCompact())
                                                             .build(),
                                                     learnedWindows,
-                                                    memoryEnabled);
+                                                    memoryEnabled,
+                                                    recoveryJournal,
+                                                    journalAgentId);
                                     return forced.prepareCandidate(
                                                     agent,
                                                     ctx,
@@ -354,14 +375,17 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
             ModelCallInput input,
             int conversationBudget,
             List<Msg> canonical) {
+        ToLongFunction<Msg> messageTokens =
+                message -> TokenCounterUtil.calculateToken(List.of(message));
         return prepareCandidate(
                 agent,
                 ctx,
                 input,
                 conversationBudget,
                 canonical,
-                TokenCounterUtil::calculateToken,
-                message -> TokenCounterUtil.calculateToken(List.of(message)));
+                ConversationCompactor.withTailLowerBound(
+                        TokenCounterUtil::calculateToken, messageTokens, 0),
+                messageTokens);
     }
 
     /**
@@ -378,6 +402,29 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
             List<Msg> canonical,
             ToLongFunction<List<Msg>> tokenCounter,
             ToLongFunction<Msg> toolResultTokenCounter) {
+        return prepareRequestCandidate(
+                agent,
+                ctx,
+                input,
+                conversationBudget,
+                conversationBudget,
+                0,
+                canonical,
+                tokenCounter,
+                toolResultTokenCounter);
+    }
+
+    /** Prepares a final request with the full-input watermark and the available history budget. */
+    public Mono<Candidate> prepareRequestCandidate(
+            Agent agent,
+            RuntimeContext ctx,
+            ModelCallInput input,
+            int conversationBudget,
+            int ratioBudget,
+            long fixedTokens,
+            List<Msg> canonical,
+            ToLongFunction<List<Msg>> tokenCounter,
+            ToLongFunction<Msg> toolResultTokenCounter) {
         return Mono.defer(
                 () -> {
                     RuntimeContext rc = ctx == null ? RuntimeContext.empty() : ctx;
@@ -390,28 +437,11 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                             conversation.add(msg);
                         }
                     }
-                    int trigger =
-                            config.getTriggerTokens() > 0
-                                    ? Math.min(config.getTriggerTokens(), conversationBudget)
-                                    : conversationBudget;
-                    int keep =
-                            config.getKeepTokens() >= 0
-                                    ? config.getKeepTokens()
-                                    : Math.min(
-                                            config.getKeepTokensMax(),
-                                            Math.max(
-                                                    config.getKeepTokensMin(),
-                                                    (int)
-                                                            (conversationBudget
-                                                                    * config
-                                                                            .getKeepTokensRatio())));
                     CompactionConfig effective =
-                            config.withEffective(
-                                    Math.max(1, trigger),
-                                    Math.min(keep, Math.max(0, conversationBudget / 2)));
-                    Set<String> nonPrunable = nonPrunableToolNames(agent);
-                    if (!nonPrunable.isEmpty()) {
-                        effective = effective.withPruneExclusions(nonPrunable);
+                            config.resolveForRequestBudget(
+                                    conversationBudget, ratioBudget, fixedTokens);
+                    if (effective.getPruneConfig() != null) {
+                        effective = effective.withPruneExclusions(nonPrunableToolNames(agent));
                     }
                     // Dedicated compaction model when configured; otherwise the executing
                     // agent's per-call model (context pin or identity resolution, else its
@@ -423,6 +453,10 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                     if (compactModel == null) {
                         compactModel = input.model();
                     }
+                    // Copies with matching message IDs may still have been rewritten by hooks;
+                    // persist only an unchanged view.
+                    boolean canCommit = sameSerializedHistory(canonical, conversation);
+                    ThreadKey journalKey = resolveThreadKey(agent, rc);
                     ConversationCompactor compactor =
                             new ConversationCompactor(
                                     compactModel,
@@ -430,17 +464,26 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                                             ? new MemoryFlushManager(workspaceManager, compactModel)
                                             : null,
                                     tokenCounter,
-                                    toolResultTokenCounter);
-                    // Copies may retain message IDs. Only an unchanged view can become durable;
-                    // matching IDs alone must not persist hook-edited content or metadata.
-                    boolean canCommit = sameSerializedHistory(canonical, conversation);
+                                    toolResultTokenCounter,
+                                    canCommit && recoveryJournal != null
+                                            ? prefixToRemove ->
+                                                    isArchived(rc, journalKey, prefixToRemove)
+                                            : null);
+                    String historyAgentId =
+                            journalKey != null
+                                    ? journalKey.agentId()
+                                    : journalAgentId != null
+                                            ? journalAgentId
+                                            : agent == null ? null : agent.getName();
+                    String historySessionId =
+                            journalKey != null
+                                    ? journalKey.sessionId()
+                                    : rc.getSessionId() != null && !rc.getSessionId().isBlank()
+                                            ? rc.getSessionId()
+                                            : "default";
                     return compactor
                             .compactIfNeeded(
-                                    rc,
-                                    conversation,
-                                    effective,
-                                    agent.getName(),
-                                    rc.getSessionId() == null ? "default" : rc.getSessionId())
+                                    rc, conversation, effective, historyAgentId, historySessionId)
                             .onErrorResume(
                                     error -> {
                                         if (ExceptionUtils.containsInterruptedException(error)
@@ -468,6 +511,48 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                                                 canCommit ? compacted : canonical);
                                     });
                 });
+    }
+
+    private ThreadKey resolveThreadKey(Agent agent, RuntimeContext rc) {
+        if (agent instanceof ReActAgent react) {
+            ThreadKey key = react.threadKey(rc);
+            if (key != null) {
+                return key;
+            }
+        }
+        String resolvedAgent =
+                journalAgentId != null && !journalAgentId.isBlank()
+                        ? journalAgentId
+                        : agent == null ? null : agent.getName();
+        String resolvedSession = rc.getSessionId();
+        String resolvedThread = rc.getThreadId();
+        if (resolvedAgent == null
+                || resolvedAgent.isBlank()
+                || resolvedSession == null
+                || resolvedSession.isBlank()
+                || resolvedThread == null
+                || resolvedThread.isBlank()) {
+            return null;
+        }
+        return new ThreadKey(rc.getUserId(), resolvedAgent, resolvedSession, resolvedThread);
+    }
+
+    private Mono<Boolean> isArchived(RuntimeContext rc, ThreadKey key, List<Msg> prefixToRemove) {
+        if (InvocationRecorder.from(rc) == null || key == null) {
+            return Mono.just(false);
+        }
+        return Mono.fromCallable(
+                        () -> {
+                            Set<String> archivedIds = new HashSet<>();
+                            for (Msg msg :
+                                    ThreadHistory.transcript(recoveryJournal.open(key, rc))
+                                            .messages()) {
+                                archivedIds.add(msg.getId());
+                            }
+                            return prefixToRemove.stream()
+                                    .allMatch(msg -> archivedIds.contains(msg.getId()));
+                        })
+                .subscribeOn(Schedulers.boundedElastic());
     }
 
     /** Names of tools in {@code toolkit} that declare themselves non-prunable. */
