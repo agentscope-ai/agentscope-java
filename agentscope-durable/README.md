@@ -477,9 +477,10 @@ Run the Docker fault regression from the repository root with Docker, Python 3, 
 python3 agentscope-durable/scripts/docker-regression/run.py
 ```
 
-The runner builds the current checkout and creates a private Docker network with PostgreSQL,
-RocketMQ, independent Brain and Hands JVMs, and a counting model endpoint.
-It disconnects receivers before ACK and kills the model requester and checkpoint writer. The tool recovery cases query a committed effect or reconcile an opaque effect against external evidence. The checks compare broker message IDs, provider executions, committed effects,
+The runner builds the current checkout and starts PostgreSQL, RocketMQ, independent Brain and
+Hands JVMs, and a counting model endpoint on isolated Docker networks. It disconnects receivers
+from the broker before ACK while retaining database and model connectivity. Separate scenarios kill
+the model requester and checkpoint writer. The tool recovery cases query a committed effect or reconcile an opaque effect against external evidence. The checks compare broker message IDs, provider executions, committed effects,
 terminal events and committed answers. The runner removes its containers,
 volumes and network on exit. The default image is `apache/rocketmq:5.5.0`. Set
 `ROCKETMQ_IMAGE` to use another LiteTopic-compatible RocketMQ image (5.5.0 or later)

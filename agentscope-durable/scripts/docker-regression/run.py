@@ -15,6 +15,7 @@ import xml.etree.ElementTree as ET
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 PROJECT = "durable-" + uuid.uuid4().hex[:10]
+MQ_NETWORK = PROJECT + "-mq"
 MQ = os.getenv("ROCKETMQ_IMAGE", "apache/rocketmq:5.5.0")
 JRE = "eclipse-temurin:21-jre"
 CP = "classes:pg.jar:BOOT-INF/classes:BOOT-INF/lib/*"
@@ -54,7 +55,7 @@ def name(service):
     return PROJECT + "-" + service
 
 
-def start(service, image, options, *command):
+def start(service, image, options, *command, network=PROJECT):
     container = name(service)
     docker(
         "run",
@@ -62,9 +63,7 @@ def start(service, image, options, *command):
         "--name",
         container,
         "--network",
-        PROJECT,
-        "--network-alias",
-        service,
+        f"name={network},alias={service}",
         *options,
         image,
         *command,
@@ -219,10 +218,11 @@ def exercise(folder):
     mount = ["-v", f"{folder}:/lab:ro", "-w", "/lab"]
 
     def java(service, role, extra_options=()):
+        broker_link = ["--network", MQ_NETWORK] if role != "model" else []
         start(
             service,
             JRE,
-            [*mount, *extra_options],
+            [*mount, *broker_link, *extra_options],
             "java",
             "-Xmx256m",
             "-cp",
@@ -310,7 +310,8 @@ def exercise(folder):
                 and received[0] == "SUCCEEDED"
                 and received[1] == received[2]
             ), received
-        docker("network", "disconnect", PROJECT, name(old))
+        # Drop the broker link without interrupting database writes or the model request.
+        docker("network", "disconnect", MQ_NETWORK, name(old))
         java(new, role)
 
         def retried():
@@ -324,7 +325,7 @@ def exercise(folder):
             )
 
         second = wait("same broker message redelivered", retried, 420)
-        docker("network", "connect", PROJECT, name(old))
+        docker("network", "connect", MQ_NETWORK, name(old))
         gate(old, "rm", "hold-" + kind)
         done(turn)
         assert logs("model").count("RECEIVED " + turn) == 1
@@ -332,7 +333,7 @@ def exercise(folder):
         return turn
 
     start("pg", "postgres:17-alpine", ["-e", "POSTGRES_HOST_AUTH_METHOD=trust"])
-    start("ns", MQ, ["-e", "JAVA_OPT_EXT=-Xms128m -Xmx128m"], "sh", "mqnamesrv")
+    start("ns", MQ, ["-e", "JAVA_OPT_EXT=-Xms128m -Xmx128m"], "sh", "mqnamesrv", network=MQ_NETWORK)
     start(
         "broker",
         MQ,
@@ -340,6 +341,7 @@ def exercise(folder):
         "sh",
         "-c",
         "printf 'brokerName=regression\nbrokerIP1=broker\nenableLmq=true\nenableMultiDispatch=true\nstoreType=defaultRocksDB\nautoCreateTopicEnable=true\n' >/tmp/b.conf && exec sh mqbroker -n ns:9876 -c /tmp/b.conf",
+        network=MQ_NETWORK,
     )
     start("client", JRE, mount, "sleep", "infinity")
     wait(
@@ -500,6 +502,7 @@ def exercise(folder):
         "ns:9876",
         "-pm",
         "cluster",
+        network=MQ_NETWORK,
     )
     wait("cluster proxy startup", lambda: "startup successfully" in logs("proxy"))
     java("model", "model")
@@ -612,9 +615,11 @@ def exercise(folder):
     )
     other = "hands-b" if old == "hands-a" else "hands-a"
     docker("network", "disconnect", PROJECT, name(old))
+    docker("network", "disconnect", MQ_NETWORK, name(old))
     gate(other, "rm", "hold-effect")
     done(turn)
     docker("network", "connect", PROJECT, name(old))
+    docker("network", "connect", MQ_NETWORK, name(old))
     gate(old, "rm", "hold-effect")
     for worker in (old, other):
         docker("stop", "-t", "2", name(worker))
@@ -652,6 +657,7 @@ if __name__ == "__main__":
         compile_probes(folder)
         docker("network", "create", PROJECT)
         try:
+            docker("network", "create", MQ_NETWORK)
             exercise(folder)
             if pop_memory_errors("broker"):
                 raise RuntimeError("Broker POP encountered direct-memory exhaustion")
@@ -669,4 +675,4 @@ if __name__ == "__main__":
         finally:
             if containers:
                 run("docker", "rm", "-f", "-v", *containers)
-            docker("network", "rm", PROJECT)
+            run("docker", "network", "rm", PROJECT, MQ_NETWORK)
