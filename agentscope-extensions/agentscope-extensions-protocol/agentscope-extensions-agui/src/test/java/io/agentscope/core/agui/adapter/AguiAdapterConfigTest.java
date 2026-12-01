@@ -20,10 +20,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import io.agentscope.core.agent.InputMessageMode;
 import io.agentscope.core.agui.adapter.strategy.AgentEventConverter;
 import io.agentscope.core.agui.adapter.strategy.AguiEventEnricher;
 import io.agentscope.core.agui.adapter.strategy.BaseEventPropertiesEnricher;
@@ -255,26 +253,6 @@ class AguiAdapterConfigTest {
             AguiAdapterConfig config = AguiAdapterConfig.builder().toolMergeMode(mode).build();
             assertEquals(mode, config.getToolMergeMode());
         }
-    }
-
-    @Test
-    void testDefaultMessageMode() {
-        assertEquals(InputMessageMode.FULL, AguiAdapterConfig.defaultConfig().getMessageMode());
-        assertEquals(InputMessageMode.FULL, AguiAdapterConfig.builder().build().getMessageMode());
-    }
-
-    @Test
-    void testBuilderMessageMode() {
-        AguiAdapterConfig config =
-                AguiAdapterConfig.builder().messageMode(InputMessageMode.INCREMENTAL).build();
-
-        assertEquals(InputMessageMode.INCREMENTAL, config.getMessageMode());
-    }
-
-    @Test
-    void testBuilderRejectsNullMessageMode() {
-        assertThrows(
-                NullPointerException.class, () -> AguiAdapterConfig.builder().messageMode(null));
     }
 
     @Test

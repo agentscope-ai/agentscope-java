@@ -26,7 +26,6 @@ import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.AgentExecutionHost;
 import io.agentscope.core.agent.AgentExecutionPosition;
 import io.agentscope.core.agent.ExecutionIdentity;
-import io.agentscope.core.agent.InputMessageMode;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.agent.ThreadKey;
 import io.agentscope.core.journal.InvocationRecorder;
@@ -94,7 +93,6 @@ class SubAgentInvocationStateTest {
                         .turnId("parent-turn")
                         .runId("parent-run")
                         .put(AgentExecutionPosition.class, new AgentExecutionPosition(3, 2))
-                        .put(InputMessageMode.class, InputMessageMode.FULL)
                         .put(
                                 InvocationRecorder.PARENT_KEY,
                                 Map.of("parentRunId", "grandparent-run"))
@@ -123,8 +121,6 @@ class SubAgentInvocationStateTest {
             assertNull(child.getTurnId());
             assertNull(child.get(AgentExecutionHost.class));
             assertNull(child.get(AgentExecutionPosition.class));
-            // The child's input is its task message, not the caller's conversation.
-            assertNull(child.get(InputMessageMode.class));
             assertEquals(
                     Map.of(
                             "parentSessionId",
@@ -146,7 +142,6 @@ class SubAgentInvocationStateTest {
                         .anyMatch(message -> "first".equals(message.getTextContent())));
         assertNull(parent.getAgentState());
         assertEquals("review", parent.getThreadId());
-        assertEquals(InputMessageMode.FULL, parent.get(InputMessageMode.class));
         var key = new ThreadKey("alice", "child-agent", "child-session", "main");
         assertEquals(
                 "child-session",

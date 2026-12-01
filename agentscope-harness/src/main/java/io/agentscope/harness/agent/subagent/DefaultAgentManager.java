@@ -22,7 +22,6 @@ import io.agentscope.core.agent.AgentExecutionPosition;
 import io.agentscope.core.agent.Event;
 import io.agentscope.core.agent.EventSource;
 import io.agentscope.core.agent.ExecutionIdentity;
-import io.agentscope.core.agent.InputMessageMode;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.agent.StreamOptions;
 import io.agentscope.core.journal.InvocationRecorder;
@@ -279,8 +278,6 @@ public final class DefaultAgentManager {
         child.put(AgentExecutionPosition.class, null);
         child.put(ToolUseBlock.class, null);
         child.put(SubagentExecution.Invocation.class, null);
-        // The child's input is its task prompt, not the caller's conversation.
-        child.put(InputMessageMode.class, null);
         child.setAgentState(null);
         if (parent != null
                 && parent.get(ExecutionIdentity.CONTEXT_KEY)

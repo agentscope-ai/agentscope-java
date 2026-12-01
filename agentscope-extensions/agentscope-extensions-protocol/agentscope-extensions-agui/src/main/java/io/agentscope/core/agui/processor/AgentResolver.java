@@ -55,9 +55,12 @@ public interface AgentResolver {
     }
 
     /**
-     * Check if a thread has existing memory.
+     * Check if a thread has existing memory/conversation history.
      *
-     * <p>An existence probe over the resolver's sessions.
+     * <p>An existence probe over the resolver's sessions, e.g. for monitoring or custom routing.
+     * Request message handling no longer consults this method: messages pass through in full,
+     * and deduplicating a full-history resend against persisted context is done by registering
+     * {@link io.agentscope.core.middleware.InputMessageDeduplicationMiddleware} on the agent.
      *
      * @param runtimeContext The runtime context identifying the thread and user
      * @return true if the thread has existing memory

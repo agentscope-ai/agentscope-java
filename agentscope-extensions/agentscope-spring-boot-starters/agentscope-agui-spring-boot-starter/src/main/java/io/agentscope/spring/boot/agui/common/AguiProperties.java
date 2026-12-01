@@ -15,7 +15,6 @@
  */
 package io.agentscope.spring.boot.agui.common;
 
-import io.agentscope.core.agent.InputMessageMode;
 import io.agentscope.core.tool.ToolMergeMode;
 import java.time.Duration;
 import java.util.List;
@@ -42,7 +41,6 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  *     emit-token-usage: false
  *     emit-run-finished-after-error: false
  *     interrupt-on-disconnect: true
- *     message-mode: FULL
  * </pre>
  */
 @ConfigurationProperties(prefix = "agentscope.agui")
@@ -130,13 +128,6 @@ public class AguiProperties {
 
     /** Whether to interrupt the agent when the client disconnects. */
     private boolean interruptOnDisconnect = true;
-
-    /**
-     * Declares how the AG-UI front end fills {@code RunAgentInput.messages} on every run. The
-     * request messages are passed to the agent unchanged in both modes; see {@link
-     * InputMessageMode}.
-     */
-    private InputMessageMode messageMode = InputMessageMode.FULL;
 
     public String getPathPrefix() {
         return pathPrefix;
@@ -280,13 +271,5 @@ public class AguiProperties {
 
     public void setInterruptOnDisconnect(boolean interruptOnDisconnect) {
         this.interruptOnDisconnect = interruptOnDisconnect;
-    }
-
-    public InputMessageMode getMessageMode() {
-        return messageMode;
-    }
-
-    public void setMessageMode(InputMessageMode messageMode) {
-        this.messageMode = messageMode;
     }
 }

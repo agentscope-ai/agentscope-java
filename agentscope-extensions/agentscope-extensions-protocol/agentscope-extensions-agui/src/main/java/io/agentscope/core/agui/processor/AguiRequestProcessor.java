@@ -43,7 +43,8 @@ import reactor.core.publisher.Flux;
  * <p><b>Responsibilities:</b>
  * <ul>
  *   <li>Agent ID resolution from multiple sources</li>
- *   <li>Pass-through of request messages under the declared {@code InputMessageMode}</li>
+ *   <li>Full pass-through of request messages (deduplication against server-side memory is
+ *       handled by {@code InputMessageDeduplicationMiddleware} at the call boundary)</li>
  *   <li>Agent resolution via {@link AgentResolver}</li>
  *   <li>Event stream generation via {@link AguiAgentAdapter}</li>
  * </ul>
@@ -163,7 +164,9 @@ public class AguiRequestProcessor {
                             }
 
                             try {
-                                // Request messages pass through as declared by InputMessageMode.
+                                // The request messages pass through in full; deduplication
+                                // against server-side memory, when needed, is done by
+                                // InputMessageDeduplicationMiddleware at the call boundary.
                                 RuntimeContext effectiveRuntimeContext =
                                         resumeCoordinator.addResumeInterrupts(
                                                 input, runtimeContext);

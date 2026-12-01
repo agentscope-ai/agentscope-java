@@ -70,8 +70,6 @@ Flux<AguiEvent> events = Flux.using(
 
 `RunAgentInput` 由前端传入，包含 `threadId`、`runId`、`messages`、`tools`、`state`等。适配器内部完成消息转换、调用 Agent 流式 API，再把事件映射到 AG-UI。
 
-通过 `messageMode` 声明前端如何填充 `messages`，并与匹配的 agent 搭配使用，见[消息历史模式](#消息历史模式)。
-
 ## 事件映射
 
 v2 正常链路以 `AgentEvent` 为输入，内置 converter 负责语义映射，未映射事件会回退为官方 `RAW` 事件。
@@ -207,7 +205,6 @@ agentscope:
 | `agui.state` | `RunAgentInput.state` |
 | `agui.forwardedProps` | `RunAgentInput.forwardedProps` |
 | `agui.resume` | `RunAgentInput.resume` |
-| `InputMessageMode`（typed attribute） | `AguiAdapterConfig.messageMode` 声明的模式 |
 
 `sessionId` 来自 `threadId`。沿用相同的用户、thread 和持久存储配置，新实例可以继续原会话；不同 thread 使用各自的会话身份。
 
@@ -231,7 +228,6 @@ agentscope:
     emit-run-finished-after-error: false
     server-side-memory: false
     interrupt-on-disconnect: true
-    message-mode: FULL
 ```
 
 `interrupt-on-disconnect` 用于控制 MVC/WebFlux 的 SSE 连接关闭、超时或发送事件失败时是否中断
@@ -258,67 +254,6 @@ AguiRuntimeContextResolver runtimeContextResolver() {
 ```
 
 `forwardedProps` 来自客户端请求体，适合传递 UI 选项或前端上下文。不要把它当作可信身份来源；服务端用户身份应由认证链路或服务端 resolver 注入。
-
-## 消息历史模式
-
-AG-UI 前端填充 `RunAgentInput.messages` 的方式有两种：每轮重发整个会话，或者只发送当前这一轮的新消息、其余交给服务端记住。CopilotKit 通过 `messageFilter` 选项走后一种（参见 [CopilotKit 消息历史](https://docs.copilotkit.ai/backend/message-history)）：
-
-```tsx
-<CopilotKit
-  runtimeUrl="/api/agui"
-  messageFilter={(messages) => messages.slice(-1)}
->
-```
-
-通过 `AguiAdapterConfig` 上的 `messageMode` 声明前端属于哪一种：
-
-```java
-import io.agentscope.core.agent.InputMessageMode;
-import io.agentscope.core.agui.adapter.AguiAdapterConfig;
-
-AguiAdapterConfig config = AguiAdapterConfig.builder()
-    .messageMode(InputMessageMode.INCREMENTAL) // 默认值为FULL
-    .build();
-```
-
-这个模式只是一种声明，不是处理开关：两种模式下 adapter 都把请求消息原样交给 agent。保留会话的 agent 会把 `FULL` 重发的内容再追加一次，什么也不保留的 agent 则只能带着最新一轮回答 `INCREMENTAL` 请求，因此每种模式都要搭配匹配的 agent：
-
-| 模式 | 前端发送的内容 | adapter 背后的 agent |
-| --- | --- | --- |
-| `FULL`（默认） | 每轮发送完整会话 | 请求之间不保留自己的会话，例如每个请求新建的 agent |
-| `INCREMENTAL` | 只发送当前这一轮的新消息 | 保留之前的轮次，例如通过 `AgentStateStore` |
-
-声明的模式还会放入 `RuntimeContext`，中间件等 agent 侧代码通过 `ctx.get(InputMessageMode.class)` 读取。
-
-> **`server-side-memory: true` 迁移提示** —— 此前只要 `AgentResolver.hasMemory()` 报告存在服务端记忆，重发的历史就会被裁剪。该裁剪逻辑已移除，因此使用 `server-side-memory: true` 时，要么把前端改成增量发送，要么注册自己的去重中间件。
-
-### 在服务端对全量历史去重
-
-全量重发的前端面对必须保留会话的 agent 时，只能由服务端自己找出重叠部分。AgentScope 没有内置这样的组件，请编写一个 `MiddlewareBase`，在 `onAgentStateReady` 中改写输入；该钩子在本次调用的 `AgentState` 就绪后触发，并把输入以私有可变副本的形式交给你。思路是以 agent 已持有的最后一条消息为 anchor，只保留输入中它之后的消息：
-
-```java
-class FullHistoryDedupMiddleware implements MiddlewareBase {
-
-    @Override
-    public Set<ExtensionPoint> activePoints() {
-        return EnumSet.of(ExtensionPoint.ON_AGENT_STATE_READY);
-    }
-
-    @Override
-    public void onAgentStateReady(
-            Agent agent, RuntimeContext ctx, AgentState state, List<Msg> input) {
-        List<Msg> persisted = state.getContext();
-        // 任一列表为空：直接返回。
-        // anchor：persisted 的最后一条消息，即 agent 已经持有的最后一条消息。
-        // 在 input 中倒序查找 anchor，按 role 和文本匹配：流式返回的 assistant 消息 id
-        // 与持久化的消息 id 不同。
-        // 未找到：直接返回，input 保持不变。
-        // 找到：用 anchor 之后的消息原地替换 input。
-    }
-}
-```
-
-像注册其他中间件一样，用 `.middleware(new FullHistoryDedupMiddleware())` 把它挂到 agent 上。钩子必须快速返回且不能阻塞，其中抛出的异常会让本次调用失败。anchor 之后没有消息时输入会变成空列表，需要为你的前端决定这种情况（如重新生成、等待工具结果的续跑）应如何处理。
 
 ## Frontend Tools 与合并模式
 

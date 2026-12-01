@@ -29,7 +29,6 @@ import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.AgentExecutionHost;
 import io.agentscope.core.agent.AgentExecutionPosition;
-import io.agentscope.core.agent.InputMessageMode;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.journal.InvocationRecorder;
 import io.agentscope.core.message.Msg;
@@ -111,7 +110,6 @@ class SubagentInvocationIdentityTest {
             if (ctx.get(InvocationRecorder.PARENT_KEY) instanceof Map<?, ?> link) {
                 assertNull(ctx.get(AgentExecutionHost.class));
                 assertNull(ctx.get(AgentExecutionPosition.class));
-                assertNull(ctx.get(InputMessageMode.class));
                 assertFalse(link.containsKey("parentTurnId"));
                 parents.add((String) link.get("parentRunId"));
                 parentSteps.add((String) link.get("parentStepId"));
@@ -249,7 +247,6 @@ class SubagentInvocationIdentityTest {
                         .sessionId("sess-chain-explicit")
                         .runId("parent-invocation")
                         .put(AgentExecutionPosition.class, new AgentExecutionPosition(3, 2))
-                        .put(InputMessageMode.class, InputMessageMode.FULL)
                         .put(
                                 AgentExecutionHost.class,
                                 (context, result, next) -> {
@@ -265,6 +262,5 @@ class SubagentInvocationIdentityTest {
         assertEquals(Set.of("parent-invocation"), childRecorder.parents);
         assertEquals(1, parentRecorder.observed.size());
         assertEquals("parent-invocation", parentRecorder.observed.iterator().next());
-        assertEquals(InputMessageMode.FULL, ctx.get(InputMessageMode.class));
     }
 }
