@@ -305,6 +305,8 @@ Register it with `.middleware(new FullHistoryDedupMiddleware())`, as for any mid
 
 > **Migration for `server-side-memory: true`** — earlier versions trimmed a resent transcript when `AgentResolver.hasMemory()` reported server-side memory. That trimming is removed: it cut the transcript at a fixed position that does not hold for every client, and the agent now receives the whole transcript on every run.
 
+> **Front-end tools** — while the agent waits for a tool result, a resent result from an earlier round fails the run with `Invalid tool result IDs`, and every later request that carries it fails the same way. A front end that executes tools therefore needs to send only the messages of the current run.
+
 ## Frontend Tools And Merge Mode
 
 An AG-UI front end can pass tool schemas through `RunAgentInput.tools`. The adapter converts them into a run-scoped `ToolRequestConfig` carried by RuntimeContext. It never mutates the agent toolkit, so completion and cancellation require no registry restoration.

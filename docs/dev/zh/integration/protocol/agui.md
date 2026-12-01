@@ -304,6 +304,8 @@ class FullHistoryDedupMiddleware implements MiddlewareBase {
 
 > **`server-side-memory: true` 迁移提示** —— 此前只要 `AgentResolver.hasMemory()` 报告存在服务端记忆，重发的历史就会被裁剪。该裁剪逻辑已移除：它按固定位置裁剪，并非对每个客户端都成立；agent 现在每轮都会收到完整的历史。
 
+> **前端工具** —— agent 等待工具结果期间，重发的更早轮次的结果会让本次运行以 `Invalid tool result IDs` 失败，之后每个带着它的请求都会同样失败。因此，会执行前端工具的前端需要只发送当前这一轮的消息。
+
 ## Frontend Tools 与合并模式
 
 AG-UI 前端可以在 `RunAgentInput.tools` 中传入工具 schema。adapter 将它们转换成单次 run 的 `ToolRequestConfig` 并放入 RuntimeContext，不修改 agent toolkit，因此结束或取消时无需恢复注册表。
