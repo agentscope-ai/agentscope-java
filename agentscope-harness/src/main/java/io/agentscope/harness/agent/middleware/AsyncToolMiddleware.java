@@ -31,6 +31,7 @@ import io.agentscope.core.tool.ToolResultMessageBuilder;
 import io.agentscope.harness.agent.bus.AsyncToolRecord;
 import io.agentscope.harness.agent.bus.AsyncToolRegistry;
 import io.agentscope.harness.agent.bus.MessageBus;
+import io.agentscope.harness.agent.subagent.task.TaskRepository;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.EnumSet;
@@ -280,7 +281,18 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
             }
         }
 
+        boolean subagentsOnly =
+                !toolCalls.isEmpty()
+                        && toolCalls.stream().allMatch(AsyncToolMiddleware::isSubagentCall);
+        if (subagentsOnly
+                && Boolean.TRUE.equals(ctx.get(TaskRepository.SUPPRESS_COMPLETION_CALLBACK))) {
+            return;
+        }
         messageBus.inboxPush(sessionId, hintPayload).subscribe();
+        if (subagentsOnly
+                && toolCalls.stream().allMatch(AsyncToolMiddleware::requestsQuietCompletion)) {
+            return;
+        }
 
         String agentId = ctx.get("agentId");
         String userId = ctx.getUserId();
@@ -299,5 +311,15 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
                 "Background tool '{}' completed, pushed result to inbox: session={}",
                 toolNames,
                 sessionId);
+    }
+
+    private static boolean isSubagentCall(ToolUseBlock call) {
+        return "agent_spawn".equals(call.getName()) || "agent_send".equals(call.getName());
+    }
+
+    private static boolean requestsQuietCompletion(ToolUseBlock call) {
+        Object requested = call.getInput().get("wake_on_completion");
+        return Boolean.FALSE.equals(requested)
+                || "false".equalsIgnoreCase(String.valueOf(requested));
     }
 }

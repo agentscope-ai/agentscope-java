@@ -36,6 +36,9 @@ public interface TaskRepository {
     /** RuntimeContext flag for callers that retain execution ownership and collect results themselves. */
     String SUPPRESS_COMPLETION_CALLBACK = "harness.suppressTaskCompletionCallback";
 
+    /** Task ID whose legacy completion callback should deliver its result without a wakeup. */
+    String QUIET_COMPLETION_TASK_ID = "harness.quietCompletionTaskId";
+
     /**
      * Retrieve a background task by session and task ID, or {@code null} if not found.
      *
@@ -207,7 +210,11 @@ public interface TaskRepository {
                 String subAgentId,
                 String sessionId,
                 String result) {
-            onCompleted(rc, taskId, subAgentId, sessionId, result, null);
+            Boolean requested =
+                    rc != null && taskId != null && taskId.equals(rc.get(QUIET_COMPLETION_TASK_ID))
+                            ? Boolean.FALSE
+                            : null;
+            onCompleted(rc, taskId, subAgentId, sessionId, result, requested);
         }
 
         @Override

@@ -1712,7 +1712,7 @@ public class AgentSpawnTool implements AutoCloseable {
             String taskId = "task_" + UUID.randomUUID();
             String parentSessionId = runtimeContext != null ? runtimeContext.getSessionId() : null;
             CompletableFuture<String> textFuture = bridge.thenApply(AgentSpawnTool::textOf);
-            taskRepository.putTask(
+            submitTask(
                     runtimeContext,
                     taskId,
                     agentId,
@@ -2103,7 +2103,7 @@ public class AgentSpawnTool implements AutoCloseable {
                         wakeOnCompletion);
         BackgroundTask bgTask;
         try {
-            bgTask = taskRepository.putTask(runtimeContext, taskId, agentId, parentSessionId, spec);
+            bgTask = submitTask(runtimeContext, taskId, agentId, parentSessionId, spec);
             bgTask.whenComplete((ignored, error) -> lease.close());
         } catch (RuntimeException e) {
             lease.close();
@@ -2378,6 +2378,22 @@ public class AgentSpawnTool implements AutoCloseable {
         return sb.toString();
     }
 
+    private BackgroundTask submitTask(
+            RuntimeContext context,
+            String taskId,
+            String agentId,
+            String sessionId,
+            TaskRunSpec spec) {
+        // Older repositories pass the submission context back through the five-argument callback.
+        RuntimeContext submission =
+                Boolean.FALSE.equals(spec.wakeOnCompletion())
+                        ? RuntimeContext.builder(context)
+                                .put(TaskRepository.QUIET_COMPLETION_TASK_ID, taskId)
+                                .build()
+                        : context;
+        return taskRepository.putTask(submission, taskId, agentId, sessionId, spec);
+    }
+
     private Mono<ToolResultBlock> execManagedTask(
             ManagedAgent managed,
             RuntimeContext runtimeContext,
@@ -2459,7 +2475,7 @@ public class AgentSpawnTool implements AutoCloseable {
                             }
                             try {
                                 BackgroundTask bgTask =
-                                        taskRepository.putTask(
+                                        submitTask(
                                                 runtimeContext,
                                                 taskId,
                                                 spawned.agentId(),

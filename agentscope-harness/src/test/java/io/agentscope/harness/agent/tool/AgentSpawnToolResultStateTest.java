@@ -46,7 +46,10 @@ import io.agentscope.core.message.URLSource;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.Toolkit;
+import io.agentscope.harness.agent.bus.WorkspaceMessageBus;
+import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.middleware.SubagentEntry;
+import io.agentscope.harness.agent.middleware.SubagentsMiddleware;
 import io.agentscope.harness.agent.subagent.DefaultAgentManager;
 import io.agentscope.harness.agent.subagent.SubagentDeclaration;
 import io.agentscope.harness.agent.subagent.task.BackgroundTask;
@@ -401,6 +404,44 @@ class AgentSpawnToolResultStateTest {
     }
 
     @Test
+    void legacyCallbackUsesThePolicyOfTheSubmittedTask(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) {
+        var callback = ArgumentCaptor.forClass(TaskRepository.TaskCompletionCallback.class);
+        var tool = localTool(false);
+        try (var bus = new WorkspaceMessageBus(new LocalFilesystem(dir, true, 10), "/bus")) {
+            SubagentsMiddleware.wireMessageBus(repository, bus, "parent");
+            verify(repository).setCompletionCallback(callback.capture());
+            when(repository.putTask(any(), anyString(), eq("worker"), eq("parent"), any()))
+                    .thenAnswer(
+                            invocation -> {
+                                String taskId = invocation.getArgument(1);
+                                callback.getValue()
+                                        .onCompleted(
+                                                invocation.getArgument(0),
+                                                taskId,
+                                                "worker",
+                                                "parent",
+                                                "done");
+                                return new BackgroundTask(
+                                        taskId,
+                                        "worker",
+                                        CompletableFuture.completedFuture("done"));
+                            });
+            assertText(
+                    tool.agentSpawn(context, null, "worker", "quiet", true, null, 0, null, false)
+                            .block(),
+                    ToolResultState.SUCCESS);
+            assertEquals(1, bus.inboxDrain("parent", 10).block().size());
+            assertTrue(bus.queueDrain("agentscope:wakeups", 10).block().isEmpty());
+            assertText(
+                    tool.agentSpawn(context, null, "worker", "default", true, null, 0, null)
+                            .block(),
+                    ToolResultState.SUCCESS);
+            assertEquals(1, bus.queueDrain("agentscope:wakeups", 10).block().size());
+        }
+    }
+
+    @Test
     void remoteTaskKeepsCompletionPolicyWhenSyncWaitExpires() {
         AgentSpawnTool tool =
                 tool(
@@ -413,7 +454,11 @@ class AgentSpawnToolResultStateTest {
         var completion = new CompletableFuture<String>();
         var spec = ArgumentCaptor.forClass(TaskRunSpec.RemoteTaskRunSpec.class);
         when(repository.putTask(
-                        eq(context), anyString(), eq("worker"), eq("parent"), spec.capture()))
+                        any(RuntimeContext.class),
+                        anyString(),
+                        eq("worker"),
+                        eq("parent"),
+                        spec.capture()))
                 .thenReturn(new BackgroundTask("remote", "worker", completion));
 
         String result =
