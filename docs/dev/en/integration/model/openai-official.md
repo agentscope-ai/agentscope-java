@@ -149,6 +149,7 @@ Msg inputWithBreakpoint =
 Protocol details:
 - `PromptCacheConfig` maps `autoCache=true` to `prompt_cache_options.mode = "implicit"` and `autoCache=false` (or TTL-only `promptCache` without `autoCache=true`) explicitly to `mode = "explicit"`, with optional `ttl` (`"5m"` or `"1h"`). Manual `additionalBodyParams("prompt_cache_options", ...)` overrides take precedence if both are provided.
 - Manual whole-message (`CACHE_CONTROL = true`) and block-index (`CACHE_BREAKPOINT_BLOCKS`) breakpoints emit `prompt_cache_breakpoint: {"mode": "explicit"}` on `input_text`, `input_image`, and `input_file` content items across both single-agent and `ResponsesMultiAgentFormatter` flows.
+- Explicit breakpoints require message content. Setting one directly on a tool call, tool result, or replayed reasoning item is rejected. For an assistant message that emits tool calls, use a block index on its text instead of a whole-message breakpoint.
 - Cache read tokens (`input_tokens_details.cached_tokens`), total write tokens, and per-TTL write breakdowns (`cache_write_tokens_details.ttl_5m_tokens` / `ttl_1h_tokens`) are populated on `ChatUsage`. Echoed `prompt_cache_options` (when present) are exposed in `ChatResponse` metadata under `openai.response.prompt_cache_options`. For general API usage and limits, see [Model](/dev/en/docs/building-blocks/model).
 
 ## Compatibility notes

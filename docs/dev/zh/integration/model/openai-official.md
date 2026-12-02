@@ -149,6 +149,7 @@ Msg inputWithBreakpoint =
 协议映射细节：
 - `PromptCacheConfig` 会把 `autoCache=true` 映射为 `prompt_cache_options.mode = "implicit"`，把 `autoCache=false`（或未开启 `autoCache` 的仅 TTL 配置）显式映射为 `mode = "explicit"`，并附带可选 `ttl`（`"5m"` 或 `"1h"`）。若同时通过 `additionalBodyParams("prompt_cache_options", ...)` 传参，手动参数优先级更高。
 - 整条消息断点（`CACHE_CONTROL = true`）与内容块断点（`CACHE_BREAKPOINT_BLOCKS`）会在单 Agent 和 `ResponsesMultiAgentFormatter` 路径中为 `input_text`、`input_image`、`input_file` 项附加 `prompt_cache_breakpoint: {"mode": "explicit"}`。
+- 显式断点必须位于消息内容项上。直接标记工具调用、工具结果或回放的推理项会报错。对于包含工具调用的 assistant 消息，请用块索引标记文本。
 - 响应中的缓存读取量（`input_tokens_details.cached_tokens`）、写入总量以及分 TTL 创建明细（`cache_write_tokens_details.ttl_5m_tokens` / `ttl_1h_tokens`）会统一解析到 `ChatUsage`；服务端回传的 `prompt_cache_options` 会记录到响应 metadata 的 `openai.response.prompt_cache_options`。通用配置与 Qwen4 限制见 [模型](/dev/zh/docs/building-blocks/model)。
 
 ## 兼容性说明

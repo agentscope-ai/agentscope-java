@@ -62,7 +62,6 @@ public class AnthropicMultiAgentFormatter extends AnthropicBaseFormatter {
 
     private final AnthropicMediaConverter mediaConverter;
     private final String conversationHistoryPrompt;
-    private boolean isFirstAgentMessageGroup = true;
 
     /** Create an AnthropicMultiAgentFormatter with default conversation history prompt. */
     public AnthropicMultiAgentFormatter() {
@@ -81,9 +80,9 @@ public class AnthropicMultiAgentFormatter extends AnthropicBaseFormatter {
 
     @Override
     public List<MessageParam> doFormat(List<Msg> msgs) {
-        CacheControlEphemeral cacheControl = buildCacheControl(resolveCacheTtl(null));
+        CacheControlEphemeral cacheControl = buildCacheControl(formattingCacheTtl());
         List<MessageParam> result = new ArrayList<>();
-        this.isFirstAgentMessageGroup = true;
+        boolean firstAgentGroup = true;
 
         // Group messages
         List<MessageGroup> groups = groupMessages(msgs);
@@ -96,8 +95,14 @@ public class AnthropicMultiAgentFormatter extends AnthropicBaseFormatter {
                 }
                 case TOOL_SEQUENCE ->
                         result.addAll(formatToolSequence(group.messages, cacheControl));
-                case AGENT_CONVERSATION ->
-                        result.addAll(formatAgentConversation(group.messages, cacheControl));
+                case AGENT_CONVERSATION -> {
+                    result.addAll(
+                            formatAgentConversation(
+                                    group.messages,
+                                    cacheControl,
+                                    firstAgentGroup ? conversationHistoryPrompt : ""));
+                    firstAgentGroup = false;
+                }
             }
         }
 
@@ -191,12 +196,7 @@ public class AnthropicMultiAgentFormatter extends AnthropicBaseFormatter {
 
     /** Format agent conversation messages with history tags and manual cache breakpoints. */
     private List<MessageParam> formatAgentConversation(
-            List<Msg> messages, CacheControlEphemeral cacheControl) {
-        boolean isFirst = isFirstAgentMessageGroup;
-        isFirstAgentMessageGroup = false;
-
-        String prompt = isFirst ? conversationHistoryPrompt : "";
-
+            List<Msg> messages, CacheControlEphemeral cacheControl, String prompt) {
         if (!hasManualBreakpoints(messages)) {
             // Merge conversation with history tags (legacy unmodified path)
             List<Object> conversationBlocks =
@@ -243,8 +243,9 @@ public class AnthropicMultiAgentFormatter extends AnthropicBaseFormatter {
 
         List<ContentBlockParam> contentBlocks = new ArrayList<>();
         List<String> accumulatedText = new ArrayList<>();
-        for (int msgIndex = 0; msgIndex < messages.size(); msgIndex++) {
-            Msg msg = messages.get(msgIndex);
+        for (Msg msg : messages) {
+            int partsBefore = contentBlocks.size();
+            int textBefore = accumulatedText.size();
             Set<Integer> breakpointBlocks = resolveBreakpointBlocks(msg);
             List<ContentBlock> blocks = msg.getContent();
             if (blocks != null) {
@@ -309,7 +310,9 @@ public class AnthropicMultiAgentFormatter extends AnthropicBaseFormatter {
                     }
                 }
             }
-            if (msgIndex < messages.size() - 1 && Boolean.TRUE.equals(cacheControlDirective(msg))) {
+            if (Boolean.TRUE.equals(cacheControlDirective(msg))
+                    && (contentBlocks.size() > partsBefore
+                            || accumulatedText.size() > textBefore)) {
                 flushTextSegment(accumulatedText, contentBlocks, false, cacheControl);
                 markLastCacheableContentBlock(contentBlocks, cacheControl);
             }
@@ -320,12 +323,9 @@ public class AnthropicMultiAgentFormatter extends AnthropicBaseFormatter {
             return List.of();
         }
 
-        List<ContentBlockParam> wrapped = wrapWithHistoryTags(contentBlocks, prompt);
-        if (!messages.isEmpty()
-                && Boolean.TRUE.equals(cacheControlDirective(messages.get(messages.size() - 1)))) {
-            markLastCacheableContentBlock(wrapped, cacheControl);
-        }
-        return List.of(MessageParam.ofUserOfContentBlockParams(wrapped));
+        return List.of(
+                MessageParam.ofUserOfContentBlockParams(
+                        wrapWithHistoryTags(contentBlocks, prompt)));
     }
 
     private static boolean hasManualBreakpoints(List<Msg> messages) {
@@ -377,7 +377,8 @@ public class AnthropicMultiAgentFormatter extends AnthropicBaseFormatter {
 
         int lastIdx = result.size() - 1;
         ContentBlockParam last = result.get(lastIdx);
-        if (last.isText()) {
+        // 结束标签不能进入已标记的内容块，否则追加历史会改变缓存前缀。
+        if (last.isText() && last.asText().cacheControl().isEmpty()) {
             TextBlockParam lastText = last.asText();
             result.set(
                     lastIdx,

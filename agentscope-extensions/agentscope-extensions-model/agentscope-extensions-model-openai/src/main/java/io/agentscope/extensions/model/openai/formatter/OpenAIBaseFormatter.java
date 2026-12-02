@@ -207,15 +207,21 @@ public abstract class OpenAIBaseFormatter
             return Set.of();
         }
         Object raw = msg.getMetadata().get(MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS);
+        int size = msg.getContent() == null ? 0 : msg.getContent().size();
         if (raw instanceof Number num) {
-            int idx = num.intValue();
-            return idx >= 0 ? Set.of(idx) : Set.of();
+            int index = num.intValue();
+            return index >= 0 && index < size && num.doubleValue() == index
+                    ? Set.of(index)
+                    : Set.of();
         }
-        if (raw instanceof Collection<?> col && !col.isEmpty()) {
+        if (raw instanceof Collection<?> values && !values.isEmpty()) {
             Set<Integer> indices = new LinkedHashSet<>();
-            for (Object item : col) {
-                if (item instanceof Number num && num.intValue() >= 0) {
-                    indices.add(num.intValue());
+            for (Object value : values) {
+                if (value instanceof Number num) {
+                    int index = num.intValue();
+                    if (index >= 0 && index < size && num.doubleValue() == index) {
+                        indices.add(index);
+                    }
                 }
             }
             return indices.isEmpty() ? Set.of() : indices;

@@ -148,6 +148,7 @@ Msg systemMsg =
 
 协议映射细节：
 - **自动缓存**：`PromptCacheConfig.autoCache(...)` 会在请求顶层生成 `cache_control: {"type": "ephemeral", ...}`，并按配置附加 `"5m"` 或 `"1h"` 的 `ttl`。若用户同时通过 `additionalBodyParams("cache_control", ...)` 传参，以用户参数优先。
+- **服务端自动缓存**：即使末尾消息设置了 `CACHE_CONTROL = false`，服务端也会按请求顶层配置设置自动断点。该元数据只用于跳过 SDK 的旧版自动标记。
 - **手动断点**：`MessageMetadataKeys.CACHE_CONTROL`（`true`）与 `MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS` 支持在系统消息、user/assistant 消息、客户端工具结果批次以及 `AnthropicMultiAgentFormatter` 对话中写入内容块级 `cache_control`。
 - **请求级 TTL 线程安全隔离**：`GenerateOptions.promptCache` 中的 `PromptCacheTtl` 按单次请求解析，不会修改共享 formatter 实例状态，并发请求时可安全覆盖模型级 `.cacheTtl(...)`。
 - **用量明细**：非流式响应与流式事件（`message_start` / `message_delta`）均会把 `cache_read_input_tokens`、`cache_creation_input_tokens` 及 `cache_creation.{ephemeral_5m_input_tokens, ephemeral_1h_input_tokens}` 解析到 `ChatUsage`，且不会重复计入 `prompt_tokens_details.cached_tokens`。

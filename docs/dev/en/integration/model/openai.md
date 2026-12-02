@@ -101,7 +101,8 @@ Msg userMsg =
 Protocol details:
 - `GenerateOptions.promptCache(...)` maps `autoCache=true` to `prompt_cache_options.mode = "implicit"` (automatic explicit caching at the end of input) and `autoCache=false` to `mode = "explicit"` (manual breakpoints only), with optional `ttl` (`"5m"` / `"1h"`).
 - Manual message breakpoints (`CACHE_CONTROL = true`) and intra-message block breakpoints (`CACHE_BREAKPOINT_BLOCKS`) emit `prompt_cache_breakpoint: {"mode": "explicit"}` on content parts in both single-agent and multi-agent formatters. If an older message also carries `cache_control`, AgentScope normalizes markers to `prompt_cache_breakpoint` when `promptCache` is configured so requests do not mix both syntaxes.
-- When `PromptCacheConfig` is configured on streaming requests, `stream_options.include_usage` is enabled automatically unless explicitly provided via `additionalBodyParams`.
+- Streaming requests enable `stream_options.include_usage` by default. Supply `additionalBodyParam("stream_options", ...)` to replace the whole options object.
+- A block index for a tool result marks the complete converted `ToolResultBlock`, including all of its output parts.
 - Do not combine `GenerateOptions.promptCache(...)` with legacy `GenerateOptions.cacheControl(true)`. For cross-protocol options, `ChatUsage` breakdowns, and Qwen4 limits, see [Model](/dev/en/docs/building-blocks/model).
 
 ## Spring Boot

@@ -26,6 +26,7 @@ import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.ChatUsage;
 import io.agentscope.core.model.GenerateOptions;
@@ -38,6 +39,7 @@ import io.agentscope.core.util.JsonUtils;
 import io.agentscope.extensions.model.openai.dto.OpenAIMessage;
 import io.agentscope.extensions.model.openai.dto.OpenAIRequest;
 import io.agentscope.extensions.model.openai.dto.OpenAIResponse;
+import io.agentscope.extensions.model.openai.dto.OpenAIStreamOptions;
 import io.agentscope.extensions.model.openai.formatter.OpenAIChatFormatter;
 import io.agentscope.extensions.model.openai.formatter.OpenAIMultiAgentFormatter;
 import io.agentscope.extensions.model.openai.formatter.OpenAIResponseParser;
@@ -465,6 +467,128 @@ class Qwen4ExplicitCacheOpenAITest {
         assertEquals(2048, finalUsage.getCacheCreationTokens());
         assertEquals(0, finalUsage.getCacheCreation5mTokens());
         assertEquals(2048, finalUsage.getCacheCreation1hTokens());
+    }
+
+    @Test
+    void multiAgentKeepsMarkedPrefixWhenHistoryGrows() {
+        GenerateOptions options =
+                GenerateOptions.builder().promptCache(PromptCacheConfig.manualOnly()).build();
+        Msg tail = Msg.builder().role(MsgRole.USER).name("Bob").textContent("Next turn").build();
+        for (Map<String, Object> marker :
+                List.<Map<String, Object>>of(
+                        Map.of(MessageMetadataKeys.CACHE_CONTROL, true),
+                        Map.of(MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS, List.of(0)))) {
+            Msg prefix =
+                    Msg.builder()
+                            .role(MsgRole.USER)
+                            .name("Alice")
+                            .textContent("Stable context")
+                            .metadata(marker)
+                            .build();
+            List<?> first =
+                    (List<?>)
+                            toMap(multiFormatter.format(List.of(prefix), options).get(0))
+                                    .get("content");
+            List<?> next =
+                    (List<?>)
+                            toMap(multiFormatter.format(List.of(prefix, tail), options).get(0))
+                                    .get("content");
+            assertEquals(first.get(0), next.get(0));
+            Map<?, ?> marked = (Map<?, ?>) first.get(0);
+            assertEquals(Map.of("mode", "explicit"), marked.get("prompt_cache_breakpoint"));
+            assertTrue(marked.get("text").toString().endsWith("Alice: Stable context\n"));
+            assertEquals("</history>\n", ((Map<?, ?>) first.get(1)).get("text"));
+            assertFalse(((Map<?, ?>) next.get(1)).containsKey("prompt_cache_breakpoint"));
+        }
+    }
+
+    @Test
+    void legacyMultiAgentMarkerRemainsAtMergedMessageEnd() {
+        Msg prefix =
+                Msg.builder()
+                        .role(MsgRole.USER)
+                        .name("Alice")
+                        .textContent("Reference")
+                        .metadata(Map.of(MessageMetadataKeys.CACHE_CONTROL, true))
+                        .build();
+        Msg tail = Msg.builder().role(MsgRole.USER).name("Bob").textContent("Next turn").build();
+        List<?> content =
+                (List<?>) toMap(multiFormatter.format(List.of(prefix, tail)).get(0)).get("content");
+
+        assertEquals(1, content.size());
+        Map<?, ?> part = (Map<?, ?>) content.get(0);
+        assertTrue(
+                part.get("text")
+                        .toString()
+                        .endsWith("Alice: Reference\nBob: Next turn\n</history>\n"));
+        assertEquals(Map.of("type", "ephemeral"), part.get("cache_control"));
+        assertFalse(part.containsKey("prompt_cache_breakpoint"));
+    }
+
+    @Test
+    void invalidBlockIndicesDoNotChangeTheContentShape() {
+        Msg user =
+                Msg.builder()
+                        .role(MsgRole.USER)
+                        .textContent("Question")
+                        .metadata(
+                                Map.of(
+                                        MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS,
+                                        List.of(-1, 8, 0.25, 4294967296L)))
+                        .build();
+        assertEquals("Question", toMap(formatter.format(List.of(user)).get(0)).get("content"));
+    }
+
+    @Test
+    void toolResultBreakpointCoversTheWholeResultBlock() {
+        Msg tool =
+                Msg.builder()
+                        .role(MsgRole.TOOL)
+                        .content(
+                                ToolResultBlock.builder()
+                                        .id("tool-1")
+                                        .name("lookup")
+                                        .output(
+                                                List.of(
+                                                        TextBlock.builder()
+                                                                .text("First segment")
+                                                                .build(),
+                                                        TextBlock.builder()
+                                                                .text("Second segment")
+                                                                .build()))
+                                        .build())
+                        .metadata(Map.of(MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS, List.of(0)))
+                        .build();
+        Map<String, Object> wire = toMap(formatter.format(List.of(tool)).get(0));
+        List<?> parts = (List<?>) wire.get("content");
+
+        assertEquals("tool-1", wire.get("tool_call_id"));
+        assertEquals(1, parts.size());
+        Map<?, ?> part = (Map<?, ?>) parts.get(0);
+        assertTrue(part.get("text").toString().contains("First segment"));
+        assertTrue(part.get("text").toString().contains("Second segment"));
+        assertEquals(Map.of("mode", "explicit"), part.get("prompt_cache_breakpoint"));
+    }
+
+    @Test
+    void streamOptionsOverrideSerializesOneFieldAndKeepsCustomKeys() {
+        OpenAIRequest request =
+                OpenAIRequest.builder().model("qwen4-max").stream(true)
+                        .streamOptions(new OpenAIStreamOptions(true))
+                        .build();
+        Map<String, Boolean> override =
+                Map.of("include_usage", false, "include_obfuscation", false);
+        formatter.applyOptions(
+                request,
+                GenerateOptions.builder()
+                        .promptCache(PromptCacheConfig.autoCache())
+                        .additionalBodyParam("stream_options", override)
+                        .build(),
+                null);
+
+        String wire = JsonUtils.getJsonCodec().toJson(request);
+        assertEquals(1, wire.split("\"stream_options\"", -1).length - 1);
+        assertEquals(override, toMap(request).get("stream_options"));
     }
 
     private static Map<String, Object> toMap(Object value) {

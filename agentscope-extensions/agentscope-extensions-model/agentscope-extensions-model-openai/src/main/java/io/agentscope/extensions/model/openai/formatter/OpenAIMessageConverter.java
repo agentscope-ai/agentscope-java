@@ -541,14 +541,8 @@ public class OpenAIMessageConverter {
 
         OpenAIMessage.Builder builder = OpenAIMessage.builder().role("tool").toolCallId(toolCallId);
 
-        // Check for multimodal content or block-level breakpoints in tool result
-        if (result != null
-                && (hasMediaContent(result.getOutput())
-                        || (!breakpointBlocks.isEmpty()
-                                && result.getOutput() != null
-                                && !result.getOutput().isEmpty()))) {
-            List<OpenAIContentPart> parts =
-                    convertContentBlocks(result.getOutput(), breakpointBlocks);
+        if (result != null && hasMediaContent(result.getOutput())) {
+            List<OpenAIContentPart> parts = convertContentBlocks(result.getOutput(), Set.of());
             builder.content(parts);
         } else {
             // Use provided converter for text-only or fallback
@@ -564,7 +558,15 @@ public class OpenAIMessageConverter {
             builder.content(content);
         }
 
-        return builder.build();
+        OpenAIMessage message = builder.build();
+        if (result != null
+                && result.getOutput() != null
+                && !result.getOutput().isEmpty()
+                && breakpointBlocks.contains(msg.getContent().indexOf(result))
+                && (!(message.getContent() instanceof List<?> parts) || !parts.isEmpty())) {
+            OpenAIBaseFormatter.setPromptCacheBreakpointOnContent(message);
+        }
+        return message;
     }
 
     private boolean hasMediaContent(List<ContentBlock> blocks) {

@@ -38,7 +38,7 @@ public class AnthropicChatFormatter extends AnthropicBaseFormatter {
 
     @Override
     public List<MessageParam> doFormat(List<Msg> msgs) {
-        return messageConverter.convert(msgs, buildCacheControl(resolveCacheTtl(null)));
+        return messageConverter.convert(msgs, buildCacheControl(formattingCacheTtl()));
     }
 
     @Override

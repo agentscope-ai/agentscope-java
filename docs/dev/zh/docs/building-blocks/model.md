@@ -427,7 +427,7 @@ GenerateOptions manual5m =
 通过 `Msg.metadata` 设置确定性手动断点，在单 Agent（`*ChatFormatter`）和多 Agent（`*MultiAgentFormatter`）格式化路径中均受支持：
 
 - `MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS`：传入 `Collection<Integer>`（如 `List.of(0)`）或单个 `Integer`，指定消息内 0-based 内容块索引的缓存断点位置（例如将索引 `0` 的固定长文档设为缓存断点，而索引 `1` 随轮次变化的问题不进缓存）。
-- `MessageMetadataKeys.CACHE_CONTROL`：`Boolean` 值，用于标记整条消息末尾的缓存断点（`true`）或显式排除该消息不被自动策略标记（`false`）。
+- `MessageMetadataKeys.CACHE_CONTROL`：`true` 在协议支持的位置标记整条消息末尾。`false` 让 SDK 的旧版 `cacheControl(true)` 策略跳过该消息。服务端仍按 `autoCache()` 配置在请求末尾设置断点。
 
 ```java
 import io.agentscope.core.message.MessageMetadataKeys;

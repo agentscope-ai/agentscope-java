@@ -320,15 +320,21 @@ public class AnthropicChatModel extends ChatModelBase {
 
                                 // Use formatter to convert Msg to Anthropic MessageParam
                                 List<MessageParam> formattedMessages =
-                                        formatter.format(conversationMessages, effectiveOptions);
+                                        effectiveOptions != null
+                                                        && effectiveOptions.getPromptCache() != null
+                                                        && !effectiveOptions
+                                                                .getPromptCache()
+                                                                .isEmpty()
+                                                ? formatter.format(
+                                                        conversationMessages, effectiveOptions)
+                                                : formatter.format(conversationMessages);
 
                                 // Apply legacy automatic cache control strategy
                                 // (marks the last message to cache the conversation prefix)
                                 if (cacheControlEnabled
                                         && !isLastMessageCacheOptedOut(conversationMessages)) {
                                     formattedMessages =
-                                            formatter.applyCacheControl(
-                                                    formattedMessages, effectiveOptions);
+                                            formatter.applyCacheControl(formattedMessages);
                                 }
 
                                 for (MessageParam param : formattedMessages) {

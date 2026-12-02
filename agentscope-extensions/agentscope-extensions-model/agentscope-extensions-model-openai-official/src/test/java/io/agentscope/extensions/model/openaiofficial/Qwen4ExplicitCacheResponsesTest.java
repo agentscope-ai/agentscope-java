@@ -18,6 +18,7 @@ package io.agentscope.extensions.model.openaiofficial;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -34,6 +35,8 @@ import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.URLSource;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.ChatUsage;
@@ -238,6 +241,7 @@ class Qwen4ExplicitCacheResponsesTest {
 
         List<?> assistantContent = (List<?>) ((Map<?, ?>) input.get(2)).get("content");
         assertEquals(2, assistantContent.size());
+        assertEquals("input_text", ((Map<?, ?>) assistantContent.get(0)).get("type"));
         assertEquals(
                 Map.of("mode", "explicit"),
                 ((Map<?, ?>) assistantContent.get(0)).get("prompt_cache_breakpoint"));
@@ -271,13 +275,14 @@ class Qwen4ExplicitCacheResponsesTest {
                 ResponseCreateParams.builder().model(MODEL).inputOfResponse(items).build();
         List<?> input = (List<?>) serializeBody(params).get("input");
         List<?> parts = (List<?>) ((Map<?, ?>) input.get(0)).get("content");
-        assertEquals(2, parts.size());
+        assertEquals(3, parts.size());
         assertEquals(
                 Map.of("mode", "explicit"),
                 ((Map<?, ?>) parts.get(0)).get("prompt_cache_breakpoint"));
         assertEquals(
                 Map.of("mode", "explicit"),
                 ((Map<?, ?>) parts.get(1)).get("prompt_cache_breakpoint"));
+        assertEquals(Map.of("type", "input_text", "text", "</history>\n"), parts.get(2));
     }
 
     @Test
@@ -407,6 +412,78 @@ class Qwen4ExplicitCacheResponsesTest {
                 Map.of("mode", "implicit", "ttl", "1h"),
                 terminal.getMetadata()
                         .get(OpenAIOfficialConstants.MD_RESPONSE_PROMPT_CACHE_OPTIONS));
+    }
+
+    @Test
+    void multiAgentKeepsMarkedPrefixWhenHistoryGrows() throws Exception {
+        ResponsesMultiAgentFormatter formatter = new ResponsesMultiAgentFormatter();
+        Msg tail = Msg.builder().role(MsgRole.USER).name("Bob").textContent("Next turn").build();
+        for (Map<String, Object> marker :
+                List.<Map<String, Object>>of(
+                        Map.of(MessageMetadataKeys.CACHE_CONTROL, true),
+                        Map.of(MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS, List.of(0)))) {
+            Msg prefix =
+                    Msg.builder()
+                            .role(MsgRole.USER)
+                            .name("Alice")
+                            .textContent("Stable context")
+                            .metadata(marker)
+                            .build();
+            var first =
+                    formatter
+                            .formatHistory(List.of(prefix))
+                            .get(0)
+                            .asEasyInputMessage()
+                            .content()
+                            .asResponseInputMessageContentList();
+            var next =
+                    formatter
+                            .formatHistory(List.of(prefix, tail))
+                            .get(0)
+                            .asEasyInputMessage()
+                            .content()
+                            .asResponseInputMessageContentList();
+            assertEquals(first.get(0), next.get(0));
+            var marked = first.get(0).asInputText();
+            assertTrue(marked.promptCacheBreakpoint().isPresent());
+            assertTrue(marked.text().endsWith("Alice: Stable context\n"));
+            assertEquals("</history>\n", first.get(1).asInputText().text());
+        }
+    }
+
+    @Test
+    void reportsBreakpointsOnUnmarkableToolItems() {
+        Msg call =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(
+                                List.of(
+                                        TextBlock.builder().text("Call tool").build(),
+                                        ToolUseBlock.builder()
+                                                .id("call-1")
+                                                .name("lookup")
+                                                .input(Map.of())
+                                                .build()))
+                        .metadata(Map.of(MessageMetadataKeys.CACHE_CONTROL, true))
+                        .build();
+        Msg result =
+                Msg.builder()
+                        .role(MsgRole.TOOL)
+                        .content(
+                                ToolResultBlock.builder()
+                                        .id("call-1")
+                                        .name("lookup")
+                                        .output(TextBlock.builder().text("Value").build())
+                                        .build())
+                        .metadata(Map.of(MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS, List.of(0)))
+                        .build();
+        for (Msg unsupported : List.of(call, result)) {
+            var failure =
+                    assertThrows(
+                            OpenAIOfficialModelException.class,
+                            () -> ResponsesRequestMapper.mapHistory(List.of(unsupported)));
+            assertTrue(failure.getMessage().contains("Responses prompt cache breakpoints"));
+        }
     }
 
     private static Map<String, Object> serializeBody(ResponseCreateParams params) throws Exception {

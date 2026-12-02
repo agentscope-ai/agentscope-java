@@ -35,6 +35,7 @@ import java.util.Collection;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * Abstract base formatter for Anthropic API with shared logic for handling Anthropic-specific
@@ -176,13 +177,19 @@ public abstract class AnthropicBaseFormatter
             List<Msg> messages,
             GenerateOptions options) {
         validateCacheOptions(options);
-        if (messages == null || messages.isEmpty() || messages.get(0).getRole() != MsgRole.SYSTEM) {
+        boolean legacyAutoCache = options != null && Boolean.TRUE.equals(options.getCacheControl());
+        Msg first = messages == null || messages.isEmpty() ? null : messages.get(0);
+        if (first == null || first.getRole() != MsgRole.SYSTEM) {
+            applySystemMessage(paramsBuilder, messages, legacyAutoCache);
             return;
         }
-        Msg first = messages.get(0);
         Boolean directive = cacheControlDirective(first);
         Set<Integer> breakpointBlocks = resolveBreakpointBlocks(first);
-        boolean legacyAutoCache = options != null && Boolean.TRUE.equals(options.getCacheControl());
+        if (breakpointBlocks.isEmpty() && !Boolean.TRUE.equals(directive)) {
+            applySystemMessage(
+                    paramsBuilder, messages, legacyAutoCache && !Boolean.FALSE.equals(directive));
+            return;
+        }
         boolean markEnd =
                 Boolean.TRUE.equals(directive)
                         || (legacyAutoCache && !Boolean.FALSE.equals(directive));
@@ -218,17 +225,14 @@ public abstract class AnthropicBaseFormatter
             return;
         }
 
-        if (markEnd) {
-            List<TextBlockParam> systemBlocks = buildCachedSystemBlocks(messages, effectiveTtl);
-            if (!systemBlocks.isEmpty()) {
-                paramsBuilder.systemOfTextBlockParams(systemBlocks);
-            }
-            return;
-        }
-
         String systemMessage = messageConverter.extractSystemMessage(messages);
         if (systemMessage != null && !systemMessage.isEmpty()) {
-            paramsBuilder.system(systemMessage);
+            paramsBuilder.systemOfTextBlockParams(
+                    List.of(
+                            TextBlockParam.builder()
+                                    .text(systemMessage)
+                                    .cacheControl(buildCacheControl(effectiveTtl))
+                                    .build()));
         }
     }
 
@@ -300,34 +304,46 @@ public abstract class AnthropicBaseFormatter
     }
 
     @Override
+    public List<MessageParam> format(List<Msg> msgs) {
+        return withCacheTtl(this.cacheTtl, () -> super.format(msgs));
+    }
+
+    @Override
     protected List<MessageParam> doFormat(List<Msg> msgs, GenerateOptions options) {
         validateCacheOptions(options);
-        String effectiveTtl = resolveCacheTtl(options);
+        return withCacheTtl(resolveCacheTtl(options), () -> doFormat(msgs));
+    }
+
+    private List<MessageParam> withCacheTtl(String ttl, Supplier<List<MessageParam>> format) {
         String previousTtl = requestCacheTtl.get();
-        if (effectiveTtl != null) {
-            requestCacheTtl.set(effectiveTtl);
+        if (ttl != null) {
+            requestCacheTtl.set(ttl);
         } else {
             requestCacheTtl.remove();
         }
         try {
-            return doFormat(msgs);
+            return format.get();
         } finally {
-            if (previousTtl != null) {
-                requestCacheTtl.set(previousTtl);
-            } else {
+            if (previousTtl == null) {
                 requestCacheTtl.remove();
+            } else {
+                requestCacheTtl.set(previousTtl);
             }
         }
     }
 
-    String resolveCacheTtl(GenerateOptions options) {
+    private String resolveCacheTtl(GenerateOptions options) {
         if (options != null
                 && options.getPromptCache() != null
                 && options.getPromptCache().getTtl() != null) {
             return options.getPromptCache().getTtl().getValue();
         }
-        String threadTtl = requestCacheTtl.get();
-        return threadTtl != null ? threadTtl : this.cacheTtl;
+        return this.cacheTtl;
+    }
+
+    String formattingCacheTtl() {
+        String ttl = requestCacheTtl.get();
+        return ttl != null ? ttl : this.cacheTtl;
     }
 
     static Boolean cacheControlDirective(Msg msg) {
@@ -343,15 +359,21 @@ public abstract class AnthropicBaseFormatter
             return Set.of();
         }
         Object raw = msg.getMetadata().get(MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS);
+        int size = msg.getContent() == null ? 0 : msg.getContent().size();
         if (raw instanceof Number num) {
-            int idx = num.intValue();
-            return idx >= 0 ? Set.of(idx) : Set.of();
+            int index = num.intValue();
+            return index >= 0 && index < size && num.doubleValue() == index
+                    ? Set.of(index)
+                    : Set.of();
         }
-        if (raw instanceof Collection<?> col && !col.isEmpty()) {
+        if (raw instanceof Collection<?> values && !values.isEmpty()) {
             Set<Integer> indices = new LinkedHashSet<>();
-            for (Object item : col) {
-                if (item instanceof Number num && num.intValue() >= 0) {
-                    indices.add(num.intValue());
+            for (Object value : values) {
+                if (value instanceof Number num) {
+                    int index = num.intValue();
+                    if (index >= 0 && index < size && num.doubleValue() == index) {
+                        indices.add(index);
+                    }
                 }
             }
             return indices.isEmpty() ? Set.of() : indices;

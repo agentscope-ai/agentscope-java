@@ -157,6 +157,7 @@ Msg systemMsg =
 
 Protocol details:
 - **Auto-cache**: `PromptCacheConfig.autoCache(...)` sets top-level `cache_control: {"type": "ephemeral", ...}` with an optional `"5m"` / `"1h"` `ttl` (omitted when using the default `5m`). Providing `additionalBodyParams("cache_control", ...)` overrides the generated top-level `cache_control`.
+- **Provider-managed automatic caching**: The service places the request-level automatic breakpoint even when the final message has `CACHE_CONTROL = false`. The opt-out applies to the SDK’s legacy automatic strategy.
 - **Manual breakpoints**: `MessageMetadataKeys.CACHE_CONTROL` (`true`) and `MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS` add block-level `cache_control` across system prompts, user/assistant messages, client tool-result batches, and `AnthropicMultiAgentFormatter` conversations.
 - **Per-request TTL isolation**: `PromptCacheTtl` configured in `GenerateOptions.promptCache` is resolved per request without mutating shared formatter state, overriding model-level `.cacheTtl(...)` safely across concurrent calls.
 - **Usage breakdown**: non-streaming and streaming (`message_start` / `message_delta`) parsers map `cache_read_input_tokens`, `cache_creation_input_tokens`, and `cache_creation.{ephemeral_5m_input_tokens, ephemeral_1h_input_tokens}` into `ChatUsage` without double-counting `prompt_tokens_details.cached_tokens`.

@@ -20,6 +20,10 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 import com.anthropic.core.ObjectMappers;
 import com.anthropic.models.messages.Message;
@@ -52,9 +56,13 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.AbstractList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import reactor.core.publisher.Flux;
 
@@ -408,12 +416,14 @@ class Qwen4ExplicitCacheAnthropicTest {
         HttpServer server = startMockAnthropicServer(capturedRequests);
         try {
             String baseUrl = "http://localhost:" + server.getAddress().getPort();
+            AnthropicChatFormatter formatter = spy(new AnthropicChatFormatter());
             AnthropicChatModel model =
                     AnthropicChatModel.builder()
                             .baseUrl(baseUrl)
                             .apiKey("test-key")
                             .modelName(MODEL_NAME)
                             .stream(false)
+                            .formatter(formatter)
                             .build();
             Msg sys = Msg.builder().role(MsgRole.SYSTEM).textContent("System").build();
             Msg userOptOut =
@@ -437,6 +447,29 @@ class Qwen4ExplicitCacheAnthropicTest {
                             .get("messages")
                             .get(0)
                             .get("content")
+                            .get(0)
+                            .has("cache_control"));
+            verify(formatter)
+                    .applySystemMessage(
+                            any(MessageCreateParams.Builder.class),
+                            eq(List.of(sys, userOptOut)),
+                            eq(true));
+            verify(formatter).format(List.of(userOptOut));
+
+            Msg user = Msg.builder().role(MsgRole.USER).textContent("Eligible").build();
+            model.stream(
+                            List.of(sys, user),
+                            List.of(),
+                            GenerateOptions.builder().cacheControl(true).build())
+                    .blockLast();
+            List<MessageParam> formatted = formatter.doFormat(List.of(user));
+            verify(formatter).applyCacheControl(formatted);
+            assertTrue(
+                    capturedRequests
+                            .get(1)
+                            .path("messages")
+                            .get(0)
+                            .path("content")
                             .get(0)
                             .has("cache_control"));
         } finally {
@@ -778,13 +811,201 @@ class Qwen4ExplicitCacheAnthropicTest {
         }
     }
 
+    @Test
+    void multiAgentKeepsMarkedPrefixWhenHistoryGrows() throws Exception {
+        var formatter = new AnthropicMultiAgentFormatter("Review history\n");
+        var options =
+                GenerateOptions.builder()
+                        .promptCache(PromptCacheConfig.manualOnly(PromptCacheTtl.ONE_HOUR))
+                        .build();
+        Msg tail = Msg.builder().role(MsgRole.USER).name("Bob").textContent("Next turn").build();
+        for (Map<String, Object> marker :
+                List.<Map<String, Object>>of(
+                        Map.of(MessageMetadataKeys.CACHE_CONTROL, true),
+                        Map.of(MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS, List.of(0)))) {
+            Msg prefix =
+                    Msg.builder()
+                            .role(MsgRole.USER)
+                            .name("Alice")
+                            .textContent("Stable context")
+                            .metadata(marker)
+                            .build();
+            JsonNode first =
+                    serializeRequest(formatter, List.of(prefix), List.of(), options, null)
+                            .path("messages")
+                            .get(0)
+                            .path("content");
+            JsonNode next =
+                    serializeRequest(formatter, List.of(prefix, tail), List.of(), options, null)
+                            .path("messages")
+                            .get(0)
+                            .path("content");
+
+            assertEquals(first.get(0), next.get(0));
+            assertEquals(
+                    "Review history\n<history>\nAlice: Stable context",
+                    first.get(0).path("text").asText());
+            assertEquals("1h", first.get(0).path("cache_control").path("ttl").asText());
+            assertEquals("</history>", first.get(1).path("text").asText());
+        }
+    }
+
+    @Test
+    void sharedMultiAgentFormatterIncludesHistoryPromptForEachRequest() throws Exception {
+        var formatter = new AnthropicMultiAgentFormatter("Review history\n");
+        var user =
+                Msg.builder()
+                        .role(MsgRole.USER)
+                        .textContent("Stable")
+                        .metadata(Map.of(MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS, List.of(0)))
+                        .build();
+        var entered = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        var delayed =
+                new AbstractList<Msg>() {
+                    @Override
+                    public int size() {
+                        return 1;
+                    }
+
+                    @Override
+                    public Msg get(int index) {
+                        entered.countDown();
+                        try {
+                            assertTrue(resume.await(5, TimeUnit.SECONDS));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError(e);
+                        }
+                        return user;
+                    }
+                };
+        var worker = Executors.newSingleThreadExecutor();
+        try {
+            var pending = worker.submit(() -> formatter.doFormat(delayed));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            var second = formatter.doFormat(List.of(user));
+            resume.countDown();
+            assertEquals(second, pending.get(5, TimeUnit.SECONDS));
+            assertTrue(
+                    second.get(0)
+                            .content()
+                            .asContentBlockParams()
+                            .get(0)
+                            .asText()
+                            .text()
+                            .startsWith("Review history\n"));
+        } finally {
+            resume.countDown();
+            worker.shutdownNow();
+        }
+    }
+
+    @Test
+    void nestedFormattingUsesItsOwnTtlAndRestoresTheOuterScope() {
+        var outer =
+                Msg.builder()
+                        .role(MsgRole.USER)
+                        .textContent("Outer")
+                        .metadata(Map.of(MessageMetadataKeys.CACHE_CONTROL, true))
+                        .build();
+        var inner =
+                Msg.builder()
+                        .role(MsgRole.USER)
+                        .textContent("Inner")
+                        .metadata(Map.of(MessageMetadataKeys.CACHE_CONTROL, true))
+                        .build();
+        var formatter =
+                new AnthropicChatFormatter() {
+                    @Override
+                    public List<MessageParam> doFormat(List<Msg> msgs) {
+                        if (msgs.isEmpty()) {
+                            throw new IllegalStateException("Formatting failed");
+                        }
+                        if (msgs.equals(List.of(outer))) {
+                            assertEquals("5m", readTtl(format(List.of(inner))));
+                            assertEquals(
+                                    "5m",
+                                    readTtl(
+                                            format(
+                                                    List.of(inner),
+                                                    GenerateOptions.builder().build())));
+                        }
+                        return super.doFormat(msgs);
+                    }
+                };
+        formatter.cacheTtl("5m");
+        var outerOptions =
+                GenerateOptions.builder()
+                        .promptCache(PromptCacheConfig.manualOnly(PromptCacheTtl.ONE_HOUR))
+                        .build();
+
+        assertEquals("1h", readTtl(formatter.format(List.of(outer), outerOptions)));
+        assertThrows(IllegalStateException.class, () -> formatter.format(List.of(), outerOptions));
+        assertEquals("5m", readTtl(formatter.doFormat(List.of(inner))));
+    }
+
+    private static String readTtl(List<MessageParam> parts) {
+        return parts.get(0)
+                .content()
+                .asContentBlockParams()
+                .get(0)
+                .asText()
+                .cacheControl()
+                .orElseThrow()
+                .ttl()
+                .orElseThrow()
+                .asString();
+    }
+
+    @Test
+    void streamDeltaRecomputesInputAndReplacesTtlBreakdown() throws Exception {
+        var start =
+                parseEvent(
+                        """
+                        {"type":"message_start","message":{"id":"msg_1","type":"message",
+                         "role":"assistant","model":"qwen4-max","content":[],
+                         "usage":{"input_tokens":10,"output_tokens":0,
+                         "cache_creation_input_tokens":100,
+                         "cache_creation":{"ephemeral_5m_input_tokens":100}}}}
+                        """);
+        var update =
+                parseEvent(
+                        """
+                        {"type":"message_delta","delta":{},"usage":{"output_tokens":1,
+                         "cache_read_input_tokens":1000,
+                         "cache_creation":{"ephemeral_1h_input_tokens":200}}}
+                        """);
+        var finish =
+                parseEvent(
+                        """
+                        {"type":"message_delta","delta":{"stop_reason":"end_turn"},
+                         "usage":{"output_tokens":2}}
+                        """);
+        List<ChatResponse> output =
+                AnthropicResponseParser.parseStreamEvents(
+                                Flux.just(start, update, finish), Instant.now())
+                        .collectList()
+                        .block();
+        assertNotNull(output);
+        assertEquals(2, output.size());
+        for (ChatResponse response : output) {
+            ChatUsage usage = response.getUsage();
+            assertEquals(1210, usage.getInputTokens());
+            assertEquals(1000, usage.getCachedTokens());
+            assertEquals(200, usage.getCacheCreationTokens());
+            assertEquals(0, usage.getCacheCreation5mTokens());
+            assertEquals(200, usage.getCacheCreation1hTokens());
+        }
+    }
+
     private static RawMessageStreamEvent parseEvent(String json) throws Exception {
         return ObjectMappers.jsonMapper().readValue(json, RawMessageStreamEvent.class);
     }
 
     private static HttpServer startMockAnthropicServer(List<JsonNode> capturedRequests)
             throws IOException {
-        HttpServer server = HttpServer.create(new InetSocketAddress(0), 0);
+        HttpServer server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
         server.createContext(
                 "/v1/messages",
                 exchange -> {

@@ -83,6 +83,18 @@ public class OpenAIConversationMerger {
             Function<Msg, String> roleFormatter,
             Function<List<ContentBlock>, String> toolResultConverter) {
 
+        return mergeToUserMessage(
+                msgs,
+                roleFormatter,
+                toolResultConverter,
+                OpenAIBaseFormatter.hasAnyBlockBreakpoints(msgs));
+    }
+
+    OpenAIMessage mergeToUserMessage(
+            List<Msg> msgs,
+            Function<Msg, String> roleFormatter,
+            Function<List<ContentBlock>, String> toolResultConverter,
+            boolean preserveBoundaries) {
         // List to hold interleaved content parts (text and images/audio)
         List<OpenAIContentPart> allParts = new ArrayList<>();
 
@@ -90,13 +102,24 @@ public class OpenAIConversationMerger {
         StringBuilder textBuffer = new StringBuilder();
         textBuffer.append(conversationHistoryPrompt);
         textBuffer.append(HISTORY_START_TAG).append("\n");
-        // Include prefix only if there is history (multi-turn context)
-        // For single-turn user queries,
-        // omitting the prefix makes it look like a standard chat request.
-        boolean includePrefix = msgs.size() > 1;
-        // Process all messages as history (similar to DashScopeConversationMerger)
-        for (int msgIndex = 0; msgIndex < msgs.size(); msgIndex++) {
-            Msg msg = msgs.get(msgIndex);
+        // 同一断点在首轮和追加历史后必须使用相同的说话人前缀。
+        boolean includePrefix =
+                msgs.size() > 1
+                        || (preserveBoundaries
+                                && msgs.stream()
+                                        .anyMatch(
+                                                msg ->
+                                                        Boolean.TRUE.equals(
+                                                                        OpenAIBaseFormatter
+                                                                                .cacheControlDirective(
+                                                                                        msg))
+                                                                || !OpenAIBaseFormatter
+                                                                        .resolveBreakpointBlocks(
+                                                                                msg)
+                                                                        .isEmpty()));
+        for (Msg msg : msgs) {
+            int partsBefore = allParts.size();
+            int textBefore = textBuffer.length();
             Set<Integer> breakpointBlocks = OpenAIBaseFormatter.resolveBreakpointBlocks(msg);
             processMessage(
                     msg,
@@ -106,11 +129,9 @@ public class OpenAIConversationMerger {
                     allParts,
                     includePrefix,
                     breakpointBlocks);
-            // Mid-group CACHE_CONTROL=true places a boundary right after this message's blocks;
-            // the trailing message's boundary belongs after </history> and is handled by the
-            // caller.
-            if (msgIndex < msgs.size() - 1
-                    && Boolean.TRUE.equals(OpenAIBaseFormatter.cacheControlDirective(msg))) {
+            if (preserveBoundaries
+                    && Boolean.TRUE.equals(OpenAIBaseFormatter.cacheControlDirective(msg))
+                    && (allParts.size() > partsBefore || textBuffer.length() > textBefore)) {
                 flushTextWithBreakpoint(textBuffer, allParts, false);
                 if (!allParts.isEmpty()) {
                     OpenAIContentPart lastPart = allParts.get(allParts.size() - 1);

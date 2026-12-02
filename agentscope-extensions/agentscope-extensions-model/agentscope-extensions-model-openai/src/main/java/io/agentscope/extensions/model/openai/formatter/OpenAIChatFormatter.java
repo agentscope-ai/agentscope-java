@@ -343,6 +343,11 @@ public class OpenAIChatFormatter extends OpenAIBaseFormatter {
                                             + value.getClass().getSimpleName());
                         }
                         break;
+                    case "stream_options":
+                        // 使用透传字段覆盖整个对象，保留网关自定义子字段且只序列化一次。
+                        request.setStreamOptions(null);
+                        request.addExtraParam(key, value);
+                        break;
                     default:
                         // Add unknown parameters to extraParams
                         request.addExtraParam(key, value);

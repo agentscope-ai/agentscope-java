@@ -130,9 +130,9 @@ public final class MessageMetadataKeys {
      * Messages, and DashScope. On Qwen4 explicit caching requests, OpenAI Chat Completions and
      * Responses emit {@code prompt_cache_breakpoint: {"mode": "explicit"}}, while Anthropic and
      * legacy {@code cacheControl} paths emit {@code cache_control: {"type": "ephemeral"}}. When set
-     * to {@code false}, the message is explicitly excluded from caching: no cache breakpoint is
-     * emitted for it, and the automatic cache control strategy configured via {@link
-     * io.agentscope.core.model.GenerateOptions#getCacheControl()} skips it.
+     * to {@code false}, the SDK's automatic strategy configured via {@link
+     * io.agentscope.core.model.GenerateOptions#getCacheControl()} skips the message. Provider-managed
+     * automatic caching still places its breakpoint at the end of the request.
      *
      * <p>Explicitly marked messages (either {@code true} or {@code false}) take priority over the
      * automatic strategy — they will not be overwritten.

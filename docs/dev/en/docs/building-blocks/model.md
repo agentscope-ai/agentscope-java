@@ -436,7 +436,7 @@ GenerateOptions manual5m =
 Place deterministic manual breakpoints using `Msg.metadata` across both single-agent (`*ChatFormatter`) and multi-agent (`*MultiAgentFormatter`) formatters:
 
 - `MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS`: `Collection<Integer>` (such as `List.of(0)`) or a single `Integer` specifying 0-based content-block indices within a `Msg` where cache breakpoints should be placed (for example, caching block `0` holding a large reference document while leaving block `1` with the changing user question uncached).
-- `MessageMetadataKeys.CACHE_CONTROL`: `Boolean` marking the end of a whole message (`true`) or opting a message out (`false`).
+- `MessageMetadataKeys.CACHE_CONTROL`: `true` marks the end of a whole message where the protocol supports a breakpoint. `false` skips the SDK’s legacy `cacheControl(true)` marker for that message. Provider-managed `autoCache()` still applies to the end of the request.
 
 ```java
 import io.agentscope.core.message.MessageMetadataKeys;

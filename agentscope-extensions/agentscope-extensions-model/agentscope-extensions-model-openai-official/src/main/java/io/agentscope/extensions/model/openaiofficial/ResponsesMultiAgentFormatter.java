@@ -239,34 +239,32 @@ public class ResponsesMultiAgentFormatter {
         String prompt = isFirstGroup ? conversationHistoryPrompt : "";
         textBuffer.append(prompt).append(HISTORY_START_TAG).append("\n");
 
-        // Include agent name prefix only in multi-turn context
-        boolean includePrefix = messages.size() > 1;
+        // 同一断点在首轮和追加历史后必须使用相同的说话人前缀。
+        boolean includePrefix =
+                messages.size() > 1
+                        || messages.stream()
+                                .anyMatch(
+                                        msg ->
+                                                ResponsesRequestMapper.hasMessageCacheBreakpoint(
+                                                                msg)
+                                                        || !ResponsesRequestMapper
+                                                                .resolveBreakpointBlocks(msg)
+                                                                .isEmpty());
 
-        for (int msgIndex = 0; msgIndex < messages.size(); msgIndex++) {
-            Msg msg = messages.get(msgIndex);
+        for (Msg msg : messages) {
+            int partsBefore = parts.size();
+            int textBefore = textBuffer.length();
             Set<Integer> breakpointBlocks = ResponsesRequestMapper.resolveBreakpointBlocks(msg);
             processMessage(msg, textBuffer, parts, includePrefix, breakpointBlocks);
-            // Mid-group CACHE_CONTROL=true places a boundary right after this message's blocks;
-            // the trailing message's boundary belongs after </history>.
-            if (msgIndex < messages.size() - 1
-                    && ResponsesRequestMapper.hasMessageCacheBreakpoint(msg)) {
+            if (ResponsesRequestMapper.hasMessageCacheBreakpoint(msg)
+                    && (parts.size() > partsBefore || textBuffer.length() > textBefore)) {
                 flushText(textBuffer, parts);
                 markLastPartWithExplicitBreakpoint(parts);
             }
         }
 
         textBuffer.append(HISTORY_END_TAG).append("\n");
-
-        // Flush remaining text (always non-empty: at least the history tags are present)
-        parts.add(
-                ResponseInputContent.ofInputText(
-                        ResponseInputText.builder().text(textBuffer.toString()).build()));
-
-        if (!messages.isEmpty()
-                && ResponsesRequestMapper.hasMessageCacheBreakpoint(
-                        messages.get(messages.size() - 1))) {
-            markLastPartWithExplicitBreakpoint(parts);
-        }
+        flushText(textBuffer, parts);
 
         return List.of(
                 ResponseInputItem.ofEasyInputMessage(

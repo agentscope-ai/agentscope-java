@@ -74,6 +74,7 @@ public class OpenAIMultiAgentFormatter extends OpenAIChatFormatter {
         validateCacheOptions(options);
         List<OpenAIMessage> result = new ArrayList<>();
         List<Boolean> cacheDirectives = new ArrayList<>();
+        boolean usePromptCacheBreakpoint = shouldUsePromptCacheBreakpoint(msgs, options);
 
         for (MessageGroup group : groupMessages(msgs)) {
             switch (group.type) {
@@ -91,13 +92,17 @@ public class OpenAIMultiAgentFormatter extends OpenAIChatFormatter {
                     }
                 }
                 case AGENT_CONVERSATION -> {
+                    boolean preserveBoundaries =
+                            usePromptCacheBreakpoint || hasAnyBlockBreakpoints(group.messages);
                     OpenAIMessage mergedMessage =
                             conversationMerger.mergeToUserMessage(
                                     group.messages,
                                     msg -> formatRoleLabel(msg.getRole()),
-                                    this::convertToolResultToString);
+                                    this::convertToolResultToString,
+                                    preserveBoundaries);
                     cacheDirectives.add(
-                            applyMergedCacheControlMetadata(group.messages, mergedMessage));
+                            applyMergedCacheControlMetadata(
+                                    group.messages, mergedMessage, preserveBoundaries));
                     result.add(mergedMessage);
                 }
                 case BYPASS -> {
@@ -109,24 +114,19 @@ public class OpenAIMultiAgentFormatter extends OpenAIChatFormatter {
         }
 
         applyAutomaticCacheControl(result, cacheDirectives, options);
-        normalizeCacheMarkers(result, shouldUsePromptCacheBreakpoint(msgs, options));
+        normalizeCacheMarkers(result, usePromptCacheBreakpoint);
         return result;
     }
 
     private Boolean applyMergedCacheControlMetadata(
-            List<Msg> messages, OpenAIMessage mergedMessage) {
-        if (messages == null || messages.isEmpty()) {
-            return null;
-        }
-        Msg lastMessage = messages.get(messages.size() - 1);
-        if (Boolean.TRUE.equals(cacheControlDirective(lastMessage))) {
-            messageConverter.applyCacheControlFromMetadata(lastMessage, mergedMessage);
-        }
-        // Return the last explicit directive so CACHE_CONTROL=false on a trailing message still
-        // blocks automatic caching on the merged message.
+            List<Msg> messages, OpenAIMessage mergedMessage, boolean preserveBoundaries) {
         for (int i = messages.size() - 1; i >= 0; i--) {
-            Boolean directive = cacheControlDirective(messages.get(i));
+            Msg message = messages.get(i);
+            Boolean directive = cacheControlDirective(message);
             if (directive != null) {
+                if (!preserveBoundaries) {
+                    messageConverter.applyCacheControlFromMetadata(message, mergedMessage);
+                }
                 return directive;
             }
         }

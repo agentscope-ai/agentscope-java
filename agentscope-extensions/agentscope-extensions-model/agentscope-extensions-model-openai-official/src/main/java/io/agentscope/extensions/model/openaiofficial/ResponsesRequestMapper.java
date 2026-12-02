@@ -426,8 +426,12 @@ final class ResponsesRequestMapper {
                 throw new OpenAIOfficialModelException(
                         "prompt_cache_options.ttl must not be blank.");
             }
-            // SDK's Ttl.validate() only knows "30m" and "12h"; Qwen4 also uses "5m" and "1h".
-            builder.ttl(ResponseCreateParams.PromptCacheOptions.Ttl.of(trimmedTtl));
+            var sdkTtl = ResponseCreateParams.PromptCacheOptions.Ttl.of(trimmedTtl);
+            // OpenAI Java SDK 的枚举未声明百炼使用的两个 TTL。
+            builder.ttl(
+                    "5m".equals(trimmedTtl) || "1h".equals(trimmedTtl)
+                            ? sdkTtl
+                            : sdkTtl.validate());
         }
         return builder.build();
     }
@@ -656,6 +660,19 @@ final class ResponsesRequestMapper {
 
         Set<Integer> breakpointBlocks = resolveBreakpointBlocks(msg);
         boolean markEnd = hasMessageCacheBreakpoint(msg);
+        if (markEnd || !breakpointBlocks.isEmpty()) {
+            List<ContentBlock> blocks = msg.getContent();
+            for (int i = 0; i < blocks.size(); i++) {
+                var block = blocks.get(i);
+                if ((breakpointBlocks.contains(i)
+                                && !(block instanceof TextBlock || block instanceof DocumentBlock))
+                        || (markEnd
+                                && (block instanceof ToolUseBlock
+                                        || block instanceof ToolResultBlock))) {
+                    throw unsupportedCacheBreakpoint(block.getClass().getSimpleName());
+                }
+            }
+        }
         if (!markEnd && breakpointBlocks.isEmpty()) {
             String text = collectAssistantText(msg);
             if (text != null && !text.isEmpty()) {
@@ -742,15 +759,21 @@ final class ResponsesRequestMapper {
             return Set.of();
         }
         Object raw = msg.getMetadata().get(MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS);
+        int size = msg.getContent() == null ? 0 : msg.getContent().size();
         if (raw instanceof Number num) {
-            int idx = num.intValue();
-            return idx >= 0 ? Set.of(idx) : Set.of();
+            int index = num.intValue();
+            return index >= 0 && index < size && num.doubleValue() == index
+                    ? Set.of(index)
+                    : Set.of();
         }
-        if (raw instanceof Collection<?> col && !col.isEmpty()) {
+        if (raw instanceof Collection<?> values && !values.isEmpty()) {
             Set<Integer> indices = new LinkedHashSet<>();
-            for (Object item : col) {
-                if (item instanceof Number num && num.intValue() >= 0) {
-                    indices.add(num.intValue());
+            for (Object value : values) {
+                if (value instanceof Number num) {
+                    int index = num.intValue();
+                    if (index >= 0 && index < size && num.doubleValue() == index) {
+                        indices.add(index);
+                    }
                 }
             }
             return indices.isEmpty() ? Set.of() : indices;
@@ -835,7 +858,17 @@ final class ResponsesRequestMapper {
         items.add(ResponseInputItem.ofFunctionCall(functionCall.build()));
     }
 
+    private static OpenAIOfficialModelException unsupportedCacheBreakpoint(String blockType) {
+        return new OpenAIOfficialModelException(
+                "Responses prompt cache breakpoints require a message content item; cannot mark "
+                        + blockType
+                        + " in tool or reasoning history.");
+    }
+
     static void mapToolMessage(Msg msg, List<ResponseInputItem> items) {
+        if (hasMessageCacheBreakpoint(msg) || !resolveBreakpointBlocks(msg).isEmpty()) {
+            throw unsupportedCacheBreakpoint("tool result");
+        }
         List<?> blocks = msg.getContent();
         if (blocks == null || blocks.isEmpty()) {
             throw new OpenAIOfficialModelException(
