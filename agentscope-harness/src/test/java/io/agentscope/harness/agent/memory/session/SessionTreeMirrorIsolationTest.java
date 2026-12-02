@@ -18,6 +18,7 @@ package io.agentscope.harness.agent.memory.session;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.filesystem.sandbox.SandboxBackedFilesystem;
@@ -195,8 +196,9 @@ class SessionTreeMirrorIsolationTest {
 
     /** Hands each user its own, user-managed sandbox, which keeps running after the call. */
     private static SandboxManager managerFor(Map<String, RecordingSandbox> byUser) {
-        return new SandboxManager(
-                mock(SandboxClient.class), mock(SessionSandboxStateStore.class), "shared-agent") {
+        SessionSandboxStateStore stateStore = mock(SessionSandboxStateStore.class);
+        when(stateStore.getAgentId()).thenReturn("shared-agent");
+        return new SandboxManager(mock(SandboxClient.class), stateStore, "shared-agent") {
             @Override
             public SandboxAcquireResult acquire(
                     SandboxContext sandboxContext, RuntimeContext runtimeContext) {
