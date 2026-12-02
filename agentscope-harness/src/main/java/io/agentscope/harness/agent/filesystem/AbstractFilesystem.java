@@ -26,8 +26,13 @@ import io.agentscope.harness.agent.filesystem.model.GrepResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
+import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.Supplier;
 
 /**
@@ -135,6 +140,32 @@ public interface AbstractFilesystem {
             RuntimeContext runtimeContext, List<Map.Entry<String, byte[]>> files);
 
     /**
+     * Uploads a single file from a caller-owned stream, replacing existing content according to
+     * the backend's upload semantics. The default implementation buffers the file and delegates
+     * to {@link #uploadFiles}; native streaming implementations avoid this full-file buffer.
+     *
+     * <p>This blocking method consumes {@code content} through EOF without closing it. The input
+     * must contain exactly {@code contentLength} bytes. The operation is not guaranteed to be
+     * atomic: an I/O or length error may leave a partially written destination.
+     *
+     * @param runtimeContext per-call agent runtime; {@link RuntimeContext#empty()} when none
+     * @param path destination file path
+     * @param content file content
+     * @param contentLength exact number of bytes, must be nonnegative
+     * @return upload result; length mismatches and I/O failures are reported in {@code error}
+     */
+    default FileUploadResponse uploadFile(
+            RuntimeContext runtimeContext, String path, InputStream content, long contentLength) {
+        validatePath(path);
+        try {
+            byte[] bytes = FilesystemUtils.readUpload(content, contentLength);
+            return uploadFiles(runtimeContext, List.of(Map.entry(path, bytes))).get(0);
+        } catch (IOException e) {
+            return FileUploadResponse.fail(path, FilesystemUtils.transferErrorMessage(e));
+        }
+    }
+
+    /**
      * Download multiple files.
      *
      * @param runtimeContext per-call agent runtime; {@link RuntimeContext#empty()} when none
@@ -142,6 +173,37 @@ public interface AbstractFilesystem {
      * @return list of FileDownloadResponse objects, one per input path (order matches input order)
      */
     List<FileDownloadResponse> downloadFiles(RuntimeContext runtimeContext, List<String> paths);
+
+    /**
+     * Downloads a single file to a caller-owned stream. The default implementation delegates
+     * to {@link #downloadFiles} and buffers the file; native streaming implementations avoid
+     * this full-file buffer.
+     *
+     * <p>This blocking method does not close or flush {@code sink}. A failed download may have
+     * already written partial content, so callers must not automatically retry into the same
+     * stream.
+     *
+     * @param runtimeContext per-call agent runtime; {@link RuntimeContext#empty()} when none
+     * @param path source file path
+     * @param sink destination for file bytes
+     * @return download result; bytes are written to {@code sink}, so {@code content} is
+     *     {@code null} even on success; I/O failures are reported in {@code error}
+     */
+    default FileDownloadResponse downloadFile(
+            RuntimeContext runtimeContext, String path, OutputStream sink) {
+        validatePath(path);
+        Objects.requireNonNull(sink, "sink");
+        FileDownloadResponse response = downloadFiles(runtimeContext, List.of(path)).get(0);
+        if (!response.isSuccess()) {
+            return response;
+        }
+        try {
+            sink.write(response.content());
+            return FileDownloadResponse.success(path);
+        } catch (IOException e) {
+            return FileDownloadResponse.fail(path, FilesystemUtils.transferErrorMessage(e));
+        }
+    }
 
     /**
      * Delete a file or directory (recursive for directories).

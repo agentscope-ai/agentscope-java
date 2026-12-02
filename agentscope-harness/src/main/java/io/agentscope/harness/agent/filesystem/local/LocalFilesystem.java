@@ -34,7 +34,9 @@ import io.agentscope.harness.agent.workspace.LocalFsMode;
 import io.agentscope.harness.agent.workspace.PathPolicy;
 import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.FileAlreadyExistsException;
@@ -54,6 +56,7 @@ import java.util.Base64;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Pattern;
@@ -548,6 +551,31 @@ public class LocalFilesystem implements AbstractFilesystem {
     }
 
     @Override
+    public FileUploadResponse uploadFile(
+            RuntimeContext runtimeContext, String path, InputStream content, long contentLength) {
+        Path resolved;
+        try {
+            resolved = resolvePath(runtimeContext, path);
+        } catch (SecurityException | IllegalArgumentException e) {
+            return FileUploadResponse.fail(path, "permission_denied");
+        }
+        FilesystemUtils.validateUpload(content, contentLength);
+        try {
+            if (resolved.getParent() != null) {
+                Files.createDirectories(resolved.getParent());
+            }
+            try (OutputStream output = Files.newOutputStream(resolved)) {
+                FilesystemUtils.copyExactly(content, output, contentLength);
+            }
+            return FileUploadResponse.success(path);
+        } catch (IOException e) {
+            return FileUploadResponse.fail(path, FilesystemUtils.transferErrorMessage(e));
+        } catch (SecurityException e) {
+            return FileUploadResponse.fail(path, "permission_denied");
+        }
+    }
+
+    @Override
     public List<FileUploadResponse> uploadFiles(
             RuntimeContext runtimeContext, List<Map.Entry<String, byte[]>> files) {
         List<FileUploadResponse> responses = new ArrayList<>();
@@ -568,6 +596,34 @@ public class LocalFilesystem implements AbstractFilesystem {
             }
         }
         return responses;
+    }
+
+    @Override
+    public FileDownloadResponse downloadFile(
+            RuntimeContext runtimeContext, String path, OutputStream sink) {
+        Path resolved;
+        try {
+            resolved = resolvePath(runtimeContext, path);
+        } catch (SecurityException e) {
+            return FileDownloadResponse.fail(path, "permission_denied");
+        }
+        Objects.requireNonNull(sink, "File output stream must not be null");
+        try {
+            if (!Files.exists(resolved)) {
+                return FileDownloadResponse.fail(path, "file_not_found");
+            }
+            if (Files.isDirectory(resolved)) {
+                return FileDownloadResponse.fail(path, "is_directory");
+            }
+            try (InputStream input = Files.newInputStream(resolved)) {
+                input.transferTo(sink);
+            }
+            return FileDownloadResponse.success(path);
+        } catch (IOException e) {
+            return FileDownloadResponse.fail(path, FilesystemUtils.transferErrorMessage(e));
+        } catch (SecurityException e) {
+            return FileDownloadResponse.fail(path, "permission_denied");
+        }
     }
 
     @Override

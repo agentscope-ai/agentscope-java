@@ -23,16 +23,22 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.journal.AtomicJournalStorage;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
 import io.agentscope.harness.agent.filesystem.model.FileInfo;
 import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -52,6 +58,45 @@ class CompositeFilesystemTest {
     private static final RuntimeContext CTX = RuntimeContext.empty();
 
     @TempDir Path tmp;
+
+    @Test
+    void streamingTransfersRouteDirectlyWithTheCallerContextAndStreams() {
+        RuntimeContext context = RuntimeContext.builder().userId("alice").sessionId("s1").build();
+        AbstractFilesystem local = mock(AbstractFilesystem.class);
+        AbstractFilesystem memories = mock(AbstractFilesystem.class);
+        CompositeFilesystem composite =
+                new CompositeFilesystem(local, Map.of("memories/", memories));
+        InputStream source = mock(InputStream.class);
+        OutputStream sink = mock(OutputStream.class);
+        when(memories.uploadFile(context, "/note.bin", source, 8))
+                .thenReturn(
+                        FileUploadResponse.success("/note.bin"),
+                        FileUploadResponse.fail("/note.bin", "upload failed"));
+        when(memories.downloadFile(context, "/note.bin", sink))
+                .thenReturn(
+                        FileDownloadResponse.success("/note.bin"),
+                        FileDownloadResponse.fail("/note.bin", "download failed"));
+
+        FileUploadResponse upload = composite.uploadFile(context, "memories/note.bin", source, 8);
+        FileDownloadResponse download = composite.downloadFile(context, "/memories/note.bin", sink);
+        assertTrue(upload.isSuccess());
+        assertEquals("memories/note.bin", upload.path());
+        assertTrue(download.isSuccess());
+        assertEquals("/memories/note.bin", download.path());
+        FileUploadResponse failedUpload =
+                composite.uploadFile(context, "memories/note.bin", source, 8);
+        FileDownloadResponse failedDownload =
+                composite.downloadFile(context, "/memories/note.bin", sink);
+        assertEquals("memories/note.bin", failedUpload.path());
+        assertEquals("upload failed", failedUpload.error());
+        assertEquals("/memories/note.bin", failedDownload.path());
+        assertEquals("download failed", failedDownload.error());
+
+        verify(memories, times(2)).uploadFile(context, "/note.bin", source, 8);
+        verify(memories, times(2)).downloadFile(context, "/note.bin", sink);
+        verifyNoMoreInteractions(memories);
+        verifyNoInteractions(local, source, sink);
+    }
 
     @Test
     void explicitJournalBackendDoesNotChangeFileRouting() {

@@ -34,7 +34,11 @@ import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
 import io.agentscope.harness.agent.workspace.LocalFsMode;
 import io.agentscope.harness.agent.workspace.PathPolicy;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -328,6 +332,82 @@ class ProjectAwareOverlayTest {
     }
 
     // ==================== uploadFiles routing ====================
+
+    @Test
+    void uploadFile_streamingRoutesProjectAndWorkspaceFiles() {
+        byte[] projectContent = "class App {}".getBytes(StandardCharsets.UTF_8);
+        byte[] memoryContent = "# Memory".getBytes(StandardCharsets.UTF_8);
+        String projectPath = workspace.resolve("src/App.java").toAbsolutePath().toString();
+        String memoryPath = workspace.resolve("MEMORY.md").toAbsolutePath().toString();
+
+        FileUploadResponse projectUpload =
+                overlay.uploadFile(
+                        rc,
+                        projectPath,
+                        new ByteArrayInputStream(projectContent),
+                        projectContent.length);
+        FileUploadResponse memoryUpload =
+                overlay.uploadFile(
+                        rc,
+                        memoryPath,
+                        new ByteArrayInputStream(memoryContent),
+                        memoryContent.length);
+
+        assertTrue(projectUpload.isSuccess());
+        assertEquals(projectPath, projectUpload.path());
+        assertTrue(memoryUpload.isSuccess());
+        assertEquals(memoryPath, memoryUpload.path());
+        assertTrue(Files.exists(project.resolve("src/App.java")));
+        assertFalse(Files.exists(workspace.resolve("src/App.java")));
+        assertTrue(Files.exists(workspace.resolve("MEMORY.md")));
+        assertFalse(Files.exists(project.resolve("MEMORY.md")));
+
+        ByteArrayOutputStream projectDownload = new ByteArrayOutputStream();
+        ByteArrayOutputStream memoryDownload = new ByteArrayOutputStream();
+        FileDownloadResponse projectResult = overlay.downloadFile(rc, projectPath, projectDownload);
+        FileDownloadResponse memoryResult = overlay.downloadFile(rc, memoryPath, memoryDownload);
+        assertTrue(projectResult.isSuccess());
+        assertEquals(projectPath, projectResult.path());
+        assertTrue(memoryResult.isSuccess());
+        assertEquals(memoryPath, memoryResult.path());
+        assertEquals("class App {}", projectDownload.toString(StandardCharsets.UTF_8));
+        assertEquals("# Memory", memoryDownload.toString(StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void streamingTransfers_preserveRequestedPathsOnFailure() {
+        InputStream input =
+                new InputStream() {
+                    @Override
+                    public int read() throws IOException {
+                        throw new IOException("input failed");
+                    }
+                };
+        OutputStream output =
+                new OutputStream() {
+                    @Override
+                    public void write(int value) throws IOException {
+                        throw new IOException("output failed");
+                    }
+                };
+
+        for (String relative : List.of("src/App.java", "MEMORY.md")) {
+            String path = workspace.resolve(relative).toAbsolutePath().toString();
+            assertTrue(
+                    overlay.uploadFile(rc, path, new ByteArrayInputStream(new byte[] {1}), 1)
+                            .isSuccess());
+
+            FileDownloadResponse download = overlay.downloadFile(rc, path, output);
+            assertFalse(download.isSuccess());
+            assertEquals(path, download.path());
+            assertEquals("output failed", download.error());
+
+            FileUploadResponse upload = overlay.uploadFile(rc, path, input, 1);
+            assertFalse(upload.isSuccess());
+            assertEquals(path, upload.path());
+            assertEquals("input failed", upload.error());
+        }
+    }
 
     @Test
     void uploadFiles_splitsByTarget() {
