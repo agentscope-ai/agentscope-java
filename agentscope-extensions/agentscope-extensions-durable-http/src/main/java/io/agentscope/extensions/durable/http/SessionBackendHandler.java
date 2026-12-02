@@ -23,6 +23,7 @@ import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableProtocol;
 import io.agentscope.durable.DurableProtocol.Endpoint;
+import io.agentscope.durable.DurableTypes;
 import io.agentscope.durable.DurableTypes.Commit;
 import io.agentscope.durable.DurableTypes.ControlCommand;
 import io.agentscope.durable.DurableTypes.DelegationTarget;
@@ -224,7 +225,13 @@ public final class SessionBackendHandler implements HttpHandler {
                                     backend.claimOutcome(
                                             thread,
                                             text(p, "owner"),
-                                            Duration.ofMillis(p.path("duration").asLong()));
+                                            Duration.ofMillis(p.path("duration").asLong()),
+                                            p.hasNonNull("policy")
+                                                    ? get(
+                                                            p,
+                                                            "policy",
+                                                            DurableTypes.RecoveryPolicy.class)
+                                                    : null);
                     case "leaseControl" -> result = backend.leaseControl(lease);
                     case "pendingInputs" -> result = backend.pendingInputs(lease);
                     case "renew" ->
@@ -328,10 +335,15 @@ public final class SessionBackendHandler implements HttpHandler {
                         result = null;
                     }
                     case "acceptResult" -> {
-                        backend.acceptResult(
-                                thread,
-                                text(p, "executionId"),
-                                get(p, "result", ExecutionResult.class));
+                        var id = text(p, "executionId");
+                        var observation = get(p, "result", ExecutionResult.class);
+                        if (lease == null) backend.acceptResult(thread, id, observation);
+                        else {
+                            if (!thread.equals(lease.thread()))
+                                throw new DurableException(
+                                        DurableException.Code.INVALID, "Lease scope differs");
+                            backend.acceptResult(lease, id, observation);
+                        }
                         result = null;
                     }
                     case "signal" -> {

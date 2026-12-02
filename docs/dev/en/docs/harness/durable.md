@@ -899,6 +899,16 @@ After observing PAUSED, use `turn.resume(requestId, expectedRevision)` with that
 It removes explicit pause only: outstanding approval, tool and signal conditions still apply,
 and terminal tasks cannot restart. Generic extension signals require an `x.*` key.
 
+Configure per-tool recovery on the AgentScope adapter:
+
+```java
+var recovery = adapter.withNativeToolRecovery(
+        Map.of("lookup", NativeToolRecovery.Replay.SAFE, "charge", NativeToolRecovery.Replay.NEVER),
+        new NativeToolRecovery.ModelCheck(checkModel, evidenceLookup));
+```
+
+The first dispatch freezes the policy and admitted arguments. Choose `SAFE` for tools that tolerate repeated execution. A replacement Brain can call them again under the original call identity. Unlisted tools default to `NEVER`. For these, a model can suggest a lookup hint. The application's read-only `EvidenceLookup` must match the original operation against an independent record and return a terminal result with the original tool name, call ID and an evidence reference. An inconclusive check parks the Turn until an authorized host submits verified evidence. Pass `null` for the model check to use operator reconciliation only.
+
 ### Tool policies and result hooks
 
 Use `AgentScopeAdapter.withToolHooks(new AgentScopeToolHooks(version, timeout, policies,

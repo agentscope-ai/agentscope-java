@@ -779,6 +779,16 @@ Backend 关闭自己拥有的记录存储访问；PostgreSQL 不关闭传入的 
 它只解除显式暂停；未完成的审批、工具和信号条件仍需满足，也不会重启终态任务。
 通用扩展信号仅允许 `x.*` key，不能冒充框架内部控制。
 
+可按工具名配置恢复策略：
+
+```java
+var recovery = adapter.withNativeToolRecovery(
+        Map.of("lookup", NativeToolRecovery.Replay.SAFE, "charge", NativeToolRecovery.Replay.NEVER),
+        new NativeToolRecovery.ModelCheck(checkModel, evidenceLookup));
+```
+
+首次派发时，journal 记录策略和已获准执行的参数。对允许重复执行的工具使用 `SAFE`，接管的 Brain 可按原调用身份重新执行。未配置的工具默认使用 `NEVER`。模型可提供查询线索，应用的只读 `EvidenceLookup` 负责在独立系统中核对原操作，并返回带原工具名、调用 ID 和证据引用的终态结果。无法核实时，Turn 保持等待，直至授权宿主提交已核实的证据。将模型自查参数设为 `null` 即可关闭自查。
+
 ### 工具策略与结果 Hooks
 
 使用 `AgentScopeAdapter.withToolHooks(new AgentScopeToolHooks(version, timeout, policies,

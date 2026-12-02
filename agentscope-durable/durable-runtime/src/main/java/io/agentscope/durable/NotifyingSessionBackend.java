@@ -421,14 +421,32 @@ final class NotifyingSessionBackend implements SessionBackend {
 
     @Override
     public ClaimOutcome claimOutcome(ThreadKey session, String owner, Duration duration) {
-        var result = delegate.claimOutcome(session, owner, duration);
+        return claimOutcome(session, owner, duration, null);
+    }
+
+    @Override
+    public ClaimOutcome claimOutcome(
+            ThreadKey session,
+            String owner,
+            Duration duration,
+            DurableTypes.RecoveryPolicy policy) {
+        var result = delegate.claimOutcome(session, owner, duration, policy);
         if (result.lease() != null) changed(session.session());
         return result;
     }
 
     @Override
     public ClaimOutcome claimOutcome(TurnDispatch dispatch, String owner, Duration duration) {
-        var result = delegate.claimOutcome(dispatch, owner, duration);
+        return claimOutcome(dispatch, owner, duration, null);
+    }
+
+    @Override
+    public ClaimOutcome claimOutcome(
+            TurnDispatch dispatch,
+            String owner,
+            Duration duration,
+            DurableTypes.RecoveryPolicy policy) {
+        var result = delegate.claimOutcome(dispatch, owner, duration, policy);
         if (result.lease() != null) changed(dispatch.thread().session());
         return result;
     }
@@ -648,6 +666,12 @@ final class NotifyingSessionBackend implements SessionBackend {
     @Override
     public OutputPage toolOutput(ThreadKey thread, String turnId, String executionId, long offset) {
         return delegate.toolOutput(thread, turnId, executionId, offset);
+    }
+
+    @Override
+    public void acceptResult(Lease lease, String executionId, ExecutionResult result) {
+        delegate.acceptResult(lease, executionId, result);
+        changed(lease.thread());
     }
 
     @Override

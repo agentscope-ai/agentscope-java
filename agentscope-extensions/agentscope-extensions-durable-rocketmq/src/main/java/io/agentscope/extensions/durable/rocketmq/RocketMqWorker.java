@@ -62,6 +62,7 @@ public final class RocketMqWorker implements AutoCloseable {
         updatesTopic = topology.updates();
         authorizer = builder.authorizer;
         interval = builder.publicationRepairInterval;
+        builder.records.boundIdleTransactionTime(builder.lease);
         ClientServiceProvider provider = builder.provider;
         Producer configuredProducer;
         Subscription configuredConsumer;
@@ -128,7 +129,10 @@ public final class RocketMqWorker implements AutoCloseable {
                         builder.records);
         store =
                 new TransactionalExecutionStore(
-                        builder.records, name, key -> loop.wake(key, () -> publishPending(key)));
+                        builder.records,
+                        name,
+                        builder.unknownLimit,
+                        key -> loop.wake(key, () -> publishPending(key)));
         worker =
                 WorkerRuntime.builder()
                         .executionStore(store)
@@ -302,6 +306,7 @@ public final class RocketMqWorker implements AutoCloseable {
         private Duration lease = Duration.ofSeconds(30);
         private int parallelism = 4;
         private int recoveryParallelism = 2;
+        private int unknownLimit = TransactionalExecutionStore.DEFAULT_UNKNOWN_LIMIT;
         private Duration retryMaximum = Duration.ofSeconds(30);
         private Consumer<Throwable> errors =
                 error ->
@@ -339,6 +344,13 @@ public final class RocketMqWorker implements AutoCloseable {
         /** Persistent Hands delivery and execution records. The store remains caller-owned. */
         public Builder recordStore(RecordStore value) {
             records = Objects.requireNonNull(value);
+            return this;
+        }
+
+        /** Maximum consecutive UNKNOWN observations for newly admitted executions. */
+        public Builder unknownLimit(int value) {
+            if (value < 1) throw new IllegalArgumentException("unknownLimit must be positive");
+            unknownLimit = value;
             return this;
         }
 

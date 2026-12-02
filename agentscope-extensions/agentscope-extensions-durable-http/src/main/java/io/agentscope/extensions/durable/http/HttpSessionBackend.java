@@ -20,6 +20,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableProtocol.Endpoint;
+import io.agentscope.durable.DurableTypes;
 import io.agentscope.durable.DurableTypes.ActiveTurnCancellation;
 import io.agentscope.durable.DurableTypes.CheckpointMetadata;
 import io.agentscope.durable.DurableTypes.CheckpointView;
@@ -324,8 +325,26 @@ public final class HttpSessionBackend implements SessionBackend {
 
     @Override
     public ClaimOutcome claimOutcome(ThreadKey session, String owner, Duration duration) {
+        return claimOutcome(session, owner, duration, null);
+    }
+
+    @Override
+    public ClaimOutcome claimOutcome(
+            ThreadKey session,
+            String owner,
+            Duration duration,
+            DurableTypes.RecoveryPolicy policy) {
         return as(
-                call("claim", "thread", session, "owner", owner, "duration", duration.toMillis()),
+                call(
+                        "claim",
+                        "thread",
+                        session,
+                        "owner",
+                        owner,
+                        "duration",
+                        duration.toMillis(),
+                        "policy",
+                        policy),
                 ClaimOutcome.class);
     }
 
@@ -482,6 +501,20 @@ public final class HttpSessionBackend implements SessionBackend {
     @Override
     public void acceptExecutionEvent(ExecutionMessages.Event event) {
         call("acceptExecutionEvent", "thread", event.request().thread(), "event", event);
+    }
+
+    @Override
+    public void acceptResult(Lease lease, String executionId, ExecutionResult result) {
+        call(
+                "acceptResult",
+                "thread",
+                lease.thread(),
+                "lease",
+                lease,
+                "executionId",
+                executionId,
+                "result",
+                result);
     }
 
     @Override

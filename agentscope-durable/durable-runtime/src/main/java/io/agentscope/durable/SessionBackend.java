@@ -265,6 +265,20 @@ public interface SessionBackend extends AutoCloseable {
         throw new UnsupportedOperationException("This backend does not host execution");
     }
 
+    /** Claims using the recovery policy pinned when a Turn first starts. */
+    default ClaimOutcome claimOutcome(
+            ThreadKey thread, String owner, Duration duration, DurableTypes.RecoveryPolicy policy) {
+        return claimOutcome(thread, owner, duration);
+    }
+
+    default ClaimOutcome claimOutcome(
+            TurnDispatch dispatch,
+            String owner,
+            Duration duration,
+            DurableTypes.RecoveryPolicy policy) {
+        return claimOutcome(dispatch, owner, duration);
+    }
+
     /** Indexed publication backlog. A send receipt does not consume a dispatch. */
     default List<TurnDispatch> pendingDispatches(int limit) {
         throw new UnsupportedOperationException("Turn dispatch is not supported");
@@ -441,6 +455,9 @@ public interface SessionBackend extends AutoCloseable {
     }
 
     void acceptResult(ThreadKey session, String executionId, ExecutionResult result);
+
+    /** Persist a nonterminal direct executor observation under the active Brain lease. */
+    void acceptResult(Lease lease, String executionId, ExecutionResult result);
 
     /** Read an accepted output page by its byte offset within the named Turn and execution. */
     default OutputPage toolOutput(
