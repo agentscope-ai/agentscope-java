@@ -55,8 +55,8 @@ import reactor.core.publisher.Mono;
  * <h2>Algorithm</h2>
  * <ol>
  *   <li><b>Check trigger</b> — token count or message count exceeds threshold</li>
- *   <li><b>Determine cutoff</b> — find the earliest index that keeps the tail within the
- *       "keep" budget; never split an ASSISTANT tool-call from its TOOL result(s)</li>
+ *   <li><b>Determine cutoff</b> — choose a recent tail by the "keep" budget, preserve tool-call
+ *       pairs, and carry the latest user input forward verbatim.</li>
  *   <li><b>Memory flush</b> (optional) — extract long-term memories from the prefix via
  *       {@link MemoryFlushManager#flushMemories}</li>
  *   <li><b>Summarize</b> — one LLM call to distill the prefix into a structured summary</li>
@@ -72,6 +72,10 @@ public class ConversationCompactor {
 
     /** Marker stored in message name to identify injected summary messages. */
     public static final String SUMMARY_MSG_NAME = "__compaction_summary__";
+
+    /** Metadata marker preventing an existing preview from being pruned again. */
+    static final String TOOL_RESULT_PRUNED_METADATA_KEY =
+            "agentscope.compaction.tool_result_pruned";
 
     private final Model model;
     private final MemoryFlushManager flushManager;
@@ -286,8 +290,16 @@ public class ConversationCompactor {
         // Keep prior summaries in the summarization input so each compaction builds on the
         // previous one, but exclude them from memory flushing to avoid duplicate extraction.
         List<Msg> summaryInput = new ArrayList<>(messages.subList(0, cutoff));
-        List<Msg> flushInput = filterSummaryMessages(summaryInput);
         List<Msg> tail = new ArrayList<>(messages.subList(cutoff, messages.size()));
+        int latestUser = findLatestUserInput(messages);
+        if (latestUser >= 0 && latestUser < cutoff) {
+            // Keep the original input without retaining every tool step that followed it.
+            tail.add(0, summaryInput.remove(latestUser));
+        }
+        if (summaryInput.isEmpty()) {
+            return Mono.just(lightweightResult(messages, conversationMessages));
+        }
+        List<Msg> flushInput = filterSummaryMessages(summaryInput);
 
         log.info(
                 "Compaction triggered: total={} msgs / {} tokens, cutoff={}, keeping={} msgs",
@@ -298,7 +310,7 @@ public class ConversationCompactor {
 
         // Step 2: Flush long-term memories only from newly compacted raw messages (best-effort).
         Mono<Void> flushStep =
-                config.isFlushBeforeCompact()
+                config.isFlushBeforeCompact() && flushManager != null
                         ? flushManager
                                 .flushMemories(rc, flushInput)
                                 .doOnSuccess(v -> log.debug("Memory flush before compaction done"))
@@ -424,7 +436,13 @@ public class ConversationCompactor {
                             findTokenBasedCutoff(messages, totalTokens, config.getKeepTokens()),
                             messages.size() - 1);
         } else {
-            rawCutoff = findMessageBasedCutoff(messages, config.getKeepMessages());
+            // However small keepMessages is, the newest message always survives verbatim:
+            // a request reduced to a summary alone leaves the model no actionable message
+            // (and would swallow the iteration-limit fallback's closing instruction).
+            rawCutoff =
+                    Math.min(
+                            findMessageBasedCutoff(messages, config.getKeepMessages()),
+                            messages.size() - 1);
         }
         return findSafeCutoffPoint(messages, rawCutoff);
     }
@@ -449,6 +467,19 @@ public class ConversationCompactor {
             return 0;
         }
         return messages.size() - keepMessages;
+    }
+
+    private static int findLatestUserInput(List<Msg> messages) {
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            Msg msg = messages.get(i);
+            if (msg.getRole() == MsgRole.USER
+                    && !SUMMARY_MSG_NAME.equals(msg.getName())
+                    && !Boolean.TRUE.equals(msg.getMetadata().get(Msg.METADATA_SYNTHETIC))
+                    && !Boolean.TRUE.equals(msg.getMetadata().get("synthetic"))) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     /**
@@ -777,9 +808,11 @@ public class ConversationCompactor {
      * {@code minimumTokens}.
      *
      * <p>Non-LLM operation. Returns the original list if no pruning occurred. The pruned block
-     * keeps its metadata and execution state — only the output text is replaced with the
-     * preview — so downstream consumers of markers such as {@code agentscope.tool_result_evicted}
-     * or {@link ToolResultBlock#METADATA_SUSPENDED} keep working. The preserved markers describe
+     * preserves existing metadata and execution state, and records an internal marker on each
+     * pruned block to prevent rewriting that preview on later passes. Only the output text is
+     * replaced with the preview, so consumers of markers such as
+     * {@code agentscope.tool_result_evicted} or {@link ToolResultBlock#METADATA_SUSPENDED} keep
+     * working. The preserved markers describe
      * the pre-prune payload, though: consumers must not assume the block text is the full
      * payload (e.g. an eviction pointer's referenced content is no longer inline after pruning).
      */
@@ -822,6 +855,10 @@ public class ConversationCompactor {
                     protectedTokens += tokens;
                     continue;
                 }
+                // Count marked previews for protection, but never add them as candidates again.
+                if (Boolean.TRUE.equals(tr.getMetadata().get(TOOL_RESULT_PRUNED_METADATA_KEY))) {
+                    continue;
+                }
                 if (ToolResultPreview.textLength(tr.getOutput()) > maxChars) {
                     prunableTokens += tokens;
                     toPrune.add(new int[] {i, j});
@@ -840,12 +877,14 @@ public class ConversationCompactor {
             Msg msg = result.get(msgIdx);
             List<ContentBlock> newBlocks = new ArrayList<>(msg.getContent());
             ToolResultBlock tr = (ToolResultBlock) newBlocks.get(blockIdx);
+            Map<String, Object> metadata = new HashMap<>(tr.getMetadata());
+            metadata.put(TOOL_RESULT_PRUNED_METADATA_KEY, Boolean.TRUE);
             ToolResultBlock pruned =
                     ToolResultBlock.builder()
                             .id(tr.getId())
                             .name(tr.getName())
                             .output(buildPrunePreview(tr.getOutput(), maxChars))
-                            .metadata(tr.getMetadata())
+                            .metadata(metadata)
                             .state(tr.getState())
                             .executionDetails(tr.getExecutionDetails())
                             .build();

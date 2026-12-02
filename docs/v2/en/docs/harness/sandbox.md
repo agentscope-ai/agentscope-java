@@ -115,7 +115,7 @@ If you're using a local `AgentStateStore` (the default `JsonFileAgentStateStore`
 
 ## Concurrency control (multi-replica)
 
-In `USER` / `AGENT` / `GLOBAL` modes across replicas, two replicas serving the same user concurrently both write to the same slot — last writer wins. If that's not OK, you need a distributed lock.
+In `USER` / `AGENT` / `GLOBAL` modes across replicas, two replicas serving the same user and agent concurrently both write to the same slot — last writer wins. If that's not OK, you need a distributed lock.
 
 **Recommended**: use `distributedStore(...)` — snapshot and execution guard are auto-injected:
 

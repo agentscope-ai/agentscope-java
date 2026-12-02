@@ -11,11 +11,11 @@ en_link: /dev/en/integration/protocol/agui
 
 `AguiMessage.content` 现在使用类型化消息内容表示。仅处理纯文本时，请使用 `getTextContent()`。
 
-多模态输入支持 text、image、audio 和 video。暂不支持 document 输入：adapter 会通过 `RUN_ERROR` 拒绝请求，错误码为 `INVALID_INPUT_ERROR`，错误信息不包含文档来源或 metadata。
+多模态输入支持 image/audio/video/document。document part 会转换为 `DocumentBlock`；不同模型提供方的支持情况不同。
 
-这一保护仅针对 `RUN_ERROR` 的错误消息，不针对整个事件流。此前的 `RUN_STARTED.input` 保留原始请求，包括被拒绝的文档内容。记录日志或转发事件的使用方需要自行对敏感输入脱敏。
+只有 AG-UI user 和 tool 消息会输出结构化 blocks，其它角色使用文本引用。ASJ 到 AGUI 的消息出站转换官方后续不再保障，请各位开发者自行实现。
 
-`AguiMessageConverter.toAguiMessage()` 目前只保留文本和工具调用字段；image、audio、video、document 内容块不会被序列化回 AG-UI message content。
+包含文档的工具结果在 AG-UI JSON 往返转换后仍保留 `ERROR` 状态，即使文本输出为空或只有空白。此时使用文档引用生成非空的协议错误字段，不把内联文档字节复制到错误中。回退文字在序列化前加入内容，使多次往返转换保持相同的内容块顺序。若失败结果既无文本也无文档引用，则使用 `Tool execution failed` 标记。若错误文字已存在于结构化文本部分中，则不再次前置追加；与输出不同的前端错误仍会保留。
 
 ## 何时使用
 
@@ -71,6 +71,8 @@ Flux<AguiEvent> events = Flux.using(
 ```
 
 `RunAgentInput` 由前端传入，包含 `threadId`、`runId`、`messages`、`tools`、`state`等。适配器内部完成消息转换、调用 Agent 流式 API，再把事件映射到 AG-UI。
+
+跨请求保留会话的 agent 则需要增量输入，见[会话历史](#会话历史)。
 
 ## 事件映射
 
@@ -256,6 +258,53 @@ AguiRuntimeContextResolver runtimeContextResolver() {
 ```
 
 `forwardedProps` 来自客户端请求体，适合传递 UI 选项或前端上下文。不要把它当作可信身份来源；服务端用户身份应由认证链路或服务端 resolver 注入。
+
+## 会话历史
+
+AgentScope 把 `RunAgentInput.messages` 当作增量输入处理：每次调用都把收到的消息追加到 agent 的会话里，不检查其中是否已有 agent 持有的内容。请只发送当前这一轮的消息。每个请求新建的 agent 不持有会话，对它来说重发的历史就是会话本身。
+
+CopilotKit 每轮都会重发整个会话。请升级到 CopilotKit 1.73.1 或更高版本，用它的 `messageFilter` 选项决定每次 run 实际发送哪些消息；CopilotKit 会修复被过滤器拆开的 tool call 与 result 配对（参见 [CopilotKit 消息历史](https://docs.copilotkit.ai/backend/message-history)）：
+
+```tsx
+import { CopilotKit } from "@copilotkit/react-core/v2";
+
+<CopilotKit
+  runtimeUrl="/api/agui"
+  messageFilter={(messages) => messages.slice(-1)}
+>
+  <YourApp />
+</CopilotKit>
+```
+
+对于无法修改的前端，请编写一个 `MiddlewareBase`，在 `onAgentStateReady` 中改写输入。该钩子在本次调用的 `AgentState` 就绪后触发，并把输入以私有可变副本的形式交给你。思路是以 agent 的最后一条消息为 anchor，只保留输入中它之后的消息：
+
+```java
+class FullHistoryDedupMiddleware implements MiddlewareBase {
+
+    @Override
+    public Set<ExtensionPoint> activePoints() {
+        return EnumSet.of(ExtensionPoint.ON_AGENT_STATE_READY);
+    }
+
+    @Override
+    public void onAgentStateReady(
+            Agent agent, RuntimeContext ctx, AgentState state, List<Msg> input) {
+        List<Msg> persisted = state.getContext();
+        // 任一列表为空：直接返回。
+        // anchor：persisted 的最后一条消息，即 agent 持有的最后一条消息。
+        // 在 input 中倒序查找 anchor，按 role 和文本匹配。流式返回的 assistant
+        // 消息 id 不是持久化的消息 id，不能用来匹配。
+        // 未找到：直接返回，input 保持不变。
+        // 找到：用 anchor 之后的消息原地替换 input。
+    }
+}
+```
+
+像注册其他中间件一样，用 `.middleware(new FullHistoryDedupMiddleware())` 把它挂到 agent 上。钩子必须快速返回且不能阻塞，其中抛出的异常会让本次调用失败。anchor 之后没有消息时输入会变成空列表，需要为「重新生成」或「等待工具结果的续跑」决定这种情况应如何处理。
+
+> **`server-side-memory: true` 迁移提示** —— 此前只要 `AgentResolver.hasMemory()` 报告存在服务端记忆，重发的历史就会被裁剪。该裁剪逻辑已移除：它按固定位置裁剪，并非对每个客户端都成立；agent 现在每轮都会收到完整的历史。
+
+> **前端工具** —— agent 等待工具结果期间，重发的更早轮次的结果会让本次运行以 `Invalid tool result IDs` 失败，之后每个带着它的请求都会同样失败。因此，会执行前端工具的前端需要只发送当前这一轮的消息。
 
 ## Frontend Tools 与合并模式
 

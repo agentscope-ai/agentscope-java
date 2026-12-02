@@ -20,7 +20,7 @@ Java 是它的绑定；其他语言可使用自己的 Future/Promise、回调或
   暂停先持久化意图，PAUSED 确认已到达安全边界；恢复需要观察到的版本。
 - requestId 标识提交或控制。turnId/runId/stepId/messageId/eventId/interactionId/executionId 各有自己的范围，不能互换。
 - Session “空闲”从队列和 Turn 状态推导。QUEUED/RUNNING/WAITING/PAUSING/PAUSED/CANCELLING 不是终态；
-  SUCCEEDED/FAILED/CANCELLED 才是终态。TurnView.output 为公开 JSON，AgentScope 输出标准 Message。
+  SUCCEEDED/FAILED/CANCELLED/CONVERTED 为终态。TurnView.output 为公开 JSON，AgentScope 输出标准 Message。
 - `DurableRuntime` 是 Java 唯一装配、业务操作和生命周期入口，直接创建、查询和列举
   Session。Session/Thread/Turn 是可重新查找的身份句柄。
 - API-only Runtime 不需要 Agent/模型/Executor，不扫描或认领任务。配置执行能力并显式 start
@@ -53,25 +53,34 @@ Java 是它的绑定；其他语言可使用自己的 Future/Promise、回调或
 | listTurns / history | session、threadId、cursor、limit | TurnPage / HistoryPage；按该 Thread 的受理顺序 / 消息首次提交顺序 |
 | submit | session、threadId、requestId、input | TurnReceipt(thread, requestId, turnId) |
 | getTurn | session、threadId、turnId | TurnView |
+| getTurnProgress | session、threadId、turnId | TurnProgress，包含一致的游标、阻塞原因和可保留的验收事实 |
 | getRun / listRuns | session、threadId、turnId、runId / cursor、limit | RunView / RunPage；一次实际执行的只读记录 |
 | getStep / listSteps | session、threadId、turnId、runId、stepId / cursor、limit | StepView / StepPage；限定所属 Run |
 | getModelCall / listModelCalls | session、threadId、turnId、runId、modelCallId / stepId（可为 null）、cursor、limit | ModelCallView / ModelCallPage；只读请求来源与用量 |
-| control | session、threadId、command | CommandReceipt(requestId, turnId, operation, status, cursor) |
+| control | session、threadId、command | CommandReceipt 包含 requestId、turnId、operation、status、cursor，已受理命令另有 acceptedAt |
+| cancelActiveTurns | session、requestId、可选 threadId | ActiveTurnCancellation，包含选中的已开始 Turn 身份和受理时间 |
 | interactions | session、threadId、turnId | 该 Turn 的 pending Interaction 列表 |
 | snapshot | session、可选 filter | 与 sequence/cursor 一致且按范围过滤的 Snapshot |
-| events | session、cursor、limit、可选 filter | EventPage(events, cursor, highWatermark) |
+| events | session、cursor、limit、可选 filter | EventPage 包含 events、cursor、highWatermark、scannedSequence 和 highWatermarkSequence |
+| eventsBefore | session、cursor、limit | 最新事件优先，严格早于 cursor。cursor 为 null 时从最新保留事件开始 |
+| toolOutput | session、threadId、turnId、executionId、offset | 指定字节边界的已受理输出页 |
+| getToolExecution | session、threadId、turnId、callId 或 executionId（两者选一） | 已提交的工具执行视图 |
 | checkpoints | session、threadId、after、limit | CheckpointMetadata 列表；after 是 Thread checkpoint 位置，非事件游标 |
 | restore | session、threadId、position、expectedPosition、requestId | CommitReceipt |
 | fork | session、threadId、position、target（ThreadKey）、requestId | ThreadView；目标为同 namespace 的其他 Thread，继承源冻结绑定 |
+| forkSession | session、threadId、position、target（SessionKey）、requestId | SessionView；同 namespace 内的新 Session，主 Thread 继承源绑定和所选 checkpoint |
 
 创建同身份/同参数幂等，改变定义或会话 metadata 冲突；关闭后重试原创建请求不会重新打开对象。
-提交和控制共用 Session + requestId 去重范围，摘要包括目标 Thread/Turn、操作和内容；改变任一项 CONFLICT。
+提交和 `control` 共用 `ThreadKey + requestId` 去重范围。同一 Thread 内，同一请求 ID 重试返回原回执，
+操作、目标 Turn 或内容变化返回 CONFLICT。同一 Session 的不同 Thread 可独立使用同一个 requestId。
+`cancelActiveTurns` 在 Session 范围保存回执。
 只凭 SessionKey/threadId/turnId 可跨进程重新查询；读操作不认领、不执行任务。
-Session 的 submit/call/stream 是主 Thread 的快捷入口，归一为同一 Thread 操作。
+Session 的 submit/call 是主 Thread 的快捷入口，归一为同一 Thread 操作。
 Session 的 getTurn/listTurns/history 也默认作用于主 Thread；指定其他 Thread 时必须先取得
 对应 Thread 句柄。协议请求始终携带显式 threadId，Session 快捷入口不会改变存储作用域。
 创建 Session/Thread 需要 Runtime 的 definition/definitionResolver；查询已有对象不需要本地 Agent。
-fork 可在已有 Session 中创建目标 Thread，不隐式创建目标 Session；跨 Session fork 须先显式创建目标会话。
+fork 可在已有 Session 中创建目标 Thread。用 forkSession 创建新目标，Session 和基线一起提交。
+响应丢失后可对同一目标重试原请求。
 列表按 namespace 授权，所有 Session 操作按身份授权，fork 分别授权源与目标；游标不代替授权。
 
 模型调用是 Run/Step 下的诊断记录，不增加调度或控制对象。`model.call.started/ended` 记录逻辑调用，
@@ -86,13 +95,16 @@ PROVIDER_ATTEMPTS 表示共用请求边界的可观测重试；MODEL_CALL 表示
 ## 3. 类型化控制与状态约束
 
 `ControlCommand` 必须包含 turnId、requestId、kind、target、value、expectedRevision。
-不适用的 target/value 为 null，expectedRevision 除 RESUME 外为 0。Java 方法隐藏这些内部填充值。
-以 Session + requestId 去重，摘要覆盖目标 Thread 和整个命令；相同请求返回最初回执，内容变化 CONFLICT。
+不适用的 target/value 为 null。RESUME 的 expectedRevision 使用 Turn 修订号，EDIT_QUEUED 和
+STEER_QUEUED 使用输入版本，其他控制为 0。Java 方法隐藏这些内部填充值。
+以 `ThreadKey + requestId` 去重，摘要覆盖整个命令。相同请求返回最初回执，命令变化返回 CONFLICT。
 校验、信号、用户消息和回执在同一权威事务中提交，不依赖客户端先读后写。
 
 | kind / Java 方法 | target / value | 状态约束与效果 |
 | --- | --- | --- |
 | STEER / `turn.steer(requestId, Input)` | null / Input | 仅活动非终态 Turn；下一原生 reasoning 安全边界应用用户指令 |
+| EDIT_QUEUED / `thread.editQueuedInput(requestId, turnId, expectedInputRevision, input)` | null / Input | 按观察到的输入版本编辑尚未开始的用户 Turn，保留消息身份和历史位置 |
+| STEER_QUEUED / `thread.convertQueuedToSteer(requestId, sourceTurnId, targetTurnId, expectedInputRevision)` | 来源 Turn ID / null | 按观察到的输入版本移入同 Thread 内的活动 Turn，来源进入 CONVERTED |
 | INJECT / `turn.inject(requestId, Input)` | null / Input | 同上，注入上下文；不提升为 system 权限、不承诺即时打断模型 |
 | WITHDRAW / `turn.withdraw(requestId, signalId)` | 原控制 requestId / null | 必须存在未应用信号；与应用竞争，已应用 CONFLICT |
 | CANCEL / `turn.cancel(requestId)` | null / null | QUEUED 立即取消；活动任务进入取消流程，核实后终态；已终态保持原结果 |
@@ -105,7 +117,10 @@ PROVIDER_ATTEMPTS 表示共用请求边界的可观测重试；MODEL_CALL 表示
 直到原响应被合法撤回。用户响应不能覆盖自动 Worker 结果。普通客户端无需拼接内部信号 key；
 Control.requestId 同时是 signalId，Interaction.id 是响应目标，Interaction.requestId 标识原生请求。
 
-控制回执 status=`accepted` 只表示已受理，cursor 是该事务后的 Session 位置。
+控制回执 status=`accepted` 表示已受理，cursor 是该事务后的所属 Thread 位置。
+公开操作 `editQueuedInput` 和 `convertQueuedToSteer` 的回执包含 `messageId` 和
+`inputRevision`。转换回执还提供 `sourceTurnId` 和目标 `turnId`。
+保留的 `x.model:` 命名空间模型回包控制，在 generation 被替换、调用已封存、Turn 已终态或取消时返回 status=`ignored`，消费者可确认这些投递。模型 generation begin 在事务内取得 epoch，collector 在派发工具前原子封存当前 epoch。
 后续 `signal.applied/withdrawn`、`interaction.resolved`、Turn 终态说明执行事实。
 SUCCEEDED 提交必须确认已受理的 steer/inject 均已应用或撤回。输入受理与成功提交在同一事务边界竞争；先受理的输入不能随调用正常结束而丢失，先完成的 Turn 拒绝新控制。AgentScope 在需要继续时保持 turnId，使用新 Run 消费输入。
 FIFO 由 Backend 在每个 Thread 内的受理顺序定义，WAITING/PAUSING/PAUSED 不允许同 Thread 的后续任务越过；取消排队任务不需要等待队首完成。
@@ -117,37 +132,40 @@ PAUSE 的回执只确认意图已受理，需观察 PAUSED 才确认调用停止
 
 Input 为 `{schemaVersion, content[]}`，Message 为 `{schemaVersion, messageId, role, content[]}`。
 内容支持 text/image/audio/video，媒体 source 为 URL/base64；URL 是引用，不承诺已上传或可访问。
-PublicEvent 包含 schemaVersion/eventId/session/threadId/turnId/runId/stepId/sequence/cursor/type/data。
+PublicEvent 包含 schemaVersion/eventId/session/threadId/turnId/runId/stepId/sequence/cursor/occurredAt/type/data。
+occurredAt 是存储事务的 Unix 毫秒时间，事件重放沿用原值。
 runId/stepId 按适用性为 null；任务受理不伪造执行身份，Step 事件必须关联所属 Run。
-sequence 是十进制字符串，cursor 不透明且绑定 Session；checkpoint 位置、输出字节 offset、
-Hands sequence 均不能代替它。用户公开视图不包含私有 checkpoint 或推理状态。
+sequence 是所读事件流的十进制位置，cursor 不透明且绑定 Thread 流或 Session 聚合流。
+checkpoint 位置、输出字节 offset 和 Hands sequence 各自独立。用户公开视图不包含私有 checkpoint 或推理状态。
 
 | 操作/事实 | 公共消息和事件 |
 | --- | --- |
-| submit | 原子提交 turn.queued + user message.completed，随后 started/等待/结果/终态 |
+| submit | 原子提交 turn.queued 与 user message.completed。AgentScope 在输入进入原生检查点时提交 input.applied，沿用原 Message 身份 |
 | steer / inject | signal.accepted + user message.completed；后续 applied 或 withdrawn |
-| respond | 同上，message.data 额外包含 interactionId；随后 interaction.resolved |
+| 排队转 steer | 同事务提交 signal.accepted 和 turn.converted。两个 Turn 都可观察到 turn.converted，事件中的输入保留原消息 ID |
+| respond | 同上，message.data 包含 interactionId。审批应答消费提交后产生 confirmation.applied，交互结清产生 interaction.resolved |
 | cancel | turn.cancel_requested；排队任务同事务 cancelled，活动任务核实后 cancelled 或真实终态 |
+| cancelActiveTurns | turns.cancel_requested 记录固定目标，全部选中 Turn 结清后产生 turns.cancel_applied |
+| Session 运行状态 | session.activity_changed 记录运行、空闲、恢复耗尽或尚待应答的手动交互 ID |
 | pause / resume | turn.pause_requested、turn.paused、turn.resumed；不生成用户聊天内容 |
 | 扩展 signal | signal.accepted；等待条件满足后才可推进 |
-| restore / fork | 校验 settled、目标空闲、版本和 expectedPosition 后提交 checkpoint.restored |
+| restore / fork / forkSession | 校验 checkpoint 已结束、版本和目标条件后提交 checkpoint.restored |
 
 公开输入消息 ID 为 `input:` + hash([turnId, requestId, inputKind])，hash 使用当前 DurableJson
 规范摘要。inputKind 为 submit/steer/inject/respond，伴随 requestId 和结构化 Message；respond
-必须有 interactionId。文本响应保留原文本，其他 JSON 响应以 JSON 文本记入历史。消息表示
-“已受理”，撤回不删除历史，由 signal.withdrawn 表示未应用。Backend 的公开投影是 history 的
+必须有 interactionId。结构化手动工具响应 `{type:"tool_response",error,content[]}` 保留内容，
+对应历史项包含 `toolError`。其他 JSON 响应以 JSON 文本记入历史。消息记录受理，撤回时以
+signal.withdrawn 标记，历史仍可查询。Backend 的公开投影是 history 的
 来源；不从原生日志二次发布用户输入。事件修剪不删除已投影的消息。
 
 一个 Turn 可以有多条 assistant 消息。AgentScope 的推理消息以 Turn 内的逻辑推理位置标识，
 不会因 Run/Step 更换而改变 messageId；不同推理轮次使用不同消息。实际重新请求同一位置的
 模型时增加 attempt；回放已提交模型结果时保持 attempt，并以更高 revision 替换尚未完成的
 显示文本。最终内容修订也增加 revision；重复记录相同完成消息不再次发布。
-同一版本的 delta 累积；更高版本替换旧文本；completed 替代累积内容并携带完整 Message；
-已完成版本的迟到 delta 不能污染结果。支持 completed-only 的 Harness 可无增量。
-AgentScope 的公开文本取自 middleware 处理后的原生 presentation/text，与原生日志同事务提交；
-不直接公开模型原始 chunk 或私有推理。消息投影可携带关联的 runId/stepId，首次提交的 sequence
-用于历史排序，不能依赖快照对象字段的迭代顺序。
-blockId 不表示支持任意多块 patch。投影规则见 [projection-vector.json](projection-vector.json)。
+更高 attempt 或 revision 的持久事件替换已有消息投影。`message.completed` 携带完整公开内容。
+AgentScope 的公开文本取自 middleware 处理后的原生 presentation/text，与原生日志同事务提交。
+消息投影可携带关联的 runId/stepId，历史按首次提交的 sequence 排序。
+投影规则见 [projection-vector.json](projection-vector.json)。
 
 工具调用视图统一放在 snapshot.projection.tools，键为 `tool:` + hash([threadId, turnId, callId])，
 hash 使用同一 DurableJson 规范摘要。本地和 Hands 工具采用同一调用视图；只有真实外部执行
@@ -170,17 +188,19 @@ appliedAt 为 null，不虚构 Run/Step。
 
 | 调用事件 | 载荷与作用 |
 | --- | --- |
-| tool.call.arguments | callId、messageId、attempt、revision、text；已知时携带 name，后续无名称分片不清除已有名称；按消息版本组装 argumentsText，完整 arguments 到达后不再追加 |
 | tool.call.updated | callId、status；可附 name、arguments、messageId、content、reason。状态为 REQUESTED/RUNNING/WAITING/SUCCEEDED/FAILED/CANCELLED/DENIED/UNKNOWN |
 | tool.call.progress | callId、content；追加公开进度，不作为模型工具结果；终态后的迟到进度不重新打开调用 |
 
-参数生成阶段的视图状态为 GENERATING_ARGUMENTS。已有 tool.requested/dispatching/progress/
-result.accepted/result.applied/output 记录外部执行链路，并按 callId 合入同一视图，不为同一调用
-生成第二个工具卡片。UNKNOWN 表示执行结果不确定，不能解释为可安全重试或已取消。
+tool.requested/dispatching/progress/result.accepted/result.applied/output 记录外部执行链路，
+并按 callId 合入同一视图。UNKNOWN 表示执行结果不确定，不能解释为可安全重试或已取消。
 
 核心事件族：session.created/closed；thread.created/closed；turn.*；run.prepared/started/ended/lost；step.started/phase_changed/ended；signal.accepted/applied/withdrawn；interaction.requested/resolved；
-message.delta/completed；tool.call.arguments/updated/progress；tool.requested/dispatching/progress/result.accepted/result.applied；
+message.completed；tool.call.updated/progress；tool.requested/dispatching/progress/result.accepted/result.applied；
 tool.output/output.gap；artifact.published；checkpoint.restored；turn.recovery。
+
+持久输出事件记录封闭范围或缺口。客户端用带作用域的 executionId 调用 `toolOutput`，
+从零开始按 `nextOffset` 读取已受理的输出页。按需订阅的 `tool.output.delta` 预览
+携带 Base64 字节、调用身份、attempt、revision 和偏移。实时帧无事件游标。
 应用扩展使用 `x.<namespace>.<name>`，不能替代核心生命周期事实。
 
 Session/Thread 创建与关闭在资源事务中产生对应事件；创建 Session 同时产生主 Thread 的
@@ -195,23 +215,26 @@ closed 为 CLOSED；不携带 Turn/Run/Step，Session 事件的 threadId 为 nul
 不包含资源生命周期，projection.session 为 null、projection.threads 为空。需要父资源当前
 状态时使用 getSession/getThread，不把未订阅父事件的视图当作实时父状态。
 
-`session.observe(callbacks)` 先交付一致快照，再读对应 cursor 后事件；显式 cursor 重载从该位置
-重放，null 从保留开头。游标过期以快照重同步。回调成功才确认，失败重投；外部效果必须幂等。
+`session.subscribeEvents(options, callback)` 使用 `fromSnapshot()` 可先交付一致快照，再读其游标之后的事件。
+`after(cursor)` 从已保存位置重放，默认从保留开头读取。游标过期时交付 `SnapshotReset`。回调成功才确认，
+失败重投，外部效果必须幂等。
 `filter` 为 `{threadId, turnId, runId}`，字段均可为 null；省略 filter 表示整个 Session。
 非空 turnId 必须有 threadId，非空 runId 必须有 turnId；服务器校验完整归属，错误目标返回
 NOT_FOUND，缺少父身份返回 INVALID。过滤用于选择记录，不扩大宿主授予的 Session 访问权限。
 Java 使用 `EventFilter`；Thread/Turn 的快捷入口委托同一公共操作，直连和 HTTP 语义一致。
 
-limit 限制扫描的原始 Session 事件数，过滤页即使为空也推进原 cursor，highWatermark 仍表示
-Session 水位。消费到 cursor == highWatermark 才表示本次已追平，不能用空列表判断流结束。
-快照保留原 Session sequence/cursor，只交付匹配范围的投影；Turn 快照不包含同 Thread 的其他
-任务。Run 快照保留所属 Turn 的逻辑状态，投影只包含当前关联该 Run 的记录；它不是历史时刻
-的完整任务快照。消息、工具、产物和交互的归属用于选择，不推断跨 Run 的隐式归属。
+每个 Thread 有独立序号、游标、水位和保留边界。指定 threadId 后，limit 限制该 Thread
+扫描的事件数，Turn 或 Run 的过滤页即使为空也可能推进游标。`scannedSequence` 和
+`highWatermarkSequence` 是所选流的扫描位置和水位的十进制字符串。扫描达到捕获的水位后
+即可进入实时阶段。未指定 Thread 的 Session 读取会在读侧合并各条流，使用保存各流位置的独立
+游标。聚合序号在读取时根据各流位置计算。续读使用同一条流的游标。
+Turn 快照仅包含该 Turn。Run 快照保留所属 Turn 的逻辑状态，以及当前关联该 Run 的投影记录。
+消息、工具、产物和交互按显式归属选择。
 
 使用 `new EventProjection(sessionKey, filter)` 消费过滤流，重同步使用同一 filter。
 Session 全流继续检查连续序号；过滤流允许稀疏序号，完整性由服务端 cursor 契约保障，不能根据
-序号间隔猜测丢事件。更换 filter 后仍从同一 cursor 读取意味着只获取后续事件；需要补齐此前
-被排除的记录时显式重新加载该范围快照。
+序号间隔猜测丢事件。同一 Thread 内更换过滤条件可以复用游标。切换事件流或补齐曾被过滤的
+记录时，重新加载相应范围的快照。
 
 SSE 查询接受 namespace/sessionId、cursor 及可选 threadId/turnId/runId，拒绝重复和未知参数。
 Last-Event-ID 优先于查询 cursor；身份和初始游标在发送 HTTP 200 前校验。`durable` 帧携带
@@ -227,8 +250,8 @@ fork 在目标 Session 时间线记录目标 Thread 的恢复；继承的原生�
 
 ## 5. 交付保证
 
-公共 `message.delta` 和 `message.completed` 事件持久化且可重放。消费者使用 Session 游标
-恢复读取，必要时获取一致性快照，不需要从私有原生日志重建状态。控制回执确认已受理，
+公共 `message.completed` 事件持久化且可重放。按需订阅的 `message.delta` 和
+`tool.arguments.delta` 实时预览没有持久序号和游标。消费者使用同一事件流的游标恢复读取，必要时获取一致性快照，不需要从私有原生日志重建状态。控制回执确认已受理，
 应用事件或最终 Turn 状态确认后续处理。用户输入不会获得系统权限，公共事件不包含私有推理。
 
 ## 6. 能力、错误与恢复
@@ -306,5 +329,17 @@ Run/Step 来源和固定请求摘要在整个流程中保持不变。跨 Session
 | tool.delegation.cancel_requested | 父作用域；executionId、callId、可空 child。只确认取消意图，不宣称子任务已停止 |
 | turn.delegated | 子 Thread/Turn，Run/Step 为空；载荷为父引用，不把父 Run 错当成子 Run |
 
-正常结束后，子结果仍通过 Executor 的查询/结果交接进入父流程，与父 checkpoint 一起标记应用。
-查询可以按子 Turn 的 parent 或父工具的 child 重建关联，不依赖进程内对象或平台数据库。
+子 Thread 在提交终态时同时保存待投递结果。父 Thread 按 executionId 幂等写入收件箱，提交后才
+确认子 Thread 的记录。两次提交之间崩溃时可以重投。RocketMQ 通知路由到父 Thread；
+通知丢失或进程重启时通过持久索引补偿。本地无 MQ 模式复用同一套记录。父流程应用结果时，
+仍与父 checkpoint 一起提交。
+
+`DelegationTarget.detached=true` 表示受理独立运行的 Job。目标必须是父执行 ID 派生的专用
+子 Thread。父执行 ID 同时是 `jobId`。Backend 的 `job` 和 `awaitJob` 是特权操作，Job 查询
+限定在发起 Thread，等待登记绑定到已派发的 `await_job` 执行与冻结参数。
+首次登记时使用存储时钟计算等待期限。结果交付在发起 Thread 的事务中更新等待结果和调度记录。超时只结束等待。已受理 Job 的生命周期由子 Turn 管理。
+
+独立 Job 在受理时固定 `wakeOnCompletion`。父 Thread 保留 Job ID、子 Turn 引用、终态和限长预览，
+直至推理 checkpoint 消费通知或应用同一任务的 `await_job` 终态。开启唤醒后，空闲且开放的
+父 Thread 可受理自动 Turn。其 `turn.queued` 事件的 `data.source` 为 `"background"`，
+`inputMessageId` 为 null。
