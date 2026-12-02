@@ -488,6 +488,49 @@ Harness 把仓库中当前可见的技能渲染成仅供本轮请求使用的 `<
 | 共享存储 | `CompositeFilesystem`：命中路由的路径走 KV overlay（远端上层 + 本地模板下层），其余走本地 |
 | 沙箱 | 所有文件操作转发到沙箱容器内 |
 
+### 流式文件传输
+
+通过 `AbstractFilesystem.uploadFile(runtimeContext, path, content, contentLength)` 和 `downloadFile(runtimeContext, path, sink)`，可以使用 Java 流传输单个文件。这两个方法遵循已配置文件系统的路径规则、路由和运行时隔离。对于本机模式的 agent，获取它的文件系统，并传入调用 agent 时使用的同一个 `RuntimeContext`。
+
+两个方法分别返回 `FileUploadResponse` 和 `FileDownloadResponse`。每次传输后都应检查 `isSuccess()`，失败时通过 `error()` 获取错误。流式下载成功时 `content() == null`，文件字节已写入调用方提供的 sink。
+
+```java
+import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
+import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
+import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+RuntimeContext context = RuntimeContext.builder()
+    .userId("alice").sessionId("alice-s1").build();
+AbstractFilesystem filesystem = agent.getWorkspaceManager().getFilesystem();
+Path source = Path.of("input.bin");
+
+try (InputStream content = Files.newInputStream(source)) {
+    FileUploadResponse upload =
+        filesystem.uploadFile(context, "input.bin", content, Files.size(source));
+    if (!upload.isSuccess()) {
+        throw new IOException("Upload failed: " + upload.error());
+    }
+}
+try (OutputStream sink = Files.newOutputStream(Path.of("downloaded.bin"))) {
+    FileDownloadResponse download = filesystem.downloadFile(context, "input.bin", sink);
+    if (!download.isSuccess()) {
+        throw new IOException("Download failed: " + download.error());
+    }
+}
+```
+
+两个方法都是同步阻塞调用，应在响应式事件循环线程之外执行。流由调用方管理，需要像示例一样通过 try-with-resources 关闭。下载方法不会 flush 输出流。如果需要保持流打开，应由应用在需要将字节送达目标时主动 flush。网络超时无法强制停止调用方流中的阻塞读写；这些流应能及时完成操作，或设置自身的超时。
+
+上传的 `contentLength` 必须非负，并且与输入流直到 EOF 的实际字节数完全一致。传输期间应保持源文件不变。传输失败和长度不匹配通过失败结果对象报告。上传过程中目标内容可能逐步更新，两种操作都可能留下部分内容。重试失败的下载前，应重置或替换目标。示例将失败结果转换为异常，以便停止执行。
+
+`LocalFilesystem` 以及 Docker、E2B 和 Kubernetes 沙箱，对原生文件 API 支持的路径使用有界的客户端缓冲区传输文件。使用 Kubernetes 时，应将 `fileApiBaseDir` 配置为与 runtime 的文件 API 基础目录一致。不受支持的路径和后端仍可能使用默认实现，通过已有的 `byte[]` API 缓冲整个文件。服务提供方和网关的请求大小限制仍然生效。远端 runtime 可能独立缓存数据。这两个流式方法不会改变批量 `uploadFiles` / `downloadFiles` 调用、工作区归档传输或快照的行为。
+
 ### Shell 执行（execute）
 
 | 模式 | Shell 可用？ | 执行位置 |
