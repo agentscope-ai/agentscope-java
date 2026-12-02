@@ -691,6 +691,15 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
      */
     @Override
     public Mono<Msg> runWakeup(String userId, String sessionId) {
+        return runWakeup(userId, sessionId, null);
+    }
+
+    @Override
+    public Mono<Msg> runBackgroundWakeup(String userId, String sessionId, MessageBus source) {
+        return runWakeup(userId, sessionId, source);
+    }
+
+    private Mono<Msg> runWakeup(String userId, String sessionId, MessageBus source) {
         String gateKey = resolveSessionGateKey(sessionId);
         if (gateKey == null) {
             log.debug("runWakeup: unknown sessionId={}, skipping", sessionId);
@@ -710,19 +719,23 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
         }
         RuntimeContext rtc = rtcBuilder.build();
 
-        if (messageBus == null) {
-            return withGatedTurn(gateKey, () -> ha.call(List.of(), rtc));
-        }
-
+        Supplier<Mono<Msg>> run =
+                messageBus == null
+                        ? () -> ha.call(List.of(), rtc)
+                        : () ->
+                                ha.streamEvents(List.of(), rtc)
+                                        .doOnNext(event -> publishEventToSession(sessionId, event))
+                                        .filter(e -> e instanceof AgentResultEvent)
+                                        .cast(AgentResultEvent.class)
+                                        .map(AgentResultEvent::getResult)
+                                        .last();
         return withGatedTurn(
                 gateKey,
                 () ->
-                        ha.streamEvents(List.of(), rtc)
-                                .doOnNext(event -> publishEventToSession(sessionId, event))
-                                .filter(e -> e instanceof AgentResultEvent)
-                                .cast(AgentResultEvent.class)
-                                .map(AgentResultEvent::getResult)
-                                .last());
+                        source == null
+                                ? run.get()
+                                : source.hasBackgroundWakeup(userId, sessionId)
+                                        .flatMap(pending -> pending ? run.get() : Mono.empty()));
     }
 
     private void publishEventToSession(String sessionId, AgentEvent event) {

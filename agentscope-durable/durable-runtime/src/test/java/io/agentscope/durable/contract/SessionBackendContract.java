@@ -34,6 +34,7 @@ import io.agentscope.durable.DurableMessages;
 import io.agentscope.durable.DurableProtocol;
 import io.agentscope.durable.DurableRuntime;
 import io.agentscope.durable.DurableTypes.AppliedResult;
+import io.agentscope.durable.DurableTypes.BackgroundCompletion;
 import io.agentscope.durable.DurableTypes.BlockerKind;
 import io.agentscope.durable.DurableTypes.Commit;
 import io.agentscope.durable.DurableTypes.CommitReceipt;
@@ -2835,9 +2836,35 @@ public abstract class SessionBackendContract {
         backend.cancel(started.child().thread(), started.child().turnId(), "cancel-child");
         backend.pendingThreadResults(10).forEach(backend::deliverThreadResult);
         var woken = backend.claim(owner, "child-completed", Duration.ofSeconds(10)).orElseThrow();
-        backend.release(woken, Duration.ZERO);
+        var pending = backend.frame(woken).signals();
+        assertEquals(1, pending.size());
+        assertEquals(BackgroundCompletion.SIGNAL_KEY, pending.get(0).key());
+        backend.commit(
+                woken,
+                commit(
+                        backend.frame(woken),
+                        "apply-timeout",
+                        TurnStatus.RUNNING,
+                        List.of(),
+                        List.of(shortWait.executionId()),
+                        List.of()));
+        assertEquals(pending, backend.frame(woken).signals());
         clock.set(1300);
-        assertEquals(ExecutionState.CANCELLED, replacement.query(longWait, jobId).state());
+        var completed = replacement.query(longWait, jobId);
+        assertEquals(ExecutionState.CANCELLED, completed.state());
+        backend.acceptResult(owner, longWait.executionId(), completed);
+        assertTrue(backend.pendingInputs(woken).signals().isEmpty());
+        assertEquals(pending, backend.frame(woken).signals());
+        backend.commit(
+                woken,
+                commit(
+                        backend.frame(woken),
+                        "apply-job-result",
+                        TurnStatus.RUNNING,
+                        List.of(),
+                        List.of(longWait.executionId()),
+                        List.of()));
+        assertTrue(backend.frame(woken).signals().isEmpty());
         assertEquals(timeout, replacement.query(shortWait, jobId));
         assertEquals(receipt, replacement.query(start, jobId));
     }

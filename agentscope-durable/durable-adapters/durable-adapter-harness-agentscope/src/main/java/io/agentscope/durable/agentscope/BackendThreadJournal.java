@@ -409,7 +409,9 @@ final class BackendThreadJournal implements ThreadJournal {
                                                 evidence.subjectVersion(),
                                                 check.recordedAt()))));
             }
-            if ("input/applied".equals(event.type()) && initialInputId.equals(data.get("inputId")))
+            if (initialInputId != null
+                    && "input/applied".equals(event.type())
+                    && initialInputId.equals(data.get("inputId")))
                 publicEvents.add(initialInputApplication());
             if ("run/start".equals(event.type())) {
                 runChange =

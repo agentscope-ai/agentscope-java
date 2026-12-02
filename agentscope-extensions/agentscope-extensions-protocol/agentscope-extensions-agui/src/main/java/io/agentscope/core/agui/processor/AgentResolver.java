@@ -55,10 +55,9 @@ public interface AgentResolver {
     }
 
     /**
-     * Check if a thread has existing memory/conversation history.
+     * Check if a thread has existing memory.
      *
-     * <p>This is used to determine whether to use frontend-provided history
-     * or rely on server-side memory.
+     * <p>An existence probe over the resolver's sessions.
      *
      * @param runtimeContext The runtime context identifying the thread and user
      * @return true if the thread has existing memory
