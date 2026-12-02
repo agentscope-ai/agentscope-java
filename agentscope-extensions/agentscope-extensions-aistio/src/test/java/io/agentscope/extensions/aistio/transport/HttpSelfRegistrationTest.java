@@ -17,6 +17,7 @@ package io.agentscope.extensions.aistio.transport;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -298,6 +299,131 @@ class HttpSelfRegistrationTest {
         assertTrue(
                 unmatched.isEmpty(),
                 "nothing is deregistered for an instance that never registered: " + unmatched);
+    }
+
+    @Test
+    void aRegistrationInFlightDuringCloseWithdrawsItself() throws Exception {
+        CountDownLatch arrived = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch withdrawn = new CountDownLatch(1);
+        AtomicInteger registrations = new AtomicInteger();
+        AtomicInteger deletions = new AtomicInteger();
+        AtomicReference<Throwable> startFailure = new AtomicReference<>();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        ExecutorService handlers = Executors.newCachedThreadPool();
+        server.setExecutor(handlers);
+        server.createContext(
+                "/api/v1/agent-registrations",
+                exchange -> {
+                    registrations.incrementAndGet();
+                    readJson(exchange);
+                    arrived.countDown();
+                    // Hold the response: the registration is in flight while close() runs.
+                    awaitRelease(release);
+                    respondQuietly(exchange, 201, REGISTERED);
+                });
+        server.createContext(
+                "/api/v1/dataplanes/" + DURABLE_ID,
+                exchange -> {
+                    readJson(exchange);
+                    deletions.incrementAndGet();
+                    withdrawn.countDown();
+                    respond(exchange, 204, "");
+                });
+        server.start();
+
+        HttpSelfRegistration registration = registration(server);
+        Thread starting =
+                new Thread(
+                        () -> {
+                            try {
+                                registration.start();
+                            } catch (Throwable t) {
+                                startFailure.set(t);
+                            }
+                        },
+                        "starting");
+        starting.start();
+        try {
+            assertTrue(arrived.await(10, TimeUnit.SECONDS), "the registration must be in flight");
+            registration.close();
+            // close() did not wait for the held response, and did not touch what it
+            // could not see published yet.
+            assertEquals(0, deletions.get(), "nothing is deleted before anything is published");
+        } finally {
+            release.countDown();
+            registration.close();
+            starting.join(TimeUnit.SECONDS.toMillis(10));
+            server.stop(0);
+            handlers.shutdownNow();
+        }
+        assertTrue(
+                withdrawn.await(2, TimeUnit.SECONDS),
+                "the registration that completed after close() must withdraw itself");
+        assertEquals(
+                1, deletions.get(), "the withdrawn registration is the only delete that is sent");
+        assertEquals(1, registrations.get(), "the withdrawn registration is never retried");
+        assertNull(startFailure.get(), "start() must survive the close() that raced it");
+        assertNull(registration.identity(), "an abandoned registration publishes no identity");
+    }
+
+    @Test
+    void aFailedWithdrawDoesNotDisturbTheShutdown() throws Exception {
+        CountDownLatch arrived = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch withdrawn = new CountDownLatch(1);
+        AtomicInteger registrations = new AtomicInteger();
+        AtomicReference<Throwable> startFailure = new AtomicReference<>();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        ExecutorService handlers = Executors.newCachedThreadPool();
+        server.setExecutor(handlers);
+        server.createContext(
+                "/api/v1/agent-registrations",
+                exchange -> {
+                    registrations.incrementAndGet();
+                    readJson(exchange);
+                    arrived.countDown();
+                    awaitRelease(release);
+                    respondQuietly(exchange, 201, REGISTERED);
+                });
+        server.createContext(
+                "/api/v1/dataplanes/" + DURABLE_ID,
+                exchange -> {
+                    readJson(exchange);
+                    withdrawn.countDown();
+                    // No response: the withdraw fails, and close() must not care.
+                    exchange.close();
+                });
+        server.start();
+
+        HttpSelfRegistration registration = registration(server);
+        Thread starting =
+                new Thread(
+                        () -> {
+                            try {
+                                registration.start();
+                            } catch (Throwable t) {
+                                startFailure.set(t);
+                            }
+                        },
+                        "starting");
+        starting.start();
+        try {
+            assertTrue(arrived.await(10, TimeUnit.SECONDS));
+            registration.close();
+        } finally {
+            release.countDown();
+            registration.close();
+            starting.join(TimeUnit.SECONDS.toMillis(10));
+            server.stop(0);
+            handlers.shutdownNow();
+        }
+        assertTrue(
+                withdrawn.await(2, TimeUnit.SECONDS),
+                "the withdraw attempt was made despite failing");
+        assertEquals(1, registrations.get());
+        assertNull(startFailure.get(), "start() must survive the close() that raced it");
+        assertNull(registration.identity(), "an abandoned registration publishes no identity");
     }
 
     /** Answers every request that matches no other context with 404, and records its path. */

@@ -26,6 +26,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -67,6 +68,15 @@ public final class HttpSelfRegistration implements AutoCloseable {
 
     private final AtomicBoolean registered = new AtomicBoolean(false);
     private final AtomicBoolean closed = new AtomicBoolean(false);
+
+    /**
+     * Orders {@link #tryRegister()}'s publish step against {@link #close()} setting the closed
+     * flag, so that a registration completing around a close either publishes first (and is
+     * deregistered by it) or sees the flag and withdraws itself. The lock is never held during
+     * I/O; it guards a handful of field writes.
+     */
+    private final ReentrantLock lifecycle = new ReentrantLock();
+
     private final AtomicReference<String> registeredInstanceId = new AtomicReference<>();
     private final AtomicLong generation = new AtomicLong();
     private final AtomicReference<RegisteredIdentity> identity = new AtomicReference<>();
@@ -111,15 +121,21 @@ public final class HttpSelfRegistration implements AutoCloseable {
             return;
         }
         closed.set(false);
-        scheduler =
+        ScheduledExecutorService created =
                 Executors.newSingleThreadScheduledExecutor(
                         r -> {
                             Thread t = new Thread(r, "aistio-http-register");
                             t.setDaemon(true);
                             return t;
                         });
+        scheduler = created;
         tryRegister();
-        scheduler.scheduleWithFixedDelay(
+        if (closed.get()) {
+            // close() ran while the registration was in flight; a late success has withdrawn
+            // itself, so there is nothing left to heartbeat.
+            return;
+        }
+        created.scheduleWithFixedDelay(
                 this::heartbeatSafe,
                 heartbeatIntervalMs,
                 heartbeatIntervalMs,
@@ -142,10 +158,19 @@ public final class HttpSelfRegistration implements AutoCloseable {
      * clears that flag before it registers again, and the instance would stay registered (#3132).
      * The id is null until a registration succeeded and after a close, so there is nothing to
      * check beyond that; an instance that never registered is not deregistered.
+     *
+     * <p>A registration still in flight is coordinated through {@link #lifecycle}: it either
+     * published before the flag is set, in which case it is deregistered below, or it sees the
+     * flag when it completes and withdraws what the control plane just created.
      */
     @Override
     public void close() {
-        closed.set(true);
+        lifecycle.lock();
+        try {
+            closed.set(true);
+        } finally {
+            lifecycle.unlock();
+        }
         if (scheduler != null) {
             scheduler.shutdownNow();
             scheduler = null;
@@ -241,28 +266,43 @@ public final class HttpSelfRegistration implements AutoCloseable {
                     throw new IllegalStateException(
                             "registration response is missing stable identity or credential");
                 }
-                registeredInstanceId.set(durableId);
-                generation.set(currentGeneration);
-                RegisteredIdentity registeredIdentity =
-                        new RegisteredIdentity(
-                                agentId,
-                                agentKey,
-                                bindingId,
-                                durableId,
-                                instanceKey,
-                                currentGeneration,
-                                issuedCredential);
-                identity.set(registeredIdentity);
-                identityListener.accept(registeredIdentity);
-                registered.set(true);
-                LOG.info(
-                        () ->
-                                "aistio: registered "
-                                        + instanceKey
-                                        + " at "
-                                        + baseUrl
-                                        + " with "
-                                        + controlPlaneHttp);
+                boolean publish;
+                lifecycle.lock();
+                try {
+                    // Re-checked under the lock close() uses to set the flag: a registration
+                    // still in flight when close() ran must not publish into a closed instance.
+                    publish = !closed.get();
+                    if (publish) {
+                        registeredInstanceId.set(durableId);
+                        generation.set(currentGeneration);
+                        RegisteredIdentity registeredIdentity =
+                                new RegisteredIdentity(
+                                        agentId,
+                                        agentKey,
+                                        bindingId,
+                                        durableId,
+                                        instanceKey,
+                                        currentGeneration,
+                                        issuedCredential);
+                        identity.set(registeredIdentity);
+                        identityListener.accept(registeredIdentity);
+                        registered.set(true);
+                    }
+                } finally {
+                    lifecycle.unlock();
+                }
+                if (publish) {
+                    LOG.info(
+                            () ->
+                                    "aistio: registered "
+                                            + instanceKey
+                                            + " at "
+                                            + baseUrl
+                                            + " with "
+                                            + controlPlaneHttp);
+                } else {
+                    withdraw(durableId, currentGeneration);
+                }
             } else {
                 registered.set(false);
                 LOG.warning("aistio: register returned HTTP " + code);
@@ -270,6 +310,22 @@ public final class HttpSelfRegistration implements AutoCloseable {
         } catch (Exception e) {
             registered.set(false);
             LOG.log(Level.WARNING, "aistio: register failed (will retry): " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Deletes a registration the control plane created while close() was already running. Nothing
+     * was published for it, so from the outside the instance never belonged to this process.
+     */
+    private void withdraw(String durableId, long generationToDelete) {
+        try {
+            request(
+                    "DELETE",
+                    "/api/v1/dataplanes/" + durableId,
+                    Map.of("generation", generationToDelete));
+            LOG.info(() -> "aistio: withdrew late registration " + instanceKey);
+        } catch (Exception e) {
+            LOG.log(Level.FINE, "aistio: withdraw of the late registration failed", e);
         }
     }
 
