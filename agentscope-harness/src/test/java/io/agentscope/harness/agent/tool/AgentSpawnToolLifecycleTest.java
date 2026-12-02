@@ -676,6 +676,10 @@ class AgentSpawnToolLifecycleTest {
             assertTrue(
                     childCancelled.await(10, TimeUnit.SECONDS),
                     "cancelling the background task must stop the running child");
+            // The worker records the cancellation after the child stops. Wait for it, so the
+            // temporary workspace is not deleted while the record is still being written.
+            executor.shutdown();
+            assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
         } finally {
             executor.shutdownNow();
         }
