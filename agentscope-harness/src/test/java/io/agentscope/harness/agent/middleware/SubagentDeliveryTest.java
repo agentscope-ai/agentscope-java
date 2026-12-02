@@ -412,7 +412,7 @@ class SubagentDeliveryTest {
             SubagentsMiddleware.wireMessageBus(repo, bus, "parent");
             repo.callback.onCompleted(RuntimeContext.empty(), "t1", "worker", "session", "result");
 
-            var entries = bus.inboxDrain("session", 10).block();
+            var entries = bus.backgroundCompletions(null, "session", 10).block();
             assertNotNull(entries);
             assertEquals(1, entries.size());
             assertTrue(entries.get(0).payload().get("hint").toString().contains("result"));

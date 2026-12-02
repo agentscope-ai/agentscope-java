@@ -391,3 +391,9 @@ to an admitted `await_job` execution and its frozen arguments.
 The storage clock fixes the deadline on the first registration. Parent-side delivery records the wait
 outcome and the originating Thread's scheduling work together.
 Timeout ends the wait. The child Turn owns the lifecycle of an admitted Job.
+
+The detached target freezes `wakeOnCompletion` at admission. The parent Thread retains
+the Job ID, child reference, terminal status, and a bounded preview until a reasoning
+checkpoint consumes the notice or applies the matching terminal `await_job` result.
+An idle, open Thread can admit an automatic Turn when wakeup is enabled. Its
+`turn.queued` event has `data.source = "background"`, and its `inputMessageId` is null.

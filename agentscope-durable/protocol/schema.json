@@ -167,7 +167,7 @@
           "maximum": 9007199254740991
         },
         "inputRevision": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
-        "inputMessageId": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "inputMessageId": { "type": ["string", "null"], "minLength": 1, "maxLength": 256 },
         "cancellationRequested": {
           "type": "boolean"
         },
@@ -1124,6 +1124,7 @@
               "additionalProperties": false,
               "required": [],
               "properties": {
+                "source": { "const": "background" },
                 "requestId": {
                   "type": "string",
                   "minLength": 1,
@@ -2289,6 +2290,7 @@
               "additionalProperties": false,
               "required": [],
               "properties": {
+                "source": { "const": "background" },
                 "requestId": {
                   "type": "string",
                   "minLength": 1,
@@ -13178,7 +13180,8 @@
       "required": [
         "child",
         "input",
-        "detached"
+        "detached",
+        "wakeOnCompletion"
       ],
       "properties": {
         "child": {
@@ -13186,6 +13189,9 @@
         },
         "input": {},
         "detached": {
+          "type": "boolean"
+        },
+        "wakeOnCompletion": {
           "type": "boolean"
         }
       }

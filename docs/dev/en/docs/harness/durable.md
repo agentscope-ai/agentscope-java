@@ -1428,3 +1428,19 @@ original wait deadline. Child completion commits the fact that makes the awaitin
 The waiting tool's progress includes the Job ID and deadline in epoch milliseconds.
 After admission, cancelling the caller or its wait leaves the Job running. To stop the Job,
 cancel its child Turn using the reference returned in the receipt.
+
+Declare optional boolean `wake_on_completion` in the `start_job` tool schema to let the caller
+choose whether to wake the parent. Omission uses the target resolver's value, which defaults to
+`false` when the resolver does not specify it. Pass `true` as the third constructor argument to
+`DelegatedJobExecutor` to let the host admit automatic parent Turns.
+
+The parent Thread receives an automated notice with the Job ID, child Thread and Turn, terminal
+status, and a bounded preview. Read the full output with `get_job`. If an `await_job` call applies
+that terminal outcome, the same commit acknowledges the notice. An expired wait leaves the notice
+available. Other waits and approvals keep their original conditions.
+
+With wakeup enabled, the parent processes the notice on its next reasoning step or starts a
+background Turn when its queue becomes empty. A queued user Turn has priority. Cancelling that
+user Turn preserves the wakeup. A background Turn has no user input and its `turn.queued` event
+reports `data.source = "background"`. Cancelling the background Turn leaves any unconsumed results
+available at the next user Turn.
