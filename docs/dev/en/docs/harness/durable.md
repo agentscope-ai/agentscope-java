@@ -1381,7 +1381,7 @@ aggregator. Durable's `durable-standalone` profile also includes them for standa
 builds and checks. Each scenario has its own launcher at
 `agentscope-examples/durable/{integrated|brain-hands}/{scenario}/run.sh`.
 Integrated scenarios are quickstart, http-server and tool-in-sandbox; brain-hands scenarios are
-echo-tool and tool-in-sandbox. Run from the repository root:
+echo-tool, sse-echo-tool and tool-in-sandbox. Run from the repository root:
 
 ```sh
 bash agentscope-examples/durable/integrated/quickstart/run.sh
@@ -1391,11 +1391,18 @@ bash agentscope-examples/durable/brain-hands/echo-tool/run.sh --compile-only
 bash agentscope-examples/durable/brain-hands/tool-in-sandbox/run.sh --compile-only
 ```
 
+For a brokerless two-process run, launch Brain in one terminal. When it prints its listening address, launch Hands in a second terminal. The offline model and SQLite stores run locally.
+
+```sh
+bash agentscope-examples/durable/brain-hands/sse-echo-tool/run.sh brain http://127.0.0.1:8088/hands/
+bash agentscope-examples/durable/brain-hands/sse-echo-tool/run.sh hands http://127.0.0.1:8088/hands/
+```
+
 The integrated tool-in-sandbox launcher runs sequential `start` and `resume` JVMs, each
 colocating Brain and Hands. Each brain-hands module packages `${artifact}-brain.jar` and
 `${artifact}-hands.jar` with separate Java main classes and runners, without a Java role
 argument or enum. Its launcher accepts `<brain|hands> <endpoint> [data-directory]` to
-select the JAR; `worker` is not an alias. Start Hands first, then Brain in another terminal.
+select the JAR; `worker` is not an alias. For RocketMQ, start Hands first, then Brain in another terminal.
 
 Java 17+ and Maven are required. Use `make -C agentscope-durable check` for normal checks
 and `make -C agentscope-durable independent` for isolated dependency checking, which also

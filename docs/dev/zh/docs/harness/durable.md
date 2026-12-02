@@ -1173,7 +1173,7 @@ RocketMqWorker 还会等待已受理的 MQ 回调和待发布事件。宿主应�
 Java 示例位于 `agentscope-examples/durable`，归属 Examples Maven 聚合模块。
 Durable 的 `durable-standalone` profile 也显式纳入这些示例，用于独立构建和检查。
 每个场景的启动器位于 `agentscope-examples/durable/{integrated|brain-hands}/{scenario}/run.sh`。
-integrated 包含 quickstart、http-server 和 tool-in-sandbox；brain-hands 包含 echo-tool 与 tool-in-sandbox。
+integrated 包含 quickstart、http-server 和 tool-in-sandbox；brain-hands 包含 echo-tool、sse-echo-tool 和 tool-in-sandbox。
 从仓库根目录运行：
 
 ```sh
@@ -1184,10 +1184,17 @@ bash agentscope-examples/durable/brain-hands/echo-tool/run.sh --compile-only
 bash agentscope-examples/durable/brain-hands/tool-in-sandbox/run.sh --compile-only
 ```
 
+运行无 MQ 双进程示例时，在终端一启动 Brain。看到监听地址后，在终端二启动 Hands。示例使用离线模型和两个独立的 SQLite 存储。
+
+```sh
+bash agentscope-examples/durable/brain-hands/sse-echo-tool/run.sh brain http://127.0.0.1:8088/hands/
+bash agentscope-examples/durable/brain-hands/sse-echo-tool/run.sh hands http://127.0.0.1:8088/hands/
+```
+
 一体式 tool-in-sandbox 启动器依次运行 `start`、`resume` 两个 JVM，每个 JVM 内同时装配 Brain 和 Hands。
 每个 brain-hands 模块打包 `${artifact}-brain.jar` 与 `${artifact}-hands.jar`，分别使用独立 Java main 和 runner，
 Java 入口不接受 role 参数，也不使用角色枚举。启动器接受 `<brain|hands> <endpoint> [data-directory]` 来选择 JAR，
-不支持 `worker` 别名；先启动 Hands，再在另一终端启动 Brain。
+不支持 `worker` 别名；RocketMQ 场景先启动 Hands，再在另一终端启动 Brain。
 
 需要 Java 17+ 与 Maven。正常检查使用 `make -C agentscope-durable check`；隔离依赖检查使用
 `make -C agentscope-durable independent`，另需 Python 3。真实队列执行需要 RocketMQ 5 服务及
