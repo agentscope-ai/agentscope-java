@@ -218,16 +218,6 @@ public class E2bSandbox extends AbstractBaseSandbox implements SandboxFileTransf
     }
 
     @Override
-    protected boolean probeWorkspaceRootForPreservedResume() {
-        if (e2bState.isWorkspaceOnVolume()) {
-            // Files live on a persistent volume — the directory is durable across sandbox
-            // recreations, so treat it as preserved without probing.
-            return true;
-        }
-        return super.probeWorkspaceRootForPreservedResume();
-    }
-
-    @Override
     protected InputStream doPersistWorkspace() throws Exception {
         if (e2bState.getPersistenceMode() == E2bPersistenceMode.NATIVE_SNAPSHOT) {
             // Native snapshots preserve the software environment (installed deps, system state);
