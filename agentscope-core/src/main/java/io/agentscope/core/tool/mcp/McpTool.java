@@ -168,12 +168,12 @@ public class McpTool extends ToolBase {
                         .name(Objects.requireNonNull(name, "name cannot be null"))
                         .description(description != null ? description : "")
                         .title(sanitizeDisplayTitle(title))
-                        .inputSchema(parameters != null ? parameters : new HashMap<>())
+                        .inputSchema(parameters != null ? parameters : new LinkedHashMap<>())
                         .readOnly(readOnly)
                         .concurrencySafe(false)
                         .mcp(Objects.requireNonNull(mcpName, "mcpName cannot be null")));
         this.remoteToolName = Objects.requireNonNull(remoteToolName);
-        this.outputSchema = outputSchema != null ? new HashMap<>(outputSchema) : null;
+        this.outputSchema = outputSchema != null ? new LinkedHashMap<>(outputSchema) : null;
         this.clientWrapper = Objects.requireNonNull(clientWrapper, "clientWrapper cannot be null");
         this.presetArguments = presetArguments != null ? new HashMap<>(presetArguments) : null;
     }
@@ -247,7 +247,7 @@ public class McpTool extends ToolBase {
 
     @Override
     public Map<String, Object> getOutputSchema() {
-        return outputSchema != null ? new HashMap<>(outputSchema) : null;
+        return outputSchema != null ? new LinkedHashMap<>(outputSchema) : null;
     }
 
     @Override
@@ -575,7 +575,7 @@ public class McpTool extends ToolBase {
      */
     public static Map<String, Object> convertMcpSchemaToParameters(
             Map<String, Object> inputSchema, Set<String> excludeParams) {
-        Map<String, Object> parameters = new HashMap<>();
+        Map<String, Object> parameters = new LinkedHashMap<>();
 
         if (inputSchema == null || inputSchema.isEmpty()) {
             parameters.put("type", "object");
@@ -593,8 +593,8 @@ public class McpTool extends ToolBase {
         @SuppressWarnings("unchecked")
         Map<String, Object> properties =
                 propertiesNode instanceof Map
-                        ? new HashMap<>((Map<String, Object>) propertiesNode)
-                        : new HashMap<>();
+                        ? new LinkedHashMap<>((Map<String, Object>) propertiesNode)
+                        : new LinkedHashMap<>();
 
         List<String> required = new ArrayList<>();
         if (requiredNode instanceof List<?> list) {
