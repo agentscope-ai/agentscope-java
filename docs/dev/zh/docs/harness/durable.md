@@ -9,6 +9,8 @@ Durable 为已有 Agent 增加持久任务受理与恢复。Agent 保留自己�
 
 当前接口处于源码开发阶段，尚未发布制品。使用以下坐标前，请构建同一版本的源码。
 
+从单 JVM 示例到多副本服务的组件和通信方式见[部署架构](/dev/zh/docs/harness/durable-deployment)。
+
 ## 选择任务边界
 
 当任务需要跨越 HTTP 请求、观察连接或执行进程的生命周期时，使用 Durable。
@@ -492,7 +494,35 @@ Durable 执行、历史和最终结果仍保持正确。
 限制在受信任的应用角色。缓冲区满或单条消息超过 64 KiB 时丢弃预览。关闭时先停止 Runtime
 和传输，再关闭应用持有的连接。
 
-## Hands Worker 与 RocketMQ 执行
+### 通过 PostgreSQL 推送已提交事件
+
+无事件 Broker 的部署可以为 API 和 Brain 的 PostgreSQL backend 启用推送。同一部署
+的所有写入和读取副本使用同一个 32 字节密钥，对通知载荷进行认证和加密。同数据库
+里的不同部署也使用各自的密钥。
+
+```java
+var backend = PostgresBackend.builder()
+        .dataSource(records)
+        .sessionEventPush(listenerDataSource, deploymentKey)
+        .build();
+```
+
+每个 API 实例使用一条直连或 Session 池化的 PostgreSQL 监听连接，继续使用现有
+`SessionEventHandler` 或 Claude 事件 handler。处理器先订阅，再读初始游标，之后
+在内存中按 Session 扇出已提交事件。Session 提交索引固定不同 Thread 写入的顺序，
+按 Thread 过滤的连接继续使用原 Thread 游标。事件和提交水位在同一事务保存，
+PostgreSQL 在提交后发送通知。
+
+推送正常时，SSE 连接直接收到完整事件，无需查询事件历史。初始化历史、重连或出现
+缺口才按持久游标补齐。每次提交都会单独发出水位，最后一条事件帧丢失时可立即触发
+补齐。PostgreSQL 监听连接重连后会修复活跃 Session 的尾部。256 KiB 以内的消息拆成
+有界的加密通知，更大的消息通过水位触发补读。专用监听连接还会检查数据库连接存活。
+
+此模式适用于启用推送后创建的 Session。既有 Session 继续使用原轮询流。创建推送
+Session 前应将所有写入副本接入相同配置。实时 delta 继续使用已配置的 `LiveEvents`
+传输，仅用于预览。
+
+## Hands Worker 与分布式执行
 
 Hands 请求的 `call.origin` 保留最初产生工具调用的 Run/Step，重投、换实例和结果回传不会改变它。
 `ToolExecution.appliedAt` 与公共工具视图的 `data.appliedAt` 则记录结果进入 Agent 状态的位置，
@@ -524,6 +554,35 @@ var worker = WorkerRuntime.builder()
 | 同 JVM Worker | 注册 `worker.localExecutor()`，WorkerRuntime 的执行账本可使用 SQLite |
 | HTTP Sidecar / 独立服务 | HttpExecutor → ExecutorHandler → `worker.localExecutor()` → WorkerRuntime |
 | 独立 MQ Worker | RocketMqRemoteExecutor → 命令队列 → RocketMqWorker → 执行更新队列 |
+| Worker 主动连接 HTTP | SseHandsExecutor → 持久命令 → SseHandsWorker → HTTP 结果 |
+
+### Worker 主动连接的无 Broker SSE
+
+HTTP 扩展提供 `SseHandsExecutor` 和 `SseHandsWorker`。Worker 建立一条出站命令流，
+可以并发执行多个 Session 的工具。Brain 与 Hands 池各自持久化账本，同一侧的多个副本
+共享该侧 PostgreSQL 记录。Brain 直接使用数据库发现 Turn，装配时省略
+`RocketMqTurnScheduler`。
+
+将 `new SseHandsExecutor()` 注册为 Brain 的 `hands` Executor。在 Brain 或共享其
+SessionBackend 的服务中，将 `remote.handler(authorizer)` 挂载到 `/internal/hands/`
+等私有路径。启动 Brain Runtime 派发已持久化的工作。HTTP 服务须给长连接和普通 POST
+预留并发容量。配置 TLS，关闭代理响应缓冲，并给每个请求校验 Worker 池身份。
+授权回调收到空 Session 时先检查池身份。受理回执和结果还会带目标 Session 调用该回调。
+
+在 Hands 侧用 `SseHandsWorker.builder(baseUri, "hands", handsRecords, resolver)` 构建并
+调用 `start()`。在 `baseUri` 末尾保留斜杠。通过 `transport(client, headers)` 传递凭据，
+通过 `authorize` 验证每条命令，再受理到本地账本。`parallelism(start, recovery)`
+分别限制工具启动和恢复并发。Worker 对每项执行调用 resolver，沙箱工具按 Session 解析
+绑定，使每个 Session 有独立的沙箱和工作区。
+
+Worker 在该路径下打开 `GET commands/stream`，持久受理后用 `POST receipts` 确认，
+执行事件通过 `POST events` 回传。断线后，未获回执的命令可在投递租约到期后重投，
+Hands 根据原执行 ID 去重。Hands 从持久账本补发事件，直到 Brain 确认。该私有流与
+用户 Session 事件流独立。单条内联命令或执行事件的上限为 16 MiB。批次编码后超限时，
+Brain 会将其拆成多条投递，单个工具命令必须能放进一条投递。事件回传失败后，Hands
+会在账本中保留事件并安排重试，其他 Session 可以继续回传。
+
+### RocketMQ 执行
 
 Brain 将同一轮模型行动中获准派发、发往同一 Hands 路由的工具放在一条
 RocketMQ 消息里。Hands 按各自的 `executionId` 登记全部子调用后才确认消息。
@@ -1092,6 +1151,12 @@ destroy 必须幂等并确认资源已不存在。
 **所有共享绑定的 Session 和执行均已收尾**，再持有租约进行幂等删除和重试。
 默认屏障拒绝删除；等待收尾期间仍可查询与取消原操作。`close()` 仅停止维护并清空连接缓存，
 不会销毁资源。保活待办持久化，因此缓存淘汰或宿主替换不会遗弃已有环境。
+
+需要提前准备 Sandbox 时，可在 Session 准入阶段调用 `requestPreparation(binding)`，
+也可通过宿主准入 Outbox 补提交。准备请求可在重启后恢复。`start()` 会处理该队列，
+宿主管理的 Dispatcher 也可直接调用 `tickPreparation()`。准备期间，使用该绑定的执行
+进入 Worker 的重试路径。Worker 在沙箱就绪后才记录工具的首次派发。创建结果未获确认时，
+保留原身份供后续核实。
 
 LocalSandboxClient 是显式选择的开发适配，需要 POSIX shell 和 Python 3，命令具有宿主权限。
 内联 FileEntry/DirEntry 和环境变量只初始化一次，副本进程必须共享原文件系统。

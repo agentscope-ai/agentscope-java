@@ -18,6 +18,10 @@ package io.agentscope.extensions.durable.jdbc;
 import com.fasterxml.jackson.databind.JsonNode;
 import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
+import io.agentscope.durable.DurableTypes.PublicEvent;
+import io.agentscope.durable.DurableTypes.SessionKey;
+import io.agentscope.durable.SessionCommittedLog;
+import io.agentscope.durable.SessionEventPush;
 import io.agentscope.durable.store.RecordStore;
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
@@ -36,6 +40,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
+import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
@@ -107,6 +112,7 @@ public final class JdbcRecordStore implements RecordStore {
 
     private final Connections connections;
     private final Dialect dialect;
+    private final PostgresSessionEventPush eventPush;
     private final AtomicBoolean closed = new AtomicBoolean();
     private final Object drainLock = new Object();
     private int inFlight;
@@ -125,8 +131,17 @@ public final class JdbcRecordStore implements RecordStore {
 
     /** Connections are borrowed and returned after each operation; the factory/pool is not closed. */
     public JdbcRecordStore(Connections connections, Dialect dialect, boolean initializeSchema) {
+        this(connections, dialect, initializeSchema, null);
+    }
+
+    JdbcRecordStore(
+            Connections connections,
+            Dialect dialect,
+            boolean initializeSchema,
+            PostgresSessionEventPush eventPush) {
         this.connections = Objects.requireNonNull(connections);
         this.dialect = Objects.requireNonNull(dialect);
+        this.eventPush = eventPush;
         try (Connection c = connect();
                 var statement = c.createStatement()) {
             if (initializeSchema) {
@@ -276,6 +291,7 @@ public final class JdbcRecordStore implements RecordStore {
     @Override
     public void close() {
         closed.set(true);
+        if (eventPush != null) eventPush.close();
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DRAIN_TIMEOUT_MILLIS);
         synchronized (drainLock) {
             while (inFlight > 0) {
@@ -303,6 +319,11 @@ public final class JdbcRecordStore implements RecordStore {
                 }
             }
         }
+    }
+
+    @Override
+    public SessionEventPush sessionEventPush() {
+        return eventPush;
     }
 
     @Override
@@ -415,7 +436,10 @@ public final class JdbcRecordStore implements RecordStore {
             try {
                 var transaction = new Scopes(connection, writable, timing);
                 T result = action.apply(transaction.open(key));
-                if (writable) for (var parts : transaction.opened.values()) parts.flush();
+                if (writable) {
+                    transaction.flushSessionEvents();
+                    for (var parts : transaction.opened.values()) parts.flush();
+                }
                 if (timing == null) connection.commit();
                 else {
                     long started = System.nanoTime();
@@ -443,6 +467,16 @@ public final class JdbcRecordStore implements RecordStore {
                 else timing.outcome = "borrow_failed";
                 timing.finish();
             }
+        }
+    }
+
+    private static final class SessionChanges {
+        final SessionKey session;
+        final List<SessionCommittedLog.Entry> events = new ArrayList<>();
+        final List<SessionCommittedLog.Prune> prunes = new ArrayList<>();
+
+        SessionChanges(SessionKey session) {
+            this.session = session;
         }
     }
 
@@ -475,6 +509,24 @@ public final class JdbcRecordStore implements RecordStore {
                 else statement.executeUpdate();
             } finally {
                 if (timing != null) timing.sql(label, started);
+            }
+        }
+
+        private final Map<String, SessionChanges> eventChanges = new TreeMap<>();
+
+        private SessionChanges sessionChanges(SessionKey session) {
+            return eventChanges.computeIfAbsent(
+                    SessionCommittedLog.key(session), key -> new SessionChanges(session));
+        }
+
+        private void flushSessionEvents() throws SQLException {
+            for (var entry : eventChanges.entrySet()) {
+                // All domain scopes are already enlisted. Order the feed locks by storage key.
+                var feed = open(entry.getKey());
+                var changes = entry.getValue();
+                var events = SessionCommittedLog.append(feed, changes.events);
+                SessionCommittedLog.prune(feed, changes.prunes);
+                eventPush.publish(connection, changes.session, events);
             }
         }
 
@@ -564,6 +616,26 @@ public final class JdbcRecordStore implements RecordStore {
             this.now = now;
             this.rootPayload = rootPayload;
             this.originalRoot = rootPayload;
+        }
+
+        @Override
+        public void appendSessionEvent(String stream, PublicEvent event) {
+            if (eventPush != null) {
+                requireWritable();
+                scopes.sessionChanges(event.session())
+                        .events
+                        .add(new SessionCommittedLog.Entry(stream, event));
+            }
+        }
+
+        @Override
+        public void pruneSessionEvents(SessionKey session, String stream, long through) {
+            if (eventPush != null) {
+                requireWritable();
+                scopes.sessionChanges(session)
+                        .prunes
+                        .add(new SessionCommittedLog.Prune(stream, through));
+            }
         }
 
         @Override

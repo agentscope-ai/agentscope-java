@@ -11,6 +11,8 @@ A host can restart and continue the original Turn from a compatible native check
 This is a development API in the source tree. Artifacts have not been published;
 build the matching checkout before using the coordinates below.
 
+For the local quickstart and production service topologies, see [Durable deployment architecture](/dev/en/docs/harness/durable-deployment).
+
 ## Choose the right task boundary
 
 Use Durable when a task must continue after its HTTP request, observer or execution
@@ -567,7 +569,41 @@ drops previews when its buffers fill or a payload exceeds 64 KiB. Close the Runt
 transport before closing the application-owned connections.
 
 
-## Hands Workers and RocketMQ execution
+### Push committed events over PostgreSQL
+
+For deployments without an event broker, enable a PostgreSQL push feed on the backends
+used by the API and Brain. Use the same 32-byte deployment key on every writer and reader
+for these Sessions. The key authenticates and encrypts notification payloads. Use a
+separate key per database deployment, including deployments sharing one database.
+
+```java
+var backend = PostgresBackend.builder()
+        .dataSource(records)
+        .sessionEventPush(listenerDataSource, deploymentKey)
+        .build();
+```
+
+Give each API instance a direct or session-pooled PostgreSQL listener connection. Keep
+the existing `SessionEventHandler` or Claude event handler. The handler subscribes before
+reading the initial cursor and fans out committed events by Session in memory. The
+committed Session index fixes the order of writes from different Threads. A Thread
+filter keeps its original Thread cursor. Writes persist the events and their commit
+watermark together, and PostgreSQL sends the notifications after commit.
+
+While the feed is healthy, SSE connections receive committed payloads without querying
+event history. Initial history, a reconnect, or a gap uses the persisted cursor for
+repair. Every commit sends a separate watermark. If the last event frame is missing,
+that watermark triggers repair without waiting for the next event. Reconnecting the
+PostgreSQL listener repairs the tail for active Sessions. Frames through 256 KiB are
+split into bounded encrypted notifications. Larger frames use the same watermark-driven
+repair. The dedicated listener also checks database connection liveness.
+
+This mode applies to Sessions created with push enabled. Existing Sessions keep their
+original polling stream. Configure all writer replicas before creating push Sessions.
+Live deltas continue through the configured `LiveEvents` transport. They are previews
+and do not advance the committed cursor.
+
+## Hands Workers and distributed execution
 
 Hands requests retain the original tool-generating Run/Step in `call.origin` across redelivery,
 host replacement and result delivery. `ToolExecution.appliedAt` and the public tool view's
@@ -601,6 +637,42 @@ Use `executionStore(customStore)` only for a custom Hands ledger. Brain continue
 | Embedded Worker | Register `worker.localExecutor()`; SQLite can hold WorkerRuntime's ledger |
 | HTTP sidecar / service | HttpExecutor → ExecutorHandler → `worker.localExecutor()` → WorkerRuntime |
 | MQ Worker service | RocketMqRemoteExecutor → command queue → RocketMqWorker → execution updates |
+| Worker-initiated HTTP | SseHandsExecutor → persistent commands → SseHandsWorker → HTTP results |
+
+### Worker-initiated SSE without a broker
+
+The HTTP extension provides `SseHandsExecutor` and `SseHandsWorker`. A Worker opens one
+outbound command stream and can execute tools for several Sessions concurrently. The Brain
+and the Hands pool each keep their own durable ledger. Replicas on either side share that
+side's PostgreSQL records. Start the Brain without `RocketMqTurnScheduler` to use database
+Turn discovery.
+
+Register `new SseHandsExecutor()` as the Brain's `hands` Executor, then mount
+`remote.handler(authorizer)` on a private prefix such as `/internal/hands/` on the Brain
+or a server that shares its SessionBackend. Start the Brain Runtime to dispatch persisted
+work. Use a server executor with capacity for streaming connections and ordinary POST
+requests. Configure TLS, turn off proxy response buffering, and authorize the Worker pool
+on every request. The authorizer receives a null Session to check the pool identity first.
+For receipts and results, the handler also calls it with the target Session.
+
+On the Hands host, build `SseHandsWorker.builder(baseUri, "hands", handsRecords, resolver)`
+and call `start()`. Include the trailing slash in `baseUri`. Use `transport(client, headers)`
+to send credentials and `authorize` to verify each command before admission. Set
+`parallelism(start, recovery)` to bound tool starts and recovery independently. The Worker
+runs the resolver for each execution. Resolve sandbox tools by their Session binding so
+each Session retains its own sandbox and workspace.
+
+Under the prefix, the Worker opens `GET commands/stream` and sends `POST receipts` after
+durable admission. Execution events use `POST events`. If a connection drops, commands
+without receipts become eligible when their delivery leases expire. The original
+execution IDs let Hands deduplicate redelivery. Hands retries events from its ledger until
+Brain confirms them. This private stream is separate from the public Session event stream.
+The HTTP transport supports inline commands and events up to 16 MiB each. Brain splits
+a batch across deliveries when the encoded commands would exceed that limit. A single
+command must fit in one delivery. If an event POST fails, Hands keeps the event in its
+ledger and schedules a retry while other Sessions continue publishing.
+
+### RocketMQ execution
 
 Brain sends one RocketMQ dispatch message for all approved tools from the same
 model action going to the same Hands route. Hands records each tool under its
@@ -1279,6 +1351,14 @@ barrier covering **all executions and sessions sharing the binding**, then retri
 destruction under a lease. The default barrier refuses deletion. Query/cancel remain available
 while executions settle. `close()` stops maintenance and drops cached handles without destroying
 resources. Persistent keepalive discovery survives cache eviction and host replacement.
+
+For an environment that needs early Sandbox preparation, call
+`requestPreparation(binding)` during Session admission or replay the request from the
+host's admission outbox. The request persists across restart. `start()` processes the
+queue, and a host-managed dispatcher can instead call `tickPreparation()`. An execution
+using this binding waits in the Worker retry path while preparation is pending. The Worker
+records its first tool dispatch only after the sandbox is ready. An
+unconfirmed creation retains its original identity for reconciliation.
 
 LocalSandboxClient is an explicit development option requiring POSIX shell and Python 3.
 Commands run with host permissions. Inline FileEntry/DirEntry and environment variables are

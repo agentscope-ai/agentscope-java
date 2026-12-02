@@ -88,6 +88,11 @@ public interface SessionBackend extends AutoCloseable {
         return Optional.empty();
     }
 
+    /** Optional committed push transport for this Session. */
+    default SessionEventPush sessionEventPush(SessionKey session) {
+        return null;
+    }
+
     /**
      * Optional local access to change hints. This is wiring, not a remote protocol operation.
      * Readers and runtimes always retain polling as their source of truth.

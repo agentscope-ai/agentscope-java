@@ -492,6 +492,10 @@ public final class DurableRuntime implements AutoCloseable {
         return backend == null ? Wakeups.none() : backend.wakeups();
     }
 
+    SessionEventPush sessionEventPush(SessionKey session) {
+        return backend == null ? null : backend.sessionEventPush(session);
+    }
+
     LiveEvents liveEvents() {
         return liveEvents;
     }
@@ -1176,7 +1180,7 @@ public final class DurableRuntime implements AutoCloseable {
         if (!accepting.get() || activeCall.stopped.get()) return;
         var requests = new ArrayList<ExecutionRequest>();
         for (var tool : tools) {
-            if (!tool.dispatchAttempted()) executor.validateStart(tool.request());
+            if (!tool.dispatchAttempted()) executor.prepareStart(tool.request());
             requests.add(tool.request());
         }
         try {
@@ -1191,7 +1195,7 @@ public final class DurableRuntime implements AutoCloseable {
     }
 
     private ToolExecution prepareDispatch(Lease lease, ToolExecution tool, Executor executor) {
-        if (!tool.dispatchAttempted()) executor.validateStart(tool.request());
+        if (!tool.dispatchAttempted()) executor.prepareStart(tool.request());
         try {
             return backend.beginDispatch(
                     lease,

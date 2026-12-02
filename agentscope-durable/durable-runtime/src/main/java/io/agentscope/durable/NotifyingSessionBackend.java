@@ -169,6 +169,11 @@ final class NotifyingSessionBackend implements SessionBackend {
     }
 
     @Override
+    public SessionEventPush sessionEventPush(SessionKey session) {
+        return delegate.sessionEventPush(session);
+    }
+
+    @Override
     public Wakeups wakeups() {
         return wakeups;
     }
