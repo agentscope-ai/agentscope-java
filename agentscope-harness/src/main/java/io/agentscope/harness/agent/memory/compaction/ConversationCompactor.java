@@ -474,8 +474,7 @@ public class ConversationCompactor {
             Msg msg = messages.get(i);
             if (msg.getRole() == MsgRole.USER
                     && !SUMMARY_MSG_NAME.equals(msg.getName())
-                    && !Boolean.TRUE.equals(msg.getMetadata().get(Msg.METADATA_SYNTHETIC))
-                    && !Boolean.TRUE.equals(msg.getMetadata().get("synthetic"))) {
+                    && !isSyntheticMessage(msg)) {
                 return i;
             }
         }
@@ -632,15 +631,36 @@ public class ConversationCompactor {
 
     private static final int SUMMARY_PREVIEW_CHARS = 600;
 
+    /**
+     * Metadata key that some in-harness producers use to mark a synthetic message. {@link
+     * io.agentscope.harness.agent.middleware.InboxMiddleware} and {@link
+     * io.agentscope.harness.agent.middleware.RepeatedFailureGuard} write this alias instead of
+     * {@link Msg#METADATA_SYNTHETIC}, and the rest of the harness reads both keys (see {@link
+     * io.agentscope.harness.agent.middleware.CompactionMiddleware} and {@link #findLatestUserInput}).
+     */
+    private static final String METADATA_SYNTHETIC_ALIAS = "synthetic";
+
+    /**
+     * Whether {@code msg} is a framework-injected message rather than user speech.
+     *
+     * <p>Both the canonical {@link Msg#METADATA_SYNTHETIC} key and the {@code "synthetic"} alias
+     * are recognised, so a background event or reminder is never rendered as a {@code Human} turn.
+     */
+    static boolean isSyntheticMessage(Msg msg) {
+        if (msg.getMetadata() == null) {
+            return false;
+        }
+        return Boolean.TRUE.equals(msg.getMetadata().get(Msg.METADATA_SYNTHETIC))
+                || Boolean.TRUE.equals(msg.getMetadata().get(METADATA_SYNTHETIC_ALIAS));
+    }
+
     private static String renderMessageForSummary(Msg msg) {
         // Prior summaries and synthetic messages can carry USER role without being user
         // speech, so label them distinctly in the transcript.
         String roleLabel =
                 SUMMARY_MSG_NAME.equals(msg.getName())
                         ? "PriorSummary"
-                        : msg.getMetadata() != null
-                                        && Boolean.TRUE.equals(
-                                                msg.getMetadata().get(Msg.METADATA_SYNTHETIC))
+                        : isSyntheticMessage(msg)
                                 ? "FrameworkMessage"
                                 : switch (msg.getRole()) {
                                     case USER -> "Human";
