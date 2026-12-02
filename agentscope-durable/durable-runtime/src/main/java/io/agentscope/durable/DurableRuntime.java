@@ -496,6 +496,10 @@ public final class DurableRuntime implements AutoCloseable {
         return backend == null ? Wakeups.none() : backend.wakeups();
     }
 
+    SessionEventPush sessionEventPush(SessionKey session) {
+        return backend == null ? null : backend.sessionEventPush(session);
+    }
+
     LiveEvents liveEvents() {
         return liveEvents;
     }
@@ -963,6 +967,11 @@ public final class DurableRuntime implements AutoCloseable {
             long frameStartedAt = System.nanoTime();
             Frame frame = recoverFrame(claimed);
             if (activeCall.stopped.get() || frame.turn().status() == TurnStatus.PAUSING) return;
+            if (frame.delegationPolicy() != null
+                    && !adapter(frame.definition()).supportsDelegationPolicy())
+                throw new DurableException(
+                        DurableException.Code.INVALID,
+                        "Harness cannot enforce the delegated tool restrictions");
             if (!resolveTools(lease, frame, activeCall)) return;
             var pending =
                     frame.tools().stream()
@@ -1011,8 +1020,8 @@ public final class DurableRuntime implements AutoCloseable {
             WaitCondition wait = frame.turn().waiting();
             if (wait != null
                     && (wait.deadline() == 0 || wait.deadline() > frame.now())
-                    && frame.signals().stream()
-                            .noneMatch(signal -> signal.key().equals(wait.key()))) return;
+                    && frame.signals().stream().noneMatch(signal -> wait.matches(signal.key())))
+                return;
             activeCall.invoking = true;
             adapter(frame.definition()).execute(context);
             activeCall.invoking = false;

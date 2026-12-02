@@ -30,6 +30,7 @@ import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionResult;
 import io.agentscope.durable.DurableTypes.Failure;
 import io.agentscope.durable.DurableTypes.HarnessSelector;
+import io.agentscope.durable.DurableTypes.JobCommand;
 import io.agentscope.durable.DurableTypes.Lease;
 import io.agentscope.durable.DurableTypes.Restoration;
 import io.agentscope.durable.DurableTypes.SessionKey;
@@ -37,6 +38,7 @@ import io.agentscope.durable.DurableTypes.SessionSpec;
 import io.agentscope.durable.DurableTypes.Signal;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.DurableTypes.ThreadSpec;
+import io.agentscope.durable.DurableTypes.TurnStatus;
 import io.agentscope.durable.ExecutionMessages;
 import io.agentscope.durable.Executor;
 import io.agentscope.durable.SessionBackend;
@@ -282,7 +284,19 @@ public final class SessionBackendHandler implements HttpHandler {
                                             text(p, "turnId"),
                                             text(p, "callId"),
                                             text(p, "executionId"));
-                    case "job" -> result = backend.job(thread, text(p, "jobId"));
+                    case "job" -> result = backend.job(thread, text(p, "jobId"), text(p, "turnId"));
+                    case "jobs" ->
+                            result =
+                                    backend.jobs(
+                                            thread,
+                                            p.hasNonNull("status")
+                                                    ? get(p, "status", TurnStatus.class)
+                                                    : null,
+                                            text(p, "cursor"),
+                                            p.path("limit").asInt());
+                    case "commandJob" ->
+                            result =
+                                    backend.commandJob(thread, get(p, "command", JobCommand.class));
                     case "awaitJob" -> {
                         var waiter = get(p, "request", ExecutionRequest.class);
                         if (!thread.equals(waiter.thread()))

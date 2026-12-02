@@ -136,6 +136,7 @@ public final class TransactionalExecutionStore implements ExecutionStore {
         public long nextAttemptAt;
         public long createdAt;
         public long publicationPendingAt;
+        public long publicationRetryAt;
         public int consecutiveFailures;
         public boolean outputEnabled;
         public boolean attempted;
@@ -190,7 +191,9 @@ public final class TransactionalExecutionStore implements ExecutionStore {
         long readyAt = settled ? -1 : Math.max(state.expiresAt, state.nextAttemptAt);
         return new WorkTimes(
                 state.publishedSequence < state.sequence
-                        ? Math.max(state.publicationPendingAt, state.publicationUntil)
+                        ? Math.max(
+                                state.publicationPendingAt,
+                                Math.max(state.publicationUntil, state.publicationRetryAt))
                         : -1,
                 recovery ? -1 : readyAt,
                 recovery ? readyAt : -1,
@@ -545,7 +548,10 @@ public final class TransactionalExecutionStore implements ExecutionStore {
 
     private static void advancePublication(State state, List<Long> offsets) {
         for (long offset : offsets) {
-            if (offset == state.publishedSequence + 1) state.publishedSequence++;
+            if (offset == state.publishedSequence + 1) {
+                state.publishedSequence++;
+                state.publicationRetryAt = 0;
+            }
         }
     }
 
@@ -667,6 +673,17 @@ public final class TransactionalExecutionStore implements ExecutionStore {
                 settled ? 0 : Math.max(0, now - state.createdAt),
                 unpublished ? Math.max(0, now - state.publicationPendingAt) : 0,
                 phase == QueuePhase.READY ? Math.max(0, now - eligibleAt) : 0);
+    }
+
+    /** Keep unconfirmed events for replay while allowing other executions to publish first. */
+    public void deferPublication(String key, Duration delay) {
+        transact(
+                key,
+                (state, now) -> {
+                    if (state.publishedSequence < state.sequence)
+                        state.publicationRetryAt = Math.addExact(now, delay.toMillis());
+                    return null;
+                });
     }
 
     public List<String> pendingPublications(int limit) {

@@ -2799,13 +2799,23 @@ class AgentScopeAdapterTest {
                         assertTrue(
                                 tools.stream()
                                         .noneMatch(t -> t.getName().equals("wait_async_results")));
+                        assertTrue(
+                                tools.stream()
+                                        .anyMatch(
+                                                t ->
+                                                        t.getName()
+                                                                .equals(
+                                                                        DelegatedJobExecutor
+                                                                                .UPDATE)));
                         return switch (calls.getAndIncrement()) {
                             case 0 ->
                                     jobCall(
                                             "start",
                                             DelegatedJobExecutor.START,
                                             Map.of(
-                                                    "prompt",
+                                                    "agent",
+                                                    "researcher",
+                                                    "task",
                                                     "child work",
                                                     "wake_on_completion",
                                                     true));
@@ -2859,70 +2869,48 @@ class AgentScopeAdapterTest {
                         };
                     }
                 };
-        var parent =
-                AgentScopeAdapter.forHarness(
-                        binding -> {
-                            var toolkit = new Toolkit();
-                            for (var name :
-                                    List.of(
-                                            DelegatedJobExecutor.START,
-                                            DelegatedJobExecutor.GET,
-                                            DelegatedJobExecutor.AWAIT))
-                                toolkit.registerSchema(
-                                        ToolSchema.builder()
-                                                .name(name)
-                                                .description(name)
-                                                .parameters(Map.of("type", "object"))
-                                                .build());
-                            return HarnessAgent.builder()
-                                    .name("job-parent")
-                                    .stateStore(new InMemoryAgentStateStore())
-                                    .workspace(directory.resolve("job-workspace"))
-                                    .abstractFilesystem(
-                                            new RemoteFilesystem(
-                                                    binding.workspace(), List.of("workspace")))
-                                    .model(model)
-                                    .toolkit(toolkit)
-                                    .permissionContext(
-                                            PermissionContextState.builder()
-                                                    .mode(PermissionMode.BYPASS)
-                                                    .build());
-                        },
-                        Map.of(
-                                DelegatedJobExecutor.START,
-                                "jobs",
-                                DelegatedJobExecutor.GET,
-                                "jobs",
-                                DelegatedJobExecutor.AWAIT,
-                                "jobs"));
         var childModel = new ScriptedModel(false);
         var child = adapter(childModel, PermissionMode.BYPASS, Map.of());
         var thread = new ThreadKey(key, "main");
         var scheduler = mock(TurnScheduler.class);
         try (var backend =
                 LocalBackend.open(directory.resolve("job-recovery")).withWakeups(scheduler)) {
-            var admissions = new AtomicInteger();
             var jobs =
-                    new DelegatedJobExecutor(
+                    new DurableSubagentTools(
                             backend,
-                            request -> {
-                                admissions.incrementAndGet();
-                                return new DelegationTarget(
-                                        new ThreadSpec(
-                                                DelegationExecutor.childThread(request),
-                                                new ThreadBinding(
-                                                        "child",
-                                                        "v1",
-                                                        AgentScopeCheckpointCodec.STATE_VERSION)),
-                                        request.call().arguments().path("prompt"));
-                            },
-                            true);
+                            "jobs",
+                            true,
+                            List.of(
+                                    new DurableSubagentTools.Child(
+                                            "researcher",
+                                            "Research the delegated task",
+                                            new ThreadBinding(
+                                                    "child",
+                                                    "v1",
+                                                    AgentScopeCheckpointCodec.STATE_VERSION))));
+            var parent =
+                    AgentScopeAdapter.forHarness(
+                            binding ->
+                                    HarnessAgent.builder()
+                                            .name("job-parent")
+                                            .stateStore(new InMemoryAgentStateStore())
+                                            .workspace(directory.resolve("job-workspace"))
+                                            .abstractFilesystem(
+                                                    new RemoteFilesystem(
+                                                            binding.workspace(),
+                                                            List.of("workspace")))
+                                            .model(model)
+                                            .permissionContext(
+                                                    PermissionContextState.builder()
+                                                            .mode(PermissionMode.BYPASS)
+                                                            .build()),
+                            jobs.bindings());
             var runtime =
                     DurableRuntime.builder()
                             .backend(backend)
                             .harness("parent", "v1", parent)
                             .harness("child", "v1", child)
-                            .executor("jobs", jobs)
+                            .executor("jobs", jobs.executor())
                             .releaseDelay(Duration.ZERO);
             String turnId;
             try (var first = runtime.build()) {
@@ -2958,7 +2946,7 @@ class AgentScopeAdapterTest {
                 assertTrue(turn.getToolCall("await").applied());
                 assertTrue(backend.pendingDispatch(thread).isEmpty());
             }
-            assertEquals(1, admissions.get());
+            assertEquals(1, backend.jobs(thread, null, null, 10).items().size());
             assertEquals(1, childModel.inputs.size());
             assertEquals(4, calls.get());
         }

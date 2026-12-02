@@ -13,6 +13,8 @@ For what resumes each stage in production and when you need to retry, see [How a
 This is a development API in the source tree. Artifacts have not been published;
 build the matching checkout before using the coordinates below.
 
+For the local quickstart and production service topologies, see [Durable deployment architecture](/dev/en/docs/harness/durable-deployment).
+
 ## Choose the right task boundary
 
 Use Durable when a task must continue after its HTTP request, observer or execution
@@ -569,7 +571,41 @@ drops previews when its buffers fill or a payload exceeds 64 KiB. Close the Runt
 transport before closing the application-owned connections.
 
 
-## Hands Workers and RocketMQ execution
+### Push committed events over PostgreSQL
+
+For deployments without an event broker, enable a PostgreSQL push feed on the backends
+used by the API and Brain. Use the same 32-byte deployment key on every writer and reader
+for these Sessions. The key authenticates and encrypts notification payloads. Use a
+separate key per database deployment, including deployments sharing one database.
+
+```java
+var backend = PostgresBackend.builder()
+        .dataSource(records)
+        .sessionEventPush(listenerDataSource, deploymentKey)
+        .build();
+```
+
+Give each API instance a direct or session-pooled PostgreSQL listener connection. Keep
+the existing `SessionEventHandler` or Claude event handler. The handler subscribes before
+reading the initial cursor and fans out committed events by Session in memory. The
+committed Session index fixes the order of writes from different Threads. A Thread
+filter keeps its original Thread cursor. Writes persist the events and their commit
+watermark together, and PostgreSQL sends the notifications after commit.
+
+While the feed is healthy, SSE connections receive committed payloads without querying
+event history. Initial history, a reconnect, or a gap uses the persisted cursor for
+repair. Every commit sends a separate watermark. If the last event frame is missing,
+that watermark triggers repair without waiting for the next event. Reconnecting the
+PostgreSQL listener repairs the tail for active Sessions. Frames through 256 KiB are
+split into bounded encrypted notifications. Larger frames use the same watermark-driven
+repair. The dedicated listener also checks database connection liveness.
+
+This mode applies to Sessions created with push enabled. Existing Sessions keep their
+original polling stream. Configure all writer replicas before creating push Sessions.
+Live deltas continue through the configured `LiveEvents` transport. They are previews
+and do not advance the committed cursor.
+
+## Hands Workers and distributed execution
 
 Hands requests retain the original tool-generating Run/Step in `call.origin` across redelivery,
 host replacement and result delivery. `ToolExecution.appliedAt` and the public tool view's
@@ -603,6 +639,42 @@ Use `executionStore(customStore)` only for a custom Hands ledger. Brain continue
 | Embedded Worker | Register `worker.localExecutor()`; SQLite can hold WorkerRuntime's ledger |
 | HTTP sidecar / service | HttpExecutor → ExecutorHandler → `worker.localExecutor()` → WorkerRuntime |
 | MQ Worker service | RocketMqRemoteExecutor → command queue → RocketMqWorker → execution updates |
+| Worker-initiated HTTP | SseHandsExecutor → persistent commands → SseHandsWorker → HTTP results |
+
+### Worker-initiated SSE without a broker
+
+The HTTP extension provides `SseHandsExecutor` and `SseHandsWorker`. A Worker opens one
+outbound command stream and can execute tools for several Sessions concurrently. The Brain
+and the Hands pool each keep their own durable ledger. Replicas on either side share that
+side's PostgreSQL records. Start the Brain without `RocketMqTurnScheduler` to use database
+Turn discovery.
+
+Register `new SseHandsExecutor()` as the Brain's `hands` Executor, then mount
+`remote.handler(authorizer)` on a private prefix such as `/internal/hands/` on the Brain
+or a server that shares its SessionBackend. Start the Brain Runtime to dispatch persisted
+work. Use a server executor with capacity for streaming connections and ordinary POST
+requests. Configure TLS, turn off proxy response buffering, and authorize the Worker pool
+on every request. The authorizer receives a null Session to check the pool identity first.
+For receipts and results, the handler also calls it with the target Session.
+
+On the Hands host, build `SseHandsWorker.builder(baseUri, "hands", handsRecords, resolver)`
+and call `start()`. Include the trailing slash in `baseUri`. Use `transport(client, headers)`
+to send credentials and `authorize` to verify each command before admission. Set
+`parallelism(start, recovery)` to bound tool starts and recovery independently. The Worker
+runs the resolver for each execution. Resolve sandbox tools by their Session binding so
+each Session retains its own sandbox and workspace.
+
+Under the prefix, the Worker opens `GET commands/stream` and sends `POST receipts` after
+durable admission. Execution events use `POST events`. If a connection drops, commands
+without receipts become eligible when their delivery leases expire. The original
+execution IDs let Hands deduplicate redelivery. Hands retries events from its ledger until
+Brain confirms them. This private stream is separate from the public Session event stream.
+The HTTP transport supports inline commands and events up to 16 MiB each. Brain splits
+a batch across deliveries when the encoded commands would exceed that limit. A single
+command must fit in one delivery. If an event POST fails, Hands keeps the event in its
+ledger and schedules a retry while other Sessions continue publishing.
+
+### RocketMQ execution
 
 Brain sends one RocketMQ dispatch message for all approved tools from the same
 model action going to the same Hands route. Hands records each tool under its
@@ -1302,6 +1374,14 @@ destruction under a lease. The default barrier refuses deletion. Query/cancel re
 while executions settle. `close()` stops maintenance and drops cached handles without destroying
 resources. Persistent keepalive discovery survives cache eviction and host replacement.
 
+For an environment that needs early Sandbox preparation, call
+`requestPreparation(binding)` during Session admission or replay the request from the
+host's admission outbox. The request persists across restart. `start()` processes the
+queue, and a host-managed dispatcher can instead call `tickPreparation()`. An execution
+using this binding waits in the Worker retry path while preparation is pending. The Worker
+records its first tool dispatch only after the sandbox is ready. An
+unconfirmed creation retains its original identity for reconciliation.
+
 LocalSandboxClient is an explicit development option requiring POSIX shell and Python 3.
 Commands run with host permissions. Inline FileEntry/DirEntry and environment variables are
 staged once; replica processes must share the original filesystem. Snapshot restoration,
@@ -1405,28 +1485,50 @@ tasks in a reused Thread. Cancellation before admission stores a tombstone; a la
 The transaction rejects cross-Session targets, the parent Thread itself and Thread dependency cycles formed
 by unfinished delegations. `turn.delegated`, `tool.delegated` and `tool.delegation.cancel_requested` are common
 public events. The child commits a terminal outcome and its outbox record together. A later parent-only
-transaction deduplicates the result by execution ID and persists it in the parent's inbox. The child
+transaction deduplicates the result by child Turn ID and persists it in the parent's inbox. The child
 outbox is acknowledged after the parent transaction commits. RocketMQ sends a notification to the parent
 Thread's LiteTopic. Repair reads the durable outbox if the notification was lost. The embedded backend
 uses local notifications and repairs the same outbox after a restart.
 
 ### Detached jobs
 
-Use `DelegatedJobExecutor` when the parent model should continue after admission. Register it on
-the Brain with the Session backend, register the child Harness, and route the three tool schemas to
-this executor. The start target uses `DelegationExecutor.childThread(request)` as its Thread key.
+Use `DurableSubagentTools` to give a parent Harness an allowlist of registered, version-pinned
+child Harnesses. Pass its bindings to the parent adapter and register its executor on the same
+route. Configure the child Harness's own tools, permissions and workspace when registering it.
+
+```java
+var jobs = new DurableSubagentTools(backend, "jobs", true, List.of(
+        new DurableSubagentTools.Child("researcher", "Find supporting evidence",
+                new ThreadBinding("research", "v1", AgentScopeCheckpointCodec.STATE_VERSION))));
+var parent = AgentScopeAdapter.forHarness(parentFactory, jobs.bindings());
+var runtime = DurableRuntime.builder().backend(backend)
+        .harness("parent", "v1", parent)
+        .harness("research", "v1", researchAdapter)
+        .executor("jobs", jobs.executor())
+        .build();
+```
+
+Hosts that supply their own schemas and child input can register `DelegatedJobExecutor` directly.
+The start target uses `DelegationExecutor.childThread(request)` as its Thread key.
 
 | Tool | Input and result |
 | --- | --- |
-| `start_job` | Application-defined child input. Returns a committed receipt with `jobId`, `child` and `status: ACCEPTED`. |
-| `get_job` | `jobId`. Returns the current child status and its available output or error. |
-| `await_job` | `jobId` and a positive `timeoutMillis`. Waits for the child's terminal outcome or reports that the wait expired. |
+| `start_job` | `agent`, `task`, and optional `wake_on_completion`. Returns a committed receipt with `jobId`, `child` and `status: ACCEPTED`. |
+| `get_job` | `jobId` and optional `turnId`. Reads the latest admitted Turn by default. Includes available output, error, wait condition and interaction IDs. Submit a confirmation through the child's Turn. |
+| `list_jobs` | Optional `status`, `cursor` and `limit`. Lists summaries owned by the parent Thread. A filtered page can be empty while its cursor still leads to more entries. |
+| `cancel_job` | `jobId` and optional `turnId`. Defaults to the Job Turn at the head of the child queue, or its latest Turn if there is no such head. The receipt confirms admission of the command. |
+| `update_job` | `jobId`, `message` and `mode`. `STEER` guides the active child Turn. `INTERRUPT` atomically requests cancellation and admits a replacement. Both require `turnId`. `ENQUEUE` appends a follow-up. |
+| `await_job` | `jobId` and a positive `timeoutMillis`. Waits for the child Turn selected when the wait is registered or reports expiry. |
 
-The job ID remains valid for later Turns on the originating Thread. A replacement Brain uses the
-original wait deadline. Child completion commits the fact that makes the awaiting Turn ready.
+The Job ID remains valid for later Turns on the originating Thread, including after a follow-up
+is enqueued. Each child Turn sends a separate completion notice. A replacement Brain uses the
+original child Turn and wait deadline. Child completion commits the fact that makes the awaiting
+Turn ready.
+After an interrupt, the old Turn settles and its pending approvals close before the child Thread
+advances its FIFO queue. Read separate results using the old and replacement Turn IDs.
 The waiting tool's progress includes the Job ID and deadline in epoch milliseconds.
-After admission, cancelling the caller or its wait leaves the Job running. To stop the Job,
-cancel its child Turn using the reference returned in the receipt.
+After admission, cancelling the caller or its wait leaves the Job running. Use `cancel_job` or
+cancel the desired child Turn directly to stop its work.
 
 Declare optional boolean `wake_on_completion` in the `start_job` tool schema to let the caller
 choose whether to wake the parent. Omission uses the target resolver's value, which defaults to
@@ -1443,3 +1545,74 @@ background Turn when its queue becomes empty. A queued user Turn has priority. C
 user Turn preserves the wakeup. A background Turn has no user input and its `turn.queued` event
 reports `data.source = "background"`. Cancelling the background Turn leaves any unconsumed results
 available at the next user Turn.
+A failed background reporting Turn can trigger one more wakeup for each unconsumed result.
+
+At admission, the child inherits the parent's DENY rules and Plan Mode restrictions. The
+child's own permission checks still apply. The inherited Plan Mode permits read-only tools.
+Set `Child.includeParentContext` to include the most recent 12 user and assistant text messages,
+up to 1,000 Unicode characters each. The host authorizes workspace, Sandbox and shared resources
+through the child definition. A restricted delegated Thread retains its frozen policy.
+Public checkpoint restore and fork return a conflict for those Threads.
+
+Clients use `listJobs`, `getJob` and `commandJob` on the originating `DurableThread`.
+Use the child Turn and interaction ID from `getJob` to respond to an approval. The AG-UI adapter
+emits delegation, interaction, Turn status and remote command events as `agentscope.*` custom
+events with their Durable Turn identities and cursors. The HTTP Server example serves
+`/jobs.html` for viewing Jobs, selecting a child Turn and responding to approval. It reads Jobs
+created by an Agent using the same Durable Backend.
+
+#### Remote subagent jobs
+
+For a child hosted by a separate Durable deployment, mount `DurableRuntimeHandler` on the
+remote server and start its execution Runtime. Assign each calling deployment its own delegated
+Session namespace and configure access in the authorizer. Mount `SessionEventHandler` if clients
+also need SSE.
+On the parent side, use `agentscope-extensions-durable-http` and register a
+`RemoteSubagentAdapter` as the child Harness.
+
+```java
+var remote = DurableRuntime.builder()
+        .transport(new DurableHttp(remoteApiUri, httpClient, Duration.ofSeconds(5),
+                request -> request.header("Authorization", serviceAuthorization)))
+        .build();
+var remoteResearch = new RemoteSubagentAdapter(remote, "research-service", "delegation",
+        "research", new ThreadBinding("research", "v1", AgentScopeCheckpointCodec.STATE_VERSION),
+        Duration.ofSeconds(1));
+var jobs = new DurableSubagentTools(backend, "jobs", true, List.of(
+        new DurableSubagentTools.Child("researcher", "Find supporting evidence",
+                new ThreadBinding("remote-research", "v1", RemoteSubagentAdapter.STATE_VERSION))));
+var parent = AgentScopeAdapter.forHarness(parentFactory, jobs.bindings());
+var runtime = DurableRuntime.builder().backend(backend)
+        .harness("parent", "v1", parent)
+        .harness("remote-research", "v1", remoteResearch)
+        .executor("jobs", jobs.executor())
+        .build();
+runtime.start();
+```
+
+Use the actual remote definition name and its frozen binding. Keep the endpoint ID and binding
+stable across parent workers, and close the remote API Runtime after the parent Runtime stops.
+`start_job` acknowledges local admission. The child creates a dedicated remote Session for the
+Job, and each follow-up reuses its primary Thread. Lost HTTP replies are retried with the original
+request identity. The child pages committed events from its saved cursor and loads a snapshot
+on expiry. Durable schedules each read, so a replacement parent worker can finish reconciliation
+and deliver the result even while the parent Thread is idle.
+
+Submit manual approvals through the local child Turn's mirrored interaction. A local control
+receipt acknowledges admission to the parent deployment. Watch `x.remote-subagent.control`
+for remote acceptance or rejection of a relayed instruction or response, and
+`x.remote-subagent.admitted` for the remote IDs. Cancellation waits for an observed remote
+terminal state. If remote completion beats cancellation, `x.remote-subagent.outcome` retains the
+remote status separately from the local cancellation.
+
+The host can load `RemoteSubagentAdapter.Config` and call
+`config.register(builder, httpClient, authenticate, recordStore)`. Use the returned
+`ThreadBinding` in `DurableSubagentTools.Child`. The host supplies service credentials through
+`authenticate`. The Job view's `remote.confirmed` indicates whether the latest remote status
+has been confirmed.
+
+With a shared `RecordStore`, mount `RemoteSubagentWebhookHandler` on the parent and configure
+the adapter and receiver with the same endpoint ID and store. The remote deployment uses
+`CommittedEventOutbox` and `DurableWebhookPublisher` to deliver signed event references.
+The receiver verifies the signature and idempotently signals reconciliation. The remote public
+API confirms the results, approvals and states. Durable polling repairs missed notifications.

@@ -26,6 +26,7 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -410,6 +411,26 @@ class WorkerRuntimeTest {
                         assertTrue(tx.get("").path("nextAttemptAt").asLong() - tx.now() > 8000);
                         return null;
                     });
+        }
+    }
+
+    @Test
+    void pendingPreparationLeavesTheStartUnattempted() {
+        var provider = mock(Executor.class);
+        doThrow(new DurableException(DurableException.Code.UNAVAILABLE, "Preparing"))
+                .when(provider)
+                .prepareStart(request);
+        try (var records = JdbcRecordStore.sqlite(directory.resolve("prepare.db"))) {
+            var store = spy(new TransactionalExecutionStore(records));
+            try (var worker = new WorkerRuntime(store, Map.of("remote", provider))) {
+                worker.localExecutor().startExecution(request);
+                assertEquals(
+                        DurableException.Code.UNAVAILABLE,
+                        assertThrows(DurableException.class, worker::tick).code());
+                verify(store, never()).begin(any(), anyBoolean());
+                verify(provider, never()).startExecution(request);
+                assertEquals(ExecutionState.PENDING, store.query(request).state());
+            }
         }
     }
 

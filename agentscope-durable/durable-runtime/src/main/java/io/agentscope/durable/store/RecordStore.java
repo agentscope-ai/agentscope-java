@@ -16,6 +16,9 @@
 package io.agentscope.durable.store;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import io.agentscope.durable.DurableTypes.PublicEvent;
+import io.agentscope.durable.DurableTypes.SessionKey;
+import io.agentscope.durable.SessionEventPush;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -35,6 +38,10 @@ public interface RecordStore extends AutoCloseable {
         return new Capabilities("custom", false, false);
     }
 
+    default SessionEventPush sessionEventPush() {
+        return null;
+    }
+
     record Record(JsonNode value, long now) {}
 
     record Update<T>(JsonNode value, T result) {}
@@ -51,6 +58,11 @@ public interface RecordStore extends AutoCloseable {
             throw new UnsupportedOperationException(
                     "This store does not support scoped coordination");
         }
+
+        /** Collects a public event for optional storage-side commit delivery. */
+        default void appendSessionEvent(String stream, PublicEvent event) {}
+
+        default void pruneSessionEvents(SessionKey session, String stream, long through) {}
 
         long now();
 

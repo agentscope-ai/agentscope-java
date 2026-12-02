@@ -36,16 +36,70 @@ import io.agentscope.harness.agent.sandbox.layout.LocalFileEntry;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.Base64;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class LocalSandboxClientTest {
     @TempDir Path directory;
+
+    @Test
+    void backgroundPreparationRetriesTheOriginalDirectoryAfterLosingTheCreateReply()
+            throws Exception {
+        var binding =
+                new SandboxBindings.Binding("tenant", "prewarm", "v1", DurableJson.value(Map.of()));
+        var local =
+                new LocalSandboxClient(directory.resolve("sandboxes")).target(new WorkspaceSpec());
+        var dropReply = new AtomicBoolean(true);
+        var faulty =
+                local.withRecoverableCreation(
+                        id -> {
+                            var original = local.recoverableCreation().ensure(id);
+                            if (dropReply.getAndSet(false))
+                                throw new IOException("Lost creation reply");
+                            return original;
+                        });
+        try (var database = JdbcRecordStore.sqlite(directory.resolve("prewarm.db"));
+                var first =
+                        SandboxBindings.builder()
+                                .stateStore(database)
+                                .resolver(ignored -> faulty)
+                                .retryInterval(Duration.ofMillis(1))
+                                .onError(ignored -> {})
+                                .build();
+                var replacement =
+                        SandboxBindings.builder()
+                                .stateStore(database)
+                                .resolver(ignored -> local)
+                                .build()) {
+            first.requestPreparation(binding);
+            first.tickPreparation();
+            var pending = first.status(binding);
+            assertFalse(pending.ready());
+            var directoryMarker =
+                    directory
+                            .resolve("sandboxes")
+                            .resolve(pending.creationId())
+                            .resolve("preserve");
+            Files.writeString(directoryMarker, "original");
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            do {
+                replacement.tickPreparation();
+                if (replacement.status(binding).ready()) break;
+                TimeUnit.MILLISECONDS.sleep(5);
+            } while (System.nanoTime() < deadline);
+            var finished = replacement.status(binding);
+            assertTrue(finished.ready());
+            assertEquals(pending.creationId(), finished.resourceId());
+            assertEquals("original", Files.readString(directoryMarker));
+        }
+    }
 
     @Test
     void concurrentCreationReopensOnlyTheOriginalReceiptAndPreservesWorkspaceChanges()

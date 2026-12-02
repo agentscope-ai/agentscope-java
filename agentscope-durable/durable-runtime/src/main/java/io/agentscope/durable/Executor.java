@@ -46,7 +46,10 @@ public interface Executor extends AutoCloseable {
      */
     default void validateStart(ExecutionRequest request) {}
 
-    /** Prepare infrastructure and admission evidence before dispatch, without starting the tool. */
+    /**
+     * Prepare infrastructure before recording the first tool dispatch. May be retried after a
+     * crash and must never start the tool itself.
+     */
     default void prepareStart(ExecutionRequest request) {
         validateStart(request);
     }
