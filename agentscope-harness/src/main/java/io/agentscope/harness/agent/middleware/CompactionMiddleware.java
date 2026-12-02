@@ -40,6 +40,7 @@ import io.agentscope.core.util.ExceptionUtils;
 import io.agentscope.core.util.JsonException;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.harness.agent.context.LearnedContextWindows;
+import io.agentscope.harness.agent.journal.WorkspaceThreadJournalStore;
 import io.agentscope.harness.agent.memory.MemoryFlushManager;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.memory.compaction.ConversationCompactor;
@@ -467,7 +468,12 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                                     toolResultTokenCounter,
                                     canCommit && recoveryJournal != null
                                             ? prefixToRemove ->
-                                                    isArchived(rc, journalKey, prefixToRemove)
+                                                    ensureReadableHistory(
+                                                            agent,
+                                                            rc,
+                                                            journalKey,
+                                                            canonical,
+                                                            prefixToRemove)
                                             : null);
                     String historyAgentId =
                             journalKey != null
@@ -537,22 +543,47 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
         return new ThreadKey(rc.getUserId(), resolvedAgent, resolvedSession, resolvedThread);
     }
 
-    private Mono<Boolean> isArchived(RuntimeContext rc, ThreadKey key, List<Msg> prefixToRemove) {
-        if (InvocationRecorder.from(rc) == null || key == null) {
+    private Mono<Boolean> ensureReadableHistory(
+            Agent agent,
+            RuntimeContext rc,
+            ThreadKey key,
+            List<Msg> canonical,
+            List<Msg> prefixToRemove) {
+        InvocationRecorder recorder = InvocationRecorder.from(rc);
+        if (recorder == null || key == null) {
             return Mono.just(false);
         }
-        return Mono.fromCallable(
-                        () -> {
-                            Set<String> archivedIds = new HashSet<>();
-                            for (Msg msg :
-                                    ThreadHistory.transcript(recoveryJournal.open(key, rc))
-                                            .messages()) {
-                                archivedIds.add(msg.getId());
-                            }
-                            return prefixToRemove.stream()
-                                    .allMatch(msg -> archivedIds.contains(msg.getId()));
-                        })
-                .subscribeOn(Schedulers.boundedElastic());
+        Mono<Boolean> archived =
+                Mono.fromCallable(
+                                () -> {
+                                    var journal =
+                                            WorkspaceThreadJournalStore.openForHistory(
+                                                    recoveryJournal, key, rc);
+                                    Set<String> archivedIds = new HashSet<>();
+                                    for (Msg msg : ThreadHistory.transcript(journal).messages()) {
+                                        archivedIds.add(msg.getId());
+                                    }
+                                    return prefixToRemove.stream()
+                                            .allMatch(msg -> archivedIds.contains(msg.getId()));
+                                })
+                        .subscribeOn(Schedulers.boundedElastic());
+        return archived.flatMap(
+                found -> {
+                    if (found) return Mono.just(true);
+                    AgentState state = rc.getAgentState();
+                    if (state == null) {
+                        state =
+                                agent instanceof ReActAgent react
+                                        ? react.getAgentState(rc)
+                                        : RuntimeContext.resolveAgentState(rc, agent);
+                        if (state == null
+                                || !sameSerializedHistory(canonical, state.getContext())) {
+                            return Mono.just(false);
+                        }
+                    }
+                    return recorder.checkpoint(state, "before_compaction_truncation")
+                            .then(archived);
+                });
     }
 
     /** Names of tools in {@code toolkit} that declare themselves non-prunable. */

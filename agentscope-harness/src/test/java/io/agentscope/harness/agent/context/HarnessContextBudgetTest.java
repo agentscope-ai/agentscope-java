@@ -568,7 +568,7 @@ class HarnessContextBudgetTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void rejectsTruncatedSummaryAndDropsOnlyAnArchivedPrefix(boolean archived) {
+    void rejectsTruncatedSummaryAndDropsOnlyAReadablePrefix(boolean readable) {
         InMemoryThreadJournalStore store = new InMemoryThreadJournalStore();
         RuntimeContext runtime =
                 RuntimeContext.builder()
@@ -576,7 +576,9 @@ class HarnessContextBudgetTest {
                         .sessionId("session")
                         .agentState(state)
                         .build();
-        var journal = store.open(new ThreadKey("user", "test-id", "session", "main"), runtime);
+        var writerStore = readable ? store : new InMemoryThreadJournalStore();
+        var journal =
+                writerStore.open(new ThreadKey("user", "test-id", "session", "main"), runtime);
         Msg prior =
                 Msg.builder()
                         .role(MsgRole.USER)
@@ -609,13 +611,13 @@ class HarnessContextBudgetTest {
         var recorder = new InvocationRecorder(journal, "turn");
         try {
             runtime.put(InvocationRecorder.CONTEXT_KEY, recorder);
-            if (archived) {
+            if (readable) {
                 recorder.captureState(state, "test");
                 recorder.flush().block();
             }
             ModelCallInput result =
                     builder.prepare(agent, runtime, original, "budget", Purpose.REASONING).block();
-            if (archived) {
+            if (readable) {
                 assertSame(prior, result.messages().get(0));
                 assertTrue(
                         result.messages()
@@ -626,13 +628,13 @@ class HarnessContextBudgetTest {
                                                 + " sessionId=\"session\""));
                 assertSame(latest, result.messages().get(2));
                 assertEquals(result.messages(), state.getContext());
-                assertTrue(
-                        ThreadHistory.transcript(journal).messages().stream()
-                                .anyMatch(message -> old.getId().equals(message.getId())));
             } else {
                 assertEquals(history, result.messages());
                 assertEquals(history, state.getContext());
             }
+            assertTrue(
+                    ThreadHistory.transcript(journal).messages().stream()
+                            .anyMatch(message -> old.getId().equals(message.getId())));
         } finally {
             recorder.close();
         }

@@ -36,6 +36,7 @@ import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.interruption.InterruptContext;
 import io.agentscope.core.journal.InMemoryThreadJournalStore;
 import io.agentscope.core.journal.InvocationRecorder;
+import io.agentscope.core.journal.ThreadHistory;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.Msg;
@@ -68,6 +69,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -1227,6 +1229,71 @@ class CompactionMiddlewareTest {
             assertSame(latestMsg, candidate.history().get(1));
         } finally {
             reactRecorder.close();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+    void truncationCheckpointsFallbackStateOnlyWhenItMatchesCurrentHistory(
+            boolean reactAgent, boolean matchingState) {
+        var store = new InMemoryThreadJournalStore();
+        var rc = context("user", "session");
+        var key = new ThreadKey("user", "compaction-test-agent", "session", "main");
+        var journal = store.open(key, rc);
+        var old = userMessage("old-" + PAD);
+        var latest = userMessage("latest");
+        var history = List.of(old, latest);
+        var agent = reactAgent ? mock(ReActAgent.class) : mock(Agent.class);
+        when(agent.getName()).thenReturn(key.agentId());
+        var fallbackState =
+                AgentState.builder()
+                        .context(matchingState ? history : List.of(old, userMessage("other")))
+                        .build();
+        if (agent instanceof ReActAgent react) {
+            when(react.threadKey(rc)).thenReturn(key);
+            when(react.getAgentState(rc)).thenReturn(fallbackState);
+        } else {
+            when(agent.getAgentState()).thenReturn(fallbackState);
+        }
+        var summary = mock(Model.class);
+        when(summary.stream(any(), any(), any()))
+                .thenReturn(Flux.just(ChatResponse.builder().finishReason("length").build()));
+        var config =
+                CompactionConfig.builder()
+                        .triggerTokens(10)
+                        .keepTokens(0)
+                        .keepMessages(1)
+                        .flushBeforeCompact(false)
+                        .build();
+        var middleware = new CompactionMiddleware(null, summary, config, null, false, store, null);
+        var recorder = new InvocationRecorder(journal, "turn");
+        try {
+            rc.put(InvocationRecorder.CONTEXT_KEY, recorder);
+            var candidate =
+                    middleware
+                            .prepareCandidate(
+                                    agent,
+                                    rc,
+                                    new ModelCallInput(history, List.of(), null, summary),
+                                    1_000,
+                                    history,
+                                    CompactionMiddlewareTest::textVolume,
+                                    msg -> textVolume(List.of(msg)))
+                            .block();
+            assertNotNull(candidate);
+            var archived = ThreadHistory.transcript(journal).messages();
+            if (matchingState) {
+                assertTrue(candidate.history().get(0).getTextContent().contains("thread_history"));
+                assertSame(latest, candidate.history().get(1));
+                assertEquals(
+                        history.stream().map(Msg::getId).toList(),
+                        archived.stream().map(Msg::getId).toList());
+            } else {
+                assertEquals(history, candidate.history());
+                assertTrue(archived.isEmpty());
+            }
+        } finally {
+            recorder.close();
         }
     }
 
