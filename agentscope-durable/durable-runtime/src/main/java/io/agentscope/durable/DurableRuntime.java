@@ -492,6 +492,10 @@ public final class DurableRuntime implements AutoCloseable {
         return backend == null ? Wakeups.none() : backend.wakeups();
     }
 
+    SessionEventPush sessionEventPush(SessionKey session) {
+        return backend == null ? null : backend.sessionEventPush(session);
+    }
+
     LiveEvents liveEvents() {
         return liveEvents;
     }

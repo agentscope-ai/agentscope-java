@@ -54,12 +54,14 @@ import io.agentscope.durable.worker.QueuedExecutor;
 import io.agentscope.durable.worker.TransactionalExecutionStore;
 import io.agentscope.durable.worker.WorkerRuntime;
 import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.time.Duration;
@@ -74,6 +76,9 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -119,26 +124,7 @@ class DurableHttpRecoveryTest {
             }
     }
 
-    @Test
-    void apiRestartPreservesAnActiveTurnAndSseResumesFromItsCommittedCursor() throws Exception {
-        var enteredHands = new CountDownLatch(1);
-        var finishTool = new CountDownLatch(1);
-        var provider = mock(Executor.class);
-        when(provider.capabilities()).thenReturn(new Executor.Capabilities(true, false, false));
-        when(provider.startExecution(any()))
-                .thenAnswer(
-                        invocation -> {
-                            ExecutionRequest execution = invocation.getArgument(0);
-                            enteredHands.countDown();
-                            assertTrue(
-                                    finishTool.await(AWAIT_DEADLINE_SECONDS, TimeUnit.SECONDS),
-                                    "API replacement did not release the tool");
-                            return new ExecutionResult(
-                                    ExecutionState.SUCCEEDED,
-                                    null,
-                                    execution.call().arguments().path("value"),
-                                    null);
-                        });
+    private static AgentScopeAdapter echoAdapter() {
         var model = mock(Model.class);
         when(model.getModelName()).thenReturn("offline-restart");
         when(model.stream(any(), any(), any()))
@@ -173,33 +159,215 @@ class DurableHttpRecoveryTest {
                                                                             .build()))
                                             .build());
                         });
-        var adapter =
-                AgentScopeAdapter.forReAct(
-                        binding -> {
-                            var toolkit = new Toolkit();
-                            toolkit.registerSchema(
-                                    ToolSchema.builder()
-                                            .name("echo")
-                                            .description("Echo the input")
-                                            .parameters(
-                                                    Map.of(
-                                                            "type",
-                                                            "object",
-                                                            "properties",
-                                                            Map.of(
-                                                                    "value",
-                                                                    Map.of("type", "string"))))
+        return AgentScopeAdapter.forReAct(
+                binding -> {
+                    var toolkit = new Toolkit();
+                    toolkit.registerSchema(
+                            ToolSchema.builder()
+                                    .name("echo")
+                                    .description("Echo the input")
+                                    .parameters(
+                                            Map.of(
+                                                    "type",
+                                                    "object",
+                                                    "properties",
+                                                    Map.of("value", Map.of("type", "string"))))
+                                    .build());
+                    return ReActAgent.builder()
+                            .name("agent")
+                            .model(model)
+                            .toolkit(toolkit)
+                            .permissionContext(
+                                    PermissionContextState.builder()
+                                            .mode(PermissionMode.BYPASS)
                                             .build());
-                            return ReActAgent.builder()
-                                    .name("agent")
-                                    .model(model)
-                                    .toolkit(toolkit)
-                                    .permissionContext(
-                                            PermissionContextState.builder()
-                                                    .mode(PermissionMode.BYPASS)
-                                                    .build());
-                        },
-                        Map.of("echo", "hands"));
+                },
+                Map.of("echo", "hands"));
+    }
+
+    @Test
+    void outboundWorkerCatchesUpAfterLateConnectionAndLostReceipt() throws Exception {
+        var available = new CountDownLatch(2);
+        var finish = new CountDownLatch(1);
+        var replayed = new CountDownLatch(1);
+        var dropReceipt = new AtomicBoolean(true);
+        var dropEvent = new AtomicBoolean(true);
+        var streams = new AtomicInteger();
+        var lostReceipt = new AtomicReference<String>();
+        var started = new CopyOnWriteArrayList<SessionKey>();
+        var failures = new CopyOnWriteArrayList<Throwable>();
+        var provider = mock(Executor.class);
+        when(provider.capabilities()).thenReturn(new Executor.Capabilities(true, false, false));
+        when(provider.startExecution(any()))
+                .thenAnswer(
+                        invocation -> {
+                            ExecutionRequest request = invocation.getArgument(0);
+                            started.add(request.session());
+                            available.countDown();
+                            assertTrue(finish.await(AWAIT_DEADLINE_SECONDS, TimeUnit.SECONDS));
+                            return new ExecutionResult(
+                                    ExecutionState.SUCCEEDED,
+                                    null,
+                                    DurableJson.value(request.session().sessionId()),
+                                    null);
+                        });
+        var database = directory.resolve("sse-brain.db");
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        var httpThreads = Executors.newCachedThreadPool();
+        server.setExecutor(httpThreads);
+        var executor =
+                new SseHandsExecutor(
+                        POLL, Duration.ofMillis(250), Duration.ofSeconds(3), Duration.ofSeconds(5));
+        var peer =
+                new SseHandsExecutor(
+                        POLL, Duration.ofMillis(250), Duration.ofSeconds(3), Duration.ofSeconds(5));
+        var http = HttpClient.newHttpClient();
+        String key = "fixture-token";
+        var root = URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/hands/");
+        try (var brain = open(database);
+                var replica = open(database);
+                var hands = open(directory.resolve("sse-hands.db"));
+                var runtime =
+                        DurableRuntime.builder()
+                                .backend(new TransactionalSessionBackend(brain))
+                                .harness("agent", "v1", echoAdapter())
+                                .executor("hands", executor)
+                                .pollInterval(POLL)
+                                .build();
+                var peerRuntime =
+                        DurableRuntime.builder()
+                                .backend(new TransactionalSessionBackend(replica))
+                                .executor("hands", peer)
+                                .build();
+                var worker =
+                        SseHandsWorker.builder(root, "hands", hands, request -> provider)
+                                .transport(http, request -> request.header("X-Test-Key", key))
+                                .pollInterval(POLL)
+                                .parallelism(2, 2)
+                                .onError(failures::add)
+                                .build()) {
+            SessionBackendHandler.Authorizer auth =
+                    (exchange, operation, session) -> {
+                        if (!key.equals(exchange.getRequestHeaders().getFirst("X-Test-Key")))
+                            throw new SecurityException("Invalid test identity");
+                        if (session != null && !session.namespace().equals("tenant"))
+                            throw new SecurityException("Wrong namespace");
+                    };
+            var first = executor.handler(auth);
+            var replacement = peer.handler(auth);
+            server.createContext(
+                    "/hands/",
+                    exchange -> {
+                        String path = exchange.getRequestURI().getPath();
+                        boolean trusted =
+                                key.equals(exchange.getRequestHeaders().getFirst("X-Test-Key"));
+                        if (trusted && path.endsWith("/commands/stream")) streams.incrementAndGet();
+                        if (trusted && path.endsWith("/receipts")) {
+                            byte[] bytes = exchange.getRequestBody().readAllBytes();
+                            String id =
+                                    DurableJson.parse(new String(bytes, StandardCharsets.UTF_8))
+                                            .path("id")
+                                            .asText();
+                            if (dropReceipt.compareAndSet(true, false)) {
+                                lostReceipt.set(id);
+                                try (exchange) {
+                                    exchange.sendResponseHeaders(503, -1);
+                                }
+                                return;
+                            }
+                            exchange.setStreams(new ByteArrayInputStream(bytes), null);
+                            replacement.handle(exchange);
+                            if (id.equals(lostReceipt.get())) replayed.countDown();
+                            return;
+                        }
+                        if (trusted
+                                && path.endsWith("/events")
+                                && dropEvent.compareAndSet(true, false)) {
+                            try (exchange) {
+                                exchange.sendResponseHeaders(503, -1);
+                            }
+                            return;
+                        }
+                        (dropReceipt.get() ? first : replacement).handle(exchange);
+                    });
+            server.start();
+            assertEquals(
+                    403,
+                    http.send(
+                                    HttpRequest.newBuilder(root.resolve("commands/stream")).build(),
+                                    HttpResponse.BodyHandlers.discarding())
+                            .statusCode());
+            runtime.start();
+            var alpha = new SessionKey("tenant", "alpha");
+            var beta = new SessionKey("tenant", "beta");
+            var left = runtime.createSession(alpha, "agent").submit("request", "Use echo");
+            var right = runtime.createSession(beta, "agent").submit("request", "Use echo");
+
+            // Both dispatches must be discoverable in the shared mailbox before any Worker
+            // connects.
+            String mailbox = "durable-hands-sse:v1:" + DurableJson.hash("hands");
+            long queuedBy = System.nanoTime() + TimeUnit.SECONDS.toNanos(AWAIT_DEADLINE_SECONDS);
+            while (brain.ready(mailbox, 2).size() < 2 && System.nanoTime() < queuedBy)
+                Thread.sleep(POLL.toMillis());
+            assertEquals(2, brain.ready(mailbox, 2).size());
+            assertEquals(0, streams.get());
+            assertTrue(started.isEmpty());
+
+            worker.start();
+            assertTrue(
+                    available.await(AWAIT_DEADLINE_SECONDS, TimeUnit.SECONDS),
+                    () -> failures.toString());
+            assertTrue(
+                    replayed.await(AWAIT_DEADLINE_SECONDS, TimeUnit.SECONDS),
+                    () -> failures.toString());
+            assertTrue(streams.get() >= 2);
+            assertFalse(left.status().status().terminal());
+            assertFalse(right.status().status().terminal());
+            finish.countDown();
+            var deadline = Duration.ofSeconds(AWAIT_DEADLINE_SECONDS);
+            var leftResult = left.await(deadline).toCompletableFuture().get(35, TimeUnit.SECONDS);
+            var rightResult = right.await(deadline).toCompletableFuture().get(35, TimeUnit.SECONDS);
+            assertEquals(TurnStatus.SUCCEEDED, leftResult.status(), leftResult.error());
+            assertEquals(TurnStatus.SUCCEEDED, rightResult.status(), rightResult.error());
+            assertEquals("alpha", leftResult.output().path("content").get(0).path("text").asText());
+            assertEquals("beta", rightResult.output().path("content").get(0).path("text").asText());
+            assertEquals(2, started.size(), started::toString);
+            assertTrue(started.containsAll(List.of(alpha, beta)));
+            assertFalse(dropEvent.get());
+            assertEquals(
+                    1,
+                    peerRuntime.getSession(alpha).listEvents(null, 100).events().stream()
+                            .filter(event -> event.type().equals("turn.succeeded"))
+                            .count());
+        } finally {
+            finish.countDown();
+            server.stop(0);
+            httpThreads.shutdownNow();
+            assertTrue(httpThreads.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void apiRestartPreservesAnActiveTurnAndSseResumesFromItsCommittedCursor() throws Exception {
+        var enteredHands = new CountDownLatch(1);
+        var finishTool = new CountDownLatch(1);
+        var provider = mock(Executor.class);
+        when(provider.capabilities()).thenReturn(new Executor.Capabilities(true, false, false));
+        when(provider.startExecution(any()))
+                .thenAnswer(
+                        invocation -> {
+                            ExecutionRequest execution = invocation.getArgument(0);
+                            enteredHands.countDown();
+                            assertTrue(
+                                    finishTool.await(AWAIT_DEADLINE_SECONDS, TimeUnit.SECONDS),
+                                    "API replacement did not release the tool");
+                            return new ExecutionResult(
+                                    ExecutionState.SUCCEEDED,
+                                    null,
+                                    execution.call().arguments().path("value"),
+                                    null);
+                        });
+        var adapter = echoAdapter();
         var session = new SessionKey("tenant", "session");
         var database = directory.resolve("brain.db");
         var http = HttpClient.newHttpClient();

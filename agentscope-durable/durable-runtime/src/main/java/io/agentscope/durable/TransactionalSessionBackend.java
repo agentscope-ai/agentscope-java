@@ -4180,8 +4180,25 @@ public final class TransactionalSessionBackend implements SessionBackend {
         return aggregateEvents(key, before, limit, true);
     }
 
+    @Override
+    public SessionEventPush sessionEventPush(SessionKey session) {
+        var feed = store.sessionEventPush();
+        return feed != null
+                        && store.snapshot(
+                                SessionCommittedLog.key(session), SessionCommittedLog::exists)
+                ? feed
+                : null;
+    }
+
     private EventPage aggregateEvents(SessionKey key, String crossing, int limit, boolean reverse) {
         limit(limit);
+        if (store.sessionEventPush() != null) {
+            var page =
+                    store.snapshot(
+                            SessionCommittedLog.key(key),
+                            tx -> SessionCommittedLog.page(tx, key, crossing, limit, reverse));
+            if (page != null) return page;
+        }
         return inspect(
                 key,
                 (catalogue, now) -> {
@@ -4339,6 +4356,8 @@ public final class TransactionalSessionBackend implements SessionBackend {
         for (long seq = state.retainedAfter + 1; seq <= position; seq++)
             state.tx.put("event:" + positionKey(seq), null);
         state.retainedAfter = position;
+        String stream = state.thread == null ? "" : state.thread.definition.key().threadId();
+        state.tx.pruneSessionEvents(state.session.key(), stream, position);
     }
 
     public record CheckpointRecord(
@@ -4657,22 +4676,23 @@ public final class TransactionalSessionBackend implements SessionBackend {
         }
         long seq = ++s.sequence;
         long occurredAt = s.tx.now();
-        s.tx.put(
-                "event:" + positionKey(seq),
-                DurableJson.value(
-                        new PublicEvent(
-                                "1",
-                                input.eventId(),
-                                s.session.key(),
-                                threadId,
-                                r == null ? null : r.id,
-                                input.runId(),
-                                input.stepId(),
-                                Long.toString(seq),
-                                cursor(s, seq),
-                                occurredAt,
-                                input.type(),
-                                DurableJson.copy(input.data()))));
+        var event =
+                new PublicEvent(
+                        "1",
+                        input.eventId(),
+                        s.session.key(),
+                        threadId,
+                        r == null ? null : r.id,
+                        input.runId(),
+                        input.stepId(),
+                        Long.toString(seq),
+                        cursor(s, seq),
+                        occurredAt,
+                        input.type(),
+                        DurableJson.copy(input.data()));
+        s.tx.put("event:" + positionKey(seq), DurableJson.value(event));
+        s.tx.appendSessionEvent(
+                s.thread == null ? "" : s.thread.definition.key().threadId(), event);
         project(s, input, r == null ? null : r.id, Long.toString(seq), occurredAt);
     }
 

@@ -118,6 +118,47 @@ class SandboxBindingsTest {
     }
 
     @Test
+    void replacementDispatcherPreparesOnceBeforeAnyToolStarts() throws Exception {
+        var fixture = new Fixture();
+        var settled = new AtomicBoolean(true);
+        var db = directory.resolve("prepare.db");
+        var request = request("after-preparation", "pwd");
+        try (var store = JdbcRecordStore.sqlite(db);
+                var dispatcher = manager(store, fixture, settled)) {
+            dispatcher.requestPreparation(binding);
+            dispatcher.requestPreparation(binding);
+            var executor = dispatcher.executor(binding, tool);
+            assertThrows(DurableException.class, () -> executor.validateStart(request));
+            assertThrows(DurableException.class, () -> executor.startExecution(request));
+            assertEquals(0, fixture.creations.get());
+        }
+        try (var store = JdbcRecordStore.sqlite(db);
+                var replacement = manager(store, fixture, settled)) {
+            replacement.tickPreparation();
+            assertTrue(replacement.status(binding).ready());
+            replacement.tickPreparation();
+            var executor = replacement.executor(binding, tool);
+            executor.validateStart(request);
+            executor.startExecution(request);
+            assertEquals(ExecutionState.SUCCEEDED, terminal(executor, request).state());
+            assertEquals(1, fixture.creations.get());
+        }
+    }
+
+    @Test
+    void deletionCancelsUnstartedPreparation() throws Exception {
+        var fixture = new Fixture();
+        try (var store = JdbcRecordStore.sqlite(directory.resolve("prepare-delete.db"));
+                var dispatcher = manager(store, fixture, new AtomicBoolean(true))) {
+            dispatcher.requestPreparation(binding);
+            dispatcher.requestDeletion(binding);
+            dispatcher.tickPreparation();
+            assertTrue(dispatcher.status(binding).deleted());
+            assertEquals(0, fixture.creations.get());
+        }
+    }
+
+    @Test
     void targetResolutionFailureCanRetryWithoutRecordingAnExternalCreation() throws Exception {
         var fixture = new Fixture();
         var unavailable = new AtomicBoolean(true);
