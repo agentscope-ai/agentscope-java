@@ -109,6 +109,12 @@ Brain 先提交恢复位置和模型请求意图。Worker 按路由认领请求�
 并在内存中聚合分片。生成结束后，Worker 保存完整结果，原子提交结果引用、终态和原 Thread 的就绪条件。
 Brain 读取一次完整结果，从已保存的位置继续原生循环。同一 Thread 的后续 Turn 等当前 Turn 结束后再执行。
 
+原生模型直接执行时，保留 Agent 的 `modelExecutionConfig` 和
+`GenerateOptions.executionConfig`。使用 Model Worker 时，连接参数和 `executionConfig`
+由 Worker 自己配置；请在 Worker 的模型上设置 Provider 超时与重试。
+`withModelExecutions(executions, route, timeout)` 设置 Brain 的回包期限，
+`DurableRuntime.recoveryPolicy` 控制 Turn 恢复。
+
 本地部署可用 SQLite 保存状态和完整结果。
 
 ```java

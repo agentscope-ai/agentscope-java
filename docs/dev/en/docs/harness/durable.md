@@ -130,6 +130,12 @@ the ready condition for the waiting Thread. The Brain reads the completed result
 once and resumes the native loop at the saved position. Later Turns on the same
 Thread remain queued until the current Turn settles.
 
+Direct native model calls retain the Agent's `modelExecutionConfig` and
+`GenerateOptions.executionConfig`. With a Model Worker, connection settings and
+`executionConfig` stay with the Worker: configure provider timeouts and retries on
+the Worker's model. `withModelExecutions(executions, route, timeout)` sets the
+Brain's reply deadline; `DurableRuntime.recoveryPolicy` controls Turn recovery.
+
 For a local deployment, use SQLite for both records and result bytes:
 
 ```java
