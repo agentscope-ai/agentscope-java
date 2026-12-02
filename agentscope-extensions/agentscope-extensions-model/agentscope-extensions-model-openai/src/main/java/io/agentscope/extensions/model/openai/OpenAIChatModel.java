@@ -32,8 +32,8 @@ import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.model.transport.HttpTransport;
 import io.agentscope.core.model.transport.HttpTransportConfig;
 import io.agentscope.core.model.transport.HttpTransportFactory;
-import io.agentscope.core.model.transport.OkHttpTransport;
 import io.agentscope.core.model.transport.ProxyConfig;
+import io.agentscope.core.model.transport.ReactorNettyHttpTransport;
 import io.agentscope.extensions.model.openai.dto.OpenAIMessage;
 import io.agentscope.extensions.model.openai.dto.OpenAIRequest;
 import io.agentscope.extensions.model.openai.dto.OpenAIResponse;
@@ -103,6 +103,11 @@ public class OpenAIChatModel extends ChatModelBase {
         this.formatter = formatter != null ? formatter : new OpenAIChatFormatter();
         this.configuredOptions = configuredOptions;
         this.strictJsonSchema = strictJsonSchema;
+    }
+
+    @Override
+    public boolean observesProviderAttempts() {
+        return true;
     }
 
     @Override
@@ -426,7 +431,7 @@ public class OpenAIChatModel extends ChatModelBase {
         }
 
         /**
-         * Configure the managed OkHttp transport for this model. Start with
+         * Configure the managed HTTP transport for this model. Start with
          * {@link OpenAIChatModel#httpTransportDefaults()} to customize selected settings.
          * An explicit {@link #httpTransport(HttpTransport)} takes precedence.
          */
@@ -444,7 +449,7 @@ public class OpenAIChatModel extends ChatModelBase {
          * determined as follows:
          *
          * <ul>
-         *   <li>If only {@code proxy()} is called: the default {@link OkHttpTransport}
+         *   <li>If only {@code proxy()} is called: the default {@link ReactorNettyHttpTransport}
          *       is used with the specified proxy configuration applied.
          *   <li>If only {@code httpTransport()} is called: the provided transport is
          *       used as-is (proxy must be configured within the transport's own
@@ -618,14 +623,14 @@ public class OpenAIChatModel extends ChatModelBase {
                         httpTransportConfig != null
                                 ? httpTransportConfig
                                 : httpTransportDefaults().proxy(proxyConfig).build();
-                var transport = new OkHttpTransport(config);
+                var transport = new ReactorNettyHttpTransport(config);
                 HttpTransportFactory.register(transport);
                 return transport;
             }
 
             return HttpTransportFactory.getDefault(
                     OpenAIChatModel.class,
-                    () -> new OkHttpTransport(httpTransportDefaults().build()));
+                    () -> new ReactorNettyHttpTransport(httpTransportDefaults().build()));
         }
     }
 }

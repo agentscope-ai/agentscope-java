@@ -245,12 +245,9 @@ class DurableHttpRecoveryTest {
                             executor.tick(errors::add);
                             try {
                                 for (var key : ledger.pendingPublications(100)) {
-                                    ledger.pendingEvent(key)
-                                            .ifPresent(
-                                                    event -> {
-                                                        executor.receive(event);
-                                                        ledger.published(event);
-                                                    });
+                                    var events = ledger.pendingEvents(key, 100);
+                                    events.forEach(executor::receive);
+                                    ledger.published(events);
                                 }
                             } catch (RuntimeException error) {
                                 errors.add(error);
