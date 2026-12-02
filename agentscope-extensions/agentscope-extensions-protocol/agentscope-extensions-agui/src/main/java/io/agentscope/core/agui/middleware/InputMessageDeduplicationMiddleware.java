@@ -15,31 +15,52 @@
  */
 package io.agentscope.core.agui.middleware;
 
+import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.event.AgentResultEvent;
+import io.agentscope.core.event.RequestStopEvent;
+import io.agentscope.core.message.AssistantMessage;
+import io.agentscope.core.message.AudioBlock;
+import io.agentscope.core.message.Base64Source;
 import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.message.DataBlock;
+import io.agentscope.core.message.DocumentBlock;
+import io.agentscope.core.message.FileIdSource;
+import io.agentscope.core.message.GenerateReason;
+import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.Source;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolCallState;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.message.URLSource;
+import io.agentscope.core.message.VideoBlock;
+import io.agentscope.core.middleware.ActingInput;
+import io.agentscope.core.middleware.AgentInput;
 import io.agentscope.core.middleware.MiddlewareBase;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.tool.ToolResultMessageBuilder;
 import io.agentscope.core.util.MessageUtils;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import reactor.core.publisher.Flux;
 
 /**
  * Hands an agent only the messages of a resent conversation that it does not hold yet, for a
@@ -47,6 +68,10 @@ import org.slf4j.LoggerFactory;
  * conversation is not cut. Register it only on an agent that keeps its conversation across calls:
  * on any other agent the front end's messages are the only copy. The middleware runs in
  * {@link #onAgentStateReady} and replaces the input in place; {@link InputDelta} has the rules.
+ * A new user message cancels the calls still waiting for a result only on an agent that has
+ * {@code enablePendingToolRecovery} enabled; without it the run fails and they keep waiting. A
+ * replay that leaves nothing while the agent waits for a tool result ends the call as a
+ * suspension that names the waiting calls; {@link #onActing} and {@link #onAgent} make it so.
  *
  * <pre>{@code
  * ReActAgent agent = ReActAgent.builder()
@@ -61,8 +86,16 @@ public class InputMessageDeduplicationMiddleware implements MiddlewareBase {
     private static final String HARNESS_SYNTHETIC_KEY = "synthetic";
 
     /**
+     * The mark of a call whose input was a replay that left the agent waiting for a tool result. It
+     * is kept on the {@link RuntimeContext} of that call, where {@link #onActing} reads it.
+     */
+    private record StillWaiting() {}
+
+    /**
      * Runs before default-order business middlewares, so they observe the deduplicated input.
-     * Middleware that rewrites the input should use a lower {@code order()}.
+     * Middleware that rewrites the input should use a lower {@code order()}. Around acting and
+     * around the call it runs before them too, so that a replay ends before another middleware
+     * sees a tool call.
      */
     static final int ORDER = 1000;
 
@@ -71,7 +104,10 @@ public class InputMessageDeduplicationMiddleware implements MiddlewareBase {
 
     @Override
     public Set<ExtensionPoint> activePoints() {
-        return EnumSet.of(ExtensionPoint.ON_AGENT_STATE_READY);
+        return EnumSet.of(
+                ExtensionPoint.ON_AGENT,
+                ExtensionPoint.ON_AGENT_STATE_READY,
+                ExtensionPoint.ON_ACTING);
     }
 
     @Override
@@ -80,12 +116,14 @@ public class InputMessageDeduplicationMiddleware implements MiddlewareBase {
     }
 
     /**
-     * Replaces {@code inputMessages} in place with the messages the agent does not hold yet. Does
-     * nothing when the conversation or the input is empty. The state is not modified.
+     * Replaces {@code inputMessages} in place with the messages the agent does not hold yet, and
+     * marks the call when a replay leaves nothing while the agent waits for a result. The input is
+     * left alone when the conversation or the input is empty. The state is not modified.
      */
     @Override
     public void onAgentStateReady(
             Agent agent, RuntimeContext ctx, AgentState state, List<Msg> inputMessages) {
+        ctx.put(StillWaiting.class, null);
         List<Msg> conversation = state.getContext();
         if (conversation == null
                 || conversation.isEmpty()
@@ -95,7 +133,10 @@ public class InputMessageDeduplicationMiddleware implements MiddlewareBase {
         }
         InputDelta.Result delta =
                 InputDelta.extract(
-                        conversation, inputMessages, agent == null ? null : agent.getName());
+                        conversation,
+                        inputMessages,
+                        agent == null ? null : agent.getName(),
+                        recoversPendingCalls(agent));
         LOGGER.debug(
                 "input message dedup: {} incoming messages, {} handed to the agent (session {})",
                 inputMessages.size(),
@@ -103,6 +144,82 @@ public class InputMessageDeduplicationMiddleware implements MiddlewareBase {
                 ctx.getSessionId());
         inputMessages.clear();
         inputMessages.addAll(delta.messages());
+        ctx.put(StillWaiting.class, delta.leftWaiting().isEmpty() ? null : new StillWaiting());
+    }
+
+    /**
+     * Puts into the result of such a replay the calls the agent keeps waiting for. The result is
+     * told by its shape and the calls are taken from the call's state, not from the mark: with a
+     * thread journal the agent hands this hook another copy of the context.
+     */
+    @Override
+    public Flux<AgentEvent> onAgent(
+            Agent agent,
+            RuntimeContext ctx,
+            AgentInput input,
+            Function<AgentInput, Flux<AgentEvent>> next) {
+        return next.apply(input)
+                .map(
+                        event ->
+                                event instanceof AgentResultEvent result
+                                                && isEmptySuspension(result.getResult())
+                                        ? new AgentResultEvent(
+                                                suspended(agent.getName(), waitingCalls(ctx)))
+                                        : event);
+    }
+
+    /** Ends the acting phase of such a replay without handing the agent a tool call. */
+    @Override
+    public Flux<AgentEvent> onActing(
+            Agent agent,
+            RuntimeContext ctx,
+            ActingInput input,
+            Function<ActingInput, Flux<AgentEvent>> next) {
+        StillWaiting waiting = ctx.get(StillWaiting.class);
+        return waiting == null
+                ? next.apply(input)
+                : Flux.just(
+                        new RequestStopEvent(
+                                "The input repeats what the agent holds",
+                                GenerateReason.TOOL_SUSPENDED));
+    }
+
+    /** The calls of the call's conversation that still wait for their result. */
+    private static List<ToolUseBlock> waitingCalls(RuntimeContext ctx) {
+        AgentState state = ctx.getAgentState();
+        List<Msg> conversation =
+                state == null || state.getContext() == null ? List.of() : state.getContext();
+        return InputDelta.pendingCalls(conversation, MessageUtils.pendingToolUseIds(conversation));
+    }
+
+    /** Tells whether the message is the suspension without calls that acting ends a replay with. */
+    private static boolean isEmptySuspension(Msg message) {
+        return message != null
+                && message.getGenerateReason() == GenerateReason.TOOL_SUSPENDED
+                && message.getContent().isEmpty();
+    }
+
+    /** A reply that holds the calls, each with the marker of its suspended result. */
+    private static Msg suspended(String agentName, List<ToolUseBlock> calls) {
+        List<ContentBlock> content = new ArrayList<>();
+        for (ToolUseBlock call : calls) {
+            content.add(call);
+            content.add(ToolResultBlock.suspended(call));
+        }
+        return AssistantMessage.builder()
+                .name(agentName)
+                .content(content)
+                .generateReason(GenerateReason.TOOL_SUSPENDED)
+                .build();
+    }
+
+    /**
+     * Tells whether the agent closes a call that a new message leaves without its result, which is
+     * what its builder's {@code enablePendingToolRecovery} turns on. The middleware cancels a
+     * waiting call only then.
+     */
+    private static boolean recoversPendingCalls(Agent agent) {
+        return agent instanceof ReActAgent reactAgent && reactAgent.isPendingToolRecoveryEnabled();
     }
 
     /**
@@ -110,21 +227,32 @@ public class InputMessageDeduplicationMiddleware implements MiddlewareBase {
      *
      * <p>The newest conversation message the input repeats is the anchor: what follows its
      * counterpart is new, what lies in front of it is left out. Of the conversation, the newest 16
-     * messages a client can show are examined, and up to 256 it cannot show. Messages repeat each
-     * other by tool call id, by role, text and attachments, or, without text, by id; a repetition
-     * is a resend when it is the first input message, when no message of the client follows the
+     * messages a client can show are examined, and up to 256 it cannot show. What makes a message
+     * repeat another is in {@link MessageFingerprint}; a repetition is a resend when it is the
+     * first input message behind resent reasoning, when no message of the client follows the
      * anchor, or when the pairs in front of it line up. The text of a user message alone is not
      * enough: under another id it also takes a pair that repeats a reply or tool call, and no user
      * message under its own id.
      *
-     * <p>Also left out: resent reasoning, copies of messages the framework added, and tool results
-     * the agent is not waiting for. While the agent waits, the results it waits for and the answer
-     * to a call needing approval reach it wherever the client put them. A new user message then
-     * cancels every call still without a result, so that the agent goes on, unless a call needs
-     * approval.
+     * <p>Also left out: resent reasoning, tool results the agent is not waiting for, and, at the
+     * head of what follows the anchor, user messages that copy in order the messages the framework
+     * added behind it, which only a transcript rebuilt from the conversation holds. Nothing is left
+     * out that way without an anchor, and a user message with the same text that does not stand
+     * there is new input. While the agent waits, the results it waits for and the answer to a call
+     * needing approval reach it wherever the client put them. A new user message then cancels
+     * every call still without a result, so that the agent goes on, but only on an agent with
+     * pending-tool recovery turned on; otherwise the agent refuses the message and the calls keep
+     * waiting. A call that needs approval is never cancelled.
+     *
+     * <p>When nothing reaches the agent while it waits for a result, the call ends as a suspension
+     * that names the waiting calls, and they are not requested again until their results arrive.
+     * A call without any input is not a replay: the agent resumes the calls then.
      *
      * <p>When nothing new is left and the agent waits for no result, the last user message is
-     * handed over again for the agent to answer, unless the conversation ends with it unanswered.
+     * handed over again for the agent to answer, whether the input ends with that question, as
+     * when a front end regenerates, or with the reply to it, as when a completed run is retried.
+     * The agent then answers a second time, unless the conversation ends with the question
+     * unanswered.
      */
     static final class InputDelta {
 
@@ -144,23 +272,35 @@ public class InputMessageDeduplicationMiddleware implements MiddlewareBase {
         private static final String CANCELLED =
                 "The call was cancelled: the user sent a new message before the result arrived.";
 
-        /** The messages that reach the agent, and whether the input repeated the conversation. */
-        record Result(List<Msg> messages, boolean overlapFound) {}
+        /**
+         * The messages that reach the agent, whether the input repeated the conversation, and the
+         * calls a replay leaves the agent waiting for: none unless nothing reaches the agent while
+         * a call waits for its result and not for approval.
+         */
+        record Result(List<Msg> messages, boolean overlapFound, List<ToolUseBlock> leftWaiting) {}
 
         private InputDelta() {}
 
-        /** Same as {@link #extract(List, List, String)} under no agent's name. */
+        /** Same as {@link #extract(List, List, String, boolean)} under no agent's name and on an
+         * agent that does not recover pending calls. */
         static Result extract(List<Msg> conversation, List<Msg> input) {
-            return extract(conversation, input, null);
+            return extract(conversation, input, null, false);
         }
 
-        /** Returns what reaches the agent. Cancelled tool results carry {@code agentName}. */
-        static Result extract(List<Msg> conversation, List<Msg> input, String agentName) {
+        /**
+         * Returns what reaches the agent. Cancelled tool results carry {@code agentName}, and are
+         * added only when the agent {@code recoversPendingCalls}.
+         */
+        static Result extract(
+                List<Msg> conversation,
+                List<Msg> input,
+                String agentName,
+                boolean recoversPendingCalls) {
             if (conversation == null
                     || conversation.isEmpty()
                     || input == null
                     || input.isEmpty()) {
-                return new Result(copy(input), false);
+                return new Result(copy(input), false, List.of());
             }
             List<MessageFingerprint> context =
                     fingerprints(conversation, repeatedIds(conversation));
@@ -172,23 +312,27 @@ public class InputMessageDeduplicationMiddleware implements MiddlewareBase {
                     calls.stream().anyMatch(call -> call.getState() == ToolCallState.ASKING);
             int[] anchor = locateAnchor(context, resend);
 
-            List<Msg> delta = new ArrayList<>();
+            int tailFrom = anchor == null ? 0 : anchor[1] + 1;
+            List<Msg> delta =
+                    withoutFrameworkCopies(
+                            withoutResentReasoning(input.subList(tailFrom, input.size())),
+                            conversation,
+                            context,
+                            anchor);
             if (waiting) {
-                delta.addAll(awaitedInFront(input, anchor, pending, asking));
-            }
-            delta.addAll(input.subList(anchor == null ? 0 : anchor[1] + 1, input.size()));
-            delta = withoutResentReasoning(delta);
-            delta = withoutFrameworkMessages(delta, conversation);
-            if (waiting) {
+                delta.addAll(0, awaitedInFront(input, anchor, pending, asking));
                 delta = withoutToolResults(delta, pending::contains);
-                delta = withCancelledCalls(delta, calls, asking, agentName);
+                if (recoversPendingCalls) {
+                    delta = withCancelledCalls(delta, calls, asking, agentName);
+                }
             } else {
                 delta = withoutToolResults(delta, id -> false);
             }
             if (anchor != null && delta.isEmpty() && !waiting && agentWroteLast(conversation)) {
                 restoreLastUserPrompt(conversation, delta);
             }
-            return new Result(delta, anchor != null);
+            boolean leftWaiting = waiting && !asking && delta.isEmpty();
+            return new Result(delta, anchor != null, leftWaiting ? calls : List.of());
         }
 
         /** What the agent waits for in the cut-off part of the input, where a client may send a
@@ -239,7 +383,7 @@ public class InputMessageDeduplicationMiddleware implements MiddlewareBase {
                     k >= 0 && shown < SHOWN_WINDOW && hidden < HIDDEN_LIMIT;
                     k--) {
                 MessageFingerprint anchor = context.get(k);
-                if (anchor == null || anchor.isDelivery()) {
+                if (anchor == null || anchor.delivery()) {
                     continue;
                 }
                 if (anchor.clientCanShow()) {
@@ -268,7 +412,7 @@ public class InputMessageDeduplicationMiddleware implements MiddlewareBase {
             boolean lastOfTheClient = false;
             for (int i = resend.size() - 1; i >= 0; i--) {
                 MessageFingerprint candidate = resend.get(i);
-                if (candidate == null || candidate.isDelivery()) {
+                if (candidate == null || candidate.delivery()) {
                     continue;
                 }
                 Match match = anchor.repeats(candidate);
@@ -279,7 +423,9 @@ public class InputMessageDeduplicationMiddleware implements MiddlewareBase {
                     lastOfTheClientLookedUp = true;
                     lastOfTheClient = noClientMessageFollows(k, context);
                 }
-                if (match == Match.SURE && (i == 0 || lastOfTheClient)) {
+                // Resent reasoning in front of a counterpart is no pair, so a counterpart that
+                // follows nothing but reasoning stands first, like the one at index 0.
+                if (match == Match.SURE && (precedingMessage(resend, i) < 0 || lastOfTheClient)) {
                     return i;
                 }
                 if (linesUp(match, k, i, context, resend, shownBefore)) {
@@ -311,7 +457,7 @@ public class InputMessageDeduplicationMiddleware implements MiddlewareBase {
                 Match inFront =
                         inFrontOf == null ? Match.NONE : repeatsInFront(inFrontOf, resend.get(j));
                 // A message the framework added, or a tool result the client left out: not a pair.
-                if (inFrontOf == null || (inFront == Match.NONE && inFrontOf.isDelivery())) {
+                if (inFrontOf == null || (inFront == Match.NONE && inFrontOf.delivery())) {
                     q--;
                     pairs--;
                     continue;
@@ -345,7 +491,7 @@ public class InputMessageDeduplicationMiddleware implements MiddlewareBase {
         /** A tool result is repeated only by an input message that delivers it. */
         private static Match repeatsInFront(
                 MessageFingerprint inFrontOf, MessageFingerprint inFront) {
-            return inFrontOf.isDelivery()
+            return inFrontOf.delivery()
                     ? inFrontOf.repeatsResult(inFront)
                     : inFrontOf.repeats(inFront);
         }
@@ -364,12 +510,11 @@ public class InputMessageDeduplicationMiddleware implements MiddlewareBase {
             return shownBefore;
         }
 
-        /** The nearest input index before {@code at} whose message can line up; reasoning is
-         * skipped. */
+        /** The nearest input index before {@code at} that can line up; reasoning is skipped. */
         private static int precedingMessage(List<MessageFingerprint> resend, int at) {
             for (int p = at - 1; p >= 0; p--) {
                 MessageFingerprint earlier = resend.get(p);
-                if (earlier != null && !earlier.isResentReasoning()) {
+                if (earlier != null && !earlier.resentReasoning()) {
                     return p;
                 }
             }
@@ -401,32 +546,52 @@ public class InputMessageDeduplicationMiddleware implements MiddlewareBase {
         }
 
         /**
-         * Returns the delta without the user messages that have the text of a message the framework
-         * added, which only a transcript rebuilt from the conversation can hold.
+         * Returns the delta without the user messages at its head that copy, in order, the messages
+         * the framework added behind the anchor, as {@link InputDelta} tells. The results and
+         * approvals a client puts at the head stay.
          */
-        private static List<Msg> withoutFrameworkMessages(List<Msg> delta, List<Msg> conversation) {
-            Set<String> texts = new HashSet<>();
-            for (Msg message : conversation) {
-                if (message != null && isSynthetic(message)) {
-                    String text = collapse(message.getTextContent());
-                    if (!text.isEmpty()) {
-                        texts.add(text);
-                    }
+        private static List<Msg> withoutFrameworkCopies(
+                List<Msg> delta,
+                List<Msg> conversation,
+                List<MessageFingerprint> context,
+                int[] anchor) {
+            List<String> added = new ArrayList<>();
+            for (int k = anchor == null ? conversation.size() : anchor[0] + 1;
+                    k < conversation.size();
+                    k++) {
+                Msg message = conversation.get(k);
+                String text = message == null ? "" : collapse(message.getTextContent());
+                if (context.get(k) == null && !text.isEmpty()) {
+                    added.add(text);
                 }
-            }
-            if (texts.isEmpty()) {
-                return delta;
             }
             List<Msg> kept = new ArrayList<>(delta.size());
+            boolean atHead = true;
+            int copied = 0;
             for (Msg message : delta) {
-                if (message != null
-                        && message.getRole() == MsgRole.USER
-                        && texts.contains(collapse(message.getTextContent()))) {
-                    continue;
+                boolean copy =
+                        atHead && copied < added.size() && isCopyOf(message, added.get(copied));
+                if (copy) {
+                    copied++;
+                } else {
+                    atHead = atHead && isResumeEntry(message);
+                    kept.add(message);
                 }
-                kept.add(message);
             }
             return kept;
+        }
+
+        /** Tells whether the message is a user message that carries exactly the given text. */
+        private static boolean isCopyOf(Msg candidate, String text) {
+            return candidate != null
+                    && candidate.getRole() == MsgRole.USER
+                    && text.equals(collapse(candidate.getTextContent()));
+        }
+
+        /** Tells whether the message is a tool result or an approval sent to resume the agent. */
+        private static boolean isResumeEntry(Msg message) {
+            return message != null
+                    && (message.getRole() == MsgRole.TOOL || isConfirmation(message));
         }
 
         /** Returns the delta without the tool results {@code awaited} rejects. A message left
@@ -501,18 +666,11 @@ public class InputMessageDeduplicationMiddleware implements MiddlewareBase {
         /** Returns the calls the agent waits for the result of. */
         private static List<ToolUseBlock> pendingCalls(
                 List<Msg> conversation, Set<String> pending) {
-            List<ToolUseBlock> calls = new ArrayList<>();
-            for (Msg message : conversation) {
-                if (message == null) {
-                    continue;
-                }
-                for (ToolUseBlock call : message.getContentBlocks(ToolUseBlock.class)) {
-                    if (pending.contains(call.getId())) {
-                        calls.add(call);
-                    }
-                }
-            }
-            return calls;
+            return conversation.stream()
+                    .filter(Objects::nonNull)
+                    .flatMap(message -> message.getContentBlocks(ToolUseBlock.class).stream())
+                    .filter(call -> pending.contains(call.getId()))
+                    .toList();
         }
 
         /** Tells whether the delta carries a message the user wrote. */
@@ -644,10 +802,20 @@ public class InputMessageDeduplicationMiddleware implements MiddlewareBase {
 
     /**
      * What identifies a resent message: its tool call ids and tool result ids, its text up to
-     * whitespace, its attachments, and the id of a user message while the client keeps its ids.
-     * An assistant message's id does not count: the agent generates it and never sends it.
+     * whitespace, its attachments, the id of a user message while the client keeps its ids, and
+     * the id of a message without text. A user message's attachments count by what they hold, not
+     * by their kind alone. An assistant message's id does not count: the agent never sends it.
      */
-    private static final class MessageFingerprint {
+    private record MessageFingerprint(
+            MsgRole role,
+            String id,
+            String text,
+            Set<String> toolCallIds,
+            List<Class<? extends ContentBlock>> attachments,
+            List<Source> sources,
+            boolean resentReasoning,
+            Set<String> toolResultIds,
+            boolean delivery) {
 
         private static final Set<Class<? extends ContentBlock>> CARRIED_CONTENT =
                 Set.of(
@@ -656,32 +824,11 @@ public class InputMessageDeduplicationMiddleware implements MiddlewareBase {
                         ToolUseBlock.class,
                         ToolResultBlock.class);
 
-        private final MsgRole role;
-        private final String id;
-        private final String text;
-        private final Set<String> toolCallIds;
-        private final List<Class<? extends ContentBlock>> attachments;
-        private final boolean resentReasoning;
-        private final Set<String> toolResultIds;
-        private final boolean delivery;
-
-        private MessageFingerprint(
-                MsgRole role,
-                String id,
-                String text,
-                Set<String> toolCallIds,
-                List<Class<? extends ContentBlock>> attachments,
-                boolean resentReasoning,
-                Set<String> toolResultIds,
-                boolean delivery) {
-            this.role = role;
-            this.id = id;
-            this.text = text;
-            this.toolCallIds = toolCallIds;
-            this.attachments = attachments;
-            this.resentReasoning = resentReasoning;
-            this.toolResultIds = toolResultIds;
-            this.delivery = delivery;
+        /** How surely two attachments are the same one. */
+        private enum AttachmentMatch {
+            SAME,
+            ANOTHER,
+            UNKNOWN
         }
 
         /** Builds the fingerprint of a message. */
@@ -708,88 +855,162 @@ public class InputMessageDeduplicationMiddleware implements MiddlewareBase {
                     }
                 }
             }
+            List<Class<? extends ContentBlock>> attachments = new ArrayList<>();
+            List<Source> sources = new ArrayList<>();
+            for (ContentBlock block : content) {
+                if (!CARRIED_CONTENT.contains(block.getClass())) {
+                    attachments.add(block.getClass());
+                    sources.add(sourceOf(block));
+                }
+            }
             return new MessageFingerprint(
                     message.getRole(),
                     id,
                     InputDelta.collapse(message.getTextContent()),
                     toolCallIds,
-                    content.stream()
-                            .map(ContentBlock::getClass)
-                            .filter(type -> !CARRIED_CONTENT.contains(type))
-                            .toList(),
+                    attachments,
+                    sources,
                     message.getRole() == MsgRole.ASSISTANT && InputDelta.isReasoningOnly(content),
                     toolResultIds,
                     delivery);
         }
 
+        /** Where the content of a block of media comes from, or {@code null} for another block. */
+        private static Source sourceOf(ContentBlock block) {
+            if (block instanceof ImageBlock image) {
+                return image.getSource();
+            }
+            if (block instanceof AudioBlock audio) {
+                return audio.getSource();
+            }
+            if (block instanceof VideoBlock video) {
+                return video.getSource();
+            }
+            if (block instanceof DocumentBlock document) {
+                return document.getSource();
+            }
+            if (block instanceof DataBlock data) {
+                return data.getSource();
+            }
+            return null;
+        }
+
+        /**
+         * How surely the attachments are the same ones: another message when an attachment that
+         * can be compared differs, and unknown where one cannot be compared.
+         */
+        private AttachmentMatch attachmentMatch(MessageFingerprint other) {
+            AttachmentMatch match = AttachmentMatch.SAME;
+            for (int i = 0; i < sources().size(); i++) {
+                AttachmentMatch one = identity(sources().get(i), other.sources().get(i));
+                if (one == AttachmentMatch.ANOTHER) {
+                    return AttachmentMatch.ANOTHER;
+                }
+                if (one == AttachmentMatch.UNKNOWN) {
+                    match = AttachmentMatch.UNKNOWN;
+                }
+            }
+            return match;
+        }
+
+        /**
+         * How surely two sources hold the same content. The media type is left out: the same
+         * picture may come with another one or with none. Two sources of kinds the middleware
+         * knows are the same only when they are of one kind and hold the same content. A source
+         * of another kind is the same only while it equals the other.
+         */
+        private static AttachmentMatch identity(Source first, Source second) {
+            if (first instanceof URLSource one && second instanceof URLSource two) {
+                return one.getUrl().equals(two.getUrl())
+                        ? AttachmentMatch.SAME
+                        : AttachmentMatch.ANOTHER;
+            }
+            if (first instanceof Base64Source one && second instanceof Base64Source two) {
+                return one.getData().equals(two.getData())
+                        ? AttachmentMatch.SAME
+                        : AttachmentMatch.ANOTHER;
+            }
+            if (first instanceof FileIdSource one && second instanceof FileIdSource two) {
+                boolean same =
+                        one.getProvider().equals(two.getProvider())
+                                && one.getFileId().equals(two.getFileId());
+                return same ? AttachmentMatch.SAME : AttachmentMatch.ANOTHER;
+            }
+            // Two attachments the middleware can look into that are not of one kind are two
+            // attachments; whether one it cannot look into is the same is left to the id.
+            if (known(first) && known(second)) {
+                return AttachmentMatch.ANOTHER;
+            }
+            return first != null && first.equals(second)
+                    ? AttachmentMatch.SAME
+                    : AttachmentMatch.UNKNOWN;
+        }
+
+        /** Tells whether the source is of a kind the middleware can look into. */
+        private static boolean known(Source source) {
+            return source instanceof URLSource
+                    || source instanceof Base64Source
+                    || source instanceof FileIdSource;
+        }
+
         /**
          * Tells how surely the input message repeats this conversation message: {@link Match#NONE}
          * unless the roles agree and they share a tool call id, or their text and attachments, or,
-         * having no text, their id.
+         * having no text, their id. For a user message the attachments have to be the same ones,
+         * and where one cannot be compared the id has to agree.
          */
         private Match repeats(MessageFingerprint other) {
-            if (delivery || other.delivery || role == null || role != other.role) {
+            if (delivery() || other.delivery() || role() == null || role() != other.role()) {
                 return Match.NONE;
             }
-            if (shares(toolCallIds, other.toolCallIds)) {
+            if (!Collections.disjoint(toolCallIds(), other.toolCallIds())) {
                 return Match.SURE;
             }
-            if (!attachments.equals(other.attachments)) {
+            if (!attachments().equals(other.attachments())) {
                 return Match.NONE;
             }
-            if (text.isEmpty() || other.text.isEmpty()) {
+            boolean sameId = id() != null && id().equals(other.id());
+            boolean user = role() == MsgRole.USER;
+            if (text().isEmpty() || other.text().isEmpty()) {
                 // A copy with text where the other has none was edited: it is another message.
-                return text.isEmpty() && other.text.isEmpty() && id != null && id.equals(other.id)
+                return text().isEmpty()
+                                && other.text().isEmpty()
+                                && sameId
+                                && (!user || attachmentMatch(other) != AttachmentMatch.ANOTHER)
                         ? Match.SURE
                         : Match.NONE;
             }
-            if (!text.equals(other.text)) {
+            if (!text().equals(other.text())) {
                 return Match.NONE;
+            }
+            if (user) {
+                // The attachments of a user message have to be the same ones: the same words with
+                // another picture are a new message. Where one cannot be compared, only the id
+                // tells a resend.
+                AttachmentMatch match = attachmentMatch(other);
+                if (match == AttachmentMatch.ANOTHER
+                        || match == AttachmentMatch.UNKNOWN && !sameId) {
+                    return Match.NONE;
+                }
             }
             // A client has assistant, tool and system text only by repeating the agent's. A user
             // message it may write again, so the id has to agree for the repetition to be sure.
-            boolean sure = role != MsgRole.USER || (id != null && id.equals(other.id));
+            boolean sure = !user || sameId;
             return sure ? Match.SURE : Match.WEAK;
         }
 
         /** Tells whether the input message delivers the tool result this message holds. */
         private Match repeatsResult(MessageFingerprint other) {
-            return delivery && other.delivery && shares(toolResultIds, other.toolResultIds)
+            return delivery()
+                            && other.delivery()
+                            && !Collections.disjoint(toolResultIds(), other.toolResultIds())
                     ? Match.SURE
                     : Match.NONE;
         }
 
-        /** Tells whether the message is a tool message that delivers a result. */
-        private boolean isDelivery() {
-            return delivery;
-        }
-
         /** Tells whether a client can show the message: it has text, or the user wrote it. */
         private boolean clientCanShow() {
-            return !text.isEmpty() || role == MsgRole.USER;
-        }
-
-        /** Tells whether the message is nothing but reasoning that a client resent. */
-        private boolean isResentReasoning() {
-            return resentReasoning;
-        }
-
-        private MsgRole role() {
-            return role;
-        }
-
-        private static boolean shares(Set<String> first, Set<String> second) {
-            if (first.isEmpty() || second.isEmpty()) {
-                return false;
-            }
-            Set<String> smaller = first.size() <= second.size() ? first : second;
-            Set<String> larger = smaller == first ? second : first;
-            for (String id : smaller) {
-                if (larger.contains(id)) {
-                    return true;
-                }
-            }
-            return false;
+            return !text().isEmpty() || role() == MsgRole.USER;
         }
     }
 }

@@ -28,10 +28,13 @@ import io.agentscope.core.agui.adapter.AguiAgentAdapter;
 import io.agentscope.core.agui.event.AguiEvent;
 import io.agentscope.core.agui.middleware.InputMessageDeduplicationMiddleware;
 import io.agentscope.core.agui.model.AguiMessage;
+import io.agentscope.core.agui.model.AguiTool;
 import io.agentscope.core.agui.model.RunAgentInput;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.state.InMemoryAgentStateStore;
@@ -39,9 +42,12 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 
 /**
@@ -52,6 +58,14 @@ import reactor.core.publisher.Flux;
 class HarnessInputMessageDeduplicationTest {
 
     private static final Duration TIMEOUT = Duration.ofSeconds(20);
+
+    /** The front-end tool the agent asks the client to run. */
+    private static final List<AguiTool> FRONT_END_TOOL =
+            List.of(
+                    new AguiTool(
+                            "lookup",
+                            "runs in the browser",
+                            Map.of("type", "object", "properties", Map.of())));
 
     @TempDir Path workspace;
 
@@ -147,6 +161,70 @@ class HarnessInputMessageDeduplicationTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void newMessageWhileAFrontEndToolWaits_closesTheCallOnlyWithPendingToolRecovery(
+            boolean recovery) throws Exception {
+        when(mockModel.getModelName()).thenReturn("stub");
+        List<ChatResponse> answers = new ArrayList<>(List.of(toolCallResponse("lookup", "call_1")));
+        when(mockModel.stream(anyList(), any(), any()))
+                .thenAnswer(
+                        invocation -> {
+                            modelInputs.add(new ArrayList<>(invocation.getArgument(0)));
+                            return Flux.just(
+                                    answers.isEmpty() ? textResponse("done") : answers.remove(0));
+                        });
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("harness-recovery")
+                        .model(mockModel)
+                        .workspace(workspace)
+                        .stateStore(new InMemoryAgentStateStore())
+                        .middleware(new InputMessageDeduplicationMiddleware())
+                        .enablePendingToolRecovery(recovery)
+                        .disableMemoryHooks()
+                        .build()) {
+            AguiAgentAdapter adapter =
+                    new AguiAgentAdapter(agent, AguiAdapterConfig.defaultConfig());
+            String threadId = "t-harness-recovery";
+            runWithFrontEndTool(
+                    adapter, threadId, "r-1", List.of(AguiMessage.userMessage("u1", "hello")));
+
+            // The user writes a new message instead of answering the front-end tool.
+            List<AguiEvent> events =
+                    runWithFrontEndTool(
+                            adapter,
+                            threadId,
+                            "r-2",
+                            List.of(
+                                    AguiMessage.userMessage("u1", "hello"),
+                                    AguiMessage.userMessage("u2", "forget it, just answer")));
+
+            List<String> errors = runErrors(events);
+            if (recovery) {
+                // The middleware stands in for the result, so the agent answers the new message.
+                assertEquals(List.of(), errors, () -> "the new message must not fail the run");
+                assertEquals(2, modelInputs.size());
+                assertEquals(
+                        List.of("call_1"),
+                        toolResults(modelInputs.get(1)).stream()
+                                .map(ToolResultBlock::getId)
+                                .toList(),
+                        "the waiting call got its result");
+                assertTrue(
+                        conversationTexts(modelInputs.get(1)).contains("forget it, just answer"));
+            } else {
+                // The agent keeps its own rule: nothing stands in for the result, the run fails.
+                assertEquals(
+                        1, errors.size(), () -> "the new message must fail the run: " + events);
+                assertTrue(
+                        errors.get(0).contains("Pending tool calls exist without results"),
+                        errors.get(0));
+                assertEquals(1, modelInputs.size(), "the new message never reaches the model");
+            }
+        }
+    }
+
     // ---------- helpers ----------
 
     private static ChatResponse textResponse(String text) {
@@ -185,6 +263,48 @@ class HarnessInputMessageDeduplicationTest {
 
     private static boolean noRunError(List<AguiEvent> events) {
         return events != null && events.stream().noneMatch(e -> e instanceof AguiEvent.RunError);
+    }
+
+    /** Runs the messages of a thread with the front-end tool offered to the model. */
+    private static List<AguiEvent> runWithFrontEndTool(
+            AguiAgentAdapter adapter, String threadId, String runId, List<AguiMessage> messages) {
+        RunAgentInput input =
+                RunAgentInput.builder()
+                        .threadId(threadId)
+                        .runId(runId)
+                        .messages(messages)
+                        .tools(FRONT_END_TOOL)
+                        .build();
+        return adapter.run(input).collectList().block(TIMEOUT);
+    }
+
+    /** The messages of the run's errors. */
+    private static List<String> runErrors(List<AguiEvent> events) {
+        return events.stream()
+                .filter(AguiEvent.RunError.class::isInstance)
+                .map(AguiEvent.RunError.class::cast)
+                .map(AguiEvent.RunError::message)
+                .toList();
+    }
+
+    /** The tool results of the messages, in order. */
+    private static List<ToolResultBlock> toolResults(List<Msg> msgs) {
+        return msgs.stream()
+                .flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream())
+                .toList();
+    }
+
+    /** A reply that asks the client to run a tool. */
+    private static ChatResponse toolCallResponse(String tool, String toolCallId) {
+        return ChatResponse.builder()
+                .content(
+                        List.of(
+                                ToolUseBlock.builder()
+                                        .id(toolCallId)
+                                        .name(tool)
+                                        .input(Map.of())
+                                        .build()))
+                .build();
     }
 
     /**

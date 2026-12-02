@@ -42,13 +42,25 @@ import io.agentscope.core.agui.model.RunAgentInput;
 import io.agentscope.core.agui.processor.AgentResolver;
 import io.agentscope.core.agui.processor.AguiRequestProcessor;
 import io.agentscope.core.agui.runtime.AguiRuntimeContextRequest;
+import io.agentscope.core.event.AgentEndEvent;
+import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.event.AgentResultEvent;
 import io.agentscope.core.event.ConfirmResult;
+import io.agentscope.core.event.RequestStopEvent;
+import io.agentscope.core.event.RequireExternalExecutionEvent;
+import io.agentscope.core.journal.InMemoryThreadJournalStore;
 import io.agentscope.core.message.AssistantMessage;
+import io.agentscope.core.message.AudioBlock;
+import io.agentscope.core.message.Base64Source;
 import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.message.DataBlock;
+import io.agentscope.core.message.DocumentBlock;
+import io.agentscope.core.message.FileIdSource;
 import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.Source;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolCallState;
@@ -58,6 +70,9 @@ import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.URLSource;
 import io.agentscope.core.message.UserMessage;
+import io.agentscope.core.message.VideoBlock;
+import io.agentscope.core.middleware.ActingInput;
+import io.agentscope.core.middleware.AgentInput;
 import io.agentscope.core.middleware.MiddlewareBase;
 import io.agentscope.core.model.ChatModelBase;
 import io.agentscope.core.model.ChatResponse;
@@ -86,6 +101,7 @@ import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -370,6 +386,22 @@ class InputMessageDeduplicationMiddlewareTest {
         }
 
         @Test
+        @DisplayName(
+                "a resend of an earlier question alone hands over the latest one, not that one")
+        void aResendOfAnEarlierQuestionHandsOverTheLatestOne() {
+            List<Msg> persisted =
+                    List.of(
+                            user("u1", "first"),
+                            assistant("p-a1", "one"),
+                            user("u2", "second"),
+                            assistant("p-a2", "two"));
+
+            List<Msg> result = delta(persisted, List.of(user("u1", "first")));
+
+            assertEquals(List.of("second"), result.stream().map(Msg::getTextContent).toList());
+        }
+
+        @Test
         @DisplayName("a resent question that got no answer is not handed over again")
         void leavesAnUnansweredQuestionAlone() {
             List<Msg> persisted =
@@ -498,8 +530,9 @@ class InputMessageDeduplicationMiddlewareTest {
         @Test
         @DisplayName("a cancelled result carries the agent's name")
         void namesACancelledResultAfterTheAgent() {
-            Agent agent = mock(Agent.class);
+            ReActAgent agent = mock(ReActAgent.class);
             when(agent.getName()).thenReturn("asst");
+            when(agent.isPendingToolRecoveryEnabled()).thenReturn(true);
             AgentState state = stateWith(user("u1", "q"), toolCall("p-a1", "call_1"));
             List<Msg> input = new ArrayList<>(List.of(user("c-1", "forget it, just answer")));
 
@@ -512,14 +545,105 @@ class InputMessageDeduplicationMiddlewareTest {
         }
 
         @Test
+        @DisplayName("a waiting call is cancelled only on an agent that recovers pending calls")
+        void cancelsOnlyWhereTheAgentRecoversPendingCalls() {
+            ReActAgent agent = mock(ReActAgent.class);
+            when(agent.isPendingToolRecoveryEnabled()).thenReturn(false);
+            AgentState state = stateWith(user("u1", "q"), toolCall("p-a1", "call_1"));
+            List<Msg> input = new ArrayList<>(List.of(user("c-1", "forget it, just answer")));
+
+            middleware.onAgentStateReady(agent, RuntimeContext.builder().build(), state, input);
+
+            assertEquals(List.of("c-1"), ids(input), "nothing stands in for the result");
+        }
+
+        @Test
         @DisplayName(
-                "participates only when the call's state is ready, before default-order"
-                        + " middlewares")
+                "participates when the call's state is ready, in acting and around the call, before"
+                        + " default-order middlewares")
         void participation() {
             assertEquals(
-                    EnumSet.of(MiddlewareBase.ExtensionPoint.ON_AGENT_STATE_READY),
+                    EnumSet.of(
+                            MiddlewareBase.ExtensionPoint.ON_AGENT,
+                            MiddlewareBase.ExtensionPoint.ON_AGENT_STATE_READY,
+                            MiddlewareBase.ExtensionPoint.ON_ACTING),
                     middleware.activePoints());
             assertTrue(middleware.order() > 1);
+        }
+
+        @Test
+        @DisplayName(
+                "a replay that leaves nothing while a call waits hands acting no tool call; a call"
+                        + " without input still does")
+        void handsActingNoToolCallAfterAReplay() {
+            AgentState state = stateWith(user("u1", "q"), toolCall("p-a1", "call_1"));
+            RuntimeContext ctx = RuntimeContext.builder().build();
+            List<ActingInput> delegated = new ArrayList<>();
+            Function<ActingInput, Flux<AgentEvent>> next =
+                    input -> {
+                        delegated.add(input);
+                        return Flux.empty();
+                    };
+            ActingInput acting = new ActingInput(List.of(use("call_1", Map.of())));
+
+            middleware.onAgentStateReady(
+                    null, ctx, state, new ArrayList<>(List.of(clientToolCall("c-a1", "call_1"))));
+            List<AgentEvent> events =
+                    middleware.onActing(null, ctx, acting, next).collectList().block();
+
+            assertTrue(delegated.isEmpty(), "the waiting call is not handed over again");
+            assertEquals(1, events.size());
+            assertEquals(
+                    GenerateReason.TOOL_SUSPENDED,
+                    ((RequestStopEvent) events.get(0)).getGenerateReason());
+
+            // The same context on a call without input: the agent resumes as before.
+            middleware.onAgentStateReady(null, ctx, state, new ArrayList<>());
+            middleware.onActing(null, ctx, acting, next).blockLast();
+            assertEquals(1, delegated.size(), "a call without input resumes the waiting call");
+        }
+
+        @Test
+        @DisplayName(
+                "the empty suspension a replay ends with names the calls the agent waits for;"
+                        + " other results are left alone")
+        void namesTheWaitingCallsInTheResult() {
+            Agent agent = mock(Agent.class);
+            when(agent.getName()).thenReturn("asst");
+            // With a thread journal the agent hands this hook a copy of the context of its own, so
+            // the hook goes by the call's state and by the shape of the result alone.
+            RuntimeContext ctx = RuntimeContext.builder().build();
+            ctx.setAgentState(stateWith(user("u1", "q"), toolCall("p-a1", "call_1")));
+            Msg empty =
+                    AssistantMessage.builder()
+                            .name("asst")
+                            .content(List.of())
+                            .generateReason(GenerateReason.TOOL_SUSPENDED)
+                            .build();
+            Msg answer = AssistantMessage.builder().name("asst").textContent("done").build();
+            AgentEndEvent end = new AgentEndEvent("reply");
+
+            List<AgentEvent> events =
+                    middleware
+                            .onAgent(
+                                    agent,
+                                    ctx,
+                                    new AgentInput(List.of()),
+                                    ignored ->
+                                            Flux.just(
+                                                    new AgentResultEvent(empty),
+                                                    new AgentResultEvent(answer),
+                                                    end))
+                            .collectList()
+                            .block();
+
+            Msg result = ((AgentResultEvent) events.get(0)).getResult();
+            assertEquals(GenerateReason.TOOL_SUSPENDED, result.getGenerateReason());
+            assertEquals("asst", result.getName());
+            assertEquals(List.of("call_1"), toolCallIds(List.of(result)));
+            assertTrue(result.getContentBlocks(ToolResultBlock.class).get(0).isSuspended());
+            assertSame(answer, ((AgentResultEvent) events.get(1)).getResult());
+            assertSame(end, events.get(2));
         }
 
         @Test
@@ -570,7 +694,7 @@ class InputMessageDeduplicationMiddlewareTest {
                                     () -> Flux.just(textResponse("ok")),
                                     () -> Flux.just(textResponse("ok")),
                                     () -> Flux.just(toolUse("call_9"))));
-            ReActAgent agent = agent(model, frontEndToolkit(), true);
+            ReActAgent agent = recoveringAgent(model, frontEndToolkit());
             agent.call(List.of(user("show me the list")), CONTEXT).block(TIMEOUT);
             agent.call(List.of(user("yes")), CONTEXT).block(TIMEOUT);
             agent.call(List.of(user("rename the file")), CONTEXT).block(TIMEOUT);
@@ -778,6 +902,38 @@ class InputMessageDeduplicationMiddlewareTest {
         }
 
         @Test
+        @DisplayName(
+                "a new message with the same words and another picture reaches the model when the"
+                        + " client has no copy of the stored question")
+        void aNewPictureBehindTheSameWordsReachesTheModel() {
+            ScriptedModel model =
+                    new ScriptedModel(
+                            List.of(
+                                    () -> Flux.just(textResponse("A cat.")),
+                                    () -> Flux.error(new RuntimeException("provider 503")),
+                                    () -> Flux.just(textResponse("A dog."))));
+            ReActAgent agent = agent(model, new Toolkit(), true);
+            String a = "https://example.com/a.png";
+            String b = "https://example.com/b.png";
+            String c = "https://example.com/c.png";
+            agent.call(List.of(pictured("u1", "what is this?", a)), CONTEXT).block(TIMEOUT);
+            // The second question was kept, but its run failed, so the client rolled it back.
+            callIgnoringFailure(agent, List.of(pictured("u2", "what is this?", b)));
+
+            // The client resends what it holds, under other ids, and writes the same words with
+            // another picture.
+            agent.call(
+                            List.of(
+                                    pictured("x1", "what is this?", a),
+                                    assistant("A cat."),
+                                    pictured("n1", "what is this?", c)),
+                            CONTEXT)
+                    .block(TIMEOUT);
+
+            assertEquals(List.of(a, b, c), pictures(model.rounds.get(2)));
+        }
+
+        @Test
         @DisplayName("a retry of the question that got no answer does not repeat it")
         void aRetryOfAnUnansweredQuestionDoesNotRepeatIt() {
             ScriptedModel model =
@@ -859,7 +1015,7 @@ class InputMessageDeduplicationMiddlewareTest {
         @DisplayName("a new message while a front-end tool waits for its result lets the run go on")
         void aNewMessageWhileAToolWaitsLetsTheRunGoOn() {
             ScriptedModel model = new ScriptedModel(List.of(() -> Flux.just(toolUse("call_1"))));
-            ReActAgent agent = agent(model, frontEndToolkit(), true);
+            ReActAgent agent = recoveringAgent(model, frontEndToolkit());
             assertEquals(
                     GenerateReason.TOOL_SUSPENDED,
                     agent.call(List.of(user("hello")), CONTEXT).block(TIMEOUT).getGenerateReason());
@@ -877,6 +1033,194 @@ class InputMessageDeduplicationMiddlewareTest {
                     List.of(MsgRole.USER, MsgRole.ASSISTANT, MsgRole.TOOL, MsgRole.USER),
                     conversation.stream().limit(4).map(Msg::getRole).toList(),
                     "the cancelled result sits between the tool call and the new message");
+        }
+
+        @Test
+        @DisplayName(
+                "a new message while a front-end tool waits for its result fails unless the agent"
+                        + " recovers pending calls")
+        void aNewMessageWhileAToolWaitsFailsWithoutRecovery() {
+            ScriptedModel model = new ScriptedModel(List.of(() -> Flux.just(toolUse("call_1"))));
+            ReActAgent agent = agent(model, frontEndToolkit(), true);
+            assertEquals(
+                    GenerateReason.TOOL_SUSPENDED,
+                    agent.call(List.of(user("hello")), CONTEXT).block(TIMEOUT).getGenerateReason());
+
+            List<Msg> message = List.of(user("forget it, just answer"));
+            IllegalStateException failure =
+                    assertThrows(
+                            IllegalStateException.class,
+                            () -> agent.call(message, CONTEXT).block(TIMEOUT));
+
+            // The agent refuses the message as it does without the middleware: nothing stands in
+            // for the result, and the message is not kept.
+            assertTrue(
+                    failure.getMessage().contains("Pending tool calls exist without results"),
+                    failure.getMessage());
+            assertEquals(1, model.rounds.size());
+            List<Msg> conversation = conversation(agent);
+            assertEquals(0, toolResults(conversation));
+            assertEquals(List.of("hello"), texts(conversation));
+
+            // The call still waits, so its result is accepted afterwards.
+            assertEquals(
+                    GenerateReason.MODEL_STOP,
+                    agent.call(List.of(result("call_1")), CONTEXT)
+                            .block(TIMEOUT)
+                            .getGenerateReason());
+        }
+
+        @Test
+        @DisplayName(
+                "a resent transcript with consumed results, while a front-end tool waits, does not"
+                        + " request the call again")
+        void aReplayWhileAFrontEndToolWaitsDoesNotRequestTheCallAgain() {
+            ScriptedModel model =
+                    new ScriptedModel(
+                            List.of(
+                                    () -> Flux.just(toolUse("call_1")),
+                                    () -> Flux.just(textResponse("done")),
+                                    () -> Flux.just(toolUse("call_2")),
+                                    () -> Flux.just(textResponse("done"))));
+            ReActAgent agent = agent(model, frontEndToolkit(), true);
+            List<Msg> transcript =
+                    new ArrayList<>(
+                            List.of(
+                                    user("hello"),
+                                    call("call_1"),
+                                    result("call_1"),
+                                    assistant("done"),
+                                    user("again")));
+            agent.call(List.of(user("hello")), CONTEXT).block(TIMEOUT);
+            agent.call(List.of(user("hello"), call("call_1"), result("call_1")), CONTEXT)
+                    .block(TIMEOUT);
+
+            List<AgentEvent> first =
+                    agent.streamEvents(List.of(user("again")), CONTEXT)
+                            .collectList()
+                            .block(TIMEOUT);
+            assertEquals(1, requests(first));
+            transcript.add(call("call_2"));
+
+            // The client resends everything it holds, twice before the result is ready.
+            for (int replay = 0; replay < 2; replay++) {
+                List<AgentEvent> events =
+                        agent.streamEvents(transcript, CONTEXT).collectList().block(TIMEOUT);
+                Msg result = resultOf(events);
+                assertEquals(GenerateReason.TOOL_SUSPENDED, result.getGenerateReason());
+                assertEquals(
+                        List.of("call_2"),
+                        toolCallIds(List.of(result)),
+                        "the waiting call is named");
+                assertEquals(0, requests(events), "the call is not requested again");
+            }
+            assertEquals(6, conversation(agent).size());
+            assertEquals(3, model.rounds.size(), "the model is not asked again");
+
+            transcript.add(result("call_2"));
+            assertEquals(
+                    GenerateReason.MODEL_STOP,
+                    agent.call(transcript, CONTEXT).block(TIMEOUT).getGenerateReason());
+            assertEquals(2, toolResults(conversation(agent)));
+            assertEquals(
+                    List.of("call_1", "call_2"),
+                    toolResultIds(model.rounds.get(3)),
+                    "the result reaches the model");
+        }
+
+        @Test
+        @DisplayName("a call without input still resumes the waiting call")
+        void aCallWithoutInputStillResumesTheWaitingCall() {
+            ScriptedModel model = new ScriptedModel(List.of(() -> Flux.just(toolUse("call_1"))));
+            ReActAgent agent = agent(model, frontEndToolkit(), true);
+            agent.call(List.of(user("hello")), CONTEXT).block(TIMEOUT);
+
+            List<AgentEvent> events =
+                    agent.streamEvents(List.of(), CONTEXT).collectList().block(TIMEOUT);
+
+            assertEquals(GenerateReason.TOOL_SUSPENDED, resultOf(events).getGenerateReason());
+            assertEquals(1, requests(events));
+        }
+
+        @Test
+        @DisplayName("with a thread journal the result of such a replay names the waiting call too")
+        void aReplayWithAThreadJournalNamesTheWaitingCall() {
+            ScriptedModel model = new ScriptedModel(List.of(() -> Flux.just(toolUse("call_1"))));
+            // Built here and not with agent(..): a thread journal changes how core hands the
+            // context to the hooks, and HarnessAgent turns one on by default.
+            ReActAgent agent =
+                    ReActAgent.builder()
+                            .name("asst")
+                            .model(model)
+                            .toolkit(frontEndToolkit())
+                            .stateStore(new InMemoryAgentStateStore())
+                            .threadJournalStore(new InMemoryThreadJournalStore())
+                            .middleware(new InputMessageDeduplicationMiddleware())
+                            .build();
+            List<Msg> transcript = new ArrayList<>(List.of(user("hello")));
+            assertEquals(
+                    GenerateReason.TOOL_SUSPENDED,
+                    agent.call(List.of(user("hello")), CONTEXT).block(TIMEOUT).getGenerateReason());
+            transcript.add(call("call_1"));
+
+            List<AgentEvent> events =
+                    agent.streamEvents(transcript, CONTEXT).collectList().block(TIMEOUT);
+
+            Msg result = resultOf(events);
+            assertEquals(GenerateReason.TOOL_SUSPENDED, result.getGenerateReason());
+            assertEquals(
+                    List.of("call_1"), toolCallIds(List.of(result)), "the waiting call is named");
+            assertEquals(0, requests(events), "the call is not requested again");
+        }
+
+        @Test
+        @DisplayName(
+                "a resend with nothing new answers the last question again, whether it ends with"
+                        + " the question or with the reply")
+        void aResendWithNothingNewAnswersAgain() {
+            ScriptedModel model = new ScriptedModel();
+            ReActAgent agent = agent(model, new Toolkit(), true);
+            agent.call(List.of(user("u1", "hello")), CONTEXT).block(TIMEOUT);
+
+            // A regenerate drops the reply; a retry of the finished run still holds it.
+            agent.call(List.of(user("u1", "hello")), CONTEXT).block(TIMEOUT);
+            agent.call(List.of(user("u1", "hello"), assistant("ok")), CONTEXT).block(TIMEOUT);
+
+            assertEquals(3, model.rounds.size());
+            List<Msg> conversation = conversation(agent);
+            assertEquals(
+                    List.of(
+                            MsgRole.USER,
+                            MsgRole.ASSISTANT,
+                            MsgRole.USER,
+                            MsgRole.ASSISTANT,
+                            MsgRole.USER,
+                            MsgRole.ASSISTANT),
+                    conversation.stream().map(Msg::getRole).toList(),
+                    "the first answer stays in the conversation");
+            assertEquals(
+                    List.of("hello", "hello", "hello"),
+                    conversation.stream()
+                            .filter(message -> message.getRole() == MsgRole.USER)
+                            .map(Msg::getTextContent)
+                            .toList());
+        }
+
+        @Test
+        @DisplayName("a new message with the text of a reminder reaches the model")
+        void aNewMessageWithTheTextOfAReminderReachesTheModel() {
+            String text = "<system-reminder>A task finished.</system-reminder>";
+            ScriptedModel model = new ScriptedModel();
+            ReActAgent agent = agent(model, new Toolkit(), true);
+            agent.call(List.of(user("u1", "hello")), CONTEXT).block(TIMEOUT);
+            // A reminder the framework wrote behind the reply, as the harness does.
+            agent.getAgentState(CONTEXT).contextMutable().add(reminder(text));
+
+            agent.call(List.of(user(text)), CONTEXT).block(TIMEOUT);
+
+            List<String> seen = texts(model.rounds.get(1));
+            assertEquals(2, seen.stream().filter(text::equals).count(), "reminder and new message");
+            assertEquals(text, seen.get(seen.size() - 1));
         }
 
         @Test
@@ -949,7 +1293,7 @@ class InputMessageDeduplicationMiddlewareTest {
                             user("n1", "and now?"),
                             user("n2", "yes"));
 
-            List<Msg> result = InputDelta.extract(conversation, incoming).messages();
+            List<Msg> result = deltaWithRecovery(conversation, incoming);
 
             // The tool call is still waiting: it gets its cancelled result, the new messages are
             // kept.
@@ -1119,6 +1463,206 @@ class InputMessageDeduplicationMiddlewareTest {
     }
 
     @Nested
+    @DisplayName("attachments of a user message")
+    class Attachments {
+
+        private static final String QUESTION = "what is this?";
+        private static final String A = "https://example.com/a.png";
+        private static final String C = "https://example.com/c.png";
+
+        @Test
+        @DisplayName(
+                "the same words with another attachment, under other ids, when the client has no"
+                        + " copy of the stored question")
+        void keepsANewMessageWithAnotherAttachment() {
+            List<List<String>> kept = List.of(List.of("n1"), List.of("n1"));
+
+            assertEquals(kept, handedOver(Attachments::picture), "another picture");
+            assertEquals(kept, handedOver(Attachments::data), "other data behind a picture");
+            assertEquals(kept, handedOver(Attachments::document), "another document");
+            assertEquals(kept, handedOver(Attachments::sound), "another recording");
+            assertEquals(kept, handedOver(Attachments::clip), "another video");
+            assertEquals(kept, handedOver(Attachments::file), "other data behind a data block");
+        }
+
+        @Test
+        @DisplayName("the same attachment under other ids is still a copy of the stored question")
+        void stillTakesTheSameAttachmentForACopy() {
+            List<Msg> conversation =
+                    List.of(
+                            attached("u1", "a", Attachments::picture),
+                            assistant("p-a1", "A cat."),
+                            attached("u2", "b", Attachments::picture));
+
+            // A retry of the question: nothing is handed over, the agent answers what it holds.
+            assertTrue(
+                    delta(
+                                    conversation,
+                                    List.of(
+                                            attached("x1", "a", Attachments::picture),
+                                            assistant("c-a1", "A cat."),
+                                            attached("x2", "b", Attachments::picture)))
+                            .isEmpty());
+        }
+
+        @Test
+        @DisplayName("a message that keeps its id but carries another attachment is new input")
+        void keepsAMessageThatKeepsItsIdWithAnotherAttachment() {
+            List<Msg> conversation =
+                    List.of(attached("u1", "a", Attachments::picture), assistant("p-a1", "A cat."));
+
+            assertEquals(
+                    List.of("u1"),
+                    ids(delta(conversation, List.of(attached("u1", "c", Attachments::picture)))),
+                    "with text: the stored question is not handed over again");
+            // The client resends the stored question under its id and writes a new one under the
+            // same id: only the new picture is handed over.
+            assertEquals(
+                    List.of("https://example.com/c"),
+                    pictures(
+                            delta(
+                                    List.of(attached("u1", "a", Attachments::picture)),
+                                    List.of(
+                                            attached("u1", "a", Attachments::picture),
+                                            attached("u1", "c", Attachments::picture)))));
+            // Without text the copy is known by its id alone, but the attachment has to be the
+            // same one.
+            List<Msg> textless =
+                    List.of(user("u0", "hi"), image("img", A), assistant("p-a0", "done"));
+            assertEquals(
+                    List.of("img", "n1"),
+                    ids(delta(textless, List.of(image("img", C), user("n1", "next")))));
+        }
+
+        @Test
+        @DisplayName(
+                "a message that keeps its id and words but sends its attachment in another way is"
+                        + " new input")
+        void keepsAMessageThatKeepsItsIdWithAnAttachmentOfAnotherKind() {
+            List<Msg> byAddress =
+                    List.of(attached("u1", "a", Attachments::picture), assistant("p-a1", "A cat."));
+            List<Msg> byData =
+                    List.of(attached("u1", "a", Attachments::data), assistant("p-a1", "A cat."));
+
+            assertEquals(
+                    List.of("u1"),
+                    ids(delta(byAddress, List.of(attached("u1", "a", Attachments::data)))),
+                    "a picture by address is sent again as data");
+            assertEquals(
+                    List.of("u1"),
+                    ids(delta(byData, List.of(attached("u1", "a", Attachments::picture)))),
+                    "the other way round");
+        }
+
+        @Test
+        @DisplayName("an attachment of a source kind the middleware does not know")
+        void goesByEqualityWhereTheSourceKindIsUnknown() {
+            Function<String, ContentBlock> opaque =
+                    name -> ImageBlock.builder().source(new OpaqueSource(name)).build();
+            List<Msg> conversation =
+                    List.of(
+                            attached("u1", "a", opaque),
+                            assistant("p-a1", "A cat."),
+                            attached("u2", "b", opaque));
+
+            // Equal sources are the same attachment; where they are not, nothing tells them
+            // apart, so the new message is kept.
+            assertTrue(
+                    delta(
+                                    conversation,
+                                    List.of(
+                                            attached("x1", "a", opaque),
+                                            assistant("c-a1", "A cat."),
+                                            attached("x2", "b", opaque)))
+                            .isEmpty());
+            assertEquals(
+                    List.of("n1"),
+                    ids(
+                            delta(
+                                    conversation,
+                                    List.of(
+                                            attached("x1", "a", opaque),
+                                            assistant("c-a1", "A cat."),
+                                            attached("n1", "c", opaque)))));
+            // Under the same id the id decides, whether the sources are equal or not.
+            List<Msg> first = List.of(attached("u1", "a", opaque), assistant("p-a1", "A cat."));
+            assertEquals(
+                    List.of("n1"),
+                    ids(delta(first, List.of(attached("u1", "a", opaque), user("n1", "next")))));
+            assertEquals(
+                    List.of("n1"),
+                    ids(delta(first, List.of(attached("u1", "c", opaque), user("n1", "next")))));
+        }
+
+        /**
+         * What reaches the agent when a client that has no copy of the stored question resends
+         * what it holds and then writes the same words with another attachment: first while the
+         * stored question is unanswered, then after an answer the client never got.
+         */
+        private static List<List<String>> handedOver(Function<String, ContentBlock> attachment) {
+            List<List<String>> handed = new ArrayList<>();
+            for (String answer : Arrays.<String>asList(null, "A dog.")) {
+                List<Msg> conversation =
+                        new ArrayList<>(
+                                List.of(
+                                        attached("u1", "a", attachment),
+                                        assistant("p-a1", "A cat."),
+                                        attached("u2", "b", attachment)));
+                if (answer != null) {
+                    conversation.add(assistant("p-a2", answer));
+                }
+                handed.add(
+                        ids(
+                                delta(
+                                        conversation,
+                                        List.of(
+                                                attached("x1", "a", attachment),
+                                                assistant("c-a1", "A cat."),
+                                                attached("n1", "c", attachment)))));
+            }
+            return handed;
+        }
+
+        /** The question with an attachment named by a letter of its own. */
+        private static Msg attached(
+                String id, String name, Function<String, ContentBlock> attachment) {
+            return message(id, MsgRole.USER, text(QUESTION), attachment.apply(name));
+        }
+
+        private static ContentBlock picture(String name) {
+            return ImageBlock.builder()
+                    .source(new URLSource("https://example.com/" + name))
+                    .build();
+        }
+
+        private static ContentBlock data(String name) {
+            return ImageBlock.builder()
+                    .source(new Base64Source("image/png", "data-" + name))
+                    .build();
+        }
+
+        private static ContentBlock document(String name) {
+            return DocumentBlock.builder().source(new FileIdSource("agui", "file-" + name)).build();
+        }
+
+        private static ContentBlock sound(String name) {
+            return AudioBlock.builder()
+                    .source(new URLSource("https://example.com/" + name + ".wav"))
+                    .build();
+        }
+
+        private static ContentBlock clip(String name) {
+            return VideoBlock.builder()
+                    .source(new URLSource("https://example.com/" + name + ".mp4"))
+                    .build();
+        }
+
+        private static ContentBlock file(String name) {
+            return DataBlock.builder().source(new FileIdSource("agui", "file-" + name)).build();
+        }
+    }
+
+    @Nested
     @DisplayName("messages the client does not show")
     class HiddenMessages {
 
@@ -1175,6 +1719,133 @@ class InputMessageDeduplicationMiddlewareTest {
 
             assertEquals(
                     List.of("c-2"), ids(InputDelta.extract(conversation, incoming).messages()));
+        }
+
+        @Test
+        @DisplayName("a new message with the text of a reminder is kept when nothing is repeated")
+        void keepsAFreshMessageWithTheTextOfAReminder() {
+            String text = "<system-reminder>A task finished.</system-reminder>";
+            List<Msg> conversation =
+                    List.of(user("u1", "hello"), assistant("p-a1", "done"), reminder(text));
+            List<Msg> incoming = List.of(user("c-1", text));
+
+            InputDelta.Result result = InputDelta.extract(conversation, incoming);
+
+            assertEquals(incoming, result.messages());
+            assertTrue(!result.overlapFound());
+        }
+
+        @Test
+        @DisplayName(
+                "a new message with the text of a reminder is kept when it does not stand where the"
+                        + " conversation has the reminder")
+        void keepsAFreshMessageWithTheTextOfAReminderBehindANewMessage() {
+            String text = "<system-reminder>A task finished.</system-reminder>";
+            List<Msg> conversation =
+                    List.of(user("u1", "hello"), assistant("p-a1", "done"), reminder(text));
+
+            List<Msg> result =
+                    delta(
+                            conversation,
+                            List.of(
+                                    user("u1", "hello"),
+                                    assistant("c-a1", "done"),
+                                    user("c-1", "next"),
+                                    user("c-2", text)));
+
+            assertEquals(List.of("c-1", "c-2"), ids(result));
+        }
+
+        @Test
+        @DisplayName("a copy of a reminder behind the copy of a waiting tool call is left out")
+        void leavesACopyOfAReminderOutWhileACallWaits() {
+            String text = "<system-reminder>A task finished.</system-reminder>";
+            List<Msg> conversation =
+                    List.of(user("u1", "hello"), toolCall("p-a1", "call_1"), reminder(text));
+            List<Msg> incoming =
+                    List.of(
+                            user("u1", "hello"),
+                            clientToolCall("c-a1", "call_1"),
+                            user("c-2", text));
+
+            InputDelta.Result result = InputDelta.extract(conversation, incoming, null, true);
+
+            assertTrue(
+                    result.messages().isEmpty(),
+                    "the copy neither reaches the agent nor cancels the waiting call");
+            assertEquals(
+                    List.of("call_1"),
+                    result.leftWaiting().stream().map(ToolUseBlock::getId).toList());
+        }
+
+        @Test
+        @DisplayName("a copy of a reminder behind a resume entry is left out")
+        void leavesACopyOfAReminderOutBehindAResumeEntry() {
+            String text = "<system-reminder>A task finished.</system-reminder>";
+            List<Msg> conversation =
+                    List.of(user("u1", "hello"), toolCall("p-a1", "call_1"), reminder(text));
+            // A client that keeps the tool call and its result together puts the copy behind it.
+            List<Msg> incoming =
+                    List.of(
+                            user("u1", "hello"),
+                            clientToolCall("c-a1", "call_1"),
+                            clientToolResult("c-t1", "call_1"),
+                            user("c-2", text));
+
+            assertEquals(
+                    List.of("c-t1"),
+                    ids(InputDelta.extract(conversation, incoming, null, true).messages()));
+        }
+
+        @Test
+        @DisplayName("an approval in front of a copy of a reminder reaches the agent, the copy not")
+        void keepsAnApprovalAheadOfACopyOfAReminder() {
+            String text = "<system-reminder>A task finished.</system-reminder>";
+            List<Msg> conversation =
+                    List.of(user("u1", "hello"), askingToolCall("p-a1", "call_1"), reminder(text));
+            List<Msg> incoming =
+                    List.of(
+                            user("u1", "hello"),
+                            approval("c-confirm", "lookup", "call_1"),
+                            user("c-2", text));
+
+            assertEquals(List.of("c-confirm"), ids(delta(conversation, incoming)));
+        }
+
+        @Test
+        @DisplayName("a copy of a reminder is left out also when the reply before it is not resent")
+        void leavesACopyOfAReminderOutWhenTheReplyIsNotResent() {
+            String text = "<system-reminder>A task finished.</system-reminder>";
+            List<Msg> conversation =
+                    List.of(user("u1", "hello"), assistant("p-a1", "done"), reminder(text));
+            // A regenerate drops the reply but keeps what the client holds behind it.
+            List<Msg> result = delta(conversation, List.of(user("u1", "hello"), user("c-1", text)));
+
+            assertEquals(1, result.size());
+            assertEquals("hello", result.get(0).getTextContent());
+            assertNotEquals("c-1", result.get(0).getId());
+        }
+
+        @Test
+        @DisplayName("copies of several reminders are left out in order")
+        void leavesCopiesOfSeveralRemindersOutInOrder() {
+            String first = "<system-reminder>A task finished.</system-reminder>";
+            String second = "<system-reminder>Another task finished.</system-reminder>";
+            List<Msg> conversation =
+                    List.of(
+                            user("u1", "hello"),
+                            assistant("p-a1", "done"),
+                            reminder(first),
+                            reminder(second));
+            List<Msg> incoming =
+                    List.of(
+                            user("u1", "hello"),
+                            assistant("c-a1", "done"),
+                            user("c-1", first),
+                            user("c-2", second),
+                            user("c-3", "next"));
+
+            assertEquals(List.of("c-3"), ids(delta(conversation, incoming)));
         }
 
         @Test
@@ -1349,7 +2020,7 @@ class InputMessageDeduplicationMiddlewareTest {
             List<Msg> incoming =
                     List.of(user("c-2", "skip the other one"), clientToolResult("c-t1", "call_1"));
 
-            List<Msg> result = InputDelta.extract(conversation, incoming).messages();
+            List<Msg> result = deltaWithRecovery(conversation, incoming);
 
             assertEquals(3, result.size());
             assertEquals("c-t1", result.get(0).getId());
@@ -1412,11 +2083,34 @@ class InputMessageDeduplicationMiddlewareTest {
                             user("u1", "q"),
                             user("c-2", "later"));
 
-            List<Msg> result = delta(conversation, incoming);
+            List<Msg> result = deltaWithRecovery(conversation, incoming);
 
             assertEquals(2, result.size());
             assertIsCancelledResult(result.get(0), "call_1");
             assertEquals("c-2", result.get(1).getId());
+        }
+
+        @Test
+        @DisplayName("without recovery, a new message does not cancel a waiting call")
+        void leavesACallWaitingUnderANewMessageWithoutRecovery() {
+            List<Msg> conversation = List.of(user("u1", "q"), toolCall("p-a1", "call_1"));
+            List<Msg> incoming = List.of(user("c-1", "forget it, just answer"));
+
+            // Nothing stands in for the result, so the agent refuses the message as it does
+            // without the middleware.
+            assertEquals(incoming, InputDelta.extract(conversation, incoming).messages());
+        }
+
+        @Test
+        @DisplayName("without recovery, nothing stands in for the second call's result")
+        void addsNothingForTheSecondCallWithoutRecovery() {
+            List<Msg> conversation = List.of(toolCall("p-a1", "", "call_1", "call_2"));
+            List<Msg> incoming =
+                    List.of(clientToolResult("c-t1", "call_1"), user("c-2", "skip the other one"));
+
+            assertEquals(
+                    List.of("c-t1", "c-2"),
+                    ids(InputDelta.extract(conversation, incoming).messages()));
         }
 
         @Test
@@ -1425,7 +2119,7 @@ class InputMessageDeduplicationMiddlewareTest {
             List<Msg> conversation = List.of(user("u1", "q"), toolCall("p-a1", "call_1"));
             List<Msg> incoming = List.of(user("c-1", "forget it, just answer"));
 
-            List<Msg> result = InputDelta.extract(conversation, incoming).messages();
+            List<Msg> result = deltaWithRecovery(conversation, incoming);
 
             assertEquals(2, result.size());
             assertIsCancelledResult(result.get(0), "call_1");
@@ -1442,7 +2136,7 @@ class InputMessageDeduplicationMiddlewareTest {
                             clientToolCall("c-a1", "call_1"),
                             user("c-2", "later"));
 
-            List<Msg> result = InputDelta.extract(conversation, incoming).messages();
+            List<Msg> result = deltaWithRecovery(conversation, incoming);
 
             assertEquals(2, result.size());
             assertIsCancelledResult(result.get(0), "call_1");
@@ -1478,7 +2172,7 @@ class InputMessageDeduplicationMiddlewareTest {
             List<Msg> incoming =
                     List.of(clientToolResult("c-t1", "call_1"), user("c-2", "skip the other one"));
 
-            List<Msg> result = InputDelta.extract(conversation, incoming).messages();
+            List<Msg> result = deltaWithRecovery(conversation, incoming);
 
             assertEquals(3, result.size());
             assertEquals("c-t1", result.get(0).getId());
@@ -1576,6 +2270,25 @@ class InputMessageDeduplicationMiddlewareTest {
 
             assertEquals(
                     List.of("c-t1"), ids(InputDelta.extract(conversation, incoming).messages()));
+        }
+
+        @Test
+        @DisplayName(
+                "a resend that starts at a reply the client splits into reasoning and text, when"
+                        + " the client has no copy of the question behind it")
+        void takesTheTextOfASplitReplyThatStartsTheResend() {
+            List<Msg> conversation =
+                    List.of(
+                            user("u1", "q"),
+                            reasoning("p-r", "plan"),
+                            assistant("p-a1", "done"),
+                            user("u2", "later"));
+
+            // The reasoning is no pair, so the text copy stands first: nothing is handed over and
+            // the agent answers the question it holds.
+            assertTrue(
+                    delta(conversation, List.of(reasoning("c-r", "plan"), assistant("done")))
+                            .isEmpty());
         }
 
         @Test
@@ -1773,10 +2486,33 @@ class InputMessageDeduplicationMiddlewareTest {
         private static final long SEED = 20261201L;
         private static final int CASES = 1500;
 
+        /** The seed of the pictures, drawn apart so that the cases keep their shape. */
+        private static final long PICTURE_SEED = 20261202L;
+
         /** A small vocabulary, so that identical texts collide often. */
         private static final String[] WORDS = {
             "hi", "ok", "continue", "yes", "done", "no", "thanks"
         };
+
+        @Test
+        @DisplayName("no new message is lost when a new message cancels the waiting calls")
+        void noNewMessageIsLostWhenWaitingCallsAreCancelled() {
+            for (Case generated : cases()) {
+                List<Msg> effective = deltaWithRecovery(generated.conversation, generated.input);
+
+                for (Msg expected : generated.expected()) {
+                    assertTrue(
+                            contains(effective, expected),
+                            () ->
+                                    "case "
+                                            + generated.id
+                                            + " lost "
+                                            + describe(expected)
+                                            + "\n"
+                                            + generated);
+                }
+            }
+        }
 
         @Test
         @DisplayName("no new message is lost, whatever the client leaves out or rewrites")
@@ -1869,6 +2605,9 @@ class InputMessageDeduplicationMiddlewareTest {
         }
 
         private static Case generate(Random random, int id) {
+            // Whether a message comes with a picture is drawn from a source of its own, so that
+            // the cases keep the shape they had before pictures were added
+            Random pictures = new Random(PICTURE_SEED + id);
             List<Msg> conversation = new ArrayList<>();
             int calls = 0;
             int turns = 1 + random.nextInt(6);
@@ -1876,7 +2615,11 @@ class InputMessageDeduplicationMiddlewareTest {
                 String question = pick(random);
                 String reply = pick(random);
                 int kind = random.nextInt(10);
-                conversation.add(user("u" + turn, question));
+                // Every third question comes with a picture of its own
+                conversation.add(
+                        pictures.nextInt(3) == 0
+                                ? pictured("u" + turn, question, "picture-" + id + "-" + turn)
+                                : user("u" + turn, question));
                 if (kind <= 3) {
                     // A reply, sometimes with reasoning
                     conversation.add(
@@ -1960,11 +2703,14 @@ class InputMessageDeduplicationMiddlewareTest {
 
             // Every fourth client lost the copy of a question that got no reply
             String lostQuestion = null;
+            boolean lostPictured = false;
             if (random.nextInt(4) == 0
                     && !input.isEmpty()
                     && input.get(input.size() - 1).getRole() == MsgRole.USER
                     && conversation.get(conversation.size() - 1).getRole() == MsgRole.USER) {
                 lostQuestion = input.get(input.size() - 1).getTextContent();
+                lostPictured =
+                        !input.get(input.size() - 1).getContentBlocks(ImageBlock.class).isEmpty();
                 input.remove(input.size() - 1);
                 resent.remove(input.size());
             }
@@ -1993,12 +2739,18 @@ class InputMessageDeduplicationMiddlewareTest {
                     expected.add(input.get(input.size() - 1));
                 } else {
                     String text = random.nextBoolean() ? pick(random) : "question " + id + "-" + n;
-                    if (text.equals(lostQuestion)) {
+                    // Every third new message comes with a picture of its own, which tells it
+                    // from the lost question when that had one too
+                    boolean withPicture = pictures.nextInt(3) == 0;
+                    if (text.equals(lostQuestion) && !(withPicture && lostPictured)) {
                         // Nothing can tell the same words as the question the client lost from a
                         // copy of it, so they are not used here.
                         text = "question " + id + "-" + n;
                     }
-                    input.add(user("n" + n, text));
+                    input.add(
+                            withPicture
+                                    ? pictured("n" + n, text, "new-picture-" + id + "-" + n)
+                                    : user("n" + n, text));
                     expected.add(input.get(input.size() - 1));
                 }
             }
@@ -2070,6 +2822,9 @@ class InputMessageDeduplicationMiddlewareTest {
             if (!message.getContentBlocks(ThinkingBlock.class).isEmpty()) {
                 out.append(" reasoning");
             }
+            for (ImageBlock picture : message.getContentBlocks(ImageBlock.class)) {
+                out.append(" picture=").append(((URLSource) picture.getSource()).getUrl());
+            }
             return out.append('}').toString();
         }
 
@@ -2118,12 +2873,18 @@ class InputMessageDeduplicationMiddlewareTest {
         private static final RuntimeContext CONTEXT =
                 RuntimeContext.builder().userId("user").sessionId(THREAD).build();
 
-        /** A server-side tool that suspends the run until the client answers. */
+        /**
+         * A server-side tool that suspends the run until the client answers, and counts how often
+         * it runs.
+         */
         static final class SuspendingTool {
+
+            final AtomicInteger runs = new AtomicInteger();
 
             @Tool(name = "lookup", description = "Looks something up and needs the client for it")
             public ToolResultBlock lookup(
                     @ToolParam(name = "q", description = "What to look up") String query) {
+                runs.incrementAndGet();
                 throw new ToolSuspendException("waiting for the client");
             }
         }
@@ -2299,7 +3060,7 @@ class InputMessageDeduplicationMiddlewareTest {
                 "a new message instead of the tool result lets the run go on, on one processor")
         void aNewMessageInsteadOfTheResult() {
             ScriptedModel model = new ScriptedModel(List.of(() -> Flux.just(toolUse("call_1"))));
-            ReActAgent agent = agent(model, new Toolkit(), true);
+            ReActAgent agent = recoveringAgent(model, new Toolkit());
             AguiRequestProcessor processor = processorFor(agent);
             run(processor, inputWithTools("run-1", List.of(LOOKUP), user("u1", "hello")));
 
@@ -2321,6 +3082,35 @@ class InputMessageDeduplicationMiddlewareTest {
                     List.of(MsgRole.USER, MsgRole.ASSISTANT, MsgRole.TOOL, MsgRole.USER),
                     conversation.stream().limit(4).map(Msg::getRole).toList(),
                     "the cancelled result sits between the tool call and the new message");
+        }
+
+        @Test
+        @DisplayName(
+                "a new message instead of the tool result fails the run unless the agent recovers"
+                        + " pending calls")
+        void aNewMessageInsteadOfTheResultFailsWithoutRecovery() {
+            ScriptedModel model = new ScriptedModel(List.of(() -> Flux.just(toolUse("call_1"))));
+            ReActAgent agent = agent(model, new Toolkit(), true);
+            AguiRequestProcessor processor = processorFor(agent);
+            run(processor, inputWithTools("run-1", List.of(LOOKUP), user("u1", "hello")));
+
+            List<AguiEvent> events =
+                    run(
+                            processor,
+                            inputWithTools(
+                                    "run-2",
+                                    List.of(LOOKUP),
+                                    user("u1", "hello"),
+                                    toolCallMessage("c-a1", "call_1", "lookup"),
+                                    user("u2", "stop, just tell me a joke")));
+
+            // The run fails as it does without the middleware: nothing stands in for the result,
+            // and the new message is not kept.
+            assertTrue(
+                    events.stream().anyMatch(AguiEvent.RunError.class::isInstance),
+                    () -> "the new message must fail the run: " + events);
+            assertEquals(List.of("hello"), userTexts(conversationOf(agent)));
+            assertEquals(1, model.rounds.size());
         }
 
         @Test
@@ -2348,6 +3138,140 @@ class InputMessageDeduplicationMiddlewareTest {
                     events.stream().anyMatch(AguiEvent.RunError.class::isInstance),
                     () -> "the run must be refused: " + events);
             assertEquals(List.of("hello"), userTexts(conversationOf(agent)));
+        }
+
+        @Test
+        @DisplayName("a resent transcript while a server-side tool waits does not run it again")
+        void aReplayWhileAServerSideToolWaitsDoesNotRunItAgain() {
+            ScriptedModel model =
+                    new ScriptedModel(
+                            List.of(
+                                    () -> Flux.just(callResponse("lookup", "call_1")),
+                                    () -> Flux.just(textResponse("done"))));
+            SuspendingTool tool = new SuspendingTool();
+            Toolkit toolkit = new Toolkit();
+            toolkit.registerTool(tool);
+            ReActAgent agent = agent(model, toolkit, true);
+            List<Msg> transcript =
+                    new ArrayList<>(List.of(userMessage("u1", "hello"), call("call_1")));
+            assertEquals(
+                    GenerateReason.TOOL_SUSPENDED,
+                    agent.call(List.of(userMessage("u1", "hello")), CONTEXT)
+                            .block(TIMEOUT)
+                            .getGenerateReason());
+            assertEquals(1, tool.runs.get());
+
+            // Three replays: the tool is not run again, and nothing reaches the model.
+            for (int replay = 0; replay < 3; replay++) {
+                assertEquals(
+                        GenerateReason.TOOL_SUSPENDED,
+                        agent.call(transcript, CONTEXT).block(TIMEOUT).getGenerateReason());
+                assertEquals(1, tool.runs.get());
+            }
+            assertEquals(2, conversationOf(agent).size());
+            assertEquals(1, model.rounds.size());
+
+            transcript.add(result("call_1"));
+            assertEquals(
+                    GenerateReason.MODEL_STOP,
+                    agent.call(transcript, CONTEXT).block(TIMEOUT).getGenerateReason());
+            assertEquals(1, tool.runs.get());
+            assertEquals(List.of("call_1"), toolResultIds(model.rounds.get(1)));
+        }
+
+        @Test
+        @DisplayName("through the processor, a resent transcript does not ask for the call again")
+        void aReplayThroughTheProcessorDoesNotAskForTheCallAgain() {
+            ScriptedModel model =
+                    new ScriptedModel(
+                            List.of(
+                                    () -> Flux.just(callResponse("lookup", "call_1")),
+                                    () -> Flux.just(textResponse("done"))));
+            // The AG-UI stream leaves the request to the client out, so the asks are counted here.
+            AtomicInteger asked = new AtomicInteger();
+            MiddlewareBase countingAsks =
+                    new MiddlewareBase() {
+                        @Override
+                        public void onAgentEvent(
+                                Agent agent, RuntimeContext ctx, AgentEvent event) {
+                            if (event instanceof RequireExternalExecutionEvent) {
+                                asked.incrementAndGet();
+                            }
+                        }
+                    };
+            ReActAgent agent =
+                    ReActAgent.builder()
+                            .name("asst")
+                            .model(model)
+                            .toolkit(new Toolkit())
+                            .stateStore(new InMemoryAgentStateStore())
+                            .middleware(new InputMessageDeduplicationMiddleware())
+                            .middleware(countingAsks)
+                            .build();
+            AguiRequestProcessor processor = processorFor(agent);
+            List<AguiMessage> transcript = new ArrayList<>(List.of(user("u1", "hello")));
+
+            run(processor, inputWithTools("run-1", List.of(LOOKUP), user("u1", "hello")));
+            assertEquals(1, asked.get());
+            transcript.add(toolCallMessage("c-a1", "call_1", "lookup"));
+
+            List<AguiEvent> replay =
+                    run(
+                            processor,
+                            inputWithTools(
+                                    "run-2",
+                                    List.of(LOOKUP),
+                                    transcript.toArray(AguiMessage[]::new)));
+            assertTrue(noError(replay), () -> "the replay must not fail the run: " + replay);
+            assertEquals(1, asked.get(), "the agent does not ask for the call again");
+
+            transcript.add(AguiMessage.toolMessage("c-t1", "call_1", "the answer"));
+            List<AguiEvent> answered =
+                    run(
+                            processor,
+                            inputWithTools(
+                                    "run-3",
+                                    List.of(LOOKUP),
+                                    transcript.toArray(AguiMessage[]::new)));
+            assertTrue(noError(answered), () -> "the result must not fail the run: " + answered);
+            assertEquals(List.of("call_1"), toolResultIds(model.rounds.get(1)));
+        }
+
+        @Test
+        @DisplayName(
+                "through the adapter alone, a resent transcript reports the waiting call again and"
+                        + " does not run the tool")
+        void aReplayThroughTheAdapterReportsTheWaitingCallAgain() {
+            ScriptedModel model =
+                    new ScriptedModel(
+                            List.of(
+                                    () -> Flux.just(callResponse("lookup", "call_1")),
+                                    () -> Flux.just(textResponse("done"))));
+            SuspendingTool tool = new SuspendingTool();
+            Toolkit toolkit = new Toolkit();
+            toolkit.registerTool(tool);
+            AguiAgentAdapter adapter =
+                    new AguiAgentAdapter(
+                            agent(model, toolkit, true), AguiAdapterConfig.defaultConfig());
+            List<AguiMessage> transcript =
+                    new ArrayList<>(
+                            List.of(
+                                    user("u1", "hello"),
+                                    toolCallMessage("c-a1", "call_1", "lookup")));
+
+            List<AguiEvent> first =
+                    adapter.run(input("run-1", null, user("u1", "hello")))
+                            .collectList()
+                            .block(TIMEOUT);
+            assertEquals("call_1", waitingCall(first));
+            assertEquals(1, tool.runs.get());
+
+            List<AguiEvent> replay =
+                    adapter.run(input("run-2", null, transcript.toArray(AguiMessage[]::new)))
+                            .collectList()
+                            .block(TIMEOUT);
+            assertEquals("call_1", waitingCall(replay), "the run still says what it waits for");
+            assertEquals(1, tool.runs.get(), "the tool is not run again");
         }
 
         // ---------- wiring
@@ -2478,18 +3402,17 @@ class InputMessageDeduplicationMiddlewareTest {
                     .toList();
         }
 
-        private static List<String> toolCallIds(List<Msg> messages) {
-            return messages.stream()
-                    .flatMap(message -> message.getContentBlocks(ToolUseBlock.class).stream())
-                    .map(ToolUseBlock::getId)
-                    .toList();
-        }
-
-        private static List<String> toolResultIds(List<Msg> messages) {
-            return messages.stream()
-                    .flatMap(message -> message.getContentBlocks(ToolResultBlock.class).stream())
-                    .map(ToolResultBlock::getId)
-                    .toList();
+        /** The tool call the finished run waits for, or {@code null} when it waits for none. */
+        private static String waitingCall(List<AguiEvent> events) {
+            return events.stream()
+                    .filter(AguiEvent.RunFinished.class::isInstance)
+                    .map(AguiEvent.RunFinished.class::cast)
+                    .map(AguiEvent.RunFinished::outcome)
+                    .filter(AguiEvent.RunFinishedInterruptOutcome.class::isInstance)
+                    .map(AguiEvent.RunFinishedInterruptOutcome.class::cast)
+                    .map(outcome -> outcome.interrupts().get(0).toolCallId())
+                    .findFirst()
+                    .orElse(null);
         }
 
         private static String describe(List<Msg> messages) {
@@ -2614,6 +3537,45 @@ class InputMessageDeduplicationMiddlewareTest {
         return Msg.builder().id(id).role(role).content(List.of(blocks)).build();
     }
 
+    /** A user message with a text and a picture. */
+    private static Msg pictured(String id, String value, String url) {
+        return message(
+                id,
+                MsgRole.USER,
+                text(value),
+                ImageBlock.builder().source(new URLSource(url)).build());
+    }
+
+    /** The URLs of the pictures in the messages, in order. */
+    private static List<String> pictures(List<Msg> messages) {
+        return messages.stream()
+                .flatMap(message -> message.getContentBlocks(ImageBlock.class).stream())
+                .map(ImageBlock::getSource)
+                .map(URLSource.class::cast)
+                .map(URLSource::getUrl)
+                .toList();
+    }
+
+    /** A source of a kind the middleware does not know, equal by its key. */
+    private static final class OpaqueSource extends Source {
+
+        private final String key;
+
+        private OpaqueSource(String key) {
+            this.key = key;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof OpaqueSource opaque && key.equals(opaque.key);
+        }
+
+        @Override
+        public int hashCode() {
+            return key.hashCode();
+        }
+    }
+
     private static TextBlock text(String value) {
         return TextBlock.builder().text(value).build();
     }
@@ -2691,12 +3653,31 @@ class InputMessageDeduplicationMiddlewareTest {
     }
 
     private static ReActAgent agent(ChatModelBase model, Toolkit toolkit, boolean withMiddleware) {
+        return agent(model, toolkit, withMiddleware, false);
+    }
+
+    /** The agent with the middleware, one that closes a call that a new message leaves without a
+     * result. */
+    private static ReActAgent recoveringAgent(ChatModelBase model, Toolkit toolkit) {
+        return agent(model, toolkit, true, true);
+    }
+
+    /**
+     * The same agent; one that {@code recoversPendingCalls} closes a call that a new message
+     * leaves without its result, as the builder's {@code enablePendingToolRecovery} says.
+     */
+    private static ReActAgent agent(
+            ChatModelBase model,
+            Toolkit toolkit,
+            boolean withMiddleware,
+            boolean recoversPendingCalls) {
         ReActAgent.Builder builder =
                 ReActAgent.builder()
                         .name("asst")
                         .model(model)
                         .toolkit(toolkit)
-                        .stateStore(new InMemoryAgentStateStore());
+                        .stateStore(new InMemoryAgentStateStore())
+                        .enablePendingToolRecovery(recoversPendingCalls);
         return (withMiddleware
                         ? builder.middleware(new InputMessageDeduplicationMiddleware())
                         : builder)
@@ -2740,6 +3721,35 @@ class InputMessageDeduplicationMiddlewareTest {
                 .sum();
     }
 
+    private static List<String> toolCallIds(List<Msg> messages) {
+        return messages.stream()
+                .flatMap(message -> message.getContentBlocks(ToolUseBlock.class).stream())
+                .map(ToolUseBlock::getId)
+                .toList();
+    }
+
+    private static List<String> toolResultIds(List<Msg> messages) {
+        return messages.stream()
+                .flatMap(message -> message.getContentBlocks(ToolResultBlock.class).stream())
+                .map(ToolResultBlock::getId)
+                .toList();
+    }
+
+    /** The message the agent ends an event stream with. */
+    private static Msg resultOf(List<AgentEvent> events) {
+        return events.stream()
+                .filter(AgentResultEvent.class::isInstance)
+                .map(AgentResultEvent.class::cast)
+                .map(AgentResultEvent::getResult)
+                .findFirst()
+                .orElseThrow();
+    }
+
+    /** How often an event stream asks the client to run a tool call. */
+    private static long requests(List<AgentEvent> events) {
+        return events.stream().filter(RequireExternalExecutionEvent.class::isInstance).count();
+    }
+
     /** What a client sends for the copy of a tool call, under an id of its own. */
     private static Msg clientToolCall(String id, String toolCallId) {
         return message(id, MsgRole.ASSISTANT, use(toolCallId, Map.of()));
@@ -2768,5 +3778,13 @@ class InputMessageDeduplicationMiddlewareTest {
     /** The messages the agent would receive for {@code input}, given the conversation. */
     private static List<Msg> delta(List<Msg> conversation, List<Msg> input) {
         return InputDelta.extract(conversation, input).messages();
+    }
+
+    /**
+     * The same on an agent that closes the calls a new message leaves without a result, so that a
+     * new message cancels the calls still waiting.
+     */
+    private static List<Msg> deltaWithRecovery(List<Msg> conversation, List<Msg> input) {
+        return InputDelta.extract(conversation, input, null, true).messages();
     }
 }
