@@ -38,6 +38,7 @@ import io.agentscope.durable.DurableTypes.LeaseControl;
 import io.agentscope.durable.DurableTypes.ModelCallPage;
 import io.agentscope.durable.DurableTypes.ModelCallView;
 import io.agentscope.durable.DurableTypes.OutputPage;
+import io.agentscope.durable.DurableTypes.PreviewIdentity;
 import io.agentscope.durable.DurableTypes.RecoveryView;
 import io.agentscope.durable.DurableTypes.Restoration;
 import io.agentscope.durable.DurableTypes.RunPage;
@@ -457,6 +458,9 @@ public interface SessionBackend extends AutoCloseable {
     void rejectNativeToolReconciliation(Lease lease, String signalId);
 
     void cancel(ThreadKey session, String turnId, String requestId);
+
+    /** Checks current projection entries for a bounded batch of preview identities. */
+    List<Boolean> previewEligibility(SessionKey session, List<PreviewIdentity> identities);
 
     Snapshot snapshot(SessionKey session);
 

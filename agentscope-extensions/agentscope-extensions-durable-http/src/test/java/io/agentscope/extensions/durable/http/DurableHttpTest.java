@@ -319,13 +319,16 @@ class DurableHttpTest {
 
     @Test
     void ssePreviewsRequireOptInAndUseTheLiveFrame() throws Exception {
+        var thread = new ThreadKey(key, "main");
+        var turn = remote.submit(thread, "preview", DurableJson.value("input"));
+        remote.claim(thread, "brain", Duration.ofSeconds(15)).orElseThrow();
         var preview =
                 new LiveEvent(
                         "1",
                         "preview",
                         key,
                         "main",
-                        "turn",
+                        turn.turnId(),
                         "run",
                         "step",
                         1,

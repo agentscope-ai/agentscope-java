@@ -41,6 +41,7 @@ import io.agentscope.durable.DurableTypes.LeaseControl;
 import io.agentscope.durable.DurableTypes.ModelCallPage;
 import io.agentscope.durable.DurableTypes.ModelCallView;
 import io.agentscope.durable.DurableTypes.OutputPage;
+import io.agentscope.durable.DurableTypes.PreviewIdentity;
 import io.agentscope.durable.DurableTypes.RecoveryView;
 import io.agentscope.durable.DurableTypes.Restoration;
 import io.agentscope.durable.DurableTypes.RunPage;
@@ -698,6 +699,11 @@ final class NotifyingSessionBackend implements SessionBackend {
     @Override
     public void pruneEvents(ThreadKey key, String cursor) {
         delegate.pruneEvents(key, cursor);
+    }
+
+    @Override
+    public List<Boolean> previewEligibility(SessionKey session, List<PreviewIdentity> identities) {
+        return delegate.previewEligibility(session, identities);
     }
 
     @Override

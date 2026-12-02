@@ -20,6 +20,7 @@ import io.agentscope.durable.DurableTypes.CheckpointRestore;
 import io.agentscope.durable.DurableTypes.ControlCommand;
 import io.agentscope.durable.DurableTypes.ControlKind;
 import io.agentscope.durable.DurableTypes.EventFilter;
+import io.agentscope.durable.DurableTypes.PreviewIdentity;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.SessionSpec;
 import io.agentscope.durable.DurableTypes.ThreadKey;
@@ -57,6 +58,7 @@ final class DurableOperations {
                     "control",
                     "cancelActiveTurns",
                     "interactions",
+                    "previewEligibility",
                     "snapshot",
                     "events",
                     "eventsBefore",
@@ -182,6 +184,13 @@ final class DurableOperations {
                             backend.cancelActiveTurns(
                                     key, text(p, "requestId"), text(p, "threadId"));
                     case "interactions" -> backend.interactions(thread, p.path("turnId").asText());
+                    case "previewEligibility" ->
+                            backend.previewEligibility(
+                                    key,
+                                    List.of(
+                                            DurableJson.convert(
+                                                    p.required("identities"),
+                                                    PreviewIdentity[].class)));
                     case "snapshot" -> {
                         var selector = filter(key, p);
                         var scope = selector.threadId();

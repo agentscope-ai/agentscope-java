@@ -21,6 +21,7 @@ import io.agentscope.durable.DurableTypes.ActiveTurnCancellation;
 import io.agentscope.durable.DurableTypes.EventFilter;
 import io.agentscope.durable.DurableTypes.EventPage;
 import io.agentscope.durable.DurableTypes.HistoryPage;
+import io.agentscope.durable.DurableTypes.LiveEvent;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.SessionView;
 import io.agentscope.durable.DurableTypes.Snapshot;
@@ -28,6 +29,8 @@ import io.agentscope.durable.DurableTypes.ThreadPage;
 import io.agentscope.durable.DurableTypes.TurnPage;
 import io.agentscope.durable.DurableTypes.TurnView;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CompletionStage;
 import java.util.function.Consumer;
 
@@ -51,6 +54,20 @@ public final class DurableSession {
 
     LiveEvents liveEvents() {
         return runtime.liveEvents();
+    }
+
+    List<LiveEvent> pendingPreviews(List<LiveEvent> batch) {
+        var identities = batch.stream().map(DurableTypes.PreviewIdentity::of).toList();
+        var eligible =
+                DurableJson.convert(
+                        call("previewEligibility", "identities", identities), Boolean[].class);
+        if (eligible.length != batch.size())
+            throw new DurableException(
+                    DurableException.Code.INCOMPATIBLE, "Preview response length differs");
+        var pending = new ArrayList<LiveEvent>(batch.size());
+        for (int i = 0; i < eligible.length; i++)
+            if (Boolean.TRUE.equals(eligible[i])) pending.add(batch.get(i));
+        return pending;
     }
 
     JsonNode call(String operation, Object... fields) {

@@ -22,7 +22,6 @@ import io.agentscope.durable.DurableTypes.PublicEvent;
 import io.agentscope.durable.DurableTypes.Snapshot;
 import java.time.Duration;
 import java.util.Objects;
-import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
@@ -57,9 +56,7 @@ public final class SessionEventStream implements AutoCloseable {
     private final EventFilter filter;
     private final Snapshot initialSnapshot;
     private final EventPage firstPage;
-    private final ArrayBlockingQueue<LiveEvent> live =
-            new ArrayBlockingQueue<>(EventStreamOptions.LIVE_BUFFER_CAPACITY);
-    private final LivePreviewState previews = new LivePreviewState();
+    private final PreviewBuffer live = new PreviewBuffer();
     private final AutoCloseable liveSubscription;
     private final AtomicBoolean started = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
@@ -87,8 +84,6 @@ public final class SessionEventStream implements AutoCloseable {
         }
         try {
             initialSnapshot = options.startsFromSnapshot() ? session.snapshot(filter) : null;
-            if (initialSnapshot != null && !options.deltas().isEmpty())
-                previews.seed(initialSnapshot);
             String start = initialSnapshot == null ? options.cursor() : initialSnapshot.cursor();
             firstPage = session.listEvents(filter, start, PAGE_SIZE);
             this.liveSubscription = subscription;
@@ -163,10 +158,10 @@ public final class SessionEventStream implements AutoCloseable {
             if (initialSnapshot != null) sink.reset(initialSnapshot);
             for (var event : firstPage.events()) {
                 if (closed.get()) return;
-                durable(sink, event);
+                sink.accept(event);
             }
             boolean replayCaughtUp = Objects.equals(firstPage.cursor(), firstPage.highWatermark());
-            if (replayCaughtUp) drainLive(sink);
+            if (replayCaughtUp) live.drain(session, sink::live, closed::get);
             if (filter.threadId() != null) sink.cursor(firstPage.cursor());
             if (closed.get() || expired(until)) return;
             var reset = new AtomicBoolean();
@@ -179,7 +174,7 @@ public final class SessionEventStream implements AutoCloseable {
                                 reset.set(true);
                                 sink.reset(snapshot);
                             },
-                            event -> durable(sink, event));
+                            sink);
             reader = current;
             current.replayThrough(firstPage.highWatermarkSequence());
             if (closed.get()) return;
@@ -188,7 +183,7 @@ public final class SessionEventStream implements AutoCloseable {
                 int delivered = current.poll();
                 if (reset.get()) return;
                 replayCaughtUp = replayCaughtUp || current.replayCaughtUp();
-                if (replayCaughtUp) delivered += drainLive(sink);
+                if (replayCaughtUp) delivered += live.drain(session, sink::live, closed::get);
                 if (filter.threadId() != null) sink.cursor(current.cursor());
                 if (expired(until)) return;
                 if (delivered == 0 && Objects.equals(before, current.cursor())) {
@@ -207,23 +202,6 @@ public final class SessionEventStream implements AutoCloseable {
             closed.set(true);
             live.clear();
         }
-    }
-
-    private void durable(Sink sink, PublicEvent event) {
-        previews.committed(event);
-        sink.accept(event);
-    }
-
-    private int drainLive(Sink sink) {
-        int delivered = 0;
-        for (int i = 0; i < EventStreamOptions.LIVE_BUFFER_CAPACITY; i++) {
-            LiveEvent event = live.poll();
-            if (event == null || closed.get()) break;
-            if (!previews.accepts(event)) continue;
-            sink.live(event);
-            delivered++;
-        }
-        return delivered;
     }
 
     private static boolean expired(long until) {

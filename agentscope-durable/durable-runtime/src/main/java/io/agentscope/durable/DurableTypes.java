@@ -845,6 +845,24 @@ public final class DurableTypes {
         }
     }
 
+    /** Durable projection identities for one queued preview. */
+    public record PreviewIdentity(
+            String threadId, String turnId, String messageId, String toolKey, boolean toolOutput) {
+        static PreviewIdentity of(LiveEvent event) {
+            boolean toolOutput = ToolOutputDelta.TYPE.equals(event.type());
+            var data = event.data();
+            var call = data.path(toolOutput ? "callId" : "toolCallId").asText(null);
+            return new PreviewIdentity(
+                    event.threadId(),
+                    event.turnId(),
+                    data.path("messageId").asText(null),
+                    call == null
+                            ? null
+                            : EventProjection.toolId(event.threadId(), event.turnId(), call),
+                    toolOutput);
+        }
+    }
+
     /**
      * Best-effort live presentation signal. Live events have no durable sequence or cursor and are
      * never returned by event history or included in snapshots.

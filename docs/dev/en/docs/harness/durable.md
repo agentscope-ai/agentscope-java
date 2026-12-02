@@ -1056,6 +1056,9 @@ or an externally managed executor.
 serialized observer worker. Only a `Committed` item advances `subscription.cursor()`; deltas are
 not retried after disconnect and must not update a durable projection. A final
 `message.completed` remains authoritative if a client missed some or all previews.
+Each observer buffers up to 128 previews and drops previews larger than 64 KiB of encoded JSON.
+It checks up to 32 pending previews against committed state each poll, including facts before
+the resume cursor.
 
 Rehydrate the Session with `runtime.getSession(session)`, then use
 `mainThread().getTurn(turnId)` to access a task in the primary Thread. Queries/history/events never claim or execute

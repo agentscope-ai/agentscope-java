@@ -54,6 +54,7 @@ import io.agentscope.durable.DurableTypes.Lifecycle;
 import io.agentscope.durable.DurableTypes.ModelCallPage;
 import io.agentscope.durable.DurableTypes.ModelCallView;
 import io.agentscope.durable.DurableTypes.OutputPage;
+import io.agentscope.durable.DurableTypes.PreviewIdentity;
 import io.agentscope.durable.DurableTypes.PublicEvent;
 import io.agentscope.durable.DurableTypes.RecoveryView;
 import io.agentscope.durable.DurableTypes.Restoration;
@@ -99,6 +100,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -3983,6 +3985,46 @@ public final class TransactionalSessionBackend implements SessionBackend {
                 new EventInput(
                         "active-cancel-applied:" + operationId, "turns.cancel_applied", receipt),
                 receipt.path("threadId").asText(null));
+    }
+
+    @Override
+    public List<Boolean> previewEligibility(SessionKey key, List<PreviewIdentity> identities) {
+        if (identities.size() > PreviewBuffer.BATCH)
+            throw error(DurableException.Code.INVALID, "Too many preview identities");
+        return inspect(
+                key,
+                (catalogue, now) -> {
+                    var threads = new HashMap<String, State>();
+                    return identities.stream()
+                            .map(
+                                    identity -> {
+                                        if (!catalogue.threads.containsKey(identity.threadId()))
+                                            return false;
+                                        var thread =
+                                                threads.computeIfAbsent(
+                                                        identity.threadId(),
+                                                        id ->
+                                                                relatedThread(
+                                                                        catalogue,
+                                                                        new ThreadKey(key, id)));
+                                        return previewPending(thread, identity);
+                                    })
+                            .toList();
+                });
+    }
+
+    private static boolean previewPending(State thread, PreviewIdentity identity) {
+        var turn = lookupTurn(thread, identity.turnId());
+        if (turn == null || turn.cancel || turn.status.terminal()) return false;
+        var message =
+                identity.messageId() == null ? null : thread.messages.get(identity.messageId());
+        if (message != null && message.path("complete").asBoolean()) return false;
+        var tool =
+                identity.toolKey() == null ? null : thread.projectedTools.get(identity.toolKey());
+        return tool == null
+                || (identity.toolOutput()
+                        && !EventProjection.terminalTool(
+                                tool.path("data").path("status").asText()));
     }
 
     @Override

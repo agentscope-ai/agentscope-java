@@ -911,6 +911,8 @@ Run 快照仍带所属 Turn 的逻辑状态，投影只保留当前关联该 Run
 `turn.subscribeEvents(options, listener)` 会在同一串行观察线程交付持久事件和显式订阅的 delta。
 只有 `Committed` 会推进 `subscription.cursor()`；delta 断线后不重试，也不能用于更新持久
 投影。客户端即使遗漏部分或全部预览，最终 `message.completed` 仍是权威结果。
+每个观察者最多缓冲 128 条预览，丢弃 JSON 编码超过 64 KiB 的预览。每次轮询最多检查 32 条预览，
+检查时也会读取续接游标之前已提交的状态。
 
 通过 `runtime.getSession(session)` 重新取得会话句柄，再使用
 `mainThread().getTurn(turnId)` 获取主 Thread 的任务；查询、历史和事件均不认领或执行任务。

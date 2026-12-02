@@ -172,8 +172,9 @@ public final class SessionEventClient implements AutoCloseable {
         if (closed.get()) return;
         snapshots.accept(snapshot);
         cursor = snapshot.cursor();
-        replayHighWatermark = Long.parseLong(snapshot.sequence());
-        replayCaughtUp = true;
+        // Capture the replay boundary again after the snapshot callback returns.
+        replayHighWatermark = null;
+        replayCaughtUp = false;
     }
 
     void replayThrough(String sequence) {

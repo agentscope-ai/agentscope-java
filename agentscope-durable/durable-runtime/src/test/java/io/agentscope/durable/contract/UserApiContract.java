@@ -35,6 +35,7 @@ import io.agentscope.durable.DurableTypes.Commit;
 import io.agentscope.durable.DurableTypes.EventFilter;
 import io.agentscope.durable.DurableTypes.EventInput;
 import io.agentscope.durable.DurableTypes.Lease;
+import io.agentscope.durable.DurableTypes.PreviewIdentity;
 import io.agentscope.durable.DurableTypes.PublicEvent;
 import io.agentscope.durable.DurableTypes.RunChange;
 import io.agentscope.durable.DurableTypes.RunStatus;
@@ -547,6 +548,49 @@ public abstract class UserApiContract {
                         waiting,
                         null,
                         null));
+    }
+
+    @Test
+    void previewEligibilityUsesTheCurrentThreadProjectionAfterPruning() {
+        var main = session.mainThread();
+        var research = session.createThread("research", "agent");
+        var turnId = main.submit("preview-input", "hello").turnId();
+        var lease = claim();
+        checkpoint(
+                lease,
+                TurnStatus.RUNNING,
+                null,
+                List.of(
+                        new EventInput(
+                                "completed-tool",
+                                "tool.call.updated",
+                                DurableJson.value(
+                                        Map.of("callId", "call", "status", "SUCCEEDED")))),
+                List.of());
+        var snapshot = main.snapshot();
+        var messageId = snapshot.projection().required("messages").fieldNames().next();
+        backend.pruneEvents(main.key(), snapshot.cursor());
+        var toolKey = EventProjection.toolId(main.key().threadId(), turnId, "call");
+        var identities =
+                List.of(
+                        new PreviewIdentity(main.key().threadId(), turnId, messageId, null, false),
+                        new PreviewIdentity(main.key().threadId(), turnId, null, toolKey, true),
+                        new PreviewIdentity(main.key().threadId(), turnId, "pending", null, false),
+                        new PreviewIdentity(
+                                research.key().threadId(), turnId, "pending", null, false));
+        var lookup =
+                new DurableProtocol.Request(
+                        DurableProtocol.VERSION,
+                        "previewEligibility",
+                        DurableJson.value(Map.of("session", key, "identities", identities)));
+        var expected = List.of(false, false, true, false);
+        assertEquals(expected, backend.previewEligibility(key, identities));
+        assertEquals(DurableJson.value(expected), api.invoke(lookup));
+        code(
+                DurableException.Code.INVALID,
+                () ->
+                        backend.previewEligibility(
+                                key, java.util.Collections.nCopies(33, identities.get(0))));
     }
 
     @Test

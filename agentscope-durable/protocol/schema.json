@@ -4745,6 +4745,9 @@
     "backendRequest": {
       "oneOf": [
         {
+          "$ref": "#/$defs/backend_previewEligibilityRequest"
+        },
+        {
           "$ref": "#/$defs/backend_capabilitiesRequest"
         },
         {
@@ -9398,6 +9401,9 @@
     "userRequest": {
       "oneOf": [
         {
+          "$ref": "#/$defs/user_previewEligibilityRequest"
+        },
+        {
           "$ref": "#/$defs/user_capabilitiesRequest"
         },
         {
@@ -13402,6 +13408,154 @@
         },
         "result": {
           "$ref": "#/$defs/delegationView"
+        }
+      }
+    },
+    "user_previewEligibilityRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "operation",
+        "payload"
+      ],
+      "properties": {
+        "version": {
+          "const": "durable.v1"
+        },
+        "operation": {
+          "const": "previewEligibility"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "session",
+            "identities"
+          ],
+          "properties": {
+            "session": {
+              "$ref": "#/$defs/session"
+            },
+            "identities": {
+              "$ref": "#/$defs/previewIdentities"
+            }
+          }
+        }
+      }
+    },
+    "user_previewEligibilityResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "result"
+      ],
+      "properties": {
+        "version": {
+          "const": "durable.v1"
+        },
+        "result": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "backend_previewEligibilityRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "operation",
+        "payload"
+      ],
+      "properties": {
+        "version": {
+          "const": "durable.v1"
+        },
+        "operation": {
+          "const": "previewEligibility"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "session",
+            "identities"
+          ],
+          "properties": {
+            "session": {
+              "$ref": "#/$defs/session"
+            },
+            "identities": {
+              "$ref": "#/$defs/previewIdentities"
+            }
+          }
+        }
+      }
+    },
+    "backend_previewEligibilityResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "result"
+      ],
+      "properties": {
+        "version": {
+          "const": "durable.v1"
+        },
+        "result": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "previewIdentities": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "threadId",
+          "turnId",
+          "messageId",
+          "toolKey",
+          "toolOutput"
+        ],
+        "properties": {
+          "threadId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "turnId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "messageId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "toolKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "toolOutput": {
+            "type": "boolean"
+          }
         }
       }
     }

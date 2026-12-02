@@ -31,6 +31,7 @@ import io.agentscope.durable.DurableTypes.ExecutionResult;
 import io.agentscope.durable.DurableTypes.Failure;
 import io.agentscope.durable.DurableTypes.HarnessSelector;
 import io.agentscope.durable.DurableTypes.Lease;
+import io.agentscope.durable.DurableTypes.PreviewIdentity;
 import io.agentscope.durable.DurableTypes.Restoration;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.SessionSpec;
@@ -354,6 +355,14 @@ public final class SessionBackendHandler implements HttpHandler {
                         backend.cancel(thread, text(p, "turnId"), text(p, "requestId"));
                         result = null;
                     }
+                    case "previewEligibility" ->
+                            result =
+                                    backend.previewEligibility(
+                                            key,
+                                            List.of(
+                                                    DurableJson.convert(
+                                                            p.required("identities"),
+                                                            PreviewIdentity[].class)));
                     case "snapshot" ->
                             result =
                                     thread == null
