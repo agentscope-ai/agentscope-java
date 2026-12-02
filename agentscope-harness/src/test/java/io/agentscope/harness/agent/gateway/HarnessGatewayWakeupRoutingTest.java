@@ -30,6 +30,7 @@ import static org.mockito.Mockito.when;
 
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.event.AgentResultEvent;
 import io.agentscope.core.journal.InMemoryThreadJournalStore;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
@@ -100,8 +101,18 @@ class HarnessGatewayWakeupRoutingTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"false, false", "true, false", "false, true", "true, true"})
-    void unknownOwnerFailsWithoutRunningAnyAgent(boolean withMessageBus, boolean background) {
+    @CsvSource({
+        "false, false, false",
+        "true, false, false",
+        "false, true, false",
+        "true, true, false",
+        "false, false, true",
+        "true, false, true",
+        "false, true, true",
+        "true, true, true"
+    })
+    void unknownOwnerFailsWithoutRunningAnyAgent(
+            boolean withMessageBus, boolean background, boolean reusedAlias) {
         HarnessAgent defaultAgent = mock(HarnessAgent.class);
         HarnessAgent supportAgent = mock(HarnessAgent.class);
         MessageBus bus = withMessageBus ? mock(MessageBus.class) : null;
@@ -114,7 +125,7 @@ class HarnessGatewayWakeupRoutingTest {
                         ? HarnessGateway.create(new ChannelManager(), bus)
                         : HarnessGateway.create();
         gateway.bindMainAgent(defaultAgent);
-        gateway.registerAgent("support-route", supportAgent);
+        gateway.registerAgent(reusedAlias ? "removed-agent" : "support-route", supportAgent);
         var store = new InMemoryStore();
         gateway.setBaseStore(store);
         store.put(
@@ -142,6 +153,50 @@ class HarnessGatewayWakeupRoutingTest {
         verify(supportAgent, never()).call(anyList(), any(RuntimeContext.class));
         verify(supportAgent, never()).streamEvents(anyList(), any(RuntimeContext.class));
         verifyNoInteractions(source);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void explicitGatewayCallsStillResolveReusedAliases(boolean streaming) {
+        HarnessAgent defaultAgent = mock(HarnessAgent.class);
+        HarnessAgent replacementAgent = mock(HarnessAgent.class);
+        when(defaultAgent.getAgentId()).thenReturn("sales");
+        when(replacementAgent.getNamespaceAgentId()).thenReturn("support-v2");
+        HarnessGateway gateway = HarnessGateway.create();
+        gateway.bindMainAgent(defaultAgent);
+        gateway.registerAgent("support-v1", replacementAgent);
+        MsgContext context =
+                new MsgContext(
+                        "chatui",
+                        null,
+                        "alias-routing",
+                        null,
+                        null,
+                        Map.of("agentId", "support-v1"),
+                        "user-42");
+        Msg reply = Msg.builder().role(MsgRole.ASSISTANT).textContent("replacement reply").build();
+
+        if (streaming) {
+            var event = new AgentResultEvent("event-alias", "2026-12-02T00:00:00Z", reply);
+            when(replacementAgent.streamEvents(anyList(), any(RuntimeContext.class)))
+                    .thenReturn(Flux.just(event));
+            StepVerifier.create(gateway.runStream(context, List.of()))
+                    .expectNext(event)
+                    .expectComplete()
+                    .verify(TIMEOUT);
+            verify(replacementAgent).streamEvents(anyList(), any(RuntimeContext.class));
+        } else {
+            when(replacementAgent.call(anyList(), any(RuntimeContext.class)))
+                    .thenReturn(Mono.just(reply));
+            StepVerifier.create(gateway.run(context, List.of()))
+                    .expectNext(reply)
+                    .expectComplete()
+                    .verify(TIMEOUT);
+            verify(replacementAgent).call(anyList(), any(RuntimeContext.class));
+        }
+
+        verify(defaultAgent, never()).call(anyList(), any(RuntimeContext.class));
+        verify(defaultAgent, never()).streamEvents(anyList(), any(RuntimeContext.class));
     }
 
     @ParameterizedTest

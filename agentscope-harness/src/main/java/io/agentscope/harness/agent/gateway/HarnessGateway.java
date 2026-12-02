@@ -584,13 +584,13 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
         if (agentId == null || agentId.isBlank()) {
             return resolveAgent(null);
         }
-        // Completion callbacks carry the Harness namespace id, not its registration alias.
+        // Persisted wakeup owners identify Harness namespaces, not gateway aliases.
         for (HarnessAgent agent : agentRegistry.values()) {
             if (agentId.equals(agent.getNamespaceAgentId())) {
                 return agent;
             }
         }
-        return agentRegistry.get(agentId);
+        return null;
     }
 
     private static String resolveAgentId(HarnessAgent ha) {
@@ -713,10 +713,11 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
     /**
      * Triggers a wakeup-driven run on the owning agent, preserving the user's session and route.
      *
-     * <p>The owning id (the configured agent id, or the name when unset) is resolved even when the
-     * agent was registered under a different gateway alias. A registered alias is also accepted.
-     * Missing or blank ids use the default agent. Unknown nonblank owners produce an error without
-     * running any agent.
+     * <p>The owning Harness namespace id (the configured agent id, or the name when unset) is
+     * resolved even when the agent was registered under a different gateway alias. Nonblank owner
+     * ids must match a registered Harness namespace; gateway aliases are not used as wakeup owner
+     * identities. Missing or blank ids use the default agent. Unknown nonblank owners produce an
+     * error without running any agent.
      *
      * @param userId the owning user id carried by the wakeup entry; may be null or blank
      * @param sessionId the session to wake up

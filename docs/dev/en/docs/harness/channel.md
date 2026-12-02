@@ -262,7 +262,7 @@ chat.send(SendOptions.userId("user-1"), "What products?").block();
 chat.send(SendOptions.userId("user-1").withAgentId("support"), "Billing issue").block();
 ```
 
-Background completions delivered through `WakeupDispatcher` resume the owning agent in the same user session, including agents registered under a different gateway alias. The wakeup's `agentId` selects that agent; if it is missing or blank, the gateway uses its default agent. An unknown nonblank owner causes a routing error without running any agent; the dispatcher logs the failure.
+Background completions delivered through `WakeupDispatcher` resume the owning agent in the same user session, including agents registered under a different gateway alias. The wakeup's `agentId` identifies the owner's Harness namespace, not a gateway registration alias; if it is missing or blank, the gateway uses its default agent. An unknown nonblank owner causes a routing error without running any agent; the dispatcher logs the failure.
 
 ### Thread exposure with GatewayBootstrap
 
