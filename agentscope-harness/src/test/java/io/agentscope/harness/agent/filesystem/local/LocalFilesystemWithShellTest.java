@@ -41,6 +41,7 @@ import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardWatchEventKinds;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
@@ -597,6 +598,7 @@ class LocalFilesystemWithShellTest {
             worker.interrupt();
             worker.join(TimeUnit.SECONDS.toMillis(60));
         }
+        awaitDirectoryReleased(tempDir);
     }
 
     @Test
@@ -618,6 +620,7 @@ class LocalFilesystemWithShellTest {
                 ProcessHandle.of(pid).ifPresent(ProcessHandle::destroyForcibly);
             }
         }
+        awaitDirectoryReleased(tempDir);
     }
 
     @Test
@@ -661,6 +664,35 @@ class LocalFilesystemWithShellTest {
                 ProcessHandle.of(pid).ifPresent(ProcessHandle::destroyForcibly);
             }
             scheduler.dispose();
+        }
+        awaitDirectoryReleased(tempDir);
+    }
+
+    /**
+     * On Windows a forcibly terminated process reports as dead before its working-directory handle
+     * is released, and the fixture processes above run with the temp directory as their working
+     * directory, so JUnit's deletion of that directory right after the test can fail with "being
+     * used by another process" while a killed JVM is still being torn down: #4523 and main run
+     * 46571815777, both windows-latest on 2026-12-01, one sibling test each. Renaming the directory
+     * is refused by the same hold, so poll it instead of sleeping; the first attempt succeeds
+     * unless the hold is still open.
+     */
+    private static void awaitDirectoryReleased(Path directory)
+            throws IOException, InterruptedException {
+        Path probe = directory.resolveSibling(directory.getFileName() + ".release-probe");
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        while (true) {
+            try {
+                Files.move(directory, probe, StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException stillHeld) {
+                assertTrue(
+                        System.nanoTime() < deadline,
+                        "workspace still in use after cleanup: " + stillHeld);
+                Thread.sleep(20);
+                continue;
+            }
+            Files.move(probe, directory, StandardCopyOption.ATOMIC_MOVE);
+            return;
         }
     }
 

@@ -25,9 +25,9 @@ flowchart LR
 
 Following the [official RocketMQ quick start](https://rocketmq.apache.org/docs/quick-start/), prepare
 Java 17+, Maven, and a LiteTopic-capable Broker with a reachable Cluster Proxy **gRPC endpoint**.
-Provision these LITE parents:
+Provision the NORMAL Turn dispatch Topic and five LITE parent Topics:
 
-- `durable-turn-dispatch`
+- `durable-turn-ready` (NORMAL)
 - `durable-turn-signal`
 - `durable-turn-owner`
 - `durable-hands-commands`
@@ -35,8 +35,8 @@ Provision these LITE parents:
 - `durable-hands-updates`
 
 Topics and consumer groups derive from the default MQ namespace `durable` and executor route
-`hands`. Configure a Shared consumer group per parent, using an explicit subscription for
-`durable-turn-owner` and wildcard delivery for the other parents. Grant access as described
+`hands`. Configure a consumer group per Topic. The LITE owner group uses an explicit
+subscription and the other LITE groups use wildcard delivery. Grant access as described
 in the [Durable LiteTopic setup](../../../../docs/dev/en/docs/harness/durable.md). The script creates no
 infrastructure and configures no credentials. Production hosts add authentication and TLS to
 `ClientConfiguration`. Do not mix independent Brain databases in one consumer group.

@@ -22,11 +22,13 @@ import io.agentscope.core.agent.AgentExecutionPosition;
 import io.agentscope.core.agent.RunOutcome;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.journal.InvocationRecorder;
+import io.agentscope.core.journal.JournalSchedulers;
 import io.agentscope.core.journal.ModelInvocation;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.message.UserMessage;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.ChatUsage;
 import io.agentscope.core.model.GenerateOptions;
@@ -36,13 +38,15 @@ import io.agentscope.core.state.AgentState;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
+import io.agentscope.durable.DurableTypes.BackgroundCompletion;
 import io.agentscope.durable.DurableTypes.Signal;
+import io.agentscope.durable.DurableTypes.TurnInputs;
 import io.agentscope.durable.DurableTypes.TurnStatus;
 import io.agentscope.durable.DurableTypes.TurnView;
 import io.agentscope.durable.DurableTypes.WaitCondition;
 import io.agentscope.durable.HarnessContext;
 import io.agentscope.durable.ModelExecutions;
-import io.agentscope.durable.ModelReplyProtocol;
+import io.agentscope.durable.SessionResources;
 import io.agentscope.durable.TransactionalSessionBackend;
 import io.agentscope.durable.codec.agentscope.DurableEventSchemas;
 import java.time.Clock;
@@ -50,20 +54,18 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
-import reactor.core.publisher.Sinks;
 import reactor.core.scheduler.Schedulers;
 
 /** Coordinates input/control, finalization and completed model replay within one fenced invocation. */
@@ -74,14 +76,15 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
             String zone,
             Msg result,
             String stateJson,
-            AgentExecutionPosition position) {}
+            AgentExecutionPosition position,
+            SessionResources.Version workspaceVersion) {}
 
     private final HarnessContext durable;
     private final BackendThreadJournal log;
-    private final QueuedModelRequest.Publisher publisher;
     private final ModelExecutions modelExecutions;
     private final String modelRoute;
     private final ToolHookJournal toolHooks;
+    private DurableWorkspaceStore workspace;
     private QueuedModelRequest pendingRequest;
     private boolean queuedFallback;
 
@@ -93,10 +96,8 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
 
     private int pendingIteration;
     private long replyDeadline;
-    private long replyProgress = -1;
-    private long replyIdleMillis;
-    private String workerAttempt = "0";
-    private String replyProgressAttempt = "0";
+    private final long replyTimeoutMillis;
+    private ModelExecutions.View queuedResult;
     private WaitCondition waitingForModel;
 
     WaitCondition waitingForModel() {
@@ -115,12 +116,66 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
     private final AtomicInteger slot = new AtomicInteger();
     private final AtomicInteger storageSlot = new AtomicInteger();
 
+    private boolean deferInvocationStart;
+    private volatile InvocationRecorder startupRecorder;
+
+    void deferInvocationStart(boolean defer) {
+        this.deferInvocationStart = defer;
+    }
+
+    @Override
+    public boolean defersInvocationStart() {
+        return deferInvocationStart;
+    }
+
+    @Override
+    public Mono<Void> startInvocation(
+            InvocationRecorder recorder, List<Msg> input, AgentState state) {
+        return recorder.start(input, state, deferInvocationStart, PreparationScheduler::onWorker)
+                .doOnSuccess(ignored -> startupRecorder = recorder);
+    }
+
+    void beforeWorkspaceMutation() {
+        var recorder = startupRecorder;
+        if (recorder != null) recorder.flushStartupNow();
+    }
+
+    @Override
+    public <T> Mono<T> blockingPreparation(String queueStage, Callable<T> action) {
+        return schedulePreparation(queueStage, Mono.fromCallable(action), false);
+    }
+
+    @Override
+    public <T> T measurePreparation(String stage, Supplier<T> action) {
+        try (var timing = PreparationTiming.start(stage, durable.lease().turnId())) {
+            return action.get();
+        }
+    }
+
+    private <T> Mono<T> schedulePreparation(
+            String stage, Mono<T> action, boolean allowCommitWorker) {
+        return Mono.defer(
+                () -> {
+                    var timing = PreparationTiming.start(stage, durable.lease().turnId());
+                    var timed =
+                            Mono.defer(
+                                    () -> {
+                                        if (timing != null) timing.close();
+                                        return action;
+                                    });
+                    if (PreparationScheduler.onWorker()
+                            || (allowCommitWorker && JournalSchedulers.onCommitWorker()))
+                        return timed;
+                    return timed.subscribeOn(PreparationScheduler.INSTANCE);
+                });
+    }
+
     @Override
     public Mono<Void> beforeBoundary(Boundary boundary, RuntimeContext runtime, AgentState state) {
-        return Mono.defer(
+        Mono<Void> action =
+                Mono.defer(
                         () -> {
-                            var current = durable.frame();
-                            checkControl(current.turn());
+                            checkControl();
                             if (boundary == Boundary.REASONING) {
                                 context = runtime;
                                 if (pendingRequest != null
@@ -135,11 +190,18 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
                                             .defaultIfEmpty(false)
                                             .doOnNext(
                                                     normalized -> {
-                                                        var ready =
-                                                                normalized
-                                                                        ? durable.frame()
-                                                                        : current;
-                                                        checkControl(ready.turn());
+                                                        var turnId = durable.lease().turnId();
+                                                        TurnInputs ready;
+                                                        try (var timing =
+                                                                PreparationTiming.start(
+                                                                        "reasoning.inputs",
+                                                                        turnId)) {
+                                                            ready = durable.pendingInputs();
+                                                        }
+                                                        checkControl(
+                                                                ready.control().status(),
+                                                                ready.control()
+                                                                        .cancellationRequested());
                                                         if (!replayingModelReply)
                                                             AgentScopeToolResults
                                                                     .joinCompletedBatch(
@@ -152,12 +214,30 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
                                 }
                             }
                             return Mono.<Void>empty();
-                        })
-                .subscribeOn(Schedulers.boundedElastic());
+                        });
+        if (boundary == Boundary.REASONING)
+            return schedulePreparation("boundary.REASONING.queue", action, true);
+        return Mono.defer(
+                () -> {
+                    var timing =
+                            PreparationTiming.start(
+                                    "boundary." + boundary.name() + ".queue",
+                                    durable.lease().turnId());
+                    var timed =
+                            Mono.defer(
+                                    () -> {
+                                        if (timing != null) timing.close();
+                                        return action;
+                                    });
+                    return boundary == Boundary.MODEL || JournalSchedulers.onCommitWorker()
+                            ? timed
+                            : timed.subscribeOn(Schedulers.boundedElastic());
+                });
     }
 
     private void checkControl() {
-        checkControl(durable.frame().turn());
+        var control = durable.control();
+        checkControl(control.status(), control.cancellationRequested());
     }
 
     boolean yieldingForDrain() {
@@ -169,10 +249,14 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
     }
 
     private void checkControl(TurnView turn) {
-        if (turn.cancellationRequested())
+        checkControl(turn.status(), turn.cancellationRequested());
+    }
+
+    private void checkControl(TurnStatus status, boolean cancellationRequested) {
+        if (cancellationRequested)
             throw new DurableException(
                     DurableException.Code.FENCED, "Cancellation requests a durable handoff");
-        if (turn.status() == TurnStatus.PAUSING) throw new AgentExecutionHost.Paused();
+        if (status == TurnStatus.PAUSING) throw new AgentExecutionHost.Paused();
         if (durable.draining()) {
             yieldingForDrain = true;
             throw new AgentExecutionHost.Paused();
@@ -184,7 +268,10 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
                 signals.stream()
                         .filter(
                                 signal ->
-                                        Set.of("input:steer", "input:inject")
+                                        Set.of(
+                                                        "input:steer",
+                                                        "input:inject",
+                                                        BackgroundCompletion.SIGNAL_KEY)
                                                 .contains(signal.key()))
                         .toList();
         if (pending.isEmpty()) return;
@@ -197,7 +284,12 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
         for (var signal : pending) {
             String messageId =
                     signal.messageId() == null ? "signal:" + signal.id() : signal.messageId();
-            var message = AgentScopeMessages.input(signal.value(), messageId);
+            var message =
+                    BackgroundCompletion.SIGNAL_KEY.equals(signal.key())
+                            ? backgroundMessage(
+                                    messageId,
+                                    DurableJson.convert(signal.value(), BackgroundCompletion.class))
+                            : AgentScopeMessages.input(signal.value(), messageId);
             if (known.add(message.getId())) state.contextMutable().add(message);
             ids.add(signal.id());
         }
@@ -206,7 +298,7 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
             recorder.checkpointedRecordNow(
                     state, "durable_input", "input/applied", Map.of("commandIds", ids));
         } catch (RuntimeException conflict) {
-            var remaining = durable.frame().signals().stream().map(signal -> signal.id()).toList();
+            var remaining = durable.pendingInputs().signals().stream().map(Signal::id).toList();
             if (!remaining.containsAll(ids)) {
                 durable.stop();
                 throw new DurableException(
@@ -214,6 +306,28 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
             }
             throw conflict;
         }
+    }
+
+    private static Msg backgroundMessage(String id, BackgroundCompletion completion) {
+        return UserMessage.builder()
+                .id(id)
+                .textContent(
+                        "Automated background result for job %s (child Thread %s, Turn %s): %s."
+                                        .formatted(
+                                                completion.jobId(),
+                                                completion.child().thread().threadId(),
+                                                completion.child().turnId(),
+                                                completion.status())
+                                + (completion.summary().isEmpty()
+                                        ? ""
+                                        : "\n" + completion.summary())
+                                + "\nUse get_job for the full result.")
+                .metadata(Map.of(Msg.METADATA_SYNTHETIC, true, "backgroundCompletion", completion))
+                .build();
+    }
+
+    void workspace(DurableWorkspaceStore workspace) {
+        this.workspace = workspace;
     }
 
     String resourceTimestamp() {
@@ -255,27 +369,24 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
     AgentScopeExecutionHost(
             HarnessContext durable,
             BackendThreadJournal log,
-            QueuedModelRequest.Publisher publisher,
             ModelExecutions modelExecutions,
             String modelRoute,
             Duration replyTimeout,
             ToolHookJournal toolHooks) {
         this.durable = durable;
         this.log = log;
-        this.publisher = publisher;
         this.modelExecutions = modelExecutions;
         this.modelRoute = modelRoute;
         this.toolHooks = toolHooks;
-        this.replyIdleMillis = replyTimeout.toMillis();
-        for (var event : log.scan(0, log.head().seq())) {
+        this.replyTimeoutMillis = replyTimeout.toMillis();
+        for (var event : log.scan(log.recoveryPosition(), log.head().seq())) {
             if ("state/checkpoint".equals(event.type())) {
                 replayAfter = event.seq();
                 replayingModelReply = false;
             }
             if (!durable.lease().turnId().equals(event.turnId())) continue;
             var data = event.data();
-            // A recorded local reply must replay against its original request, including on
-            // upgrade.
+            // A recorded local reply replays against its original request.
             if ("model/end".equals(event.type())
                     && "completed".equals(data.get("status"))
                     && data.containsKey(ModelCapture.OUTCOME)) replayingModelReply = true;
@@ -286,14 +397,9 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
                 pendingIteration = ((Number) data.get("iteration")).intValue();
                 queuedFallback = Boolean.TRUE.equals(data.get("fallback"));
                 replyDeadline = 0;
-                replyProgress = -1;
             } else if (isQueued(data.get("modelCallId"))) {
                 if (DurableEventSchemas.MODEL_ACCEPTED.equals(event.type())) {
                     replyDeadline = ((Number) data.get("replyDeadline")).longValue();
-                    replyIdleMillis =
-                            ((Number) data.getOrDefault("idleMillis", replyIdleMillis)).longValue();
-                    replyProgress = ((Number) data.getOrDefault("sequence", -1L)).longValue();
-                    replyProgressAttempt = String.valueOf(data.getOrDefault("workerAttempt", "0"));
                 }
             }
             // A completed response is still pending until the native state has applied it.
@@ -314,7 +420,10 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
                                 JsonUtils.getJsonCodec()
                                         .convertValue(
                                                 data.get("executionPosition"),
-                                                AgentExecutionPosition.class));
+                                                AgentExecutionPosition.class),
+                                DurableJson.convert(
+                                        DurableJson.value(data.get("workspaceVersion")),
+                                        SessionResources.Version.class));
                 completed = false;
             } else if (DurableEventSchemas.END.equals(event.type())
                     && frame != null
@@ -360,13 +469,16 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
                             if (completed) return Mono.empty();
                             // Preserve an already generated reply before the continuation checks
                             // pause. Replaying this frame must not invoke the primary model again.
-                            if (durable.frame().turn().cancellationRequested())
+                            if (durable.control().cancellationRequested())
                                 throw new DurableException(
                                         DurableException.Code.FENCED,
                                         "Cancellation requests a durable handoff");
                             context = runtime;
                             var recorder = InvocationRecorder.from(runtime);
                             recorder.finalizationStep();
+                            var workspaceVersion =
+                                    workspace.beginFinalization(
+                                            frame == null ? null : frame.workspaceVersion());
                             if (frame == null) {
                                 frame =
                                         new Frame(
@@ -375,7 +487,8 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
                                                 ZoneId.systemDefault().getId(),
                                                 result,
                                                 runtime.getAgentState().toJson(),
-                                                recorder.executionPosition());
+                                                recorder.executionPosition(),
+                                                workspaceVersion);
                                 recorder.append(
                                         DurableEventSchemas.START,
                                         Map.of(
@@ -390,7 +503,9 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
                                                 "stateJson",
                                                 frame.stateJson(),
                                                 "executionPosition",
-                                                frame.position()),
+                                                frame.position(),
+                                                "workspaceVersion",
+                                                frame.workspaceVersion()),
                                         true);
                                 recorder.checkpointNow(
                                         runtime.getAgentState(), "durable_finalization_start");
@@ -408,7 +523,7 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
                                     .then(
                                             Mono.<Void>fromRunnable(
                                                     () -> {
-                                                        durable.frame();
+                                                        durable.control();
                                                         recorder.append(
                                                                 DurableEventSchemas.END,
                                                                 Map.of("id", frame.id()),
@@ -421,6 +536,7 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
                                     .doFinally(
                                             signal -> {
                                                 active = false;
+                                                workspace.endFinalization();
                                                 runtime.put(Clock.class, previous);
                                             });
                         })
@@ -435,89 +551,112 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
             GenerateOptions options,
             Function<String, Flux<ChatResponse>> next) {
         return Flux.defer(
-                        () -> {
-                            checkControl();
-                            String hash = requestHash(model, purpose, messages, tools, options);
-                            String id = null;
-                            long checkpoint = 0;
-                            var history = log.scan(0, log.head().seq());
-                            if (active) {
-                                int index = slot.getAndIncrement();
-                                for (var event : history) {
-                                    var data = event.data();
-                                    if (DurableEventSchemas.MODEL.equals(event.type())
-                                            && frame.id().equals(data.get("frame"))
-                                            && ((Number) data.get("slot")).intValue() == index) {
-                                        if (!hash.equals(data.get("requestHash")))
-                                            throw new DurableException(
-                                                    DurableException.Code.CONFLICT,
-                                                    "Finalization replay request differs");
-                                        id = (String) data.get("modelCallId");
-                                    }
-                                }
-                                if (id == null) {
-                                    id = UUID.randomUUID().toString();
-                                    var recorder = InvocationRecorder.from(context);
-                                    recorder.append(
-                                            DurableEventSchemas.MODEL,
-                                            Map.of(
-                                                    "frame",
-                                                    frame.id(),
-                                                    "slot",
-                                                    index,
-                                                    "requestHash",
-                                                    hash,
-                                                    "modelCallId",
-                                                    id),
-                                            true);
-                                    recorder.flushNow();
-                                }
-                            } else checkpoint = replayAfter;
-                            for (var event : history) {
-                                if (!durable.lease().turnId().equals(event.turnId())
-                                        || !"model/end".equals(event.type())
-                                        || !"completed".equals(event.data().get("status")))
-                                    continue;
-                                var data = event.data();
-                                if (!(data.get(ModelCapture.OUTCOME) instanceof Map<?, ?> outcome))
-                                    continue;
-                                boolean pendingReasoning =
-                                        !active
-                                                && "REASONING".equals(purpose)
-                                                && isQueued(data.get("modelCallId"))
-                                                && model.equals(pendingRequest.model())
-                                                && InvocationRecorder.from(context)
-                                                                .executionPosition()
-                                                                .reasoningIteration()
-                                                        == pendingIteration;
-                                if (!replayed.contains(event.eventId())
-                                        && (pendingReasoning
-                                                || hash.equals(outcome.get("replayHash"))
-                                                        && (active
-                                                                ? id.equals(data.get("modelCallId"))
-                                                                : event.seq() > checkpoint))) {
-                                    replayed.add(event.eventId());
-                                    return Flux.fromIterable((List<?>) outcome.get("responses"))
-                                            .map(value -> response((Map<?, ?>) value));
-                                }
+                () -> {
+                    var timing = PreparationTiming.start("model.queue", durable.lease().turnId());
+                    if (timing != null) timing.close();
+                    // The start facts and the authoritative stop check commit together.
+                    // Recovery of an already completed model needs only cached control.
+                    checkControl();
+                    String hash = requestHash(model, purpose, messages, tools, options);
+                    String id = null;
+                    long checkpoint = 0;
+                    var history = log.scan(log.recoveryPosition(), log.head().seq());
+                    if (active) {
+                        int index = slot.getAndIncrement();
+                        for (var event : history) {
+                            var data = event.data();
+                            if (DurableEventSchemas.MODEL.equals(event.type())
+                                    && frame.id().equals(data.get("frame"))
+                                    && ((Number) data.get("slot")).intValue() == index) {
+                                if (!hash.equals(data.get("requestHash")))
+                                    throw new DurableException(
+                                            DurableException.Code.CONFLICT,
+                                            "Finalization replay request differs");
+                                id = (String) data.get("modelCallId");
                             }
-                            String candidate = id == null ? UUID.randomUUID().toString() : id;
-                            String call =
-                                    "REASONING".equals(purpose)
-                                                    && (publisher != null
-                                                            || modelExecutions != null
-                                                            || pendingRequest != null)
-                                            ? prepareQueued(
-                                                    candidate, model, messages, tools, options)
-                                            : candidate;
-                            log.modelStarted(
-                                    call,
-                                    new ModelCapture(
-                                            model, purpose, messages, tools, options, hash));
-                            return Flux.defer(() -> next.apply(call))
+                        }
+                        if (id == null) {
+                            id = UUID.randomUUID().toString();
+                            var recorder = InvocationRecorder.from(context);
+                            recorder.append(
+                                    DurableEventSchemas.MODEL,
+                                    Map.of(
+                                            "frame",
+                                            frame.id(),
+                                            "slot",
+                                            index,
+                                            "requestHash",
+                                            hash,
+                                            "modelCallId",
+                                            id),
+                                    true);
+                        }
+                    } else checkpoint = replayAfter;
+                    for (var event : history) {
+                        if (!durable.lease().turnId().equals(event.turnId())
+                                || !"model/end".equals(event.type())
+                                || !"completed".equals(event.data().get("status"))) continue;
+                        var data = event.data();
+                        if (!(data.get(ModelCapture.OUTCOME) instanceof Map<?, ?> outcome))
+                            continue;
+                        boolean pendingReasoning =
+                                !active
+                                        && "REASONING".equals(purpose)
+                                        && isQueued(data.get("modelCallId"))
+                                        && model.equals(pendingRequest.model())
+                                        && InvocationRecorder.from(context)
+                                                        .executionPosition()
+                                                        .reasoningIteration()
+                                                == pendingIteration;
+                        if (!replayed.contains(event.eventId())
+                                && (pendingReasoning
+                                        || hash.equals(outcome.get("replayHash"))
+                                                && (active
+                                                        ? id.equals(data.get("modelCallId"))
+                                                        : event.seq() > checkpoint))) {
+                            replayed.add(event.eventId());
+                            log.replayModel(String.valueOf(data.get("modelCallId")));
+                            return Flux.fromIterable((List<?>) outcome.get("responses"))
+                                    .map(value -> response((Map<?, ?>) value));
+                        }
+                    }
+                    String candidate = id == null ? UUID.randomUUID().toString() : id;
+                    String call =
+                            "REASONING".equals(purpose)
+                                            && (modelExecutions != null || pendingRequest != null)
+                                    ? prepareQueued(candidate, model, messages, tools, options)
+                                    : candidate;
+                    Flux<ChatResponse> invoke =
+                            Flux.defer(
+                                            () -> {
+                                                log.modelStarted(
+                                                        call,
+                                                        new ModelCapture(
+                                                                model, purpose, messages, tools,
+                                                                options, hash));
+                                                return next.apply(call);
+                                            })
                                     .doOnNext(chunk -> log.modelChunk(call, chunk));
-                        })
-                .subscribeOn(Schedulers.boundedElastic());
+                    return isQueued(call) && replyDeadline > 0
+                            ? checkQueuedReplyAsync().thenMany(invoke)
+                            : invoke;
+                });
+    }
+
+    private Mono<Void> checkQueuedReplyAsync() {
+        return Mono.defer(
+                () -> {
+                    var timing =
+                            PreparationTiming.start(
+                                    "model.recovery.queue", durable.lease().turnId());
+                    return Mono.<Void>fromRunnable(
+                                    () -> {
+                                        if (timing != null) timing.close();
+                                        checkControl();
+                                        checkQueuedReply();
+                                    })
+                            .subscribeOn(Schedulers.boundedElastic());
+                });
     }
 
     private String prepareQueued(
@@ -531,16 +670,22 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
         if (pendingRequest == null) {
             pendingRequest =
                     QueuedModelRequest.prepare(
-                            durable.lease().thread(),
-                            durable.lease().turnId(),
-                            id,
-                            model,
-                            messages,
-                            tools,
-                            options);
-            recorder.checkpointedRecordNow(
-                    context.getAgentState(),
-                    "queued_model",
+                                    durable.lease().thread(),
+                                    durable.lease().turnId(),
+                                    id,
+                                    model,
+                                    messages,
+                                    tools,
+                                    options)
+                            .withPreview(
+                                    new QueuedModelRequest.PreviewTarget(
+                                            AgentScopeMessageEvents.reasoningMessageId(
+                                                    durable.lease().turnId(), iteration),
+                                            context.getRunId(),
+                                            recorder.stepId(),
+                                            1,
+                                            log.previewsThinking()));
+            recorder.append(
                     DurableEventSchemas.QUEUED_MODEL,
                     Map.of(
                             "request",
@@ -548,40 +693,30 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
                             "iteration",
                             iteration,
                             "fallback",
-                            queuedFallback));
+                            queuedFallback),
+                    true);
             pendingIteration = iteration;
             replyDeadline = 0;
-            replyProgress = -1;
         }
         if (iteration != pendingIteration || !model.equals(pendingRequest.model()))
             throw new DurableException(
                     DurableException.Code.CONFLICT,
                     "Recovered reasoning position changed for call " + pendingRequest.callId());
-        if (replyDeadline > 0 && modelExecutions != null) {
-            var key = pendingRequest.executionKey();
-            var view = modelExecutions.query(key);
-            if (view == null)
-                throw new DurableException(
-                        DurableException.Code.INCOMPATIBLE, "Admitted model execution is missing");
-            if (!view.available()) {
-                checkReplyDeadline(durable.frame().now(), 0);
-                waitingForModel = new WaitCondition(key.wakeKey(), replyDeadline);
-                throw new AgentExecutionHost.Paused();
-            }
-        } else if (replyDeadline > 0) {
-            var frame = durable.frame();
-            String first =
-                    QueuedModelRequest.key(
-                            pendingRequest.callId(),
-                            ModelReplyProtocol.active(frame.signals(), pendingRequest.callId()),
-                            0);
-            if (frame.signals().stream().noneMatch(s -> s.key().equals(first))) {
-                checkReplyDeadline(frame.now(), 0);
-                waitingForModel = new WaitCondition(first, replyDeadline);
-                throw new AgentExecutionHost.Paused();
-            }
-        }
         return pendingRequest.callId();
+    }
+
+    private void checkQueuedReply() {
+        var key = pendingRequest.executionKey();
+        var view = modelExecutions.query(key);
+        if (view == null)
+            throw new DurableException(
+                    DurableException.Code.INCOMPATIBLE, "Admitted model execution is missing");
+        if (!view.available()) {
+            checkReplyDeadline(durable.now());
+            waitingForModel = new WaitCondition(key.wakeKey(), replyDeadline);
+            throw new AgentExecutionHost.Paused();
+        }
+        queuedResult = view;
     }
 
     private boolean isQueued(Object callId) {
@@ -595,8 +730,7 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
 
     @Override
     public boolean beginFallback(String purpose, Throwable cause) {
-        if (!"REASONING".equals(purpose)
-                || publisher == null && modelExecutions == null && pendingRequest == null)
+        if (!"REASONING".equals(purpose) || modelExecutions == null && pendingRequest == null)
             return true;
         if (pendingRequest != null && !(cause instanceof RemoteModelFailure)) return false;
         pendingRequest = null;
@@ -608,37 +742,31 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
     public Route route(Call call) {
         String callId = call.callId();
         if (!isQueued(callId)) return new Direct();
-        if (replyDeadline > 0)
-            return new Resume(
-                    Flux.defer(
-                            () -> modelExecutions == null ? responses(callId) : storedResponses()));
+        if (replyDeadline > 0) return new Resume(Flux.defer(this::storedResponses));
         return new Suspend(
                 Mono.<Void>fromRunnable(
                                 () -> {
-                                    if (publisher == null && modelExecutions == null)
+                                    if (modelExecutions == null)
                                         throw new DurableException(
                                                 DurableException.Code.INCOMPATIBLE,
-                                                "Model publisher missing");
+                                                "Model execution ledger is missing");
                                     try {
-                                        if (modelExecutions == null)
-                                            publisher.publish(pendingRequest);
-                                        else
-                                            modelExecutions.submit(
-                                                    new ModelExecutions.Request(
-                                                            pendingRequest.executionKey(),
-                                                            modelRoute,
-                                                            DurableJson.value(pendingRequest)));
+                                        modelExecutions.submit(
+                                                new ModelExecutions.Request(
+                                                        pendingRequest.executionKey(),
+                                                        modelRoute,
+                                                        DurableJson.value(pendingRequest)));
                                     } catch (DurableException error) {
                                         throw error;
                                     } catch (RuntimeException error) {
                                         throw new DurableException(
                                                 DurableException.Code.UNAVAILABLE,
-                                                "Model publish acceptance unknown for call "
+                                                "Model admission outcome unknown for call "
                                                         + callId,
                                                 error);
                                     }
                                     replyDeadline =
-                                            Math.addExact(durable.frame().now(), replyIdleMillis);
+                                            Math.addExact(durable.now(), replyTimeoutMillis);
                                     var recorder = InvocationRecorder.from(context);
                                     recorder.append(
                                             DurableEventSchemas.MODEL_ACCEPTED,
@@ -646,341 +774,52 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
                                                     "modelCallId",
                                                     callId,
                                                     "replyDeadline",
-                                                    replyDeadline,
-                                                    "idleMillis",
-                                                    replyIdleMillis),
+                                                    replyDeadline),
                                             true);
                                     recorder.flushNow();
                                     waitingForModel =
                                             new WaitCondition(
-                                                    modelExecutions == null
-                                                            ? QueuedModelRequest.key(callId, 0)
-                                                            : pendingRequest
-                                                                    .executionKey()
-                                                                    .wakeKey(),
+                                                    pendingRequest.executionKey().wakeKey(),
                                                     replyDeadline);
                                 })
                         .subscribeOn(Schedulers.boundedElastic()));
     }
 
-    private Flux<ChatResponse> responses(String callId) {
-        workerAttempt = ModelReplyProtocol.active(durable.frame().signals(), callId);
-        if (!workerAttempt.equals(replyProgressAttempt)) {
-            replyProgress = -1;
-            replyProgressAttempt = workerAttempt;
-        }
-        var seq = new AtomicLong();
-        var buffered = new HashMap<String, Signal>();
-        var emptyPolls = new AtomicLong();
-        var changed = new AtomicLong();
-        var observed = new AtomicLong();
-        reactor.core.publisher.Sinks.Many<Long> hints =
-                reactor.core.publisher.Sinks.many().replay().latest();
-        Flux<ChatResponse> replies =
-                Mono.defer(
-                                () -> {
-                                    String key =
-                                            QueuedModelRequest.key(
-                                                    callId, workerAttempt, seq.get());
-                                    {
-                                        observed.set(changed.get());
-                                        var frame = durable.frame();
-                                        checkControl(frame.turn());
-                                        if (!workerAttempt.equals(
-                                                ModelReplyProtocol.active(frame.signals(), callId)))
-                                            throw new DurableException(
-                                                    DurableException.Code.UNAVAILABLE,
-                                                    "Model worker attempt replaced for call "
-                                                            + callId);
-                                        buffered.clear();
-                                        for (var signal : frame.signals())
-                                            buffered.put(signal.key(), signal);
-                                        if (!buffered.containsKey(key))
-                                            checkReplyDeadline(frame.now(), seq.get());
-                                    }
-                                    Signal signal = buffered.remove(key);
-                                    if (signal != null && signal.value().path("last").asBoolean())
-                                        durable.sealModelReply(
-                                                QueuedModelRequest.seal(callId, workerAttempt));
-                                    if (signal != null) {
-                                        emptyPolls.set(0);
-                                        if (seq.get() > replyProgress) {
-                                            replyProgress = seq.get();
-                                            replyDeadline =
-                                                    Math.addExact(
-                                                            durable.frame().now(), replyIdleMillis);
-                                            var recorder = InvocationRecorder.from(context);
-                                            recorder.append(
-                                                    DurableEventSchemas.MODEL_ACCEPTED,
-                                                    Map.of(
-                                                            "modelCallId",
-                                                            callId,
-                                                            "replyDeadline",
-                                                            replyDeadline,
-                                                            "sequence",
-                                                            replyProgress,
-                                                            "idleMillis",
-                                                            replyIdleMillis,
-                                                            "workerAttempt",
-                                                            workerAttempt),
-                                                    true);
-                                            recorder.flushNow();
-                                        }
-                                    }
-                                    return Mono.justOrEmpty(signal);
-                                })
-                        .subscribeOn(Schedulers.boundedElastic())
-                        .repeatWhenEmpty(
-                                empty ->
-                                        empty.concatMap(
-                                                ignored ->
-                                                        Mono.firstWithSignal(
-                                                                hints.asFlux()
-                                                                        .filter(
-                                                                                version ->
-                                                                                        version
-                                                                                                > observed
-                                                                                                        .get())
-                                                                        .next(),
-                                                                Mono.delay(
-                                                                        Duration.ofMillis(
-                                                                                Math.min(
-                                                                                        1000,
-                                                                                        25L
-                                                                                                << Math
-                                                                                                        .min(
-                                                                                                                6,
-                                                                                                                emptyPolls
-                                                                                                                        .getAndIncrement())))))))
-                        .doOnNext(QueuedModelRequest::validateReply)
-                        .doOnNext(
-                                s -> {
-                                    if (s.value().path("retryable").asBoolean())
-                                        throw retryQueued(callId);
-                                    seq.incrementAndGet();
-                                })
-                        .repeat()
-                        .takeUntil(
-                                s -> s.value().path("last").asBoolean() || s.value().has("error"))
-                        .handle(
-                                (s, sink) -> {
-                                    var data = s.value();
-                                    if (data.has("error")) {
-                                        sink.error(
-                                                new RemoteModelFailure(
-                                                        "Remote model call "
-                                                                + callId
-                                                                + " failed: "
-                                                                + data.path("error").asText()));
-                                    } else if (data.hasNonNull("response"))
-                                        sink.next(
-                                                response(
-                                                        DurableJson.convert(
-                                                                data.get("response"), Map.class)));
-                                });
-        Flux<ChatResponse> notified =
-                Flux.using(
-                        () -> {
-                            try {
-                                return durable.wakeups()
-                                        .subscribe(
-                                                session -> {
-                                                    if (session.equals(durable.lease().session()))
-                                                        hints.tryEmitNext(
-                                                                changed.incrementAndGet());
-                                                });
-                            } catch (RuntimeException error) {
-                                System.getLogger(AgentScopeExecutionHost.class.getName())
-                                        .log(
-                                                System.Logger.Level.WARNING,
-                                                "Model wakeup subscription failed; polling callId="
-                                                        + callId,
-                                                error);
-                                return (AutoCloseable) () -> {};
-                            }
-                        },
-                        subscription -> replies,
-                        subscription -> {
-                            try {
-                                subscription.close();
-                            } catch (Exception error) {
-                                System.getLogger(AgentScopeExecutionHost.class.getName())
-                                        .log(
-                                                System.Logger.Level.WARNING,
-                                                "Model wakeup subscription close failed callId="
-                                                        + callId,
-                                                error);
-                            }
-                        });
-        return Flux.deferContextual(
-                reactorContext -> {
-                    io.agentscope.core.model.ModelRequestObserver observer =
-                            reactorContext.getOrDefault(
-                                    io.agentscope.core.model.ModelRequestObserver.class, null);
-                    return observer == null
-                            ? notified
-                            : observer.observe(notified, pendingRequest.model(), "queued");
-                });
-    }
-
-    private record StoredReply(ModelExecutions.Batch batch, ModelExecutions.Outcome end) {}
-
     private Flux<ChatResponse> storedResponses() {
-        var key = pendingRequest.executionKey();
-        var seq = new AtomicLong();
-        var version = new AtomicLong();
-        var generation = new AtomicLong();
-        Sinks.Many<Long> hints = Sinks.many().replay().latest();
-        var observed = new AtomicLong();
-        Flux<ChatResponse> replies =
-                Mono.defer(
-                                () -> {
-                                    observed.set(version.get());
-                                    var frame = durable.frame();
-                                    checkControl(frame.turn());
-                                    var view = modelExecutions.query(key);
-                                    if (view == null)
-                                        throw new DurableException(
-                                                DurableException.Code.INCOMPATIBLE,
-                                                "Model execution disappeared");
-                                    if (generation.get() == 0) generation.set(view.generation());
-                                    if (generation.get() != view.generation())
-                                        throw new DurableException(
-                                                DurableException.Code.UNAVAILABLE,
-                                                "Model generation changed");
-                                    if (seq.get() < view.nextSequence()) {
-                                        var batch =
-                                                modelExecutions.readOutput(
-                                                        key, generation.get(), seq.get());
-                                        if (batch == null)
-                                            throw new DurableException(
-                                                    DurableException.Code.INCOMPATIBLE,
-                                                    "Committed model batch is missing");
-                                        seq.set(batch.nextSequence());
-                                        noteStoredProgress(
-                                                key.callId(),
-                                                generation.get(),
-                                                seq.get() - 1,
-                                                frame.now());
-                                        return Mono.just(new StoredReply(batch, null));
-                                    }
-                                    if (view.outcome() != null)
-                                        return Mono.just(new StoredReply(null, view.outcome()));
-                                    checkReplyDeadline(frame.now(), seq.get());
-                                    return Mono.<StoredReply>empty();
-                                })
-                        .subscribeOn(Schedulers.boundedElastic())
-                        .repeatWhenEmpty(
-                                empty ->
-                                        empty.concatMap(
-                                                ignored ->
-                                                        Mono.firstWithSignal(
-                                                                hints.asFlux()
-                                                                        .filter(
-                                                                                value ->
-                                                                                        value
-                                                                                                > observed
-                                                                                                        .get())
-                                                                        .next(),
-                                                                Mono.delay(
-                                                                        Duration.ofMillis(250)))))
-                        .repeat()
-                        .takeUntil(reply -> reply.end() != null)
-                        .concatMap(
-                                reply -> {
-                                    if (reply.batch() != null)
-                                        return Flux.fromIterable(reply.batch().chunks())
-                                                .map(
-                                                        chunk ->
-                                                                response(
-                                                                        DurableJson.convert(
-                                                                                chunk, Map.class)));
-                                    var end = reply.end();
-                                    if (end.status() == ModelExecutions.Status.SUCCEEDED)
-                                        return Flux.empty();
-                                    if (end.retryable())
-                                        return Flux.error(retryQueued(key.callId()));
-                                    if (end.status() == ModelExecutions.Status.FAILED)
-                                        return Flux.error(
-                                                new RemoteModelFailure(
-                                                        "Remote model call "
-                                                                + key.callId()
-                                                                + " failed: "
-                                                                + end.error()));
-                                    return Flux.error(
-                                            new DurableException(
-                                                    DurableException.Code.INVALID,
-                                                    "Model execution "
-                                                            + end.status()
-                                                            + " for call "
-                                                            + key.callId()
-                                                            + ": "
-                                                            + end.error()));
-                                },
-                                1);
-        var notified =
-                Flux.using(
-                        () -> subscribeOutputHints(key, version, hints),
-                        ignored -> replies,
-                        subscription -> {
-                            try {
-                                subscription.close();
-                            } catch (Exception error) {
-                                System.getLogger(AgentScopeExecutionHost.class.getName())
-                                        .log(
-                                                System.Logger.Level.WARNING,
-                                                "Unable to close model wakeups",
-                                                error);
-                            }
-                        });
+        var view = queuedResult;
+        var outcome = view.outcome();
+        String callId = pendingRequest.callId();
+        Flux<ChatResponse> reply;
+        if (outcome.status() == ModelExecutions.Status.SUCCEEDED) {
+            log.suppressCompletedModelPreviews(InvocationRecorder.from(context).stepId());
+            reply =
+                    Flux.fromIterable(List.of(view.response()))
+                            .map(chunk -> response(DurableJson.convert(chunk, Map.class)));
+        } else if (outcome.retryable()) reply = Flux.error(retryQueued(callId));
+        else if (outcome.status() == ModelExecutions.Status.FAILED)
+            reply =
+                    Flux.error(
+                            new RemoteModelFailure(
+                                    "Remote model call " + callId + " failed: " + outcome.error()));
+        else
+            reply =
+                    Flux.error(
+                            new DurableException(
+                                    DurableException.Code.INVALID,
+                                    "Model execution "
+                                            + outcome.status()
+                                            + " for call "
+                                            + callId
+                                            + ": "
+                                            + outcome.error()));
         return Flux.deferContextual(
                 reactorContext -> {
                     ModelRequestObserver observer =
                             reactorContext.getOrDefault(ModelRequestObserver.class, null);
                     return observer == null
-                            ? notified
-                            : observer.observe(notified, pendingRequest.model(), "queued");
+                            ? reply
+                            : observer.observe(reply, pendingRequest.model(), "queued");
                 });
-    }
-
-    private AutoCloseable subscribeOutputHints(
-            ModelExecutions.Key key, AtomicLong version, Sinks.Many<Long> hints) {
-        try {
-            return durable.wakeups()
-                    .subscribe(
-                            session -> {
-                                if (session.equals(key.thread().session()))
-                                    hints.tryEmitNext(version.incrementAndGet());
-                            });
-        } catch (RuntimeException error) {
-            System.getLogger(AgentScopeExecutionHost.class.getName())
-                    .log(System.Logger.Level.WARNING, "Model wakeups unavailable; polling", error);
-            return () -> {};
-        }
-    }
-
-    private void noteStoredProgress(String callId, long generation, long sequence, long now) {
-        String attempt = Long.toString(generation);
-        if (attempt.equals(replyProgressAttempt) && sequence <= replyProgress) return;
-        replyProgressAttempt = attempt;
-        replyProgress = sequence;
-        replyDeadline = Math.addExact(now, replyIdleMillis);
-        var recorder = InvocationRecorder.from(context);
-        recorder.append(
-                DurableEventSchemas.MODEL_ACCEPTED,
-                Map.of(
-                        "modelCallId",
-                        callId,
-                        "replyDeadline",
-                        replyDeadline,
-                        "idleMillis",
-                        replyIdleMillis,
-                        "workerAttempt",
-                        attempt,
-                        "sequence",
-                        replyProgress),
-                true);
-        recorder.flushNow();
     }
 
     private DurableException retryQueued(String callId) {
@@ -993,7 +832,13 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
                         old.model(),
                         old.messages(),
                         old.tools(),
-                        old.options());
+                        old.options(),
+                        new QueuedModelRequest.PreviewTarget(
+                                old.preview().messageId(),
+                                context.getRunId(),
+                                InvocationRecorder.from(context).stepId(),
+                                old.preview().attempt() + 1,
+                                old.preview().thinking()));
         InvocationRecorder.from(context)
                 .checkpointedRecordNow(
                         context.getAgentState(),
@@ -1010,14 +855,11 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
                 DurableException.Code.UNAVAILABLE, "Retryable provider failure for call " + callId);
     }
 
-    private void checkReplyDeadline(long now, long sequence) {
+    private void checkReplyDeadline(long now) {
         if (now >= replyDeadline)
             throw new DurableException(
                     DurableException.Code.INVALID,
-                    "Model reply deadline exceeded for call "
-                            + pendingRequest.callId()
-                            + " at sequence "
-                            + sequence);
+                    "Model reply deadline exceeded for call " + pendingRequest.callId());
     }
 
     static String requestHash(

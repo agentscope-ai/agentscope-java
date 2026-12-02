@@ -81,6 +81,11 @@ public class AnthropicChatModel extends ChatModelBase {
     private final List<AnthropicServerTool> serverTools;
 
     @Override
+    public boolean observesProviderAttempts() {
+        return true;
+    }
+
+    @Override
     public boolean supportsToolChoiceSpecific() {
         return true;
     }
@@ -226,7 +231,8 @@ public class AnthropicChatModel extends ChatModelBase {
         this.formatter.cacheTtl(cacheTtl);
 
         // Initialize Anthropic client
-        AnthropicOkHttpClient.Builder clientBuilder = AnthropicOkHttpClient.builder();
+        // ModelUtils records each framework retry before invoking the provider.
+        AnthropicOkHttpClient.Builder clientBuilder = AnthropicOkHttpClient.builder().maxRetries(0);
 
         if (apiKey != null) {
             clientBuilder.putHeader("X-Api-Key", apiKey);

@@ -25,9 +25,14 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.networknt.schema.SchemaLocation;
 import com.networknt.schema.SchemaRegistry;
 import com.networknt.schema.SpecificationVersion;
+import io.agentscope.durable.DurableTypes.DelegationTarget;
+import io.agentscope.durable.DurableTypes.EventInput;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
+import io.agentscope.durable.DurableTypes.PublicEvent;
 import io.agentscope.durable.DurableTypes.SessionKey;
+import io.agentscope.durable.DurableTypes.ThreadBinding;
 import io.agentscope.durable.DurableTypes.ThreadKey;
+import io.agentscope.durable.DurableTypes.ThreadSpec;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
@@ -36,6 +41,23 @@ import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 class DurableProtocolTest {
+    @Test
+    void detachedJobCompletionPolicyIsPartOfTheTargetContract() {
+        var thread = new ThreadKey(new SessionKey("tenant", "session"), "child");
+        var child = new ThreadSpec(thread, new ThreadBinding("harness", "v1", "1"));
+        var input = DurableJson.value("child input");
+        var target = new DelegationTarget(child, input, true, true);
+        DurableProtocol.validate("delegationTarget", target);
+        assertEquals(
+                target, DurableJson.convert(DurableJson.value(target), DelegationTarget.class));
+        assertThrows(
+                DurableException.class,
+                () ->
+                        DurableProtocol.validate(
+                                "delegationTarget",
+                                Map.of("child", child, "input", input, "detached", true)));
+    }
+
     @Test
     void toolExecutionLookupRequiresExactlyOneSelector() {
         var session = new SessionKey("tenant", "session");
@@ -146,6 +168,43 @@ class DurableProtocolTest {
                         DurableException.class,
                         () -> DurableProtocol.validate("eventInput", event));
         }
+    }
+
+    @Test
+    void presentationFragmentsAreOutsideThePersistentEventContract() {
+        var key = new SessionKey("tenant", "session");
+        var message = Map.of("messageId", "message", "attempt", 1, "revision", 0, "text", "x");
+        var arguments =
+                Map.of(
+                        "messageId",
+                        "message",
+                        "attempt",
+                        1,
+                        "revision",
+                        0,
+                        "text",
+                        "x",
+                        "callId",
+                        "tool");
+        Map.of("message.delta", message, "tool.call.arguments", arguments)
+                .forEach(
+                        (type, payload) -> {
+                            var data = DurableJson.value(payload);
+                            assertThrows(
+                                    DurableException.class,
+                                    () ->
+                                            DurableProtocol.validate(
+                                                    "eventInput",
+                                                    new EventInput("event", type, data)));
+                            assertThrows(
+                                    DurableException.class,
+                                    () ->
+                                            DurableProtocol.validate(
+                                                    "event",
+                                                    new PublicEvent(
+                                                            "1", "event", key, "main", "turn", null,
+                                                            null, "1", "cursor", 1, type, data)));
+                        });
     }
 
     @Test

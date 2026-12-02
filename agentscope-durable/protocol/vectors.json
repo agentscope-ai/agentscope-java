@@ -869,7 +869,8 @@
           "input": {
             "prompt": "work"
           },
-          "detached": false
+          "detached": false,
+          "wakeOnCompletion": false
         }
       }
     },

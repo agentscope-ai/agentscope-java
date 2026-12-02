@@ -20,13 +20,24 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.middleware.ModelCallInput;
+import io.agentscope.core.middleware.ModelRequestPreparer;
 import io.agentscope.core.middleware.ReasoningInput;
+import io.agentscope.core.model.Model;
+import io.agentscope.harness.agent.context.ContextItem;
+import io.agentscope.harness.agent.context.ContextPolicy;
+import io.agentscope.harness.agent.context.HarnessContextBuilder;
+import io.agentscope.harness.agent.context.WorkspaceContextMaterials;
 import io.agentscope.harness.agent.subagent.DefaultAgentManager;
 import io.agentscope.harness.agent.subagent.SubagentDeclaration;
 import io.agentscope.harness.agent.subagent.SubagentFactory;
@@ -48,9 +59,10 @@ import org.junit.jupiter.api.io.TempDir;
 import reactor.core.publisher.Flux;
 
 /**
- * Prefix-cache contract: the volatile subagent state (agent catalog, async task statuses) rides a
- * synthetic tail message, so the SYSTEM head stays byte-identical across reasoning steps while
- * tasks change underneath.
+ * Channel contract for the volatile subagent state (agent catalog, async task statuses): it is a
+ * synthetic SYSTEM message rather than a user turn, the guidance section of the base prompt stays
+ * catalog-free, and {@code HarnessContextBuilder} merges it into the leading system message after
+ * the stable sources so a status change leaves the instruction prefix byte-identical.
  */
 class SubagentsMiddlewareHeadStabilityTest {
 
@@ -97,7 +109,7 @@ class SubagentsMiddlewareHeadStabilityTest {
     }
 
     @Test
-    void taskStatusChangesKeepHeadByteStableAndRideTheTailStateMessage() {
+    void taskStatusChangesRideSystemStateAndKeepStablePrefix() {
         TasksRepo repo = new TasksRepo();
         CompletableFuture<String> future = new CompletableFuture<>();
         repo.tasks.put("task-1", new BackgroundTask("task-1", "worker", future));
@@ -111,19 +123,22 @@ class SubagentsMiddlewareHeadStabilityTest {
         future.complete("done"); // status flip running -> completed between steps
         ReasoningInput completed = runRound(mw);
 
-        String head1 = running.messages().get(0).getTextContent();
-        String head2 = completed.messages().get(0).getTextContent();
-        assertEquals(head1, head2, "system head must stay byte-stable while task state changes");
-        assertTrue(head1.contains("## Subagents"));
+        String guidance = running.messages().get(0).getTextContent();
+        assertEquals(
+                guidance,
+                completed.messages().get(0).getTextContent(),
+                "the guidance section must stay byte-stable while task state changes");
+        assertTrue(guidance.contains("## Subagents"));
         assertFalse(
-                head1.contains("Available agent ids"),
-                "the agent catalog is runtime state and must not sit in the head");
+                guidance.contains("Available agent ids"),
+                "the agent catalog is runtime state and must not sit in the guidance section");
 
         Msg tail1 = tailOf(running);
         Msg tail2 = tailOf(completed);
         assertEquals("subagent_state", tail1.getMetadata().get(Msg.METADATA_REMINDER_KIND));
         assertEquals(Boolean.TRUE, tail1.getMetadata().get(Msg.METADATA_SYNTHETIC));
-        assertEquals(MsgRole.USER, tail1.getRole());
+        // A USER role lets a model read the catalog as a new user turn.
+        assertEquals(MsgRole.SYSTEM, tail1.getRole());
         assertTrue(tail1.getTextContent().contains("<RUNTIME_STATE>"));
         assertTrue(tail1.getTextContent().contains("### Available agent ids"));
         assertTrue(tail1.getTextContent().contains("- `worker`: Test worker"));
@@ -131,6 +146,76 @@ class SubagentsMiddlewareHeadStabilityTest {
         assertTrue(tail1.getTextContent().contains("task-1"));
         assertTrue(tail1.getTextContent().contains("status: running"));
         assertTrue(tail2.getTextContent().contains("status: completed"));
+
+        // The compiler folds the state into the leading system message, after the stable sources.
+        List<Msg> compiledRunning = compile(running);
+        List<Msg> compiledCompleted = compile(completed);
+        assertEquals(2, compiledRunning.size(), "state must not survive as a separate message");
+        Msg systemRunning = compiledRunning.get(0);
+        Msg systemCompleted = compiledCompleted.get(0);
+        assertEquals(MsgRole.SYSTEM, systemRunning.getRole());
+        assertTrue(systemRunning.getTextContent().contains("### Available agent ids"));
+        assertTrue(systemRunning.getTextContent().contains("status: running"));
+        assertTrue(systemCompleted.getTextContent().contains("status: completed"));
+        assertTrue(
+                systemRunning.getTextContent().endsWith("</RUNTIME_STATE>"),
+                "volatile state merges last so the instruction prefix stays cacheable");
+        assertEquals(
+                1,
+                systemRunning.getMetadata().get(MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS),
+                "compiled system must expose a separate stable cache prefix boundary");
+        assertEquals(2, systemRunning.getContent().size());
+        assertEquals(2, systemCompleted.getContent().size());
+        String stableBlockRunning = ((TextBlock) systemRunning.getContent().get(0)).getText();
+        String stableBlockCompleted = ((TextBlock) systemCompleted.getContent().get(0)).getText();
+        String volatileBlockRunning = ((TextBlock) systemRunning.getContent().get(1)).getText();
+        String volatileBlockCompleted = ((TextBlock) systemCompleted.getContent().get(1)).getText();
+        assertEquals(
+                stableBlockRunning,
+                stableBlockCompleted,
+                "stable system prefix block must stay byte-identical while task state changes");
+        assertFalse(stableBlockRunning.contains("Today's date"));
+        assertFalse(stableBlockRunning.contains("<RUNTIME_STATE>"));
+        assertTrue(volatileBlockRunning.contains("Today's date"));
+        assertTrue(volatileBlockRunning.contains("status: running"));
+        assertTrue(volatileBlockCompleted.contains("status: completed"));
+        assertEquals(
+                stablePrefix(systemRunning),
+                stablePrefix(systemCompleted),
+                "stable system sources must stay byte-identical while task state changes");
+    }
+
+    private static String stablePrefix(Msg system) {
+        String text = system.getTextContent();
+        return text.substring(0, text.indexOf("<RUNTIME_STATE>"));
+    }
+
+    /** Runs middleware output through the real compiler, with the usual harness materials. */
+    private static List<Msg> compile(ReasoningInput input) {
+        // Without the materials the state block is last by accident, which would not show its
+        // position relative to the stable sources.
+        RuntimeContext rc = RuntimeContext.empty();
+        WorkspaceContextMaterials.register(
+                rc,
+                List.of(
+                        ContextItem.instruction("rules", "test:rules", "Rules."),
+                        ContextItem.runtimeState(
+                                "session_state",
+                                HarnessContextBuilder.SESSION_STATE_SOURCE_ID,
+                                false,
+                                "Today's date: Monday")));
+        Model model = mock(Model.class);
+        when(model.getModelName()).thenReturn("stub-model");
+        when(model.getContextWindowSize()).thenReturn(128_000);
+        return new HarnessContextBuilder(ContextPolicy.defaults(), null, null)
+                .prepare(
+                        mock(Agent.class),
+                        rc,
+                        new ModelCallInput(input.messages(), input.tools(), input.options(), model),
+                        "head-stability",
+                        ModelRequestPreparer.Purpose.REASONING)
+                .block()
+                .messages();
     }
 
     @Test
@@ -153,7 +238,7 @@ class SubagentsMiddlewareHeadStabilityTest {
     }
 
     @Test
-    void dynamicDirectoryToggleKeepsHeadByteStable(@TempDir Path workspace) throws Exception {
+    void dynamicDirectoryToggleKeepsGuidanceByteStable(@TempDir Path workspace) throws Exception {
         DynamicSubagentsMiddleware mw =
                 new DynamicSubagentsMiddleware(
                         List.of(),
@@ -165,17 +250,17 @@ class SubagentsMiddlewareHeadStabilityTest {
                         new TasksRepo());
 
         ReasoningInput emptyDir = runRound(mw);
-        String head = emptyDir.messages().get(0).getTextContent();
-        assertTrue(head.contains("## Subagents"));
+        String guidance = emptyDir.messages().get(0).getTextContent();
+        assertTrue(guidance.contains("## Subagents"));
 
         Path spec = workspace.resolve("subagents/researcher.md");
         Files.createDirectories(spec.getParent());
         Files.writeString(spec, "---\ndescription: Does research.\n---\nYou research.\n");
         ReasoningInput populated = runRound(mw);
         assertEquals(
-                head,
+                guidance,
                 populated.messages().get(0).getTextContent(),
-                "directory toggle empty -> populated must not change the system head");
+                "directory toggle empty -> populated must not change the guidance section");
         Msg tail = tailOf(populated);
         assertEquals("subagent_state", tail.getMetadata().get(Msg.METADATA_REMINDER_KIND));
         assertTrue(tail.getTextContent().contains("- `researcher`: Does research."));
@@ -183,9 +268,9 @@ class SubagentsMiddlewareHeadStabilityTest {
         Files.delete(spec);
         ReasoningInput emptied = runRound(mw);
         assertEquals(
-                head,
+                guidance,
                 emptied.messages().get(0).getTextContent(),
-                "directory toggle populated -> empty must not change the system head");
+                "directory toggle populated -> empty must not change the guidance section");
         assertNull(
                 emptied.messages().stream()
                         .map(SubagentsMiddlewareHeadStabilityTest::kindOf)
