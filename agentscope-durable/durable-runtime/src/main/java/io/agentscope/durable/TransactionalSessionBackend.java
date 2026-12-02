@@ -116,12 +116,28 @@ import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.LongStream;
+import jdk.jfr.Enabled;
+import jdk.jfr.EventType;
+import jdk.jfr.Name;
+import jdk.jfr.StackTrace;
 
 /**
  * Shared admission/ownership/commit state machine. SQL and remote access do not duplicate it.
  * Each Thread owns its active Turn, journal, checkpoints and events in one storage scope.
  */
 public final class TransactionalSessionBackend implements SessionBackend {
+    @Name("io.agentscope.DurableExecutionResultCommit")
+    @Enabled(false)
+    @StackTrace(false)
+    private static final class ExecutionResultCommitEvent extends jdk.jfr.Event {
+        private static final EventType TYPE =
+                EventType.getEventType(ExecutionResultCommitEvent.class);
+
+        String executionId;
+        String turnId;
+        long sequence;
+    }
+
     private static final String DISPATCH_QUEUE = "turn-dispatch";
     private static final int STATE_FORMAT = 28;
     private static final int BACKGROUND_SUMMARY_LIMIT = 1024;
@@ -1708,7 +1724,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
         return inspect(
                 key,
                 (s, now) ->
-                        s.thread.dispatchPublicationAt > now
+                        s.thread.dispatchPublicationAt < 0 || s.thread.dispatchPublicationAt > now
                                 ? Optional.empty()
                                 : Optional.ofNullable(s.thread.dispatch));
     }
@@ -1719,7 +1735,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
     }
 
     private static DispatchSchedule dispatchSchedule(State state, long now) {
-        return state.thread.dispatch == null
+        return state.thread.dispatch == null || state.thread.dispatchPublicationAt < 0
                 ? null
                 : new DispatchSchedule(
                         state.thread.dispatch,
@@ -1759,11 +1775,25 @@ public final class TransactionalSessionBackend implements SessionBackend {
                 dispatch.thread(),
                 (s, now) -> {
                     s.scheduleUnchanged = true;
-                    if (!dispatch.equals(s.thread.dispatch) || s.thread.dispatchPublicationAt > now)
-                        return false;
+                    if (!dispatch.equals(s.thread.dispatch)
+                            || s.thread.dispatchPublicationAt < 0
+                            || s.thread.dispatchPublicationAt > now) return false;
                     long next = Math.addExact(now, retryMillis);
                     reservePublication(s, dispatch, next);
                     return true;
+                });
+    }
+
+    @Override
+    public void confirmDispatch(TurnDispatch dispatch) {
+        change(
+                dispatch.thread(),
+                (state, now) -> {
+                    state.scheduleUnchanged = true;
+                    if (dispatch.equals(state.thread.dispatch)
+                            && state.thread.dispatchPublicationAt >= 0)
+                        reservePublication(state, dispatch, -1);
+                    return null;
                 });
     }
 
@@ -3242,28 +3272,42 @@ public final class TransactionalSessionBackend implements SessionBackend {
     public ExecutionUpdate acceptExecutionEvents(
             ThreadKey thread,
             Function<RecordStore.Transaction, List<ExecutionMessages.Event>> receive) {
-        return changeAndRead(
-                thread,
-                (state, now) -> {
-                    var accepted = new ArrayList<ExecutionMessages.Event>();
-                    for (var event : receive.apply(state.tx)) {
-                        ExecutionMessages.validate(event);
-                        if (!thread.equals(event.request().thread()))
-                            throw error(
-                                    DurableException.Code.INVALID,
-                                    "Execution event targets another Thread");
-                        if (applyExecutionEvent(state, event)) accepted.add(event);
-                    }
-                    state.scheduleUnchanged =
-                            accepted.stream().allMatch(event -> event.output() != null);
-                    return List.copyOf(accepted);
-                },
-                (state, accepted) ->
-                        new ExecutionUpdate(
-                                accepted,
-                                state.scheduleUnchanged
-                                        ? null
-                                        : dispatchSchedule(state, state.tx.now())));
+        var update =
+                changeAndRead(
+                        thread,
+                        "acceptExecutionEvents",
+                        thread.storageKey(),
+                        (state, now) -> {
+                            var accepted = new ArrayList<ExecutionMessages.Event>();
+                            for (var event : receive.apply(state.tx)) {
+                                ExecutionMessages.validate(event);
+                                if (!thread.equals(event.request().thread()))
+                                    throw error(
+                                            DurableException.Code.INVALID,
+                                            "Execution event targets another Thread");
+                                if (applyExecutionEvent(state, event)) accepted.add(event);
+                            }
+                            state.scheduleUnchanged =
+                                    accepted.stream().allMatch(event -> event.output() != null);
+                            return List.copyOf(accepted);
+                        },
+                        (state, accepted) ->
+                                new ExecutionUpdate(
+                                        accepted,
+                                        state.scheduleUnchanged
+                                                ? null
+                                                : dispatchSchedule(state, state.tx.now())));
+        if (ExecutionResultCommitEvent.TYPE.isEnabled()) {
+            for (var accepted : update.accepted()) {
+                if (accepted.result() == null || !accepted.result().state().terminal()) continue;
+                var timing = new ExecutionResultCommitEvent();
+                timing.executionId = accepted.request().executionId();
+                timing.turnId = accepted.request().turnId();
+                timing.sequence = accepted.sequence();
+                timing.commit();
+            }
+        }
+        return update;
     }
 
     private boolean applyExecutionEvent(State s, ExecutionMessages.Event event) {

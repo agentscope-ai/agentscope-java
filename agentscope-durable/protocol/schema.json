@@ -5565,43 +5565,13 @@
     "executionCommand": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "version",
-        "requestDigest",
-        "request",
-        "commandId",
-        "kind",
-        "afterSequence"
-      ],
+      "required": ["version", "requestDigest", "request", "commandId", "kind"],
       "properties": {
-        "version": {
-          "const": "durable.v1"
-        },
-        "requestDigest": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 256
-        },
-        "request": {
-          "$ref": "#/$defs/executionRequest"
-        },
-        "commandId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 256
-        },
-        "kind": {
-          "enum": [
-            "EXECUTE",
-            "CANCEL",
-            "QUERY"
-          ]
-        },
-        "afterSequence": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 9007199254740991
-        }
+        "version": { "const": "durable.v1" },
+        "requestDigest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "request": { "$ref": "#/$defs/executionRequest" },
+        "commandId": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "kind": { "enum": ["EXECUTE", "CANCEL"] }
       }
     },
     "executionEvent": {

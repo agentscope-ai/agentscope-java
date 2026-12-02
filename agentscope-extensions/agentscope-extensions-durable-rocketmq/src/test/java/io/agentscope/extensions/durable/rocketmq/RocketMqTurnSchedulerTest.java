@@ -133,7 +133,7 @@ class RocketMqTurnSchedulerTest {
         var interval = Duration.ofSeconds(2);
         var wait = Duration.ofSeconds(4);
         assertEquals(
-                new RocketMqTurnScheduler.Options(interval, Duration.ofSeconds(5), 32, 32, wait),
+                new RocketMqTurnScheduler.Options(interval, Duration.ofSeconds(5), 64, 64, wait),
                 new RocketMqTurnScheduler.Options(wait));
         var options = new RocketMqTurnScheduler.Options(interval, interval, 1, 1, wait);
         assertEquals(
@@ -387,7 +387,7 @@ class RocketMqTurnSchedulerTest {
     }
 
     @Test
-    void unresolvedHandoffIsNotAcknowledgedAndItsDispatchIsRepaired() throws Exception {
+    void unresolvedHandoffLeavesBrokerInChargeOfRedelivery() throws Exception {
         var topology = RocketMqTopology.turns("push-recovery");
         var sent = new LinkedBlockingQueue<Message>();
         var listeners = new ConcurrentHashMap<String, MessageListener>();
@@ -429,9 +429,11 @@ class RocketMqTurnSchedulerTest {
 
             dropped.complete(false);
             assertEquals(ConsumeResult.FAILURE, receipt.get(2, TimeUnit.SECONDS));
-            var replacement = nextDispatch(sent, topology);
-            assertEquals(first.getKeys(), replacement.getKeys());
-            assertEquals(ConsumeResult.SUCCESS, listener.consume(view(replacement)));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (backend.dispatchSchedule(thread.key()).isPresent()
+                    && System.nanoTime() < deadline) Thread.sleep(10);
+            assertTrue(backend.dispatchSchedule(thread.key()).isEmpty());
+            assertEquals(ConsumeResult.SUCCESS, listener.consume(view(first)));
             assertEquals(TurnStatus.RUNNING, turn.status().status());
             assertEquals(2, deliveries.get());
         } finally {
@@ -671,6 +673,8 @@ class RocketMqTurnSchedulerTest {
         var first = new CompletableFuture<SendReceipt>();
         var others = new CompletableFuture<SendReceipt>();
         var producer = mock(Producer.class);
+        var backend = mock(SessionBackend.class);
+        int sendCredits = 256;
         when(producer.sendAsync(any()))
                 .thenAnswer(
                         invocation -> {
@@ -690,17 +694,17 @@ class RocketMqTurnSchedulerTest {
                         listener -> () -> {},
                         route -> listener -> () -> {},
                         new RocketMqTurnScheduler.Options(Duration.ofSeconds(1)))) {
-            for (int index = 0; index <= 128; index++) {
+            for (int index = 0; index <= sendCredits; index++) {
                 var dispatch = testDispatch(index);
-                scheduler.handedOff(null, dispatch.thread(), new DispatchSchedule(dispatch, 0));
+                scheduler.handedOff(backend, dispatch.thread(), new DispatchSchedule(dispatch, 0));
             }
-            for (int index = 0; index < 128; index++) {
+            for (int index = 0; index < sendCredits; index++) {
                 var message = sent.poll(5, TimeUnit.SECONDS);
                 assertTrue(message != null && message.getKeys().contains(testDispatch(index).id()));
             }
             assertNull(sent.poll(100, TimeUnit.MILLISECONDS));
             first.complete(null);
-            assertTrue(awaitDispatch(sent, topology, testDispatch(128).id()));
+            assertTrue(awaitDispatch(sent, topology, testDispatch(sendCredits).id()));
             others.complete(null);
         }
     }
@@ -760,7 +764,7 @@ class RocketMqTurnSchedulerTest {
                                         return true;
                                     if (attempts.incrementAndGet() > 1) return true;
                                     firstAttempt.countDown();
-                                    return false;
+                                    throw new IllegalStateException("Broker send unconfirmed");
                                 });
                 var backend = LocalBackend.open(directory).withWakeups(scheduler);
                 var api =
@@ -1075,6 +1079,9 @@ class RocketMqTurnSchedulerTest {
             while (scheduler.statistics().repairPublications() == 0 && System.nanoTime() < deadline)
                 Thread.sleep(10);
             assertEquals(1, scheduler.statistics().repairPublications());
+            assertTrue(backend.pendingDispatches(10).isEmpty());
+            assertTrue(backend.dispatchSchedule(thread.key()).isEmpty());
+            assertFalse(backend.reserveDispatch(work, Duration.ofSeconds(1)));
             assertTrue(scheduler.statistics().repairScans() >= 1);
             assertEquals(0, scheduler.statistics().failedPublications());
         }

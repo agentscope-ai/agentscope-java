@@ -38,6 +38,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 /**
@@ -50,36 +51,36 @@ public final class QueuedExecutor implements Executor {
     private final String prefix;
     private final RecordStore records;
     private final SessionBackend backend;
-    private final Consumer<ExecuteBatch> dispatch;
+    private final Consumer<Publication> dispatch;
     private final Consumer<Command> control;
     private final long retryMillis;
-    private final long responseMillis;
+    private final long publicationLeaseMillis;
     private final LiveEvents liveEvents;
 
     public QueuedExecutor(
             String name,
             RecordStore records,
             SessionBackend backend,
-            Consumer<ExecuteBatch> dispatch,
+            Consumer<Publication> dispatch,
             Consumer<Command> control,
             Duration retry,
-            Duration responseTimeout,
+            Duration publicationLease,
             LiveEvents liveEvents) {
         this.name = DurableJson.text(name, "executor name");
-        prefix = "queued:v5:" + DurableJson.hash(name) + ":";
+        prefix = "queued:v6:" + DurableJson.hash(name) + ":";
         this.records = Objects.requireNonNull(records);
         this.backend = Objects.requireNonNull(backend);
         this.dispatch = Objects.requireNonNull(dispatch);
         this.control = Objects.requireNonNull(control);
         this.liveEvents = Objects.requireNonNull(liveEvents);
         retryMillis = retry.toMillis();
-        responseMillis = responseTimeout.toMillis();
-        if (retryMillis < 1 || responseMillis < 1)
+        publicationLeaseMillis = publicationLease.toMillis();
+        if (retryMillis < 1 || publicationLeaseMillis < 1)
             throw new IllegalArgumentException(
-                    "Retry interval and response timeout must be positive");
+                    "Retry interval and publication lease must be positive");
     }
 
-    private static final int FORMAT = 5;
+    private static final int FORMAT = 6;
 
     public static final class State {
         public int format = FORMAT;
@@ -87,7 +88,9 @@ public final class QueuedExecutor implements Executor {
         public String digest;
         public String batchId;
         public boolean cancelled;
+        public boolean dispatchConfirmed;
         public long nextSendAt;
+        public long nextCancelAt;
         public long receivedSequence;
         public long deliveredSequence;
         public ExecutionResult result;
@@ -122,17 +125,22 @@ public final class QueuedExecutor implements Executor {
             throw failure(DurableException.Code.CONFLICT, "Execution identity content changed");
     }
 
-    private void save(RecordStore.Transaction tx, State state) {
+    private boolean save(RecordStore.Transaction tx, State state) {
         String id = state.request.executionId();
         tx.put(stateKey(id), DurableJson.value(state));
         boolean pending =
                 state.receivedSequence > state.deliveredSequence
                         && tx.get(eventKey(id, state.deliveredSequence + 1)) != null;
-        tx.schedule(
-                prefix,
-                id,
-                state.result.state().terminal() ? -1 : pending ? 0 : state.nextSendAt,
-                DurableJson.value(null));
+        boolean terminal = state.result.state().terminal();
+        long sendAt = state.cancelled || state.dispatchConfirmed ? -1 : state.nextSendAt;
+        tx.schedule(prefix, id, terminal ? -1 : pending ? 0 : sendAt, DurableJson.value(null));
+        if (state.cancelled)
+            tx.schedule(
+                    prefix + "cancel:",
+                    id,
+                    terminal ? -1 : state.nextCancelAt,
+                    DurableJson.value(null));
+        return pending && !terminal;
     }
 
     public Capabilities capabilities() {
@@ -143,7 +151,10 @@ public final class QueuedExecutor implements Executor {
         return stageBatch(List.of(request)).get(0);
     }
 
-    private record Staged(List<ExecutionResult> results, ExecuteBatch publication) {}
+    /** A persisted reservation for one send attempt. Its deadline fences delayed failure callbacks. */
+    public record Publication(ExecuteBatch batch, long deadline) {}
+
+    private record Staged(List<ExecutionResult> results, Publication publication) {}
 
     public List<ExecutionResult> stageBatch(List<ExecutionRequest> requests) {
         var batch = ExecutionMessages.batch(requests);
@@ -152,7 +163,7 @@ public final class QueuedExecutor implements Executor {
                 key(requests.get(0)), tx -> stageBatch(tx, requests, false).results());
     }
 
-    public ExecuteBatch stageBatch(Lease lease, List<ExecutionRequest> requests) {
+    public Publication stageBatch(Lease lease, List<ExecutionRequest> requests) {
         ExecutionMessages.validate(ExecutionMessages.batch(requests));
         key(requests.get(0));
         return backend.stageExecutionBatch(
@@ -163,8 +174,52 @@ public final class QueuedExecutor implements Executor {
     }
 
     /** The repair deadline and identity are already persisted by the staging transaction. */
-    public void publish(ExecuteBatch batch) {
-        dispatch.accept(batch);
+    public void publish(Publication publication) {
+        try {
+            dispatch.accept(publication);
+        } catch (RuntimeException failure) {
+            try {
+                publicationFailed(publication);
+            } catch (RuntimeException reschedulingFailure) {
+                failure.addSuppressed(reschedulingFailure);
+            }
+            throw failure;
+        }
+    }
+
+    /** Release this attempt for retry after an unsuccessful or unconfirmed publication. */
+    public void publicationFailed(Publication publication) {
+        var batch = publication.batch();
+        records.transaction(
+                key(batch.requests().get(0)),
+                tx -> {
+                    for (var request : batch.requests()) {
+                        var state = read(tx, request.executionId());
+                        if (state == null
+                                || state.cancelled
+                                || state.dispatchConfirmed
+                                || state.nextSendAt != publication.deadline()) continue;
+                        state.nextSendAt = Math.addExact(tx.now(), retryMillis);
+                        save(tx, state);
+                    }
+                    return null;
+                });
+    }
+
+    /** Record broker confirmation without treating it as Hands admission. */
+    public void acknowledge(ExecuteBatch batch) {
+        records.transaction(
+                key(batch.requests().get(0)),
+                tx -> {
+                    for (var request : batch.requests()) {
+                        var state = read(tx, request.executionId());
+                        if (state == null || state.cancelled || state.dispatchConfirmed) continue;
+                        same(state, request);
+                        state.dispatchConfirmed = true;
+                        save(tx, state);
+                    }
+                    return null;
+                });
     }
 
     private Staged stageBatch(
@@ -179,20 +234,21 @@ public final class QueuedExecutor implements Executor {
             } else same(state, request);
             states.add(state);
         }
-        ExecuteBatch batch = null;
+        Publication publication = null;
         if (!additions.isEmpty()) {
-            batch =
+            var batch =
                     ExecutionMessages.batch(
                             additions.stream().map(state -> state.request).toList());
             tx.put(batchKey(batch.batchId()), DurableJson.value(batch));
+            long deadline = publishNow ? Math.addExact(tx.now(), publicationLeaseMillis) : 0;
             for (var state : additions) {
                 state.batchId = batch.batchId();
-                if (publishNow) state.nextSendAt = Math.addExact(tx.now(), retryMillis);
+                state.nextSendAt = deadline;
                 save(tx, state);
             }
+            if (publishNow) publication = new Publication(batch, deadline);
         }
-        return new Staged(
-                states.stream().map(state -> state.result).toList(), publishNow ? batch : null);
+        return new Staged(states.stream().map(state -> state.result).toList(), publication);
     }
 
     public ExecutionResult cancel(ExecutionRequest request, String handle) {
@@ -205,7 +261,7 @@ public final class QueuedExecutor implements Executor {
                     else same(state, request);
                     if (!state.cancelled) {
                         state.cancelled = true;
-                        state.nextSendAt = 0;
+                        state.nextCancelAt = 0;
                     }
                     save(tx, state);
                     return state.result;
@@ -232,18 +288,48 @@ public final class QueuedExecutor implements Executor {
                 });
     }
 
+    /** Stop sending the cancellation once its publication is confirmed by the broker. */
+    public void acknowledgeCancellation(Command command) {
+        var request = command.request();
+        records.transaction(
+                key(request),
+                tx -> {
+                    var state = read(tx, request.executionId());
+                    if (state != null && state.cancelled && state.nextCancelAt >= 0) {
+                        same(state, request);
+                        state.nextCancelAt = -1;
+                        save(tx, state);
+                    }
+                    return null;
+                });
+    }
+
     private String eventKey(String id, long sequence) {
-        return prefix + "event:" + id + ":" + sequence;
+        String number = Long.toString(sequence);
+        return prefix + "event:" + id + ":" + "0".repeat(16 - number.length()) + number;
     }
 
     public void receive(Event event) {
-        ExecutionMessages.validate(event);
-        var request = event.request();
-        key(request);
-        deliver(request.thread(), request.executionId(), event);
+        receive(List.of(event));
     }
 
-    private void deliver(ThreadKey thread, String id, Event arriving) {
+    /** Persist a transport batch in one Thread transaction. Return whether buffered events can still be applied. */
+    public boolean receive(List<Event> events) {
+        if (events.isEmpty() || events.size() > 100)
+            throw new IllegalArgumentException("Invalid execution event batch size");
+        var request = events.get(0).request();
+        key(request);
+        long sequence = events.get(0).sequence();
+        for (var event : events) {
+            ExecutionMessages.validate(event);
+            if (!event.request().equals(request) || event.sequence() != sequence++)
+                throw failure(DurableException.Code.INVALID, "Execution batch is not contiguous");
+        }
+        return deliver(request.thread(), request.executionId(), events);
+    }
+
+    private boolean deliver(ThreadKey thread, String id, List<Event> arriving) {
+        var drainDue = new AtomicBoolean();
         var update =
                 backend.acceptExecutionEvents(
                         thread,
@@ -253,63 +339,65 @@ public final class QueuedExecutor implements Executor {
                                 throw failure(
                                         DurableException.Code.NOT_FOUND,
                                         "Unsolicited execution event");
-                            if (arriving != null) {
-                                same(state, arriving.request());
-                                if (arriving.sequence() <= state.deliveredSequence)
-                                    return List.of(arriving);
+                            var accepted = new ArrayList<Event>();
+                            long previousDelivered = state.deliveredSequence;
+                            long previousReceived = state.receivedSequence;
+                            for (var event : arriving) {
+                                same(state, event.request());
+                                if (event.sequence() <= state.deliveredSequence) {
+                                    // The backend verifies the original digest before discarding
+                                    // it.
+                                    accepted.add(event);
+                                    continue;
+                                }
                                 if (state.result.state().terminal())
                                     throw failure(
                                             DurableException.Code.CONFLICT,
                                             "Event after terminal outcome");
-                                if (arriving.sequence() <= state.receivedSequence) {
-                                    var buffered = tx.get(eventKey(id, arriving.sequence()));
-                                    if (buffered != null) {
-                                        if (!DurableJson.hash(buffered)
-                                                .equals(DurableJson.hash(arriving)))
-                                            throw failure(
-                                                    DurableException.Code.CONFLICT,
-                                                    "Event sequence content changed");
-                                        return List.of();
-                                    }
-                                }
+                                String part = eventKey(id, event.sequence());
+                                var buffered =
+                                        event.sequence() <= state.receivedSequence
+                                                ? tx.get(part)
+                                                : null;
+                                if (buffered != null
+                                        && !DurableJson.hash(buffered)
+                                                .equals(DurableJson.hash(event)))
+                                    throw failure(
+                                            DurableException.Code.CONFLICT,
+                                            "Event sequence content changed");
                                 state.receivedSequence =
-                                        Math.max(state.receivedSequence, arriving.sequence());
-                                if (arriving.sequence() > state.deliveredSequence + 1) {
-                                    tx.put(
-                                            eventKey(id, arriving.sequence()),
-                                            DurableJson.value(arriving));
-                                    state.nextSendAt = 0;
-                                    save(tx, state);
-                                    return List.of();
+                                        Math.max(state.receivedSequence, event.sequence());
+                                if (event.sequence() > state.deliveredSequence + 1) {
+                                    if (buffered == null) tx.put(part, DurableJson.value(event));
+                                } else {
+                                    if (buffered != null) tx.put(part, null);
+                                    apply(state, accepted, event);
                                 }
                             }
-                            var accepted = new ArrayList<Event>();
-                            Event current = arriving;
-                            while (accepted.size() < 100) {
-                                if (current == null) {
-                                    String part = eventKey(id, state.deliveredSequence + 1);
-                                    var buffered = tx.get(part);
-                                    if (buffered == null) break;
-                                    current = DurableJson.convert(buffered, Event.class);
-                                    tx.put(part, null);
-                                }
-                                if (current.result() != null) state.result = current.result();
-                                state.deliveredSequence = current.sequence();
-                                accepted.add(current);
-                                current = null;
-                                if (state.receivedSequence <= state.deliveredSequence) break;
+                            while (state.receivedSequence > state.deliveredSequence
+                                    && accepted.size() < 100) {
+                                String part = eventKey(id, state.deliveredSequence + 1);
+                                var buffered = tx.get(part);
+                                if (buffered == null) break;
+                                tx.put(part, null);
+                                apply(state, accepted, DurableJson.convert(buffered, Event.class));
                             }
-                            if (!accepted.isEmpty()) {
-                                if (state.receivedSequence > state.deliveredSequence)
-                                    state.nextSendAt = 0;
-                                else if (!state.cancelled)
-                                    state.nextSendAt = Math.addExact(tx.now(), responseMillis);
-                                save(tx, state);
+                            boolean progressed = previousDelivered != state.deliveredSequence;
+                            if (progressed || previousReceived != state.receivedSequence) {
+                                state.dispatchConfirmed = true;
+                                drainDue.set(save(tx, state));
                             }
                             return accepted;
                         });
         for (var event : update.accepted())
             if (event.output() != null && !event.output().data().isEmpty()) preview(event);
+        return drainDue.get();
+    }
+
+    private static void apply(State state, List<Event> accepted, Event event) {
+        if (event.result() != null) state.result = event.result();
+        state.deliveredSequence = event.sequence();
+        accepted.add(event);
     }
 
     private void preview(Event event) {
@@ -350,6 +438,8 @@ public final class QueuedExecutor implements Executor {
     }
 
     public void tick(Consumer<Throwable> errors) {
+        for (var work : records.ready(prefix + "cancel:", 16))
+            advance(work.scope(), work.workId(), errors);
         for (var work : records.ready(prefix, 100)) advance(work.scope(), work.workId(), errors);
     }
 
@@ -371,38 +461,41 @@ public final class QueuedExecutor implements Executor {
         var state = read(tx, id);
         if (state == null || state.result.state().terminal()) return null;
         boolean ahead = state.receivedSequence > state.deliveredSequence;
-        if (ahead && tx.get(eventKey(id, state.deliveredSequence + 1)) != null)
-            return () -> deliver(state.request.thread(), id, null);
-        if (state.nextSendAt > tx.now()) return null;
-        if (!state.cancelled && state.receivedSequence == 0) {
-            var batch = reserveBatch(tx, state.batchId);
-            return () -> dispatch.accept(batch);
+        long now = tx.now();
+        if (state.cancelled && state.nextCancelAt >= 0 && state.nextCancelAt <= now) {
+            state.nextCancelAt = Math.addExact(now, publicationLeaseMillis);
+            save(tx, state);
+            var cancel = ExecutionMessages.command(Kind.CANCEL, state.request);
+            return () -> control.accept(cancel);
         }
-        var kind = state.cancelled ? Kind.CANCEL : Kind.QUERY;
-        state.nextSendAt =
-                Math.addExact(
-                        tx.now(), kind == Kind.QUERY && !ahead ? responseMillis : retryMillis);
-        save(tx, state);
-        var command = ExecutionMessages.command(kind, state.request, state.deliveredSequence);
-        return () -> control.accept(command);
+        if (ahead && tx.get(eventKey(id, state.deliveredSequence + 1)) != null)
+            return () -> deliver(state.request.thread(), id, List.of());
+        if (!state.cancelled && !state.dispatchConfirmed && state.nextSendAt <= now) {
+            var publication = reserveBatch(tx, state.batchId, now);
+            return () -> publish(publication);
+        }
+        return null;
     }
 
-    private ExecuteBatch reserveBatch(RecordStore.Transaction tx, String batchId) {
+    private Publication reserveBatch(RecordStore.Transaction tx, String batchId, long now) {
         var batch = DurableJson.convert(tx.get(batchKey(batchId)), ExecuteBatch.class);
         var eligible = new ArrayList<ExecutionRequest>();
-        long nextSend = Math.addExact(tx.now(), retryMillis);
+        long deadline = Math.addExact(now, publicationLeaseMillis);
         for (var request : batch.requests()) {
             var state = read(tx, request.executionId());
-            if (state.cancelled) continue;
+            if (state.cancelled
+                    || state.dispatchConfirmed
+                    || state.result.state().terminal()
+                    || state.nextSendAt > now) continue;
             eligible.add(request);
-            if (state.receivedSequence == 0 && !state.result.state().terminal()) {
-                state.nextSendAt = nextSend;
-                save(tx, state);
-            }
+            state.nextSendAt = deadline;
+            save(tx, state);
         }
-        return eligible.size() == batch.requests().size()
-                ? batch
-                : ExecutionMessages.batch(eligible);
+        var sending =
+                eligible.size() == batch.requests().size()
+                        ? batch
+                        : ExecutionMessages.batch(eligible);
+        return new Publication(sending, deadline);
     }
 
     private static DurableException failure(DurableException.Code code, String message) {

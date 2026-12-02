@@ -18,6 +18,7 @@ package io.agentscope.durable;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionResult;
 import io.agentscope.durable.DurableTypes.OutputPage;
+import java.util.Optional;
 
 /**
  * Starts and controls external tool executions.
@@ -51,6 +52,13 @@ public interface Executor extends AutoCloseable {
     ExecutionResult query(ExecutionRequest request, String handle);
 
     ExecutionResult cancel(ExecutionRequest request, String handle);
+
+    /** A provider's single observation of status and one page of its output. */
+    record Observation(ExecutionResult result, OutputPage output) {}
+
+    default Optional<Observation> observe(ExecutionRequest request, String handle, long offset) {
+        return Optional.empty();
+    }
 
     default OutputPage output(ExecutionRequest request, long offset) {
         throw new DurableException(

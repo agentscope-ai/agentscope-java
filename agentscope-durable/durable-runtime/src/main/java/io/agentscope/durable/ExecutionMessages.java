@@ -29,8 +29,7 @@ public final class ExecutionMessages {
 
     public enum Kind {
         EXECUTE,
-        CANCEL,
-        QUERY
+        CANCEL
     }
 
     public record Command(
@@ -38,17 +37,7 @@ public final class ExecutionMessages {
             String commandId,
             String requestDigest,
             Kind kind,
-            ExecutionRequest request,
-            long afterSequence) {
-        public Command(
-                String version,
-                String commandId,
-                String requestDigest,
-                Kind kind,
-                ExecutionRequest request) {
-            this(version, commandId, requestDigest, kind, request, 0);
-        }
-    }
+            ExecutionRequest request) {}
 
     public record Event(
             String version,
@@ -93,18 +82,13 @@ public final class ExecutionMessages {
     }
 
     public static Command command(Kind kind, ExecutionRequest request) {
-        return command(kind, request, 0);
-    }
-
-    public static Command command(Kind kind, ExecutionRequest request, long afterSequence) {
         String digest = DurableJson.hash(request);
         return new Command(
                 DurableProtocol.VERSION,
-                DurableJson.hash(List.of(digest, kind, afterSequence)),
+                DurableJson.hash(List.of(digest, kind)),
                 digest,
                 kind,
-                request,
-                afterSequence);
+                request);
     }
 
     public static Event event(ExecutionRequest request, long sequence, ExecutionResult result) {
@@ -126,8 +110,7 @@ public final class ExecutionMessages {
 
     public static void validate(Command command) {
         DurableProtocol.validate("executionCommand", command);
-        var expected = command(command.kind(), command.request(), command.afterSequence());
-        if (!expected.equals(command)) invalid();
+        if (!command(command.kind(), command.request()).equals(command)) invalid();
     }
 
     public static void validate(Event event) {

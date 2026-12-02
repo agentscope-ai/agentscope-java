@@ -24,18 +24,29 @@ import io.agentscope.durable.ExecutionMessages;
 import io.agentscope.durable.ExecutionMessages.Command;
 import io.agentscope.durable.ExecutionMessages.ExecuteBatch;
 import io.agentscope.durable.ExecutionMessages.Kind;
+import io.agentscope.durable.ExecutionThreads;
 import io.agentscope.durable.Executor;
 import io.agentscope.durable.store.ObjectStore;
 import io.agentscope.durable.store.RecordStore;
 import io.agentscope.durable.worker.ExecutionStore;
 import io.agentscope.durable.worker.TransactionalExecutionStore;
+import io.agentscope.durable.worker.TransactionalExecutionStore.Admission;
+import io.agentscope.durable.worker.TransactionalExecutionStore.ClaimedPublication;
+import io.agentscope.durable.worker.TransactionalExecutionStore.Publication;
+import io.agentscope.durable.worker.TransactionalExecutionStore.PublicationOutcome;
 import io.agentscope.durable.worker.TransactionalExecutionStore.Received;
 import io.agentscope.durable.worker.WorkerRuntime;
 import io.agentscope.extensions.durable.rocketmq.RocketMqLoop.Subscription;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import org.apache.rocketmq.client.apis.ClientConfiguration;
@@ -55,6 +66,14 @@ public final class RocketMqWorker implements AutoCloseable {
     private final RocketMqLoop controls;
     private final Producer producer;
     private final boolean ownsClients;
+    private static final int COMMIT_BATCH_SIZE = 8;
+    private final int publicationSlots;
+    private final ExecutorService publishers;
+    private final CommitBatcher<List<ExecutionRequest>, List<Admission>> admissions;
+    private final CommitBatcher<PublicationOutcome, Boolean> confirmations;
+    private final Set<String> publishing = ConcurrentHashMap.newKeySet();
+
+    private final LongAdder deferredPublicationWakeups = new LongAdder();
 
     private RocketMqWorker(Builder builder) {
         name = builder.name;
@@ -89,16 +108,20 @@ public final class RocketMqWorker implements AutoCloseable {
                             builder.clientConfiguration,
                             topology.commands(),
                             topology.workerConsumerGroup(),
-                            builder.receiveBatchSize);
+                            builder.commandCacheMessages,
+                            builder.commandCacheBytes,
+                            builder.commandConsumptionThreads,
+                            null);
             configuredControlConsumer =
                     RocketMqLoop.subscription(
                             provider,
                             builder.clientConfiguration,
                             topology.controls(),
                             topology.controlConsumerGroup(),
-                            builder.controlCacheSize == 0
-                                    ? builder.receiveBatchSize
-                                    : builder.controlCacheSize);
+                            builder.controlCacheSize,
+                            16 * RocketMqLoop.MAX_BYTES,
+                            builder.controlConsumptionThreads,
+                            null);
             ownsConfiguredClients = true;
         } else {
             configuredProducer = builder.producer;
@@ -126,9 +149,7 @@ public final class RocketMqWorker implements AutoCloseable {
                         builder.errors,
                         builder.objects,
                         builder.records);
-        store =
-                new TransactionalExecutionStore(
-                        builder.records, name, key -> loop.wake(key, () -> publishPending(key)));
+        store = new TransactionalExecutionStore(builder.records, name, key -> wakePublications());
         worker =
                 WorkerRuntime.builder()
                         .executionStore(store)
@@ -142,6 +163,20 @@ public final class RocketMqWorker implements AutoCloseable {
                         .retryMaximum(builder.retryMaximum)
                         .onError(loop::report)
                         .build();
+        publicationSlots = builder.publicationSlots;
+        publishers = ExecutionThreads.create(publicationSlots, "durable-hands-publish");
+        admissions =
+                new CommitBatcher<>(
+                        "durable-hands-admit",
+                        COMMIT_BATCH_SIZE,
+                        builder.commandConsumptionThreads,
+                        this::commitAdmissions);
+        confirmations =
+                new CommitBatcher<>(
+                        "durable-hands-confirm",
+                        COMMIT_BATCH_SIZE,
+                        publicationSlots,
+                        store::finishPublications);
     }
 
     public static Builder builder() {
@@ -153,7 +188,7 @@ public final class RocketMqWorker implements AutoCloseable {
         loop.ensureOpen();
         worker.start();
         try {
-            loop.start(this::receiveBatch, this::publishPending, interval);
+            loop.start(this::receiveBatch, this::scanPublications, interval);
             controls.start(this::receiveControl, null, interval);
         } catch (RuntimeException failure) {
             close();
@@ -173,10 +208,66 @@ public final class RocketMqWorker implements AutoCloseable {
                 batch.requests().stream()
                         .map(request -> ExecutionMessages.command(Kind.EXECUTE, request))
                         .toList();
-        commands.forEach(this::authorize);
-        // Broker acknowledgement follows admission of the last child. Replays reuse each ledger.
-        List<Received> admissions = commands.stream().map(store::receive).toList();
-        admissions.forEach(this::offer);
+        for (var command : commands) {
+            var arrival = commandTiming("command-receive", batch, command, message);
+            if (arrival != null) {
+                arrival.outcome = "received";
+                arrival.commit();
+            }
+        }
+        for (var command : commands) {
+            var timing = commandTiming("command-authorize", batch, command, message);
+            try {
+                authorize(command);
+                if (timing != null) timing.outcome = "authorized";
+            } finally {
+                if (timing != null) timing.commit();
+            }
+        }
+        var admissionTimings =
+                commands.stream()
+                        .map(command -> commandTiming("admit", batch, command, message))
+                        .toList();
+        try {
+            // The SDK callback returns success only after every child is durable.
+            var results = admissions.submit(batch.requests());
+            DurableException failure = null;
+            for (int i = 0; i < results.size(); i++) {
+                var result = results.get(i);
+                if (result.failure() == null) {
+                    var timing = admissionTimings.get(i);
+                    if (timing != null) timing.outcome = "committed";
+                    offer(result.received());
+                } else if (failure == null) {
+                    failure = result.failure();
+                }
+            }
+            if (failure != null) throw failure;
+        } finally {
+            for (var timing : admissionTimings) if (timing != null) timing.commit();
+        }
+    }
+
+    private List<List<Admission>> commitAdmissions(List<List<ExecutionRequest>> envelopes) {
+        var results = store.admitBatch(envelopes.stream().flatMap(List::stream).toList());
+        var grouped = new ArrayList<List<Admission>>(envelopes.size());
+        int offset = 0;
+        for (var envelope : envelopes) {
+            grouped.add(results.subList(offset, offset + envelope.size()));
+            offset += envelope.size();
+        }
+        return grouped;
+    }
+
+    private static ExecutionTransferEvent commandTiming(
+            String stage, ExecuteBatch batch, Command command, MessageView message) {
+        var timing = ExecutionTransferEvent.start(stage);
+        if (timing != null) {
+            timing.control(command);
+            timing.batchId = batch.batchId();
+            timing.delivery(message);
+        }
+        return timing;
     }
 
     private void receiveControl(JsonNode value, MessageView message) {
@@ -189,10 +280,20 @@ public final class RocketMqWorker implements AutoCloseable {
                 message,
                 RocketMqLiteRouting.session(command.request().session()),
                 command.commandId());
-        authorize(command);
-        var received = store.receive(command);
-        if (command.kind() == Kind.CANCEL) worker.wakeCancellation(received.key());
-        offer(received);
+        var timing = ExecutionTransferEvent.start("control-receive");
+        if (timing != null) {
+            timing.control(command);
+            timing.delivery(message);
+        }
+        try {
+            authorize(command);
+            var received = store.receive(command);
+            worker.wakeCancellation(received.key());
+            offer(received);
+            if (timing != null) timing.outcome = "processed";
+        } finally {
+            if (timing != null) timing.commit();
+        }
     }
 
     private void authorize(Command command) {
@@ -205,32 +306,116 @@ public final class RocketMqWorker implements AutoCloseable {
         if (received.runnable()) worker.offer(received.key(), received.recovery());
     }
 
+    private void wakePublications() {
+        if (publishing.size() >= publicationSlots
+                || !loop.wake("hands-outbox", this::publishPending))
+            deferredPublicationWakeups.increment();
+    }
+
+    private void scanPublications() {
+        var timing = ExecutionTransferEvent.start("publication-scan");
+        if (timing != null) {
+            timing.activePublications = publishing.size();
+            timing.deferredWakeups = deferredPublicationWakeups.sum();
+        }
+        try {
+            publishPending();
+            if (timing != null) timing.outcome = "scanned";
+        } finally {
+            if (timing != null) timing.commit();
+        }
+    }
+
     private void publishPending() {
-        for (var key : store.pendingPublications(100)) {
+        int free = publicationSlots - publishing.size();
+        if (free <= 0) return;
+        fillPublications(free);
+    }
+
+    private void fillPublications(int slots) {
+        var claimTiming = ExecutionTransferEvent.start("publication-claim");
+        List<ClaimedPublication> claimed;
+        try {
+            claimed =
+                    store.claimPublications(
+                            slots,
+                            ExecutionUpdates.LIMIT,
+                            Duration.ofSeconds(30),
+                            key -> !publishing.contains(key));
+            if (claimTiming != null) claimTiming.outcome = claimed.isEmpty() ? "empty" : "acquired";
+        } finally {
+            if (claimTiming != null) {
+                claimTiming.origin = "ready-index";
+                claimTiming.commit();
+            }
+        }
+        for (var item : claimed) {
+            publishing.add(item.key());
             try {
-                publishPending(key);
-            } catch (RuntimeException error) {
-                loop.report(error);
+                publishers.execute(
+                        () -> {
+                            boolean rescan = false;
+                            try {
+                                publish(item.publication());
+                                rescan = true;
+                            } catch (RuntimeException error) {
+                                loop.report(error);
+                            } finally {
+                                publishing.remove(item.key());
+                                if (rescan) wakePublications();
+                            }
+                        });
+            } catch (RejectedExecutionException closing) {
+                publishing.remove(item.key());
+                break;
             }
         }
     }
 
-    private void publishPending(String key) {
-        var pending = store.pendingEvents(key, 100);
-        int confirmed = 0;
+    private void publish(Publication publication) {
+        var batch = ExecutionUpdates.of(publication.events());
+        var timings =
+                batch.events().stream()
+                        .map(
+                                event -> {
+                                    var timing = ExecutionTransferEvent.start("publish");
+                                    if (timing != null) {
+                                        timing.update(event);
+                                        timing.pendingSinceMillis = publication.pendingAt();
+                                    }
+                                    return timing;
+                                })
+                        .toList();
+        String messageId = null;
+        boolean confirmed = false;
         try {
-            for (var event : pending) {
-                loop.send(
-                        updatesTopic,
-                        RocketMqLiteRouting.execution(event.request()),
-                        event.eventId(),
-                        event);
-                confirmed++;
-            }
+            var receipt =
+                    loop.send(
+                            updatesTopic,
+                            RocketMqLiteRouting.execution(batch.request()),
+                            batch.key(),
+                            batch);
+            confirmed = true;
+            if (receipt != null) messageId = String.valueOf(receipt.getMessageId());
         } finally {
-            if (confirmed > 0) store.published(pending.subList(0, confirmed));
+            for (var timing : timings) {
+                if (timing == null) continue;
+                timing.messageId = messageId;
+                if (confirmed) timing.outcome = "confirmed";
+                timing.commit();
+            }
+            var ackTiming = ExecutionTransferEvent.start("publication-ack");
+            try {
+                confirmations.submit(new PublicationOutcome(publication, confirmed));
+                if (ackTiming != null) ackTiming.outcome = "committed";
+            } finally {
+                if (ackTiming != null) {
+                    ackTiming.update(batch.events().get(0));
+                    ackTiming.messageId = messageId;
+                    ackTiming.commit();
+                }
+            }
         }
-        if (pending.size() == 100) loop.wake(key, () -> publishPending(key));
     }
 
     public WorkerRuntime.Status status() {
@@ -250,7 +435,7 @@ public final class RocketMqWorker implements AutoCloseable {
         if (!loop.drainAdmissions(remaining(deadline))
                 || !controls.drainAdmissions(remaining(deadline))) return false;
         if (!worker.drain(remaining(deadline))) return false;
-        while (!store.pendingPublications(1).isEmpty()) {
+        while (!publishing.isEmpty() || !store.pendingPublications(1).isEmpty()) {
             if (System.nanoTime() >= deadline) return false;
             Thread.sleep(Math.min(25, Math.max(1, remaining(deadline).toMillis())));
         }
@@ -267,6 +452,9 @@ public final class RocketMqWorker implements AutoCloseable {
         worker.close();
         controls.close();
         loop.close();
+        publishers.shutdownNow();
+        admissions.close();
+        confirmations.close();
         if (ownsClients) close(producer);
     }
 
@@ -294,11 +482,15 @@ public final class RocketMqWorker implements AutoCloseable {
         private Consumer<Command> authorizer;
         private Function<ExecutionRequest, Optional<String>> authorizeStart =
                 request -> Optional.empty();
-        private int receiveBatchSize = 16;
-        private int controlCacheSize;
+        private int commandCacheMessages = 256;
+        private int commandCacheBytes = 16 * RocketMqLoop.MAX_BYTES;
+        private int commandConsumptionThreads = 32;
+        private int controlCacheSize = 32;
+        private int controlConsumptionThreads = 8;
+        private int publicationSlots = 32;
         private Duration discoveryInterval = Duration.ofSeconds(2);
         private Duration publicationRepairInterval = Duration.ofSeconds(2);
-        private Duration providerPollInterval = Duration.ofMillis(100);
+        private Duration providerPollInterval = Duration.ofSeconds(1);
         private Duration lease = Duration.ofSeconds(30);
         private int parallelism = 4;
         private int recoveryParallelism = 2;
@@ -373,19 +565,51 @@ public final class RocketMqWorker implements AutoCloseable {
             return this;
         }
 
-        /** MQ delivery batch size is independent of provider execution capacity. */
-        public Builder receiveBatchSize(int value) {
+        /** Maximum cached commands on the independent EXECUTE consumer. */
+        public Builder commandCacheMessages(int value) {
             if (value < 1 || value > 1024)
-                throw new IllegalArgumentException("Receive batch must be 1..1024");
-            receiveBatchSize = value;
+                throw new IllegalArgumentException("Command cache must be 1..1024 messages");
+            commandCacheMessages = value;
             return this;
         }
 
-        /** Pending-message limit for the independent CANCEL and QUERY consumer. */
+        /** Byte bound on cached EXECUTE envelopes, independent of their count. */
+        public Builder commandCacheBytes(int value) {
+            if (value < RocketMqLoop.MAX_BYTES)
+                throw new IllegalArgumentException("Command cache must fit a maximum-size frame");
+            commandCacheBytes = value;
+            return this;
+        }
+
+        /** Maximum concurrent EXECUTE callbacks, including commits awaiting acknowledgement. */
+        public Builder commandConsumptionThreads(int value) {
+            if (value < 1 || value > 64)
+                throw new IllegalArgumentException("Command callback slots must be 1..64");
+            commandConsumptionThreads = value;
+            return this;
+        }
+
+        /** Maximum concurrent outbox publications, including confirmation writeback. */
+        public Builder publicationSlots(int value) {
+            if (value < 1 || value > 64)
+                throw new IllegalArgumentException("Publication slots must be 1..64");
+            publicationSlots = value;
+            return this;
+        }
+
+        /** Pending-message limit for the independent cancellation consumer. */
         public Builder controlCacheSize(int value) {
             if (value < 1 || value > 1024)
                 throw new IllegalArgumentException("Control cache size must be 1..1024");
             controlCacheSize = value;
+            return this;
+        }
+
+        /** Maximum concurrent callbacks on the independent control consumer. */
+        public Builder controlConsumptionThreads(int value) {
+            if (value < 1 || value > 64)
+                throw new IllegalArgumentException("Control callback slots must be 1..64");
+            controlConsumptionThreads = value;
             return this;
         }
 

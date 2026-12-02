@@ -33,7 +33,14 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.zip.GZIPOutputStream;
+import jdk.jfr.Enabled;
+import jdk.jfr.Event;
+import jdk.jfr.EventType;
+import jdk.jfr.Name;
+import jdk.jfr.StackTrace;
+import jdk.jfr.Timestamp;
 
 /**
  * Detached execution and an operation journal inside a pinned POSIX/Python 3 Sandbox.
@@ -43,6 +50,22 @@ public final class DirectSandboxExecutor implements Executor {
     @FunctionalInterface
     public interface Control {
         String execute(ExecutionRequest request, String command) throws Exception;
+    }
+
+    @Name("io.agentscope.DurableSandboxObservation")
+    @Enabled(false)
+    @StackTrace(false)
+    private static final class SandboxObservationEvent extends Event {
+        private static final EventType TYPE = EventType.getEventType(SandboxObservationEvent.class);
+
+        String executionId;
+        String turnId;
+        String state;
+        String runnerPidNamespace;
+        String observerPidNamespace;
+
+        @Timestamp(Timestamp.MILLISECONDS_SINCE_EPOCH)
+        long observedExitAt;
     }
 
     private static final String PROGRAM = program();
@@ -126,9 +149,35 @@ public final class DirectSandboxExecutor implements Executor {
         return DurableJson.convert(reply, OutputPage.class);
     }
 
+    @Override
+    public Optional<Observation> observe(ExecutionRequest request, String handle, long offset) {
+        checkHandle(request, handle);
+        if (offset < 0) throw new IllegalArgumentException("Negative output cursor");
+        var response = call("observe", request, Map.of("offset", offset));
+        var page = response.get("outputPage");
+        return Optional.of(
+                new Observation(
+                        outcome(request, response),
+                        page == null ? null : DurableJson.convert(page, OutputPage.class)));
+    }
+
     private ExecutionResult outcome(ExecutionRequest request, JsonNode response) {
+        var state = ExecutionState.valueOf(response.path("state").asText("UNKNOWN"));
+        if (SandboxObservationEvent.TYPE.isEnabled()) {
+            long exit = response.path("processExitObservedAt").asLong();
+            if (exit > 0 || state == ExecutionState.UNKNOWN) {
+                var timing = new SandboxObservationEvent();
+                timing.executionId = request.executionId();
+                timing.turnId = request.turnId();
+                timing.state = state.name();
+                timing.observedExitAt = exit;
+                timing.runnerPidNamespace = response.path("runnerPidNamespace").asText(null);
+                timing.observerPidNamespace = response.path("observerPidNamespace").asText(null);
+                timing.commit();
+            }
+        }
         return new ExecutionResult(
-                ExecutionState.valueOf(response.path("state").asText("UNKNOWN")),
+                state,
                 handle(request),
                 response.get("result"),
                 response.path("error").asText(null));
@@ -141,6 +190,12 @@ public final class DirectSandboxExecutor implements Executor {
         payload.put("tool", request.call().name());
         payload.put("arguments", request.call().arguments());
         payload.put("program", PROGRAM);
+        if (SandboxObservationEvent.TYPE.isEnabled()
+                && (operation.equals("query")
+                        || operation.equals("cancel")
+                        || operation.equals("observe"))) {
+            payload.put("diagnostics", true);
+        }
         payload.putAll(extra);
         String encoded =
                 Base64.getEncoder()

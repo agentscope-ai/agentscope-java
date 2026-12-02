@@ -18,9 +18,11 @@ package io.agentscope.extensions.durable.sandbox;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
@@ -32,10 +34,13 @@ import io.agentscope.durable.DurableTypes.ToolCall;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import jdk.jfr.Recording;
+import jdk.jfr.consumer.RecordingFile;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -122,6 +127,66 @@ class DirectSandboxExecutorTest {
         assertFalse(
                 first.capabilities()
                         .idempotentStart()); // Lost journal must never authorize a replay.
+    }
+
+    @Test
+    void recordsObservedProcessExitWithExecutionIdentity() throws Exception {
+        var executor = executor();
+        var request = request("timed-process", "printf done");
+        var destination = directory.resolve("process.jfr");
+        var startedAt = Instant.now();
+        try (var recording = new Recording()) {
+            recording.enable("io.agentscope.DurableSandboxObservation");
+            recording.start();
+            executor.startExecution(request);
+            var result = await(executor, request);
+            assertEquals(ExecutionState.SUCCEEDED, result.state());
+            assertFalse(result.result().has("processExitObservedAt"));
+            recording.stop();
+            recording.dump(destination);
+        }
+        var event =
+                RecordingFile.readAllEvents(destination).stream()
+                        .filter(candidate -> candidate.getString("state").equals("SUCCEEDED"))
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals(request.executionId(), event.getString("executionId"));
+        assertEquals(request.turnId(), event.getString("turnId"));
+        var exit = event.getInstant("observedExitAt");
+        assertFalse(exit.isBefore(startedAt));
+        assertFalse(exit.isAfter(event.getStartTime()));
+    }
+
+    @Test
+    void remoteRunnerHeartbeatAndTerminalObservationKeepOutputAndOutcomeTogether()
+            throws Exception {
+        var executor = executor();
+        var request = request("remote-observation", "sleep 2; printf done");
+        assertEquals(ExecutionState.RUNNING, executor.startExecution(request).state());
+        String operation = DurableJson.hash(List.of(request.session(), request.executionId()));
+        var directory = this.directory.resolve(".durable-executions").resolve(operation);
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        var heartbeat = directory.resolve("heartbeat.json");
+        while (!Files.exists(heartbeat) && System.nanoTime() < until) Thread.sleep(20);
+        assertTrue(Files.exists(heartbeat));
+        for (var name : List.of("owner.json", "launcher.json")) {
+            var path = directory.resolve(name);
+            var identity = DurableJson.parse(Files.readString(path));
+            assertInstanceOf(ObjectNode.class, identity).put("pidNamespace", "remote:test");
+            Files.writeString(path, identity.toString());
+        }
+        assertEquals(
+                ExecutionState.RUNNING,
+                executor.observe(request, null, 0).orElseThrow().result().state());
+        assertEquals(ExecutionState.SUCCEEDED, await(executor, request).state());
+        var terminal = executor.observe(request, null, 0).orElseThrow();
+        assertEquals(ExecutionState.SUCCEEDED, terminal.result().state());
+        assertTrue(terminal.output().terminal());
+        assertEquals(
+                "done",
+                new String(
+                        Base64.getDecoder().decode(terminal.output().data()),
+                        StandardCharsets.UTF_8));
     }
 
     @Test

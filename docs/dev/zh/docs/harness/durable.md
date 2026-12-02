@@ -7,6 +7,8 @@ en_link: /dev/en/docs/harness/durable
 Durable 为已有 Agent 增加持久任务受理与恢复。Agent 保留自己的推理循环、
 权限检查、ThreadJournal 和工作区。宿主重启后，可以从兼容的原生恢复点继续原 Turn。
 
+生产部署中各环节由谁接管、用户何时需要重试，可查阅[带工具调用的 Turn 如何从故障中恢复](/dev/zh/docs/harness/durable-recovery)。
+
 当前接口处于源码开发阶段，尚未发布制品。使用以下坐标前，请构建同一版本的源码。
 
 ## 选择任务边界
@@ -527,7 +529,7 @@ var worker = WorkerRuntime.builder()
 
 Brain 将同一轮模型行动中获准派发、发往同一 Hands 路由的工具放在一条
 RocketMQ 消息里。Hands 按各自的 `executionId` 登记全部子调用后才确认消息。
-重投会补登记缺失项，复用已有的执行记录。取消、查询、输出和结果继续按调用交付。
+重投会补登记缺失项，复用已有的执行记录。取消、输出和结果继续按调用交付。
 Brain 汇齐终态结果后，按模型原有的调用顺序交回结果。
 
 MQ Worker 的 `authorize` 用于校验命令身份和作用域。宿主通过 RocketMqWorker 或
@@ -570,9 +572,9 @@ worker.start();
 Brain 的传输账本与 ObjectStore 自动复用 SessionBackend 的本地存储，Runtime 负责绑定、
 启动和关闭远程 Executor；用户不再重复传入 store、backend 或 route name。Worker 的执行
 账本、工具 Executor 和授权策略由宿主提供。命令入库、Worker 受理和 Outbox 事件提交后按
-execution 触发处理。索引补漏默认每 2 秒运行。Brain 按 `retryInterval` 重试未确认命令，
-默认 5 秒。发现序列缺口时立即请求重放，连续 `responseTimeout` 未收到新进度时请求补查，
-默认 30 秒。可分别配置 `RocketMqWorker` 的 `discoveryInterval`、`publicationRepairInterval`
+execution 触发处理。索引补漏默认每 2 秒运行。Brain 发送工具命令失败后按
+`retryInterval` 安排重试，默认 2 秒。发送确认被记录后，后续投递由 MQ 负责。
+可分别配置 `RocketMqWorker` 的 `discoveryInterval`、`publicationRepairInterval`
 和 `providerPollInterval`，控制账本发现、Outbox 补漏及 provider 重试间隔。
 用户只需要装配两侧适配；命令待发送记录、结果去重、补发与消费回调由内部管理。
 Runtime 和 Worker 会关闭根据 ClientConfiguration 创建的 MQ 客户端；存储、SessionBackend
@@ -614,13 +616,14 @@ Cluster Proxy 保持 `enableProxyAutoRenew` 开启。Lite PushConsumer 接收消
 Proxy 配置的消息不可见时长。
 
 接入使用 [RocketMQ LiteTopic](https://rocketmq.apache.org/docs/domainModel/03litetopic/)。
-Worker 持久受理后才确认命令；Brain 持久去重并向 SessionBackend 提交后才确认事件。
-Broker ACK 不代表工具完成。控制命令乱序、重复消息和发布响应丢失不改变执行身份。
-取消先于执行到达会留下墓碑；查询只重发原状态，不创建工具副作用。
-已保存结果的补发不会重跑工具，后台扫描修复交付中断和会话提交失败。
+Worker 持久受理后才确认命令。Brain 从 outbox 重试未确认的发送。Broker 确认发送后，
+由 RocketMQ 投递和重投。重试耗尽时，从消费组的死信队列排查并按需补投。
+取消先于执行到达会留下墓碑。
+取消命令和 Hands 结果事件也会保留在各自的待发送索引，直至 Broker 确认。
+Brain 持久去重并向 SessionBackend 提交后才确认结果事件。
 
 执行消息使用 ExecutionMessages 和随 Runtime 打包的 JSON Schema，包含版本、请求摘要、
-命令/事件 ID 和源序号。收件箱只应用连续前缀，重复消息幂等，缺失事件补发后再推进。
+命令/事件 ID 和源序号。收件箱只应用连续前缀，重复消息幂等，乱序事件等待 Broker 送达缺失事件后再应用。
 输出页携带字节偏移和明确缺口，终态发布前先封闭输出。通过
 `turn.toolOutput(executionId, offset)` 查询已受理的 Hands 输出，从零开始并使用每页返回
 的下一偏移。实际可用字节取决于 Provider 能力。持久事件记录封闭范围与缺口。
@@ -658,12 +661,19 @@ Steer 在下一原生推理边界应用。排队 Model Worker 使用带 Tag 的�
 Topic 类型、消费组和订阅模式，再由部署工具创建资源。
 
 创建调度器时传入 `RocketMqTurnScheduler.Options`，可以配置 Outbox 补漏间隔、
-未领取 dispatch 的重发间隔、dispatch 容量和 signal 缓存。默认值分别为 2 秒、
-5 秒和每个消费者 32 个槽位或 32 条消息。第五个参数 `receiveWait` 默认 1 秒，
+未确认发布的 dispatch 重试间隔、dispatch 容量和 signal 缓存。默认值分别为 2 秒、
+5 秒和每个消费者 64 个槽位或 64 条消息。第五个参数 `receiveWait` 默认 1 秒，
 需符合 Proxy 的长轮询限制。dispatch 的 `SimpleConsumer` 先预留可用容量，再按批拉取。在所有权
 提交或存储确认认领结果之后确认消息。执行者在认领提交后加载认领时固定的恢复状态。
-Outbox 按索引有界补发漏投消息和到期租约的派发。Hands 可用
+Broker 确认后，相应派发退出待发送索引。租约到期会有独立的恢复派发，
+Outbox 按索引有界重试未确认的派发。Hands 可用
 `RocketMqWorker.Builder.controlCacheSize` 独立设置控制通道缓存。
+
+Brain 通过 `RocketMqRemoteExecutor.Builder.receiveBatchSize` 设置 Hands 结果消息缓存条数，
+默认 128 条。`receiveCacheBytes` 单独控制缓存字节数，默认 32 MiB。
+`consumptionThreads` 控制结果消费回调线程数，默认 32 个。并发回调数也受缓存条数约束。
+每个 Hands Worker 默认允许 32 个命令回调同时执行，缓存上限为 256 条或 16 MiB，以先达到的为准，
+并允许同时发布 32 批结果。
 
 滚动发布时先将宿主摘流，Brain 调用 `runtime.drain(timeout)`，Hands 调用
 `worker.drain(timeout)`，再关闭适配器和存储。排空会停止新受理。AgentScope adapter 在
@@ -983,7 +993,7 @@ Agent 工厂返回全新的 `ReActAgent.Builder` 或 `HarnessAgent.Builder`；ad
 
 模型完成结果在状态应用前持久化。恢复时可重放已完成结果；辅助模型调用、Finalization 阶段和该阶段的工作区 IO 都有稳定回执。工具意图/结果应用继续沿原生 ThreadJournal 边界恢复，不保证任意自定义回调或不可查询外部副作用恰好一次。
 
-Hands 使用命令、控制、执行事件三条独立通道。每个执行事件有递增序号；接收方只推进连续前缀，重复不重复应用，缺口通过查询重放。输出按字节游标提交，先封闭输出再发布终态；裁剪用显式 `gap` 表示。SSE 通知仍只是读取持久事件的提示，与工具执行链路分离。
+每次 Hands 执行的事件按序编号。Brain 保存先到的事件，等 MQ 投递缺失的事件后按序应用，每个事件只应用一次。输出按字节游标提交，终态发布前先封闭输出，裁剪用显式 `gap` 表示。SSE 通知提示客户端读取持久事件。
 
 `BatchExecutor` 持久化子调用清单与稳定身份，恢复时查询原操作，取消后不接纳新子调用。`agentscope-extensions-durable-mcp` 的 `McpExecutor` 保留 MCP 内容块和结构化结果；普通 MCP 协议没有可靠的操作查询/取消确认，因此故障时返回 UNKNOWN，由 Worker 账本防止盲目重放。
 

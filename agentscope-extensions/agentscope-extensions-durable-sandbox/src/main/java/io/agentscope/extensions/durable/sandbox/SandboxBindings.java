@@ -34,6 +34,7 @@ import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -236,6 +237,13 @@ public final class SandboxBindings implements AutoCloseable {
             public ExecutionResult query(ExecutionRequest request, String handle) {
                 var invocation = mapped(request);
                 return entry(resource, false).executor().query(invocation, handle);
+            }
+
+            @Override
+            public Optional<Observation> observe(
+                    ExecutionRequest request, String handle, long offset) {
+                var invocation = mapped(request);
+                return entry(resource, false).executor().observe(invocation, handle, offset);
             }
 
             public ExecutionResult cancel(ExecutionRequest request, String handle) {

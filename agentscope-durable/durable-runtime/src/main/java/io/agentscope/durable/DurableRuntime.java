@@ -143,6 +143,7 @@ public final class DurableRuntime implements AutoCloseable {
         private static final EventType TYPE = EventType.getEventType(TurnClaimEvent.class);
         String turnId;
         long generation;
+        long epoch;
         String source;
         String outcome = "ERROR";
 
@@ -163,7 +164,10 @@ public final class DurableRuntime implements AutoCloseable {
 
         void finish(ClaimOutcome claim) {
             outcome = claim.status().name();
-            if (claim.lease() != null) turnId = claim.lease().turnId();
+            if (claim.lease() != null) {
+                turnId = claim.lease().turnId();
+                epoch = claim.lease().epoch();
+            }
             if (claim.position() != null && claim.discoveryDelayMillis() != null)
                 readyAt = claim.position().now() - claim.discoveryDelayMillis();
             commit();

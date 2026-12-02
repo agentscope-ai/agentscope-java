@@ -866,9 +866,16 @@ public abstract class UserApiContract {
         assertEquals(next, backend.pendingDispatches(10).get(0));
         assertTrue(backend.reserveDispatch(next, Duration.ofSeconds(5)));
         assertFalse(backend.reserveDispatch(next, Duration.ofSeconds(5)));
+        backend.confirmDispatch(next);
+        assertTrue(backend.pendingDispatch(thread.key()).isEmpty());
+        assertTrue(backend.pendingDispatches(10).isEmpty());
+        assertFalse(backend.reserveDispatch(next, Duration.ofSeconds(5)));
         assertEquals(
                 tail.turnId(),
                 backend.claim(next, "runner", Duration.ofSeconds(5)).orElseThrow().turnId());
+        var recovery = backend.dispatchSchedule(thread.key()).orElseThrow().dispatch();
+        backend.confirmDispatch(next);
+        assertEquals(recovery, backend.dispatchSchedule(thread.key()).orElseThrow().dispatch());
     }
 
     @Test

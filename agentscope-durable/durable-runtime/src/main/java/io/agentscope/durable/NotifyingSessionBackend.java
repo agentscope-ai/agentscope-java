@@ -459,6 +459,11 @@ final class NotifyingSessionBackend implements SessionBackend {
     }
 
     @Override
+    public void confirmDispatch(TurnDispatch dispatch) {
+        delegate.confirmDispatch(dispatch);
+    }
+
+    @Override
     public void renew(Lease lease, Duration duration) {
         delegate.renew(lease, duration);
     }

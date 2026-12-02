@@ -279,8 +279,10 @@ class SandboxRoundTripTest {
                             "hands",
                             backend.localStorage().orElseThrow().records(),
                             backend,
-                            batch ->
-                                    batch.requests()
+                            publication ->
+                                    publication
+                                            .batch()
+                                            .requests()
                                             .forEach(
                                                     request ->
                                                             pending.add(
@@ -289,7 +291,7 @@ class SandboxRoundTripTest {
                                                                             request))),
                             pending::add,
                             Duration.ofMillis(10),
-                            Duration.ofSeconds(30),
+                            Duration.ofMillis(10),
                             LiveEvents.none());
             runtime = SandboxBrainExample.runtime(backend, queue);
         }

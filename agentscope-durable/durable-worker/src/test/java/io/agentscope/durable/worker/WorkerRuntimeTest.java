@@ -22,6 +22,9 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -47,6 +50,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -232,10 +236,10 @@ class WorkerRuntimeTest {
             var store = spy(new TransactionalExecutionStore(records));
             doAnswer(
                             invocation -> {
-                                invocation.callRealMethod();
+                                Object cancellation = invocation.callRealMethod();
                                 ExecutionStore.Work work = invocation.getArgument(0);
                                 if (request.equals(work.request())) renewed.countDown();
-                                return null;
+                                return cancellation;
                             })
                     .when(store)
                     .renew(any(ExecutionStore.Work.class), any(Duration.class));
@@ -288,6 +292,68 @@ class WorkerRuntimeTest {
                 assertEquals(0, worker.status().activeStarts());
                 assertEquals(0, worker.statistics(100).pending());
                 verify(provider, never()).close();
+            }
+        }
+    }
+
+    @Test
+    void retainsHealthyObservationAndHandsOffTheSameProviderHandleOnDrain() throws Exception {
+        var observed = new CountDownLatch(3);
+        var settled = new AtomicBoolean();
+        var otherObserved = new CountDownLatch(1);
+        var other =
+                new ExecutionRequest("other", request.thread(), request.turnId(), request.call());
+        var running = new ExecutionResult(ExecutionState.RUNNING, "original", null, null);
+        var completed =
+                new ExecutionResult(
+                        ExecutionState.SUCCEEDED, "original", DurableJson.value("done"), null);
+        var provider = mock(Executor.class);
+        when(provider.capabilities()).thenReturn(new Executor.Capabilities(false, true, true));
+        when(provider.startExecution(request)).thenReturn(running);
+        when(provider.query(request, "original"))
+                .thenAnswer(
+                        call -> {
+                            observed.countDown();
+                            return settled.get() ? completed : running;
+                        });
+        when(provider.query(other, "other-handle"))
+                .thenAnswer(
+                        call -> {
+                            otherObserved.countDown();
+                            return completed;
+                        });
+        try (var records = JdbcRecordStore.sqlite(directory.resolve("retained-observer.db"))) {
+            var store = spy(new TransactionalExecutionStore(records));
+            try (var first =
+                    WorkerRuntime.builder()
+                            .executionStore(store)
+                            .executor("remote", provider)
+                            .recoveryParallelism(1)
+                            .pollInterval(Duration.ofMillis(20))
+                            .build()) {
+                first.localExecutor().startExecution(request);
+                first.start();
+                assertTrue(observed.await(15, TimeUnit.SECONDS));
+                assertTrue(store.claim(request, "competitor", Duration.ofSeconds(2)).isEmpty());
+                verify(store, times(1)).begin(any(), anyBoolean());
+                verify(store, times(1)).update(any(), eq(running), isNull());
+                store.admit(other);
+                var previous = store.claim(other, "previous", Duration.ofSeconds(5)).orElseThrow();
+                store.begin(previous, false);
+                store.update(
+                        previous,
+                        new ExecutionResult(ExecutionState.RUNNING, "other-handle", null, null));
+                store.release(previous, Duration.ZERO);
+                assertTrue(otherObserved.await(5, TimeUnit.SECONDS));
+                assertTrue(first.drain(Duration.ofSeconds(5)));
+            }
+            settled.set(true);
+            try (var replacement = new WorkerRuntime(store, Map.of("remote", provider))) {
+                replacement.tick();
+                var result = replacement.localExecutor().query(request, null);
+                assertEquals(ExecutionState.SUCCEEDED, result.state());
+                assertEquals(completed.result(), result.result());
+                verify(provider, times(1)).startExecution(request);
             }
         }
     }
@@ -581,6 +647,57 @@ class WorkerRuntimeTest {
             worker.tick();
             assertEquals(
                     ExecutionState.CANCELLED, worker.localExecutor().query(request, null).state());
+        }
+    }
+
+    @Test
+    void cancellationBetweenClaimAndFirstIntentExitsWithoutStartingOrWatching() throws Exception {
+        var authorizing = new CountDownLatch(1);
+        var allow = new CountDownLatch(1);
+        var released = new CountDownLatch(1);
+        var provider = mock(Executor.class);
+        when(provider.capabilities()).thenReturn(new Executor.Capabilities(false, true, true));
+        try (var records = JdbcRecordStore.sqlite(directory.resolve("cancel-during-claim.db"))) {
+            var store = spy(new TransactionalExecutionStore(records));
+            doAnswer(
+                            call -> {
+                                call.callRealMethod();
+                                released.countDown();
+                                return null;
+                            })
+                    .when(store)
+                    .release(any(), any());
+            try (var worker =
+                    WorkerRuntime.builder()
+                            .executionStore(store)
+                            .executor("remote", provider)
+                            .authorizeStart(
+                                    ignored -> {
+                                        authorizing.countDown();
+                                        try {
+                                            assertTrue(allow.await(10, TimeUnit.SECONDS));
+                                        } catch (InterruptedException e) {
+                                            Thread.currentThread().interrupt();
+                                            throw new AssertionError(e);
+                                        }
+                                        return Optional.empty();
+                                    })
+                            .build()) {
+                worker.localExecutor().startExecution(request);
+                worker.start();
+                try {
+                    assertTrue(authorizing.await(5, TimeUnit.SECONDS));
+                    assertEquals(
+                            ExecutionState.CANCELLED,
+                            worker.localExecutor().cancel(request, null).state());
+                } finally {
+                    allow.countDown();
+                }
+                assertTrue(released.await(5, TimeUnit.SECONDS));
+                verify(provider, never()).startExecution(any());
+                verify(provider, never()).query(any(), any());
+                verify(provider, never()).cancel(any(), any());
+            }
         }
     }
 

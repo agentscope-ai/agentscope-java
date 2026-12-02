@@ -213,8 +213,10 @@ class DurableHttpRecoveryTest {
                             "hands",
                             brain,
                             backend,
-                            batch ->
-                                    batch.requests()
+                            publication ->
+                                    publication
+                                            .batch()
+                                            .requests()
                                             .forEach(
                                                     call ->
                                                             ledger.receive(
@@ -222,7 +224,7 @@ class DurableHttpRecoveryTest {
                                                                             Kind.EXECUTE, call))),
                             ledger::receive,
                             POLL,
-                            Duration.ofSeconds(5),
+                            POLL,
                             LiveEvents.none());
             var transport = Executors.newSingleThreadScheduledExecutor();
             try (var worker =

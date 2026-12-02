@@ -21,7 +21,9 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -57,6 +59,7 @@ import io.agentscope.durable.ExecutionMessages.Command;
 import io.agentscope.durable.ExecutionMessages.ExecuteBatch;
 import io.agentscope.durable.ExecutionMessages.Kind;
 import io.agentscope.durable.Executor;
+import io.agentscope.durable.LiveEvents;
 import io.agentscope.durable.TransactionalSessionBackend;
 import io.agentscope.durable.Wakeups;
 import io.agentscope.durable.agentscope.AgentScopeAdapter;
@@ -90,11 +93,15 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import org.apache.rocketmq.client.apis.ClientConfiguration;
 import org.apache.rocketmq.client.apis.ClientServiceProvider;
 import org.apache.rocketmq.client.apis.consumer.ConsumeResult;
+import org.apache.rocketmq.client.apis.consumer.LitePushConsumer;
+import org.apache.rocketmq.client.apis.consumer.LitePushConsumerBuilder;
 import org.apache.rocketmq.client.apis.message.Message;
 import org.apache.rocketmq.client.apis.message.MessageView;
 import org.apache.rocketmq.client.apis.producer.Producer;
+import org.apache.rocketmq.client.apis.producer.ProducerBuilder;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -212,6 +219,76 @@ class RocketMqExecutionTest {
     }
 
     @Test
+    void appliesDefaultCapacitiesToTheResultAndCommandConsumers() throws Exception {
+        var factory = mock(ClientServiceProvider.class);
+        var results = mock(LitePushConsumerBuilder.class, RETURNS_SELF);
+        var commands = mock(LitePushConsumerBuilder.class, RETURNS_SELF);
+        var controls = mock(LitePushConsumerBuilder.class, RETURNS_SELF);
+        when(factory.newLitePushConsumerBuilder()).thenReturn(results, commands, controls);
+        for (var consumer : List.of(results, commands, controls)) {
+            when(consumer.build()).thenReturn(mock(LitePushConsumer.class));
+        }
+        var producers = mock(ProducerBuilder.class, RETURNS_SELF);
+        when(factory.newProducerBuilder()).thenReturn(producers);
+        when(producers.build()).thenReturn(mock(Producer.class));
+        var config = ClientConfiguration.newBuilder().setEndpoints("localhost:8081").build();
+        try (var sdk = mockStatic(ClientServiceProvider.class);
+                var records = open(directory.resolve("capacity.db"))) {
+            sdk.when(ClientServiceProvider::loadService).thenReturn(factory);
+            try (var remote = RocketMqRemoteExecutor.builder().clientConfiguration(config).build();
+                    var worker =
+                            RocketMqWorker.builder()
+                                    .executor("hands", mock(Executor.class))
+                                    .recordStore(records)
+                                    .clientConfiguration(config)
+                                    .authorize(command -> {})
+                                    .build()) {
+                remote.bind("hands", new TransactionalSessionBackend(records), LiveEvents.local());
+                remote.open();
+                worker.start();
+                verify(results).setConsumptionThreadCount(32);
+                verify(results).setMaxCacheMessageCount(128);
+                verify(results).setMaxCacheMessageSizeInBytes(32 * RocketMqLoop.MAX_BYTES);
+                verify(commands).setConsumptionThreadCount(32);
+                verify(commands).setMaxCacheMessageCount(256);
+                verify(commands).setMaxCacheMessageSizeInBytes(16 * RocketMqLoop.MAX_BYTES);
+            }
+        }
+    }
+
+    @Test
+    void configuresResultDeliveryCreditsIndependentlyOfTheByteBudget() throws Exception {
+        var factory = mock(ClientServiceProvider.class);
+        var consumer = mock(LitePushConsumerBuilder.class, RETURNS_SELF);
+        when(factory.newLitePushConsumerBuilder()).thenReturn(consumer);
+        when(consumer.build()).thenReturn(mock(LitePushConsumer.class));
+        var producer = mock(ProducerBuilder.class, RETURNS_SELF);
+        when(factory.newProducerBuilder()).thenReturn(producer);
+        when(producer.build()).thenReturn(mock(Producer.class));
+        var config = ClientConfiguration.newBuilder().setEndpoints("localhost:8081").build();
+        try (var sdk = mockStatic(ClientServiceProvider.class)) {
+            sdk.when(ClientServiceProvider::loadService).thenReturn(factory);
+            var builder = RocketMqRemoteExecutor.builder().clientConfiguration(config);
+            assertThrows(IllegalArgumentException.class, () -> builder.consumptionThreads(0));
+            assertThrows(IllegalArgumentException.class, () -> builder.receiveCacheBytes(1024));
+            try (var remote =
+                    builder.receiveBatchSize(12)
+                            .receiveCacheBytes(16 * RocketMqLoop.MAX_BYTES)
+                            .consumptionThreads(3)
+                            .build()) {
+                remote.bind(
+                        "hands",
+                        new TransactionalSessionBackend(open(directory.resolve("credits.db"))),
+                        LiveEvents.local());
+                remote.open();
+                verify(consumer).setConsumptionThreadCount(3);
+                verify(consumer).setMaxCacheMessageCount(12);
+                verify(consumer).setMaxCacheMessageSizeInBytes(16 * RocketMqLoop.MAX_BYTES);
+            }
+        }
+    }
+
+    @Test
     void derivesTransportTopologyFromNamespaceAndExecutorRoute() {
         var topology = RocketMqTopology.route("production", "hands");
 
@@ -236,6 +313,8 @@ class RocketMqExecutionTest {
         final AtomicInteger lostCommandResponse = new AtomicInteger();
         final AtomicInteger failedEventPublish = new AtomicInteger();
         final AtomicInteger failedEventAck = new AtomicInteger();
+        final AtomicBoolean delayFirstTerminal = new AtomicBoolean();
+        final AtomicInteger delayedTerminalBatches = new AtomicInteger();
         final AtomicInteger commandAcks = new AtomicInteger();
         final AtomicInteger eventAcks = new AtomicInteger();
         final List<ExecuteBatch> dispatches = new CopyOnWriteArrayList<>();
@@ -262,6 +341,27 @@ class RocketMqExecutionTest {
                                         && failedEventPublish.getAndUpdate(n -> Math.max(0, n - 1))
                                                 > 0)
                                     throw new IllegalStateException("Event publication failed");
+                                boolean delayed = false;
+                                if (!command && delayFirstTerminal.get()) {
+                                    var payload =
+                                            DurableJson.parse(
+                                                    StandardCharsets.UTF_8
+                                                            .decode(
+                                                                    message.getBody()
+                                                                            .asReadOnlyBuffer())
+                                                            .toString());
+                                    for (var event : payload.path("events")) {
+                                        if ("SUCCEEDED"
+                                                        .equals(
+                                                                event.path("result")
+                                                                        .path("state")
+                                                                        .asText())
+                                                && delayFirstTerminal.compareAndSet(true, false)) {
+                                            delayed = true;
+                                            break;
+                                        }
+                                    }
+                                }
                                 var view = mock(MessageView.class);
                                 when(view.getTopic()).thenReturn(message.getTopic());
                                 when(view.getLiteTopic()).thenReturn(message.getLiteTopic());
@@ -269,10 +369,18 @@ class RocketMqExecutionTest {
                                 when(view.getBody())
                                         .thenAnswer(
                                                 ignored -> message.getBody().asReadOnlyBuffer());
-                                (message.getTopic().equals(TOPOLOGY.controls())
-                                                ? controls
-                                                : command ? commands : events)
-                                        .add(view);
+                                if (delayed) {
+                                    delayedTerminalBatches.incrementAndGet();
+                                    redelivery.schedule(
+                                            () -> events.add(view),
+                                            ACK_TIMEOUT_MILLIS * 2,
+                                            TimeUnit.MILLISECONDS);
+                                } else {
+                                    (message.getTopic().equals(TOPOLOGY.controls())
+                                                    ? controls
+                                                    : command ? commands : events)
+                                            .add(view);
+                                }
                                 if (command
                                         && lostCommandResponse.getAndUpdate(n -> Math.max(0, n - 1))
                                                 > 0)
@@ -478,6 +586,7 @@ class RocketMqExecutionTest {
             broker.lostCommandResponse.set(1);
             broker.failedEventPublish.set(1);
             broker.failedEventAck.set(1);
+            broker.delayFirstTerminal.set(true);
             try (var worker =
                             RocketMqWorker.builder()
                                     .executor("hands", provider)
@@ -513,7 +622,6 @@ class RocketMqExecutionTest {
                             RocketMqRemoteExecutor.builder()
                                     .clients(FACTORY, broker.producer, events)
                                     .pollInterval(POLL)
-                                    .retryInterval(Duration.ofMillis(40))
                                     .onError(errors::add)
                                     .build();
                     var runtime =
@@ -547,6 +655,7 @@ class RocketMqExecutionTest {
                                 .asText());
                 assertEquals(2, starts.get());
                 assertEquals(2, queries.get());
+                assertEquals(1, broker.delayedTerminalBatches.get());
                 assertEquals(2, modelCalls.get());
                 assertEquals(
                         List.of("call", "revoked", "call-2"),
@@ -680,6 +789,59 @@ class RocketMqExecutionTest {
                 await(() -> broker.commandAcks.get() == 2);
                 verify(provider).startExecution(first);
                 verify(provider).startExecution(second);
+            }
+        }
+    }
+
+    @Test
+    void blockedPublicationLeavesCapacityForAnotherExecution() throws Exception {
+        var producer = mock(Producer.class);
+        var blockedStarted = new CountDownLatch(1);
+        var releaseBlocked = new CountDownLatch(1);
+        var liveSent = new CountDownLatch(1);
+        var live =
+                new ExecutionRequest(
+                        "first-publication", request.thread(), request.turnId(), request.call());
+        when(producer.send(any()))
+                .thenAnswer(
+                        call -> {
+                            Message message = call.getArgument(0);
+                            var payload =
+                                    DurableJson.parse(
+                                            StandardCharsets.UTF_8
+                                                    .decode(message.getBody().asReadOnlyBuffer())
+                                                    .toString());
+                            if (live.executionId()
+                                    .equals(payload.path("request").path("executionId").asText())) {
+                                liveSent.countDown();
+                            } else {
+                                blockedStarted.countDown();
+                                assertTrue(
+                                        releaseBlocked.await(
+                                                AWAIT_DEADLINE_SECONDS, TimeUnit.SECONDS));
+                            }
+                            return null;
+                        });
+        RocketMqLoop.Subscription idle = listener -> () -> {};
+        try (var records = open(directory.resolve("publication-slots.db"))) {
+            var ledger = new TransactionalExecutionStore(records, "hands");
+            ledger.receive(ExecutionMessages.command(Kind.CANCEL, request));
+            ledger.receive(ExecutionMessages.command(Kind.CANCEL, live));
+            try (var worker =
+                    RocketMqWorker.builder()
+                            .executor("hands", mock(Executor.class))
+                            .recordStore(records)
+                            .clients(FACTORY, producer, idle, idle)
+                            .authorize(command -> {})
+                            .publicationRepairInterval(POLL)
+                            .build()) {
+                worker.start();
+                try {
+                    assertTrue(blockedStarted.await(AWAIT_DEADLINE_SECONDS, TimeUnit.SECONDS));
+                    assertTrue(liveSent.await(AWAIT_DEADLINE_SECONDS, TimeUnit.SECONDS));
+                } finally {
+                    releaseBlocked.countDown();
+                }
             }
         }
     }

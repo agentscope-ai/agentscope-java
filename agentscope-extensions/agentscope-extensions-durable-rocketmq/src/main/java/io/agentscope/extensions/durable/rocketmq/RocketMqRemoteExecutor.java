@@ -18,20 +18,22 @@ package io.agentscope.extensions.durable.rocketmq;
 import io.agentscope.durable.BatchDispatchExecutor;
 import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
-import io.agentscope.durable.DurableProtocol;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionResult;
 import io.agentscope.durable.DurableTypes.Lease;
 import io.agentscope.durable.DurableTypes.OutputPage;
-import io.agentscope.durable.ExecutionMessages.Event;
+import io.agentscope.durable.ExecutionMessages.Command;
 import io.agentscope.durable.LiveEvents;
 import io.agentscope.durable.ManagedExecutor;
 import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.worker.QueuedExecutor;
+import io.agentscope.durable.worker.QueuedExecutor.Publication;
 import io.agentscope.extensions.durable.rocketmq.RocketMqLoop.Subscription;
 import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.Semaphore;
 import java.util.function.Consumer;
 import org.apache.rocketmq.client.apis.ClientConfiguration;
 import org.apache.rocketmq.client.apis.ClientServiceProvider;
@@ -39,7 +41,11 @@ import org.apache.rocketmq.client.apis.producer.Producer;
 
 /** Brain-side remote execution over RocketMQ, bound and managed by DurableRuntime. */
 public final class RocketMqRemoteExecutor implements ManagedExecutor, BatchDispatchExecutor {
+    private static final int PUBLICATION_LIMIT = 2048;
     private final Builder configuration;
+    private final Semaphore publicationSlots = new Semaphore(PUBLICATION_LIMIT);
+    private final Semaphore cancellationSlots = new Semaphore(PUBLICATION_LIMIT);
+    private final ConcurrentLinkedQueue<Runnable> completions = new ConcurrentLinkedQueue<>();
     private RocketMqLoop loop;
     private QueuedExecutor executor;
     private Producer producer;
@@ -92,7 +98,12 @@ public final class RocketMqRemoteExecutor implements ManagedExecutor, BatchDispa
                                 configuration.clientConfiguration,
                                 topology.updates(),
                                 topology.brainConsumerGroup(),
-                                configuration.receiveBatchSize);
+                                configuration.receiveBatchSize,
+                                configuration.receiveCacheBytes,
+                                Math.min(
+                                        configuration.receiveBatchSize,
+                                        configuration.consumptionThreads),
+                                null);
         loop =
                 new RocketMqLoop(
                         provider,
@@ -107,22 +118,115 @@ public final class RocketMqRemoteExecutor implements ManagedExecutor, BatchDispa
                         route,
                         storage.records(),
                         backend,
-                        batch ->
-                                loop.sendAsync(
-                                        topology.commands(),
-                                        RocketMqLiteRouting.session(
-                                                batch.requests().get(0).session()),
-                                        batch.batchId(),
-                                        batch),
-                        command ->
-                                loop.sendAsync(
-                                        topology.controls(),
-                                        RocketMqLiteRouting.session(command.request().session()),
-                                        command.commandId(),
-                                        command),
+                        publication -> sendBatch(topology.commands(), publication),
+                        command -> sendControl(topology.controls(), command),
                         configuration.retry,
-                        configuration.responseTimeout,
+                        publicationLease(),
                         liveEvents);
+    }
+
+    private Duration publicationLease() {
+        // Keep the reservation through the SDK's normal request retries and receipt handoff.
+        var timeout =
+                configuration.clientConfiguration == null
+                        ? Duration.ofSeconds(3)
+                        : configuration.clientConfiguration.getRequestTimeout();
+        return timeout.multipliedBy(4).plus(configuration.retry);
+    }
+
+    private void sendBatch(String topic, Publication publication) {
+        if (!publicationSlots.tryAcquire()) {
+            executor.publicationFailed(publication);
+            return;
+        }
+        var batch = publication.batch();
+        var timing = ExecutionTransferEvent.start("command-send");
+        if (timing != null) {
+            timing.request(batch.requests().get(0));
+            timing.batchId = batch.batchId();
+            timing.kind = "EXECUTE";
+        }
+        try {
+            loop.sendAsync(
+                            topic,
+                            RocketMqLiteRouting.session(batch.requests().get(0).session()),
+                            batch.batchId(),
+                            batch)
+                    .whenComplete(
+                            (receipt, error) -> {
+                                if (timing != null) {
+                                    if (error == null) {
+                                        timing.outcome = "confirmed";
+                                        if (receipt != null)
+                                            timing.messageId =
+                                                    String.valueOf(receipt.getMessageId());
+                                    }
+                                    timing.commit();
+                                }
+                                completePublication(
+                                        () -> {
+                                            if (error == null) executor.acknowledge(batch);
+                                            else executor.publicationFailed(publication);
+                                            publicationSlots.release();
+                                        });
+                            });
+        } catch (RuntimeException error) {
+            publicationSlots.release();
+            if (timing != null) timing.commit();
+            throw error;
+        }
+    }
+
+    private void completePublication(Runnable completion) {
+        completions.add(completion);
+        loop.wake("execution-publication-completions", this::applyCompletions);
+    }
+
+    private void applyCompletions() {
+        for (int applied = 0; applied < 100; applied++) {
+            var completion = completions.peek();
+            if (completion == null) return;
+            completion.run();
+            completions.remove();
+        }
+    }
+
+    private void sendControl(String topic, Command command) {
+        if (!cancellationSlots.tryAcquire()) return;
+        var timing = ExecutionTransferEvent.start("control-send");
+        if (timing != null) timing.control(command);
+        try {
+            loop.sendAsync(
+                            topic,
+                            RocketMqLiteRouting.session(command.request().session()),
+                            command.commandId(),
+                            command)
+                    .whenComplete(
+                            (receipt, error) -> {
+                                if (timing != null) {
+                                    if (error == null) {
+                                        timing.outcome = "confirmed";
+                                        if (receipt != null)
+                                            timing.messageId = receipt.getMessageId().toString();
+                                    }
+                                    timing.commit();
+                                }
+                                if (error == null) {
+                                    completePublication(
+                                            () -> {
+                                                executor.acknowledgeCancellation(command);
+                                                cancellationSlots.release();
+                                            });
+                                } else {
+                                    cancellationSlots.release();
+                                    loop.report(error);
+                                }
+                            });
+        } catch (RuntimeException error) {
+            cancellationSlots.release();
+            if (timing != null) timing.commit();
+            throw error;
+        }
     }
 
     @Override
@@ -130,15 +234,44 @@ public final class RocketMqRemoteExecutor implements ManagedExecutor, BatchDispa
         bound();
         loop.start(
                 (value, message) -> {
-                    DurableProtocol.validate("executionEvent", value);
-                    var event = DurableJson.convert(value, Event.class);
+                    if (!value.isObject()
+                            || value.size() != 2
+                            || !value.has("request")
+                            || !value.has("events"))
+                        throw new IllegalArgumentException("Invalid execution update batch");
+                    var batch = DurableJson.convert(value, ExecutionUpdates.class);
                     RocketMqLiteRouting.require(
-                            message,
-                            RocketMqLiteRouting.execution(event.request()),
-                            event.eventId());
-                    executor.receive(event);
+                            message, RocketMqLiteRouting.execution(batch.request()), batch.key());
+                    var timings =
+                            batch.events().stream()
+                                    .map(
+                                            event -> {
+                                                var timing =
+                                                        ExecutionTransferEvent.start("receive");
+                                                if (timing != null) {
+                                                    timing.update(event);
+                                                    timing.delivery(message);
+                                                }
+                                                return timing;
+                                            })
+                                    .toList();
+                    boolean processed = false;
+                    try {
+                        boolean drainDue = executor.receive(batch.events());
+                        processed = true;
+                        if (drainDue) wake(batch.request());
+                    } finally {
+                        for (var timing : timings) {
+                            if (timing == null) continue;
+                            if (processed) timing.outcome = "processed";
+                            timing.commit();
+                        }
+                    }
                 },
-                () -> executor.tick(loop::report),
+                () -> {
+                    applyCompletions();
+                    executor.tick(loop::report);
+                },
                 configuration.interval);
     }
 
@@ -160,8 +293,20 @@ public final class RocketMqRemoteExecutor implements ManagedExecutor, BatchDispa
     @Override
     public void dispatchBatch(Lease lease, List<ExecutionRequest> requests) {
         bound().ensureOpen();
-        var batch = executor.stageBatch(lease, requests);
-        if (batch != null) loop.wake(batch.batchId(), () -> executor.publish(batch));
+        var publication = executor.stageBatch(lease, requests);
+        if (publication == null) return;
+        var batch = publication.batch();
+        var timing = ExecutionTransferEvent.start("command-staged");
+        if (timing != null) {
+            timing.request(batch.requests().get(0));
+            timing.batchId = batch.batchId();
+            timing.kind = "EXECUTE";
+        }
+        boolean queued = loop.wake(batch.batchId(), () -> executor.publish(publication));
+        if (timing != null) {
+            timing.outcome = queued ? "queued" : "awaiting-recovery";
+            timing.commit();
+        }
     }
 
     @Override
@@ -224,10 +369,11 @@ public final class RocketMqRemoteExecutor implements ManagedExecutor, BatchDispa
         private ClientConfiguration clientConfiguration;
         private Producer producer;
         private Subscription consumer;
-        private int receiveBatchSize = 16;
+        private int receiveBatchSize = 128;
+        private int receiveCacheBytes = 32 * RocketMqLoop.MAX_BYTES;
+        private int consumptionThreads = 32;
         private Duration interval = Duration.ofSeconds(2);
-        private Duration retry = Duration.ofSeconds(5);
-        private Duration responseTimeout = Duration.ofSeconds(30);
+        private Duration retry = Duration.ofSeconds(2);
         private Consumer<Throwable> errors =
                 error ->
                         System.getLogger(RocketMqRemoteExecutor.class.getName())
@@ -262,6 +408,22 @@ public final class RocketMqRemoteExecutor implements ManagedExecutor, BatchDispa
             return this;
         }
 
+        /** Byte budget for cached result envelopes, independent of the message count. */
+        public Builder receiveCacheBytes(int value) {
+            if (value < RocketMqLoop.MAX_BYTES)
+                throw new IllegalArgumentException("Result cache must fit a maximum-size frame");
+            receiveCacheBytes = value;
+            return this;
+        }
+
+        /** Concurrent callbacks persisting result envelopes across independent executions. */
+        public Builder consumptionThreads(int value) {
+            if (value < 1)
+                throw new IllegalArgumentException("Consumption threads must be positive");
+            consumptionThreads = value;
+            return this;
+        }
+
         public Builder pollInterval(Duration value) {
             interval = positive(value);
             return this;
@@ -269,14 +431,6 @@ public final class RocketMqRemoteExecutor implements ManagedExecutor, BatchDispa
 
         public Builder retryInterval(Duration value) {
             retry = positive(value);
-            return this;
-        }
-
-        /** Time without a new execution event before requesting a status or event replay. */
-        public Builder responseTimeout(Duration value) {
-            responseTimeout = Objects.requireNonNull(value);
-            if (value.toMillis() < 1)
-                throw new IllegalArgumentException("Positive response timeout required");
             return this;
         }
 

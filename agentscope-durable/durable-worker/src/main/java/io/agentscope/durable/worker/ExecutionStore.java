@@ -90,6 +90,9 @@ public interface ExecutionStore {
     /** Returns whether terminal result and sealed output released ownership in this write. */
     boolean update(Work work, ExecutionResult result);
 
+    /** Commit a provider's status and an output page under the same lease. */
+    boolean update(Work work, ExecutionResult result, OutputPage page);
+
     /**
      * Host-only resolution of UNKNOWN under a claimed lease. The host must authorize the operator
      * and independently verify the terminal fact. This does not cancel or repeat a provider effect.

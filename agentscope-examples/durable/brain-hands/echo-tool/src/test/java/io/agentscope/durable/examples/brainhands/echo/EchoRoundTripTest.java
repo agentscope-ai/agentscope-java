@@ -168,8 +168,10 @@ class EchoRoundTripTest {
                             "hands",
                             backend.localStorage().orElseThrow().records(),
                             backend,
-                            batch ->
-                                    batch.requests()
+                            publication ->
+                                    publication
+                                            .batch()
+                                            .requests()
                                             .forEach(
                                                     request ->
                                                             pending.add(
@@ -178,7 +180,7 @@ class EchoRoundTripTest {
                                                                             request))),
                             pending::add,
                             Duration.ofMillis(10),
-                            Duration.ofSeconds(30),
+                            Duration.ofMillis(10),
                             LiveEvents.none());
             runtime = EchoBrainExample.runtime(backend, queue);
         }

@@ -265,7 +265,7 @@ public interface SessionBackend extends AutoCloseable {
         throw new UnsupportedOperationException("This backend does not host execution");
     }
 
-    /** Indexed publication backlog. A send receipt does not consume a dispatch. */
+    /** Indexed backlog of dispatches whose publication is not yet confirmed. */
     default List<TurnDispatch> pendingDispatches(int limit) {
         throw new UnsupportedOperationException("Turn dispatch is not supported");
     }
@@ -294,8 +294,13 @@ public interface SessionBackend extends AutoCloseable {
         return new ControlUpdate(receipt, null, dispatchSchedule(thread).orElse(null));
     }
 
-    /** Atomically reserves a publication attempt and schedules retry even after a successful send. */
+    /** Atomically reserves a publication attempt and schedules retry if confirmation is lost. */
     default boolean reserveDispatch(TurnDispatch dispatch, Duration retry) {
+        throw new UnsupportedOperationException("Turn dispatch is not supported");
+    }
+
+    /** Removes a broker-confirmed publication from the backlog without invalidating delivery. */
+    default void confirmDispatch(TurnDispatch dispatch) {
         throw new UnsupportedOperationException("Turn dispatch is not supported");
     }
 
