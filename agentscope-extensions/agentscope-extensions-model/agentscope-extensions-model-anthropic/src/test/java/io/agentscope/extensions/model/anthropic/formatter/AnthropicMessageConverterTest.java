@@ -20,6 +20,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.anthropic.core.JsonNull;
+import com.anthropic.core.ObjectMappers;
 import com.anthropic.models.messages.ContentBlockParam;
 import com.anthropic.models.messages.MessageParam;
 import com.anthropic.models.messages.ToolResultBlockParam;
@@ -37,6 +39,7 @@ import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
@@ -79,11 +82,30 @@ class AnthropicMessageConverterTest extends AnthropicFormatterTestBase {
         assertEquals(1, result.size());
         MessageParam param = result.get(0);
         assertEquals(MessageParam.Role.USER, param.role());
-        assertTrue(param.content().isBlockParams());
-        List<ContentBlockParam> blocks = param.content().asBlockParams();
+        assertTrue(param.content().isContentBlockParams());
+        List<ContentBlockParam> blocks = param.content().asContentBlockParams();
         assertEquals(1, blocks.size());
         assertTrue(blocks.get(0).isText());
         assertEquals("Hello", blocks.get(0).asText().text());
+    }
+
+    @Test
+    void toolInputOmitsNullMapEntriesWithoutRemovingExplicitJsonNulls() {
+        var arguments = new HashMap<String, Object>();
+        arguments.put("omitted", null);
+        arguments.put("explicit", JsonNull.of());
+        var toolUse =
+                ToolUseBlock.builder()
+                        .id("toolu_null")
+                        .name("search")
+                        .input(Map.of("nested", List.of(arguments)))
+                        .build();
+        var message = Msg.builder().role(MsgRole.ASSISTANT).content(List.of(toolUse)).build();
+
+        var payload = ObjectMappers.jsonMapper().valueToTree(converter.convert(List.of(message)));
+
+        assertTrue(payload.at("/0/content/0/input/nested/0/omitted").isMissingNode());
+        assertTrue(payload.at("/0/content/0/input/nested/0/explicit").isNull());
     }
 
     @Test
@@ -107,7 +129,7 @@ class AnthropicMessageConverterTest extends AnthropicFormatterTestBase {
         List<MessageParam> result = converter.convert(List.of(msg));
 
         assertEquals(1, result.size());
-        List<ContentBlockParam> blocks = result.get(0).content().asBlockParams();
+        List<ContentBlockParam> blocks = result.get(0).content().asContentBlockParams();
         assertEquals(1, blocks.size());
         assertTrue(blocks.get(0).isDocument());
         assertEquals("file-abc", blocks.get(0).asDocument().source().asFile().fileId());
@@ -174,7 +196,7 @@ class AnthropicMessageConverterTest extends AnthropicFormatterTestBase {
                         .build();
 
         ContentBlockParam converted =
-                converter.convert(List.of(msg)).get(0).content().asBlockParams().get(0);
+                converter.convert(List.of(msg)).get(0).content().asContentBlockParams().get(0);
 
         assertTrue(converted.asText().citations().isEmpty());
     }
@@ -235,7 +257,7 @@ class AnthropicMessageConverterTest extends AnthropicFormatterTestBase {
         List<MessageParam> result = converter.convert(List.of(msg));
 
         assertEquals(1, result.size());
-        List<ContentBlockParam> blocks = result.get(0).content().asBlockParams();
+        List<ContentBlockParam> blocks = result.get(0).content().asContentBlockParams();
         assertEquals(2, blocks.size());
         assertEquals("First", blocks.get(0).asText().text());
         assertEquals("Second", blocks.get(1).asText().text());
@@ -259,7 +281,7 @@ class AnthropicMessageConverterTest extends AnthropicFormatterTestBase {
         List<MessageParam> result = converter.convert(List.of(msg));
 
         assertEquals(1, result.size());
-        List<ContentBlockParam> blocks = result.get(0).content().asBlockParams();
+        List<ContentBlockParam> blocks = result.get(0).content().asContentBlockParams();
         assertEquals(1, blocks.size());
         assertTrue(blocks.get(0).isImage());
     }
@@ -280,7 +302,7 @@ class AnthropicMessageConverterTest extends AnthropicFormatterTestBase {
         List<MessageParam> result = converter.convert(List.of(msg));
 
         assertEquals(1, result.size());
-        List<ContentBlockParam> blocks = result.get(0).content().asBlockParams();
+        List<ContentBlockParam> blocks = result.get(0).content().asContentBlockParams();
         assertEquals(1, blocks.size());
         assertTrue(blocks.get(0).isText());
         assertEquals("Let me think...", blocks.get(0).asText().text());
@@ -305,7 +327,7 @@ class AnthropicMessageConverterTest extends AnthropicFormatterTestBase {
         List<MessageParam> result = converter.convert(List.of(msg));
 
         assertEquals(1, result.size());
-        List<ContentBlockParam> blocks = result.get(0).content().asBlockParams();
+        List<ContentBlockParam> blocks = result.get(0).content().asContentBlockParams();
         assertEquals(1, blocks.size());
         assertTrue(blocks.get(0).isToolUse());
 
@@ -344,7 +366,7 @@ class AnthropicMessageConverterTest extends AnthropicFormatterTestBase {
                         .convert(List.of(msg))
                         .get(0)
                         .content()
-                        .asBlockParams()
+                        .asContentBlockParams()
                         .get(0)
                         .asToolResult();
         boolean failed =
@@ -385,7 +407,7 @@ class AnthropicMessageConverterTest extends AnthropicFormatterTestBase {
         MessageParam param = result.get(0);
         assertEquals(MessageParam.Role.USER, param.role());
 
-        List<ContentBlockParam> blocks = param.content().asBlockParams();
+        List<ContentBlockParam> blocks = param.content().asContentBlockParams();
         assertEquals(1, blocks.size());
         assertTrue(blocks.get(0).isToolResult());
 
@@ -417,7 +439,7 @@ class AnthropicMessageConverterTest extends AnthropicFormatterTestBase {
         MessageParam param = result.get(0);
         assertEquals(MessageParam.Role.USER, param.role());
 
-        List<ContentBlockParam> blocks = param.content().asBlockParams();
+        List<ContentBlockParam> blocks = param.content().asContentBlockParams();
         assertTrue(blocks.get(0).isToolResult());
         ToolResultBlockParam toolResult = blocks.get(0).asToolResult();
         assertTrue(toolResult.content().isPresent());
@@ -446,7 +468,7 @@ class AnthropicMessageConverterTest extends AnthropicFormatterTestBase {
         List<MessageParam> result = converter.convert(List.of(msg));
 
         assertEquals(1, result.size());
-        List<ContentBlockParam> blocks = result.get(0).content().asBlockParams();
+        List<ContentBlockParam> blocks = result.get(0).content().asContentBlockParams();
         assertTrue(blocks.get(0).isToolResult());
     }
 
@@ -477,7 +499,7 @@ class AnthropicMessageConverterTest extends AnthropicFormatterTestBase {
         List<MessageParam> result = converter.convert(List.of(msg));
 
         ToolResultBlockParam toolResult =
-                result.get(0).content().asBlockParams().get(0).asToolResult();
+                result.get(0).content().asContentBlockParams().get(0).asToolResult();
         var toolContent = toolResult.content().orElseThrow().asBlocks();
         assertEquals(1, toolContent.size());
         assertTrue(toolContent.get(0).isDocument());
@@ -590,14 +612,14 @@ class AnthropicMessageConverterTest extends AnthropicFormatterTestBase {
             assertEquals(6, result.size());
             assertEquals(MessageParam.Role.USER, result.get(0).role());
             assertEquals(MessageParam.Role.ASSISTANT, result.get(1).role());
-            List<ContentBlockParam> calls = result.get(1).content().asBlockParams();
+            List<ContentBlockParam> calls = result.get(1).content().asContentBlockParams();
             assertEquals(3, calls.size());
             assertEquals(
                     "I will check both cities at the same time.", calls.get(0).asText().text());
             assertEquals("call_1", calls.get(1).asToolUse().id());
             assertEquals("call_2", calls.get(2).asToolUse().id());
             assertEquals(MessageParam.Role.USER, result.get(2).role());
-            List<ContentBlockParam> blocks = result.get(2).content().asBlockParams();
+            List<ContentBlockParam> blocks = result.get(2).content().asContentBlockParams();
             assertEquals(
                     (results.get(0) == mixedResults || results.get(0) == mixedFirstResult) ? 3 : 2,
                     blocks.size());
@@ -627,9 +649,9 @@ class AnthropicMessageConverterTest extends AnthropicFormatterTestBase {
                 assertEquals("Both cities checked.", blocks.get(2).asText().text());
             }
             assertEquals(MessageParam.Role.USER, result.get(3).role());
-            assertEquals(1, result.get(3).content().asBlockParams().size());
+            assertEquals(1, result.get(3).content().asContentBlockParams().size());
             assertEquals(MessageParam.Role.ASSISTANT, result.get(4).role());
-            assertEquals(2, result.get(5).content().asBlockParams().size());
+            assertEquals(2, result.get(5).content().asContentBlockParams().size());
         }
     }
 
@@ -662,12 +684,12 @@ class AnthropicMessageConverterTest extends AnthropicFormatterTestBase {
 
         assertEquals(3, result.size());
         assertEquals(MessageParam.Role.ASSISTANT, result.get(0).role());
-        List<ContentBlockParam> assistantBlocks = result.get(0).content().asBlockParams();
+        List<ContentBlockParam> assistantBlocks = result.get(0).content().asContentBlockParams();
         assertEquals(2, assistantBlocks.size());
         assertEquals("Checking sales.", assistantBlocks.get(0).asText().text());
         assertEquals("call_sales", assistantBlocks.get(1).asToolUse().id());
         assertEquals(MessageParam.Role.USER, result.get(1).role());
-        List<ContentBlockParam> resultBlocks = result.get(1).content().asBlockParams();
+        List<ContentBlockParam> resultBlocks = result.get(1).content().asContentBlockParams();
         assertEquals(1, resultBlocks.size());
         assertEquals("call_sales", resultBlocks.get(0).asToolResult().toolUseId());
         assertEquals(
@@ -683,7 +705,8 @@ class AnthropicMessageConverterTest extends AnthropicFormatterTestBase {
                         .text());
         assertEquals(MessageParam.Role.ASSISTANT, result.get(2).role());
         assertEquals(
-                "Sales are 100.", result.get(2).content().asBlockParams().get(0).asText().text());
+                "Sales are 100.",
+                result.get(2).content().asContentBlockParams().get(0).asText().text());
     }
 
     @Test
@@ -704,7 +727,7 @@ class AnthropicMessageConverterTest extends AnthropicFormatterTestBase {
         List<MessageParam> result = converter.convert(List.of(msg));
 
         assertEquals(1, result.size());
-        assertTrue(result.get(0).content().asBlockParams().get(0).isToolResult());
+        assertTrue(result.get(0).content().asContentBlockParams().get(0).isToolResult());
     }
 
     @Test
@@ -729,7 +752,7 @@ class AnthropicMessageConverterTest extends AnthropicFormatterTestBase {
         List<MessageParam> result = converter.convert(List.of(msg));
 
         assertEquals(1, result.size());
-        List<ContentBlockParam> blocks = result.get(0).content().asBlockParams();
+        List<ContentBlockParam> blocks = result.get(0).content().asContentBlockParams();
         assertEquals(3, blocks.size());
         assertTrue(blocks.get(0).isText());
         assertTrue(blocks.get(1).isImage());
@@ -756,7 +779,7 @@ class AnthropicMessageConverterTest extends AnthropicFormatterTestBase {
 
         assertEquals(1, result.size());
         assertEquals(MessageParam.Role.USER, result.get(0).role());
-        List<ContentBlockParam> blocks = result.get(0).content().asBlockParams();
+        List<ContentBlockParam> blocks = result.get(0).content().asContentBlockParams();
         assertEquals(2, blocks.size());
         assertEquals("call_123", blocks.get(0).asToolResult().toolUseId());
         assertEquals("Note:", blocks.get(1).asText().text());
@@ -865,7 +888,7 @@ class AnthropicMessageConverterTest extends AnthropicFormatterTestBase {
         List<MessageParam> result = converter.convert(List.of(msg));
 
         // Empty content should return empty result or be filtered
-        assertTrue(result.isEmpty() || result.get(0).content().asBlockParams().isEmpty());
+        assertTrue(result.isEmpty() || result.get(0).content().asContentBlockParams().isEmpty());
     }
 
     @Test
@@ -886,7 +909,7 @@ class AnthropicMessageConverterTest extends AnthropicFormatterTestBase {
         List<MessageParam> result = converter.convert(List.of(msg));
 
         assertEquals(1, result.size());
-        List<ContentBlockParam> blocks = result.get(0).content().asBlockParams();
+        List<ContentBlockParam> blocks = result.get(0).content().asContentBlockParams();
         assertTrue(blocks.get(0).isToolUse());
         assertEquals("call_123", blocks.get(0).asToolUse().id());
         assertEquals("search", blocks.get(0).asToolUse().name());
@@ -960,7 +983,7 @@ class AnthropicMessageConverterTest extends AnthropicFormatterTestBase {
         MessageParam param = result.get(0);
         assertEquals(MessageParam.Role.ASSISTANT, param.role());
 
-        List<ContentBlockParam> blocks = param.content().asBlockParams();
+        List<ContentBlockParam> blocks = param.content().asContentBlockParams();
         assertEquals(3, blocks.size());
 
         // server_tool_use echoed with original id and input
@@ -1013,7 +1036,7 @@ class AnthropicMessageConverterTest extends AnthropicFormatterTestBase {
         List<MessageParam> result = converter.convert(List.of(assistantMsg));
 
         assertEquals(1, result.size());
-        List<ContentBlockParam> blocks = result.get(0).content().asBlockParams();
+        List<ContentBlockParam> blocks = result.get(0).content().asContentBlockParams();
         assertTrue(blocks.get(1).isWebSearchToolResult());
         var resultParam = blocks.get(1).asWebSearchToolResult();
         assertTrue(resultParam.content().isRequestError());
@@ -1058,7 +1081,7 @@ class AnthropicMessageConverterTest extends AnthropicFormatterTestBase {
         List<MessageParam> result = converter.convert(List.of(assistantMsg));
 
         assertEquals(1, result.size());
-        List<ContentBlockParam> blocks = result.get(0).content().asBlockParams();
+        List<ContentBlockParam> blocks = result.get(0).content().asContentBlockParams();
         assertEquals(2, blocks.size());
         assertTrue(blocks.get(0).isServerToolUse());
         assertTrue(blocks.get(1).isCodeExecutionToolResult());
@@ -1101,7 +1124,7 @@ class AnthropicMessageConverterTest extends AnthropicFormatterTestBase {
         assertEquals(2, result.size());
 
         // Assistant message keeps server tool blocks inline plus the client tool_use
-        List<ContentBlockParam> assistantBlocks = result.get(0).content().asBlockParams();
+        List<ContentBlockParam> assistantBlocks = result.get(0).content().asContentBlockParams();
         assertEquals(3, assistantBlocks.size());
         assertTrue(assistantBlocks.get(0).isServerToolUse());
         assertTrue(assistantBlocks.get(1).isWebSearchToolResult());
@@ -1110,7 +1133,7 @@ class AnthropicMessageConverterTest extends AnthropicFormatterTestBase {
 
         // Client tool result becomes a separate user message with tool_result
         assertEquals(MessageParam.Role.USER, result.get(1).role());
-        List<ContentBlockParam> userBlocks = result.get(1).content().asBlockParams();
+        List<ContentBlockParam> userBlocks = result.get(1).content().asContentBlockParams();
         assertTrue(userBlocks.get(0).isToolResult());
         assertEquals("call_client", userBlocks.get(0).asToolResult().toolUseId());
     }

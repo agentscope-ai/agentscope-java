@@ -30,6 +30,7 @@ import io.agentscope.harness.agent.filesystem.model.WriteResult;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 /**
  * Abstract filesystem API for agents: list, read, write, edit, grep, glob, upload, download.
@@ -44,6 +45,11 @@ import java.util.Optional;
  * should pass {@link RuntimeContext#empty()}.
  */
 public interface AbstractFilesystem {
+    /** Run a synchronous set of related reads using one view when the backend supports it. */
+    default <T> T readSnapshot(Supplier<T> read) {
+        return read.get();
+    }
+
     /** Optional durable atomic storage capability. No silent fallback to local or unversioned writes. */
     default io.agentscope.core.journal.AtomicJournalStorage journalStorage(RuntimeContext context) {
         throw new UnsupportedOperationException(
