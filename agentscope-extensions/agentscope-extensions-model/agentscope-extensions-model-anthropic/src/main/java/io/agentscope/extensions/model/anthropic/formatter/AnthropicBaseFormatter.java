@@ -15,12 +15,19 @@
  */
 package io.agentscope.extensions.model.anthropic.formatter;
 
+import com.anthropic.models.messages.CacheControlEphemeral;
+import com.anthropic.models.messages.ContentBlockParam;
+import com.anthropic.models.messages.MessageContentParam;
 import com.anthropic.models.messages.MessageCreateParams;
 import com.anthropic.models.messages.MessageParam;
+import com.anthropic.models.messages.TextBlockParam;
 import io.agentscope.core.formatter.AbstractBaseFormatter;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ToolSchema;
+import io.agentscope.extensions.model.anthropic.tool.AnthropicServerTool;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -58,11 +65,9 @@ public abstract class AnthropicBaseFormatter
             MessageCreateParams.Builder paramsBuilder,
             GenerateOptions options,
             GenerateOptions defaultOptions) {
-        // Save effective options for applyTools, including model-level defaults.
-        currentOptions.set(GenerateOptions.mergeOptions(options, defaultOptions));
-
-        // Apply other options
         AnthropicToolsHelper.applyOptions(paramsBuilder, options, defaultOptions);
+        // Save effective options for applyTools only after request option validation succeeds.
+        currentOptions.set(GenerateOptions.mergeOptions(options, defaultOptions));
     }
 
     /**
@@ -74,17 +79,28 @@ public abstract class AnthropicBaseFormatter
      */
     @Override
     public void applyTools(MessageCreateParams.Builder paramsBuilder, List<ToolSchema> tools) {
-        if (tools == null || tools.isEmpty()) {
-            currentOptions.remove();
-            return;
-        }
+        applyTools(paramsBuilder, tools, List.of());
+    }
 
-        // Use saved options to apply tools with tool choice
+    /**
+     * Apply client tools and Anthropic built-in server tools as one tool set.
+     *
+     * @param paramsBuilder Anthropic request parameters
+     * @param tools client tool schemas
+     * @param serverTools Anthropic server tools
+     */
+    public void applyTools(
+            MessageCreateParams.Builder paramsBuilder,
+            List<ToolSchema> tools,
+            List<AnthropicServerTool> serverTools) {
         GenerateOptions options = currentOptions.get();
-        AnthropicToolsHelper.applyTools(paramsBuilder, tools, options);
 
-        // Clean up thread-local storage
-        currentOptions.remove();
+        try {
+            AnthropicToolsHelper.applyTools(paramsBuilder, tools, serverTools, options, cacheTtl);
+        } finally {
+            // Clean up thread-local storage even when tool validation fails.
+            currentOptions.remove();
+        }
     }
 
     /**
@@ -98,9 +114,214 @@ public abstract class AnthropicBaseFormatter
      * @param messages All messages including potential system message
      */
     public void applySystemMessage(MessageCreateParams.Builder paramsBuilder, List<Msg> messages) {
-        String systemMessage = messageConverter.extractSystemMessage(messages);
-        if (systemMessage != null && !systemMessage.isEmpty()) {
+        applySystemMessage(paramsBuilder, messages, false);
+    }
+
+    /**
+     * Extract and apply system message if present, optionally marking it for prompt caching.
+     *
+     * <p>When {@code cacheControlEnabled} is true, the system prompt is sent as text blocks with
+     * <code>cache_control: {"type": "ephemeral"}</code>. If the leading system message declares a
+     * stable cache prefix via {@link MessageMetadataKeys#SYSTEM_CACHE_PREFIX_BLOCKS}, the
+     * breakpoint is placed after the stable prefix block and trailing volatile blocks are emitted
+     * without a cache breakpoint so volatile updates do not invalidate the cached prefix.
+     *
+     * @param paramsBuilder Anthropic request parameters builder
+     * @param messages All messages including potential system message
+     * @param cacheControlEnabled whether prompt caching is enabled
+     */
+    public void applySystemMessage(
+            MessageCreateParams.Builder paramsBuilder,
+            List<Msg> messages,
+            boolean cacheControlEnabled) {
+        if (!cacheControlEnabled) {
+            String systemMessage = messageConverter.extractSystemMessage(messages);
+            if (systemMessage == null || systemMessage.isEmpty()) {
+                return;
+            }
             paramsBuilder.system(systemMessage);
+            return;
         }
+
+        List<TextBlockParam> systemBlocks = buildCachedSystemBlocks(messages);
+        if (!systemBlocks.isEmpty()) {
+            paramsBuilder.systemOfTextBlockParams(systemBlocks);
+        }
+    }
+
+    private List<TextBlockParam> buildCachedSystemBlocks(List<Msg> messages) {
+        List<String> textBlocks = messageConverter.extractSystemTextBlocks(messages);
+        if (textBlocks.isEmpty()) {
+            return List.of();
+        }
+        Msg first = messages.get(0);
+        Object prefixObj =
+                first.getMetadata() == null
+                        ? null
+                        : first.getMetadata().get(MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS);
+        if (prefixObj instanceof Number prefixNum) {
+            int prefixCount = prefixNum.intValue();
+            if (prefixCount == 0) {
+                String volatileOnly = String.join("\n", textBlocks);
+                return volatileOnly.isEmpty()
+                        ? List.of()
+                        : List.of(TextBlockParam.builder().text(volatileOnly).build());
+            }
+            if (prefixCount >= 1 && prefixCount < textBlocks.size()) {
+                String stablePrefix = String.join("\n", textBlocks.subList(0, prefixCount));
+                String volatileSuffix =
+                        String.join("\n", textBlocks.subList(prefixCount, textBlocks.size()));
+                if (!stablePrefix.isEmpty() && !volatileSuffix.isEmpty()) {
+                    return List.of(
+                            TextBlockParam.builder()
+                                    .text(stablePrefix)
+                                    .cacheControl(buildCacheControl(this.cacheTtl))
+                                    .build(),
+                            TextBlockParam.builder().text(volatileSuffix).build());
+                }
+            }
+        }
+
+        String systemMessage = String.join("\n", textBlocks);
+        if (systemMessage.isEmpty()) {
+            return List.of();
+        }
+        return List.of(
+                TextBlockParam.builder()
+                        .text(systemMessage)
+                        .cacheControl(buildCacheControl(this.cacheTtl))
+                        .build());
+    }
+
+    /** Shared ephemeral cache control marker for prompt caching. */
+    static final CacheControlEphemeral EPHEMERAL_CACHE_CONTROL =
+            CacheControlEphemeral.builder().build();
+
+    /** TTL for ephemeral cache control, set once at model construction. */
+    private String cacheTtl;
+
+    /** Configure the TTL applied to prompt-caching markers (e.g. {@code "1h"}). */
+    public void cacheTtl(String cacheTtl) {
+        this.cacheTtl = cacheTtl;
+    }
+
+    /**
+     * Build a {@link CacheControlEphemeral} applying the configured TTL. When no TTL is set
+     * the shared default ephemeral marker is returned.
+     */
+    static CacheControlEphemeral buildCacheControl(String cacheTtl) {
+        if (cacheTtl == null || cacheTtl.isEmpty()) {
+            return EPHEMERAL_CACHE_CONTROL;
+        }
+        return CacheControlEphemeral.builder().ttl(CacheControlEphemeral.Ttl.of(cacheTtl)).build();
+    }
+
+    /**
+     * Apply the automatic cache control strategy to formatted messages.
+     *
+     * <p>Adds <code>cache_control: {"type": "ephemeral"}</code> to the last cacheable content
+     * block of the last message. Anthropic caches everything up to and including the marked
+     * block, so this caches the entire conversation prefix across turns.
+     *
+     * @param formattedMessages the formatted Anthropic messages
+     * @return the messages with cache control applied
+     */
+    public List<MessageParam> applyCacheControl(List<MessageParam> formattedMessages) {
+        if (formattedMessages == null || formattedMessages.isEmpty()) {
+            return formattedMessages;
+        }
+
+        int lastIdx = formattedMessages.size() - 1;
+        MessageParam last = formattedMessages.get(lastIdx);
+        CacheControlEphemeral cacheControl = buildCacheControl(this.cacheTtl);
+        MessageParam marked = markLastCacheableBlock(last, cacheControl);
+        if (marked == last) {
+            return formattedMessages;
+        }
+
+        List<MessageParam> result = new ArrayList<>(formattedMessages);
+        result.set(lastIdx, marked);
+        return result;
+    }
+
+    /**
+     * Return a copy of the message whose last cacheable content block carries ephemeral
+     * cache_control. String content is converted to a single text block so cache_control can be
+     * attached. Returns the original instance when nothing can be marked.
+     */
+    private static MessageParam markLastCacheableBlock(
+            MessageParam message, CacheControlEphemeral cacheControl) {
+        if (!message.isUser() && !message.isAssistant() && !message.isSystem()) {
+            return message;
+        }
+        MessageContentParam content = message.content();
+
+        if (content.isString()) {
+            TextBlockParam text =
+                    TextBlockParam.builder()
+                            .text(content.asString())
+                            .cacheControl(cacheControl)
+                            .build();
+            return withContentBlocks(message, List.of(ContentBlockParam.ofText(text)));
+        }
+
+        if (content.isContentBlockParams()) {
+            List<ContentBlockParam> blocks = new ArrayList<>(content.asContentBlockParams());
+            for (int i = blocks.size() - 1; i >= 0; i--) {
+                ContentBlockParam marked = withCacheControl(blocks.get(i), cacheControl);
+                if (marked == null) {
+                    continue;
+                }
+                blocks.set(i, marked);
+                return withContentBlocks(message, blocks);
+            }
+        }
+
+        return message;
+    }
+
+    private static MessageParam withContentBlocks(
+            MessageParam message, List<ContentBlockParam> blocks) {
+        if (message.isUser()) {
+            return MessageParam.ofUser(
+                    message.asUser().toBuilder().contentOfContentBlockParams(blocks).build());
+        }
+        if (message.isAssistant()) {
+            return MessageParam.ofAssistant(
+                    message.asAssistant().toBuilder().contentOfContentBlockParams(blocks).build());
+        }
+        return MessageParam.ofSystem(
+                message.asSystem().toBuilder()
+                        .contentOfBlocks(blocks.stream().map(ContentBlockParam::asText).toList())
+                        .build());
+    }
+
+    /**
+     * Return a copy of the block with ephemeral cache_control attached, or {@code null} when the
+     * block type does not support cache_control (e.g. thinking blocks).
+     */
+    private static ContentBlockParam withCacheControl(
+            ContentBlockParam block, CacheControlEphemeral cacheControl) {
+        if (block.isText()) {
+            return ContentBlockParam.ofText(
+                    block.asText().toBuilder().cacheControl(cacheControl).build());
+        }
+        if (block.isDocument()) {
+            return ContentBlockParam.ofDocument(
+                    block.asDocument().toBuilder().cacheControl(cacheControl).build());
+        }
+        if (block.isImage()) {
+            return ContentBlockParam.ofImage(
+                    block.asImage().toBuilder().cacheControl(cacheControl).build());
+        }
+        if (block.isToolUse()) {
+            return ContentBlockParam.ofToolUse(
+                    block.asToolUse().toBuilder().cacheControl(cacheControl).build());
+        }
+        if (block.isToolResult()) {
+            return ContentBlockParam.ofToolResult(
+                    block.asToolResult().toBuilder().cacheControl(cacheControl).build());
+        }
+        return null;
     }
 }

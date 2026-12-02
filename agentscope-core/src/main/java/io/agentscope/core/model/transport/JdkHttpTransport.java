@@ -15,6 +15,7 @@
  */
 package io.agentscope.core.model.transport;
 
+import io.agentscope.core.model.ModelSchedulers;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
@@ -34,21 +35,25 @@ import java.security.KeyManagementException;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
+import java.time.Duration;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import reactor.core.Disposable;
+import reactor.core.Disposables;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
-import reactor.core.scheduler.Schedulers;
+import reactor.core.scheduler.Scheduler;
 
 /**
  * Pure JDK implementation of the HttpTransport interface.
@@ -73,6 +78,8 @@ public class JdkHttpTransport implements HttpTransport {
 
     private final HttpClient client;
     private final HttpTransportConfig config;
+    private final Scheduler streamScheduler;
+    private final Scheduler responseScheduler;
     private final AtomicBoolean closed = new AtomicBoolean(false);
 
     /**
@@ -89,8 +96,7 @@ public class JdkHttpTransport implements HttpTransport {
      * @throws NullPointerException if config is null
      */
     JdkHttpTransport(HttpTransportConfig config) {
-        this.config = Objects.requireNonNull(config, "config must not be null");
-        this.client = buildClient(config);
+        this(buildClient(config), config);
     }
 
     /**
@@ -104,14 +110,30 @@ public class JdkHttpTransport implements HttpTransport {
      * @throws NullPointerException if client or config is null
      */
     public JdkHttpTransport(HttpClient client, HttpTransportConfig config) {
+        this(client, config, ModelSchedulers.streams(), ModelSchedulers.responses());
+    }
+
+    private JdkHttpTransport(
+            HttpClient client,
+            HttpTransportConfig config,
+            Scheduler streamScheduler,
+            Scheduler responseScheduler) {
         this.client = Objects.requireNonNull(client, "client must not be null");
         this.config = Objects.requireNonNull(config, "config must not be null");
+        this.streamScheduler = Objects.requireNonNull(streamScheduler, "streamScheduler");
+        this.responseScheduler = Objects.requireNonNull(responseScheduler, "responseScheduler");
     }
 
     private static HttpClient buildClient(HttpTransportConfig config) {
         HttpClient.Builder builder =
                 HttpClient.newBuilder()
-                        .version(config.getHttpVersion().toJdkHttpVersion())
+                        // Client-level HTTP/2 serves https via ALPN; cleartext requests are
+                        // downgraded per request in buildJdkRequest, so one connection per
+                        // version per origin — intentional.
+                        .version(
+                                config.getHttpVersion() != null
+                                        ? config.getHttpVersion().toJdkHttpVersion()
+                                        : HttpClient.Version.HTTP_2)
                         .followRedirects(Redirect.NORMAL)
                         .connectTimeout(config.getConnectTimeout());
 
@@ -174,7 +196,7 @@ public class JdkHttpTransport implements HttpTransport {
             throw new HttpTransportException("Transport has been closed");
         }
 
-        var jdkRequest = buildJdkRequest(request);
+        var jdkRequest = buildJdkRequest(request, false);
 
         try {
             var response = client.send(jdkRequest, BodyHandlers.ofString());
@@ -193,55 +215,116 @@ public class JdkHttpTransport implements HttpTransport {
             return Flux.error(new HttpTransportException("Transport has been closed"));
         }
 
-        var jdkRequest = buildJdkRequest(request);
+        var jdkRequest = buildJdkRequest(request, true);
 
-        // Check status code and read error body immediately when CompletableFuture completes
-        // to avoid stream being closed before we can read it
-        CompletableFuture<java.net.http.HttpResponse<InputStream>> future =
-                client.sendAsync(jdkRequest, BodyHandlers.ofInputStream())
-                        .thenApply(
-                                response -> {
-                                    int statusCode = response.statusCode();
-                                    if (statusCode < 200 || statusCode >= 300) {
-                                        // Read error body immediately while stream is still open
-                                        String errorBody = readInputStream(response.body());
-                                        log.warn(
-                                                "HTTP request failed. URL: {} | Status: {} | Error:"
-                                                        + " {}",
-                                                request.getUrl(),
-                                                statusCode,
-                                                errorBody);
-                                        throw new CompletionException(
-                                                new HttpTransportException(
-                                                        "HTTP request failed with status "
-                                                                + statusCode
-                                                                + " | "
-                                                                + errorBody,
-                                                        statusCode,
-                                                        errorBody));
-                                    }
-                                    return response;
-                                });
-
-        return Mono.fromCompletionStage(future)
-                .flatMapMany(response -> processStreamResponse(response, request))
-                .publishOn(Schedulers.boundedElastic())
-                .onErrorMap(
-                        e -> !(e instanceof HttpTransportException),
-                        e -> {
-                            Throwable cause = e instanceof CompletionException ? e.getCause() : e;
-                            if (cause instanceof HttpTransportException) {
-                                return (HttpTransportException) cause;
-                            }
-                            return new HttpTransportException(
-                                    "SSE/NDJSON stream failed: " + e.getMessage(), e);
-                        })
-                .subscribeOn(Schedulers.boundedElastic());
+        return Flux.defer(
+                () -> {
+                    AtomicReference<InputStream> responseBody = new AtomicReference<>();
+                    long requestStartNanos = System.nanoTime();
+                    return sendInputStream(jdkRequest, responseBody)
+                            .timeout(Mono.delay(streamResponseTimeout()))
+                            .flatMapMany(
+                                    response ->
+                                            handleStreamResponse(
+                                                    response,
+                                                    request,
+                                                    responseBody,
+                                                    requestStartNanos))
+                            .doFinally(signal -> closeResponseBody(responseBody))
+                            .onErrorResume(error -> Flux.error(mapStreamError(error)))
+                            .publishOn(responseScheduler, config.getResponsePrefetch());
+                });
     }
 
-    private Flux<String> processStreamResponse(
-            java.net.http.HttpResponse<InputStream> response, HttpRequest request) {
+    /**
+     * Use synchronous send on the dedicated stream scheduler: JDK {@code sendAsync} completion
+     * can depend on the common ForkJoinPool even when the client has a custom executor.
+     * Cancellation interrupts the send and closes any body returned after cancellation.
+     */
+    private Mono<java.net.http.HttpResponse<InputStream>> sendInputStream(
+            java.net.http.HttpRequest request, AtomicReference<InputStream> responseBody) {
+        return Mono.create(
+                sink -> {
+                    AtomicBoolean cancelled = new AtomicBoolean(false);
+                    Disposable.Swap task = Disposables.swap();
+                    sink.onCancel(
+                            () -> {
+                                cancelled.set(true);
+                                task.dispose();
+                                closeQuietly(responseBody.getAndSet(null));
+                            });
+                    task.update(
+                            streamScheduler.schedule(
+                                    () -> {
+                                        try {
+                                            var response =
+                                                    client.send(
+                                                            request, BodyHandlers.ofInputStream());
+                                            responseBody.set(response.body());
+                                            if (cancelled.get()) {
+                                                closeQuietly(responseBody.getAndSet(null));
+                                            } else {
+                                                sink.success(response);
+                                            }
+                                        } catch (InterruptedException error) {
+                                            Thread.currentThread().interrupt();
+                                            if (!cancelled.get()) sink.error(error);
+                                        } catch (Exception error) {
+                                            if (!cancelled.get()) sink.error(error);
+                                        }
+                                    }));
+                });
+    }
+
+    /**
+     * Validate the streaming response and apply first-chunk and inter-chunk timeouts.
+     */
+    private Flux<String> handleStreamResponse(
+            java.net.http.HttpResponse<InputStream> response,
+            HttpRequest request,
+            AtomicReference<InputStream> responseBody,
+            long requestStartNanos) {
         InputStream inputStream = response.body();
+        responseBody.set(inputStream);
+
+        int statusCode = response.statusCode();
+        if (statusCode < 200 || statusCode >= 300) {
+            return readInputStreamAsync(inputStream)
+                    .timeout(streamResponseTimeout())
+                    .onErrorReturn("")
+                    .flatMapMany(
+                            errorBody -> {
+                                log.warn(
+                                        "HTTP request failed. URL: {} | Status: {} | Error: {}",
+                                        request.getUrl(),
+                                        statusCode,
+                                        errorBody);
+                                return Flux.error(
+                                        new HttpTransportException(
+                                                "HTTP request failed with status "
+                                                        + statusCode
+                                                        + " | "
+                                                        + errorBody,
+                                                statusCode,
+                                                errorBody));
+                            });
+        }
+
+        return processStreamResponse(inputStream, request)
+                .timeout(
+                        // Timeout strategy 1: Time To First Chunk.
+                        // This uses the remaining response timeout budget from request start.
+                        Mono.delay(remainingResponseTimeout(requestStartNanos)),
+
+                        // Timeout strategy 2: Inter-token gap (Stream Idle Timeout).
+                        // The maximum time to wait between receiving two consecutive data chunks.
+                        data -> Mono.delay(streamIdleTimeout()));
+    }
+
+    /**
+     * Parse SSE or NDJSON lines on a bounded elastic worker because BufferedReader blocks.
+     */
+    private Flux<String> processStreamResponse(InputStream inputStream, HttpRequest request) {
         if (inputStream == null) {
             return Flux.empty();
         }
@@ -251,24 +334,40 @@ public class JdkHttpTransport implements HttpTransport {
                 TransportConstants.STREAM_FORMAT_NDJSON.equals(
                         request.getHeaders().get(TransportConstants.STREAM_FORMAT_HEADER));
 
-        // Use Flux.using to manage resource lifecycle
-        return Flux.using(
-                () ->
-                        new BufferedReader(
-                                new InputStreamReader(inputStream, StandardCharsets.UTF_8)),
-                reader -> isNdjson ? readNdJsonLines(reader) : readSseLines(reader),
-                this::closeQuietly);
+        // The body is closed by the terminal signal's doFinally, never the reader: BufferedReader
+        // close() contends for the monitor held by a parked readLine(), which is the hang
+        // cancellation must avoid. Closing the raw stream does not take that monitor and wakes the
+        // parked read up instead.
+        return Flux.defer(
+                        () -> {
+                            BufferedReader reader =
+                                    new BufferedReader(
+                                            new InputStreamReader(
+                                                    inputStream, StandardCharsets.UTF_8));
+                            return isNdjson
+                                    ? readNdJsonLines(reader)
+                                    : readSseLines(reader, request.includesSseDoneMarker());
+                        })
+                // reader.lines() uses blocking I/O internally
+                .subscribeOn(streamScheduler);
     }
 
-    private Flux<String> readSseLines(BufferedReader reader) {
+    /**
+     * Extract non-empty SSE data payloads and stop at the terminal marker.
+     */
+    private Flux<String> readSseLines(BufferedReader reader, boolean includeDone) {
         return Flux.fromStream(reader.lines())
                 .filter(line -> line.startsWith(SSE_DATA_PREFIX))
                 .map(line -> line.substring(SSE_DATA_PREFIX.length()).trim())
-                .takeWhile(data -> !SSE_DONE_MARKER.equals(data))
+                .takeUntil(SSE_DONE_MARKER::equals)
+                .filter(data -> includeDone || !SSE_DONE_MARKER.equals(data))
                 .doOnNext(data -> log.debug("Received SSE data chunk"))
                 .filter(data -> !data.isEmpty());
     }
 
+    /**
+     * Extract non-empty NDJSON records as already-delimited stream chunks.
+     */
     private Flux<String> readNdJsonLines(BufferedReader reader) {
         return Flux.fromStream(reader.lines())
                 .doOnNext(line -> log.debug("Received NDJSON line"))
@@ -310,7 +409,7 @@ public class JdkHttpTransport implements HttpTransport {
         return closed.get();
     }
 
-    private java.net.http.HttpRequest buildJdkRequest(HttpRequest request) {
+    private java.net.http.HttpRequest buildJdkRequest(HttpRequest request, boolean isStreaming) {
         URI uri;
         try {
             uri = URI.create(request.getUrl());
@@ -318,8 +417,16 @@ public class JdkHttpTransport implements HttpTransport {
             throw new HttpTransportException("Invalid URL: " + request.getUrl(), e);
         }
 
-        var builder =
-                java.net.http.HttpRequest.newBuilder().uri(uri).timeout(config.getReadTimeout());
+        var builder = java.net.http.HttpRequest.newBuilder().uri(uri);
+
+        HttpClient.Version requestVersion = resolveRequestVersion(config.getHttpVersion(), uri);
+        if (requestVersion != null) {
+            builder.version(requestVersion);
+        }
+
+        if (!isStreaming && config.getReadTimeout() != null) {
+            builder.timeout(config.getReadTimeout());
+        }
 
         for (Map.Entry<String, String> header : request.getHeaders().entrySet()) {
             builder.header(header.getKey(), header.getValue());
@@ -346,6 +453,24 @@ public class JdkHttpTransport implements HttpTransport {
         }
 
         return builder.build();
+    }
+
+    /**
+     * Resolves the per-request HTTP version: explicit values win verbatim (including HTTP_2 on
+     * cleartext as an h2c opt-in); null (auto) downgrades cleartext requests to HTTP/1.1 (the
+     * JDK's h2c upgrade makes some servers drop the request body) and lets https requests
+     * return null to inherit the client-level version (HTTP/2 via ALPN).
+     *
+     * @param configured the configured version, or null for auto
+     * @param uri the request URI
+     * @return the version to set on the request, or null to inherit the client version
+     */
+    static HttpClient.Version resolveRequestVersion(HttpVersion configured, URI uri) {
+        if (configured != null) {
+            return configured.toJdkHttpVersion();
+        }
+        boolean isCleartext = uri == null || !"https".equalsIgnoreCase(uri.getScheme());
+        return isCleartext ? HttpClient.Version.HTTP_1_1 : null;
     }
 
     private java.net.http.HttpRequest.BodyPublisher bodyPublisher(String body) {
@@ -382,6 +507,76 @@ public class JdkHttpTransport implements HttpTransport {
         }
     }
 
+    /**
+     * Read an error response body away from the JDK HTTP worker threads.
+     */
+    private Mono<String> readInputStreamAsync(InputStream inputStream) {
+        return Mono.fromCallable(() -> readInputStream(inputStream))
+                .defaultIfEmpty("")
+                .subscribeOn(streamScheduler);
+    }
+
+    /**
+     * Resolve the configured request-start-to-first-chunk timeout.
+     */
+    private Duration streamResponseTimeout() {
+        return config.getResponseTimeout() != null
+                ? config.getResponseTimeout()
+                : HttpTransportConfig.DEFAULT_RESPONSE_TIMEOUT;
+    }
+
+    /**
+     * Keep the first-chunk timeout as one budget across header wait and body parsing.
+     */
+    private Duration remainingResponseTimeout(long requestStartNanos) {
+        Duration elapsed = Duration.ofNanos(System.nanoTime() - requestStartNanos);
+        Duration remaining = streamResponseTimeout().minus(elapsed);
+        return remaining.isNegative() || remaining.isZero() ? Duration.ZERO : remaining;
+    }
+
+    /**
+     * Resolve the configured maximum idle gap between emitted stream chunks.
+     */
+    private Duration streamIdleTimeout() {
+        return config.getStreamIdleTimeout() != null
+                ? config.getStreamIdleTimeout()
+                : HttpTransportConfig.DEFAULT_STREAM_IDLE_TIMEOUT;
+    }
+
+    /**
+     * Normalize low-level streaming failures into the transport exception type.
+     */
+    private Throwable mapStreamError(Throwable e) {
+        if (e instanceof TimeoutException) {
+            return new HttpTransportException("Stream timeout: " + e.getMessage(), e);
+        }
+        if (e instanceof HttpTransportException) {
+            return e;
+        }
+        Throwable cause = e instanceof CompletionException ? e.getCause() : e;
+        if (cause instanceof HttpTransportException) {
+            return cause;
+        }
+        return new HttpTransportException("SSE/NDJSON stream failed: " + e.getMessage(), e);
+    }
+
+    /**
+     * Closes the streaming response body when the stream terminates.
+     *
+     * <p>The body is closed on whichever thread delivers the terminal signal, including a
+     * cancelling thread. That is safe for the raw {@link InputStream}: closing it does not take
+     * the reader's monitor, so it cannot block behind a parked {@code readLine()} - it wakes that
+     * read up instead. The {@link java.io.BufferedReader} is deliberately never closed from
+     * cleanup for the same reason: its {@code close()} contends for the monitor held by the parked
+     * read, which is the hang this transport must avoid. The reader only wraps the body and owns no
+     * resource of its own, so leaving it to the collector is harmless.
+     *
+     * @param responseBody holder of the current body, cleared as it is closed
+     */
+    private void closeResponseBody(AtomicReference<InputStream> responseBody) {
+        closeQuietly(responseBody.getAndSet(null));
+    }
+
     private void closeQuietly(AutoCloseable closeable) {
         if (closeable != null) {
             try {
@@ -407,6 +602,26 @@ public class JdkHttpTransport implements HttpTransport {
     public static class Builder {
         private HttpTransportConfig config = HttpTransportConfig.defaults();
         private HttpClient existingClient = null;
+        private Scheduler streamScheduler;
+        private Scheduler responseScheduler;
+
+        /**
+         * Use a caller-owned scheduler for starting requests and blocking stream reads. The
+         * transport never disposes it. Defaults to {@link ModelSchedulers#streams()}.
+         */
+        public Builder streamScheduler(Scheduler scheduler) {
+            this.streamScheduler = Objects.requireNonNull(scheduler, "scheduler");
+            return this;
+        }
+
+        /**
+         * Use a caller-owned scheduler for ordered response delivery. The transport never disposes
+         * it. Defaults to {@link ModelSchedulers#responses()}.
+         */
+        public Builder responseScheduler(Scheduler scheduler) {
+            this.responseScheduler = Objects.requireNonNull(scheduler, "scheduler");
+            return this;
+        }
 
         /**
          * Set the transport configuration.
@@ -439,10 +654,12 @@ public class JdkHttpTransport implements HttpTransport {
          * @return a new JdkHttpTransport instance
          */
         public JdkHttpTransport build() {
-            if (existingClient != null) {
-                return new JdkHttpTransport(existingClient, config);
-            }
-            return new JdkHttpTransport(config);
+            Objects.requireNonNull(config, "config must not be null");
+            return new JdkHttpTransport(
+                    existingClient != null ? existingClient : buildClient(config),
+                    config,
+                    streamScheduler != null ? streamScheduler : ModelSchedulers.streams(),
+                    responseScheduler != null ? responseScheduler : ModelSchedulers.responses());
         }
     }
 

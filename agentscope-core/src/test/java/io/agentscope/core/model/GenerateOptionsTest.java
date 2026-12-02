@@ -357,6 +357,28 @@ class GenerateOptionsTest {
     }
 
     @Test
+    void mergesHttpHeadersCaseInsensitivelyAcrossOptionLayers() {
+        var primary =
+                GenerateOptions.builder()
+                        .additionalHeader("anthropic-version", "2023-06-01")
+                        .additionalBodyParam("Foo", 1)
+                        .build();
+        var fallback =
+                GenerateOptions.builder()
+                        .additionalHeader("Anthropic-Version", "2026-10-21")
+                        .additionalHeader("X-Custom", "retained")
+                        .additionalBodyParam("foo", 2)
+                        .build();
+
+        var merged = GenerateOptions.mergeOptions(primary, fallback);
+
+        assertEquals(
+                Map.of("anthropic-version", "2023-06-01", "X-Custom", "retained"),
+                merged.getAdditionalHeaders());
+        assertEquals(Map.of("Foo", 1, "foo", 2), merged.getAdditionalBodyParams());
+    }
+
+    @Test
     @DisplayName("Should set additional headers using map")
     void testSetAdditionalHeadersMap() {
         Map<String, String> headers = Map.of("Header1", "Value1", "Header2", "Value2");
@@ -473,5 +495,51 @@ class GenerateOptionsTest {
 
         assertNotNull(options);
         assertNull(options.getEndpointPath());
+    }
+
+    @Test
+    @DisplayName("Should build and read thinking include options")
+    void testThinkingOptionsBuilder() {
+        GenerateOptions options = GenerateOptions.builder().includeThoughts(true).build();
+
+        assertNotNull(options);
+        assertEquals(Boolean.TRUE, options.getIncludeThoughts());
+    }
+
+    @Test
+    @DisplayName("Should default thinking include options to null")
+    void testThinkingOptionsDefaultNull() {
+        GenerateOptions options = GenerateOptions.builder().build();
+
+        assertNull(options.getIncludeThoughts());
+    }
+
+    @Test
+    @DisplayName("Should merge includeThoughts with primary precedence and fallback inheritance")
+    void testMergeIncludeThoughts() {
+        GenerateOptions primary = GenerateOptions.builder().includeThoughts(true).build();
+        GenerateOptions fallback = GenerateOptions.builder().includeThoughts(false).build();
+
+        GenerateOptions merged = GenerateOptions.mergeOptions(primary, fallback);
+        assertEquals(Boolean.TRUE, merged.getIncludeThoughts());
+
+        GenerateOptions partial = GenerateOptions.builder().thinkingBudget(2048).build();
+        GenerateOptions inherited = GenerateOptions.mergeOptions(partial, fallback);
+        assertEquals(Boolean.FALSE, inherited.getIncludeThoughts());
+        assertEquals(2048, inherited.getThinkingBudget());
+    }
+
+    @Test
+    @DisplayName("Should merge reasoningEffort with primary precedence and fallback inheritance")
+    void testMergeReasoningEffort() {
+        GenerateOptions primary = GenerateOptions.builder().reasoningEffort("high").build();
+        GenerateOptions fallback = GenerateOptions.builder().reasoningEffort("low").build();
+
+        GenerateOptions merged = GenerateOptions.mergeOptions(primary, fallback);
+        assertEquals("high", merged.getReasoningEffort());
+
+        GenerateOptions partial = GenerateOptions.builder().build();
+        GenerateOptions inherited = GenerateOptions.mergeOptions(partial, fallback);
+        assertEquals("low", inherited.getReasoningEffort());
     }
 }

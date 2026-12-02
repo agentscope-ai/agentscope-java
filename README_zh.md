@@ -8,7 +8,7 @@
 
 <span align="center">
 
-[**English Homepage**](https://github.com/agentscope-ai/agentscope-java/blob/main/README.md) | [**文档**](https://java.agentscope.io/v2/zh/intro.html)
+[**English Homepage**](https://github.com/agentscope-ai/agentscope-java/blob/main/README.md) | [**日本語ホームページ**](https://github.com/agentscope-ai/agentscope-java/blob/main/README_ja.md) | [**文档**](https://java.agentscope.io/dev/zh/intro.html)
 
 </span>
 
@@ -55,17 +55,24 @@
 
 AgentScope Java 2.0 是面向企业级、分布式、生产环境的智能体框架，提供与模型能力相匹配的核心 Harness 抽象，可支持长期、稳定、安全可控的智能体任务执行。
 
-- [**事件系统** →](https://java.agentscope.io/v2/zh/docs/building-blocks/message-and-event.html) 统一的事件流，28 种类型化事件，服务于前端实时渲染与 human-in-the-loop。
-- [**权限系统** →](https://java.agentscope.io/v2/zh/docs/building-blocks/permission-system.html) 工具调用决策机制：允许 / 用户审批 / 拒绝。
-- [**Middleware** →](https://java.agentscope.io/v2/zh/docs/building-blocks/middleware.html) 基于 AOP 模式的 hook 事件拦截机制，灵活扩展推理-行动循环。
-- [**Workspace 与沙箱** →](https://java.agentscope.io/v2/zh/docs/harness/workspace.html) 在隔离环境中执行工具 —— 本地、Docker、Kubernetes 或 AgentRun 云沙箱。
-- [**多智能体编排** →](https://java.agentscope.io/v2/zh/docs/harness/subagent.html) 多种子智能体定义模式，`agent_spawn` / `agent_send` + 事件流实时转发。
-- [**分布式部署** →](https://java.agentscope.io/v2/zh/docs/others/going-to-production.html) 真正的分布式 session 与 memory 管理（Redis / MySQL / PostgreSQL / OSS / COS），跨副本 session 恢复。
+- [**事件系统** →](https://java.agentscope.io/dev/zh/docs/building-blocks/message-and-event.html) 统一的事件流，32 种类型化事件，服务于前端实时渲染与 human-in-the-loop。
+- [**权限系统** →](https://java.agentscope.io/dev/zh/docs/building-blocks/permission-system.html) 工具调用决策机制：允许 / 用户审批 / 拒绝。
+- [**Middleware** →](https://java.agentscope.io/dev/zh/docs/building-blocks/middleware.html) 基于 AOP 模式的 hook 事件拦截机制，灵活扩展推理-行动循环。
+- [**Workspace 与沙箱** →](https://java.agentscope.io/dev/zh/docs/harness/workspace.html) 在隔离环境中执行工具 —— 本地、Docker、Kubernetes 或 AgentRun 云沙箱。
+- [**多智能体编排** →](https://java.agentscope.io/dev/zh/docs/harness/subagent.html) 多种子智能体定义模式，`agent_spawn` / `agent_send` + 事件流实时转发。
+- [**分布式部署** →](https://java.agentscope.io/dev/zh/docs/others/going-to-production.html) 真正的分布式 session 与 memory 管理（Redis / MySQL / PostgreSQL / OSS / COS），跨副本 session 恢复。
+- [**智能体进化** →](https://help.aliyun.com/zh/document_detail/3042583.html) 提供 Agent 全栈观测与审计、Agent 评估与实验、Agent 资产管理与持续优化等能力。
 
 <img src="./docs/imgs/landscape.png" alt="agentscope" width="100%"/>
 
 ## 新闻
 <!-- BEGIN NEWS -->
+- **[2026-11] `v2.0.5`：** 2.0.x 维护版本，回迁状态持久化、工具调用参数处理、上下文压缩、记忆持久化、技能与沙箱等修复；更新 Anthropic 和 Gemini 默认模型。 [Release Notes](https://github.com/agentscope-ai/agentscope-java/releases/tag/v2.0.5)
+- **[2026-11] `2.1` Durable（开发中）：** 面向长程任务引入持久执行设计，支持持久 Turn、有序排队、执行中补充输入（steer / inject）、暂停与恢复、故障恢复，以及沙箱异步执行。 [文档](https://java.agentscope.io/dev/zh/docs/harness/durable)
+- **[2026-10] `v2.0.4`：** 新增 OpenAI Responses API 支持；重设计 AgentScope Service；扩展 Channel 和存储集成；增强并发 Agent 执行、工具与技能的隔离。 [Release Notes](https://github.com/agentscope-ai/agentscope-java/releases/tag/v2.0.4)
+- **[2026-09] `v2.0.3`：** 支持 Anthropic Prompt Caching；新增 `deliver_artifact` 工具、`FinalAnswerFilterMiddleware`、状态版本与乐观并发控制、`AgentProtocolEventBus`；升级控制台会话展示。 [Release Notes](https://github.com/agentscope-ai/agentscope-java/releases/tag/v2.0.3)
+- **[2026-09] `v2.0.2`：** 支持通过 `AgentFactory` 路由任务；完善 RuntimeContext 传递；支持完整的远程子 Agent 事件流转发；解耦 `TaskStore` 与执行工作区管理。 [Release Notes](https://github.com/agentscope-ai/agentscope-java/releases/tag/v2.0.2)
+- **[2026-08] `v2.0.1`：** 2.0 GA 后的首个维护版本；扩展 DeepSeek、GLM、Kimi、MiniMax 和 OpenAI 兼容模型生态；支持 Middleware 执行顺序、远程子 Agent 事件流与 HITL 恢复，并修复多项生产问题。 [Release Notes](https://github.com/agentscope-ai/agentscope-java/releases/tag/v2.0.1)
 - **[2026-07] `v2.0.0 GA`：** 首个正式版本发布！双层 Agent 架构、事件流、权限系统、Middleware、Workspace 沙箱、多智能体编排、分布式部署全面就绪。 [文档](https://java.agentscope.io/) | [Release Notes](https://github.com/agentscope-ai/agentscope-java/releases/tag/v2.0.0)
 - **[2026-07] `v2.0.0-RC5`：** 模型提供商模块化拆分；统一 DataBlock 多模态支持；原生结构化输出；Channel IM 平台接入；腾讯云 COS 状态持久化。 [Release Notes](https://github.com/agentscope-ai/agentscope-java/releases/tag/v2.0.0-RC5)
 - **[2026-06] `v2.0.0-RC4`：** 异步工具执行与定时唤醒调度；子 agent 跨副本路由与 session 恢复。 [Release Notes](https://github.com/agentscope-ai/agentscope-java/releases/tag/v2.0.0-RC4)
@@ -95,7 +102,7 @@ AgentScope Java 2.0 是面向企业级、分布式、生产环境的智能体框
 <dependency>
     <groupId>io.agentscope</groupId>
     <artifactId>agentscope-harness</artifactId>
-    <version>2.0.0</version>
+    <version>2.0.3</version>
 </dependency>
 ```
 
@@ -105,61 +112,65 @@ AgentScope Java 2.0 是面向企业级、分布式、生产环境的智能体框
 <dependency>
     <groupId>io.agentscope</groupId>
     <artifactId>agentscope-extensions-model-dashscope</artifactId>
-    <version>2.0.0</version>
+    <version>2.0.3</version>
 </dependency>
 ```
 
-其他可选：`agentscope-extensions-model-openai`、`agentscope-extensions-model-anthropic`、`agentscope-extensions-model-gemini`、`agentscope-extensions-model-ollama`。详见[模型文档](https://java.agentscope.io/v2/zh/docs/building-blocks/model.html)。
+其他可选：`agentscope-extensions-model-openai`、`agentscope-extensions-model-anthropic`、`agentscope-extensions-model-gemini`、`agentscope-extensions-model-ollama`。详见[模型文档](https://java.agentscope.io/dev/zh/docs/building-blocks/model.html)。
 
-只想跑裸 `ReActAgent`（不需要工作区 / 持久化 / 沙箱），单独依赖 `agentscope-core` 即可。
+文本和图片的类型化分类可使用 [OpenAI Decisions](docs/dev/zh/integration/judge/openai-decisions.md)，需要包含该扩展的 `2.1.0-SNAPSHOT` 构建。
+
+如果希望直接使用 `ReActAgent` 的推理和工具 API、自行组合工程能力，可依赖 `agentscope-core` 和所需模型扩展。
 
 ## Hello AgentScope!
 
-使用 AgentScope Java 2.0，启动你的第一个智能体：
+推荐在应用启动时定义共享 Builder，每次请求用 `builder.build()` 创建新 Agent，执行结束后关闭。新实例通过相同的身份和持久化配置延续会话。运行前设置 `DASHSCOPE_API_KEY`：
 
 ```java
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.event.TextBlockDeltaEvent;
+import io.agentscope.core.event.ToolCallStartEvent;
 import io.agentscope.core.message.UserMessage;
 import io.agentscope.harness.agent.HarnessAgent;
 import java.nio.file.Paths;
 
 public class FirstAgent {
+    // 应用启动时配置共享 Builder；请求期间只调用 build()。
+    private static final HarnessAgent.Builder AGENT_BUILDER = HarnessAgent.builder()
+            .name("assistant")
+            .agentId("assistant")
+            .sysPrompt("你是一个有用的 AI 助手。")
+            .model("dashscope:qwen-plus")
+            .workspace(Paths.get(".agentscope/workspace"));
+
     public static void main(String[] args) {
-        HarnessAgent agent = HarnessAgent.builder()
-                .name("assistant")
-                .sysPrompt("你是一个有用的 AI 助手。")
-                // ModelRegistry 按字符串解析，自动读取对应环境变量
-                // （如 OPENAI_API_KEY）。
-                // 示例："openai:gpt-4.1"、"openai:o3"、
-                // "deepseek:deepseek-chat"、"dashscope:qwen-plus"、
-                // "anthropic:claude-sonnet-4-5"、"ollama:llama3"
-                .model("dashscope:qwen-plus")
-                // 也可以直接传入 ChatModel 对象：
-                // .model(OpenAIChatModel.builder().model("gpt-4.1").build())
-                .workspace(Paths.get(".agentscope/workspace"))
-                .build();
+        try (HarnessAgent agent = AGENT_BUILDER.build()) {
+            RuntimeContext ctx = RuntimeContext.builder()
+                    .sessionId("demo").userId("alice").build();
+            agent.call(new UserMessage("你好！"), ctx).block();
+        }
 
-        RuntimeContext ctx = RuntimeContext.builder()
-                .sessionId("demo").userId("alice").build();
-
-        // 阻塞式调用
-        agent.call(new UserMessage("你好！"), ctx).block();
-
-        // 或者流式获取事件，用于实时 UI 渲染
-        agent.streamEvents(new UserMessage("帮我把今天的关键点列三条。"), ctx)
-                .doOnNext(event -> {
-                    switch (event.getType()) {
-                        case TEXT_BLOCK_DELTA -> System.out.print(
-                                ((io.agentscope.core.event.TextBlockDeltaEvent) event).getDelta());
-                        case TOOL_CALL_START -> System.out.println(
-                                "\n[tool] " + ((io.agentscope.core.event.ToolCallStartEvent) event).getToolCallName());
-                        default -> { }
-                    }
-                })
-                .blockLast();
+        // COMMENT_帮我把今天的关键点列三条。
+        try (HarnessAgent agent = AGENT_BUILDER.build()) {
+            RuntimeContext ctx = RuntimeContext.builder()
+                    .sessionId("demo").userId("alice").build();
+            agent.streamEvents(new UserMessage("帮我把今天的关键点列三条。"), ctx)
+                    .doOnNext(event -> {
+                        switch (event.getType()) {
+                            case TEXT_BLOCK_DELTA -> System.out.print(
+                                    ((TextBlockDeltaEvent) event).getDelta());
+                            case TOOL_CALL_START -> System.out.println(
+                                    "\n[tool] " + ((ToolCallStartEvent) event).getToolCallName());
+                            default -> { }
+                        }
+                    })
+                    .blockLast();
+        }
     }
 }
 ```
+
+普通问答、多轮对话和工作流节点从 `call` / `streamEvents` 开始，详见[快速开始](https://java.agentscope.io/dev/zh/docs/quickstart)。两者默认也会记录 Harness 会话历史。需要关闭页面后继续执行、任务排队或中断后续做时，再引入 [AgentSession](https://java.agentscope.io/dev/zh/docs/harness/session-log)；[可恢复聊天示例](./agentscope-examples/agents/agentscope-chat/README_zh.md)提供完整接入流程。
 
 ## 核心设计
 
@@ -188,12 +199,12 @@ AgentScope Java 2.0 从"构建一个智能体"的工具箱，迈向**面向生�
 
 消息、事件、扩展机制更小、更正交；HITL 与事件流式是框架运行的一部分，不是外挂层：
 
-- **事件流** —— 28 种类型化事件，模型调用、文本增量、工具执行、用户确认全部实时流出
+- **事件流** —— 32 种类型化事件，模型调用、文本增量、工具执行、用户确认全部实时流出
 - **消息模型** —— 文本 / 文件 / 图片 / 音视频 / 工具结果统一收敛到 `ContentBlock`，按 role 严格校验
-- **Middleware** —— `onAgent` / `onReasoning` / `onActing` / `onModelCall` / `onSystemPrompt` 五阶段取代 v1 扁平 hook
+- **Middleware** —— `onAgent` / `onReasoning` / `onActing` / `onModelCall` / `onSystemPrompt` / `onAgentStateReady` 六阶段取代 v1 扁平 hook
 - **HITL 一等公民** —— 确认工具参数、审批敏感操作、交给外部系统执行，智能体在暂停点精确恢复
 
-完整架构概览请参阅[文档](https://java.agentscope.io/v2/zh/docs/index.html)。
+完整架构概览请参阅[文档](https://java.agentscope.io/dev/zh/docs/index.html)。
 
 ## 贡献
 
