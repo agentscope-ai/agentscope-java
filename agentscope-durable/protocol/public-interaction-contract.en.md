@@ -59,6 +59,9 @@ entries can appear on subsequent pages.
 | submit | session, threadId, requestId, input | TurnReceipt(thread, requestId, turnId) |
 | getTurn | session, threadId, turnId | TurnView |
 | getTurnProgress | session, threadId, turnId | TurnProgress with a consistent cursor, blockers and retained verification facts |
+| getJob | session, parent threadId, jobId, nullable turnId | JobView with the child Turn, waits and interaction IDs. Remote jobs include the last observed remote state and its confirmation flag |
+| listJobs | session, parent threadId, nullable status, cursor, limit | JobPage scoped to the originating Thread. Status filters local child Turns |
+| commandJob | session, parent threadId, command | JobCommandReceipt for an admitted control or follow-up Turn |
 | getRun / listRuns | session, threadId, turnId, runId / cursor, limit | RunView / RunPage; read-only invocation history |
 | getStep / listSteps | session, threadId, turnId, runId, stepId / cursor, limit | StepView / StepPage scoped to the Run |
 | getModelCall / listModelCalls | session, threadId, turnId, runId, modelCallId / nullable stepId, cursor, limit | ModelCallView / ModelCallPage; read-only request provenance and usage |
@@ -379,16 +382,22 @@ queues and dependency cycles formed by unfinished delegations.
 | turn.delegated | Child Thread/Turn with null Run/Step; payload is the parent reference, never the parent's Run misattributed to the child |
 
 A child terminal transaction also records the result in a durable outbox. The parent applies delivery
-to its persistent inbox once per execution ID. The outbox is acknowledged after the inbox commits;
-a crash in between can replay the same message safely. RocketMQ carries a parent Thread notification.
+to its persistent inbox once per child Turn ID. The outbox is acknowledged after the inbox commits.
+A crash in between can replay the same message safely. RocketMQ carries a parent Thread notification.
 Repair discovers pending outbox records after lost hints or restarts. The embedded runtime uses the
 same records without MQ. The parent still commits the result's application with its checkpoint.
 
 `DelegationTarget.detached=true` admits a detached Job on the dedicated child Thread derived
 from the parent execution ID. That execution ID also identifies the Job. The privileged
-Backend operations `job` and `awaitJob` scope reads to the originating Thread. A wait is tied
-to an admitted `await_job` execution and its frozen arguments.
-The storage clock fixes the deadline on the first registration. Parent-side delivery records the wait
+Backend operations `job`, `jobs`, `commandJob` and `awaitJob` are privileged and scoped to the
+originating Thread. `job` reads the latest admitted child Turn unless a specific Turn ID is
+supplied. The Job list applies its optional status filter to the scanned page and advances the
+cursor by scanned entries. `commandJob` records a stable receipt on the child Thread. `STEER`
+targets the active child Turn at a reasoning boundary. `ENQUEUE` admits another Turn on the same
+child Thread with the same Job identity. `CANCEL` cancels the selected child Turn.
+
+A wait is tied to an admitted `await_job` execution and its frozen arguments. The latest child Turn
+ID and the storage-clock deadline are fixed on the first registration. Parent-side delivery records the wait
 outcome and the originating Thread's scheduling work together.
 Timeout ends the wait. The child Turn owns the lifecycle of an admitted Job.
 
@@ -397,3 +406,9 @@ the Job ID, child reference, terminal status, and a bounded preview until a reas
 checkpoint consumes the notice or applies the matching terminal `await_job` result.
 An idle, open Thread can admit an automatic Turn when wakeup is enabled. Its
 `turn.queued` event has `data.source = "background"`, and its `inputMessageId` is null.
+
+`INTERRUPT` requires the target Turn ID. Cancellation and replacement admission commit in
+one transaction. The replacement follows the child Thread's FIFO queue and runs after the
+old Turn settles. Terminal settlement closes pending interactions. If a background reporting
+Turn fails before applying a result, the result can trigger one more wakeup. Explicit
+cancellation leaves the result available to a later user Turn.

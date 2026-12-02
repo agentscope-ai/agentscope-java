@@ -16,20 +16,28 @@
 
 package io.agentscope.durable;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import io.agentscope.durable.DurableMessages.Input;
 import io.agentscope.durable.DurableTypes.DelegationTarget;
 import io.agentscope.durable.DurableTypes.DelegationView;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionResult;
 import io.agentscope.durable.DurableTypes.ExecutionState;
+import io.agentscope.durable.DurableTypes.JobAction;
+import io.agentscope.durable.DurableTypes.JobCommand;
+import io.agentscope.durable.DurableTypes.TurnStatus;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.Function;
 
-/** Runs start_job, get_job and await_job against child Turns in the same Session backend. */
+/** Runs Job tools against child Turns in the same Session backend. */
 public final class DelegatedJobExecutor implements Executor {
     public static final String START = "start_job";
     public static final String GET = "get_job";
     public static final String AWAIT = "await_job";
+    public static final String LIST = "list_jobs";
+    public static final String CANCEL = "cancel_job";
+    public static final String UPDATE = "update_job";
 
     private final SessionBackend backend;
     private final Function<ExecutionRequest, DelegationTarget> targets;
@@ -63,23 +71,28 @@ public final class DelegatedJobExecutor implements Executor {
         if (!field.isMissingNode() && !field.isBoolean())
             return new ExecutionResult(
                     ExecutionState.FAILED, null, null, "wake_on_completion must be a boolean");
-        return receipt(
-                backend.delegation(request)
-                        .orElseGet(
-                                () -> {
-                                    var target = targets.apply(request);
-                                    boolean wake =
-                                            field.isMissingNode()
-                                                    ? target.wakeOnCompletion()
-                                                    : field.booleanValue();
-                                    return backend.delegate(
-                                            request,
-                                            new DelegationTarget(
-                                                    target.child(),
-                                                    target.input(),
-                                                    true,
-                                                    allowCompletionWakeups && wake));
-                                }));
+        try {
+            return receipt(
+                    backend.delegation(request)
+                            .orElseGet(
+                                    () -> {
+                                        var target = targets.apply(request);
+                                        boolean wake =
+                                                field.isMissingNode()
+                                                        ? target.wakeOnCompletion()
+                                                        : field.booleanValue();
+                                        return backend.delegate(
+                                                request,
+                                                new DelegationTarget(
+                                                        target.child(),
+                                                        target.input(),
+                                                        true,
+                                                        allowCompletionWakeups && wake,
+                                                        target.policy()));
+                                    }));
+        } catch (DurableException error) {
+            return failure(error);
+        }
     }
 
     @Override
@@ -100,16 +113,56 @@ public final class DelegatedJobExecutor implements Executor {
 
     private ExecutionResult observe(ExecutionRequest request) {
         var arguments = request.call().arguments();
-        var id = arguments.path("jobId");
         try {
-            String jobId = DurableJson.text(id.isTextual() ? id.asText() : null, "jobId");
+            if (LIST.equals(request.call().name())) {
+                String status = text(arguments, "status", false);
+                var limit = arguments.path("limit");
+                if (!limit.isMissingNode()
+                        && (!limit.isIntegralNumber() || !limit.canConvertToInt()))
+                    throw new DurableException(
+                            DurableException.Code.INVALID, "Invalid job page size");
+                return success(
+                        null,
+                        backend.jobs(
+                                request.thread(),
+                                status == null ? null : parse(TurnStatus.class, status),
+                                text(arguments, "cursor", false),
+                                limit.asInt(20)));
+            }
+            String jobId = DurableJson.text(text(arguments, "jobId", true), "jobId");
+            String turnId = text(arguments, "turnId", false);
+            if (turnId != null) DurableJson.text(turnId, "turnId");
             return switch (request.call().name()) {
-                case GET ->
-                        new ExecutionResult(
-                                ExecutionState.SUCCEEDED,
+                case GET -> success(jobId, backend.job(request.thread(), jobId, turnId));
+                case CANCEL ->
+                        success(
                                 jobId,
-                                DurableJson.value(backend.job(request.thread(), jobId)),
-                                null);
+                                backend.commandJob(
+                                        request.thread(),
+                                        new JobCommand(
+                                                request.executionId(),
+                                                jobId,
+                                                JobAction.CANCEL,
+                                                turnId,
+                                                null)));
+                case UPDATE -> {
+                    var action = parse(JobAction.class, text(arguments, "mode", true));
+                    if (action == JobAction.CANCEL
+                            || (action != JobAction.ENQUEUE) != (turnId != null))
+                        throw new DurableException(
+                                DurableException.Code.INVALID,
+                                "Use STEER or INTERRUPT with a turnId, or ENQUEUE without one");
+                    yield success(
+                            jobId,
+                            backend.commandJob(
+                                    request.thread(),
+                                    new JobCommand(
+                                            request.executionId(),
+                                            jobId,
+                                            action,
+                                            turnId,
+                                            Input.text(text(arguments, "message", true)))));
+                }
                 case AWAIT -> {
                     var timeout = arguments.path("timeoutMillis");
                     if (!timeout.isIntegralNumber() || !timeout.canConvertToLong())
@@ -123,10 +176,38 @@ public final class DelegatedJobExecutor implements Executor {
                                 DurableException.Code.INVALID, "Unknown job operation");
             };
         } catch (DurableException error) {
-            if (error.code() != DurableException.Code.INVALID
-                    && error.code() != DurableException.Code.NOT_FOUND) throw error;
-            return new ExecutionResult(ExecutionState.FAILED, null, null, error.getMessage());
+            return failure(error);
         }
+    }
+
+    private static String text(JsonNode arguments, String field, boolean required) {
+        var value = arguments.path(field);
+        if (value.isMissingNode() && !required) return null;
+        if (!value.isTextual() || value.textValue().isBlank())
+            throw new DurableException(
+                    DurableException.Code.INVALID, field + " must be non-blank text");
+        return value.textValue();
+    }
+
+    private static <E extends Enum<E>> E parse(Class<E> type, String text) {
+        try {
+            return Enum.valueOf(type, text);
+        } catch (IllegalArgumentException invalid) {
+            throw new DurableException(
+                    DurableException.Code.INVALID, "Invalid " + type.getSimpleName());
+        }
+    }
+
+    private static ExecutionResult success(String handle, Object content) {
+        return new ExecutionResult(
+                ExecutionState.SUCCEEDED, handle, DurableJson.value(content), null);
+    }
+
+    private static ExecutionResult failure(DurableException error) {
+        if (error.code() != DurableException.Code.INVALID
+                && error.code() != DurableException.Code.NOT_FOUND
+                && error.code() != DurableException.Code.CONFLICT) throw error;
+        return new ExecutionResult(ExecutionState.FAILED, null, null, error.getMessage());
     }
 
     private static ExecutionResult receipt(DelegationView view) {
