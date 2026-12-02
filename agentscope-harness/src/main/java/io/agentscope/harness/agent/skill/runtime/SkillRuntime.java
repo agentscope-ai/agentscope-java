@@ -67,7 +67,13 @@ public final class SkillRuntime {
         return catalogFor(context);
     }
 
-    static SkillCatalog catalogFor(RuntimeContext context) {
+    /**
+     * Returns the catalog bound to {@code context}, or an empty catalog when none is bound.
+     *
+     * <p>Request-scoped lookup for code that has no {@link SkillRuntime} instance (for example the
+     * shell tool attributing a command to a skill).
+     */
+    public static SkillCatalog catalogFor(RuntimeContext context) {
         if (context == null) {
             return SkillCatalog.empty();
         }

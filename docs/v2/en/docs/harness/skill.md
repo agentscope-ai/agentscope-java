@@ -202,8 +202,9 @@ Example: the team Git has a generic `code-reviewer`; the project's `workspace/sk
 | `skillRepositories(list)` | Replace all marketplaces at once |
 | `projectGlobalSkillsDir(path)` | Enable the project-global dir; skipped if missing |
 | `disableDynamicSkills()` | Turn off "re-merge before each reasoning"; merge once at build |
+| `skillCredentialProvider(provider)` | Per-invocation credential hook for shared skills; see [Per-user credentials](#per-user-credentials-for-shared-skills) |
 
-Subagents inherit the parent's marketplaces and project-global dir automatically.
+Subagents inherit the parent's marketplaces, project-global dir and credential provider automatically.
 
 When to use `disableDynamicSkills()`: one-shot tasks; or slow marketplace stores you don't want to refetch per turn. Usually don't touch it.
 
@@ -396,6 +397,36 @@ If a script installs dependencies or generates artifacts (`npm install`, `pip in
 ### Note: reading SKILL.md doesn't need the sandbox
 
 A common point of confusion: **reading** a skill (`load_skill_through_path` fetching `SKILL.md` / `references/`) goes through memory or the host filesystem and has nothing to do with the sandbox; only **running scripts via shell** requires the files to actually be inside the container. So even with projection disabled, or for a skill that ships no scripts at all, the agent can still read its instructions and reference material normally.
+
+## Per-user credentials for shared skills
+
+One shared skill package can serve many users, but a skill that calls an external service usually needs the caller's own API key. Keep values out of the package and out of the workspace: store them in the host (encrypted, keyed by the trusted user plus skill identity, and optionally the skill version), authorize the call, and hand them to the framework only for the one command that needs them.
+
+`skillCredentialProvider(...)` installs a `SkillCredentialProvider`. On each `execute` call harness checks whether the command references a visible skill's `<files-root>` (absolute or workspace-relative); if it does, the provider is called once immediately before execution:
+
+```java
+HarnessAgent agent = HarnessAgent.builder()
+        .skillRepository(new GitSkillRepository("https://github.com/your-org/team-skills.git"))
+        .skillCredentialProvider(invocation -> {
+            // invocation.userId()      authenticated caller (from RuntimeContext, not client input)
+            // invocation.skill()       resolved skill: name, source, id, frontmatter metadata
+            // invocation.filesRoot()   skill root the command references
+            // invocation.command()     the command about to run
+            return skillSecrets.resolve(invocation.userId(), invocation.skill().getSkillId());
+        })
+        .build();
+```
+
+- Return a map of environment variable names to values. It applies to that command only: it is never written to the skill directory, workspace, marketplace cache, snapshot, prompt, tool arguments/results or agent state, and the next command starts without it.
+- `null` or empty returns nothing. Commands that reference no skill root never call the provider, and the provider is optional.
+- Throw `SkillCredentialException` when the caller has not supplied the credential or may not use it. The command then does not run and the agent receives the message as a tool error, so a command is never executed with partial or stale credentials. Never put a credential value in that message.
+- Subagents inherit the provider.
+
+Injection is native where the backend supports it — Docker (`docker exec -e`), `LocalFilesystemWithShell`, and the durable local sandbox (process environment). Other sandbox backends inherit a one-shot shell `env` prefix, so values can appear in that backend's command text and logs; prefer a native backend for high-value secrets, or override `Sandbox.exec(..., environment)` in a custom backend.
+
+A shared skill may declare credential *requirements* in its frontmatter (names, descriptions, required flags, version) and the provider reads them from `invocation.skill().getMetadata()`. The package must never contain values or shared defaults.
+
+> **Trust boundary.** Per-user isolation keeps one caller from resolving another caller's row, but a skill authorized to receive a key can read and potentially exfiltrate it. Skill review, sandbox permissions, network egress policy and least-privilege tokens remain necessary. Do not automatically replay a command whose external side effects are uncertain.
 
 ## Tips
 

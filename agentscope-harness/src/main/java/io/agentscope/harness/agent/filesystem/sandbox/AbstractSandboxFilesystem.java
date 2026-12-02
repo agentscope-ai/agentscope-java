@@ -18,6 +18,7 @@ package io.agentscope.harness.agent.filesystem.sandbox;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.model.ExecuteResponse;
+import java.util.Map;
 
 /**
  * Filesystem abstraction that adds shell command execution (sandbox or remote host).
@@ -46,4 +47,39 @@ public interface AbstractSandboxFilesystem extends AbstractFilesystem {
      *         command output
      */
     ExecuteResponse execute(RuntimeContext runtimeContext, String command, Integer timeoutSeconds);
+
+    /**
+     * Execute a shell command with a per-invocation environment.
+     *
+     * <p>The environment participates in this call only: implementations must not persist it into
+     * the workspace, a snapshot, the sandbox configuration, or a later command. It is used by the
+     * skill credential hook to scope a resolved secret to one skill invocation.
+     *
+     * <p>The default refuses a non-empty environment instead of silently dropping it, so a command
+     * that needs credentials never runs with them missing. Implementations that support the channel
+     * override this method; {@code null} or empty {@code environment} always falls back to {@link
+     * #execute(RuntimeContext, String, Integer)}.
+     *
+     * @param runtimeContext per-call agent context; may be {@code null} when unavailable
+     * @param command full shell command string to execute
+     * @param timeoutSeconds maximum time in seconds to wait for the command to complete; {@code
+     *     null} uses the filesystem's default timeout
+     * @param environment extra environment variables for this command only; {@code null} or empty
+     *     for none
+     * @return the command result, with the same contract as {@link #execute(RuntimeContext,
+     *     String, Integer)}
+     * @throws UnsupportedOperationException when the environment is non-empty and this filesystem
+     *     cannot scope it to one command
+     */
+    default ExecuteResponse execute(
+            RuntimeContext runtimeContext,
+            String command,
+            Integer timeoutSeconds,
+            Map<String, String> environment) {
+        if (environment == null || environment.isEmpty()) {
+            return execute(runtimeContext, command, timeoutSeconds);
+        }
+        throw new UnsupportedOperationException(
+                "Per-invocation environment is not supported by " + getClass().getName());
+    }
 }

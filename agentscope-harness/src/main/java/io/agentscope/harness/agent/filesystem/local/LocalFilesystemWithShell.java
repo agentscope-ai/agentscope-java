@@ -334,6 +334,29 @@ public class LocalFilesystemWithShell extends LocalFilesystem implements Abstrac
     @Override
     public ExecuteResponse execute(
             RuntimeContext runtimeContext, String command, Integer timeoutSeconds) {
+        return executeWithEnvironment(runtimeContext, command, timeoutSeconds, Map.of());
+    }
+
+    /**
+     * Executes with extra environment variables layered on top of the configured environment for
+     * this process only. The host process environment is untouched, so a concurrent invocation
+     * cannot observe another caller's variables.
+     */
+    @Override
+    public ExecuteResponse execute(
+            RuntimeContext runtimeContext,
+            String command,
+            Integer timeoutSeconds,
+            Map<String, String> invocationEnvironment) {
+        return executeWithEnvironment(
+                runtimeContext, command, timeoutSeconds, invocationEnvironment);
+    }
+
+    private ExecuteResponse executeWithEnvironment(
+            RuntimeContext runtimeContext,
+            String command,
+            Integer timeoutSeconds,
+            Map<String, String> invocationEnvironment) {
         if (command == null || command.isBlank()) {
             return new ExecuteResponse("Error: Command must be a non-empty string.", 1, false);
         }
@@ -362,6 +385,9 @@ public class LocalFilesystemWithShell extends LocalFilesystem implements Abstrac
             if (!env.isEmpty()) {
                 pb.environment().clear();
                 pb.environment().putAll(env);
+            }
+            if (invocationEnvironment != null && !invocationEnvironment.isEmpty()) {
+                pb.environment().putAll(invocationEnvironment);
             }
 
             stdout = new StreamCapture(runtimeContext, false);

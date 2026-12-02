@@ -75,6 +75,15 @@ public final class RoutedSandboxFilesystem implements AbstractSandboxFilesystem 
     }
 
     @Override
+    public ExecuteResponse execute(
+            RuntimeContext runtimeContext,
+            String command,
+            Integer timeoutSeconds,
+            Map<String, String> environment) {
+        return primary.execute(runtimeContext, command, timeoutSeconds, environment);
+    }
+
+    @Override
     public AtomicJournalStorage journalStorage(RuntimeContext runtimeContext) {
         return composite.journalStorage(runtimeContext);
     }

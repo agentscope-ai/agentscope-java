@@ -41,6 +41,7 @@ import io.agentscope.harness.agent.memory.compaction.ToolResultEvictionConfig;
 import io.agentscope.harness.agent.middleware.DynamicSubagentsMiddleware;
 import io.agentscope.harness.agent.middleware.SubagentEntry;
 import io.agentscope.harness.agent.middleware.SubagentsMiddleware;
+import io.agentscope.harness.agent.skill.runtime.SkillCredentialProvider;
 import io.agentscope.harness.agent.subagent.AgentSpecLoader;
 import io.agentscope.harness.agent.subagent.DefaultAgentManager;
 import io.agentscope.harness.agent.subagent.SubagentDeclaration;
@@ -335,6 +336,7 @@ final class HarnessAgentBuilderSupport {
         final List<MiddlewareBase> capturedMiddlewares = List.copyOf(b.middlewares);
         final List<AgentSkillRepository> capturedSkillRepos = List.copyOf(b.skillRepositories);
         final Path capturedProjectGlobalSkillsDir = b.projectGlobalSkillsDir;
+        final SkillCredentialProvider capturedSkillCredentialProvider = b.skillCredentialProvider;
         final boolean capturedDisableFilesystemTools = b.disableFilesystemTools;
         final int capturedReadFileMaxChars = b.readFileMaxChars;
         final boolean capturedDisableShellTool = b.disableShellTool;
@@ -413,6 +415,9 @@ final class HarnessAgentBuilderSupport {
             if (!capturedSkillRepos.isEmpty()) sub.skillRepositories(capturedSkillRepos);
             if (capturedProjectGlobalSkillsDir != null) {
                 sub.projectGlobalSkillsDir(capturedProjectGlobalSkillsDir);
+            }
+            if (capturedSkillCredentialProvider != null) {
+                sub.skillCredentialProvider(capturedSkillCredentialProvider);
             }
             if (capturedBackend != null) sub.abstractFilesystem(capturedBackend);
             capturedJournal.accept(sub);
@@ -494,6 +499,7 @@ final class HarnessAgentBuilderSupport {
                 capturedLocalFilesystemSpec = b.localFilesystemSpec;
         final List<AgentSkillRepository> capturedSkillRepos = List.copyOf(b.skillRepositories);
         final Path capturedProjectGlobalSkillsDir = b.projectGlobalSkillsDir;
+        final SkillCredentialProvider capturedSkillCredentialProvider = b.skillCredentialProvider;
         final CompactionConfig capturedCompactionConfig = b.compactionConfig;
         final boolean capturedDisableCompaction = b.disableCompaction;
         final boolean capturedDisableRepeatedFailureGuard = b.disableRepeatedFailureGuard;
@@ -605,6 +611,9 @@ final class HarnessAgentBuilderSupport {
             if (!capturedSkillRepos.isEmpty()) sub.skillRepositories(capturedSkillRepos);
             if (capturedProjectGlobalSkillsDir != null) {
                 sub.projectGlobalSkillsDir(capturedProjectGlobalSkillsDir);
+            }
+            if (capturedSkillCredentialProvider != null) {
+                sub.skillCredentialProvider(capturedSkillCredentialProvider);
             }
 
             if (capturedPermissions != null) sub.permissionContext(capturedPermissions);

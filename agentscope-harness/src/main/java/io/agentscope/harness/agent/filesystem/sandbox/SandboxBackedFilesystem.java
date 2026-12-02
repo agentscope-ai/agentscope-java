@@ -100,9 +100,18 @@ public class SandboxBackedFilesystem extends BaseSandboxFilesystem implements Sa
     @Override
     public ExecuteResponse execute(
             RuntimeContext runtimeContext, String command, Integer timeoutSeconds) {
+        return execute(runtimeContext, command, timeoutSeconds, Map.of());
+    }
+
+    @Override
+    public ExecuteResponse execute(
+            RuntimeContext runtimeContext,
+            String command,
+            Integer timeoutSeconds,
+            Map<String, String> environment) {
         Sandbox active = requireSandbox(runtimeContext);
         try {
-            ExecResult result = active.exec(runtimeContext, command, timeoutSeconds);
+            ExecResult result = active.exec(runtimeContext, command, timeoutSeconds, environment);
             return new ExecuteResponse(
                     result.combinedOutput(), result.exitCode(), result.truncated());
         } catch (SandboxException.ExecStatusUnknownException e) {
@@ -116,6 +125,10 @@ public class SandboxBackedFilesystem extends BaseSandboxFilesystem implements Sa
                                     ? "\n" + e.getStderr()
                                     : "");
             return new ExecuteResponse(combined, e.getExitCode(), false, e.isTimedOut());
+        } catch (UnsupportedOperationException e) {
+            // A backend without a per-command environment: let the caller report it precisely
+            // instead of degrading to a generic sandbox error.
+            throw e;
         } catch (Exception e) {
             log.error("[sandbox-fs] execute failed: {}", command, e);
             return new ExecuteResponse("Internal sandbox error: " + e.getMessage(), -1, false);

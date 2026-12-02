@@ -261,6 +261,16 @@ public final class LocalSandboxClient implements SandboxClient<SandboxClientOpti
         @Override
         public ExecResult exec(RuntimeContext context, String command, Integer timeoutSeconds)
                 throws Exception {
+            return exec(context, command, timeoutSeconds, Map.of());
+        }
+
+        @Override
+        public ExecResult exec(
+                RuntimeContext context,
+                String command,
+                Integer timeoutSeconds,
+                Map<String, String> environment)
+                throws Exception {
             requireDirectory();
             int timeout = timeoutSeconds == null ? 30 : timeoutSeconds;
             if (timeout < 1)
@@ -275,6 +285,7 @@ public final class LocalSandboxClient implements SandboxClient<SandboxClientOpti
                                 .redirectOutput(output.toFile())
                                 .redirectError(errors.toFile());
                 builder.environment().putAll(state.environment);
+                if (environment != null) builder.environment().putAll(environment);
                 process = builder.start();
                 process.getOutputStream().close();
                 long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeout);

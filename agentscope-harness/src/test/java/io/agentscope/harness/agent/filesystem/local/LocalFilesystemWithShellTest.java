@@ -48,6 +48,7 @@ import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -79,6 +80,25 @@ class LocalFilesystemWithShellTest {
         assertEquals(
                 Charset.defaultCharset(),
                 LocalFilesystemWithShell.outputCharset("Windows 10", null));
+    }
+
+    @Test
+    void execute_invocationEnvironmentIsScopedToThatCommand(@TempDir Path tempDir) {
+        LocalFilesystemWithShell fs = new LocalFilesystemWithShell(tempDir);
+        String readValue = isWindows() ? "echo %AS_TEST_TOKEN%" : "printf '%s' \"$AS_TEST_TOKEN\"";
+        String readPresence =
+                isWindows()
+                        ? "if defined AS_TEST_TOKEN (echo set) else (echo unset)"
+                        : "printf '%s' \"${AS_TEST_TOKEN:-unset}\"";
+
+        ExecuteResponse withEnvironment =
+                fs.execute(null, readValue, 30, Map.of("AS_TEST_TOKEN", "one-shot"));
+        ExecuteResponse withoutEnvironment = fs.execute(null, readPresence, 30);
+
+        assertEquals("one-shot", withEnvironment.output().strip());
+        assertTrue(
+                withoutEnvironment.output().contains("unset"),
+                "the value must not leak into a later command: " + withoutEnvironment.output());
     }
 
     @Test
