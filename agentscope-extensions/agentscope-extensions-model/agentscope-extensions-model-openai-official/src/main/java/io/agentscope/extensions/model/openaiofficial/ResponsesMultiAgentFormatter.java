@@ -35,6 +35,7 @@ import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -241,8 +242,17 @@ public class ResponsesMultiAgentFormatter {
         // Include agent name prefix only in multi-turn context
         boolean includePrefix = messages.size() > 1;
 
-        for (Msg msg : messages) {
-            processMessage(msg, textBuffer, parts, includePrefix);
+        for (int msgIndex = 0; msgIndex < messages.size(); msgIndex++) {
+            Msg msg = messages.get(msgIndex);
+            Set<Integer> breakpointBlocks = ResponsesRequestMapper.resolveBreakpointBlocks(msg);
+            processMessage(msg, textBuffer, parts, includePrefix, breakpointBlocks);
+            // Mid-group CACHE_CONTROL=true places a boundary right after this message's blocks;
+            // the trailing message's boundary belongs after </history>.
+            if (msgIndex < messages.size() - 1
+                    && ResponsesRequestMapper.hasMessageCacheBreakpoint(msg)) {
+                flushText(textBuffer, parts);
+                markLastPartWithExplicitBreakpoint(parts);
+            }
         }
 
         textBuffer.append(HISTORY_END_TAG).append("\n");
@@ -251,6 +261,12 @@ public class ResponsesMultiAgentFormatter {
         parts.add(
                 ResponseInputContent.ofInputText(
                         ResponseInputText.builder().text(textBuffer.toString()).build()));
+
+        if (!messages.isEmpty()
+                && ResponsesRequestMapper.hasMessageCacheBreakpoint(
+                        messages.get(messages.size() - 1))) {
+            markLastPartWithExplicitBreakpoint(parts);
+        }
 
         return List.of(
                 ResponseInputItem.ofEasyInputMessage(
@@ -268,7 +284,8 @@ public class ResponsesMultiAgentFormatter {
             Msg msg,
             StringBuilder textBuffer,
             List<ResponseInputContent> parts,
-            boolean includePrefix) {
+            boolean includePrefix,
+            Set<Integer> breakpointBlocks) {
 
         String agentName = msg.getName();
         List<ContentBlock> blocks = msg.getContent();
@@ -276,17 +293,23 @@ public class ResponsesMultiAgentFormatter {
             return;
         }
 
-        for (ContentBlock block : blocks) {
+        for (int blockIndex = 0; blockIndex < blocks.size(); blockIndex++) {
+            ContentBlock block = blocks.get(blockIndex);
+            boolean markBreakpoint = breakpointBlocks.contains(blockIndex);
+            int sizeBefore = parts.size();
+            boolean bufferedTextBlock = false;
             if (block instanceof TextBlock tb) {
                 if (includePrefix) {
                     appendNamePrefix(textBuffer, agentName);
                 }
                 textBuffer.append(tb.getText()).append("\n");
+                bufferedTextBlock = true;
             } else if (block instanceof HintBlock hb) {
                 if (includePrefix) {
                     appendNamePrefix(textBuffer, agentName);
                 }
                 textBuffer.append(hb.getHint()).append("\n");
+                bufferedTextBlock = true;
             } else if (block instanceof ImageBlock ib) {
                 flushText(textBuffer, parts);
                 try {
@@ -305,6 +328,7 @@ public class ResponsesMultiAgentFormatter {
                         appendNamePrefix(textBuffer, agentName);
                     }
                     textBuffer.append("[Image - processing failed]\n");
+                    bufferedTextBlock = true;
                 }
             } else if (block instanceof DocumentBlock document) {
                 if (msg.getRole() == MsgRole.USER) {
@@ -317,6 +341,7 @@ public class ResponsesMultiAgentFormatter {
                         appendNamePrefix(textBuffer, agentName);
                     }
                     textBuffer.append(DocumentReferenceRenderer.render(document)).append("\n");
+                    bufferedTextBlock = true;
                 }
             } else if (block instanceof DataBlock db) {
                 flushText(textBuffer, parts);
@@ -336,6 +361,7 @@ public class ResponsesMultiAgentFormatter {
                         appendNamePrefix(textBuffer, agentName);
                     }
                     textBuffer.append("[Data - processing failed]\n");
+                    bufferedTextBlock = true;
                 }
             } else if (block instanceof ThinkingBlock tb) {
                 if (includePrefix) {
@@ -344,11 +370,40 @@ public class ResponsesMultiAgentFormatter {
                 String thinking = tb.getThinking();
                 if (thinking != null && !thinking.isEmpty()) {
                     textBuffer.append("[Thinking]: ").append(thinking).append("\n");
+                    bufferedTextBlock = true;
+                }
+            }
+            if (markBreakpoint) {
+                if (bufferedTextBlock) {
+                    flushTextWithBreakpoint(textBuffer, parts);
+                } else if (parts.size() > sizeBefore) {
+                    markLastPartWithExplicitBreakpoint(parts);
                 }
             }
             // Other block types (AudioBlock, VideoBlock, ToolUseBlock,
             // ToolResultBlock) are silently skipped. ToolUseBlock and
             // ToolResultBlock can never reach here
+        }
+    }
+
+    private void flushTextWithBreakpoint(
+            StringBuilder textBuffer, List<ResponseInputContent> parts) {
+        if (textBuffer.length() > 0) {
+            parts.add(
+                    ResponseInputContent.ofInputText(
+                            ResponseInputText.builder()
+                                    .text(textBuffer.toString())
+                                    .promptCacheBreakpoint(
+                                            ResponsesRequestMapper.EXPLICIT_TEXT_BREAKPOINT)
+                                    .build()));
+            textBuffer.setLength(0);
+        }
+    }
+
+    private static void markLastPartWithExplicitBreakpoint(List<ResponseInputContent> parts) {
+        if (!parts.isEmpty()) {
+            int lastIdx = parts.size() - 1;
+            parts.set(lastIdx, ResponsesRequestMapper.withExplicitBreakpoint(parts.get(lastIdx)));
         }
     }
 

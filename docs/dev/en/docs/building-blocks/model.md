@@ -403,6 +403,86 @@ A `ChatResponse` carries a list of content blocks (`TextBlock`, `ThinkingBlock`,
 
 In practice you usually call models indirectly via `ReActAgent`. For lightweight direct invocation, see `agentscope-examples/documentation/.../model/ModelRegistryExample.java`.
 
+### Explicit prompt caching
+
+Explicit prompt caching reuses Prefill computations for identical input prefixes across consecutive requests — such as long system prompts, tool definitions, multi-turn history, or reference documents — to reduce latency and input token cost. It caches prompt prefixes rather than model answers or session memory. When left unconfigured, AgentScope preserves default request payloads unchanged.
+
+#### Enabling auto-cache and TTL tiers
+
+Configure `GenerateOptions.promptCache(...)` with `PromptCacheConfig` and `PromptCacheTtl`:
+
+```java
+import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.PromptCacheConfig;
+import io.agentscope.core.model.PromptCacheTtl;
+
+// Enable automatic end-of-input explicit caching with 1-hour TTL
+GenerateOptions auto1h =
+        GenerateOptions.builder()
+                .promptCache(PromptCacheConfig.autoCache(PromptCacheTtl.ONE_HOUR))
+                .build();
+
+// Or require manual breakpoints only (default 5m TTL when omitted)
+GenerateOptions manual5m =
+        GenerateOptions.builder()
+                .promptCache(PromptCacheConfig.manualOnly(PromptCacheTtl.FIVE_MINUTES))
+                .build();
+```
+
+`PromptCacheTtl` provides two tiers: `FIVE_MINUTES` (`"5m"`, provider default) and `ONE_HOUR` (`"1h"`). `PromptCacheConfig` is designed cleanly around intent rather than wire quirks: `autoCache(...)` places an automatic breakpoint at the end of the input, while `manualOnly(...)` restricts explicit caching to manual breakpoints you declare.
+
+#### Manual message and block breakpoints
+
+Place deterministic manual breakpoints using `Msg.metadata` across both single-agent (`*ChatFormatter`) and multi-agent (`*MultiAgentFormatter`) formatters:
+
+- `MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS`: `Collection<Integer>` (such as `List.of(0)`) or a single `Integer` specifying 0-based content-block indices within a `Msg` where cache breakpoints should be placed (for example, caching block `0` holding a large reference document while leaving block `1` with the changing user question uncached).
+- `MessageMetadataKeys.CACHE_CONTROL`: `Boolean` marking the end of a whole message (`true`) or opting a message out (`false`).
+
+```java
+import io.agentscope.core.message.MessageMetadataKeys;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.TextBlock;
+import java.util.List;
+import java.util.Map;
+
+Msg promptWithBreakpoint =
+        Msg.builder()
+                .role(MsgRole.USER)
+                .content(
+                        List.of(
+                                TextBlock.builder().text(longReferenceDocument).build(),
+                                TextBlock.builder().text("Summarize the section above.").build()))
+                .metadata(Map.of(MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS, List.of(0)))
+                .build();
+```
+
+#### Reading cache usage metrics
+
+Both streaming and non-streaming calls — as well as aggregated `ReActAgent` usage — report cache activity on `ChatUsage`:
+
+- `getCachedTokens()`: input tokens served from cache hits (a subset of `getInputTokens()`).
+- `getCacheCreationTokens()`: input tokens used to write new cache entries (a subset of `getInputTokens()`).
+- `getCacheCreation5mTokens()`: cache creation tokens billed under the `5m` TTL tier.
+- `getCacheCreation1hTokens()`: cache creation tokens billed under the `1h` TTL tier.
+
+#### Protocol support matrix (Alibaba Cloud Bailian Qwen4)
+
+| Model module | Protocol | Auto-cache & TTL | Manual breakpoints | Notes |
+| --- | --- | --- | --- | --- |
+| `agentscope-extensions-model-openai` | OpenAI compatible Chat Completions | Supported (`prompt_cache_options`) | Supported (`prompt_cache_breakpoint`) | See [OpenAI](/dev/en/integration/model/openai) |
+| `agentscope-extensions-model-openai-official` | OpenAI compatible Responses | Supported (`prompt_cache_options`) | Supported (`prompt_cache_breakpoint`) | See [OpenAI Official](/dev/en/integration/model/openai-official) |
+| `agentscope-extensions-model-anthropic` | Anthropic compatible Messages | Supported (top-level `cache_control`) | Supported (block `cache_control`) | See [Anthropic](/dev/en/integration/model/anthropic) |
+| `agentscope-extensions-model-dashscope` | DashScope native API | Fails fast | Legacy `cacheControl(true)` / `CACHE_CONTROL` only | Use a compatible endpoint above for Qwen4 explicit caching; see [DashScope](/dev/en/integration/model/dashscope) |
+
+#### Constraints and compatibility notes
+
+- **Model scope**: Qwen4 explicit caching applies to Qwen4 series models on Alibaba Cloud Bailian compatible endpoints.
+- **Minimum prefix length**: cached prefixes must contain at least `1,024` tokens; shorter prefixes execute normally without creating a cache entry.
+- **Breakpoint and lookback limits**: providers retain up to `4` effective breakpoints per request (an active auto-cache breakpoint consumes `1`), and each breakpoint searches backward across at most `20` content blocks for a matching prefix.
+- **TTL renewal and upgrade billing**: hitting a valid cache extends expiration using `max(existingExpiry, cacheProcessStart + currentTtl)` while keeping the higher TTL tier; hitting a valid `5m` entry with a `1h` request re-creates the upgraded range at `1h` billing.
+- **Mutual exclusivity**: do not combine `GenerateOptions.promptCache(...)` with legacy `GenerateOptions.cacheControl(true)` on the same effective request (configuration validation fails fast).
+
 ### Generating structured output
 
 The agent layer offers a convenience overload for binding the model output to a Java POJO via `ReActAgent.call(msgs, structuredOutputClass, runtimeContext)`:

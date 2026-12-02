@@ -107,6 +107,52 @@ AnthropicChatModel model = AnthropicChatModel.builder()
 `IllegalArgumentException`。
 这些鉴权请求头由 SDK 管理，请通过 builder 配置，不要通过 `GenerateOptions.additionalHeaders` 添加。
 
+## 显式前缀缓存
+
+`AnthropicChatModel` 在 Anthropic Claude 模型与阿里云百炼 Qwen4 Anthropic 兼容端点（`/apps/anthropic`）支持显式前缀缓存：
+
+```java
+import io.agentscope.core.message.MessageMetadataKeys;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.PromptCacheConfig;
+import io.agentscope.core.model.PromptCacheTtl;
+import io.agentscope.extensions.model.anthropic.AnthropicChatModel;
+import java.util.List;
+import java.util.Map;
+
+AnthropicChatModel model =
+        AnthropicChatModel.builder()
+                .apiKey(System.getenv("DASHSCOPE_API_KEY"))
+                .baseUrl("https://<WorkspaceId>.cn-beijing.maas.aliyuncs.com/apps/anthropic")
+                .modelName("qwen4-max")
+                .stream(true)
+                .defaultOptions(
+                        GenerateOptions.builder()
+                                .promptCache(PromptCacheConfig.autoCache(PromptCacheTtl.ONE_HOUR))
+                                .build())
+                .build();
+
+Msg systemMsg =
+        Msg.builder()
+                .role(MsgRole.SYSTEM)
+                .content(
+                        List.of(
+                                TextBlock.builder().text(stableInstructions).build(),
+                                TextBlock.builder().text(perRequestNote).build()))
+                .metadata(Map.of(MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS, List.of(0)))
+                .build();
+```
+
+协议映射细节：
+- **自动缓存**：`PromptCacheConfig.autoCache(...)` 会在请求顶层生成 `cache_control: {"type": "ephemeral", ...}`，并按配置附加 `"5m"` 或 `"1h"` 的 `ttl`。若用户同时通过 `additionalBodyParams("cache_control", ...)` 传参，以用户参数优先。
+- **手动断点**：`MessageMetadataKeys.CACHE_CONTROL`（`true`）与 `MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS` 支持在系统消息、user/assistant 消息、客户端工具结果批次以及 `AnthropicMultiAgentFormatter` 对话中写入内容块级 `cache_control`。
+- **请求级 TTL 线程安全隔离**：`GenerateOptions.promptCache` 中的 `PromptCacheTtl` 按单次请求解析，不会修改共享 formatter 实例状态，并发请求时可安全覆盖模型级 `.cacheTtl(...)`。
+- **用量明细**：非流式响应与流式事件（`message_start` / `message_delta`）均会把 `cache_read_input_tokens`、`cache_creation_input_tokens` 及 `cache_creation.{ephemeral_5m_input_tokens, ephemeral_1h_input_tokens}` 解析到 `ChatUsage`，且不会重复计入 `prompt_tokens_details.cached_tokens`。
+- **旧版兼容**：原有 `GenerateOptions.cacheControl(true)` 仍会自动标记 system、tools 与末尾消息（支持在末尾消息设置 `MessageMetadataKeys.CACHE_CONTROL = false` 排除），且不能与 `GenerateOptions.promptCache(...)` 同时开启。跨协议选项与 Qwen4 限制见 [模型](/dev/zh/docs/building-blocks/model)。
+
 ## Spring Boot
 
 Spring Boot 应用可以使用 Anthropic starter：

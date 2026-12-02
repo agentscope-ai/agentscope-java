@@ -18,6 +18,7 @@ package io.agentscope.extensions.model.openai.formatter;
 import io.agentscope.core.formatter.ResponseFormat;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.PromptCacheConfig;
 import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.extensions.model.openai.dto.OpenAIMessage;
@@ -26,6 +27,7 @@ import io.agentscope.extensions.model.openai.dto.OpenAITool;
 import io.agentscope.extensions.model.openai.dto.OpenAIToolFunction;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.slf4j.Logger;
@@ -61,11 +63,13 @@ public class OpenAIChatFormatter extends OpenAIBaseFormatter {
                 result.add(openAIMsg);
             }
         }
+        normalizeCacheMarkers(result, shouldUsePromptCacheBreakpoint(msgs, null));
         return result;
     }
 
     @Override
     protected List<OpenAIMessage> doFormat(List<Msg> msgs, GenerateOptions options) {
+        validateCacheOptions(options);
         List<OpenAIMessage> result = new ArrayList<>();
         List<Boolean> cacheDirectives = new ArrayList<>();
         for (Msg msg : msgs) {
@@ -76,6 +80,7 @@ public class OpenAIChatFormatter extends OpenAIBaseFormatter {
             }
         }
         applyAutomaticCacheControl(result, cacheDirectives, options);
+        normalizeCacheMarkers(result, shouldUsePromptCacheBreakpoint(msgs, options));
         return result;
     }
 
@@ -159,6 +164,33 @@ public class OpenAIChatFormatter extends OpenAIBaseFormatter {
                 getOptionOrDefault(options, defaultOptions, GenerateOptions::getResponseFormat);
         if (responseFormat != null) {
             request.setResponseFormat(responseFormat);
+        }
+
+        // Apply prompt cache options (validate conflict with legacy cacheControl)
+        Boolean cacheControl =
+                getOptionOrDefault(options, defaultOptions, GenerateOptions::getCacheControl);
+        PromptCacheConfig promptCache =
+                PromptCacheConfig.mergeConfigs(
+                        options != null ? options.getPromptCache() : null,
+                        defaultOptions != null ? defaultOptions.getPromptCache() : null);
+        if (Boolean.TRUE.equals(cacheControl) && promptCache != null && !promptCache.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "GenerateOptions.cacheControl(true) cannot be combined with"
+                            + " GenerateOptions.promptCache(...)");
+        }
+        if (promptCache != null && !promptCache.isEmpty()) {
+            Map<String, Object> promptCacheOptions = new LinkedHashMap<>();
+            if (Boolean.TRUE.equals(promptCache.getAutoCache())) {
+                promptCacheOptions.put("mode", "implicit");
+            } else if (Boolean.FALSE.equals(promptCache.getAutoCache())) {
+                promptCacheOptions.put("mode", "explicit");
+            }
+            if (promptCache.getTtl() != null) {
+                promptCacheOptions.put("ttl", promptCache.getTtl().getValue());
+            }
+            if (!promptCacheOptions.isEmpty()) {
+                request.setPromptCacheOptions(promptCacheOptions);
+            }
         }
 
         // Apply additional body params (must be last to allow overriding)
@@ -294,6 +326,22 @@ public class OpenAIChatFormatter extends OpenAIBaseFormatter {
                             request.setResponseFormat(responseFormat);
                         }
 
+                        break;
+                    case "prompt_cache_options":
+                        if (value instanceof Map<?, ?> rawMap) {
+                            Map<String, Object> copy = new LinkedHashMap<>();
+                            rawMap.forEach(
+                                    (k, v) -> {
+                                        if (k != null) {
+                                            copy.put(String.valueOf(k), v);
+                                        }
+                                    });
+                            request.setPromptCacheOptions(copy);
+                        } else if (value != null) {
+                            throw new IllegalArgumentException(
+                                    "prompt_cache_options must be a Map, got: "
+                                            + value.getClass().getSimpleName());
+                        }
                         break;
                     default:
                         // Add unknown parameters to extraParams

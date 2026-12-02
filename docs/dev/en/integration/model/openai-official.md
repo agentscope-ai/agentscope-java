@@ -107,9 +107,53 @@ GenerateOptions options = GenerateOptions.builder()
 
 Encrypted reasoning content from previous turns is automatically replayed in multi-turn conversations via `Msg.metadata`. No manual management is needed.
 
+## Explicit prompt caching
+
+`OpenAIResponsesChatModel` supports explicit input prefix caching on OpenAI-compatible Responses endpoints such as Alibaba Cloud Bailian Qwen4:
+
+```java
+import io.agentscope.core.message.MessageMetadataKeys;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.PromptCacheConfig;
+import io.agentscope.core.model.PromptCacheTtl;
+import io.agentscope.extensions.model.openaiofficial.OpenAIResponsesChatModel;
+import java.util.List;
+import java.util.Map;
+
+OpenAIResponsesChatModel model =
+        OpenAIResponsesChatModel.builder()
+                .apiKey(System.getenv("DASHSCOPE_API_KEY"))
+                .baseUrl("https://<WorkspaceId>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1")
+                .modelName("qwen4-max")
+                .stream(true)
+                .generateOptions(
+                        GenerateOptions.builder()
+                                .promptCache(PromptCacheConfig.manualOnly(PromptCacheTtl.ONE_HOUR))
+                                .build())
+                .build();
+
+Msg inputWithBreakpoint =
+        Msg.builder()
+                .role(MsgRole.USER)
+                .content(
+                        List.of(
+                                TextBlock.builder().text(longDocument).build(),
+                                TextBlock.builder().text("What is the key conclusion?").build()))
+                .metadata(Map.of(MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS, List.of(0)))
+                .build();
+```
+
+Protocol details:
+- `PromptCacheConfig` maps `autoCache=true` to `prompt_cache_options.mode = "implicit"` and `autoCache=false` (or TTL-only `promptCache` without `autoCache=true`) explicitly to `mode = "explicit"`, with optional `ttl` (`"5m"` or `"1h"`). Manual `additionalBodyParams("prompt_cache_options", ...)` overrides take precedence if both are provided.
+- Manual whole-message (`CACHE_CONTROL = true`) and block-index (`CACHE_BREAKPOINT_BLOCKS`) breakpoints emit `prompt_cache_breakpoint: {"mode": "explicit"}` on `input_text`, `input_image`, and `input_file` content items across both single-agent and `ResponsesMultiAgentFormatter` flows.
+- Cache read tokens (`input_tokens_details.cached_tokens`), total write tokens, and per-TTL write breakdowns (`cache_write_tokens_details.ttl_5m_tokens` / `ttl_1h_tokens`) are populated on `ChatUsage`. Echoed `prompt_cache_options` (when present) are exposed in `ChatResponse` metadata under `openai.response.prompt_cache_options`. For general API usage and limits, see [Model](/dev/en/docs/building-blocks/model).
+
 ## Compatibility notes
 
-This module integrates via the OpenAI Java SDK and currently supports only the Responses API; Chat Completions API support may be added in the future. The following options are **not supported** and will fail-fast when set: `frequencyPenalty`, `presencePenalty`, `topK`, `seed`, `cacheControl`, `thinkingBudget`, `endpointPath`, per-request `additionalHeaders`, and per-request `additionalQueryParams`.
+This module integrates via the OpenAI Java SDK and currently supports only the Responses API; Chat Completions API support may be added in the future. Explicit prompt caching is supported through `GenerateOptions.promptCache`, whereas legacy `cacheControl` and the following options are **not supported** and fail fast when set: `frequencyPenalty`, `presencePenalty`, `topK`, `seed`, `cacheControl`, `thinkingBudget`, `endpointPath`, per-request `additionalHeaders`, and per-request `additionalQueryParams`.
 
 Responses-specific parameters are available through `GenerateOptions.additionalBodyParams` with a whitelist: `reasoning.summary`, `reasoning.context`, `reasoning.mode`, `service_tier`, `prompt_cache_key`, `prompt_cache_options`, `max_tool_calls`, `safety_identifier`, `store`, and `previous_response_id`.
 

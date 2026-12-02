@@ -55,6 +55,7 @@ public class GenerateOptions {
     private final Integer topK;
     private final Long seed;
     private final Boolean cacheControl;
+    private final PromptCacheConfig promptCache;
     private final Boolean parallelToolCalls;
     private final ResponseFormat responseFormat;
     private final Map<String, String> additionalHeaders;
@@ -86,6 +87,7 @@ public class GenerateOptions {
         this.topK = builder.topK;
         this.seed = builder.seed;
         this.cacheControl = builder.cacheControl;
+        this.promptCache = builder.promptCache;
         this.parallelToolCalls = builder.parallelToolCalls;
         this.responseFormat = builder.responseFormat;
         this.additionalHeaders =
@@ -344,6 +346,25 @@ public class GenerateOptions {
     }
 
     /**
+     * Gets the explicit input-prefix caching configuration.
+     *
+     * <p>Use {@link PromptCacheConfig#autoCache()} or {@link PromptCacheConfig#autoCache(PromptCacheTtl)}
+     * to enable automatic caching at the end of input, or {@link PromptCacheConfig#manualOnly()} /
+     * {@link PromptCacheConfig#manualOnly(PromptCacheTtl)} to combine with manual breakpoints via
+     * {@link io.agentscope.core.message.MessageMetadataKeys#CACHE_BREAKPOINT_BLOCKS} or {@link
+     * io.agentscope.core.message.MessageMetadataKeys#CACHE_CONTROL}.
+     *
+     * <p>Supported on OpenAI-compatible Chat Completions, OpenAI-compatible Responses, and
+     * Anthropic-compatible Messages. Mutually exclusive with legacy {@link #getCacheControl()} set
+     * to {@code true}.
+     *
+     * @return the explicit prompt cache configuration, or null if not set
+     */
+    public PromptCacheConfig getPromptCache() {
+        return promptCache;
+    }
+
+    /**
      * Gets whether parallel tool calls are enabled.
      *
      * <p>When true, enable parallel function calling during tool use.
@@ -502,6 +523,8 @@ public class GenerateOptions {
         builder.seed(primary.seed != null ? primary.seed : fallback.seed);
         builder.cacheControl(
                 primary.cacheControl != null ? primary.cacheControl : fallback.cacheControl);
+        builder.promptCache(
+                PromptCacheConfig.mergeConfigs(primary.promptCache, fallback.promptCache));
         builder.parallelToolCalls(
                 primary.parallelToolCalls != null
                         ? primary.parallelToolCalls
@@ -582,6 +605,7 @@ public class GenerateOptions {
         private Integer topK;
         private Long seed;
         private Boolean cacheControl;
+        private PromptCacheConfig promptCache;
         private Boolean parallelToolCalls;
         private ResponseFormat responseFormat;
         private Map<String, String> additionalHeaders;
@@ -848,6 +872,17 @@ public class GenerateOptions {
          */
         public Builder cacheControl(Boolean cacheControl) {
             this.cacheControl = cacheControl;
+            return this;
+        }
+
+        /**
+         * Sets the explicit input-prefix caching configuration.
+         *
+         * @param promptCache the prompt cache configuration, or null to leave unset
+         * @return this builder instance
+         */
+        public Builder promptCache(PromptCacheConfig promptCache) {
+            this.promptCache = promptCache;
             return this;
         }
 

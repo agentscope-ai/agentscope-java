@@ -15,7 +15,6 @@
  */
 package io.agentscope.extensions.model.openai.formatter;
 
-import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.ThinkingBlock;
@@ -72,6 +71,7 @@ public class OpenAIMultiAgentFormatter extends OpenAIChatFormatter {
 
     @Override
     protected List<OpenAIMessage> doFormat(List<Msg> msgs, GenerateOptions options) {
+        validateCacheOptions(options);
         List<OpenAIMessage> result = new ArrayList<>();
         List<Boolean> cacheDirectives = new ArrayList<>();
 
@@ -109,19 +109,25 @@ public class OpenAIMultiAgentFormatter extends OpenAIChatFormatter {
         }
 
         applyAutomaticCacheControl(result, cacheDirectives, options);
+        normalizeCacheMarkers(result, shouldUsePromptCacheBreakpoint(msgs, options));
         return result;
     }
 
     private Boolean applyMergedCacheControlMetadata(
             List<Msg> messages, OpenAIMessage mergedMessage) {
-        // A merged output has one content boundary, so the last explicit directive wins.
+        if (messages == null || messages.isEmpty()) {
+            return null;
+        }
+        Msg lastMessage = messages.get(messages.size() - 1);
+        if (Boolean.TRUE.equals(cacheControlDirective(lastMessage))) {
+            messageConverter.applyCacheControlFromMetadata(lastMessage, mergedMessage);
+        }
+        // Return the last explicit directive so CACHE_CONTROL=false on a trailing message still
+        // blocks automatic caching on the merged message.
         for (int i = messages.size() - 1; i >= 0; i--) {
-            Msg message = messages.get(i);
-            if (message.getMetadata() != null
-                    && message.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL)
-                            instanceof Boolean) {
-                messageConverter.applyCacheControlFromMetadata(message, mergedMessage);
-                return (Boolean) message.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL);
+            Boolean directive = cacheControlDirective(messages.get(i));
+            if (directive != null) {
+                return directive;
             }
         }
         return null;

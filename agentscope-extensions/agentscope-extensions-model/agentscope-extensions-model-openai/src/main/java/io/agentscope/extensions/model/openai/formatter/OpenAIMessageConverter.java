@@ -44,6 +44,7 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -84,17 +85,18 @@ public class OpenAIMessageConverter {
      * @return OpenAIMessage for OpenAI API
      */
     public OpenAIMessage convertToMessage(Msg msg, boolean hasMediaContent) {
+        Set<Integer> breakpointBlocks = OpenAIBaseFormatter.resolveBreakpointBlocks(msg);
         // Check if SYSTEM message contains tool result - treat as TOOL role
         OpenAIMessage result;
         if (msg.getRole() == MsgRole.SYSTEM && msg.hasContentBlocks(ToolResultBlock.class)) {
-            result = convertToolMessage(msg);
+            result = convertToolMessage(msg, breakpointBlocks);
         } else {
             result =
                     switch (msg.getRole()) {
-                        case SYSTEM -> convertSystemMessage(msg);
-                        case USER -> convertUserMessage(msg, hasMediaContent);
-                        case ASSISTANT -> convertAssistantMessage(msg);
-                        case TOOL -> convertToolMessage(msg);
+                        case SYSTEM -> convertSystemMessage(msg, breakpointBlocks);
+                        case USER -> convertUserMessage(msg, hasMediaContent, breakpointBlocks);
+                        case ASSISTANT -> convertAssistantMessage(msg, breakpointBlocks);
+                        case TOOL -> convertToolMessage(msg, breakpointBlocks);
                     };
         }
 
@@ -110,12 +112,40 @@ public class OpenAIMessageConverter {
      * @param msg The system message
      * @return OpenAIMessage
      */
-    private OpenAIMessage convertSystemMessage(Msg msg) {
-        String content = textExtractor.apply(msg);
-        OpenAIMessage.Builder builder =
-                OpenAIMessage.builder().role("system").content(content != null ? content : "");
+    private OpenAIMessage convertSystemMessage(Msg msg, Set<Integer> breakpointBlocks) {
+        OpenAIMessage.Builder builder = OpenAIMessage.builder().role("system");
         if (msg.getName() != null) {
             builder.name(sanitizeName(msg.getName()));
+        }
+        if (breakpointBlocks.isEmpty()) {
+            String content = textExtractor.apply(msg);
+            builder.content(content != null ? content : "");
+            return builder.build();
+        }
+        List<ContentBlock> blocks = msg.getContent();
+        List<OpenAIContentPart> parts = new ArrayList<>();
+        if (blocks != null) {
+            for (int i = 0; i < blocks.size(); i++) {
+                ContentBlock block = blocks.get(i);
+                OpenAIContentPart part = null;
+                if (block instanceof TextBlock tb) {
+                    part = OpenAIContentPart.text(tb.getText());
+                } else if (block instanceof HintBlock hb) {
+                    part = OpenAIContentPart.text(hb.getHint());
+                }
+                if (part != null) {
+                    if (breakpointBlocks.contains(i)) {
+                        part.setPromptCacheBreakpoint(
+                                OpenAIBaseFormatter.EXPLICIT_CACHE_BREAKPOINT);
+                    }
+                    parts.add(part);
+                }
+            }
+        }
+        if (!parts.isEmpty()) {
+            builder.content(parts);
+        } else {
+            builder.content("");
         }
         return builder.build();
     }
@@ -127,7 +157,8 @@ public class OpenAIMessageConverter {
      * @param hasMediaContent Whether the message contains media
      * @return OpenAIMessage
      */
-    private OpenAIMessage convertUserMessage(Msg msg, boolean hasMediaContent) {
+    private OpenAIMessage convertUserMessage(
+            Msg msg, boolean hasMediaContent, Set<Integer> breakpointBlocks) {
         OpenAIMessage.Builder builder = OpenAIMessage.builder().role("user");
 
         if (msg.getName() != null) {
@@ -141,6 +172,7 @@ public class OpenAIMessageConverter {
 
         // Optimization: pure text fast path
         if (!hasMediaContent
+                && breakpointBlocks.isEmpty()
                 && !blocks.isEmpty()
                 && blocks.size() == 1
                 && blocks.get(0) instanceof TextBlock) {
@@ -148,8 +180,8 @@ public class OpenAIMessageConverter {
             return builder.build();
         }
 
-        // Multi-modal path: build ContentPart list
-        List<OpenAIContentPart> contentParts = convertContentBlocks(blocks);
+        // Multi-modal or block-breakpoint path: build ContentPart list
+        List<OpenAIContentPart> contentParts = convertContentBlocks(blocks, breakpointBlocks);
 
         if (!contentParts.isEmpty()) {
             builder.content(contentParts);
@@ -165,12 +197,16 @@ public class OpenAIMessageConverter {
      * Convert content blocks to OpenAI content parts.
      *
      * @param blocks List of content blocks
+     * @param breakpointBlocks 0-based block indices to mark with explicit breakpoints
      * @return List of OpenAI content parts
      */
-    private List<OpenAIContentPart> convertContentBlocks(List<ContentBlock> blocks) {
+    private List<OpenAIContentPart> convertContentBlocks(
+            List<ContentBlock> blocks, Set<Integer> breakpointBlocks) {
         List<OpenAIContentPart> contentParts = new ArrayList<>();
 
-        for (ContentBlock block : blocks) {
+        for (int i = 0; i < blocks.size(); i++) {
+            ContentBlock block = blocks.get(i);
+            int sizeBefore = contentParts.size();
             if (block instanceof TextBlock tb) {
                 contentParts.add(OpenAIContentPart.text(tb.getText()));
             } else if (block instanceof ImageBlock ib) {
@@ -310,6 +346,11 @@ public class OpenAIMessageConverter {
             } else if (block instanceof ToolResultBlock) {
                 log.warn("ToolResultBlock is not supported in user messages");
             }
+            if (breakpointBlocks.contains(i) && contentParts.size() > sizeBefore) {
+                contentParts
+                        .get(contentParts.size() - 1)
+                        .setPromptCacheBreakpoint(OpenAIBaseFormatter.EXPLICIT_CACHE_BREAKPOINT);
+            }
         }
         return contentParts;
     }
@@ -320,21 +361,51 @@ public class OpenAIMessageConverter {
      * @param msg The assistant message
      * @return OpenAIMessage
      */
-    private OpenAIMessage convertAssistantMessage(Msg msg) {
+    private OpenAIMessage convertAssistantMessage(Msg msg, Set<Integer> breakpointBlocks) {
         OpenAIMessage.Builder builder = OpenAIMessage.builder().role("assistant");
 
-        // returnDirect tool deliveries put documents on assistant turns; the history keeps a
-        // reference there instead of losing the attachment.
-        String textContent = extractTextWithDocumentReferences(msg);
-        // Qwen3 and similar models in thinking mode may produce assistant messages with
-        // reasoning_content + tool_calls but null content. Due to @JsonInclude(NON_NULL),
-        // a null content would be omitted from the JSON, causing strict OpenAI-compatible
-        // APIs (e.g. vLLM) to reject with "Field required: input.messages.N.content".
-        // Always ensure content is present — use the actual text or fall back to "".
-        if (textContent != null && !textContent.isEmpty()) {
-            builder.content(textContent);
+        if (breakpointBlocks.isEmpty()) {
+            // returnDirect tool deliveries put documents on assistant turns; the history keeps a
+            // reference there instead of losing the attachment.
+            String textContent = extractTextWithDocumentReferences(msg);
+            // Qwen3 and similar models in thinking mode may produce assistant messages with
+            // reasoning_content + tool_calls but null content. Due to @JsonInclude(NON_NULL),
+            // a null content would be omitted from the JSON, causing strict OpenAI-compatible
+            // APIs (e.g. vLLM) to reject with "Field required: input.messages.N.content".
+            // Always ensure content is present — use the actual text or fall back to "".
+            if (textContent != null && !textContent.isEmpty()) {
+                builder.content(textContent);
+            } else {
+                builder.content("");
+            }
         } else {
-            builder.content("");
+            List<ContentBlock> blocks = msg.getContent();
+            List<OpenAIContentPart> parts = new ArrayList<>();
+            if (blocks != null) {
+                for (int i = 0; i < blocks.size(); i++) {
+                    ContentBlock block = blocks.get(i);
+                    OpenAIContentPart part = null;
+                    if (block instanceof TextBlock tb) {
+                        part = OpenAIContentPart.text(tb.getText());
+                    } else if (block instanceof HintBlock hb) {
+                        part = OpenAIContentPart.text(hb.getHint());
+                    } else if (block instanceof DocumentBlock db) {
+                        part = OpenAIContentPart.text(DocumentReferenceRenderer.render(db));
+                    }
+                    if (part != null) {
+                        if (breakpointBlocks.contains(i)) {
+                            part.setPromptCacheBreakpoint(
+                                    OpenAIBaseFormatter.EXPLICIT_CACHE_BREAKPOINT);
+                        }
+                        parts.add(part);
+                    }
+                }
+            }
+            if (!parts.isEmpty()) {
+                builder.content(parts);
+            } else {
+                builder.content("");
+            }
         }
 
         // Handle ThinkingBlock for reasoning models (e.g. Gemini via OpenRouter)
@@ -461,7 +532,7 @@ public class OpenAIMessageConverter {
      * @param msg The tool result message
      * @return OpenAIMessage
      */
-    private OpenAIMessage convertToolMessage(Msg msg) {
+    private OpenAIMessage convertToolMessage(Msg msg, Set<Integer> breakpointBlocks) {
         ToolResultBlock result = msg.getFirstContentBlock(ToolResultBlock.class);
         String toolCallId =
                 result != null && result.getId() != null
@@ -470,9 +541,14 @@ public class OpenAIMessageConverter {
 
         OpenAIMessage.Builder builder = OpenAIMessage.builder().role("tool").toolCallId(toolCallId);
 
-        // Check for multimodal content in tool result
-        if (result != null && hasMediaContent(result.getOutput())) {
-            List<OpenAIContentPart> parts = convertContentBlocks(result.getOutput());
+        // Check for multimodal content or block-level breakpoints in tool result
+        if (result != null
+                && (hasMediaContent(result.getOutput())
+                        || (!breakpointBlocks.isEmpty()
+                                && result.getOutput() != null
+                                && !result.getOutput().isEmpty()))) {
+            List<OpenAIContentPart> parts =
+                    convertContentBlocks(result.getOutput(), breakpointBlocks);
             builder.content(parts);
         } else {
             // Use provided converter for text-only or fallback

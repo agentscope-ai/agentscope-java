@@ -35,6 +35,8 @@ import io.agentscope.extensions.model.openai.dto.OpenAIContentPart;
 import io.agentscope.extensions.model.openai.dto.OpenAIMessage;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -93,9 +95,31 @@ public class OpenAIConversationMerger {
         // omitting the prefix makes it look like a standard chat request.
         boolean includePrefix = msgs.size() > 1;
         // Process all messages as history (similar to DashScopeConversationMerger)
-        for (Msg msg : msgs) {
+        for (int msgIndex = 0; msgIndex < msgs.size(); msgIndex++) {
+            Msg msg = msgs.get(msgIndex);
+            Set<Integer> breakpointBlocks = OpenAIBaseFormatter.resolveBreakpointBlocks(msg);
             processMessage(
-                    msg, roleFormatter, toolResultConverter, textBuffer, allParts, includePrefix);
+                    msg,
+                    roleFormatter,
+                    toolResultConverter,
+                    textBuffer,
+                    allParts,
+                    includePrefix,
+                    breakpointBlocks);
+            // Mid-group CACHE_CONTROL=true places a boundary right after this message's blocks;
+            // the trailing message's boundary belongs after </history> and is handled by the
+            // caller.
+            if (msgIndex < msgs.size() - 1
+                    && Boolean.TRUE.equals(OpenAIBaseFormatter.cacheControlDirective(msg))) {
+                flushTextWithBreakpoint(textBuffer, allParts, false);
+                if (!allParts.isEmpty()) {
+                    OpenAIContentPart lastPart = allParts.get(allParts.size() - 1);
+                    if (lastPart.getCacheControl() == null
+                            && lastPart.getPromptCacheBreakpoint() == null) {
+                        lastPart.setCacheControl(Map.of("type", "ephemeral"));
+                    }
+                }
+            }
         }
         textBuffer.append(HISTORY_END_TAG).append("\n");
 
@@ -113,7 +137,8 @@ public class OpenAIConversationMerger {
             Function<List<ContentBlock>, String> toolResultConverter,
             StringBuilder textBuffer,
             List<OpenAIContentPart> allParts,
-            boolean includePrefix) {
+            boolean includePrefix,
+            Set<Integer> breakpointBlocks) {
         String agentName = msg.getName();
 
         // Process all blocks
@@ -121,17 +146,23 @@ public class OpenAIConversationMerger {
         if (blocks == null) {
             blocks = new ArrayList<>();
         }
-        for (ContentBlock block : blocks) {
+        for (int blockIndex = 0; blockIndex < blocks.size(); blockIndex++) {
+            ContentBlock block = blocks.get(blockIndex);
+            boolean markBreakpoint = breakpointBlocks.contains(blockIndex);
+            int sizeBefore = allParts.size();
+            boolean bufferedTextBlock = false;
             if (block instanceof TextBlock tb) {
                 if (includePrefix) {
                     appendNamePrefix(textBuffer, agentName);
                 }
                 textBuffer.append(tb.getText()).append("\n");
+                bufferedTextBlock = true;
             } else if (block instanceof HintBlock hb) {
                 if (includePrefix) {
                     appendNamePrefix(textBuffer, agentName);
                 }
                 textBuffer.append(hb.getHint()).append("\n");
+                bufferedTextBlock = true;
 
             } else if (block instanceof ImageBlock imageBlock) {
                 // Flush existing text to a content part
@@ -149,6 +180,7 @@ public class OpenAIConversationMerger {
                             appendNamePrefix(textBuffer, agentName);
                         }
                         textBuffer.append("[Image - null source]\n");
+                        bufferedTextBlock = true;
                     } else {
                         String imageUrl = convertImageSourceToUrl(source);
                         allParts.add(OpenAIContentPart.imageUrl(imageUrl));
@@ -164,6 +196,7 @@ public class OpenAIConversationMerger {
                             .append("[Image - processing failed: ")
                             .append(errorMsg)
                             .append("]\n");
+                    bufferedTextBlock = true;
                 }
 
             } else if (block instanceof VideoBlock videoBlock) {
@@ -182,6 +215,7 @@ public class OpenAIConversationMerger {
                             appendNamePrefix(textBuffer, agentName);
                         }
                         textBuffer.append("[Video - null source]\n");
+                        bufferedTextBlock = true;
                     } else {
                         String videoUrl = convertVideoSourceToUrl(source);
                         allParts.add(OpenAIContentPart.videoUrl(videoUrl));
@@ -197,6 +231,7 @@ public class OpenAIConversationMerger {
                             .append("[Video - processing failed: ")
                             .append(errorMsg)
                             .append("]\n");
+                    bufferedTextBlock = true;
                 }
 
             } else if (block instanceof AudioBlock audioBlock) {
@@ -215,6 +250,7 @@ public class OpenAIConversationMerger {
                             appendNamePrefix(textBuffer, agentName);
                         }
                         textBuffer.append("[Audio - null source]\n");
+                        bufferedTextBlock = true;
                     } else if (source instanceof Base64Source b64) {
                         String audioData = b64.getData();
                         if (audioData == null || audioData.isEmpty()) {
@@ -223,6 +259,7 @@ public class OpenAIConversationMerger {
                                 appendNamePrefix(textBuffer, agentName);
                             }
                             textBuffer.append("[Audio - null or empty data]\n");
+                            bufferedTextBlock = true;
                         } else {
                             String format = detectAudioFormat(b64.getMediaType());
                             allParts.add(OpenAIContentPart.inputAudio(audioData, format));
@@ -235,6 +272,7 @@ public class OpenAIConversationMerger {
                                 appendNamePrefix(textBuffer, agentName);
                             }
                             textBuffer.append("[Audio - null or empty URL]\n");
+                            bufferedTextBlock = true;
                         } else {
                             log.warn(
                                     "URL-based audio not directly supported, using text"
@@ -243,6 +281,7 @@ public class OpenAIConversationMerger {
                                 appendNamePrefix(textBuffer, agentName);
                             }
                             textBuffer.append("[Audio URL: ").append(url).append("]\n");
+                            bufferedTextBlock = true;
                         }
                     } else {
                         log.warn("Unknown audio source type: {}", source.getClass());
@@ -250,6 +289,7 @@ public class OpenAIConversationMerger {
                             appendNamePrefix(textBuffer, agentName);
                         }
                         textBuffer.append("[Audio - unsupported source type]\n");
+                        bufferedTextBlock = true;
                     }
                 } catch (Exception e) {
                     String errorMsg =
@@ -260,6 +300,7 @@ public class OpenAIConversationMerger {
                             .append("[Audio - processing failed: ")
                             .append(errorMsg)
                             .append("]\n");
+                    bufferedTextBlock = true;
                 }
 
             } else if (block instanceof DataBlock db) {
@@ -277,6 +318,7 @@ public class OpenAIConversationMerger {
                             appendNamePrefix(textBuffer, agentName);
                         }
                         textBuffer.append("[Data - null source]\n");
+                        bufferedTextBlock = true;
                     } else {
                         String mimeType = MediaUtils.resolveMimeType(source);
                         if (mimeType.startsWith("image/")) {
@@ -297,6 +339,7 @@ public class OpenAIConversationMerger {
                                         .append("[Audio URL: ")
                                         .append(((URLSource) source).getUrl())
                                         .append("]\n");
+                                bufferedTextBlock = true;
                             }
                         } else {
                             if (includePrefix) {
@@ -306,6 +349,7 @@ public class OpenAIConversationMerger {
                                     .append("[Media - unsupported MIME type: ")
                                     .append(mimeType)
                                     .append("]\n");
+                            bufferedTextBlock = true;
                         }
                     }
                 } catch (Exception e) {
@@ -319,6 +363,7 @@ public class OpenAIConversationMerger {
                             .append("[Media - processing failed: ")
                             .append(errorMsg)
                             .append("]\n");
+                    bufferedTextBlock = true;
                 }
 
             } else if (block instanceof DocumentBlock doc) {
@@ -326,6 +371,7 @@ public class OpenAIConversationMerger {
                     appendNamePrefix(textBuffer, agentName);
                 }
                 textBuffer.append(DocumentReferenceRenderer.render(doc)).append("\n");
+                bufferedTextBlock = true;
 
             } else if (block instanceof ThinkingBlock thinkingBlock) {
                 // Include ThinkingBlock in conversation history for models that support reasoning
@@ -334,11 +380,13 @@ public class OpenAIConversationMerger {
                     String thinking = thinkingBlock.getThinking();
                     if (thinking != null && !thinking.isEmpty()) {
                         textBuffer.append("[Thinking]: ").append(thinking).append("\n");
+                        bufferedTextBlock = true;
                     }
                 } else {
                     String thinking = thinkingBlock.getThinking();
                     if (thinking != null && !thinking.isEmpty()) {
                         textBuffer.append("[Thinking]: ").append(thinking).append("\n");
+                        bufferedTextBlock = true;
                     }
                 }
             } else if (block instanceof ToolResultBlock toolResult) {
@@ -357,7 +405,29 @@ public class OpenAIConversationMerger {
                         .append("): ")
                         .append(finalResultText)
                         .append("\n");
+                bufferedTextBlock = true;
             }
+            if (markBreakpoint) {
+                if (bufferedTextBlock) {
+                    flushTextWithBreakpoint(textBuffer, allParts, true);
+                } else if (allParts.size() > sizeBefore) {
+                    allParts.get(allParts.size() - 1)
+                            .setPromptCacheBreakpoint(
+                                    OpenAIBaseFormatter.EXPLICIT_CACHE_BREAKPOINT);
+                }
+            }
+        }
+    }
+
+    private void flushTextWithBreakpoint(
+            StringBuilder textBuffer, List<OpenAIContentPart> allParts, boolean breakpoint) {
+        if (textBuffer.length() > 0) {
+            OpenAIContentPart part = OpenAIContentPart.text(textBuffer.toString());
+            if (breakpoint) {
+                part.setPromptCacheBreakpoint(OpenAIBaseFormatter.EXPLICIT_CACHE_BREAKPOINT);
+            }
+            allParts.add(part);
+            textBuffer.setLength(0);
         }
     }
 

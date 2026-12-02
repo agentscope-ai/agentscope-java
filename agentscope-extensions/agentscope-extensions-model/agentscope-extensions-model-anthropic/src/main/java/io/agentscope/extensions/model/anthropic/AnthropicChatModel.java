@@ -22,6 +22,7 @@ import com.anthropic.errors.AnthropicServiceException;
 import com.anthropic.models.messages.MessageCreateParams;
 import com.anthropic.models.messages.MessageParam;
 import com.anthropic.models.messages.RawMessageStreamEvent;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.model.ChatModelBase;
@@ -294,6 +295,7 @@ public class AnthropicChatModel extends ChatModelBase {
 
                                 GenerateOptions effectiveOptions =
                                         GenerateOptions.mergeOptions(options, defaultOptions);
+                                AnthropicBaseFormatter.validateCacheOptions(effectiveOptions);
                                 boolean cacheControlEnabled =
                                         effectiveOptions != null
                                                 && Boolean.TRUE.equals(
@@ -301,9 +303,10 @@ public class AnthropicChatModel extends ChatModelBase {
 
                                 // Extract and apply system message
                                 // (Anthropic-specific requirement);
-                                // adds cache_control when prompt caching is enabled
+                                // adds cache_control when prompt caching or manual system
+                                // breakpoints are configured
                                 formatter.applySystemMessage(
-                                        paramsBuilder, messages, cacheControlEnabled);
+                                        paramsBuilder, messages, effectiveOptions);
 
                                 // The leading system message has been applied to the `system`
                                 // field above. Exclude it from the message body so the system
@@ -315,16 +318,17 @@ public class AnthropicChatModel extends ChatModelBase {
                                     conversationMessages = messages.subList(1, messages.size());
                                 }
 
-                                // Use formatter to convert Msg to Anthropic
-                                // MessageParam
+                                // Use formatter to convert Msg to Anthropic MessageParam
                                 List<MessageParam> formattedMessages =
-                                        formatter.format(conversationMessages);
+                                        formatter.format(conversationMessages, effectiveOptions);
 
-                                // Apply automatic cache control strategy
+                                // Apply legacy automatic cache control strategy
                                 // (marks the last message to cache the conversation prefix)
-                                if (cacheControlEnabled) {
+                                if (cacheControlEnabled
+                                        && !isLastMessageCacheOptedOut(conversationMessages)) {
                                     formattedMessages =
-                                            formatter.applyCacheControl(formattedMessages);
+                                            formatter.applyCacheControl(
+                                                    formattedMessages, effectiveOptions);
                                 }
 
                                 for (MessageParam param : formattedMessages) {
@@ -422,6 +426,16 @@ public class AnthropicChatModel extends ChatModelBase {
             return Exceptions.retryExhausted(message.toString(), failure);
         }
         return new ModelException(message.toString(), cause, modelName, "anthropic");
+    }
+
+    private static boolean isLastMessageCacheOptedOut(List<Msg> messages) {
+        if (messages == null || messages.isEmpty()) {
+            return false;
+        }
+        Msg last = messages.get(messages.size() - 1);
+        return last != null
+                && last.getMetadata() != null
+                && Boolean.FALSE.equals(last.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL));
     }
 
     /**

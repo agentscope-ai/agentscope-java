@@ -17,6 +17,7 @@ package io.agentscope.extensions.model.anthropic.formatter;
 
 import com.anthropic.core.JsonValue;
 import com.anthropic.core.ObjectMappers;
+import com.anthropic.models.messages.CacheCreation;
 import com.anthropic.models.messages.Message;
 import com.anthropic.models.messages.RawMessageStreamEvent;
 import com.anthropic.models.messages.StopReason;
@@ -34,6 +35,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
@@ -123,6 +125,8 @@ public class AnthropicResponseParser {
         long baseInput = message.usage().inputTokens();
         long cacheRead = message.usage().cacheReadInputTokens().orElse(0L);
         long cacheCreate = message.usage().cacheCreationInputTokens().orElse(0L);
+        long cacheCreate5m = extractCacheCreation5m(message.usage().cacheCreation());
+        long cacheCreate1h = extractCacheCreation1h(message.usage().cacheCreation());
         long reasoning =
                 message.usage()
                         .outputTokensDetails()
@@ -134,6 +138,8 @@ public class AnthropicResponseParser {
                         .outputTokens((int) message.usage().outputTokens())
                         .cachedTokens((int) cacheRead)
                         .cacheCreationTokens((int) cacheCreate)
+                        .cacheCreation5mTokens((int) cacheCreate5m)
+                        .cacheCreation1hTokens((int) cacheCreate1h)
                         .reasoningTokens((int) reasoning)
                         .time(Duration.between(startTime, Instant.now()).toMillis() / 1000.0)
                         .build();
@@ -159,6 +165,8 @@ public class AnthropicResponseParser {
         int inputTokens;
         int cachedTokens;
         int cacheCreationTokens;
+        int cacheCreation5mTokens;
+        int cacheCreation1hTokens;
         final List<Map<String, Object>> citations = new ArrayList<>();
     }
 
@@ -217,6 +225,10 @@ public class AnthropicResponseParser {
                     (int) (startUsage.inputTokens() + cacheReadTokens + cacheCreationTokens);
             usageState.cachedTokens = (int) cacheReadTokens;
             usageState.cacheCreationTokens = (int) cacheCreationTokens;
+            usageState.cacheCreation5mTokens =
+                    (int) extractCacheCreation5m(startUsage.cacheCreation());
+            usageState.cacheCreation1hTokens =
+                    (int) extractCacheCreation1h(startUsage.cacheCreation());
         }
 
         // Content block delta - text
@@ -338,6 +350,16 @@ public class AnthropicResponseParser {
                     deltaUsage
                             .cacheCreationInputTokens()
                             .orElse((long) usageState.cacheCreationTokens);
+            long cacheCreation5mTokens =
+                    extractDeltaCacheCreationTokens(
+                            deltaUsage._additionalProperties(),
+                            "ephemeral_5m_input_tokens",
+                            usageState.cacheCreation5mTokens);
+            long cacheCreation1hTokens =
+                    extractDeltaCacheCreationTokens(
+                            deltaUsage._additionalProperties(),
+                            "ephemeral_1h_input_tokens",
+                            usageState.cacheCreation1hTokens);
             long inputTokens =
                     deltaUsage.inputTokens().isPresent()
                             ? deltaUsage.inputTokens().get() + cacheReadTokens + cacheCreationTokens
@@ -352,6 +374,8 @@ public class AnthropicResponseParser {
                             .inputTokens((int) inputTokens)
                             .cachedTokens((int) cacheReadTokens)
                             .cacheCreationTokens((int) cacheCreationTokens)
+                            .cacheCreation5mTokens((int) cacheCreation5mTokens)
+                            .cacheCreation1hTokens((int) cacheCreation1hTokens)
                             .outputTokens((int) deltaUsage.outputTokens())
                             .reasoningTokens((int) reasoningTokens)
                             .time(Duration.between(startTime, Instant.now()).toMillis() / 1000.0)
@@ -416,5 +440,48 @@ public class AnthropicResponseParser {
             log.warn("Failed to parse tool input JSON for tool {}: {}", toolName, e.getMessage());
             return Map.of();
         }
+    }
+
+    private static long extractCacheCreation5m(Optional<CacheCreation> cacheCreationOpt) {
+        if (cacheCreationOpt == null || cacheCreationOpt.isEmpty()) {
+            return 0L;
+        }
+        CacheCreation cc = cacheCreationOpt.get();
+        var field = cc._ephemeral5mInputTokens();
+        return field != null ? field.asKnown().orElse(0L) : cc.ephemeral5mInputTokens();
+    }
+
+    private static long extractCacheCreation1h(Optional<CacheCreation> cacheCreationOpt) {
+        if (cacheCreationOpt == null || cacheCreationOpt.isEmpty()) {
+            return 0L;
+        }
+        CacheCreation cc = cacheCreationOpt.get();
+        var field = cc._ephemeral1hInputTokens();
+        return field != null ? field.asKnown().orElse(0L) : cc.ephemeral1hInputTokens();
+    }
+
+    private static long extractDeltaCacheCreationTokens(
+            Map<String, JsonValue> additional, String key, int fallback) {
+        if (additional == null) {
+            return fallback;
+        }
+        JsonValue ccRaw = additional.get("cache_creation");
+        if (ccRaw == null || ccRaw.isMissing()) {
+            return fallback;
+        }
+        Optional<?> objOpt = ccRaw.asObject();
+        if (objOpt == null || objOpt.isEmpty() || !(objOpt.get() instanceof Map<?, ?> ccMap)) {
+            return fallback;
+        }
+        Object val = ccMap.get(key);
+        if (val instanceof JsonValue numVal) {
+            Optional<?> numOpt = numVal.asNumber();
+            if (numOpt != null && numOpt.isPresent() && numOpt.get() instanceof Number n) {
+                return n.longValue();
+            }
+        } else if (val instanceof Number n) {
+            return n.longValue();
+        }
+        return fallback;
     }
 }

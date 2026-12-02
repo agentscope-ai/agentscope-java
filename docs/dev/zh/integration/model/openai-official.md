@@ -107,9 +107,53 @@ GenerateOptions options = GenerateOptions.builder()
 
 前序轮次的加密推理内容会通过 `Msg.metadata` 自动在多轮对话中回放，无需手动管理。
 
+## 显式前缀缓存
+
+`OpenAIResponsesChatModel` 在阿里云百炼 Qwen4 等 OpenAI 兼容 Responses 端点支持显式输入前缀缓存：
+
+```java
+import io.agentscope.core.message.MessageMetadataKeys;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.PromptCacheConfig;
+import io.agentscope.core.model.PromptCacheTtl;
+import io.agentscope.extensions.model.openaiofficial.OpenAIResponsesChatModel;
+import java.util.List;
+import java.util.Map;
+
+OpenAIResponsesChatModel model =
+        OpenAIResponsesChatModel.builder()
+                .apiKey(System.getenv("DASHSCOPE_API_KEY"))
+                .baseUrl("https://<WorkspaceId>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1")
+                .modelName("qwen4-max")
+                .stream(true)
+                .generateOptions(
+                        GenerateOptions.builder()
+                                .promptCache(PromptCacheConfig.manualOnly(PromptCacheTtl.ONE_HOUR))
+                                .build())
+                .build();
+
+Msg inputWithBreakpoint =
+        Msg.builder()
+                .role(MsgRole.USER)
+                .content(
+                        List.of(
+                                TextBlock.builder().text(longDocument).build(),
+                                TextBlock.builder().text("这篇文档的核心结论是什么？").build()))
+                .metadata(Map.of(MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS, List.of(0)))
+                .build();
+```
+
+协议映射细节：
+- `PromptCacheConfig` 会把 `autoCache=true` 映射为 `prompt_cache_options.mode = "implicit"`，把 `autoCache=false`（或未开启 `autoCache` 的仅 TTL 配置）显式映射为 `mode = "explicit"`，并附带可选 `ttl`（`"5m"` 或 `"1h"`）。若同时通过 `additionalBodyParams("prompt_cache_options", ...)` 传参，手动参数优先级更高。
+- 整条消息断点（`CACHE_CONTROL = true`）与内容块断点（`CACHE_BREAKPOINT_BLOCKS`）会在单 Agent 和 `ResponsesMultiAgentFormatter` 路径中为 `input_text`、`input_image`、`input_file` 项附加 `prompt_cache_breakpoint: {"mode": "explicit"}`。
+- 响应中的缓存读取量（`input_tokens_details.cached_tokens`）、写入总量以及分 TTL 创建明细（`cache_write_tokens_details.ttl_5m_tokens` / `ttl_1h_tokens`）会统一解析到 `ChatUsage`；服务端回传的 `prompt_cache_options` 会记录到响应 metadata 的 `openai.response.prompt_cache_options`。通用配置与 Qwen4 限制见 [模型](/dev/zh/docs/building-blocks/model)。
+
 ## 兼容性说明
 
-本模块通过 OpenAI Java SDK 集成，暂时只支持 Responses API，未来会考虑支持 Chat Completions API。以下选项**不支持**，设置非空值时会 fail-fast：`frequencyPenalty`、`presencePenalty`、`topK`、`seed`、`cacheControl`、`thinkingBudget`、`endpointPath`、每请求级 `additionalHeaders` 和 `additionalQueryParams`。
+本模块通过 OpenAI Java SDK 集成，暂时只支持 Responses API，未来会考虑支持 Chat Completions API。显式前缀缓存请使用 `GenerateOptions.promptCache`；旧版 `cacheControl` 以及以下选项**不支持**，设置非空值时会 fail-fast：`frequencyPenalty`、`presencePenalty`、`topK`、`seed`、`cacheControl`、`thinkingBudget`、`endpointPath`、每请求级 `additionalHeaders` 和 `additionalQueryParams`。
 
 Responses 专有参数通过 `GenerateOptions.additionalBodyParams` 白名单键透传：`reasoning.summary`、`reasoning.context`、`reasoning.mode`、`service_tier`、`prompt_cache_key`、`prompt_cache_options`、`max_tool_calls`、`safety_identifier`、`store`、`previous_response_id`。
 

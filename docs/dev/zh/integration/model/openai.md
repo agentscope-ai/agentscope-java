@@ -59,6 +59,51 @@ String text = reply.getTextContent();
 
 模型返回的结束原因保持原样。这项处理不改变结构化输出校验及重试策略。
 
+## 显式前缀缓存
+
+`OpenAIChatModel` 在阿里云百炼 Qwen4 等 OpenAI 兼容端点（`compatible-mode/v1`）支持显式输入前缀缓存：
+
+```java
+import io.agentscope.core.message.MessageMetadataKeys;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.PromptCacheConfig;
+import io.agentscope.core.model.PromptCacheTtl;
+import io.agentscope.extensions.model.openai.OpenAIChatModel;
+import java.util.List;
+import java.util.Map;
+
+OpenAIChatModel model =
+        OpenAIChatModel.builder()
+                .apiKey(System.getenv("DASHSCOPE_API_KEY"))
+                .baseUrl("https://<WorkspaceId>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1")
+                .modelName("qwen4-max")
+                .stream(true)
+                .generateOptions(
+                        GenerateOptions.builder()
+                                .promptCache(PromptCacheConfig.autoCache(PromptCacheTtl.ONE_HOUR))
+                                .build())
+                .build();
+
+Msg userMsg =
+        Msg.builder()
+                .role(MsgRole.USER)
+                .content(
+                        List.of(
+                                TextBlock.builder().text(longDocument).build(),
+                                TextBlock.builder().text("请概括这份文档。").build()))
+                .metadata(Map.of(MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS, List.of(0)))
+                .build();
+```
+
+协议映射细节：
+- `GenerateOptions.promptCache(...)` 会将 `autoCache=true` 映射为 `prompt_cache_options.mode = "implicit"`（即官网文档定义的输入末尾自动显式缓存），将 `autoCache=false` 映射为 `mode = "explicit"`（仅使用手动断点），并按需附加 `"5m"` / `"1h"` 的 `ttl`。
+- 单 Agent 与多 Agent formatter 均支持整条消息断点（`CACHE_CONTROL = true`）和内容块索引断点（`CACHE_BREAKPOINT_BLOCKS`），在对应内容块上写入 `prompt_cache_breakpoint: {"mode": "explicit"}`。开启 `promptCache` 时，旧版 `cache_control` 标记会被统一归一化为 `prompt_cache_breakpoint`，避免同一请求混用两种标记。
+- 流式请求配置 `PromptCacheConfig` 时，除非用户通过 `additionalBodyParams` 显式覆盖，否则自动开启 `stream_options.include_usage` 以确保返回缓存用量。
+- `GenerateOptions.promptCache(...)` 与旧版 `GenerateOptions.cacheControl(true)` 互斥。更多 `ChatUsage` 明细与 Qwen4 限制见 [模型](/dev/zh/docs/building-blocks/model)。
+
 ## Spring Boot
 
 Spring Boot 应用可以使用 OpenAI starter：
