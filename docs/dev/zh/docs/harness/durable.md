@@ -578,7 +578,9 @@ SessionBackend 的服务中，将 `remote.handler(authorizer)` 挂载到 `/inter
 Worker 在该路径下打开 `GET commands/stream`，持久受理后用 `POST receipts` 确认，
 执行事件通过 `POST events` 回传。断线后，未获回执的命令可在投递租约到期后重投，
 Hands 根据原执行 ID 去重。Hands 从持久账本补发事件，直到 Brain 确认。该私有流与
-用户 Session 事件流独立。HTTP 通道支持最大 16 MiB 的内联命令和执行事件。
+用户 Session 事件流独立。单条内联命令或执行事件的上限为 16 MiB。批次编码后超限时，
+Brain 会将其拆成多条投递，单个工具命令必须能放进一条投递。事件回传失败后，Hands
+会在账本中保留事件并安排重试，其他 Session 可以继续回传。
 
 ### RocketMQ 执行
 
@@ -1153,7 +1155,8 @@ destroy 必须幂等并确认资源已不存在。
 需要提前准备 Sandbox 时，可在 Session 准入阶段调用 `requestPreparation(binding)`，
 也可通过宿主准入 Outbox 补提交。准备请求可在重启后恢复。`start()` 会处理该队列，
 宿主管理的 Dispatcher 也可直接调用 `tickPreparation()`。准备期间，使用该绑定的执行
-进入 Worker 的重试路径。创建结果未获确认时，保留原身份供后续核实。
+进入 Worker 的重试路径。Worker 在沙箱就绪后才记录工具的首次派发。创建结果未获确认时，
+保留原身份供后续核实。
 
 LocalSandboxClient 是显式选择的开发适配，需要 POSIX shell 和 Python 3，命令具有宿主权限。
 内联 FileEntry/DirEntry 和环境变量只初始化一次，副本进程必须共享原文件系统。

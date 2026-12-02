@@ -227,7 +227,10 @@ public final class SseHandsWorker implements AutoCloseable {
                     Thread.currentThread().interrupt();
                     return;
                 } catch (IOException | RuntimeException failure) {
-                    if (running) errors.accept(failure);
+                    if (running) {
+                        store.deferPublication(key, pollInterval);
+                        errors.accept(failure);
+                    }
                 }
             }
         } catch (RuntimeException failure) {

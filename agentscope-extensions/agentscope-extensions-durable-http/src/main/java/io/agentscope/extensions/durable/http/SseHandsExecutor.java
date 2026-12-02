@@ -129,12 +129,15 @@ public final class SseHandsExecutor implements ManagedExecutor, BatchDispatchExe
 
     @Override
     public ExecutionResult startExecution(ExecutionRequest request) {
+        HandsMailbox.checkedRequestSize(request);
         return bound().startExecution(request);
     }
 
     @Override
     public void dispatchBatch(Lease lease, List<ExecutionRequest> requests) {
         var queued = bound();
+        // Keep one fenced staging transaction. Only transport deliveries are partitioned.
+        requests.forEach(HandsMailbox::checkedRequestSize);
         var batch = queued.stageBatch(lease, requests);
         if (batch != null) {
             try {

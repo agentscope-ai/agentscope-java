@@ -244,6 +244,12 @@ public final class SandboxBindings implements AutoCloseable {
                     Objects.requireNonNull(resolver.apply(resource), "Sandbox target");
             }
 
+            public void prepareStart(ExecutionRequest request) {
+                verify(request);
+                // Once ready, a later preparation request cannot close the admission gate.
+                entry(resource, true);
+            }
+
             public ExecutionResult startExecution(ExecutionRequest request) {
                 var invocation = mapped(request);
                 return entry(resource, true).executor().startExecution(invocation);

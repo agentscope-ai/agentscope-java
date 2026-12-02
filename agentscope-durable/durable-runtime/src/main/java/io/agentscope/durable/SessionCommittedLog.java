@@ -150,7 +150,8 @@ public final class SessionCommittedLog {
                         ? (reverse ? head.sequence + 1 : 0)
                         : position(tx, session, head, cursor);
         if (!reverse && position < head.retained
-                || reverse && cursor != null && position - 1 < head.retained) throw expired();
+                || reverse && cursor != null && head.retained > 0 && position - 1 <= head.retained)
+            throw expired();
         var events = new ArrayList<PublicEvent>();
         if (reverse) {
             for (long i = position - 1; i > head.retained && events.size() < limit; i--)

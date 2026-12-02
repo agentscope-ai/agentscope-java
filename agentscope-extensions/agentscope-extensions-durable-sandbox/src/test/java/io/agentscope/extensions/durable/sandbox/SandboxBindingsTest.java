@@ -129,6 +129,7 @@ class SandboxBindingsTest {
             dispatcher.requestPreparation(binding);
             var executor = dispatcher.executor(binding, tool);
             assertThrows(DurableException.class, () -> executor.validateStart(request));
+            assertThrows(DurableException.class, () -> executor.prepareStart(request));
             assertThrows(DurableException.class, () -> executor.startExecution(request));
             assertEquals(0, fixture.creations.get());
         }
@@ -141,6 +142,25 @@ class SandboxBindingsTest {
             executor.validateStart(request);
             executor.startExecution(request);
             assertEquals(ExecutionState.SUCCEEDED, terminal(executor, request).state());
+            assertEquals(1, fixture.creations.get());
+        }
+    }
+
+    @Test
+    void preparationAfterAdmissionCannotStrandTheTool() throws Exception {
+        var fixture = new Fixture();
+        var request = request("late-preparation", "printf once >> effects");
+        try (var records = JdbcRecordStore.sqlite(directory.resolve("late-prepare.db"));
+                var worker = manager(records, fixture, new AtomicBoolean());
+                var dispatcher = manager(records, fixture, new AtomicBoolean())) {
+            var executor = worker.executor(binding, tool);
+            executor.prepareStart(request);
+            dispatcher.requestPreparation(binding);
+            dispatcher.tickPreparation();
+            assertEquals(ExecutionState.NOT_FOUND, executor.query(request, null).state());
+            executor.startExecution(request);
+            assertEquals(ExecutionState.SUCCEEDED, terminal(executor, request).state());
+            assertEquals("once", Files.readString(fixture.last.root().resolve("effects")));
             assertEquals(1, fixture.creations.get());
         }
     }

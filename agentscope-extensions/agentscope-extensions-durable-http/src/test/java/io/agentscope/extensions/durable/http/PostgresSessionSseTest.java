@@ -210,6 +210,18 @@ class PostgresSessionSseTest {
                                 resumed.read(tasks, duringDisconnect.events().size()));
                     }
                 }
+                var history = writer.events(KEY, null, 100).events();
+                var first = history.get(0).cursor();
+                var second = history.get(1).cursor();
+                assertTrue(writer.eventsBefore(KEY, first, 10).events().isEmpty());
+                writer.pruneEvents(KEY, first);
+                assertEquals(
+                        DurableException.Code.CURSOR_EXPIRED,
+                        assertThrows(
+                                        DurableException.class,
+                                        () -> writer.eventsBefore(KEY, second, 10))
+                                .code());
+                assertEquals(second, writer.events(KEY, first, 1).cursor());
                 writer.pruneEvents(KEY, writer.events(KEY, baseline.cursor(), 100).highWatermark());
                 var fresh = writer.snapshot(KEY);
                 assertEquals(fresh.cursor(), writer.events(KEY, fresh.cursor(), 100).cursor());

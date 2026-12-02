@@ -18,6 +18,7 @@ package io.agentscope.extensions.durable.http;
 
 import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
+import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.ExecutionMessages;
 import io.agentscope.durable.ExecutionMessages.Command;
@@ -26,6 +27,8 @@ import io.agentscope.durable.ExecutionMessages.Kind;
 import io.agentscope.durable.store.RecordStore;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -79,15 +82,62 @@ final class HandsMailbox {
         leaseMillis = deliveryLease.toMillis();
     }
 
+    // Batch hashes and lease tokens have fixed serialized widths. Each extra array element
+    // adds exactly its UTF-8 JSON and, after the first element, one comma.
+    private static final int EMPTY_BATCH_BYTES =
+            deliveryBytes(new Message(ExecutionMessages.batch(List.of()), null));
+
+    private static int deliveryBytes(Message message) {
+        return DurableJson.value(new Delivery(message, new UUID(0, 0).toString()))
+                .toString()
+                .getBytes(StandardCharsets.UTF_8)
+                .length;
+    }
+
+    static int checkedRequestSize(ExecutionRequest request) {
+        int bytes = DurableJson.value(request).toString().getBytes(StandardCharsets.UTF_8).length;
+        if ((long) EMPTY_BATCH_BYTES + bytes > DurableHttp.MAX_REQUEST_BYTES)
+            throw new DurableException(DurableException.Code.INVALID, "Hands command is too large");
+        return bytes;
+    }
+
+    private static List<List<ExecutionRequest>> batches(List<ExecutionRequest> requests) {
+        var batches = new ArrayList<List<ExecutionRequest>>();
+        int start = 0;
+        long bytes = EMPTY_BATCH_BYTES;
+        for (int i = 0; i < requests.size(); i++) {
+            int size = checkedRequestSize(requests.get(i));
+            if (i > start && bytes + 1 + size > DurableHttp.MAX_REQUEST_BYTES) {
+                batches.add(requests.subList(start, i));
+                start = i;
+                bytes = EMPTY_BATCH_BYTES;
+            }
+            bytes += (i > start ? 1L : 0L) + size;
+        }
+        batches.add(requests.subList(start, requests.size()));
+        return batches;
+    }
+
     void publish(Message message) {
         message.validate(route);
+        if (message.batch() != null) {
+            var requests = message.batch().requests();
+            for (var group : batches(requests)) {
+                enqueue(
+                        group.size() == requests.size()
+                                ? message
+                                : new Message(ExecutionMessages.batch(group), null));
+            }
+        } else {
+            if (deliveryBytes(message) > DurableHttp.MAX_REQUEST_BYTES)
+                throw new DurableException(
+                        DurableException.Code.INVALID, "Hands command is too large");
+            enqueue(message);
+        }
+    }
+
+    private void enqueue(Message message) {
         var pending = new Pending(message, null, 0);
-        byte[] bytes =
-                DurableJson.value(new Delivery(message, UUID.randomUUID().toString()))
-                        .toString()
-                        .getBytes(StandardCharsets.UTF_8);
-        if (bytes.length > DurableHttp.MAX_REQUEST_BYTES)
-            throw new DurableException(DurableException.Code.INVALID, "Hands command is too large");
         boolean inserted =
                 records.transaction(
                         scope(message.id()),

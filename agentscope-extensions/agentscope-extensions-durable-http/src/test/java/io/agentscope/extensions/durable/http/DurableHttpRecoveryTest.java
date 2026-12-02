@@ -17,6 +17,7 @@ package io.agentscope.extensions.durable.http;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -35,13 +36,17 @@ import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.permission.PermissionContextState;
 import io.agentscope.core.permission.PermissionMode;
 import io.agentscope.core.tool.Toolkit;
+import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableRuntime;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionResult;
 import io.agentscope.durable.DurableTypes.ExecutionState;
 import io.agentscope.durable.DurableTypes.PublicEvent;
+import io.agentscope.durable.DurableTypes.RunStepRef;
 import io.agentscope.durable.DurableTypes.SessionKey;
+import io.agentscope.durable.DurableTypes.ThreadKey;
+import io.agentscope.durable.DurableTypes.ToolCall;
 import io.agentscope.durable.DurableTypes.TurnStatus;
 import io.agentscope.durable.ExecutionMessages;
 import io.agentscope.durable.ExecutionMessages.Kind;
@@ -122,6 +127,118 @@ class DurableHttpRecoveryTest {
                 for (var schema : schemas.values())
                     statement.execute("DROP SCHEMA " + schema + " CASCADE");
             }
+    }
+
+    private static ExecutionRequest request(String session, String id, String data) {
+        return new ExecutionRequest(
+                id,
+                new ThreadKey(new SessionKey("tenant", session), "main"),
+                "turn",
+                new ToolCall(
+                                "call-" + id,
+                                "hands",
+                                "echo",
+                                DurableJson.value(Map.of("value", data)))
+                        .withOrigin(new RunStepRef("run", "step")));
+    }
+
+    @Test
+    void splitOversizedBatchAndRejectUndeliverableSingleBeforeStaging() {
+        var data = "界".repeat(3 * 1024 * 1024);
+        var first = request("batch", "first", data);
+        var second = request("batch", "second", data);
+        var batch = List.of(first, second);
+        try (var records = open(directory.resolve("payload.db"));
+                var executor = new SseHandsExecutor()) {
+            executor.bind("hands", new TransactionalSessionBackend(records), LiveEvents.none());
+            var mailbox = new HandsMailbox(records, "hands", Duration.ofMinutes(1));
+            // Replay an already staged logical batch twice, as after loss of the publisher.
+            var logical = new HandsMailbox.Message(ExecutionMessages.batch(batch), null);
+            mailbox.publish(logical);
+            mailbox.publish(logical);
+            var seen = new ArrayList<String>();
+            for (int i = 0; i < 2; i++) {
+                var delivery = mailbox.claim();
+                assertEquals(1, delivery.message().batch().requests().size());
+                seen.add(delivery.message().batch().requests().get(0).executionId());
+            }
+            assertTrue(seen.containsAll(List.of("first", "second")));
+            var impossible = request("batch", "impossible", data + data);
+            assertEquals(
+                    DurableException.Code.INVALID,
+                    assertThrows(
+                                    DurableException.class,
+                                    () -> executor.dispatchBatch(null, List.of(first, impossible)))
+                            .code());
+            assertEquals(ExecutionState.NOT_FOUND, executor.query(first, null).state());
+            assertEquals(
+                    DurableException.Code.INVALID,
+                    assertThrows(DurableException.class, () -> executor.startExecution(impossible))
+                            .code());
+            assertEquals(ExecutionState.NOT_FOUND, executor.query(impossible, null).state());
+        }
+    }
+
+    @Test
+    void failedPostsLeaveRoomForAnotherSessionAndRemainRetryable() throws Exception {
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        var root = URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/");
+        var healthyPosted = new CountDownLatch(1);
+        var retried = new CountDownLatch(1);
+        var recover = new AtomicBoolean();
+        try (var records = open(directory.resolve("failed-posts.db"));
+                var worker =
+                        SseHandsWorker.builder(root, "hands", records, ignored -> null)
+                                .pollInterval(POLL)
+                                .onError(ignored -> {})
+                                .build()) {
+            var ledger = new TransactionalExecutionStore(records, "hands", ignored -> {});
+            for (int i = 0; i < 33; i++) {
+                var r = request("session-" + i, "id-" + i, "small");
+                ledger.admit(r);
+                ledger.denyStart(
+                        ledger.claim(r, "owner", Duration.ofMinutes(1)).orElseThrow(), "denied");
+            }
+            var lastKey = ledger.pendingPublications(33).get(32);
+            var healthy = ledger.pendingEvents(lastKey, 1).get(0).request().executionId();
+            server.createContext(
+                    "/events",
+                    exchange -> {
+                        try (exchange) {
+                            var event =
+                                    DurableJson.parse(
+                                            new String(
+                                                    exchange.getRequestBody().readAllBytes(),
+                                                    StandardCharsets.UTF_8));
+                            boolean last =
+                                    healthy.equals(event.at("/request/executionId").asText());
+                            if (!last && !recover.get()) {
+                                exchange.sendResponseHeaders(403, -1);
+                                return;
+                            }
+                            byte[] ok =
+                                    DurableJson.value(
+                                                    Map.of(
+                                                            "version",
+                                                            DurableHttp.VERSION,
+                                                            "result",
+                                                            true))
+                                            .toString()
+                                            .getBytes(StandardCharsets.UTF_8);
+                            exchange.sendResponseHeaders(200, ok.length);
+                            exchange.getResponseBody().write(ok);
+                            if (last) healthyPosted.countDown();
+                            else retried.countDown();
+                        }
+                    });
+            server.start();
+            worker.start();
+            assertTrue(healthyPosted.await(AWAIT_DEADLINE_SECONDS, TimeUnit.SECONDS));
+            recover.set(true);
+            assertTrue(retried.await(AWAIT_DEADLINE_SECONDS, TimeUnit.SECONDS));
+        } finally {
+            server.stop(0);
+        }
     }
 
     private static AgentScopeAdapter echoAdapter() {

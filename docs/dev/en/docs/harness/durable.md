@@ -667,7 +667,10 @@ durable admission. Execution events use `POST events`. If a connection drops, co
 without receipts become eligible when their delivery leases expire. The original
 execution IDs let Hands deduplicate redelivery. Hands retries events from its ledger until
 Brain confirms them. This private stream is separate from the public Session event stream.
-The HTTP transport supports inline command and event payloads up to 16 MiB.
+The HTTP transport supports inline commands and events up to 16 MiB each. Brain splits
+a batch across deliveries when the encoded commands would exceed that limit. A single
+command must fit in one delivery. If an event POST fails, Hands keeps the event in its
+ledger and schedules a retry while other Sessions continue publishing.
 
 ### RocketMQ execution
 
@@ -1353,7 +1356,8 @@ For an environment that needs early Sandbox preparation, call
 `requestPreparation(binding)` during Session admission or replay the request from the
 host's admission outbox. The request persists across restart. `start()` processes the
 queue, and a host-managed dispatcher can instead call `tickPreparation()`. An execution
-using this binding waits in the Worker retry path while preparation is pending. An
+using this binding waits in the Worker retry path while preparation is pending. The Worker
+records its first tool dispatch only after the sandbox is ready. An
 unconfirmed creation retains its original identity for reconciliation.
 
 LocalSandboxClient is an explicit development option requiring POSIX shell and Python 3.
