@@ -113,7 +113,7 @@ HarnessAgent.builder()
 - **ISOLATED**（默认）：子 agent 有自己独立的工作区（如果声明里 `workspace.path` 没写，框架会自动开一个子目录）。子 agent 的运行时状态按"父 sessionId × 用户"分桶——同一用户在不同对话里 spawn 同名子 agent 也互不污染。
 - **SHARED**：子 agent 直接用主工作区。适合子 agent 的输出会被父立即读到的情况（例如 `general-purpose`）。
 
-**沙箱模式**：父 agent 使用沙箱时，声明式子 agent 会各自 acquire 一个沙箱（`general-purpose` 例外——它共享父沙箱）。`USER` 作用域下执行锁按 `{agentId}/{userId}` 加锁，父子不会互相阻塞；`GLOBAL` 作用域只有一个 slot，父子共用——call 内 spawn 的子 agent 会一直阻塞在父持有的租约上，不要与子 agent 同用。
+**沙箱模式**：父 agent 使用沙箱时，ISOLATED 声明式子 agent 会安装**自己的**沙箱上下文与工作区投影——不再继承父的（调用方通过 `externalSandbox` / `externalSandboxState` 显式共享的方式仍然有效），因此子 agent 看到的是自己的投影而非父的。`general-purpose` 是例外——它共享父沙箱。`USER` 作用域下执行锁按 `{agentId}/{userId}` 加锁，父子不会互相阻塞；`GLOBAL` 作用域不能与子 agent 组合——构建期会直接报错拒绝，否则 call 内 spawn 的子 agent 会阻塞在父已持有的租约上。
 
 ## 同步还是后台？
 

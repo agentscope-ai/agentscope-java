@@ -24,7 +24,9 @@ import io.agentscope.core.agent.StreamOptions;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.harness.agent.HarnessAgent;
+import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.middleware.SubagentEntry;
+import io.agentscope.harness.agent.sandbox.SandboxContext;
 import io.agentscope.harness.agent.tool.AgentSpawnTool;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.util.HashMap;
@@ -178,13 +180,7 @@ public final class DefaultAgentManager {
 
     public Mono<Msg> invokeAgent(
             Agent agent, String sessionId, String userId, String prompt, RuntimeContext parentRc) {
-        RuntimeContext ctx =
-                parentRc != null
-                        ? RuntimeContext.builder(parentRc)
-                                .sessionId(sessionId)
-                                .userId(userId)
-                                .build()
-                        : RuntimeContext.builder().sessionId(sessionId).userId(userId).build();
+        RuntimeContext ctx = childContext(sessionId, userId, parentRc);
         if (agent instanceof ReActAgent react) {
             return react.call(List.of(userMessage(prompt)), ctx);
         }
@@ -233,13 +229,7 @@ public final class DefaultAgentManager {
             RuntimeContext parentRc) {
         Flux<Event> childFlux;
         StreamOptions effective = options != null ? options : StreamOptions.defaults();
-        RuntimeContext ctx =
-                parentRc != null
-                        ? RuntimeContext.builder(parentRc)
-                                .sessionId(sessionId)
-                                .userId(userId)
-                                .build()
-                        : RuntimeContext.builder().sessionId(sessionId).userId(userId).build();
+        RuntimeContext ctx = childContext(sessionId, userId, parentRc);
         if (agent instanceof ReActAgent react) {
             childFlux = react.stream(List.of(userMessage(prompt)), effective, ctx);
         } else if (agent instanceof HarnessAgent harness) {
@@ -252,6 +242,32 @@ public final class DefaultAgentManager {
 
     public WorkspaceManager getWorkspaceManager() {
         return workspaceManager;
+    }
+
+    /**
+     * Builds the child's runtime context from the parent's. A child agent must install its own
+     * filesystem and sandbox defaults: the framework-default {@code AbstractFilesystem} and
+     * {@code SandboxContext} inherited from the parent are stripped (caller-managed sandbox
+     * sharing through {@code externalSandbox} / {@code externalSandboxState} is preserved), so an
+     * ISOLATED declared subagent installs its own sandbox context and workspace projection
+     * instead of silently reusing the parent's.
+     */
+    static RuntimeContext childContext(String sessionId, String userId, RuntimeContext parent) {
+        RuntimeContext child =
+                parent == null
+                        ? RuntimeContext.builder().sessionId(sessionId).userId(userId).build()
+                        : RuntimeContext.builder(parent)
+                                .sessionId(sessionId)
+                                .userId(userId)
+                                .build();
+        child.put(AbstractFilesystem.class, null);
+        SandboxContext parentSandbox = parent == null ? null : parent.get(SandboxContext.class);
+        if (parentSandbox != null
+                && parentSandbox.getExternalSandbox() == null
+                && parentSandbox.getExternalSandboxState() == null) {
+            child.put(SandboxContext.class, null);
+        }
+        return child;
     }
 
     private static Msg userMessage(String prompt) {
