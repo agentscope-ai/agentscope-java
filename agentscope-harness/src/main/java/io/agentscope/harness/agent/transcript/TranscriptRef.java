@@ -18,6 +18,10 @@ package io.agentscope.harness.agent.transcript;
 /**
  * Identifies a session transcript in a multi-tenant layout:
  * {@code {tenant}/{agentId}/{sessionId}/...}.
+ *
+ * <p>A transcript keyed on the workspace's sessions route fills the same three segments with
+ * {@code agents}, the agent id and {@code sessions/{sessionId}}; see {@link
+ * ObjectStoreTranscriptStore#onSessionsRoute}.
  */
 public record TranscriptRef(String tenant, String agentId, String sessionId) {
 
