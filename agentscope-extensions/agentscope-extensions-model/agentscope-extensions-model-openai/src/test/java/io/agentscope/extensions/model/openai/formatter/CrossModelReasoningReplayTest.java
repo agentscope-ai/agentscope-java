@@ -23,16 +23,24 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import io.agentscope.core.ReActAgent;
+import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.agent.ThreadKey;
 import io.agentscope.core.agent.accumulator.ReasoningContext;
+import io.agentscope.core.message.AssistantMessage;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
+import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultMessage;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ModelProvenance;
+import io.agentscope.core.state.AgentState;
+import io.agentscope.core.state.InMemoryAgentStateStore;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.extensions.model.openai.OpenAIChatModel;
 import io.agentscope.extensions.model.openai.dto.OpenAIFunction;
@@ -545,6 +553,531 @@ class CrossModelReasoningReplayTest {
         assertEquals(2, mockServer.getRequestCount());
     }
 
+    @Test
+    void resumesPreUpgradePendingSignedToolCallOnSameModelAndEndpointWithoutForwardingToUnrelated()
+            throws Exception {
+        String baseUrl = mockServer.url("/v1").toString();
+        String altBaseUrl = mockServer.url("/alt/v1").toString();
+        String modelName = "google/gemini-3-pro-preview";
+
+        // Pre-upgrade completed turn (untagged) followed by pre-upgrade pending signed tool call
+        OpenAIReasoningDetail oldDetail =
+                reasoningDetail("rs_old", "reasoning.text", "google-gemini-v1", "old thinking");
+        Msg oldUntaggedAnswer =
+                persistRoundTrip(
+                        AssistantMessage.builder()
+                                .name("assistant")
+                                .content(
+                                        List.of(
+                                                ThinkingBlock.builder()
+                                                        .thinking("old thinking")
+                                                        .metadata(
+                                                                Map.of(
+                                                                        ThinkingBlock
+                                                                                .METADATA_REASONING_DETAILS,
+                                                                        List.of(oldDetail)))
+                                                        .build(),
+                                                TextBlock.builder().text("old answer").build()))
+                                .build());
+
+        OpenAIReasoningDetail pendingDetail = new OpenAIReasoningDetail();
+        pendingDetail.setId("call_1");
+        pendingDetail.setType("reasoning.encrypted");
+        pendingDetail.setFormat("google-gemini-v1");
+        pendingDetail.setData("sig-gemini-1");
+        Msg pendingUntaggedCall =
+                persistRoundTrip(
+                        AssistantMessage.builder()
+                                .name("assistant")
+                                .content(
+                                        List.of(
+                                                ThinkingBlock.builder()
+                                                        .thinking("check weather")
+                                                        .metadata(
+                                                                Map.of(
+                                                                        ThinkingBlock
+                                                                                .METADATA_REASONING_DETAILS,
+                                                                        List.of(pendingDetail)))
+                                                        .build(),
+                                                ToolUseBlock.builder()
+                                                        .id("call_1")
+                                                        .name("get_weather")
+                                                        .input(Map.of("city", "Beijing"))
+                                                        .metadata(
+                                                                Map.of(
+                                                                        ToolUseBlock
+                                                                                .METADATA_THOUGHT_SIGNATURE,
+                                                                        "sig-gemini-1"))
+                                                        .build()))
+                                .build());
+        Msg toolResult1 =
+                ToolResultMessage.builder()
+                        .result(
+                                ToolResultBlock.of(
+                                        "call_1",
+                                        "get_weather",
+                                        TextBlock.builder().text("sunny").build()))
+                        .build();
+        Msg syntheticReminder =
+                Msg.builder()
+                        .role(MsgRole.USER)
+                        .content(TextBlock.builder().text("continue tool loop").build())
+                        .metadata(Map.of(Msg.METADATA_SYNTHETIC, Boolean.TRUE))
+                        .build();
+        List<Msg> resumeHistory =
+                List.of(
+                        userMsg("older question"),
+                        oldUntaggedAnswer,
+                        userMsg("check weather and book flight"),
+                        pendingUntaggedCall,
+                        toolResult1,
+                        syntheticReminder);
+
+        // 1. Default fail-closed: without declaring legacy provenance, untagged pending call is
+        // stripped
+        mockServer.enqueue(simpleSseAnswer("default stripped"));
+        OpenAIChatModel defaultModel =
+                OpenAIChatModel.builder()
+                        .apiKey("test-key")
+                        .baseUrl(baseUrl)
+                        .modelName(modelName)
+                        .stream(true)
+                        .build();
+        collectTurn(defaultModel, resumeHistory);
+        JsonNode defaultMessages = takeRequestMessages();
+        assertFalse(defaultMessages.path(1).has("reasoning_details"));
+        assertFalse(defaultMessages.path(3).has("reasoning_details"));
+        assertFalse(
+                defaultMessages
+                        .path(3)
+                        .path("tool_calls")
+                        .path(0)
+                        .path("function")
+                        .has("thought_signature"));
+
+        // 2. Per-session upgrade backfill on the same model & endpoint: preserves pending signed
+        // call on first attempt while still stripping earlier completed untagged turn and never
+        // mutating original persisted messages
+        List<Msg> upgradedHistory =
+                ModelProvenance.backfillPendingToolCallProvenance(
+                        resumeHistory,
+                        OpenAIReasoningReplayPolicy.PROVIDER_OPENAI,
+                        modelName,
+                        OpenAIReasoningReplayPolicy.endpointFingerprint(baseUrl));
+        assertFalse(ModelProvenance.hasProvenance(pendingUntaggedCall));
+        assertFalse(ModelProvenance.hasProvenance(upgradedHistory.get(1)));
+        assertTrue(ModelProvenance.hasProvenance(upgradedHistory.get(3)));
+
+        mockServer.enqueue(
+                sseResponse(
+                        """
+                        {"id":"gem-2","object":"chat.completion.chunk","model":"google/gemini-3-pro-preview","choices":[{
+                          "index":0,
+                          "delta":{
+                            "role":"assistant",
+                            "tool_calls":[{
+                              "index":0,"id":"call_2","type":"function",
+                              "thought_signature":"sig-gemini-2",
+                              "function":{"name":"book_flight","arguments":"{\\"city\\":\\"Beijing\\"}"}
+                            }]
+                          },
+                          "finish_reason":"tool_calls"
+                        }]}
+                        """));
+        Msg secondToolCall = persistRoundTrip(collectTurn(defaultModel, upgradedHistory));
+        JsonNode step1Messages = takeRequestMessages();
+        assertFalse(step1Messages.path(1).has("reasoning_details"));
+        assertEquals(
+                "sig-gemini-1",
+                step1Messages
+                        .path(3)
+                        .path("tool_calls")
+                        .path(0)
+                        .path("function")
+                        .path("thought_signature")
+                        .asText());
+        assertEquals(
+                "sig-gemini-1",
+                step1Messages.path(3).path("reasoning_details").path(0).path("data").asText());
+
+        // 3. Multi-step continuation in the same user turn: both backfilled call_1 and newly
+        // tagged call_2 preserve their signatures until the turn finishes
+        Msg toolResult2 =
+                ToolResultMessage.builder()
+                        .result(
+                                ToolResultBlock.of(
+                                        "call_2",
+                                        "book_flight",
+                                        TextBlock.builder().text("booked").build()))
+                        .build();
+        List<Msg> step2History =
+                ModelProvenance.backfillPendingToolCallProvenance(
+                        List.of(
+                                userMsg("older question"),
+                                oldUntaggedAnswer,
+                                userMsg("check weather and book flight"),
+                                pendingUntaggedCall,
+                                toolResult1,
+                                secondToolCall,
+                                toolResult2),
+                        OpenAIReasoningReplayPolicy.PROVIDER_OPENAI,
+                        modelName,
+                        OpenAIReasoningReplayPolicy.endpointFingerprint(baseUrl));
+        mockServer.enqueue(simpleSseAnswer("weather is sunny and flight booked"));
+        Msg finalAnswer = persistRoundTrip(collectTurn(defaultModel, step2History));
+        JsonNode step2Messages = takeRequestMessages();
+        assertEquals(
+                "sig-gemini-1",
+                step2Messages
+                        .path(3)
+                        .path("tool_calls")
+                        .path(0)
+                        .path("function")
+                        .path("thought_signature")
+                        .asText());
+        assertEquals(
+                "sig-gemini-2",
+                step2Messages
+                        .path(5)
+                        .path("tool_calls")
+                        .path(0)
+                        .path("function")
+                        .path("thought_signature")
+                        .asText());
+
+        // 4. After final answer and next real user turn, pre-upgrade call_1 is no longer pending
+        // and backfill leaves it untagged so it is stripped again
+        List<Msg> completedNextTurn =
+                ModelProvenance.backfillPendingToolCallProvenance(
+                        List.of(
+                                userMsg("check weather and book flight"),
+                                pendingUntaggedCall,
+                                toolResult1,
+                                secondToolCall,
+                                toolResult2,
+                                finalAnswer,
+                                userMsg("anything else?")),
+                        OpenAIReasoningReplayPolicy.PROVIDER_OPENAI,
+                        modelName,
+                        OpenAIReasoningReplayPolicy.endpointFingerprint(baseUrl));
+        mockServer.enqueue(simpleSseAnswer("next turn ok"));
+        collectTurn(defaultModel, completedNextTurn);
+        JsonNode nextTurnMessages = takeRequestMessages();
+        assertFalse(nextTurnMessages.path(1).has("reasoning_details"));
+        assertFalse(
+                nextTurnMessages
+                        .path(1)
+                        .path("tool_calls")
+                        .path(0)
+                        .path("function")
+                        .has("thought_signature"));
+
+        // 5. Same backfilled history routed to an unrelated model (via per-call GenerateOptions
+        // override or separate model) or different endpoint NEVER forwards signatures
+        mockServer.enqueue(simpleSseAnswer("override kimi ok"));
+        collectTurn(
+                defaultModel,
+                upgradedHistory,
+                GenerateOptions.builder().modelName("kimi-k2.8-preview").build());
+        JsonNode overrideMessages = takeRequestMessages();
+        assertFalse(overrideMessages.path(3).has("reasoning_details"));
+        assertFalse(
+                overrideMessages
+                        .path(3)
+                        .path("tool_calls")
+                        .path(0)
+                        .path("function")
+                        .has("thought_signature"));
+
+        mockServer.enqueue(simpleSseAnswer("unrelated strict model ok"));
+        OpenAIChatModel unrelatedStrictModel =
+                OpenAIChatModel.builder()
+                        .apiKey("test-key")
+                        .baseUrl(baseUrl)
+                        .modelName("google/gemini-3-flash-preview")
+                        .stream(true)
+                        .build();
+        collectTurn(unrelatedStrictModel, upgradedHistory);
+        JsonNode unrelatedStrictMessages = takeRequestMessages();
+        assertFalse(unrelatedStrictMessages.path(3).has("reasoning_details"));
+        assertFalse(
+                unrelatedStrictMessages
+                        .path(3)
+                        .path("tool_calls")
+                        .path(0)
+                        .path("function")
+                        .has("thought_signature"));
+
+        mockServer.enqueue(simpleSseAnswer("switched endpoint ok"));
+        OpenAIChatModel switchedEndpointModel =
+                OpenAIChatModel.builder()
+                        .apiKey("test-key")
+                        .baseUrl(altBaseUrl)
+                        .modelName(modelName)
+                        .stream(true)
+                        .build();
+        collectTurn(switchedEndpointModel, upgradedHistory);
+        JsonNode switchedEndpointMessages = takeRequestMessages();
+        assertFalse(switchedEndpointMessages.path(3).has("reasoning_details"));
+        assertFalse(
+                switchedEndpointMessages
+                        .path(3)
+                        .path("tool_calls")
+                        .path(0)
+                        .path("function")
+                        .has("thought_signature"));
+    }
+
+    @Test
+    void resumesPreUpgradePersistedAgentStateToolCallThroughReActAgent() throws Exception {
+        String baseUrl = mockServer.url("/v1").toString();
+        String modelName = "google/gemini-3-pro-preview";
+        RuntimeContext runtimeContext =
+                RuntimeContext.builder().userId("u-upgrade").sessionId("s-upgrade").build();
+        String stateKey =
+                new ThreadKey(null, "asst", "unused-bucket", "main").stateEntry("agent_state");
+
+        OpenAIReasoningDetail pendingDetail = new OpenAIReasoningDetail();
+        pendingDetail.setId("call_ext_1");
+        pendingDetail.setType("reasoning.encrypted");
+        pendingDetail.setFormat("google-gemini-v1");
+        pendingDetail.setData("sig-ext-1");
+        AgentState preUpgradeState =
+                AgentState.fromJsonString(
+                        AgentState.builder()
+                                .userId("u-upgrade")
+                                .sessionId("s-upgrade")
+                                .context(
+                                        List.of(
+                                                userMsg("run external check"),
+                                                AssistantMessage.builder()
+                                                        .name("asst")
+                                                        .content(
+                                                                List.of(
+                                                                        ThinkingBlock.builder()
+                                                                                .thinking(
+                                                                                        "calling"
+                                                                                            + " external"
+                                                                                            + " tool")
+                                                                                .metadata(
+                                                                                        Map.of(
+                                                                                                ThinkingBlock
+                                                                                                        .METADATA_REASONING_DETAILS,
+                                                                                                List
+                                                                                                        .of(
+                                                                                                                pendingDetail)))
+                                                                                .build(),
+                                                                        ToolUseBlock.builder()
+                                                                                .id("call_ext_1")
+                                                                                .name("ext_tool")
+                                                                                .input(
+                                                                                        Map.of(
+                                                                                                "k",
+                                                                                                "v"))
+                                                                                .metadata(
+                                                                                        Map.of(
+                                                                                                ToolUseBlock
+                                                                                                        .METADATA_THOUGHT_SIGNATURE,
+                                                                                                "sig-ext-1"))
+                                                                                .build()))
+                                                        .build()))
+                                .build()
+                                .toJson());
+
+        // Migrate the loaded session's pending tool call with its known pre-upgrade origin
+        AgentState migratedState = AgentState.fromJsonString(preUpgradeState.toJson());
+        List<Msg> upgradedContext =
+                ModelProvenance.backfillPendingToolCallProvenance(
+                        migratedState.getContext(),
+                        OpenAIReasoningReplayPolicy.PROVIDER_OPENAI,
+                        modelName,
+                        OpenAIReasoningReplayPolicy.endpointFingerprint(baseUrl));
+        migratedState.contextMutable().clear();
+        migratedState.contextMutable().addAll(upgradedContext);
+
+        Msg toolResultSubmission =
+                ToolResultMessage.builder()
+                        .result(
+                                ToolResultBlock.of(
+                                        "call_ext_1",
+                                        "ext_tool",
+                                        TextBlock.builder().text("external ok").build()))
+                        .build();
+
+        // Resuming migrated state on the same model and endpoint preserves the pending signature
+        InMemoryAgentStateStore sameModelStore = new InMemoryAgentStateStore();
+        sameModelStore.save("u-upgrade", "s-upgrade", stateKey, migratedState);
+        mockServer.enqueue(simpleSseAnswer("resumed cleanly"));
+        ReActAgent sameModelAgent =
+                ReActAgent.builder()
+                        .name("asst")
+                        .sysPrompt("You are helpful.")
+                        .model(
+                                OpenAIChatModel.builder()
+                                        .apiKey("test-key")
+                                        .baseUrl(baseUrl)
+                                        .modelName(modelName)
+                                        .stream(true)
+                                        .build())
+                        .stateStore(sameModelStore)
+                        .build();
+        Msg resumed = sameModelAgent.call(List.of(toolResultSubmission), runtimeContext).block();
+        assertNotNull(resumed);
+        assertEquals("resumed cleanly", resumed.getTextContent());
+        JsonNode sameAgentMessages = takeRequestMessages();
+        JsonNode sameAgentAssistant = sameAgentMessages.path(2);
+        assertEquals("assistant", sameAgentAssistant.path("role").asText());
+        assertEquals(
+                "sig-ext-1",
+                sameAgentAssistant
+                        .path("tool_calls")
+                        .path(0)
+                        .path("function")
+                        .path("thought_signature")
+                        .asText());
+        assertEquals(
+                "sig-ext-1",
+                sameAgentAssistant.path("reasoning_details").path(0).path("data").asText());
+
+        // Resuming the same migrated state on an unrelated model NEVER forwards signatures
+        InMemoryAgentStateStore unrelatedModelStore = new InMemoryAgentStateStore();
+        unrelatedModelStore.save(
+                "u-upgrade",
+                "s-upgrade",
+                stateKey,
+                AgentState.fromJsonString(migratedState.toJson()));
+        mockServer.enqueue(simpleSseAnswer("unrelated ok"));
+        ReActAgent unrelatedAgent =
+                ReActAgent.builder()
+                        .name("asst")
+                        .sysPrompt("You are helpful.")
+                        .model(
+                                OpenAIChatModel.builder()
+                                        .apiKey("test-key")
+                                        .baseUrl(baseUrl)
+                                        .modelName("kimi-k2.8-preview")
+                                        .stream(true)
+                                        .build())
+                        .stateStore(unrelatedModelStore)
+                        .build();
+        Msg unrelatedReply =
+                unrelatedAgent.call(List.of(toolResultSubmission), runtimeContext).block();
+        assertNotNull(unrelatedReply);
+        assertEquals("unrelated ok", unrelatedReply.getTextContent());
+        JsonNode unrelatedAgentMessages = takeRequestMessages();
+        JsonNode unrelatedAgentAssistant = unrelatedAgentMessages.path(2);
+        assertFalse(unrelatedAgentAssistant.has("reasoning_details"));
+        assertFalse(
+                unrelatedAgentAssistant
+                        .path("tool_calls")
+                        .path(0)
+                        .path("function")
+                        .has("thought_signature"));
+    }
+
+    @Test
+    void normalizesDefaultOpenAiEndpointAndStripsSignaturesOnInvalidReasoningDetailTypes() {
+        String unsetEndpoint = OpenAIReasoningReplayPolicy.endpointFingerprint((String) null);
+        String explicitDefault =
+                OpenAIReasoningReplayPolicy.endpointFingerprint("https://api.openai.com/v1");
+        assertNotNull(unsetEndpoint);
+        assertEquals(explicitDefault, unsetEndpoint);
+
+        Msg defaultEndpointToolTurn =
+                AssistantMessage.builder()
+                        .metadata(
+                                ModelProvenance.provenanceMetadata(
+                                        OpenAIReasoningReplayPolicy.PROVIDER_OPENAI,
+                                        "gpt-5",
+                                        explicitDefault))
+                        .content(
+                                List.of(
+                                        ToolUseBlock.builder()
+                                                .id("call_default")
+                                                .name("lookup")
+                                                .metadata(
+                                                        Map.of(
+                                                                ToolUseBlock
+                                                                        .METADATA_THOUGHT_SIGNATURE,
+                                                                "sig-default"))
+                                                .build()))
+                        .build();
+        OpenAIChatFormatter chatFormatter = new OpenAIChatFormatter();
+        // Unset baseUrl in GenerateOptions still matches explicit https://api.openai.com/v1
+        List<OpenAIMessage> defaultMatched =
+                chatFormatter.format(
+                        List.of(defaultEndpointToolTurn),
+                        GenerateOptions.builder().modelName("gpt-5").build());
+        assertEquals(
+                "sig-default",
+                defaultMatched.get(0).getToolCalls().get(0).getFunction().getThoughtSignature());
+
+        // Invalid reasoning_details[].type strips BOTH reasoning_details and thought_signature
+        OpenAIReasoningDetail invalidDetail =
+                reasoningDetail("rs_bad", "text", null, "invalid type thinking");
+        Msg invalidTypeToolTurn =
+                persistRoundTrip(
+                        AssistantMessage.builder()
+                                .metadata(
+                                        ModelProvenance.provenanceMetadata(
+                                                OpenAIReasoningReplayPolicy.PROVIDER_OPENAI,
+                                                "gpt-5",
+                                                explicitDefault))
+                                .content(
+                                        List.of(
+                                                ThinkingBlock.builder()
+                                                        .thinking("invalid type thinking")
+                                                        .metadata(
+                                                                Map.of(
+                                                                        ThinkingBlock
+                                                                                .METADATA_REASONING_DETAILS,
+                                                                        List.of(invalidDetail)))
+                                                        .build(),
+                                                ToolUseBlock.builder()
+                                                        .id("call_bad")
+                                                        .name("lookup")
+                                                        .metadata(
+                                                                Map.of(
+                                                                        ToolUseBlock
+                                                                                .METADATA_THOUGHT_SIGNATURE,
+                                                                        "sig-bad"))
+                                                        .build()))
+                                .build());
+        List<OpenAIMessage> strippedInvalid =
+                chatFormatter.format(
+                        List.of(invalidTypeToolTurn),
+                        GenerateOptions.builder().modelName("gpt-5").build());
+        assertNull(strippedInvalid.get(0).getReasoningDetails());
+        assertEquals("invalid type thinking", strippedInvalid.get(0).getReasoningContent());
+        assertNull(
+                strippedInvalid.get(0).getToolCalls().get(0).getFunction().getThoughtSignature());
+
+        // OpenAIMultiAgentFormatter merges non-tool invalid-type assistant turn into conversation
+        Msg invalidTypeTextTurn =
+                persistRoundTrip(
+                        assistantWithReasoning(
+                                "gpt-5",
+                                explicitDefault,
+                                invalidDetail,
+                                "invalid type thinking",
+                                "plain reply"));
+        OpenAIMultiAgentFormatter multiFormatter = new OpenAIMultiAgentFormatter();
+        List<OpenAIMessage> merged =
+                multiFormatter.format(
+                        List.of(userMsg("hi"), invalidTypeTextTurn),
+                        GenerateOptions.builder().modelName("gpt-5").build());
+        assertEquals(1, merged.size());
+        assertEquals("user", merged.get(0).getRole());
+    }
+
+    private JsonNode takeRequestMessages() throws Exception {
+        RecordedRequest request = mockServer.takeRequest(5, TimeUnit.SECONDS);
+        assertNotNull(request);
+        return JsonUtils.getJsonCodec()
+                .fromJson(request.getBody().readUtf8(), JsonNode.class)
+                .path("messages");
+    }
+
     private static OpenAIReasoningDetail reasoningDetail(
             String id, String type, String format, String text) {
         OpenAIReasoningDetail detail = new OpenAIReasoningDetail();
@@ -587,8 +1120,13 @@ class CrossModelReasoningReplayTest {
     }
 
     private static Msg collectTurn(OpenAIChatModel model, List<Msg> messages) {
+        return collectTurn(model, messages, null);
+    }
+
+    private static Msg collectTurn(
+            OpenAIChatModel model, List<Msg> messages, GenerateOptions options) {
         ReasoningContext ctx = new ReasoningContext("assistant");
-        List<ChatResponse> chunks = model.stream(messages, null, null).collectList().block();
+        List<ChatResponse> chunks = model.stream(messages, null, options).collectList().block();
         assertNotNull(chunks);
         for (ChatResponse chunk : chunks) {
             ctx.processChunk(chunk);

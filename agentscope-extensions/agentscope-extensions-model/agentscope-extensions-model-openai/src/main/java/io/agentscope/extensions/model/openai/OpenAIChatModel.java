@@ -345,11 +345,7 @@ public class OpenAIChatModel extends ChatModelBase {
     @Override
     protected String getEndpointFingerprint(GenerateOptions options) {
         GenerateOptions effective = GenerateOptions.mergeOptions(options, configuredOptions);
-        if (effective == null) {
-            return null;
-        }
-        return ModelProvenance.endpointFingerprint(
-                effective.getBaseUrl(), effective.getEndpointPath());
+        return OpenAIReasoningReplayPolicy.endpointFingerprint(effective);
     }
 
     /** Package-private test seam for verifying model-level strict JSON schema configuration. */

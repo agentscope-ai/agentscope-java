@@ -15,13 +15,18 @@
  */
 package io.agentscope.core.model;
 
+import io.agentscope.core.message.AssistantMessage;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.ThinkingBlock;
+import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolUseBlock;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -176,6 +181,89 @@ public final class ModelProvenance {
     }
 
     /**
+     * Returns whether {@code msg} already records any model provenance metadata ({@link
+     * MessageMetadataKeys#MODEL_PROVIDER}, {@link MessageMetadataKeys#MODEL_NAME}, or {@link
+     * MessageMetadataKeys#MODEL_ENDPOINT}).
+     *
+     * @param msg message to inspect
+     * @return {@code true} if any provenance metadata key is present and non-blank
+     */
+    public static boolean hasProvenance(Msg msg) {
+        if (msg == null || msg.getMetadata() == null) {
+            return false;
+        }
+        Map<String, Object> metadata = msg.getMetadata();
+        return asNonBlankString(metadata.get(MessageMetadataKeys.MODEL_PROVIDER)) != null
+                || asNonBlankString(metadata.get(MessageMetadataKeys.MODEL_NAME)) != null
+                || asNonBlankString(metadata.get(MessageMetadataKeys.MODEL_ENDPOINT)) != null;
+    }
+
+    /**
+     * Returns a request-local view of {@code messages} with declared pre-upgrade provenance
+     * attached solely to untagged pending signed tool-call assistant messages in the active
+     * unfinished tool-call turn.
+     *
+     * <p>This establishes a safe upgrade path when resuming a persisted pre-upgrade tool call on
+     * the same model and endpoint without mutating canonical history or forwarding signatures to an
+     * unrelated model:
+     *
+     * <ul>
+     *   <li>Completed historical turns (when the latest assistant message has no {@link
+     *       ToolUseBlock} or a newer user turn has started) are returned unchanged.
+     *   <li>Messages already carrying any provenance key or covered by a {@link
+     *       MessageMetadataKeys#REASONING_REPLAY_RESET} boundary are never modified.
+     *   <li>Downstream replay gating still compares the backfilled provenance strictly against the
+     *       target {@code (provider, modelName, endpointFingerprint)}, so routing the history to an
+     *       unrelated model or endpoint strips the signatures as usual.
+     * </ul>
+     *
+     * @param messages conversation history (never mutated)
+     * @param provider declared pre-upgrade provider identifier (e.g. {@code "openai"})
+     * @param modelName declared pre-upgrade model name
+     * @param endpointFingerprint declared pre-upgrade endpoint fingerprint, or {@code null} for
+     *     default endpoint
+     * @return original {@code messages} if no untagged pending signed calls qualify, or an
+     *     unmodifiable copy with provenance attached only to qualifying pending assistant messages
+     */
+    public static List<Msg> backfillPendingToolCallProvenance(
+            List<Msg> messages, String provider, String modelName, String endpointFingerprint) {
+        String cleanModel = trimToNull(modelName);
+        if (messages == null || messages.isEmpty() || cleanModel == null) {
+            return messages;
+        }
+        Map<String, Object> provenance =
+                provenanceMetadata(provider, cleanModel, endpointFingerprint);
+        if (provenance.isEmpty()) {
+            return messages;
+        }
+        int lastAssistantIndex = lastAssistantIndex(messages);
+        if (lastAssistantIndex < 0
+                || !messages.get(lastAssistantIndex).hasContentBlocks(ToolUseBlock.class)) {
+            return messages;
+        }
+        int lastRealUserIndex = lastRealUserBoundaryIndex(messages);
+        if (lastRealUserIndex > lastAssistantIndex) {
+            return messages;
+        }
+        int resetIndex = lastReasoningReplayResetIndex(messages);
+        int start = Math.max(lastRealUserIndex + 1, Math.max(0, resetIndex));
+        List<Msg> copy = null;
+        for (int i = start; i <= lastAssistantIndex; i++) {
+            Msg msg = messages.get(i);
+            if (msg != null
+                    && msg.getRole() == MsgRole.ASSISTANT
+                    && !hasProvenance(msg)
+                    && hasPendingSignedToolCall(msg)) {
+                if (copy == null) {
+                    copy = new ArrayList<>(messages);
+                }
+                copy.set(i, copyWithProvenance(msg, provenance));
+            }
+        }
+        return copy == null ? messages : Collections.unmodifiableList(copy);
+    }
+
+    /**
      * Finds the index of the latest assistant message marked with {@link
      * MessageMetadataKeys#REASONING_REPLAY_RESET}.
      *
@@ -197,6 +285,102 @@ public final class ModelProvenance {
             }
         }
         return -1;
+    }
+
+    private static int lastAssistantIndex(List<Msg> messages) {
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            Msg msg = messages.get(i);
+            if (msg != null && msg.getRole() == MsgRole.ASSISTANT) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static int lastRealUserBoundaryIndex(List<Msg> messages) {
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            if (isRealUserBoundary(messages.get(i))) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static boolean isRealUserBoundary(Msg msg) {
+        if (msg == null || msg.getRole() != MsgRole.USER) {
+            return false;
+        }
+        if (msg.hasContentBlocks(ToolResultBlock.class)) {
+            return false;
+        }
+        Map<String, Object> metadata = msg.getMetadata();
+        if (metadata != null
+                && (Boolean.TRUE.equals(metadata.get(Msg.METADATA_SYNTHETIC))
+                        || Boolean.TRUE.equals(
+                                metadata.get(MessageMetadataKeys.STRUCTURED_OUTPUT_REMINDER)))) {
+            return false;
+        }
+        return true;
+    }
+
+    private static boolean hasPendingSignedToolCall(Msg msg) {
+        if (!msg.hasContentBlocks(ToolUseBlock.class)) {
+            return false;
+        }
+        for (ToolUseBlock toolUse : msg.getContentBlocks(ToolUseBlock.class)) {
+            if (toolUse != null && hasNonEmptySignature(toolUse.getMetadata())) {
+                return true;
+            }
+        }
+        for (ThinkingBlock thinking : msg.getContentBlocks(ThinkingBlock.class)) {
+            if (thinking != null && hasNonEmptyReasoningDetails(thinking.getMetadata())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasNonEmptySignature(Map<String, Object> metadata) {
+        if (metadata == null) {
+            return false;
+        }
+        Object signature = metadata.get(ToolUseBlock.METADATA_THOUGHT_SIGNATURE);
+        if (signature instanceof String text) {
+            return !text.isBlank();
+        }
+        if (signature instanceof byte[] bytes) {
+            return bytes.length > 0;
+        }
+        return false;
+    }
+
+    private static boolean hasNonEmptyReasoningDetails(Map<String, Object> metadata) {
+        if (metadata == null) {
+            return false;
+        }
+        Object details = metadata.get(ThinkingBlock.METADATA_REASONING_DETAILS);
+        return details instanceof List<?> list && !list.isEmpty();
+    }
+
+    private static Msg copyWithProvenance(Msg msg, Map<String, Object> provenance) {
+        Map<String, Object> existing = msg.getMetadata();
+        Map<String, Object> merged = existing == null ? new HashMap<>() : new HashMap<>(existing);
+        for (Map.Entry<String, Object> entry : provenance.entrySet()) {
+            if (entry.getValue() != null) {
+                merged.putIfAbsent(entry.getKey(), entry.getValue());
+            }
+        }
+        if (msg instanceof AssistantMessage) {
+            return AssistantMessage.builder()
+                    .id(msg.getId())
+                    .name(msg.getName())
+                    .content(msg.getContent())
+                    .metadata(merged)
+                    .timestamp(msg.getTimestamp())
+                    .usage(msg.getUsage())
+                    .build();
+        }
+        return msg.withMetadata(merged);
     }
 
     private static String normalizeEndpoint(String baseUrl) {
@@ -224,16 +408,7 @@ public final class ModelProvenance {
         } catch (IllegalArgumentException ignored) {
             // Fall back to stripping query/fragment and trailing slashes below.
         }
-        int cut = trimmed.length();
-        int queryIdx = trimmed.indexOf('?');
-        if (queryIdx >= 0 && queryIdx < cut) {
-            cut = queryIdx;
-        }
-        int fragIdx = trimmed.indexOf('#');
-        if (fragIdx >= 0 && fragIdx < cut) {
-            cut = fragIdx;
-        }
-        return stripTrailingSlashes(trimmed.substring(0, cut).trim());
+        return stripQueryFragmentAndTrailingSlashes(trimmed);
     }
 
     private static String normalizeEndpointPath(String endpointPath) {
@@ -241,20 +416,24 @@ public final class ModelProvenance {
         if (trimmed == null) {
             return null;
         }
-        int cut = trimmed.length();
-        int queryIdx = trimmed.indexOf('?');
-        if (queryIdx >= 0 && queryIdx < cut) {
-            cut = queryIdx;
-        }
-        int fragIdx = trimmed.indexOf('#');
-        if (fragIdx >= 0 && fragIdx < cut) {
-            cut = fragIdx;
-        }
-        String clean = stripTrailingSlashes(trimmed.substring(0, cut).trim());
+        String clean = stripQueryFragmentAndTrailingSlashes(trimmed);
         if (clean == null || clean.isEmpty()) {
             return null;
         }
         return clean.startsWith("/") ? clean : "/" + clean;
+    }
+
+    private static String stripQueryFragmentAndTrailingSlashes(String value) {
+        int cut = value.length();
+        int queryIdx = value.indexOf('?');
+        if (queryIdx >= 0 && queryIdx < cut) {
+            cut = queryIdx;
+        }
+        int fragIdx = value.indexOf('#');
+        if (fragIdx >= 0 && fragIdx < cut) {
+            cut = fragIdx;
+        }
+        return stripTrailingSlashes(value.substring(0, cut).trim());
     }
 
     private static String stripTrailingSlashes(String value) {

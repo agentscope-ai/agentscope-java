@@ -17,8 +17,10 @@ package io.agentscope.extensions.model.openai.formatter;
 
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ModelProvenance;
+import io.agentscope.extensions.model.openai.OpenAIClient;
 import io.agentscope.extensions.model.openai.dto.OpenAIMessage;
 import io.agentscope.extensions.model.openai.dto.OpenAIReasoningDetail;
 import io.agentscope.extensions.model.openai.dto.OpenAIToolCall;
@@ -27,6 +29,7 @@ import io.agentscope.extensions.model.openai.exception.OpenAIException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -51,28 +54,71 @@ public final class OpenAIReasoningReplayPolicy {
     private OpenAIReasoningReplayPolicy() {}
 
     /**
+     * Computes the normalized OpenAI endpoint fingerprint, resolving a null or blank {@code
+     * baseUrl} to {@link OpenAIClient#DEFAULT_BASE_URL_WITH_VERSION} so unset and explicit default
+     * OpenAI endpoints match consistently.
+     *
+     * @param baseUrl raw base URL (null/blank resolves to the default OpenAI endpoint)
+     * @return 16-character lowercase hex endpoint fingerprint
+     */
+    public static String endpointFingerprint(String baseUrl) {
+        return endpointFingerprint(baseUrl, null);
+    }
+
+    /**
+     * Computes the normalized OpenAI endpoint fingerprint for a base URL and optional custom
+     * endpoint path, resolving a null or blank {@code baseUrl} to {@link
+     * OpenAIClient#DEFAULT_BASE_URL_WITH_VERSION}.
+     *
+     * @param baseUrl raw base URL (null/blank resolves to the default OpenAI endpoint)
+     * @param endpointPath optional custom endpoint path (may be null or blank)
+     * @return 16-character lowercase hex endpoint fingerprint
+     */
+    public static String endpointFingerprint(String baseUrl, String endpointPath) {
+        String effectiveBaseUrl =
+                baseUrl == null || baseUrl.isBlank()
+                        ? OpenAIClient.DEFAULT_BASE_URL_WITH_VERSION
+                        : baseUrl;
+        return ModelProvenance.endpointFingerprint(effectiveBaseUrl, endpointPath);
+    }
+
+    /**
+     * Computes the normalized OpenAI endpoint fingerprint from effective generation options.
+     *
+     * @param options effective generation options (may be null)
+     * @return 16-character lowercase hex endpoint fingerprint
+     */
+    public static String endpointFingerprint(GenerateOptions options) {
+        if (options == null) {
+            return endpointFingerprint(null, null);
+        }
+        return endpointFingerprint(options.getBaseUrl(), options.getEndpointPath());
+    }
+
+    /**
      * Returns whether model-bound reasoning metadata on {@code source} is eligible to be replayed
      * for {@code options}. When {@code options} omits {@code modelName}, provenance checking is
      * skipped (preserving legacy direct formatter invocations) unless {@code beforeResetMarker} is
-     * {@code true}.
+     * {@code true} or {@code reasoning_details[].type} is invalid.
      *
      * @param source original AgentScope message
      * @param options effective generation options carrying target model and endpoint (may be null)
      * @param beforeResetMarker whether this message precedes the latest reset marker
-     * @return {@code true} if provenance and reset boundaries allow replay
+     * @return {@code true} if provenance, reset boundaries, and reasoning detail types allow replay
      */
     public static boolean canReplayModelBoundReasoning(
             Msg source, GenerateOptions options, boolean beforeResetMarker) {
-        if (source == null || source.getRole() != MsgRole.ASSISTANT || beforeResetMarker) {
+        if (source == null
+                || source.getRole() != MsgRole.ASSISTANT
+                || beforeResetMarker
+                || !hasOnlyValidReasoningDetailTypes(source)) {
             return false;
         }
         String targetModel = options != null ? options.getModelName() : null;
         if (targetModel == null || targetModel.isBlank()) {
             return true;
         }
-        String targetEndpoint =
-                ModelProvenance.endpointFingerprint(
-                        options.getBaseUrl(), options.getEndpointPath());
+        String targetEndpoint = endpointFingerprint(options);
         return ModelProvenance.matches(source, PROVIDER_OPENAI, targetModel, targetEndpoint);
     }
 
@@ -93,12 +139,9 @@ public final class OpenAIReasoningReplayPolicy {
         if (source == null || outbound == null || source.getRole() != MsgRole.ASSISTANT) {
             return;
         }
-        if (!canReplayModelBoundReasoning(source, options, beforeResetMarker)) {
+        if (!canReplayModelBoundReasoning(source, options, beforeResetMarker)
+                || !hasOnlyValidReasoningDetailTypes(outbound.getReasoningDetails())) {
             stripModelBoundReasoning(outbound);
-            return;
-        }
-        if (!hasOnlyValidReasoningDetailTypes(outbound.getReasoningDetails())) {
-            outbound.setReasoningDetails(null);
         }
     }
 
@@ -215,6 +258,35 @@ public final class OpenAIReasoningReplayPolicy {
         boolean mentionsEncryptedFailure =
                 plain.contains("could not be verified") || plain.contains("has expired");
         return mentionsEncrypted && mentionsEncryptedFailure;
+    }
+
+    private static boolean hasOnlyValidReasoningDetailTypes(Msg source) {
+        ThinkingBlock thinking = source.getFirstContentBlock(ThinkingBlock.class);
+        if (thinking == null || thinking.getMetadata() == null) {
+            return true;
+        }
+        Object detailsObj = thinking.getMetadata().get(ThinkingBlock.METADATA_REASONING_DETAILS);
+        if (!(detailsObj instanceof List<?> list) || list.isEmpty()) {
+            return true;
+        }
+        for (Object item : list) {
+            String type = extractReasoningDetailType(item);
+            if (type == null || !VALID_REASONING_DETAIL_TYPES.contains(type)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String extractReasoningDetailType(Object item) {
+        if (item instanceof OpenAIReasoningDetail detail) {
+            return detail.getType();
+        }
+        if (item instanceof Map<?, ?> map) {
+            Object rawType = map.get("type");
+            return rawType instanceof String text ? text : null;
+        }
+        return null;
     }
 
     private static boolean hasOnlyValidReasoningDetailTypes(List<OpenAIReasoningDetail> details) {
