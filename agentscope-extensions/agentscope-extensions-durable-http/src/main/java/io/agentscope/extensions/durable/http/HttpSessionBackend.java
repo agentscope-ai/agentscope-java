@@ -37,6 +37,9 @@ import io.agentscope.durable.DurableTypes.Frame;
 import io.agentscope.durable.DurableTypes.HarnessSelector;
 import io.agentscope.durable.DurableTypes.HistoryPage;
 import io.agentscope.durable.DurableTypes.Interaction;
+import io.agentscope.durable.DurableTypes.JobCommand;
+import io.agentscope.durable.DurableTypes.JobCommandReceipt;
+import io.agentscope.durable.DurableTypes.JobPage;
 import io.agentscope.durable.DurableTypes.JobView;
 import io.agentscope.durable.DurableTypes.Lease;
 import io.agentscope.durable.DurableTypes.LeaseControl;
@@ -65,6 +68,7 @@ import io.agentscope.durable.DurableTypes.TurnInputs;
 import io.agentscope.durable.DurableTypes.TurnPage;
 import io.agentscope.durable.DurableTypes.TurnProgress;
 import io.agentscope.durable.DurableTypes.TurnReceipt;
+import io.agentscope.durable.DurableTypes.TurnStatus;
 import io.agentscope.durable.DurableTypes.TurnView;
 import io.agentscope.durable.ExecutionMessages;
 import io.agentscope.durable.Executor;
@@ -423,8 +427,20 @@ public final class HttpSessionBackend implements SessionBackend {
     }
 
     @Override
-    public JobView job(ThreadKey owner, String jobId) {
-        return as(call("job", "thread", owner, "jobId", jobId), JobView.class);
+    public JobView job(ThreadKey owner, String jobId, String turnId) {
+        return as(call("job", "thread", owner, "jobId", jobId, "turnId", turnId), JobView.class);
+    }
+
+    @Override
+    public JobPage jobs(ThreadKey owner, TurnStatus status, String cursor, int limit) {
+        return as(
+                call("jobs", "thread", owner, "status", status, "cursor", cursor, "limit", limit),
+                JobPage.class);
+    }
+
+    @Override
+    public JobCommandReceipt commandJob(ThreadKey owner, JobCommand command) {
+        return as(call("commandJob", "thread", owner, "command", command), JobCommandReceipt.class);
     }
 
     @Override

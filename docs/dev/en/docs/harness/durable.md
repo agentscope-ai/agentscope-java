@@ -1463,28 +1463,50 @@ tasks in a reused Thread. Cancellation before admission stores a tombstone; a la
 The transaction rejects cross-Session targets, the parent Thread itself and Thread dependency cycles formed
 by unfinished delegations. `turn.delegated`, `tool.delegated` and `tool.delegation.cancel_requested` are common
 public events. The child commits a terminal outcome and its outbox record together. A later parent-only
-transaction deduplicates the result by execution ID and persists it in the parent's inbox. The child
+transaction deduplicates the result by child Turn ID and persists it in the parent's inbox. The child
 outbox is acknowledged after the parent transaction commits. RocketMQ sends a notification to the parent
 Thread's LiteTopic. Repair reads the durable outbox if the notification was lost. The embedded backend
 uses local notifications and repairs the same outbox after a restart.
 
 ### Detached jobs
 
-Use `DelegatedJobExecutor` when the parent model should continue after admission. Register it on
-the Brain with the Session backend, register the child Harness, and route the three tool schemas to
-this executor. The start target uses `DelegationExecutor.childThread(request)` as its Thread key.
+Use `DurableSubagentTools` to give a parent Harness an allowlist of registered, version-pinned
+child Harnesses. Pass its bindings to the parent adapter and register its executor on the same
+route. Configure the child Harness's own tools, permissions and workspace when registering it.
+
+```java
+var jobs = new DurableSubagentTools(backend, "jobs", true, List.of(
+        new DurableSubagentTools.Child("researcher", "Find supporting evidence",
+                new ThreadBinding("research", "v1", AgentScopeCheckpointCodec.STATE_VERSION))));
+var parent = AgentScopeAdapter.forHarness(parentFactory, jobs.bindings());
+var runtime = DurableRuntime.builder().backend(backend)
+        .harness("parent", "v1", parent)
+        .harness("research", "v1", researchAdapter)
+        .executor("jobs", jobs.executor())
+        .build();
+```
+
+Hosts that supply their own schemas and child input can register `DelegatedJobExecutor` directly.
+The start target uses `DelegationExecutor.childThread(request)` as its Thread key.
 
 | Tool | Input and result |
 | --- | --- |
-| `start_job` | Application-defined child input. Returns a committed receipt with `jobId`, `child` and `status: ACCEPTED`. |
-| `get_job` | `jobId`. Returns the current child status and its available output or error. |
-| `await_job` | `jobId` and a positive `timeoutMillis`. Waits for the child's terminal outcome or reports that the wait expired. |
+| `start_job` | `agent`, `task`, and optional `wake_on_completion`. Returns a committed receipt with `jobId`, `child` and `status: ACCEPTED`. |
+| `get_job` | `jobId` and optional `turnId`. Reads the latest admitted Turn by default. Includes available output, error, wait condition and interaction IDs. Submit a confirmation through the child's Turn. |
+| `list_jobs` | Optional `status`, `cursor` and `limit`. Lists summaries owned by the parent Thread. A filtered page can be empty while its cursor still leads to more entries. |
+| `cancel_job` | `jobId` and optional `turnId`. Defaults to the Job Turn at the head of the child queue, or its latest Turn if there is no such head. The receipt confirms admission of the command. |
+| `update_job` | `jobId`, `message` and `mode`. `STEER` guides the active child Turn. `INTERRUPT` atomically requests cancellation and admits a replacement. Both require `turnId`. `ENQUEUE` appends a follow-up. |
+| `await_job` | `jobId` and a positive `timeoutMillis`. Waits for the child Turn selected when the wait is registered or reports expiry. |
 
-The job ID remains valid for later Turns on the originating Thread. A replacement Brain uses the
-original wait deadline. Child completion commits the fact that makes the awaiting Turn ready.
+The Job ID remains valid for later Turns on the originating Thread, including after a follow-up
+is enqueued. Each child Turn sends a separate completion notice. A replacement Brain uses the
+original child Turn and wait deadline. Child completion commits the fact that makes the awaiting
+Turn ready.
+After an interrupt, the old Turn settles and its pending approvals close before the child Thread
+advances its FIFO queue. Read separate results using the old and replacement Turn IDs.
 The waiting tool's progress includes the Job ID and deadline in epoch milliseconds.
-After admission, cancelling the caller or its wait leaves the Job running. To stop the Job,
-cancel its child Turn using the reference returned in the receipt.
+After admission, cancelling the caller or its wait leaves the Job running. Use `cancel_job` or
+cancel the desired child Turn directly to stop its work.
 
 Declare optional boolean `wake_on_completion` in the `start_job` tool schema to let the caller
 choose whether to wake the parent. Omission uses the target resolver's value, which defaults to
@@ -1501,3 +1523,74 @@ background Turn when its queue becomes empty. A queued user Turn has priority. C
 user Turn preserves the wakeup. A background Turn has no user input and its `turn.queued` event
 reports `data.source = "background"`. Cancelling the background Turn leaves any unconsumed results
 available at the next user Turn.
+A failed background reporting Turn can trigger one more wakeup for each unconsumed result.
+
+At admission, the child inherits the parent's DENY rules and Plan Mode restrictions. The
+child's own permission checks still apply. The inherited Plan Mode permits read-only tools.
+Set `Child.includeParentContext` to include the most recent 12 user and assistant text messages,
+up to 1,000 Unicode characters each. The host authorizes workspace, Sandbox and shared resources
+through the child definition. A restricted delegated Thread retains its frozen policy.
+Public checkpoint restore and fork return a conflict for those Threads.
+
+Clients use `listJobs`, `getJob` and `commandJob` on the originating `DurableThread`.
+Use the child Turn and interaction ID from `getJob` to respond to an approval. The AG-UI adapter
+emits delegation, interaction, Turn status and remote command events as `agentscope.*` custom
+events with their Durable Turn identities and cursors. The HTTP Server example serves
+`/jobs.html` for viewing Jobs, selecting a child Turn and responding to approval. It reads Jobs
+created by an Agent using the same Durable Backend.
+
+#### Remote subagent jobs
+
+For a child hosted by a separate Durable deployment, mount `DurableRuntimeHandler` on the
+remote server and start its execution Runtime. Assign each calling deployment its own delegated
+Session namespace and configure access in the authorizer. Mount `SessionEventHandler` if clients
+also need SSE.
+On the parent side, use `agentscope-extensions-durable-http` and register a
+`RemoteSubagentAdapter` as the child Harness.
+
+```java
+var remote = DurableRuntime.builder()
+        .transport(new DurableHttp(remoteApiUri, httpClient, Duration.ofSeconds(5),
+                request -> request.header("Authorization", serviceAuthorization)))
+        .build();
+var remoteResearch = new RemoteSubagentAdapter(remote, "research-service", "delegation",
+        "research", new ThreadBinding("research", "v1", AgentScopeCheckpointCodec.STATE_VERSION),
+        Duration.ofSeconds(1));
+var jobs = new DurableSubagentTools(backend, "jobs", true, List.of(
+        new DurableSubagentTools.Child("researcher", "Find supporting evidence",
+                new ThreadBinding("remote-research", "v1", RemoteSubagentAdapter.STATE_VERSION))));
+var parent = AgentScopeAdapter.forHarness(parentFactory, jobs.bindings());
+var runtime = DurableRuntime.builder().backend(backend)
+        .harness("parent", "v1", parent)
+        .harness("remote-research", "v1", remoteResearch)
+        .executor("jobs", jobs.executor())
+        .build();
+runtime.start();
+```
+
+Use the actual remote definition name and its frozen binding. Keep the endpoint ID and binding
+stable across parent workers, and close the remote API Runtime after the parent Runtime stops.
+`start_job` acknowledges local admission. The child creates a dedicated remote Session for the
+Job, and each follow-up reuses its primary Thread. Lost HTTP replies are retried with the original
+request identity. The child pages committed events from its saved cursor and loads a snapshot
+on expiry. Durable schedules each read, so a replacement parent worker can finish reconciliation
+and deliver the result even while the parent Thread is idle.
+
+Submit manual approvals through the local child Turn's mirrored interaction. A local control
+receipt acknowledges admission to the parent deployment. Watch `x.remote-subagent.control`
+for remote acceptance or rejection of a relayed instruction or response, and
+`x.remote-subagent.admitted` for the remote IDs. Cancellation waits for an observed remote
+terminal state. If remote completion beats cancellation, `x.remote-subagent.outcome` retains the
+remote status separately from the local cancellation.
+
+The host can load `RemoteSubagentAdapter.Config` and call
+`config.register(builder, httpClient, authenticate, recordStore)`. Use the returned
+`ThreadBinding` in `DurableSubagentTools.Child`. The host supplies service credentials through
+`authenticate`. The Job view's `remote.confirmed` indicates whether the latest remote status
+has been confirmed.
+
+With a shared `RecordStore`, mount `RemoteSubagentWebhookHandler` on the parent and configure
+the adapter and receiver with the same endpoint ID and store. The remote deployment uses
+`CommittedEventOutbox` and `DurableWebhookPublisher` to deliver signed event references.
+The receiver verifies the signature and idempotently signals reconciliation. The remote public
+API confirms the results, approvals and states. Durable polling repairs missed notifications.

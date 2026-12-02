@@ -389,6 +389,13 @@ Useful when "halfway through, the agent realizes it needs a new kind of helper".
 
 ## Remote subagent
 
+For a Standalone parent, keep the Session on the same running instance to preserve its
+in-process task handles and Gateway serialization. With a persistent workspace, a subsequent task
+lookup can resume polling an already accepted remote `/tasks` task by its saved `task_id`. This
+lookup can also recover a completed result. The parent needs an active poller for Gateway wakeup,
+and a local child executor is tied to the process that started it. For background reconciliation and
+wakeup after parent restarts, use [Durable remote subagent jobs](/dev/en/docs/harness/durable#remote-subagent-jobs).
+
 Just set `url` + optional `headers` and the subagent runs through a remote HTTP service (Agent Protocol):
 
 ```java

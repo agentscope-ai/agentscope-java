@@ -34,6 +34,10 @@ import io.agentscope.durable.DurableTypes.Frame;
 import io.agentscope.durable.DurableTypes.HarnessSelector;
 import io.agentscope.durable.DurableTypes.HistoryPage;
 import io.agentscope.durable.DurableTypes.Interaction;
+import io.agentscope.durable.DurableTypes.JobAction;
+import io.agentscope.durable.DurableTypes.JobCommand;
+import io.agentscope.durable.DurableTypes.JobCommandReceipt;
+import io.agentscope.durable.DurableTypes.JobPage;
 import io.agentscope.durable.DurableTypes.JobView;
 import io.agentscope.durable.DurableTypes.JournalHead;
 import io.agentscope.durable.DurableTypes.Lease;
@@ -576,8 +580,29 @@ final class NotifyingSessionBackend implements SessionBackend {
     }
 
     @Override
-    public JobView job(ThreadKey owner, String jobId) {
-        return delegate.job(owner, jobId);
+    public JobView job(ThreadKey owner, String jobId, String turnId) {
+        return delegate.job(owner, jobId, turnId);
+    }
+
+    @Override
+    public JobPage jobs(ThreadKey owner, TurnStatus status, String cursor, int limit) {
+        return delegate.jobs(owner, status, cursor, limit);
+    }
+
+    @Override
+    public JobCommandReceipt commandJob(ThreadKey owner, JobCommand command) {
+        var result = delegate.commandJob(owner, command);
+        var child = result.child();
+        if (command.action() == JobAction.ENQUEUE) changed(child.thread());
+        else if (command.action() == JobAction.INTERRUPT) {
+            controlChanged(child.thread(), command.turnId());
+            notifyThreadResult(new ThreadResultDelivery(child.thread(), command.turnId(), owner));
+        } else {
+            controlChanged(child.thread(), child.turnId());
+            if (command.action() == JobAction.CANCEL)
+                notifyThreadResult(new ThreadResultDelivery(child.thread(), child.turnId(), owner));
+        }
+        return result;
     }
 
     @Override

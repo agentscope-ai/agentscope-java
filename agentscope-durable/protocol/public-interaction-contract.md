@@ -54,6 +54,9 @@ Java 是它的绑定；其他语言可使用自己的 Future/Promise、回调或
 | submit | session、threadId、requestId、input | TurnReceipt(thread, requestId, turnId) |
 | getTurn | session、threadId、turnId | TurnView |
 | getTurnProgress | session、threadId、turnId | TurnProgress，包含一致的游标、阻塞原因和可保留的验收事实 |
+| getJob | session、父 threadId、jobId、可空 turnId | JobView，包含子 Turn、等待与交互引用。远端 Job 附带最后观察的远端状态和确认标记 |
+| listJobs | session、父 threadId、可空 status、cursor、limit | JobPage，以父 Thread 为授权和分页范围。status 过滤本地子 Turn |
+| commandJob | session、父 threadId、command | JobCommandReceipt，确认子 Turn 控制或续办受理 |
 | getRun / listRuns | session、threadId、turnId、runId / cursor、limit | RunView / RunPage；一次实际执行的只读记录 |
 | getStep / listSteps | session、threadId、turnId、runId、stepId / cursor、limit | StepView / StepPage；限定所属 Run |
 | getModelCall / listModelCalls | session、threadId、turnId、runId、modelCallId / stepId（可为 null）、cursor、limit | ModelCallView / ModelCallPage；只读请求来源与用量 |
@@ -329,17 +332,27 @@ Run/Step 来源和固定请求摘要在整个流程中保持不变。跨 Session
 | tool.delegation.cancel_requested | 父作用域；executionId、callId、可空 child。只确认取消意图，不宣称子任务已停止 |
 | turn.delegated | 子 Thread/Turn，Run/Step 为空；载荷为父引用，不把父 Run 错当成子 Run |
 
-子 Thread 在提交终态时同时保存待投递结果。父 Thread 按 executionId 幂等写入收件箱，提交后才
+子 Thread 在提交终态时同时保存待投递结果。父 Thread 按子 Turn ID 幂等写入收件箱，提交后才
 确认子 Thread 的记录。两次提交之间崩溃时可以重投。RocketMQ 通知路由到父 Thread；
 通知丢失或进程重启时通过持久索引补偿。本地无 MQ 模式复用同一套记录。父流程应用结果时，
 仍与父 checkpoint 一起提交。
 
 `DelegationTarget.detached=true` 表示受理独立运行的 Job。目标必须是父执行 ID 派生的专用
-子 Thread。父执行 ID 同时是 `jobId`。Backend 的 `job` 和 `awaitJob` 是特权操作，Job 查询
-限定在发起 Thread，等待登记绑定到已派发的 `await_job` 执行与冻结参数。
-首次登记时使用存储时钟计算等待期限。结果交付在发起 Thread 的事务中更新等待结果和调度记录。超时只结束等待。已受理 Job 的生命周期由子 Turn 管理。
+子 Thread。父执行 ID 同时是 `jobId`。Backend 的 `job`、`jobs`、`commandJob` 和 `awaitJob`
+是特权操作，范围限定在发起 Thread。`job` 默认读取最近受理的子 Turn，也可指定 Turn ID。
+`jobs` 可按状态过滤当前扫描页，游标按扫描过的条目推进。`commandJob` 在子 Thread 保存稳定回执。
+`STEER` 向活动子 Turn 提交指导，由后续推理边界应用。`ENQUEUE` 在同一子 Thread 受理续办，
+沿用 Job 身份。`CANCEL` 取消选定的子 Turn。
+
+等待登记绑定到已派发的 `await_job` 执行与冻结参数。首次登记固定最近受理的子 Turn 和存储时钟
+计算出的等待期限。结果交付在发起 Thread 的事务中更新等待结果和调度记录。超时只结束等待，
+已受理 Job 的生命周期由子 Turn 管理。
 
 独立 Job 在受理时固定 `wakeOnCompletion`。父 Thread 保留 Job ID、子 Turn 引用、终态和限长预览，
 直至推理 checkpoint 消费通知或应用同一任务的 `await_job` 终态。开启唤醒后，空闲且开放的
 父 Thread 可受理自动 Turn。其 `turn.queued` 事件的 `data.source` 为 `"background"`，
 `inputMessageId` 为 null。
+
+`INTERRUPT` 带目标 `turnId`，同一事务接受取消并受理替代 Turn。替代 Turn 遵循子 Thread 的
+FIFO，在旧 Turn 结清后执行。终态处置未决交互。自动汇报 Turn 最终失败且结果尚未消费时，
+每条通知允许一次再唤醒。显式取消后由后续用户 Turn 消费结果。

@@ -83,6 +83,28 @@ public final class DurableAguiEventAdapter {
                                     require(event.stepId(), "stepId")));
             case "message.completed" -> message(event);
             case "tool.call.updated" -> tool(event);
+            case "turn.delegated",
+                    "tool.delegated",
+                    "turn.waiting",
+                    "turn.resumed",
+                    "turn.cancel_requested",
+                    "turn.cancelled",
+                    "turn.succeeded",
+                    "turn.failed",
+                    "interaction.requested",
+                    "interaction.resolved",
+                    "x.remote-subagent.admitted",
+                    "x.remote-subagent.progress",
+                    "x.remote-subagent.control",
+                    "x.remote-subagent.outcome" ->
+                    List.of(
+                            new AguiEvent.Custom(
+                                    threadId,
+                                    runId == null ? require(event.turnId(), "turnId") : runId,
+                                    "agentscope." + event.type(),
+                                    DurableJson.convert(DurableJson.value(event), Object.class),
+                                    event.occurredAt(),
+                                    null));
             default -> List.of();
         };
     }

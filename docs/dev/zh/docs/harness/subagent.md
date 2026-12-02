@@ -387,6 +387,11 @@ ChatUiChannel chat = agent.channel(ChatUiChannel.create());  // 恢复能力自�
 
 ## 远程子 agent
 
+Standalone 父端将 Session 固定在同一个持续运行的实例上，可保留进程内任务句柄和 Gateway
+的会话串行控制。使用持久工作区时，后续查询能按保存的 `task_id` 恢复轮询已经受理的远程
+`/tasks` 任务，并找回结果。Gateway 唤醒依赖父端正在轮询，本地子任务也依赖发起时的进程。
+需要父端重启后自动对账和唤醒时，可使用 [Durable 远端子 Agent Job](/dev/zh/docs/harness/durable#远端子-agent-job)。
+
 声明里只填 `url` + 可选 `headers`，子 agent 就走远程 HTTP 服务（Agent Protocol）执行：
 
 ```java

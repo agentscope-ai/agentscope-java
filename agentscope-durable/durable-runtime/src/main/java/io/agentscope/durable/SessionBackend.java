@@ -31,6 +31,9 @@ import io.agentscope.durable.DurableTypes.ExecutionResult;
 import io.agentscope.durable.DurableTypes.Failure;
 import io.agentscope.durable.DurableTypes.Frame;
 import io.agentscope.durable.DurableTypes.HarnessSelector;
+import io.agentscope.durable.DurableTypes.JobCommand;
+import io.agentscope.durable.DurableTypes.JobCommandReceipt;
+import io.agentscope.durable.DurableTypes.JobPage;
 import io.agentscope.durable.DurableTypes.JobView;
 import io.agentscope.durable.DurableTypes.JournalHead;
 import io.agentscope.durable.DurableTypes.Lease;
@@ -58,6 +61,7 @@ import io.agentscope.durable.DurableTypes.ToolExecutionView;
 import io.agentscope.durable.DurableTypes.TurnInputs;
 import io.agentscope.durable.DurableTypes.TurnProgress;
 import io.agentscope.durable.DurableTypes.TurnReceipt;
+import io.agentscope.durable.DurableTypes.TurnStatus;
 import io.agentscope.durable.DurableTypes.TurnView;
 import io.agentscope.durable.store.ObjectStore;
 import io.agentscope.durable.store.ObjectStore.Reference;
@@ -408,7 +412,15 @@ public interface SessionBackend extends AutoCloseable {
     Optional<DelegationView> delegation(ExecutionRequest parent);
 
     /** Read an admitted detached job in its originating Thread. */
-    JobView job(ThreadKey owner, String jobId);
+    default JobView job(ThreadKey owner, String jobId) {
+        return job(owner, jobId, null);
+    }
+
+    JobView job(ThreadKey owner, String jobId, String turnId);
+
+    JobPage jobs(ThreadKey owner, TurnStatus status, String cursor, int limit);
+
+    JobCommandReceipt commandJob(ThreadKey owner, JobCommand command);
 
     /** Observe or register a durable wait for a detached job. */
     ExecutionResult awaitJob(ExecutionRequest waiter, String jobId, long timeoutMillis);
