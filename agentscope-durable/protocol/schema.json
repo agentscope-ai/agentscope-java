@@ -371,6 +371,9 @@
           ],
           "pattern": "^[a-f0-9]{64}$"
         },
+        "backgroundWake": {
+          "type": "boolean"
+        },
         "origin": {
           "anyOf": [
             {
@@ -1240,7 +1243,7 @@
         {
           "properties": {
             "type": {
-              "const": "tool.dispatching"
+              "enum": ["tool.dispatching", "tool.background.accepted"]
             },
             "data": {
               "type": "object",
@@ -2406,7 +2409,7 @@
         {
           "properties": {
             "type": {
-              "const": "tool.dispatching"
+              "enum": ["tool.dispatching", "tool.background.accepted"]
             },
             "data": {
               "type": "object",

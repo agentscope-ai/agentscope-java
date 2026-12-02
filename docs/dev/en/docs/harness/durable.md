@@ -117,6 +117,30 @@ provider request. Each retry records a distinct attempt before it can send a
 request. Implementations that opt in must use the call-scoped request observer
 and keep provider I/O deferred.
 
+### Run a Durable tool in the background
+
+Configure an allowlist through
+`AgentScopeAdapter.forHarness(factory, toolBindings, Set.of("report_lookup"), true)`.
+The final argument allows background completions to wake an idle parent Thread.
+Use a durable queued executor for each selected binding, such as
+`RocketMqRemoteExecutor`. The option requires atomic queue admission and
+independent result delivery. A route without this support returns a tool denial.
+
+The model passes `background: true` on an allowed call. Once the queued request
+is committed, the original Turn receives `{"status":"accepted","task_id":"…"}`.
+The task ID is the Durable execution ID. The original Turn can continue after
+any attached calls in the batch finish, and the execution query still reports
+the actual operation status. The final result or error is delivered to the
+next reasoning boundary on the parent Thread. An allowed wakeup may queue a
+Turn when the Thread is idle. `wake_on_completion: false` suppresses the
+additional Turn. A completion never resolves an unrelated wait or approval.
+
+Keep the Brain, execution transport and Hands workers on a release that
+recognizes background requests before enabling this allowlist across a mixed
+deployment. Recovery follows the executor's normal guarantees, including
+unconfirmed outcomes for an external side effect whose result could not be
+verified.
+
 ### Run model reasoning in a Durable Worker
 
 Use `withModelExecutions` to hand off reasoning from a ReAct or Harness Agent to

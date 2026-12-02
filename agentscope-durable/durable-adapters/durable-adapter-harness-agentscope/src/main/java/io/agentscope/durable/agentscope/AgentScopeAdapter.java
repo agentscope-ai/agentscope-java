@@ -63,6 +63,7 @@ import io.agentscope.durable.TransactionalSessionBackend;
 import io.agentscope.durable.codec.agentscope.AgentScopeCheckpointCodec;
 import io.agentscope.durable.codec.agentscope.DurableEventSchemas;
 import io.agentscope.harness.agent.HarnessAgent;
+import io.agentscope.harness.agent.middleware.BackgroundToolOptions;
 import io.agentscope.harness.agent.middleware.MemoryFlushMiddleware;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -202,8 +203,27 @@ public final class AgentScopeAdapter implements HarnessAdapter {
 
     public static AgentScopeAdapter forHarness(
             Function<Binding, HarnessAgent.Builder> factory, Collection<ToolBinding> tools) {
+        return forHarness(factory, tools, Set.of(), false);
+    }
+
+    /**
+     * Exposes optional per-call background execution on the selected routed tools. Configure
+     * those routes with executors that atomically stage requests for independent delivery.
+     */
+    public static AgentScopeAdapter forHarness(
+            Function<Binding, HarnessAgent.Builder> factory,
+            Collection<ToolBinding> tools,
+            Set<String> backgroundTools,
+            boolean allowBackgroundWakeups) {
         var frozen = ToolBinding.catalog(tools);
-        return createHarness(factory, ToolBinding.routes(frozen.values()), frozen);
+        if (!frozen.keySet().containsAll(backgroundTools))
+            throw new IllegalArgumentException("Background tools must use frozen tool bindings");
+        return createHarness(
+                factory,
+                ToolBinding.routes(frozen.values()),
+                frozen,
+                Set.copyOf(backgroundTools),
+                allowBackgroundWakeups);
     }
 
     public static AgentScopeAdapter forReAct(
@@ -254,13 +274,15 @@ public final class AgentScopeAdapter implements HarnessAdapter {
 
     public static AgentScopeAdapter forHarness(
             Function<Binding, HarnessAgent.Builder> factory, Map<String, String> executors) {
-        return createHarness(factory, executors, Map.of());
+        return createHarness(factory, executors, Map.of(), Set.of(), false);
     }
 
     private static AgentScopeAdapter createHarness(
             Function<Binding, HarnessAgent.Builder> factory,
             Map<String, String> executors,
-            Map<String, ToolBinding> bindings) {
+            Map<String, ToolBinding> bindings,
+            Set<String> backgroundTools,
+            boolean allowBackgroundWakeups) {
         Objects.requireNonNull(factory);
         return new AgentScopeAdapter(
                 invocation -> {
@@ -272,6 +294,9 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                             Objects.requireNonNull(
                                     factory.apply(binding),
                                     "Harness factory returned null builder");
+                    if (!backgroundTools.isEmpty())
+                        builder.middleware(
+                                new RoutedBackgroundTools(backgroundTools, allowBackgroundWakeups));
                     var agent =
                             builder.journalEnabled(true)
                                     .threadJournalStore(invocation.journalStore())
@@ -280,6 +305,14 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                     try {
                         AgentScopeToolExecutor.registerSchemas(
                                 agent.getToolkit(), bindings.values());
+                        for (String name : backgroundTools) {
+                            var tool = agent.getToolkit().getTool(name);
+                            if (tool.isReturnDirect() || tool.isSystem())
+                                throw new IllegalArgumentException(
+                                        "Unsupported background tool: " + name);
+                            BackgroundToolOptions.parameters(
+                                    tool.getParameters(), tool.getStrict());
+                        }
                         route(agent.getToolkit(), executors.keySet());
                     } catch (RuntimeException error) {
                         agent.close();

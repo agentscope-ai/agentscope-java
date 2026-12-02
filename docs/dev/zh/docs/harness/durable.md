@@ -100,6 +100,24 @@ Durable 执行器声明，父 Thread 接管后仍可接收结果。适配器不�
 各自记录一个新 attempt。实现此能力的模型必须使用调用范围内的请求观察器，
 并将供应商 I/O 延迟到订阅阶段。
 
+### 在后台执行 Durable 工具
+
+使用 `AgentScopeAdapter.forHarness(factory, toolBindings, Set.of("report_lookup"), true)`
+配置允许后台执行的工具名单。最后一个参数控制工具完成后能否唤醒空闲的父 Thread。
+为名单中的绑定配置支持持久队列的执行器，例如 `RocketMqRemoteExecutor`。
+该能力要求执行器支持原子入队和独立结果交付，路由不支持时会返回工具拒绝结果。
+
+模型对允许的工具传入 `background: true`。入队事务提交后，原 Turn 收到
+`{"status":"accepted","task_id":"…"}`，其中任务 ID 就是 Durable execution ID。
+同批附着调用完成后，原 Turn 可以继续。执行查询仍返回操作的实际状态。
+最终结果或错误会进入父 Thread 的下一个推理边界。父 Thread 空闲时，满足宿主策略的
+完成事件可以创建一个 Turn。传入 `wake_on_completion: false` 可关闭这次额外唤醒。
+后台完成事件不会解除无关的等待或审批。
+
+混部升级时，先让 Brain、执行传输和 Hands Worker 全部运行支持后台请求的版本，
+再启用该工具名单。恢复保证取决于执行器。外部副作用已发生但结果无法核实的情况下，
+执行状态会保留为未确认。
+
 ### 通过 Durable Worker 执行模型推理
 
 通过 `withModelExecutions` 将 ReAct 或 Harness Agent 的推理交给 `ModelWorker`。

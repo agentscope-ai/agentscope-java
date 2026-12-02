@@ -271,7 +271,9 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
                                         Set.of(
                                                         "input:steer",
                                                         "input:inject",
-                                                        BackgroundCompletion.SIGNAL_KEY)
+                                                        BackgroundCompletion.SIGNAL_KEY,
+                                                        TransactionalSessionBackend
+                                                                .BACKGROUND_TOOL_INPUT)
                                                 .contains(signal.key()))
                         .toList();
         if (pending.isEmpty()) return;
@@ -290,6 +292,14 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
                                     messageId,
                                     DurableJson.convert(signal.value(), BackgroundCompletion.class))
                             : AgentScopeMessages.input(signal.value(), messageId);
+            if (TransactionalSessionBackend.BACKGROUND_TOOL_INPUT.equals(signal.key())) {
+                message =
+                        UserMessage.builder()
+                                .id(messageId)
+                                .content(message.getContent())
+                                .metadata(Map.of(Msg.METADATA_SYNTHETIC, true))
+                                .build();
+            }
             if (known.add(message.getId())) state.contextMutable().add(message);
             ids.add(signal.id());
         }
