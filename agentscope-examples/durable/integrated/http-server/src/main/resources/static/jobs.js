@@ -58,9 +58,15 @@ async function inspect(current) {
     const sequence = ++current.inspection;
     let job = await request("getJob", { ...current.parent, jobId, turnId: current.selectedTurn ?? null });
     const childScope = { session: job.child.thread.session, threadId: job.child.thread.threadId };
-    const turns = await request("listTurns", { ...childScope, cursor: null, limit: 100 });
+    const jobTurns = [];
+    let cursor = null;
+    do {
+        const page = await request("listTurns", { ...childScope, cursor, limit: 100 });
+        if (view !== current || sequence !== current.inspection) return;
+        jobTurns.push(...page.items.filter(turn => turn.parent?.executionId === jobId));
+        cursor = page.cursor;
+    } while (cursor);
     const inactive = new Set(["QUEUED", "SUCCEEDED", "FAILED", "CANCELLED", "CONVERTED"]);
-    const jobTurns = turns.items.filter(turn => turn.parent?.executionId === jobId);
     const active = jobTurns.find(turn => !inactive.has(turn.status));
     if (!current.selectedTurn && active && active.turnId !== job.child.turnId) {
         job = await request("getJob", { ...current.parent, jobId, turnId: active.turnId });
