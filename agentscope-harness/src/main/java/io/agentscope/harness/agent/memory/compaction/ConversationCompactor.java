@@ -292,14 +292,23 @@ public class ConversationCompactor {
         List<Msg> summaryInput = new ArrayList<>(messages.subList(0, cutoff));
         List<Msg> tail = new ArrayList<>(messages.subList(cutoff, messages.size()));
         int latestUser = findLatestUserInput(messages);
-        if (latestUser >= 0 && latestUser < cutoff) {
-            // Keep the original input without retaining every tool step that followed it.
-            tail.add(0, summaryInput.remove(latestUser));
+        boolean carriedLatestUser = latestUser >= 0 && latestUser < cutoff - 1;
+        List<Msg> replacedPrefix = new ArrayList<>(summaryInput);
+        if (latestUser >= 0 && latestUser == cutoff - 1) {
+            // Adjacent to tail: shifting the split boundary avoids both a hole and overlap.
+            Msg latest = summaryInput.remove(latestUser);
+            replacedPrefix.remove(latestUser);
+            tail.add(0, latest);
+        } else if (carriedLatestUser) {
+            // Keep the latest user input in summaryInput so subsequent AI/Tool turns retain
+            // their Human provenance, while still carrying it verbatim in the preserved tail.
+            tail.add(0, replacedPrefix.remove(latestUser));
         }
-        if (summaryInput.isEmpty()) {
+        if (replacedPrefix.isEmpty()) {
             return Mono.just(lightweightResult(messages, conversationMessages));
         }
-        List<Msg> flushInput = filterSummaryMessages(summaryInput);
+        boolean hasUnseenTail = carriedLatestUser ? cutoff < messages.size() : !tail.isEmpty();
+        List<Msg> flushInput = filterSummaryMessages(replacedPrefix);
 
         log.info(
                 "Compaction triggered: total={} msgs / {} tokens, cutoff={}, keeping={} msgs",
@@ -356,12 +365,13 @@ public class ConversationCompactor {
                                     buildSummaryMessage(
                                                     summary.get(),
                                                     historyReference,
-                                                    !tail.isEmpty())
+                                                    hasUnseenTail,
+                                                    carriedLatestUser)
                                             .withMetadata(
                                                     Map.of(
                                                             "context.summary_version", 1,
                                                             "context.covered_messages",
-                                                                    summaryInput.stream()
+                                                                    replacedPrefix.stream()
                                                                             .map(Msg::getId)
                                                                             .toList(),
                                                             "context.summary_model",
@@ -746,6 +756,14 @@ public class ConversationCompactor {
      * summaries, and the stable content-based ID keeps repeated summaries identifiable.
      */
     static Msg buildSummaryMessage(String summary, String historyReference, boolean preservedTail) {
+        return buildSummaryMessage(summary, historyReference, preservedTail, false);
+    }
+
+    static Msg buildSummaryMessage(
+            String summary,
+            String historyReference,
+            boolean preservedTail,
+            boolean carriedLatestUser) {
         String historyHint =
                 historyReference == null
                         ? ""
@@ -761,7 +779,21 @@ public class ConversationCompactor {
                         + "summarization.\n\n<summary>\n"
                         + summary
                         + "\n</summary>";
-        if (preservedTail) {
+        if (carriedLatestUser && preservedTail) {
+            content +=
+                    "\n\nThe first user message following this summary is the latest user input "
+                            + "carried forward verbatim so its exact wording and constraints "
+                            + "remain intact (it was already included in the summary above). The "
+                            + "remaining messages that follow it are the most recent messages from "
+                            + "before compaction, kept verbatim — the summary was written without "
+                            + "seeing them, so something it describes as pending may already be "
+                            + "done there.";
+        } else if (carriedLatestUser) {
+            content +=
+                    "\n\nThe user message that follows this summary is the latest user input "
+                            + "carried forward verbatim so its exact wording and constraints "
+                            + "remain intact (it was already included in the summary above).";
+        } else if (preservedTail) {
             content +=
                     "\n\nThe messages that follow this summary are the most recent messages "
                             + "from before compaction, kept verbatim. The summary was written "

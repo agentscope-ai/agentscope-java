@@ -168,6 +168,175 @@ class ConversationCompactorTest {
     }
 
     /**
+     * Verifies that carrying the latest user input forward into the tail keeps it in the
+     * summarization transcript before its AI/Tool follow-ups, while excluding it from memory
+     * flushing and replaced-message coverage.
+     */
+    @Test
+    void compactIfNeeded_keepsCarriedLatestUserInSummaryInputWithoutFlushingOrCoveringIt() {
+        Fixture fixture = new Fixture();
+        Msg earlierUser = message("OLD_REQUEST" + PAD);
+        Msg earlierReply = assistant("OLD_DONE" + PAD);
+        Msg latestUser = message("NEW_REQUEST workspace=project-b target=service-2");
+        Msg turnAssistant =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(
+                                List.of(
+                                        TextBlock.builder()
+                                                .text("Acknowledged switch to service-2.")
+                                                .build(),
+                                        ToolUseBlock.builder()
+                                                .id("call-target")
+                                                .name("fetch_config")
+                                                .input(Map.of("target", "service-2"))
+                                                .build()))
+                        .build();
+        Msg turnTool =
+                Msg.builder()
+                        .role(MsgRole.TOOL)
+                        .content(
+                                ToolResultBlock.builder()
+                                        .id("call-target")
+                                        .name("fetch_config")
+                                        .output(TextBlock.builder().text("config" + PAD).build())
+                                        .build())
+                        .build();
+        Msg tailAssistant = assistant("TAIL_STEP_1");
+        Msg tailAssistant2 = assistant("TAIL_STEP_2");
+
+        List<Msg> compacted =
+                fixture.compact(
+                        List.of(
+                                earlierUser,
+                                earlierReply,
+                                latestUser,
+                                turnAssistant,
+                                turnTool,
+                                tailAssistant,
+                                tailAssistant2));
+
+        String prompt = fixture.model.prompt(0);
+        int userPos = prompt.indexOf("Human: NEW_REQUEST workspace=project-b target=service-2");
+        int aiPos = prompt.indexOf("AI: Acknowledged switch to service-2.");
+        assertTrue(userPos >= 0, "summary input must retain the carried latest Human turn");
+        assertTrue(aiPos > userPos, "carried Human turn must precede its AI follow-up");
+
+        assertEquals(latestUser.getId(), compacted.get(1).getId());
+        assertEquals(
+                List.of(
+                        "NEW_REQUEST workspace=project-b target=service-2",
+                        "TAIL_STEP_1",
+                        "TAIL_STEP_2"),
+                texts(compacted.subList(1, compacted.size())));
+        assertTrue(
+                text(compacted.get(0)).contains("already included in the summary above"),
+                "summary footer must clarify the carried user input was already summarized");
+
+        List<String> flushedIds = fixture.flushInputs.get(0).stream().map(Msg::getId).toList();
+        assertFalse(flushedIds.contains(latestUser.getId()));
+        assertTrue(flushedIds.contains(turnAssistant.getId()));
+        assertTrue(flushedIds.contains(turnTool.getId()));
+
+        List<?> coveredIds =
+                (List<?>) compacted.get(0).getMetadata().get("context.covered_messages");
+        assertFalse(coveredIds.contains(latestUser.getId()));
+        assertTrue(coveredIds.contains(earlierUser.getId()));
+        assertTrue(coveredIds.contains(turnAssistant.getId()));
+        assertTrue(coveredIds.contains(turnTool.getId()));
+    }
+
+    /**
+     * Verifies that when the latest user message sits immediately before the cutoff (with no
+     * subsequent prefix turns), moving it to the tail shifts the split boundary cleanly without
+     * duplicating it in the summary input.
+     */
+    @Test
+    void compactIfNeeded_shiftsSplitCleanlyWhenLatestUserIsAdjacentToCutoff() {
+        Fixture fixture = new Fixture();
+        Msg earlierUser = message("OLD_REQUEST" + PAD);
+        Msg earlierReply = assistant("OLD_DONE" + PAD);
+        Msg latestUser = message("BRAND_NEW_REQUEST");
+        Msg tail1 = assistant("STEP_1");
+        Msg tail2 = assistant("STEP_2");
+
+        List<Msg> compacted =
+                fixture.compact(List.of(earlierUser, earlierReply, latestUser, tail1, tail2));
+
+        String prompt = fixture.model.prompt(0);
+        assertTrue(prompt.contains("Human: OLD_REQUEST"));
+        assertFalse(prompt.contains("BRAND_NEW_REQUEST"));
+        assertEquals(latestUser.getId(), compacted.get(1).getId());
+        assertTrue(
+                text(compacted.get(0)).contains("The summary was written without seeing them"),
+                "adjacent boundary shift should keep the standard unseen-tail footer");
+    }
+
+    /**
+     * Verifies that when the only message before the cutoff is the latest user message,
+     * summarization is skipped rather than summarizing a message that survives verbatim in tail.
+     */
+    @Test
+    void compactIfNeeded_skipsSummarizationWhenPrefixContainsOnlyLatestUser() {
+        Fixture fixture = new Fixture();
+
+        Optional<List<Msg>> result =
+                fixture.compactor
+                        .compactIfNeeded(
+                                fixture.runtimeContext,
+                                List.of(
+                                        message("ONLY_USER" + PAD),
+                                        assistant("STEP_1"),
+                                        assistant("STEP_2")),
+                                fixture.config,
+                                "agent-id",
+                                "session-id")
+                        .block();
+
+        assertTrue(result.isEmpty());
+        assertTrue(fixture.model.inputs.isEmpty());
+        assertTrue(fixture.flushInputs.isEmpty());
+    }
+
+    /**
+     * Verifies that chained compaction across a long single turn keeps the carried latest user
+     * message in both the second summary transcript and the tail without duplicating memory flush.
+     */
+    @Test
+    void compactIfNeeded_chainedSingleTurnCompactionPreservesCarriedLatestUser() {
+        Fixture fixture = new Fixture();
+        Msg latestUser = message("LONG_TASK_REQUEST");
+        List<Msg> first =
+                fixture.compact(
+                        List.of(
+                                padded("OLDER"),
+                                latestUser,
+                                assistant("STEP_1" + PAD),
+                                assistant("STEP_2"),
+                                assistant("STEP_3")));
+
+        List<Msg> secondInput = new ArrayList<>(first);
+        secondInput.add(assistant("STEP_4" + PAD));
+        secondInput.add(assistant("STEP_5"));
+        secondInput.add(assistant("STEP_6"));
+
+        List<Msg> second = fixture.compact(secondInput);
+
+        String secondPrompt = fixture.model.prompt(1);
+        int userPos = secondPrompt.indexOf("Human: LONG_TASK_REQUEST");
+        int stepPos = secondPrompt.indexOf("AI: STEP_2");
+        assertTrue(secondPrompt.contains("PriorSummary:"));
+        assertTrue(userPos >= 0, "second compaction must still include the carried Human turn");
+        assertTrue(stepPos > userPos, "carried Human turn must precede retained steps in prompt");
+        assertEquals(latestUser.getId(), second.get(1).getId());
+        assertFalse(
+                fixture.flushInputs.get(1).stream()
+                        .map(Msg::getId)
+                        .toList()
+                        .contains(latestUser.getId()));
+    }
+
+    /**
      * Verifies that when the safe cutoff is zero (nothing may be summarized) the lightweight
      * prune/truncate result is still returned instead of being discarded.
      */
@@ -594,6 +763,14 @@ class ConversationCompactorTest {
     private static Msg message(String text) {
         return Msg.builder()
                 .role(MsgRole.USER)
+                .content(TextBlock.builder().text(text).build())
+                .build();
+    }
+
+    /** Creates an assistant text message. */
+    private static Msg assistant(String text) {
+        return Msg.builder()
+                .role(MsgRole.ASSISTANT)
                 .content(TextBlock.builder().text(text).build())
                 .build();
     }
