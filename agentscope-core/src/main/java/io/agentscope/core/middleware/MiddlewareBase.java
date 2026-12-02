@@ -47,6 +47,7 @@ import reactor.core.publisher.Mono;
  * delegation):
  * <ul>
  *   <li>{@link #onAgentStateReady} — notified once this call's AgentState is ready</li>
+ *   <li>{@link #onAgentEvent} — observes an event at its production boundary</li>
  *   <li>{@link #onAgentFinish} — notified after a successful call result, before
  *       the invocation-journal checkpoint commit and writer release</li>
  * </ul>
@@ -58,7 +59,7 @@ import reactor.core.publisher.Mono;
  *
  * <p>Each onion/transformer hook has a default implementation that delegates
  * directly to {@code next}, so subclasses only need to override the hooks they
- * care about; {@link #onAgentStateReady} defaults to a no-op; {@link
+ * care about; notification hooks default to a no-op; {@link
  * #onAgentFinish} defaults to an immediate empty completion; {@link
  * #onFinalAnswer} defaults to an empty completion that accepts the candidate,
  * reachable only through an explicit {@code ON_FINAL_ANSWER} declaration. Every
@@ -115,6 +116,7 @@ public interface MiddlewareBase {
         ON_MODEL_CALL("onModelCall"),
         ON_SYSTEM_PROMPT("onSystemPrompt"),
         ON_AGENT_STATE_READY("onAgentStateReady"),
+        ON_AGENT_EVENT("onAgentEvent"),
         ON_FINAL_ANSWER("onFinalAnswer"),
         ON_AGENT_FINISH("onAgentFinish");
 
@@ -301,6 +303,24 @@ public interface MiddlewareBase {
      */
     default void onAgentStateReady(
             Agent agent, RuntimeContext ctx, AgentState state, List<Msg> inputMessages) {}
+
+    /**
+     * Observes an event synchronously at this call's production boundary, after execution
+     * identity is attached and before buffering or forwarding. Delivery does not depend on
+     * subscriber demand. This is not a notification for events injected by an external emitter
+     * or for the outer stream's lifecycle envelope.
+     *
+     * <p>Participants run in {@link #order()} sequence (higher first); equal orders retain builder
+     * registration order. Implementations must treat the event as read-only,
+     * must not block or re-enter the agent, and should return promptly. Observer exceptions are
+     * logged and ignored so observation cannot change execution facts or suppress delivery to
+     * the remaining observers.
+     *
+     * @param agent the agent producing the event
+     * @param ctx per-call runtime context
+     * @param event the produced event; do not mutate it
+     */
+    default void onAgentEvent(Agent agent, RuntimeContext ctx, AgentEvent event) {}
 
     /**
      * Decide whether an output becomes this call's final answer — the last word

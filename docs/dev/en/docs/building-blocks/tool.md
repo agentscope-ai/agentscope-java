@@ -404,6 +404,29 @@ toolkit.registerMcpClient(search).block();
 
 Runnable examples: `agentscope-examples/documentation/.../mcp/McpStdioExample.java`, `mcp/McpSseExample.java`, `mcp/McpStreamableHttpExample.java`.
 
+### MCP tool result metadata
+
+An MCP server may attach a `_meta` map to a tool result. AgentScope does not expose that raw map by default. To expose selected values, register an ordered `resultCustomizers` list on the connection. AgentScope stores the metadata accumulated by the customizers under `McpTool.METADATA_MCP_RESULT_META` (`io.agentscope/mcpResultMeta`) on the tool result block. The runtime copies the block metadata onto `ToolResultEndEvent` and sends the tool result's `output` to the model.
+
+To expose the entire server map explicitly, a customizer can copy it:
+
+```java
+McpClientWrapper customized =
+        McpClientBuilder.create("customized-mcp")
+                .streamableHttpTransport("https://mcp.example.com/http")
+                .resultCustomizers(
+                        List.of(
+                                (ctx, resultMetadata) ->
+                                        resultMetadata.putAll(ctx.resultMeta())))
+                .buildSync();
+```
+
+Customizers are also the place to filter fields or derive stable keys. They run in list order for every completion on the connection, including results the server flags as errors. Each receives the call (`toolName`, `remoteToolName`, `toolCallId`), the arguments actually sent (preset arguments merged in), the server's `_meta` map, the raw `CallToolResult`, and a mutable shallow copy of the metadata accumulated so far. The first copy is empty. A later customizer can override or remove an entry written by an earlier one. The list is fixed when the wrapper is built. Rebuild the connection to change it.
+
+If a customizer throws an exception, the framework logs it, discards its top-level entry changes, and continues with the next customizer. Treat existing values as read-only and replace a value to change it. The framework removes null keys and values before attaching the metadata. Without a customizer, `io.agentscope/mcpResultMeta` is not added, even when the server returned `_meta`.
+
+If you implement a custom `McpClientWrapper` decorator, pass `delegate.getResultCustomizers()` to the superclass constructor or override `getResultCustomizers()` to return the delegate's list. The same wrapper should keep `propagateMeta` in sync with its delegate.
+
 ## Skill
 
 Skills are markdown-based instruction sets that extend an agent's capabilities without writing new tool code. Each skill is a directory containing a `SKILL.md` file with frontmatter metadata and detailed instructions.

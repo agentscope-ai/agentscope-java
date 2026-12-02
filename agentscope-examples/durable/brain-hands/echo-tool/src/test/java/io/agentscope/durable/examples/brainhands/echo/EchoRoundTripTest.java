@@ -23,9 +23,11 @@ import io.agentscope.durable.DurableTypes.ExecutionState;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.DurableTypes.TurnStatus;
+import io.agentscope.durable.ExecutionMessages;
 import io.agentscope.durable.ExecutionMessages.Command;
 import io.agentscope.durable.ExecutionMessages.Event;
 import io.agentscope.durable.ExecutionMessages.Kind;
+import io.agentscope.durable.LiveEvents;
 import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.worker.QueuedExecutor;
 import io.agentscope.durable.worker.TransactionalExecutionStore;
@@ -100,7 +102,8 @@ class EchoRoundTripTest {
                     () -> fixture.pump(false));
             assertThat(turn.status().status()).isEqualTo(TurnStatus.WAITING);
             assertThat(fixture.events).isEmpty();
-            assertThat(fixture.hands.pendingEvent(fixture.hands.keys(null, 10).get(0))).isPresent();
+            assertThat(fixture.hands.pendingEvents(fixture.hands.keys(null, 10).get(0), 1))
+                    .isNotEmpty();
             turnId = turn.turnId();
             assertThat(fixture.errors).isEmpty();
         }
@@ -165,8 +168,18 @@ class EchoRoundTripTest {
                             "hands",
                             backend.localStorage().orElseThrow().records(),
                             backend,
+                            batch ->
+                                    batch.requests()
+                                            .forEach(
+                                                    request ->
+                                                            pending.add(
+                                                                    ExecutionMessages.command(
+                                                                            Kind.EXECUTE,
+                                                                            request))),
                             pending::add,
-                            Duration.ofMillis(10));
+                            Duration.ofMillis(10),
+                            Duration.ofSeconds(30),
+                            LiveEvents.none());
             runtime = EchoBrainExample.runtime(backend, queue);
         }
 
@@ -204,13 +217,13 @@ class EchoRoundTripTest {
             worker.tick();
             if (publish) {
                 for (var execution : hands.keys(null, 100)) {
-                    while (hands.pendingEvent(execution).isPresent()) {
-                        var event = hands.pendingEvent(execution).orElseThrow();
+                    var batch = hands.pendingEvents(execution, 100);
+                    for (var event : batch) {
                         events.add(event);
                         queue.receive(event);
                         queue.receive(event);
-                        hands.published(event);
                     }
+                    hands.published(batch);
                 }
             }
         }
