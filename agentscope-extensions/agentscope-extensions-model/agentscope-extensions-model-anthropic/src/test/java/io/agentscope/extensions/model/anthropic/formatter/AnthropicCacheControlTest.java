@@ -58,7 +58,7 @@ class AnthropicCacheControlTest {
     }
 
     private static boolean lastBlockHasCacheControl(MessageParam param) {
-        List<ContentBlockParam> blocks = param.content().asBlockParams();
+        List<ContentBlockParam> blocks = param.content().asContentBlockParams();
         ContentBlockParam last = blocks.get(blocks.size() - 1);
         if (last.isText()) {
             return last.asText().cacheControl().isPresent();
@@ -76,11 +76,7 @@ class AnthropicCacheControlTest {
         return MessageCreateParams.builder()
                 .model("claude-sonnet-4-5-20250929")
                 .maxTokens(1024)
-                .addMessage(
-                        MessageParam.builder()
-                                .role(MessageParam.Role.USER)
-                                .content("test")
-                                .build());
+                .addMessage(MessageParam.ofUser("test"));
     }
 
     @Nested
@@ -111,20 +107,16 @@ class AnthropicCacheControlTest {
         @Test
         @DisplayName("should handle string content by wrapping into a text block")
         void stringContent() {
-            MessageParam stringParam =
-                    MessageParam.builder()
-                            .role(MessageParam.Role.USER)
-                            .content("plain string content")
-                            .build();
+            MessageParam stringParam = MessageParam.ofUser("plain string content");
 
             List<MessageParam> result = formatter.applyCacheControl(List.of(stringParam));
 
             MessageParam marked = result.get(0);
-            assertTrue(marked.content().isBlockParams());
+            assertTrue(marked.content().isContentBlockParams());
             assertTrue(lastBlockHasCacheControl(marked));
             assertEquals(
                     "plain string content",
-                    marked.content().asBlockParams().get(0).asText().text());
+                    marked.content().asContentBlockParams().get(0).asText().text());
         }
 
         @Test
@@ -135,24 +127,30 @@ class AnthropicCacheControlTest {
         }
 
         @Test
+        void marksNativeSystemTextWithoutChangingItsRole() {
+            var marked =
+                    formatter
+                            .applyCacheControl(List.of(MessageParam.ofSystem("system prompt")))
+                            .get(0);
+            assertTrue(marked.isSystem());
+            assertEquals("system prompt", marked.asSystem().content().asBlocks().get(0).text());
+            assertTrue(lastBlockHasCacheControl(marked));
+        }
+
+        @Test
         @DisplayName("should mark image block when it is the last block")
         void imageBlockMarked() {
             MessageParam imageParam =
-                    MessageParam.builder()
-                            .role(MessageParam.Role.USER)
-                            .content(
-                                    MessageParam.Content.ofBlockParams(
-                                            List.of(
-                                                    ContentBlockParam.ofImage(
-                                                            ImageBlockParam.builder()
-                                                                    .urlSource(
-                                                                            "https://example.com/a.png")
-                                                                    .build()))))
-                            .build();
+                    MessageParam.ofUserOfContentBlockParams(
+                            List.of(
+                                    ContentBlockParam.ofImage(
+                                            ImageBlockParam.builder()
+                                                    .urlSource("https://example.com/a.png")
+                                                    .build())));
 
             List<MessageParam> result = formatter.applyCacheControl(List.of(imageParam));
 
-            ContentBlockParam block = result.get(0).content().asBlockParams().get(0);
+            ContentBlockParam block = result.get(0).content().asContentBlockParams().get(0);
             assertTrue(block.asImage().cacheControl().isPresent());
         }
 
@@ -160,22 +158,18 @@ class AnthropicCacheControlTest {
         @DisplayName("should mark tool_use block when it is the last block")
         void toolUseBlockMarked() {
             MessageParam toolUseParam =
-                    MessageParam.builder()
-                            .role(MessageParam.Role.ASSISTANT)
-                            .content(
-                                    MessageParam.Content.ofBlockParams(
-                                            List.of(
-                                                    ContentBlockParam.ofToolUse(
-                                                            ToolUseBlockParam.builder()
-                                                                    .id("call_1")
-                                                                    .name("search")
-                                                                    .input(JsonValue.from(Map.of()))
-                                                                    .build()))))
-                            .build();
+                    MessageParam.ofAssistantOfContentBlockParams(
+                            List.of(
+                                    ContentBlockParam.ofToolUse(
+                                            ToolUseBlockParam.builder()
+                                                    .id("call_1")
+                                                    .name("search")
+                                                    .input(JsonValue.from(Map.of()))
+                                                    .build())));
 
             List<MessageParam> result = formatter.applyCacheControl(List.of(toolUseParam));
 
-            ContentBlockParam block = result.get(0).content().asBlockParams().get(0);
+            ContentBlockParam block = result.get(0).content().asContentBlockParams().get(0);
             assertTrue(block.asToolUse().cacheControl().isPresent());
         }
 
@@ -200,7 +194,7 @@ class AnthropicCacheControlTest {
             List<MessageParam> result =
                     formatter.applyCacheControl(formatter.format(List.of(toolMsg)));
 
-            ContentBlockParam block = result.get(0).content().asBlockParams().get(0);
+            ContentBlockParam block = result.get(0).content().asContentBlockParams().get(0);
             assertTrue(block.asToolResult().cacheControl().isPresent());
         }
 
@@ -208,25 +202,19 @@ class AnthropicCacheControlTest {
         @DisplayName("should skip trailing non-cacheable block and mark the previous one")
         void skipsTrailingNonCacheableBlock() {
             MessageParam param =
-                    MessageParam.builder()
-                            .role(MessageParam.Role.ASSISTANT)
-                            .content(
-                                    MessageParam.Content.ofBlockParams(
-                                            List.of(
-                                                    ContentBlockParam.ofText(
-                                                            TextBlockParam.builder()
-                                                                    .text("Answer")
-                                                                    .build()),
-                                                    ContentBlockParam.ofThinking(
-                                                            ThinkingBlockParam.builder()
-                                                                    .thinking("reasoning...")
-                                                                    .signature("sig")
-                                                                    .build()))))
-                            .build();
+                    MessageParam.ofAssistantOfContentBlockParams(
+                            List.of(
+                                    ContentBlockParam.ofText(
+                                            TextBlockParam.builder().text("Answer").build()),
+                                    ContentBlockParam.ofThinking(
+                                            ThinkingBlockParam.builder()
+                                                    .thinking("reasoning...")
+                                                    .signature("sig")
+                                                    .build())));
 
             List<MessageParam> result = formatter.applyCacheControl(List.of(param));
 
-            List<ContentBlockParam> blocks = result.get(0).content().asBlockParams();
+            List<ContentBlockParam> blocks = result.get(0).content().asContentBlockParams();
             // Thinking block (last) cannot carry cache_control; the text block before it is marked
             assertTrue(blocks.get(0).asText().cacheControl().isPresent());
             assertTrue(blocks.get(1).isThinking());
@@ -236,17 +224,13 @@ class AnthropicCacheControlTest {
         @DisplayName("should leave message unchanged when no block supports cache_control")
         void noCacheableBlock() {
             MessageParam thinkingOnly =
-                    MessageParam.builder()
-                            .role(MessageParam.Role.ASSISTANT)
-                            .content(
-                                    MessageParam.Content.ofBlockParams(
-                                            List.of(
-                                                    ContentBlockParam.ofThinking(
-                                                            ThinkingBlockParam.builder()
-                                                                    .thinking("reasoning...")
-                                                                    .signature("sig")
-                                                                    .build()))))
-                            .build();
+                    MessageParam.ofAssistantOfContentBlockParams(
+                            List.of(
+                                    ContentBlockParam.ofThinking(
+                                            ThinkingBlockParam.builder()
+                                                    .thinking("reasoning...")
+                                                    .signature("sig")
+                                                    .build())));
 
             List<MessageParam> messages = List.of(thinkingOnly);
             List<MessageParam> result = formatter.applyCacheControl(messages);
@@ -255,7 +239,7 @@ class AnthropicCacheControlTest {
             assertTrue(
                     result.get(0)
                             .content()
-                            .asBlockParams()
+                            .asContentBlockParams()
                             .get(0)
                             .asThinking()
                             .thinking()
@@ -379,7 +363,7 @@ class AnthropicCacheControlTest {
 
             List<MessageParam> result = formatter.applyCacheControl(formatted);
 
-            List<ContentBlockParam> blocks = result.get(0).content().asBlockParams();
+            List<ContentBlockParam> blocks = result.get(0).content().asContentBlockParams();
             ContentBlockParam lastBlock = blocks.get(blocks.size() - 1);
             CacheControlEphemeral cc = lastBlock.asText().cacheControl().get();
             assertTrue(cc.ttl().isPresent());

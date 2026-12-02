@@ -16,21 +16,26 @@
 package io.agentscope.harness.agent.middleware;
 
 import io.agentscope.core.agent.Agent;
+import io.agentscope.core.agent.AgentBase;
+import io.agentscope.core.agent.RunOutcome;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.journal.InvocationRecorder;
+import io.agentscope.core.journal.JournalException;
+import io.agentscope.core.message.Msg;
 import io.agentscope.core.middleware.AgentInput;
 import io.agentscope.harness.agent.IsolationScope;
 import io.agentscope.harness.agent.coordination.LocalPeriodicGate;
 import io.agentscope.harness.agent.coordination.PeriodicGate;
-import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.model.FileInfo;
-import io.agentscope.harness.agent.filesystem.model.GlobResult;
 import io.agentscope.harness.agent.memory.MemoryBackgroundTasks;
 import io.agentscope.harness.agent.memory.MemoryConsolidator;
 import io.agentscope.harness.agent.workspace.WorkspaceConstants;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.LocalDate;
+import java.time.format.DateTimeParseException;
 import java.util.EnumSet;
 import java.util.Set;
 import java.util.function.Function;
@@ -39,14 +44,17 @@ import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
+import reactor.util.context.ContextView;
 
 /**
  * Middleware that performs periodic memory maintenance after each agent call.
  *
- * <p>Fires on the agent invocation completion (via {@code onAgent doOnComplete}, after
- * {@link MemoryFlushMiddleware}) and is throttled by a configurable minimum gap so it
- * does not run on every single call. The maintenance is <em>fire-and-forget</em>: the agent
- * stream completes immediately while the maintenance runs on a background scheduler.
+ * <p>Fires on the agent stream's completion signal (after {@link MemoryFlushMiddleware}) and is
+ * throttled by a configurable minimum gap so it does not run on every single call. The
+ * maintenance is <em>fire-and-forget</em>: the agent stream completes immediately while the
+ * maintenance runs on a background scheduler. The completing subscription's Reactor context is
+ * replayed on that background subscription, so context-scoped instrumentation (token metering,
+ * tracing) on the consolidation model call sees the same context as the turn.
  *
  * <p>Maintenance steps executed in order:
  * <ol>
@@ -131,7 +139,7 @@ public class MemoryMaintenanceMiddleware implements HarnessRuntimeMiddleware {
     /** Narrow declaration: subclasses overriding more hooks must extend this set. */
     @Override
     public Set<ExtensionPoint> activePoints() {
-        return EnumSet.of(ExtensionPoint.ON_AGENT);
+        return EnumSet.of(ExtensionPoint.ON_AGENT, ExtensionPoint.ON_AGENT_FINISH);
     }
 
     @Override
@@ -141,24 +149,46 @@ public class MemoryMaintenanceMiddleware implements HarnessRuntimeMiddleware {
             AgentInput input,
             Function<AgentInput, Flux<AgentEvent>> next) {
         final RuntimeContext rc = ctx != null ? ctx : RuntimeContext.empty();
+        if (Boolean.TRUE.equals(rc.get(MemoryFlushMiddleware.INLINE_CONTEXT_KEY)))
+            return next.apply(input);
         // The maintenance body — including the gate claim, which is remote I/O under a
         // store-backed gate — runs on the background scheduler. Only the in-flight counter is
         // updated synchronously, so a quiescence check can never observe an empty in-flight
         // set before the task is counted.
         return next.apply(input)
-                .doOnComplete(
-                        () -> {
-                            MemoryBackgroundTasks.begin();
-                            Mono.defer(() -> doMaintenance(rc))
-                                    .subscribeOn(Schedulers.boundedElastic())
-                                    .doFinally(signal -> MemoryBackgroundTasks.end())
-                                    .subscribe(
-                                            null,
-                                            e ->
-                                                    log.warn(
-                                                            "Memory maintenance failed: {}",
-                                                            e.getMessage()));
+                .doOnEach(
+                        signal -> {
+                            if (signal.isOnComplete()) {
+                                ContextView contextView = signal.getContextView();
+                                scheduleMaintenance(rc, contextView);
+                            }
                         });
+    }
+
+    @Override
+    public Mono<Void> onAgentFinish(Agent agent, RuntimeContext rc, Msg result) {
+        if (!Boolean.TRUE.equals(rc.get(MemoryFlushMiddleware.INLINE_CONTEXT_KEY))
+                || InvocationRecorder.from(rc) == null
+                || RunOutcome.fromResult(result).status() != RunOutcome.Status.COMPLETED)
+            return Mono.empty();
+        return Mono.defer(() -> doMaintenance(rc))
+                .subscribeOn(Schedulers.boundedElastic())
+                .contextWrite(context -> context.put(AgentBase.RUNTIME_CONTEXT_KEY, rc))
+                .onErrorResume(
+                        error -> {
+                            if (JournalException.causedBy(error)) return Mono.error(error);
+                            log.warn("Memory maintenance failed: {}", error.getMessage());
+                            return Mono.empty();
+                        });
+    }
+
+    private void scheduleMaintenance(RuntimeContext rc, ContextView contextView) {
+        MemoryBackgroundTasks.begin();
+        Mono.defer(() -> doMaintenance(rc))
+                .subscribeOn(Schedulers.boundedElastic())
+                .contextWrite(context -> context.putAll(contextView))
+                .doFinally(signal -> MemoryBackgroundTasks.end())
+                .subscribe(null, e -> log.warn("Memory maintenance failed: {}", e.getMessage()));
     }
 
     private Mono<Void> doMaintenance(RuntimeContext rc) {
@@ -167,7 +197,10 @@ public class MemoryMaintenanceMiddleware implements HarnessRuntimeMiddleware {
             // Mono completes.
             return Mono.empty();
         }
-        return Mono.fromRunnable(() -> runMaintenance(rc));
+        // Run as one reactive chain rather than a blocking body: the consolidator's model call
+        // must stay inside this subscription so it observes the replayed turn context.
+        return Mono.fromRunnable(() -> expireDailyFiles(rc))
+                .then(Mono.defer(() -> consolidateMemory(rc)));
     }
 
     /**
@@ -195,58 +228,72 @@ public class MemoryMaintenanceMiddleware implements HarnessRuntimeMiddleware {
         };
     }
 
-    private void runMaintenance(RuntimeContext rc) {
-        log.debug("Running memory maintenance...");
-        expireDailyFiles(rc);
-        consolidateMemory(rc);
-        log.debug("Memory maintenance completed");
+    private Mono<Void> consolidateMemory(RuntimeContext rc) {
+        if (consolidator == null) {
+            return Mono.empty();
+        }
+        return consolidator
+                .consolidate(rc)
+                .onErrorResume(
+                        e -> {
+                            if (JournalException.causedBy(e)) return Mono.error(e);
+                            log.warn("Memory consolidation failed: {}", e.getMessage());
+                            return Mono.empty();
+                        });
     }
 
     private void expireDailyFiles(RuntimeContext rc) {
-        AbstractFilesystem fs = workspaceManager.getFilesystem();
-        if (fs == null) {
-            return;
-        }
-        GlobResult glob = fs.glob(rc, "*.md", WorkspaceConstants.MEMORY_DIR);
-        if (glob == null || glob.matches() == null) {
-            return;
-        }
-
-        LocalDate cutoff = LocalDate.now().minusDays(dailyFileRetentionDays);
-        for (FileInfo fi : glob.matches()) {
+        Clock clock = rc == null ? null : rc.get(Clock.class);
+        LocalDate cutoff =
+                LocalDate.now(clock == null ? Clock.systemDefaultZone() : clock)
+                        .minusDays(dailyFileRetentionDays);
+        for (FileInfo fi : workspaceManager.listMemoryFileInfos(rc)) {
             if (fi.isDirectory()) {
                 continue;
             }
-            String fileName = fileName(fi.path());
-            if (fileName.startsWith(".")) {
+            String listedPath;
+            try {
+                listedPath = WorkspaceManager.requireSafeRelativePath(fi.path());
+            } catch (IllegalArgumentException e) {
+                log.debug("Skipping invalid memory ledger path");
                 continue;
             }
-            String baseName =
-                    fileName.endsWith(".md")
-                            ? fileName.substring(0, fileName.length() - 3)
-                            : fileName;
+            String fileName = fileName(listedPath);
+            if (fileName.startsWith(".") || !fileName.endsWith(".md")) {
+                continue;
+            }
+            LocalDate fileDate;
             try {
-                LocalDate fileDate = LocalDate.parse(baseName);
-                if (fileDate.isBefore(cutoff)) {
-                    String fromPath = WorkspaceConstants.MEMORY_DIR + "/" + fileName;
-                    String toPath = WorkspaceConstants.MEMORY_DIR + "/archive/" + fileName;
-                    fs.move(rc, fromPath, toPath);
+                fileDate = LocalDate.parse(fileName.substring(0, fileName.length() - 3));
+            } catch (DateTimeParseException e) {
+                continue;
+            }
+            if (!fileDate.isBefore(cutoff)) {
+                continue;
+            }
+
+            String fromPath = WorkspaceConstants.MEMORY_DIR + "/" + fileName;
+            String toPath = WorkspaceConstants.MEMORY_DIR + "/archive/" + fileName;
+            try {
+                String namespacedPath =
+                        workspaceManager.toWorkspaceRelativeString(
+                                workspaceManager.resolveRuntimeDataPath(rc, fromPath));
+                // Some backends glob recursively; do not widen the current namespace.
+                if (!listedPath.equals(fromPath) && !listedPath.equals(namespacedPath)) {
+                    log.debug("Skipping daily ledger {}: unexpected memory listing path", fileName);
+                    continue;
+                }
+                var moved = workspaceManager.moveMemoryFile(rc, fromPath, toPath);
+                if (moved.isSuccess()) {
                     log.debug("Archived expired daily file: {}", fileName);
+                } else if (workspaceManager.isDailyMemoryFileArchived(rc, fileDate)) {
+                    log.debug("Skipping already archived daily file: {}", fileName);
+                } else {
+                    log.warn("Failed to archive daily file {}: {}", fileName, moved.error());
                 }
             } catch (Exception e) {
-                // not a date-named file, skip
+                log.warn("Failed to archive daily file {}: {}", fileName, e.toString());
             }
-        }
-    }
-
-    private void consolidateMemory(RuntimeContext rc) {
-        if (consolidator == null) {
-            return;
-        }
-        try {
-            consolidator.consolidate(rc).block();
-        } catch (Exception e) {
-            log.warn("Memory consolidation failed: {}", e.getMessage());
         }
     }
 

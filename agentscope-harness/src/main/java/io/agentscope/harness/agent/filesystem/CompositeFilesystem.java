@@ -32,10 +32,13 @@ import java.nio.file.FileSystems;
 import java.nio.file.Path;
 import java.nio.file.PathMatcher;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 /**
  * Routes file operations to different {@link AbstractFilesystem} stores by path prefix.
@@ -64,11 +67,27 @@ import java.util.Map;
 public class CompositeFilesystem implements AbstractFilesystem {
 
     @Override
-    public io.agentscope.core.session.AtomicSessionStorage sessionStorage(RuntimeContext rc) {
-        return routeForPath("agents/").backend().sessionStorage(rc);
+    public <T> T readSnapshot(Supplier<T> read) {
+        var backends =
+                Collections.newSetFromMap(new IdentityHashMap<AbstractFilesystem, Boolean>());
+        var chain = read;
+        for (var route : sortedRoutes) {
+            var backend = route.backend();
+            if (backend != defaultBackend && backends.add(backend)) {
+                var next = chain;
+                chain = () -> backend.readSnapshot(next);
+            }
+        }
+        return defaultBackend.readSnapshot(chain);
+    }
+
+    @Override
+    public io.agentscope.core.journal.AtomicJournalStorage journalStorage(RuntimeContext rc) {
+        return journalBackend.journalStorage(rc);
     }
 
     private final AbstractFilesystem defaultBackend;
+    private final AbstractFilesystem journalBackend;
     private final List<RouteEntry> sortedRoutes;
 
     /**
@@ -80,6 +99,22 @@ public class CompositeFilesystem implements AbstractFilesystem {
      */
     public CompositeFilesystem(
             AbstractFilesystem defaultBackend, Map<String, AbstractFilesystem> routes) {
+        this(defaultBackend, routes, null);
+    }
+
+    /**
+     * Creates a composite filesystem with an explicit backend for native thread journals.
+     * File operations continue to use the prefix routes independently of this backend.
+     *
+     * @param defaultBackend backend for paths that do not match a route
+     * @param routes path prefixes and their backends
+     * @param journalBackend backend for journal storage, or {@code null} to preserve the
+     *     legacy selection using the {@code agents/} route and default backend
+     */
+    public CompositeFilesystem(
+            AbstractFilesystem defaultBackend,
+            Map<String, AbstractFilesystem> routes,
+            AbstractFilesystem journalBackend) {
         if (defaultBackend == null) {
             throw new IllegalArgumentException("defaultBackend must not be null");
         }
@@ -93,6 +128,8 @@ public class CompositeFilesystem implements AbstractFilesystem {
         }
         entries.sort(Comparator.comparingInt((RouteEntry e) -> e.prefix().length()).reversed());
         this.sortedRoutes = List.copyOf(entries);
+        this.journalBackend =
+                journalBackend != null ? journalBackend : routeForPath("agents/").backend();
     }
 
     /**
