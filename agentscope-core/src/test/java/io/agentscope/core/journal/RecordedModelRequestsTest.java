@@ -16,8 +16,10 @@
 package io.agentscope.core.journal;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -40,14 +42,21 @@ import io.agentscope.core.model.ModelUtils;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.state.AgentState;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 class RecordedModelRequestsTest {
     private static final GenerateOptions OPTIONS =
@@ -79,6 +88,10 @@ class RecordedModelRequestsTest {
                 return "fixture";
             }
 
+            public boolean observesProviderAttempts() {
+                return observed;
+            }
+
             public Flux<ChatResponse> stream(
                     List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
                 var response = Flux.defer(source);
@@ -96,6 +109,10 @@ class RecordedModelRequestsTest {
         final RuntimeContext context;
 
         Fixture(boolean spyLog) {
+            this(spyLog, null);
+        }
+
+        Fixture(boolean spyLog, BooleanSupplier startupWorker) {
             var stored =
                     new InMemoryThreadJournalStore()
                             .open(new ThreadKey("u", "a", "s", "main"), null);
@@ -105,7 +122,8 @@ class RecordedModelRequestsTest {
             context =
                     RuntimeContext.builder().put(InvocationRecorder.CONTEXT_KEY, recorder).build();
             context.setAgentState(state);
-            recorder.start(List.of(), state).block();
+            if (startupWorker == null) recorder.start(List.of(), state).block();
+            else recorder.start(List.of(), state, true, startupWorker).block();
             recorder.step(3);
         }
 
@@ -159,6 +177,166 @@ class RecordedModelRequestsTest {
             assertEquals("provider_attempts", logical.get("requestObservation"));
             assertEquals(2, logical.get("observedRequests"));
             assertEquals(5, ((Map<?, ?>) logical.get("usage")).get("outputTokens"));
+        }
+    }
+
+    @Test
+    void firstProviderAttemptAndCheckpointHaveOneAcknowledgement() {
+        try (var fixture = new Fixture(true)) {
+            var commits = new ArrayList<List<String>>();
+            doAnswer(
+                            invocation -> {
+                                List<JournalEvent> events = invocation.getArgument(3);
+                                var types = events.stream().map(JournalEvent::type).toList();
+                                if (types.contains("model/request_started")) commits.add(types);
+                                return invocation.callRealMethod();
+                            })
+                    .when(fixture.log)
+                    .commit(any(), anyString(), anyLong(), anyList());
+            var calls = new AtomicInteger();
+            fixture.call(
+                    model(
+                            () -> {
+                                int attempt = calls.getAndIncrement();
+                                assertEquals(attempt + 1, commits.size());
+                                return attempt == 0
+                                        ? Flux.error(new IllegalStateException("retry"))
+                                        : Flux.just(answer());
+                            },
+                            true));
+            assertTrue(
+                    commits.get(0)
+                            .containsAll(
+                                    List.of(
+                                            "state/checkpoint",
+                                            "request/prepared",
+                                            "model/dispatch",
+                                            "model/request_started")));
+            assertFalse(commits.get(1).contains("request/prepared"));
+            assertEquals(2, calls.get());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void firstProviderCommitReusesOnlyABlockingPreparationWorker(boolean blocking) {
+        var preparation = new AtomicReference<Thread>();
+        try (var fixture = new Fixture(true, () -> Thread.currentThread() == preparation.get())) {
+            var commits = new AtomicInteger();
+            doAnswer(
+                            invocation -> {
+                                List<JournalEvent> events = invocation.getArgument(3);
+                                var types = events.stream().map(JournalEvent::type).toList();
+                                if (types.contains("model/request_started")) {
+                                    if (commits.incrementAndGet() == 1) {
+                                        assertTrue(types.contains("run/start"));
+                                        if (blocking)
+                                            assertSame(preparation.get(), Thread.currentThread());
+                                        else assertTrue(JournalSchedulers.onCommitWorker());
+                                    } else {
+                                        assertFalse(types.contains("run/start"));
+                                        assertTrue(JournalSchedulers.onCommitWorker());
+                                    }
+                                }
+                                return invocation.callRealMethod();
+                            })
+                    .when(fixture.log)
+                    .commit(any(), anyString(), anyLong(), anyList());
+            var calls = new AtomicInteger();
+            var observed =
+                    model(
+                            () -> {
+                                var attempt = calls.incrementAndGet();
+                                assertEquals(attempt, commits.get());
+                                return attempt == 1
+                                        ? Flux.error(new IllegalStateException("retry"))
+                                        : Flux.just(answer());
+                            },
+                            true);
+            Mono.defer(
+                            () -> {
+                                preparation.set(Thread.currentThread());
+                                return RecordedModels.wrap(observed, fixture.context, "REASONING")
+                                        .stream(List.of(), List.of(), OPTIONS)
+                                        .then();
+                            })
+                    .subscribeOn(blocking ? Schedulers.boundedElastic() : Schedulers.parallel())
+                    .block(Duration.ofSeconds(5));
+            assertEquals(2, calls.get());
+        }
+    }
+
+    @Test
+    void cancellationWhileFirstCommitIsPendingDoesNotSubscribeTheProvider() throws Exception {
+        try (var fixture = new Fixture(true)) {
+            var writeEntered = new CountDownLatch(1);
+            var releaseWrite = new CountDownLatch(1);
+            var acknowledged = new CountDownLatch(1);
+            var providerStarted = new CountDownLatch(1);
+            doAnswer(
+                            invocation -> {
+                                List<JournalEvent> events = invocation.getArgument(3);
+                                if (events.stream()
+                                        .noneMatch(e -> e.type().equals("model/request_started")))
+                                    return invocation.callRealMethod();
+                                writeEntered.countDown();
+                                assertTrue(releaseWrite.await(5, TimeUnit.SECONDS));
+                                try {
+                                    return invocation.callRealMethod();
+                                } finally {
+                                    acknowledged.countDown();
+                                }
+                            })
+                    .when(fixture.log)
+                    .commit(any(), anyString(), anyLong(), anyList());
+            var subscription =
+                    RecordedModels.wrap(
+                                    model(
+                                            () -> {
+                                                providerStarted.countDown();
+                                                return Flux.just(answer());
+                                            },
+                                            true),
+                                    fixture.context,
+                                    "REASONING")
+                            .stream(List.of(), List.of(), OPTIONS)
+                            .subscribe();
+            try {
+                assertTrue(writeEntered.await(5, TimeUnit.SECONDS));
+                subscription.dispose();
+            } finally {
+                releaseWrite.countDown();
+            }
+            assertTrue(acknowledged.await(5, TimeUnit.SECONDS));
+            assertFalse(providerStarted.await(500, TimeUnit.MILLISECONDS));
+            var ending = fixture.facts("model/request_ended");
+            assertEquals(1, ending.size());
+            assertEquals("cancelled", ending.get(0).data().get("status"));
+        }
+    }
+
+    @Test
+    void failurePreparingAnObservedProviderLeavesNoStartedAttempt() {
+        var invalid =
+                new Model() {
+                    public String getModelName() {
+                        return "invalid";
+                    }
+
+                    public boolean observesProviderAttempts() {
+                        return true;
+                    }
+
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        throw new IllegalArgumentException("provider configuration");
+                    }
+                };
+        try (var fixture = new Fixture(false)) {
+            var failure = assertThrows(IllegalArgumentException.class, () -> fixture.call(invalid));
+            assertEquals("provider configuration", failure.getMessage());
+            assertTrue(fixture.facts("model/request_started").isEmpty());
+            assertTrue(fixture.facts("model/end").isEmpty());
         }
     }
 

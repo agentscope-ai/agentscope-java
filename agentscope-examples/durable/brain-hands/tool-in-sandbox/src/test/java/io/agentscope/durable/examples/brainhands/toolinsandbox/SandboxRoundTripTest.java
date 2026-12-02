@@ -157,7 +157,8 @@ class SandboxRoundTripTest {
                     () -> fixture.pump(false));
             assertThat(turn.status().status()).isEqualTo(TurnStatus.WAITING);
             assertThat(fixture.events).isEmpty(); // The result exists only on the Hands side.
-            assertThat(fixture.hands.pendingEvent(fixture.hands.keys(null, 10).get(0))).isPresent();
+            assertThat(fixture.hands.pendingEvents(fixture.hands.keys(null, 10).get(0), 1))
+                    .isNotEmpty();
             turnId = turn.turnId();
             resourceId = fixture.bindings.status(fixture.example.resourceBinding()).resourceId();
             var originalResult =
@@ -320,13 +321,13 @@ class SandboxRoundTripTest {
             worker.tick();
             if (publish) {
                 for (var execution : hands.keys(null, 100)) {
-                    while (hands.pendingEvent(execution).isPresent()) {
-                        var event = hands.pendingEvent(execution).orElseThrow();
+                    var batch = hands.pendingEvents(execution, 100);
+                    for (var event : batch) {
                         events.add(event);
                         queue.receive(event);
                         queue.receive(event); // Duplicate event after a lost acknowledgement.
-                        hands.published(event);
                     }
+                    hands.published(batch);
                 }
             }
         }

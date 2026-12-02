@@ -17,6 +17,7 @@
 package io.agentscope.durable;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -121,6 +122,49 @@ class DurableRuntimeTest {
                 unblockPoll.countDown();
             }
             assertEquals(TurnStatus.SUCCEEDED, turn.status().status());
+        }
+    }
+
+    @Test
+    void awaitTimeoutIsIndependentOfAnEarlierTimeoutCallback() throws Exception {
+        var backend = backend();
+        when(backend.turn(thread, "turn-1")).thenReturn(running());
+        var callbackEntered = new CountDownLatch(1);
+        var unblockCallback = new CountDownLatch(1);
+        try (var runtime =
+                DurableRuntime.builder()
+                        .backend(backend)
+                        .definition("agent", "v1", "1")
+                        .observerParallelism(1)
+                        .build()) {
+            var turn = runtime.createSession(key, "agent").submit("r1", "input");
+            try {
+                var first = turn.await(Duration.ofSeconds(1)).toCompletableFuture();
+                var callback =
+                        first.whenComplete(
+                                (view, failure) -> {
+                                    callbackEntered.countDown();
+                                    try {
+                                        if (!unblockCallback.await(8, TimeUnit.SECONDS)) {
+                                            throw new AssertionError(
+                                                    "Test did not release callback");
+                                        }
+                                    } catch (InterruptedException interrupted) {
+                                        Thread.currentThread().interrupt();
+                                        throw new AssertionError(interrupted);
+                                    }
+                                });
+                assertTrue(callbackEntered.await(5, TimeUnit.SECONDS));
+                var second = turn.await(Duration.ofMillis(250)).toCompletableFuture();
+                var error =
+                        assertThrows(
+                                ExecutionException.class, () -> second.get(3, TimeUnit.SECONDS));
+                assertInstanceOf(TimeoutException.class, error.getCause());
+                assertTrue(error.getCause().getMessage().contains("turn-1"));
+                assertFalse(callback.isDone(), "The first callback must still be blocked");
+            } finally {
+                unblockCallback.countDown();
+            }
         }
     }
 

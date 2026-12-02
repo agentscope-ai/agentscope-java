@@ -16,6 +16,7 @@
 package io.agentscope.harness.agent.context;
 
 import io.agentscope.core.agent.Agent;
+import io.agentscope.core.agent.AgentExecutionHost;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
@@ -42,6 +43,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Mono;
@@ -141,7 +143,8 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
             ModelCallInput input,
             String callId,
             Purpose purpose) {
-        return Mono.defer(
+        var preparation =
+                Mono.defer(
                         () -> {
                             RuntimeContext rc = context == null ? RuntimeContext.empty() : context;
                             String key = ModelRequestPreparer.MANIFEST_ATTRIBUTE_PREFIX + callId;
@@ -178,8 +181,12 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                                                 rc.put(key, failed);
                                                 observe(failed);
                                             });
-                        })
-                .subscribeOn(Schedulers.boundedElastic());
+                        });
+        var host = context == null ? null : context.get(AgentExecutionHost.class);
+        return host == null
+                ? preparation.subscribeOn(Schedulers.boundedElastic())
+                : host.blockingPreparation("model.request.prepare.queue", () -> preparation)
+                        .flatMap(Function.identity());
     }
 
     private Mono<ModelCallInput> compile(

@@ -44,6 +44,7 @@ import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.memory.compaction.ConversationCompactor;
 import io.agentscope.harness.agent.middleware.InboxMiddleware;
 import io.agentscope.harness.agent.subagent.SubagentDeclaration;
+import io.agentscope.harness.agent.subagent.task.TaskRepository;
 import io.agentscope.harness.agent.subagent.task.TaskRunSpec;
 import io.agentscope.harness.agent.tool.WaitAsyncResultsTool;
 import java.nio.charset.StandardCharsets;
@@ -243,15 +244,20 @@ class HarnessContextRegressionTest {
             if (!dynamicSubagents) builder.disableDynamicSubagents();
             try (var agent = builder.build()) {
                 var repository = agent.getTaskRepository();
+                var submission =
+                        scenario == DeliveryScenario.OLD_SENDER
+                                ? RuntimeContext.builder(rc)
+                                        .put(TaskRepository.SUPPRESS_COMPLETION_CALLBACK, true)
+                                        .build()
+                                : rc;
                 repository.putTask(
-                        rc,
+                        submission,
                         "review",
                         "general-purpose",
                         dynamicSession,
                         new TaskRunSpec.AdoptedTaskRunSpec(
                                 CompletableFuture.completedFuture(result)));
                 if (scenario == DeliveryScenario.OLD_SENDER) {
-                    bus.inboxDrain(dynamicSession, 10).block();
                     bus.inboxPush(dynamicSession, legacySubagentHint("review", legacyPayload))
                             .block();
                 }

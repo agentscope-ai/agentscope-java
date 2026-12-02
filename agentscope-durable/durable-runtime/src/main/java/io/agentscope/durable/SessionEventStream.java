@@ -46,7 +46,7 @@ public final class SessionEventStream implements AutoCloseable {
         /** No event was available before the stream waits for a change. */
         default void idle() {}
 
-        /** The supplied cursor expired and the consumer must replace its local projection. */
+        /** Initialize or replace the local projection at the snapshot cursor. */
         default void reset(Snapshot snapshot) {
             throw new DurableException(
                     DurableException.Code.CURSOR_EXPIRED, "Event stream requires a fresh snapshot");
@@ -55,6 +55,7 @@ public final class SessionEventStream implements AutoCloseable {
 
     private final DurableSession session;
     private final EventFilter filter;
+    private final Snapshot initialSnapshot;
     private final EventPage firstPage;
     private final ArrayBlockingQueue<LiveEvent> live =
             new ArrayBlockingQueue<>(EventStreamOptions.LIVE_BUFFER_CAPACITY);
@@ -63,10 +64,6 @@ public final class SessionEventStream implements AutoCloseable {
     private final AtomicBoolean started = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
     private volatile SessionEventClient reader;
-
-    SessionEventStream(DurableSession session, EventFilter filter, String cursor) {
-        this(session, filter, EventStreamOptions.legacy(cursor));
-    }
 
     SessionEventStream(DurableSession session, EventFilter filter, EventStreamOptions options) {
         this.session = Objects.requireNonNull(session);
@@ -89,7 +86,11 @@ public final class SessionEventStream implements AutoCloseable {
             }
         }
         try {
-            this.firstPage = session.listEvents(filter, options.cursor(), PAGE_SIZE);
+            initialSnapshot = options.startsFromSnapshot() ? session.snapshot(filter) : null;
+            if (initialSnapshot != null && !options.deltas().isEmpty())
+                previews.seed(initialSnapshot);
+            String start = initialSnapshot == null ? options.cursor() : initialSnapshot.cursor();
+            firstPage = session.listEvents(filter, start, PAGE_SIZE);
             this.liveSubscription = subscription;
         } catch (RuntimeException error) {
             close(subscription);
@@ -159,6 +160,7 @@ public final class SessionEventStream implements AutoCloseable {
         SessionEventClient current = null;
         long until = duration == null ? 0 : System.nanoTime() + duration.toNanos();
         try {
+            if (initialSnapshot != null) sink.reset(initialSnapshot);
             for (var event : firstPage.events()) {
                 if (closed.get()) return;
                 durable(sink, event);

@@ -45,7 +45,7 @@ public final class DurableTypes {
         }
 
         public String storageKey() {
-            return session.storageKey() + ":thread:" + DurableJson.hash(threadId);
+            return "thread:" + DurableJson.hash(session) + ":" + DurableJson.hash(threadId);
         }
     }
 
@@ -390,12 +390,23 @@ public final class DurableTypes {
     public record ModelCallPage(List<ModelCallView> items, String cursor) {}
 
     /** Invocation facts commit with the native checkpoint; only takeover may declare LOST. */
-    public record RunChange(String runId, RunStatus status, String outcome, String reason) {
+    public record RunChange(
+            String runId,
+            RunStatus status,
+            String outcome,
+            String reason,
+            @JsonInclude(JsonInclude.Include.NON_DEFAULT) boolean prepareOnStart) {
+        public RunChange(String runId, RunStatus status, String outcome, String reason) {
+            this(runId, status, outcome, reason, false);
+        }
+
         public RunChange {
             DurableJson.text(runId, "runId");
             Objects.requireNonNull(status);
             if (status == RunStatus.PREPARED || status == RunStatus.LOST)
                 throw new IllegalArgumentException("Run status is owned by the execution host");
+            if (prepareOnStart && status != RunStatus.RUNNING)
+                throw new IllegalArgumentException("Only a starting Run can be prepared");
             if (status.terminal()) DurableJson.text(outcome, "run outcome");
             else if (outcome != null || reason != null)
                 throw new IllegalArgumentException("A running invocation has no final outcome");
@@ -517,6 +528,22 @@ public final class DurableTypes {
                 long expectedPosition,
                 String requestId) {
             this(source, position, target, expectedPosition, requestId, false);
+        }
+    }
+
+    /** Fenced control state without the native checkpoint, tools or signal payloads. */
+    public record LeaseControl(
+            TurnStatus status,
+            boolean cancellationRequested,
+            long revision,
+            long expiresAt,
+            long now,
+            long sequence) {}
+
+    /** Control state and the accepted inputs waiting at a reasoning boundary. */
+    public record TurnInputs(LeaseControl control, List<Signal> signals) {
+        public TurnInputs {
+            signals = List.copyOf(signals);
         }
     }
 
@@ -656,7 +683,6 @@ public final class DurableTypes {
             DelegationLink delegation) {}
 
     public enum ToolExecutionStatus {
-        GENERATING_ARGUMENTS,
         REQUESTED,
         WAITING,
         DISPATCHED,
@@ -707,13 +733,20 @@ public final class DurableTypes {
     }
 
     /** Frozen child binding and input; naming an existing Thread explicitly reuses its context. */
-    public record DelegationTarget(ThreadSpec child, JsonNode input, boolean detached) {
+    public record DelegationTarget(
+            ThreadSpec child, JsonNode input, boolean detached, boolean wakeOnCompletion) {
         public DelegationTarget(ThreadSpec child, JsonNode input) {
-            this(child, input, false);
+            this(child, input, false, false);
+        }
+
+        public DelegationTarget(ThreadSpec child, JsonNode input, boolean detached) {
+            this(child, input, detached, false);
         }
 
         public DelegationTarget {
             Objects.requireNonNull(child);
+            if (!detached && wakeOnCompletion)
+                throw new IllegalArgumentException("Completion delivery requires a detached job");
             input = DurableJson.copy(input);
         }
     }
@@ -728,6 +761,12 @@ public final class DurableTypes {
         public JobView {
             output = DurableJson.copy(output);
         }
+    }
+
+    /** Bounded child result passed to the originating Thread at a reasoning boundary. */
+    public record BackgroundCompletion(
+            String jobId, DelegationLink child, TurnStatus status, String summary) {
+        public static final String SIGNAL_KEY = "input:background";
     }
 
     /** Result application and its checkpoint are committed together, possibly in a later Run. */
@@ -959,12 +998,29 @@ public final class DurableTypes {
             String sequence,
             String cursor) {}
 
-    /** Opaque native entries appended in the same transaction as checkpoint and effects. */
-    public record JournalAppend(long expectedPosition, List<JsonNode> entries) {
+    /** Opaque native entries and the effect applications evidenced by a new checkpoint. */
+    public record JournalAppend(
+            long expectedPosition,
+            List<JsonNode> entries,
+            @JsonInclude(JsonInclude.Include.NON_DEFAULT) boolean preserveCheckpoint,
+            @JsonInclude(JsonInclude.Include.NON_EMPTY) List<AppliedResult> observedResults,
+            @JsonInclude(JsonInclude.Include.NON_DEFAULT) long checkpointJournalPosition) {
+        public JournalAppend(long expectedPosition, List<JsonNode> entries) {
+            this(expectedPosition, entries, false, List.of(), 0);
+        }
+
         public JournalAppend {
             if (expectedPosition < 0)
                 throw new IllegalArgumentException("Negative journal position");
             entries = entries.stream().map(DurableJson::copy).toList();
+            observedResults = observedResults == null ? List.of() : List.copyOf(observedResults);
+            if (preserveCheckpoint
+                    && (!observedResults.isEmpty() || checkpointJournalPosition != 0))
+                throw new IllegalArgumentException("Checkpoint evidence requires a new checkpoint");
+            if (checkpointJournalPosition != 0
+                    && (checkpointJournalPosition <= expectedPosition
+                            || checkpointJournalPosition - expectedPosition > entries.size()))
+                throw new IllegalArgumentException("Checkpoint position is outside the batch");
         }
     }
 
@@ -1059,7 +1115,12 @@ public final class DurableTypes {
         }
     }
 
-    public record CommitReceipt(String commitId, String digest, long revision, String cursor) {}
+    public record CommitReceipt(
+            String commitId,
+            String digest,
+            long revision,
+            String cursor,
+            boolean ownershipReleased) {}
 
     /** Opaque native state binding. Position is independent of turn revision and public cursors. */
     public record CheckpointMetadata(
@@ -1089,7 +1150,8 @@ public final class DurableTypes {
             CheckpointMetadata metadata,
             JsonNode checkpoint,
             long journalPosition,
-            boolean settled) {}
+            boolean settled,
+            @JsonInclude(JsonInclude.Include.NON_DEFAULT) long journalAnchor) {}
 
     /** A settled native baseline installed in an idle Thread or a new Session's main Thread. */
     public record Restoration(
@@ -1133,6 +1195,15 @@ public final class DurableTypes {
         }
     }
 
+    /** Fenced journal watermarks captured at the same point as the Frame. */
+    public record JournalHead(String branch, long position, long replayAfter, String commitId) {
+        public JournalHead {
+            DurableJson.text(branch, "Journal branch");
+            if (replayAfter < 0 || position < replayAfter)
+                throw new IllegalArgumentException("Invalid journal range");
+        }
+    }
+
     public record Frame(
             ThreadSpec definition,
             TurnView turn,
@@ -1141,5 +1212,25 @@ public final class DurableTypes {
             CheckpointMetadata checkpointMetadata,
             List<ToolExecution> tools,
             List<Signal> signals,
-            long now) {}
+            long now,
+            JournalHead journalHead,
+            SessionResources.Version resourceVersion,
+            long controlSequence,
+            SessionResources.Version invocationWorkspaceVersion) {
+        Frame atResourceVersion(SessionResources.Version version) {
+            return new Frame(
+                    definition,
+                    turn,
+                    input,
+                    checkpoint,
+                    checkpointMetadata,
+                    tools,
+                    signals,
+                    now,
+                    journalHead,
+                    version,
+                    controlSequence,
+                    invocationWorkspaceVersion);
+        }
+    }
 }

@@ -28,6 +28,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -576,6 +577,62 @@ class RuntimeHostTest {
                         assertEquals(null, tx.get("platform-reservation"));
                         return null;
                     });
+        }
+    }
+
+    @Test
+    void retriesTheSameTerminalCommitWithoutAReadOrSecondRelease() throws Exception {
+        for (boolean commitBeforeLosingResponse : List.of(false, true)) {
+            var adapter = mock(HarnessAdapter.class);
+            when(adapter.capabilities())
+                    .thenReturn(
+                            new HarnessAdapter.Capabilities(
+                                    "1",
+                                    HarnessAdapter.RecoveryBoundary.CHECKPOINT,
+                                    HarnessAdapter.EventDelivery.COMPLETED,
+                                    false,
+                                    List.of("text")));
+            doAnswer(
+                            invocation -> {
+                                finish(invocation.getArgument(0), "terminal");
+                                return null;
+                            })
+                    .when(adapter)
+                    .execute(any());
+            try (var backend =
+                            spy(
+                                    LocalBackend.open(
+                                            directory.resolve(
+                                                    "lost-" + commitBeforeLosingResponse)));
+                    var runtime =
+                            DurableRuntime.builder()
+                                    .backend(backend)
+                                    .harness("agent", "v1", adapter)
+                                    .build()) {
+                var attempts = new AtomicInteger();
+                doAnswer(
+                                invocation -> {
+                                    if (attempts.incrementAndGet() != 1)
+                                        return invocation.callRealMethod();
+                                    if (commitBeforeLosingResponse) invocation.callRealMethod();
+                                    throw new DurableException(
+                                            DurableException.Code.UNAVAILABLE,
+                                            "Store response lost");
+                                })
+                        .when(backend)
+                        .commit(any(), any());
+                var thread =
+                        runtime.createSession(new SessionKey("tenant", "session"), "agent")
+                                .mainThread();
+                var turn = thread.submit("request", "prompt");
+
+                runtime.tick(thread.key());
+
+                assertEquals(TurnStatus.SUCCEEDED, turn.status().status());
+                verify(backend, times(2)).commit(any(), any());
+                verify(backend, never()).receipt(any(), any(), any());
+                verify(backend, never()).release(any(), any());
+            }
         }
     }
 
