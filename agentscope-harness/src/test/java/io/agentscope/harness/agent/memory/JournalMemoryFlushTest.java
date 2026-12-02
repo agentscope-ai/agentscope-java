@@ -502,6 +502,69 @@ class JournalMemoryFlushTest {
     }
 
     @Test
+    void truncatedPageShrinksTheBatchAndKeepsProgress() throws Exception {
+        rc.put(Clock.class, Clock.fixed(Instant.parse("2026-11-13T00:00:00Z"), ZoneOffset.UTC));
+        ThreadJournal journal = store.open(key, rc);
+        InvocationRecorder recorder = recorder(journal);
+        try {
+            List<Msg> messages = new ArrayList<>();
+            for (int i = 0; i < 40; i++) messages.add(message("fact-" + i + " " + "x".repeat(300)));
+            recorder.captureMessages(messages);
+            recorder.flush().block();
+        } finally {
+            recorder.close();
+        }
+        List<Integer> prompts = new ArrayList<>();
+        Model truncatesOnce =
+                new Model() {
+                    public int getContextWindowSize() {
+                        return 4096;
+                    }
+
+                    public String getModelName() {
+                        return "truncate-once";
+                    }
+
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        prompts.add(messages.get(messages.size() - 1).getTextContent().length());
+                        boolean first = prompts.size() == 1;
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .content(
+                                                List.of(
+                                                        TextBlock.builder()
+                                                                .text(
+                                                                        first
+                                                                                ? "- partial"
+                                                                                : "- recovered"
+                                                                                        + " fact")
+                                                                .build()))
+                                        .finishReason(first ? "length" : "stop")
+                                        .build());
+                    }
+                };
+        try (WorkspaceManager workspace = new WorkspaceManager(directory)) {
+            new MemoryFlushManager(workspace, truncatesOnce).flushJournal(rc, key, journal).block();
+        }
+        assertTrue(prompts.size() > 1, "the truncated page must be retried");
+        assertTrue(
+                prompts.get(1) < prompts.get(0),
+                "the retry must send a smaller page than the truncated one");
+        String ledger =
+                java.nio.file.Files.readString(
+                        directory.resolve("memory/2026-11-13.md"),
+                        java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue(ledger.contains("- recovered fact"));
+        assertFalse(ledger.contains("- partial"), "a truncated page must never be appended");
+        int afterFirstFlush = prompts.size();
+        try (WorkspaceManager workspace = new WorkspaceManager(directory)) {
+            new MemoryFlushManager(workspace, truncatesOnce).flushJournal(rc, key, journal).block();
+        }
+        assertEquals(afterFirstFlush, prompts.size(), "the consumed page must stay consumed");
+    }
+
+    @Test
     void reasoningBlocksAreIgnoredWhileFinalTextIsDelivered() throws Exception {
         rc.put(Clock.class, Clock.fixed(Instant.parse("2026-11-13T00:00:00Z"), ZoneOffset.UTC));
         ThreadJournal journal = store.open(key, rc);

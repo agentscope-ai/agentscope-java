@@ -51,6 +51,11 @@ import reactor.core.scheduler.Schedulers;
 final class JournalMemoryFlush {
     private static final Set<String> SOURCE_TYPES =
             Set.of("message/user", "message/assistant", "tool/result");
+
+    // Extraction output is capped, so a dense page can truncate; halving the input budget makes
+    // room without giving up the facts it already covers.
+    private static final int SHRINK_ATTEMPTS = 3;
+    private static final long MIN_BATCH_TOKENS = 512;
     private final WorkspaceManager workspace;
     private final MemoryFlushManager extractor;
     private final Model model;
@@ -75,6 +80,18 @@ final class JournalMemoryFlush {
     }
 
     private record Batch(Position next, String text) {}
+
+    private record Extraction(Batch batch, String content) {}
+
+    /** Inputs shared by every retry of one page: only the budget changes when it shrinks. */
+    private record BatchSpec(
+            ThreadJournal journal,
+            Position position,
+            long through,
+            String known,
+            String recent,
+            int output,
+            Mono<Map<String, Object>> completed) {}
 
     Mono<Void> flush(RuntimeContext rc, ThreadKey key, ThreadJournal journal, boolean enabled) {
         return Mono.defer(
@@ -223,56 +240,30 @@ final class JournalMemoryFlush {
                                                     - Math.max(1, window / 50))
                                     : 8192;
                     int contextChars = (int) Math.max(0, Math.min(4000, limit / 4));
-                    String known = edges(memory, contextChars);
-                    String recent = tail(entries, contextChars);
-                    Batch batch =
-                            delivered == null
-                                    ? batch(journal, position, through, known, recent, limit)
-                                    : new Batch(delivered, "");
-                    Mono<Map<String, Object>> completed =
-                            Mono.fromSupplier(
-                                            () -> {
-                                                Map<String, Object> decisions = new HashMap<>();
-                                                for (JournalEvent event :
-                                                        journal.scanMetadata(
-                                                                position.after(),
-                                                                journal.head().seq()))
-                                                    if (event.type().equals("memory/admission"))
-                                                        decisions.put(
-                                                                (String) event.data().get("key"),
-                                                                event.data().get("decision"));
-                                                return decisions;
-                                            })
-                                    .cache();
-                    Mono<String> extraction =
-                            batch.text().isBlank()
-                                    ? Mono.just("NO_REPLY")
-                                    : extractor.extract(
-                                            batch.text(),
-                                            known,
-                                            recent,
-                                            GenerateOptions.builder().maxTokens(output).build());
+                    BatchSpec spec =
+                            new BatchSpec(
+                                    journal,
+                                    position,
+                                    through,
+                                    edges(memory, contextChars),
+                                    tail(entries, contextChars),
+                                    output,
+                                    completedDecisions(journal, position));
+                    Mono<Extraction> extraction =
+                            delivered != null
+                                    ? Mono.just(new Extraction(new Batch(delivered, ""), ""))
+                                    : extractBatch(rc, spec, limit, SHRINK_ATTEMPTS);
                     return extraction
                             .publishOn(Schedulers.boundedElastic())
                             .flatMap(
-                                    content ->
-                                            delivered != null
-                                                    ? Mono.just("")
-                                                    : extractor.admit(
-                                                            rc,
-                                                            content,
-                                                            batch.text(),
-                                                            known,
-                                                            recent,
-                                                            input ->
-                                                                    assess(
-                                                                            rc, position, input,
-                                                                            completed)))
-                            .publishOn(Schedulers.boundedElastic())
-                            .flatMap(
-                                    content -> {
+                                    result -> {
                                         Position landed =
-                                                append(ledger, marker, batch.next(), content, now);
+                                                append(
+                                                        ledger,
+                                                        marker,
+                                                        result.batch().next(),
+                                                        result.content(),
+                                                        now);
                                         String next = JsonUtils.getJsonCodec().toJson(landed);
                                         if (!progress.compareAndSet(before, next))
                                             return Mono.error(
@@ -285,6 +276,78 @@ final class JournalMemoryFlush {
                                                 identity, daily, now, confirmed);
                                     });
                 });
+    }
+
+    /** Admission decisions already recorded for this Thread; an inline replay consumes them. */
+    private Mono<Map<String, Object>> completedDecisions(ThreadJournal journal, Position position) {
+        return Mono.fromSupplier(
+                        () -> {
+                            Map<String, Object> decisions = new HashMap<>();
+                            for (JournalEvent event :
+                                    journal.scanMetadata(position.after(), journal.head().seq()))
+                                if (event.type().equals("memory/admission"))
+                                    decisions.put(
+                                            (String) event.data().get("key"),
+                                            event.data().get("decision"));
+                            return decisions;
+                        })
+                .cache();
+    }
+
+    /**
+     * Extracts one page. A page the model cannot finish within its output limit is retried with
+     * half the input budget, so a dense Thread keeps advancing instead of pinning its position on
+     * the same oversized page. A retry that would send the same messages is skipped.
+     */
+    private Mono<Extraction> extractBatch(
+            RuntimeContext rc, BatchSpec spec, long limit, int shrinks) {
+        Batch batch = batch(spec, limit);
+        if (batch.text().isBlank()) return Mono.just(new Extraction(batch, ""));
+        return extractor
+                .extract(
+                        batch.text(),
+                        spec.known(),
+                        spec.recent(),
+                        GenerateOptions.builder().maxTokens(spec.output()).build())
+                .flatMap(
+                        content ->
+                                extractor
+                                        .admit(
+                                                rc,
+                                                content,
+                                                batch.text(),
+                                                spec.known(),
+                                                spec.recent(),
+                                                input ->
+                                                        assess(
+                                                                rc,
+                                                                spec.position(),
+                                                                input,
+                                                                spec.completed()))
+                                        .map(admitted -> new Extraction(batch, admitted)))
+                .onErrorResume(
+                        MemoryFlushManager.TruncatedExtraction.class,
+                        error -> shrink(rc, spec, limit, shrinks, batch, error));
+    }
+
+    private Mono<Extraction> shrink(
+            RuntimeContext rc,
+            BatchSpec spec,
+            long limit,
+            int shrinks,
+            Batch rejected,
+            Throwable error) {
+        long smaller = limit / 2;
+        if (shrinks == 0 || smaller < MIN_BATCH_TOKENS) return Mono.error(error);
+        Batch candidate;
+        try {
+            candidate = batch(spec, smaller);
+        } catch (RuntimeException tooSmall) {
+            return Mono.error(error);
+        }
+        // The same messages would produce the same truncated answer; fail as before instead.
+        if (candidate.text().length() >= rejected.text().length()) return Mono.error(error);
+        return extractBatch(rc, spec, smaller, shrinks - 1);
     }
 
     private Mono<MemoryAdmission.Decision> assess(
@@ -329,16 +392,11 @@ final class JournalMemoryFlush {
         return recorder.turnId() + ":" + (clock == null ? recorder.runId() : clock.instant());
     }
 
-    private Batch batch(
-            ThreadJournal journal,
-            Position position,
-            long through,
-            String known,
-            String recent,
-            long limit) {
+    private Batch batch(BatchSpec spec, long limit) {
         StringBuilder text = new StringBuilder();
-        Position next = position;
-        for (JournalEvent event : journal.scanMetadata(position.after(), through)) {
+        Position next = spec.position();
+        for (JournalEvent event :
+                spec.journal().scanMetadata(spec.position().after(), spec.through())) {
             String rendered = "";
             if (SOURCE_TYPES.contains(event.type())) {
                 Msg message =
@@ -346,11 +404,11 @@ final class JournalMemoryFlush {
                                 .convertValue(event.data().get("message"), Msg.class);
                 rendered = extractor.serializeMessages(List.of(message));
             }
-            int offset = event.seq() == position.after() + 1 ? position.offset() : 0;
+            int offset = event.seq() == spec.position().after() + 1 ? spec.position().offset() : 0;
             if (offset > rendered.length())
                 throw new IllegalStateException("Memory source changed");
             String remaining = rendered.substring(offset);
-            int count = prefix(text.toString(), remaining, known, recent, limit);
+            int count = prefix(text.toString(), remaining, spec.known(), spec.recent(), limit);
             if (count == 0 && !remaining.isEmpty()) {
                 if (!text.isEmpty()) break;
                 throw new IllegalStateException(
@@ -428,13 +486,18 @@ final class JournalMemoryFlush {
 
     private static String tail(String value, int size) {
         if (value == null) return "";
-        return value.substring(Math.max(0, value.length() - size));
+        int start = Math.max(0, value.length() - size);
+        // Never start inside a surrogate pair: a lone half encodes as a replacement character.
+        if (start > 0 && Character.isLowSurrogate(value.charAt(start))) start++;
+        return value.substring(start);
     }
 
     private static String edges(String value, int size) {
         if (value == null) return "";
         if (value.length() <= size) return value;
-        return value.substring(0, size / 2) + "\n…\n" + tail(value, size / 2);
+        int head = size / 2;
+        if (head > 0 && Character.isHighSurrogate(value.charAt(head - 1))) head--;
+        return value.substring(0, head) + "\n…\n" + tail(value, size / 2);
     }
 
     private static String hash(String value) {

@@ -235,10 +235,12 @@ public class MemoryFlushManager {
                         StringBuilder::new,
                         (sb, response) -> {
                             if (FinishReasons.indicatesOutputLimit(
-                                            response.getFinishReason(), response.getMetadata())
-                                    || "content_filter".equals(response.getFinishReason()))
+                                    response.getFinishReason(), response.getMetadata()))
+                                throw new TruncatedExtraction(
+                                        "Memory extraction hit its output limit");
+                            if ("content_filter".equals(response.getFinishReason()))
                                 throw new IllegalStateException(
-                                        "Incomplete memory extraction response");
+                                        "Filtered memory extraction response");
                             if (response.getContent() != null)
                                 for (ContentBlock block : response.getContent())
                                     if (block instanceof TextBlock text) {
@@ -260,7 +262,7 @@ public class MemoryFlushManager {
             String recent,
             Function<MemoryAdmission.Input, Mono<MemoryAdmission.Decision>> judge) {
         if (content.isBlank() || content.strip().equals("NO_REPLY")) {
-            log.info("Memory extraction outcome=no_reply (session={})", rc.getSessionId());
+            log.debug("Memory extraction outcome=no_reply (session={})", rc.getSessionId());
             return Mono.just("");
         }
         if (admission == null) return Mono.just(content);
@@ -305,7 +307,7 @@ public class MemoryFlushManager {
                             .then(
                                     Mono.fromSupplier(
                                             () -> {
-                                                log.info(
+                                                log.debug(
                                                         "Memory admission: accepted={}, rejected={}"
                                                                 + " (session={})",
                                                         accepted.size(),
@@ -368,6 +370,18 @@ public class MemoryFlushManager {
 
         String dailyRelPath = WorkspaceConstants.MEMORY_DIR + "/" + today + ".md";
         workspaceManager.appendMemoryFileUtf8(rc, dailyRelPath, dailyEntry);
+    }
+
+    /**
+     * A stream cut off by the output limit. Journal extraction retries it with a smaller batch so
+     * one over-budget page cannot pin a Thread's progress; legacy extraction drops the stream.
+     */
+    static final class TruncatedExtraction extends IllegalStateException {
+        private static final long serialVersionUID = 1L;
+
+        TruncatedExtraction(String message) {
+            super(message);
+        }
     }
 
     private static Clock clock(RuntimeContext context) {

@@ -56,8 +56,9 @@ import reactor.util.context.ContextView;
 
 /**
  * Extracts memories after each eligible call. Native journals supply only unconsumed original
- * messages; legacy execution uses the current context. Standalone calls queue background work,
- * while hosted executions finish extraction inside the recoverable finalization boundary.
+ * messages; legacy execution uses the current context. A standalone call queues background work
+ * and completes without waiting for it, while a hosted execution extracts inside the recoverable
+ * finalization boundary and therefore waits up to the configured flush timeout.
  * Per-isolation-key queues serialize local writes and coalesce pending calls of one conversation,
  * and the throttle window follows that same key, so calls sharing memory data share one window.
  * {@link MemoryConfig.FlushMode#NEVER} stops only this per-call hook.

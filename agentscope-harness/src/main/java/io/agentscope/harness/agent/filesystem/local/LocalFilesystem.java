@@ -1027,7 +1027,7 @@ public class LocalFilesystem implements AbstractFilesystem {
 
     private static boolean isAtomicWriteArtifact(Path path) {
         String name = path.getFileName().toString();
-        return name.endsWith(".cas-lock") || name.startsWith(".memory-") && name.endsWith(".tmp");
+        return name.endsWith(".cas-lock") || (name.startsWith(".memory-") && name.endsWith(".tmp"));
     }
 
     // ==================== Grep implementations ====================
