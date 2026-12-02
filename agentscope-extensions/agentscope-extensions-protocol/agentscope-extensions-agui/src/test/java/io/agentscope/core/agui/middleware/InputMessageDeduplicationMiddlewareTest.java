@@ -1779,6 +1779,183 @@ class InputMessageDeduplicationMiddlewareTest {
         }
 
         @Test
+        @DisplayName(
+                "the text of a reminder that comes with a picture is new input while a call waits")
+        void keepsTheTextOfAReminderThatComesWithAPicture() {
+            String text = "<system-reminder>A task finished.</system-reminder>";
+            List<Msg> conversation =
+                    List.of(user("u1", "hello"), toolCall("p-a1", "call_1"), reminder(text));
+            // The stored reminder has no picture, so this message is not a copy of it.
+            Msg withPicture = written("c-2", text, "c.png");
+            List<Msg> incoming =
+                    List.of(user("u1", "hello"), clientToolCall("c-a1", "call_1"), withPicture);
+
+            InputDelta.Result result = InputDelta.extract(conversation, incoming, null, true);
+
+            List<Msg> messages = result.messages();
+            assertEquals(2, messages.size(), "a cancelled result, then the message");
+            assertIsCancelledResult(messages.get(0), "call_1");
+            assertSame(withPicture, messages.get(1));
+            assertTrue(result.leftWaiting().isEmpty());
+        }
+
+        @Test
+        @DisplayName("the text of a reminder with another picture than the stored one is new input")
+        void keepsTheTextOfAReminderWithAnotherPicture() {
+            String text = "<system-reminder>A task finished.</system-reminder>";
+            List<Msg> conversation =
+                    List.of(
+                            user("u1", "hello"),
+                            assistant("p-a1", "done"),
+                            reminderWithPicture(text, "a.png"));
+            List<Msg> incoming =
+                    List.of(
+                            user("u1", "hello"),
+                            assistant("c-a1", "done"),
+                            written("c-1", text, "b.png"),
+                            user("c-2", "next"));
+
+            assertEquals(List.of("c-1", "c-2"), ids(delta(conversation, incoming)));
+        }
+
+        @Test
+        @DisplayName("a copy of a reminder carries the same picture as the stored one")
+        void leavesACopyOfAReminderWithTheSamePictureOut() {
+            String text = "<system-reminder>A task finished.</system-reminder>";
+            List<Msg> conversation =
+                    List.of(
+                            user("u1", "hello"),
+                            assistant("p-a1", "done"),
+                            reminderWithPicture(text, "a.png"));
+            List<Msg> incoming =
+                    List.of(
+                            user("u1", "hello"),
+                            assistant("c-a1", "done"),
+                            written("c-1", text, "a.png"),
+                            user("c-2", "next"));
+
+            assertEquals(List.of("c-2"), ids(delta(conversation, incoming)));
+        }
+
+        @Test
+        @DisplayName("the text of a reminder is new input when the stored one has a picture")
+        void keepsTheTextOfAReminderWhenItsPictureIsMissing() {
+            String text = "<system-reminder>A task finished.</system-reminder>";
+            List<Msg> conversation =
+                    List.of(
+                            user("u1", "hello"),
+                            assistant("p-a1", "done"),
+                            reminderWithPicture(text, "a.png"));
+            // The stored reminder has a picture, so a message of its text alone is not a copy.
+            List<Msg> incoming =
+                    List.of(
+                            user("u1", "hello"),
+                            assistant("c-a1", "done"),
+                            user("c-1", text),
+                            user("c-2", "next"));
+
+            assertEquals(List.of("c-1", "c-2"), ids(delta(conversation, incoming)));
+        }
+
+        @Test
+        @DisplayName("a copy of a reminder the harness wrote as two text blocks is left out as one")
+        void leavesACopyOfAReminderOfTwoTextBlocksOut() {
+            String provenance = "Automated background event from scheduler. This is context.";
+            String hint = "The export finished.";
+            // The harness writes a provenance sentence and the hint as two text blocks.
+            Msg stored =
+                    Msg.builder()
+                            .role(MsgRole.USER)
+                            .name("system")
+                            .content(List.of(text(provenance), text(hint)))
+                            .metadata(Map.of("synthetic", true))
+                            .build();
+            List<Msg> conversation =
+                    List.of(user("u1", "hello"), toolCall("p-a1", "call_1"), stored);
+            // A rebuilt transcript joins them into one text block.
+            List<Msg> incoming =
+                    List.of(
+                            user("u1", "hello"),
+                            clientToolCall("c-a1", "call_1"),
+                            user("c-2", provenance + "\n" + hint));
+
+            InputDelta.Result result = InputDelta.extract(conversation, incoming, null, true);
+
+            assertTrue(
+                    result.messages().isEmpty(),
+                    "the copy neither reaches the agent nor cancels the waiting call");
+            assertEquals(
+                    List.of("call_1"),
+                    result.leftWaiting().stream().map(ToolUseBlock::getId).toList());
+        }
+
+        @Test
+        @DisplayName("a copy of a reminder the client splits into two text blocks is left out")
+        void leavesACopyOfAReminderSplitInTwoTextBlocksOut() {
+            List<Msg> conversation =
+                    List.of(
+                            user("u1", "hello"),
+                            toolCall("p-a1", "call_1"),
+                            reminder("First line.\nSecond line."));
+            Msg split = message("c-2", MsgRole.USER, text("First line."), text("Second line."));
+            List<Msg> incoming =
+                    List.of(user("u1", "hello"), clientToolCall("c-a1", "call_1"), split);
+
+            InputDelta.Result result = InputDelta.extract(conversation, incoming, null, true);
+
+            assertTrue(
+                    result.messages().isEmpty(),
+                    "the copy neither reaches the agent nor cancels the waiting call");
+            assertEquals(
+                    List.of("call_1"),
+                    result.leftWaiting().stream().map(ToolUseBlock::getId).toList());
+        }
+
+        @Test
+        @DisplayName("a copy of a reminder with the picture in front of the text is left out")
+        void leavesACopyOfAReminderWithThePictureFirstOut() {
+            String text = "<system-reminder>A task finished.</system-reminder>";
+            List<Msg> conversation =
+                    List.of(
+                            user("u1", "hello"),
+                            toolCall("p-a1", "call_1"),
+                            reminderWithPicture(text, "a.png"));
+            // The converter sends the attachments of a message in front of its text.
+            Msg copy = message("c-2", MsgRole.USER, picture("a.png"), text(text));
+            List<Msg> incoming =
+                    List.of(user("u1", "hello"), clientToolCall("c-a1", "call_1"), copy);
+
+            InputDelta.Result result = InputDelta.extract(conversation, incoming, null, true);
+
+            assertTrue(
+                    result.messages().isEmpty(),
+                    "the copy neither reaches the agent nor cancels the waiting call");
+            assertEquals(
+                    List.of("call_1"),
+                    result.leftWaiting().stream().map(ToolUseBlock::getId).toList());
+        }
+
+        /** A user message with a text and a picture. */
+        private static Msg written(String id, String text, String picture) {
+            return message(id, MsgRole.USER, text(text), picture(picture));
+        }
+
+        /** A picture, as a block. */
+        private static ContentBlock picture(String name) {
+            return image("i-" + name, "https://example.com/" + name).getContent().get(0);
+        }
+
+        /** A reminder the framework added, with a picture behind its text. */
+        private static Msg reminderWithPicture(String text, String picture) {
+            return Msg.builder()
+                    .role(MsgRole.USER)
+                    .name("system")
+                    .content(List.of(text(text), picture(picture)))
+                    .metadata(Map.of(Msg.METADATA_SYNTHETIC, true))
+                    .build();
+        }
+
+        @Test
         @DisplayName("a copy of a reminder behind a resume entry is left out")
         void leavesACopyOfAReminderOutBehindAResumeEntry() {
             String text = "<system-reminder>A task finished.</system-reminder>";
@@ -1808,6 +1985,20 @@ class InputMessageDeduplicationMiddlewareTest {
                             user("u1", "hello"),
                             approval("c-confirm", "lookup", "call_1"),
                             user("c-2", text));
+
+            assertEquals(List.of("c-confirm"), ids(delta(conversation, incoming)));
+        }
+
+        @Test
+        @DisplayName("an approval is kept also when a reminder has the text it carries")
+        void keepsAnApprovalWithTheTextOfAReminder() {
+            List<Msg> conversation =
+                    List.of(
+                            user("u1", "hello"),
+                            askingToolCall("p-a1", "call_1"),
+                            reminder("approved"));
+            List<Msg> incoming =
+                    List.of(user("u1", "hello"), approval("c-confirm", "lookup", "call_1"));
 
             assertEquals(List.of("c-confirm"), ids(delta(conversation, incoming)));
         }

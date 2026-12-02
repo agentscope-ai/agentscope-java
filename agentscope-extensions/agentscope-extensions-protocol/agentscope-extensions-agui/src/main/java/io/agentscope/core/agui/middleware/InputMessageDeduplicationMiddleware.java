@@ -236,9 +236,10 @@ public class InputMessageDeduplicationMiddleware implements MiddlewareBase {
      *
      * <p>Also left out: resent reasoning, tool results the agent is not waiting for, and, at the
      * head of what follows the anchor, user messages that copy in order the messages the framework
-     * added behind it, which only a transcript rebuilt from the conversation holds. Nothing is left
-     * out that way without an anchor, and a user message with the same text that does not stand
-     * there is new input. While the agent waits, the results it waits for and the answer to a call
+     * added behind it, which only a transcript rebuilt from the conversation holds. A copy has the
+     * stored message's text and its other content blocks. Nothing is left out that way without an
+     * anchor, and a user message with the same text but other content, or one that does not stand
+     * there, is new input. While the agent waits, the results it waits for and the answer to a
      * needing approval reach it wherever the client put them. A new user message then cancels
      * every call still without a result, so that the agent goes on, but only on an agent with
      * pending-tool recovery turned on; otherwise the agent refuses the message and the calls keep
@@ -547,45 +548,91 @@ public class InputMessageDeduplicationMiddleware implements MiddlewareBase {
 
         /**
          * Returns the delta without the user messages at its head that copy, in order, the messages
-         * the framework added behind the anchor, as {@link InputDelta} tells. The results and
-         * approvals a client puts at the head stay.
+         * the framework added behind the anchor, as {@link InputDelta} tells. A copy has the stored
+         * message's text and its other content blocks. The results and approvals a client puts at
+         * the head stay.
          */
         private static List<Msg> withoutFrameworkCopies(
                 List<Msg> delta,
                 List<Msg> conversation,
                 List<MessageFingerprint> context,
                 int[] anchor) {
-            List<String> added = new ArrayList<>();
+            List<Msg> added = new ArrayList<>();
             for (int k = anchor == null ? conversation.size() : anchor[0] + 1;
                     k < conversation.size();
                     k++) {
                 Msg message = conversation.get(k);
                 String text = message == null ? "" : collapse(message.getTextContent());
                 if (context.get(k) == null && !text.isEmpty()) {
-                    added.add(text);
+                    added.add(message);
                 }
             }
             List<Msg> kept = new ArrayList<>(delta.size());
             boolean atHead = true;
             int copied = 0;
             for (Msg message : delta) {
+                boolean entry = isResumeEntry(message);
                 boolean copy =
-                        atHead && copied < added.size() && isCopyOf(message, added.get(copied));
+                        atHead
+                                && !entry
+                                && copied < added.size()
+                                && isCopyOf(message, added.get(copied));
                 if (copy) {
                     copied++;
                 } else {
-                    atHead = atHead && isResumeEntry(message);
+                    atHead = atHead && entry;
                     kept.add(message);
                 }
             }
             return kept;
         }
 
-        /** Tells whether the message is a user message that carries exactly the given text. */
-        private static boolean isCopyOf(Msg candidate, String text) {
+        /**
+         * Tells whether the message is a user message with the stored message's text, up to
+         * whitespace and to how it is split into blocks, and its other content blocks.
+         */
+        private static boolean isCopyOf(Msg candidate, Msg stored) {
             return candidate != null
                     && candidate.getRole() == MsgRole.USER
-                    && text.equals(collapse(candidate.getTextContent()));
+                    && collapse(candidate.getTextContent())
+                            .equals(collapse(stored.getTextContent()))
+                    && sameBlocks(withoutText(candidate), withoutText(stored));
+        }
+
+        /** The content blocks of the message that are not text. */
+        private static List<ContentBlock> withoutText(Msg message) {
+            return message.getContent().stream()
+                    .filter(block -> block != null && !(block instanceof TextBlock))
+                    .toList();
+        }
+
+        /** Tells whether the blocks match in number and content, one pair at a time. */
+        private static boolean sameBlocks(List<ContentBlock> mine, List<ContentBlock> theirs) {
+            if (mine.size() != theirs.size()) {
+                return false;
+            }
+            for (int i = 0; i < mine.size(); i++) {
+                if (!sameBlock(mine.get(i), theirs.get(i))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /**
+         * Tells whether two blocks of one kind hold the same content: a picture, a document, a
+         * sound, a video or a data block by what it holds, any other block by equality.
+         */
+        private static boolean sameBlock(ContentBlock mine, ContentBlock theirs) {
+            if (mine.getClass() != theirs.getClass()) {
+                return false;
+            }
+            Source source = MessageFingerprint.sourceOf(mine);
+            Source other = MessageFingerprint.sourceOf(theirs);
+            return source == null || other == null
+                    ? mine.equals(theirs)
+                    : MessageFingerprint.identity(source, other)
+                            == MessageFingerprint.AttachmentMatch.SAME;
         }
 
         /** Tells whether the message is a tool result or an approval sent to resume the agent. */
