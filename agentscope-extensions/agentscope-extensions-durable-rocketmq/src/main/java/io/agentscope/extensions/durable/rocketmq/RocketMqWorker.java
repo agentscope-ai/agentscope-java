@@ -66,7 +66,8 @@ public final class RocketMqWorker implements AutoCloseable {
     private final RocketMqLoop controls;
     private final Producer producer;
     private final boolean ownsClients;
-    private static final int COMMIT_BATCH_SIZE = 8;
+    private static final int PUBLICATION_COMMIT_BATCH = 8;
+    private static final int ADMISSION_BATCH_REQUESTS = 128;
     private final int publicationSlots;
     private final ExecutorService publishers;
     private final CommitBatcher<List<ExecutionRequest>, List<Admission>> admissions;
@@ -168,13 +169,13 @@ public final class RocketMqWorker implements AutoCloseable {
         admissions =
                 new CommitBatcher<>(
                         "durable-hands-admit",
-                        COMMIT_BATCH_SIZE,
+                        Math.min(32, builder.commandConsumptionThreads),
                         builder.commandConsumptionThreads,
                         this::commitAdmissions);
         confirmations =
                 new CommitBatcher<>(
                         "durable-hands-confirm",
-                        COMMIT_BATCH_SIZE,
+                        PUBLICATION_COMMIT_BATCH,
                         publicationSlots,
                         store::finishPublications);
     }
@@ -249,7 +250,16 @@ public final class RocketMqWorker implements AutoCloseable {
     }
 
     private List<List<Admission>> commitAdmissions(List<List<ExecutionRequest>> envelopes) {
-        var results = store.admitBatch(envelopes.stream().flatMap(List::stream).toList());
+        var requests = envelopes.stream().flatMap(List::stream).toList();
+        var results = new ArrayList<Admission>(requests.size());
+        // Drain waiting callbacks together. Bound each durable write by tools, not by envelopes.
+        for (int from = 0; from < requests.size(); from += ADMISSION_BATCH_REQUESTS) {
+            results.addAll(
+                    store.admitBatch(
+                            requests.subList(
+                                    from,
+                                    Math.min(requests.size(), from + ADMISSION_BATCH_REQUESTS))));
+        }
         var grouped = new ArrayList<List<Admission>>(envelopes.size());
         int offset = 0;
         for (var envelope : envelopes) {

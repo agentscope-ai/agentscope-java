@@ -117,6 +117,20 @@ public final class DirectSandboxExecutor implements Executor {
     }
 
     @Override
+    public void prepareStart(ExecutionRequest request) {
+        var response = call("prepare", request, Map.of());
+        if (!operationId(request).equals(response.path("handle").asText()))
+            throw new DurableException(
+                    DurableException.Code.UNAVAILABLE, "Sandbox preparation is unconfirmed");
+    }
+
+    @Override
+    public Optional<ExecutionResult> recoverPrepared(ExecutionRequest request, String handle) {
+        checkHandle(request, handle);
+        return Optional.of(outcome(request, call("recover", request, Map.of())));
+    }
+
+    @Override
     public ExecutionResult startExecution(ExecutionRequest request) {
         var response = call("start", request, Map.of());
         if (!operationId(request).equals(response.path("handle").asText()))

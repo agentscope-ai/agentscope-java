@@ -305,6 +305,7 @@ final class RocketMqLoop implements AutoCloseable {
         String messageId;
         long bornMillis;
         long transportDeliveryMillis;
+        long decodeMillis;
         int attempt;
         String outcome = "retry";
 
@@ -315,9 +316,11 @@ final class RocketMqLoop implements AutoCloseable {
             event.liteTopic = message.getLiteTopic().orElse(null);
             event.messageId = String.valueOf(message.getMessageId());
             event.bornMillis = message.getBornTimestamp();
-            if (message instanceof MessageViewImpl delivered)
+            if (message instanceof MessageViewImpl delivered) {
                 event.transportDeliveryMillis =
                         delivered.getTransportDeliveryTimestamp().orElse(0L);
+                event.decodeMillis = delivered.getDecodeTimestamp();
+            }
             event.attempt = message.getDeliveryAttempt();
             event.begin();
             return event;

@@ -636,6 +636,38 @@ class WorkerRuntimeTest {
     }
 
     @Test
+    void replacementRecoversPreparedProviderAfterCrashBetweenBeginAndStart() {
+        var file = directory.resolve("prepared-before-start.db");
+        var provider = mock(Executor.class);
+        when(provider.capabilities()).thenReturn(new Executor.Capabilities(false, true, true));
+        var completed =
+                new ExecutionResult(
+                        ExecutionState.SUCCEEDED, "original", DurableJson.value("done"), null);
+        when(provider.recoverPrepared(request, null)).thenReturn(Optional.of(completed));
+        try (var records = JdbcRecordStore.sqlite(file)) {
+            var store = new TransactionalExecutionStore(records);
+            store.admit(request);
+            var old = store.claim(request, "old", Duration.ofSeconds(30)).orElseThrow();
+            provider.prepareStart(request);
+            store.begin(old, false);
+            // Expire the original owner's claim at the persisted dispatch boundary.
+            store.release(old, Duration.ZERO);
+        }
+        try (var records = JdbcRecordStore.sqlite(file);
+                var replacement =
+                        new WorkerRuntime(
+                                new TransactionalExecutionStore(records),
+                                Map.of("remote", provider))) {
+            replacement.tick();
+            assertEquals(
+                    ExecutionState.SUCCEEDED,
+                    replacement.localExecutor().query(request, null).state());
+            verify(provider).recoverPrepared(request, null);
+            verify(provider, never()).startExecution(any());
+        }
+    }
+
+    @Test
     void cancellationBeforeDispatchNeverCallsProvider() {
         var store =
                 new TransactionalExecutionStore(

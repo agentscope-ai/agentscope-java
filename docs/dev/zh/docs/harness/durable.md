@@ -603,9 +603,17 @@ attributes="+lite.bind.topic=$PARENT,+lite.sub.model=Shared"
 if [ "$SUBSCRIPTION_MODE" = WILDCARD ]; then
   attributes="$attributes,+lite.sub.wildcard=true"
 fi
+if [ "$SUBSCRIPTION_MODE" = WILDCARD ] && [ -n "${LITE_CLIENT_EVENT_LIMIT:-}" ]; then
+  attributes="$attributes,+lite.sub.client.max.event.cnt=$LITE_CLIENT_EVENT_LIMIT"
+fi
 mqadmin updateSubGroup -n "$NAMESRV" -c "$CLUSTER" -g "$GROUP" -o true -m true \
   --attributes "$attributes"
 ```
+
+在 Apache RocketMQ 5.5.1 中，Broker 为通配订阅组的每个消费者维护一个有界的就绪 LiteTopic 集合。
+集合填满后，Broker 会安排新一轮分发。若大量 Session 的工具命令会同时就绪，可在创建 Hands 命令消费组时设置
+`LITE_CLIENT_EVENT_LIMIT`，例如 `4096`。根据每个 Broker 上单个消费者遇到的突发量选值，并用
+`client event set is full` 日志和从发送确认到首次 POP 的耗时验证效果。
 
 每个 Worker 池使用独立命令路由及消费组；同池副本共用该组与执行账本。
 Brain 结果消费者使用另一个组，同组副本必须共享 Brain 交付记录和 SessionBackend。

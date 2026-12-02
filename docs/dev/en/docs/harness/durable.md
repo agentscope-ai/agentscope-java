@@ -695,9 +695,20 @@ attributes="+lite.bind.topic=$PARENT,+lite.sub.model=Shared"
 if [ "$SUBSCRIPTION_MODE" = WILDCARD ]; then
   attributes="$attributes,+lite.sub.wildcard=true"
 fi
+if [ "$SUBSCRIPTION_MODE" = WILDCARD ] && [ -n "${LITE_CLIENT_EVENT_LIMIT:-}" ]; then
+  attributes="$attributes,+lite.sub.client.max.event.cnt=$LITE_CLIENT_EVENT_LIMIT"
+fi
 mqadmin updateSubGroup -n "$NAMESRV" -c "$CLUSTER" -g "$GROUP" -o true -m true \
   --attributes "$attributes"
 ```
+
+On Apache RocketMQ 5.5.1, a wildcard group's Broker keeps a bounded set of ready
+LiteTopics for each consumer. When these sets fill, the Broker schedules another
+dispatch pass. For a Hands command group with many simultaneously ready Sessions,
+set `LITE_CLIENT_EVENT_LIMIT` when provisioning the group (for example, `4096`).
+Size it against the observed burst per consumer and Broker. The Broker log entry
+`client event set is full` and the delay from send confirmation to first POP help
+verify the setting.
 
 Configure ACLs, authentication, TLS, and retention for those resources. Replicas of a
 tool pool share its execution ledger. Brain replicas share its delivery and Session

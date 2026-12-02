@@ -46,10 +46,23 @@ public interface Executor extends AutoCloseable {
      */
     default void validateStart(ExecutionRequest request) {}
 
+    /** Prepare infrastructure and admission evidence before dispatch, without starting the tool. */
+    default void prepareStart(ExecutionRequest request) {
+        validateStart(request);
+    }
+
     /** Starts or recovers the execution identified by the request. */
     ExecutionResult startExecution(ExecutionRequest request);
 
     ExecutionResult query(ExecutionRequest request, String handle);
+
+    /**
+     * Recover the original dispatch. A provider may finish a positively identified, prepared
+     * admission. Missing evidence never authorizes a non-idempotent effect.
+     */
+    default Optional<ExecutionResult> recoverPrepared(ExecutionRequest request, String handle) {
+        return Optional.empty();
+    }
 
     ExecutionResult cancel(ExecutionRequest request, String handle);
 

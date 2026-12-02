@@ -38,6 +38,7 @@ import java.time.Instant;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import jdk.jfr.Recording;
 import jdk.jfr.consumer.RecordingFile;
@@ -200,12 +201,53 @@ class DirectSandboxExecutorTest {
     }
 
     @Test
+    void takeoverConsumesPreparedAdmissionOnceEvenWhenFirstStartRaces() throws Exception {
+        var request = request("prepared", "printf once >> count");
+        var first = executor();
+        first.prepareStart(request);
+        first.prepareStart(request);
+        assertEquals(ExecutionState.PENDING, first.query(request, null).state());
+        assertFalse(Files.exists(directory.resolve("count")));
+        var pool = Executors.newFixedThreadPool(3);
+        try {
+            var original = pool.submit(() -> first.startExecution(request));
+            var recovery = pool.submit(() -> executor().recoverPrepared(request, null));
+            var another = pool.submit(() -> executor().recoverPrepared(request, null));
+            original.get(10, TimeUnit.SECONDS);
+            recovery.get(10, TimeUnit.SECONDS);
+            another.get(10, TimeUnit.SECONDS);
+        } finally {
+            pool.shutdownNow();
+        }
+        assertEquals(ExecutionState.SUCCEEDED, await(executor(), request).state());
+        assertEquals(
+                ExecutionState.SUCCEEDED,
+                executor().recoverPrepared(request, null).orElseThrow().state());
+        assertEquals("once", Files.readString(directory.resolve("count")));
+    }
+
+    @Test
+    void cancellingPreparedAdmissionNeverExecutesUserCommand() throws Exception {
+        var request = request("prepared-cancel", "touch unexpected");
+        executor().prepareStart(request);
+        executor().cancel(request, null);
+        assertEquals(ExecutionState.CANCELLED, await(executor(), request).state());
+        assertFalse(Files.exists(directory.resolve("unexpected")));
+    }
+
+    @Test
     void missingOrPartialJournalNeverInventsSuccess() throws Exception {
         var executor = executor();
         var request = request("missing", "true");
         assertEquals(ExecutionState.NOT_FOUND, executor.query(request, null).state());
+        assertEquals(
+                ExecutionState.NOT_FOUND,
+                executor.recoverPrepared(request, null).orElseThrow().state());
         String id = DurableJson.hash(List.of(request.session(), request.executionId()));
         Files.createDirectories(directory.resolve(".durable-executions").resolve(id));
+        assertEquals(
+                ExecutionState.UNKNOWN,
+                executor.recoverPrepared(request, null).orElseThrow().state());
         assertEquals(ExecutionState.UNKNOWN, executor.startExecution(request).state());
         assertEquals(ExecutionState.UNKNOWN, executor.query(request, null).state());
     }

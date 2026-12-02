@@ -3,13 +3,16 @@
 """Durable per-execution sandbox journal. Control RPCs never run a long tool inline."""
 import base64
 import codecs
+import errno
 import gzip
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -155,6 +158,12 @@ def read_result(job):
 
 def runner(root, execution):
     job = job_path(root, execution)
+    # Only the runner consuming this durable permit can perform the external effect.
+    try:
+        (job / "prepared").rename(job / "started")
+    except FileNotFoundError:
+        return
+    sync_directory(job)
     atomic(job / "owner.json", {"pid": os.getpid(), "identity": identity(os.getpid()), "pidNamespace": process_namespace()})
     pulse(job)
     request = json.loads((job / "request.json").read_text())
@@ -211,32 +220,42 @@ def output_page(job, request, final):
     return page
 
 
+def prepare(job, request):
+    if job.exists():
+        return
+    job.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(dir=job.parent, prefix=".prepare-"))
+    try:
+        atomic(staging / "request.json", {key: request[key] for key in ("tool", "arguments", "execution")})
+        (staging / "prepared").touch()
+        sync_directory(staging)
+        try:
+            staging.rename(job)
+        except OSError as error:
+            if error.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+                raise
+        sync_directory(job.parent)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging)
+
+
+def launch(root, job, request):
+    if not (job / "prepared").exists():
+        return
+    code = base64.b64encode(gzip.compress(Path(__file__).read_bytes())).decode() if "__file__" in globals() else request["program"]
+    command = ["python3", "-c", "import base64,gzip;exec(gzip.decompress(base64.b64decode('" + code + "')))", "run", str(root), request["execution"]]
+    process = subprocess.Popen(command, cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    atomic(job / "launcher.json", {"pid": process.pid, "identity": identity(process.pid), "pidNamespace": process_namespace()})
+
+
 def control(request):
     root = Path.cwd().resolve()
     execution = request["execution"]
     job = job_path(root, execution)
     action = request["operation"]
-    if action == "start":
-        job.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            job.mkdir()
-            sync_directory(job.parent)
-            atomic(job / "request.json", request)
-            atomic(job / "result.json", {})
-            code = base64.b64encode(gzip.compress(Path(__file__).read_bytes())).decode() if "__file__" in globals() else request["program"]
-            process = subprocess.Popen(["python3", "-c", "import base64,gzip;exec(gzip.decompress(base64.b64decode('" + code + "')))", "run", str(root), execution], cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-            # The runner may not have reached owner.json when the next query arrives.
-            # Preserve its process identity without authorizing another launch.
-            atomic(job / "launcher.json", {"pid": process.pid, "identity": identity(process.pid), "pidNamespace": process_namespace()})
-        except FileExistsError:
-            original = job / "request.json"
-            if not original.exists():
-                return {"state": "UNKNOWN", "error": "Incomplete original admission"}
-            if original.exists():
-                saved = json.loads(original.read_text())
-                if saved["tool"] != request["tool"] or saved["arguments"] != request["arguments"]:
-                    raise ValueError("Stable execution ID reused for different content")
-        return {"handle": execution}
+    if action in ("prepare", "start"):
+        prepare(job, request)
     if not job.exists():
         return {"state": "NOT_FOUND"}
     original = job / "request.json"
@@ -245,14 +264,22 @@ def control(request):
     saved = json.loads(original.read_text())
     if saved["tool"] != request["tool"] or saved["arguments"] != request["arguments"]:
         raise ValueError("Stable execution ID reused for different content")
+    if action == "prepare":
+        return {"handle": execution}
     if action == "cancel":
         (job / "cancel").touch()
+        sync_directory(job)
+    if action in ("start", "recover", "cancel"):
+        launch(root, job, request)
+    if action == "start":
+        return {"handle": execution}
     final = read_result(job)
     if action == "output":
         return output_page(job, request, final)
     if final:
         return {**final, "outputPage": output_page(job, request, final)} if action == "observe" else final
-    response = observe_runner(job, request.get("diagnostics"))
+    response = ({"state": "PENDING"} if (job / "prepared").exists()
+                else observe_runner(job, request.get("diagnostics")))
     if action == "observe":
         response["outputPage"] = output_page(job, request, {})
     return response
