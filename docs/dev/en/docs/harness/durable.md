@@ -376,8 +376,9 @@ the actual output, and UNKNOWN remains until the outcome is explicitly reconcile
 delivery, subscribe or open the event stream before `submit`; this preserves live previews even for
 a fast Agent.
 Retries use the same requestId; observing an existing Turn never resubmits. Timeout errors
-include Thread/Turn identity. Closing a subscription, cancelling a Future or closing
-Runtime never cancels durable work; cancellation is explicit. Short operations can
+include Thread/Turn identity. A status read or an earlier timeout callback can still be
+in progress when another wait expires. Closing a subscription, cancelling a Future or
+closing Runtime never cancels durable work; cancellation is explicit. Short operations can
 perform database/network I/O; Web hosts must call them off event-loop threads.
 
 ## Separate API hosts and HTTP

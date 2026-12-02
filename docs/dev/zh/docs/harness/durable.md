@@ -323,6 +323,7 @@ Run/Step 更换而改变；重新调用模型时增加 attempt，重放已提交
 `session.call(requestId, input, timeout)` 是 submit + await，返回 CompletionStage。消费事件时应先
 订阅或打开事件流，再调用 `submit`，以便接收快速完成的 Agent 的实时预览。
 同一 requestId 可安全重试；重复观察原 Turn 不重复提交。超时错误包含 Thread/Turn 身份。
+即使状态读取或上一次等待的超时回调仍在进行，另一次等待也可以按截止时间结束。
 关闭订阅、取消 Future 或关闭 Runtime 都不会取消持久任务，只有显式 cancel 才会发起取消。
 这些短操作可能访问数据库/网络，Web 宿主须在非事件循环线程调用。
 

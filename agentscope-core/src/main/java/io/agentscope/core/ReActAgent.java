@@ -649,7 +649,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 .subscribeOn(JournalSchedulers.commits());
     }
 
-    private void mirrorMainThreadState(RuntimeContext context, AgentState state) {
+    private void mirrorMainThreadState(
+            RuntimeContext context, AgentState state, long expectedVersion) {
         ThreadKey key = threadKey(context);
         if (!usesStandaloneMainStateStore(context, key)) return;
         persistAgentStateCas(
@@ -657,7 +658,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 context.getUserId(),
                 key.sessionId(),
                 state,
-                slotVersions.getOrDefault(key.storagePath(), AgentStateStore.UNVERSIONED),
+                expectedVersion,
                 state.getContext().size());
     }
 
@@ -869,13 +870,13 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         InvocationRecorder activeRecorder = InvocationRecorder.from(context);
         if (activeRecorder != null) {
             loaded = activeRecorder.initial().restore();
-            if (loaded == null && usesStandaloneMainStateStore(context, key)) {
+            if (usesStandaloneMainStateStore(context, key)) {
                 VersionedState<AgentState> stored =
                         loadStoredAgentState(stateStore, key, context.getUserId(), key.sessionId());
-                if (stored.isPresent()) {
+                loadedVersion = stored.version();
+                slotVersions.put(slot, loadedVersion);
+                if (loaded == null && stored.isPresent()) {
                     loaded = stored.value();
-                    loadedVersion = stored.version();
-                    slotVersions.put(slot, loadedVersion);
                     activeRecorder.importBaseline(
                             loaded, "agentscope-2.0-agent-state", stored.version());
                 }
@@ -6251,7 +6252,15 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
     private AgentState nativeWorkingCopy(RuntimeContext ctx) {
         ThreadStateAccess.Snapshot snapshot = inspectThreadState(ctx);
-        nativeStateCopies.put(slotKey(ctx), snapshot);
+        ThreadKey key = threadKey(ctx);
+        String slot = key.storagePath();
+        if (usesStandaloneMainStateStore(ctx, key)) {
+            slotVersions.put(
+                    slot,
+                    loadStoredAgentState(stateStore, key, ctx.getUserId(), key.sessionId())
+                            .version());
+        }
+        nativeStateCopies.put(slot, snapshot);
         return snapshot.state();
     }
 
@@ -6299,10 +6308,27 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         Objects.requireNonNull(mutation, "mutation");
         RuntimeContext ctx = stateContext(context);
         if (journalEnabled()) {
+            ThreadKey key = threadKey(ctx);
+            AtomicLong expectedVersion = new AtomicLong(AgentStateStore.UNVERSIONED);
             ThreadStateAccess.Snapshot result =
                     ThreadStateAccess.update(
-                            threadJournal(ctx), () -> initialState(ctx), reason, mutation);
-            mirrorMainThreadState(ctx, result.state());
+                            threadJournal(ctx),
+                            () -> initialState(ctx),
+                            reason,
+                            state -> {
+                                // Capture before the mutation so intervening mirror writes
+                                // conflict.
+                                if (usesStandaloneMainStateStore(ctx, key))
+                                    expectedVersion.set(
+                                            loadStoredAgentState(
+                                                            stateStore,
+                                                            key,
+                                                            ctx.getUserId(),
+                                                            key.sessionId())
+                                                    .version());
+                                mutation.accept(state);
+                            });
+            mirrorMainThreadState(ctx, result.state(), expectedVersion.get());
             clearStateCache(ctx);
             return result.state();
         }
@@ -6572,7 +6598,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     slot,
                     snapshot,
                     new ThreadStateAccess.Snapshot(saved.asOfSeq(), snapshot.state()));
-            mirrorMainThreadState(ctx, saved.state());
+            mirrorMainThreadState(
+                    ctx,
+                    saved.state(),
+                    slotVersions.getOrDefault(slot, AgentStateStore.UNVERSIONED));
         }
     }
 
