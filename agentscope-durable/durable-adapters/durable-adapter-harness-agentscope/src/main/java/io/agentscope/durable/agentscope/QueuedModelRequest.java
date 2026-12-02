@@ -21,6 +21,7 @@ import io.agentscope.core.message.Msg;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
+import io.agentscope.core.util.JacksonJsonCodec;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableTypes.ThreadKey;
@@ -38,6 +39,9 @@ public record QueuedModelRequest(
         JsonNode tools,
         JsonNode options,
         PreviewTarget preview) {
+    // Keep the Durable options layout fixed so Worker-owned fields cannot evade filtering.
+    private static final JacksonJsonCodec OPTIONS_CODEC = new JacksonJsonCodec();
+
     /** Authorized destination for ephemeral presentation only. */
     public record PreviewTarget(
             String messageId, String runId, String stepId, long attempt, boolean thinking) {}
@@ -50,7 +54,7 @@ public record QueuedModelRequest(
             List<Msg> messages,
             List<ToolSchema> tools,
             GenerateOptions options) {
-        var generation = DurableJson.value(options);
+        var generation = encodeOptions(options);
         if (generation instanceof ObjectNode fields) {
             fields.remove(
                     List.of(
@@ -72,6 +76,10 @@ public record QueuedModelRequest(
                 DurableJson.value(tools),
                 generation,
                 null);
+    }
+
+    static JsonNode encodeOptions(GenerateOptions options) {
+        return DurableJson.parse(OPTIONS_CODEC.toJson(options));
     }
 
     QueuedModelRequest withPreview(PreviewTarget target) {
