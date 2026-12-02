@@ -16,21 +16,27 @@
 
 package io.agentscope.core.a2a.agent.utils;
 
-import io.a2a.spec.Artifact;
-import io.a2a.spec.Message;
-import io.a2a.spec.Part;
+import static io.agentscope.core.a2a.agent.message.MetadataUtil.metadataValue;
+import static io.agentscope.core.a2a.agent.message.MetadataUtil.toJsonValues;
+import static io.agentscope.core.a2a.agent.message.MetadataUtil.withMetadata;
+
 import io.agentscope.core.a2a.agent.message.ContentBlockParserRouter;
 import io.agentscope.core.a2a.agent.message.MessageConstants;
 import io.agentscope.core.a2a.agent.message.PartParserRouter;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ThinkingBlock;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import org.a2aproject.sdk.spec.Artifact;
+import org.a2aproject.sdk.spec.Message;
+import org.a2aproject.sdk.spec.Part;
 
 /**
  * Message Converter between Agentscope {@link Msg} and A2A {@link Message} or {@link Artifact}.
@@ -62,7 +68,7 @@ public class MessageConvertUtil {
      */
     public static Msg convertFromArtifact(List<Artifact> artifacts, String agentName) {
         Msg.Builder builder = Msg.builder();
-        List<ContentBlock> contentBlocks = new LinkedList<>();
+        List<Part<?>> parts = new LinkedList<>();
         artifacts.stream()
                 .filter(Objects::nonNull)
                 .filter(artifact -> isNotEmptyCollection(artifact.parts()))
@@ -71,10 +77,10 @@ public class MessageConvertUtil {
                             builder.id(artifact.artifactId());
                             builder.name(null != agentName ? agentName : artifact.name());
                             builder.metadata(artifact.metadata());
-                            contentBlocks.addAll(convertFromParts(artifact.parts()));
+                            parts.addAll(artifact.parts());
                         });
         builder.role(MsgRole.ASSISTANT);
-        builder.content(contentBlocks);
+        builder.content(convertFromParts(parts));
         return builder.build();
     }
 
@@ -87,22 +93,40 @@ public class MessageConvertUtil {
      */
     public static Msg convertFromMessage(Message message, String agentName) {
         Msg.Builder builder = Msg.builder();
-        builder.id(message.getMessageId());
+        builder.id(message.messageId());
         builder.name(agentName);
-        builder.metadata(null != message.getMetadata() ? message.getMetadata() : Map.of());
+        builder.metadata(null != message.metadata() ? message.metadata() : Map.of());
         builder.role(MsgRole.ASSISTANT);
-        builder.content(convertFromParts(message.getParts()));
+        builder.content(convertFromParts(message.parts()));
         return builder.build();
     }
 
     /**
-     * Convert a list of {@link Msg} to {@link Message}.
+     * Convert a list of {@link Msg} to {@link Message}, without call identity.
      *
      * @param msgs the list of Msg to convert
      * @return the converted Message object
      */
     public static Message convertFromMsg(List<Msg> msgs) {
-        Message.Builder builder = new Message.Builder();
+        return convertFromMsg(msgs, null, null);
+    }
+
+    /**
+     * Convert a list of {@link Msg} to {@link Message}, carrying the call identity.
+     *
+     * <p>The user id, when not blank, is written to the envelope-level metadata key {@link
+     * MessageConstants#USER_ID_METADATA_KEY}. It never takes part in the {@code <msgId,
+     * metadata>} wrapping of per-message metadata, so a server can always read it flat — a message
+     * whose id collides with the reserved key cannot overwrite the identity. The session id, when
+     * not blank, becomes the A2A native {@code contextId} of the message.
+     *
+     * @param msgs the list of Msg to convert
+     * @param userId the user id of the call, or {@code null} when the caller is anonymous
+     * @param sessionId the session id of the call, or {@code null} when there is none
+     * @return the converted Message object
+     */
+    public static Message convertFromMsg(List<Msg> msgs, String userId, String sessionId) {
+        Message.Builder builder = Message.builder();
         Map<String, Object> metadata = new HashMap<>();
         List<Part<?>> parts = new LinkedList<>();
         msgs.stream()
@@ -111,35 +135,34 @@ public class MessageConvertUtil {
                 .forEach(
                         msg -> {
                             if (null != msg.getMetadata() && !msg.getMetadata().isEmpty()) {
-                                metadata.put(msg.getId(), msg.getMetadata());
+                                metadata.put(msg.getId(), toJsonValues(msg.getMetadata()));
+                            }
+                            Map<String, Object> msgMetadata = new HashMap<>();
+                            msgMetadata.put(MessageConstants.MSG_ID_METADATA_KEY, msg.getId());
+                            msgMetadata.put(
+                                    MessageConstants.SOURCE_NAME_METADATA_KEY, msg.getName());
+                            if (msg.getRole() != null) {
+                                msgMetadata.put(
+                                        MessageConstants.MSG_ROLE_METADATA_KEY,
+                                        msg.getRole().name());
                             }
                             parts.addAll(
                                     msg.getContent().stream()
                                             .map(CONTENT_BLOCK_PARSER::parse)
                                             .filter(Objects::nonNull)
-                                            .peek(
-                                                    part -> {
-                                                        part.getMetadata()
-                                                                .put(
-                                                                        MessageConstants
-                                                                                .MSG_ID_METADATA_KEY,
-                                                                        msg.getId());
-                                                        part.getMetadata()
-                                                                .put(
-                                                                        MessageConstants
-                                                                                .SOURCE_NAME_METADATA_KEY,
-                                                                        msg.getName());
-                                                        if (msg.getRole() != null) {
-                                                            part.getMetadata()
-                                                                    .put(
-                                                                            MessageConstants
-                                                                                    .MSG_ROLE_METADATA_KEY,
-                                                                            msg.getRole().name());
-                                                        }
-                                                    })
+                                            .map(part -> withMetadata(part, msgMetadata))
                                             .toList());
                         });
-        return builder.parts(parts).metadata(metadata).role(resolveMessageRole(msgs)).build();
+        // Reserved entries are written last, so callers cannot spoof the identity with a message
+        // whose id equals the reserved key.
+        if (null != userId && !userId.isBlank()) {
+            metadata.put(MessageConstants.USER_ID_METADATA_KEY, userId);
+        }
+        builder.parts(parts).metadata(metadata).role(resolveMessageRole(msgs));
+        if (null != sessionId && !sessionId.isBlank()) {
+            builder.contextId(sessionId);
+        }
+        return builder.build();
     }
 
     private static Message.Role resolveMessageRole(List<Msg> msgs) {
@@ -154,14 +177,14 @@ public class MessageConvertUtil {
         if (roles.size() == 1) {
             return roles.get(0);
         }
-        return Message.Role.USER;
+        return Message.Role.ROLE_USER;
     }
 
     private static Message.Role convertRole(MsgRole role) {
         if (role == MsgRole.ASSISTANT || role == MsgRole.TOOL) {
-            return Message.Role.AGENT;
+            return Message.Role.ROLE_AGENT;
         }
-        return Message.Role.USER;
+        return Message.Role.ROLE_USER;
     }
 
     private static boolean isNotEmptyCollection(Collection<?> collection) {
@@ -169,18 +192,88 @@ public class MessageConvertUtil {
     }
 
     private static List<ContentBlock> convertFromParts(List<Part<?>> parts) {
-        return parts.stream().map(PART_PARSER::parse).filter(Objects::nonNull).toList();
+        List<ContentBlock> contentBlocks = new LinkedList<>();
+        StreamingChunkAccumulator accumulator = null;
+
+        for (Part<?> part : parts) {
+            ContentBlock block = PART_PARSER.parse(part);
+            if (block == null) {
+                continue;
+            }
+
+            String kind = isStreamingChunk(part) ? getMergeableChunkKind(block) : null;
+            if (kind == null) {
+                if (accumulator != null) {
+                    contentBlocks.add(accumulator.build());
+                    accumulator = null;
+                }
+                contentBlocks.add(block);
+                continue;
+            }
+
+            String msgId = metadataValue(part, MessageConstants.MSG_ID_METADATA_KEY);
+            if (accumulator != null && accumulator.matches(msgId, kind)) {
+                accumulator.append(block);
+            } else {
+                if (accumulator != null) {
+                    contentBlocks.add(accumulator.build());
+                }
+                accumulator = new StreamingChunkAccumulator(msgId, kind, block);
+            }
+        }
+
+        if (accumulator != null) {
+            contentBlocks.add(accumulator.build());
+        }
+        return contentBlocks;
     }
 
-    /**
-     * Build metadata with content block type in {@link Part}.
-     *
-     * @param type the content block type, see {@link ContentBlock}.
-     * @return metadata with content block type.
-     */
-    public static Map<String, Object> buildTypeMetadata(String type) {
-        Map<String, Object> metadata = new HashMap<>();
-        metadata.put(MessageConstants.BLOCK_TYPE_METADATA_KEY, type);
-        return metadata;
+    private static boolean isStreamingChunk(Part<?> part) {
+        String value = metadataValue(part, MessageConstants.STREAM_CHUNK_METADATA_KEY);
+        return Boolean.TRUE.toString().equalsIgnoreCase(value);
+    }
+
+    private static String getMergeableChunkKind(ContentBlock block) {
+        if (block instanceof TextBlock) {
+            return MessageConstants.BlockContent.TYPE_TEXT;
+        }
+        if (block instanceof ThinkingBlock) {
+            return MessageConstants.BlockContent.TYPE_THINKING;
+        }
+        return null;
+    }
+
+    private static final class StreamingChunkAccumulator {
+
+        private final String msgId;
+
+        private final String kind;
+
+        private final StringBuilder text = new StringBuilder();
+
+        private StreamingChunkAccumulator(String msgId, String kind, ContentBlock block) {
+            this.msgId = msgId;
+            this.kind = kind;
+            append(block);
+        }
+
+        private boolean matches(String msgId, String kind) {
+            return Objects.equals(this.msgId, msgId) && Objects.equals(this.kind, kind);
+        }
+
+        private void append(ContentBlock block) {
+            if (block instanceof TextBlock textBlock) {
+                text.append(textBlock.getText());
+            } else if (block instanceof ThinkingBlock thinkingBlock) {
+                text.append(thinkingBlock.getThinking());
+            }
+        }
+
+        private ContentBlock build() {
+            if (MessageConstants.BlockContent.TYPE_THINKING.equals(kind)) {
+                return ThinkingBlock.builder().thinking(text.toString()).build();
+            }
+            return TextBlock.builder().text(text.toString()).build();
+        }
     }
 }

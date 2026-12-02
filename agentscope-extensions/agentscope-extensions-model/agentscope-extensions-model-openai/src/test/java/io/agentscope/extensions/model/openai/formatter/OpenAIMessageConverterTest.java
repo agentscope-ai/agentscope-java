@@ -23,6 +23,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.agentscope.core.message.AudioBlock;
 import io.agentscope.core.message.Base64Source;
 import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.message.DocumentBlock;
+import io.agentscope.core.message.FileIdSource;
 import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
@@ -43,6 +45,9 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 
 /**
  * Unit tests for OpenAIMessageConverter.
@@ -103,6 +108,109 @@ class OpenAIMessageConverterTest {
         assertNotNull(result);
         assertEquals("user", result.getRole());
         assertEquals("Hello", result.getContentAsString());
+    }
+
+    @Test
+    @DisplayName("Should replace a DocumentBlock with a text reference")
+    void testDocumentBlockReference() {
+        Msg msg =
+                Msg.builder()
+                        .role(MsgRole.USER)
+                        .content(
+                                List.of(
+                                        DocumentBlock.builder()
+                                                .source(
+                                                        FileIdSource.builder()
+                                                                .provider("openai")
+                                                                .fileId("file-abc")
+                                                                .build())
+                                                .name("report.pdf")
+                                                .build()))
+                        .build();
+
+        OpenAIMessage result = converter.convertToMessage(msg, true);
+
+        assertEquals("user", result.getRole());
+        @SuppressWarnings("unchecked")
+        List<OpenAIContentPart> parts = (List<OpenAIContentPart>) result.getContent();
+        assertEquals(1, parts.size());
+        assertEquals(
+                "[document: report.pdf, provider file id: file-abc (openai)]",
+                parts.get(0).getText());
+    }
+
+    @ParameterizedTest
+    @EnumSource(
+            value = MsgRole.class,
+            names = {"ASSISTANT", "TOOL"})
+    @DisplayName("Should retain document-only assistant and bare tool messages")
+    void testDocumentReferenceWithoutText(MsgRole role) {
+        DocumentBlock document =
+                DocumentBlock.builder()
+                        .source(new FileIdSource("dashscope", "file-123"))
+                        .name("report.pdf")
+                        .build();
+        Msg msg = Msg.builder().role(role).content(document).build();
+
+        OpenAIMessage result = converter.convertToMessage(msg, false);
+
+        assertEquals(
+                "[document: report.pdf, provider file id: file-123 (dashscope)]",
+                result.getContentAsString());
+    }
+
+    @ParameterizedTest
+    @EnumSource(
+            value = MsgRole.class,
+            names = {"ASSISTANT", "TOOL"})
+    @DisplayName("Should render each document even when text already contains its reference")
+    void testDocumentReferencesAreIndependentOfText(MsgRole role) {
+        DocumentBlock document =
+                DocumentBlock.builder()
+                        .source(new FileIdSource("dashscope", "file-123"))
+                        .name("report.pdf")
+                        .build();
+        String reference = "[document: report.pdf, provider file id: file-123 (dashscope)]";
+        Msg msg =
+                Msg.builder()
+                        .role(role)
+                        .content(TextBlock.builder().text(reference).build(), document, document)
+                        .build();
+
+        OpenAIMessage result = converter.convertToMessage(msg, false);
+
+        assertEquals(reference + "\n" + reference + "\n" + reference, result.getContentAsString());
+    }
+
+    @Test
+    @DisplayName("A mixed tool result keeps the document reference")
+    void testMixedToolResultKeepsDocumentReference() {
+        ToolResultBlock toolResult =
+                ToolResultBlock.of(
+                        "call-1",
+                        "report_tool",
+                        List.of(
+                                TextBlock.builder().text("Generated.").build(),
+                                ImageBlock.builder()
+                                        .source(
+                                                URLSource.builder()
+                                                        .url("https://example.com/image.png")
+                                                        .build())
+                                        .build(),
+                                DocumentBlock.builder()
+                                        .source(new FileIdSource("dashscope", "file-abc"))
+                                        .name("report.pdf")
+                                        .build()));
+        Msg msg = Msg.builder().role(MsgRole.TOOL).content(toolResult).build();
+
+        OpenAIMessage result = converter.convertToMessage(msg, false);
+
+        @SuppressWarnings("unchecked")
+        List<OpenAIContentPart> parts = (List<OpenAIContentPart>) result.getContent();
+        assertEquals(3, parts.size());
+        assertEquals(
+                "[document: report.pdf, provider file id: file-abc (dashscope)]",
+                parts.get(2).getText());
     }
 
     // Note: ImageBlock and AudioBlock constructors require non-null source,
@@ -211,6 +319,7 @@ class OpenAIMessageConverterTest {
         Msg msg =
                 Msg.builder()
                         .role(MsgRole.SYSTEM)
+                        .name("System Planner")
                         .content(
                                 List.of(
                                         TextBlock.builder()
@@ -222,6 +331,7 @@ class OpenAIMessageConverterTest {
 
         assertNotNull(result);
         assertEquals("system", result.getRole());
+        assertEquals("System_Planner", result.getName());
         assertEquals("You are a helpful assistant", result.getContentAsString());
     }
 
@@ -704,7 +814,7 @@ class OpenAIMessageConverterTest {
     class NameFieldTests {
 
         @Test
-        @DisplayName("Should set name field for user message")
+        @DisplayName("Should set name field for user message when already valid")
         void testUserMessageWithName() {
             Msg msg =
                     Msg.builder()
@@ -720,7 +830,7 @@ class OpenAIMessageConverterTest {
         }
 
         @Test
-        @DisplayName("Should set name field for assistant message")
+        @DisplayName("Should set name field for assistant message when already valid")
         void testAssistantMessageWithName() {
             Msg msg =
                     Msg.builder()
@@ -749,6 +859,53 @@ class OpenAIMessageConverterTest {
 
             assertNotNull(result);
             assertNull(result.getName());
+        }
+
+        @ParameterizedTest
+        @CsvSource(
+                value = {
+                    "My_Agent|My_Agent",
+                    "agent-1|agent-1",
+                    "My Agent|My_Agent",
+                    "hello/world|hello_world",
+                    "!!!|___",
+                    "''|agent"
+                },
+                delimiter = '|')
+        @DisplayName("sanitizeName should replace illegal characters and preserve valid names")
+        void testSanitizeName(String rawName, String expectedName) {
+            assertEquals(expectedName, OpenAIMessageConverter.sanitizeName(rawName));
+        }
+
+        @Test
+        @DisplayName("sanitizeName should replace non-ASCII characters")
+        void testSanitizeNameNonAscii() {
+            assertEquals("____", OpenAIMessageConverter.sanitizeName("\u667a\u80fd\u52a9\u624b"));
+        }
+
+        @Test
+        @DisplayName("sanitizeName should truncate names exceeding 64 characters")
+        void testSanitizeNameTooLong() {
+            assertEquals("a".repeat(64), OpenAIMessageConverter.sanitizeName("a".repeat(80)));
+        }
+
+        @ParameterizedTest
+        @CsvSource(
+                value = {"USER|Hello World|Hello_World", "ASSISTANT|My Agent|My_Agent"},
+                delimiter = '|')
+        @DisplayName("Should sanitize name before converting user and assistant messages")
+        void testMessageNameIsSanitized(MsgRole role, String rawName, String expectedName) {
+            Msg msg =
+                    Msg.builder()
+                            .role(role)
+                            .name(rawName)
+                            .content(List.of(TextBlock.builder().text("Hi").build()))
+                            .build();
+
+            OpenAIMessage result = converter.convertToMessage(msg, false);
+
+            assertNotNull(result);
+            assertEquals(expectedName, result.getName());
         }
     }
 

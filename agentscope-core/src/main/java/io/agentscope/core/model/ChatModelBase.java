@@ -30,7 +30,11 @@ public abstract class ChatModelBase implements Model {
 
     private int contextWindowSize;
 
+    private Boolean nativeStructuredOutput;
+
     private Boolean nativeStructuredOutputWithTools;
+
+    private Boolean supportsToolChoiceSpecific;
 
     @Override
     public int getContextWindowSize() {
@@ -42,6 +46,15 @@ public abstract class ChatModelBase implements Model {
     }
 
     @Override
+    public boolean supportsNativeStructuredOutput() {
+        return nativeStructuredOutput != null ? nativeStructuredOutput : false;
+    }
+
+    protected void setNativeStructuredOutput(boolean nativeStructuredOutput) {
+        this.nativeStructuredOutput = nativeStructuredOutput;
+    }
+
+    @Override
     public boolean supportsNativeStructuredOutputWithTools() {
         return nativeStructuredOutputWithTools != null
                 ? nativeStructuredOutputWithTools
@@ -50,6 +63,15 @@ public abstract class ChatModelBase implements Model {
 
     protected void setNativeStructuredOutputWithTools(boolean nativeStructuredOutputWithTools) {
         this.nativeStructuredOutputWithTools = nativeStructuredOutputWithTools;
+    }
+
+    @Override
+    public boolean supportsToolChoiceSpecific() {
+        return Boolean.TRUE.equals(supportsToolChoiceSpecific);
+    }
+
+    protected void setSupportsToolChoiceSpecific(boolean supportsToolChoiceSpecific) {
+        this.supportsToolChoiceSpecific = supportsToolChoiceSpecific;
     }
 
     /**

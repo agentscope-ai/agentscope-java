@@ -56,17 +56,15 @@ class DashScopeAutoConfigurationTest {
     }
 
     @Test
-    void shouldCreateDashScopeModelWhenProviderIsMissing() {
+    void shouldUseDefaultDashScopeModelWhenProviderIsMissing() {
         contextRunner
-                .withPropertyValues(
-                        "agentscope.dashscope.api-key=test-dashscope-key",
-                        "agentscope.dashscope.model-name=qwen-plus")
+                .withPropertyValues("agentscope.dashscope.api-key=test-dashscope-key")
                 .run(
                         context -> {
                             assertThat(context).hasSingleBean(Model.class);
                             assertThat(context).hasSingleBean(DashScopeChatModel.class);
                             assertThat(context.getBean(Model.class).getModelName())
-                                    .isEqualTo("qwen-plus");
+                                    .isEqualTo("qwen4-max");
                         });
     }
 
@@ -162,12 +160,67 @@ class DashScopeAutoConfigurationTest {
                         });
     }
 
+    @Test
+    void shouldApplyDashScopeChatModelBuilderCustomizer() {
+        contextRunner
+                .withUserConfiguration(CustomBuilderConfiguration.class)
+                .withPropertyValues(
+                        "agentscope.model.provider=dashscope",
+                        "agentscope.dashscope.api-key=test-dashscope-key",
+                        "agentscope.dashscope.model-name=qwen-max")
+                .run(
+                        context -> {
+                            DashScopeChatModel model = context.getBean(DashScopeChatModel.class);
+                            assertThat(model.getModelName()).isEqualTo("customized-qwen");
+                        });
+    }
+
+    @Test
+    void shouldDelegateAcceptToCustomizeOnDashScopeChatModelBuilderCustomizer() {
+        DashScopeChatModel.Builder builder =
+                DashScopeChatModel.builder().apiKey("test-key").modelName("original");
+        DashScopeChatModelBuilderCustomizer customizer = b -> b.modelName("customized");
+
+        customizer.accept(builder);
+
+        assertThat(builder.build().getModelName()).isEqualTo("customized");
+    }
+
+    @Test
+    void shouldBindMultimodalModelPatterns() {
+        contextRunner
+                .withPropertyValues(
+                        "agentscope.model.provider=dashscope",
+                        "agentscope.dashscope.api-key=test-dashscope-key",
+                        "agentscope.dashscope.model-name=deepseek-v4.1",
+                        "agentscope.dashscope.multimodal-model-patterns[0]=deepseek-v4",
+                        "agentscope.dashscope.multimodal-model-patterns[1]=deepseek-v5")
+                .run(
+                        context -> {
+                            DashScopeChatModel model = context.getBean(DashScopeChatModel.class);
+                            assertThat(model.getModelName()).isEqualTo("deepseek-v4.1");
+                            DashScopeProperties properties =
+                                    context.getBean(DashScopeProperties.class);
+                            assertThat(properties.getMultimodalModelPatterns())
+                                    .containsExactly("deepseek-v4", "deepseek-v5");
+                        });
+    }
+
     @Configuration(proxyBeanMethods = false)
     static class CustomModelConfiguration {
 
         @Bean
         Model customModel() {
             return new TestModel();
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class CustomBuilderConfiguration {
+
+        @Bean
+        DashScopeChatModelBuilderCustomizer testDashScopeChatModelBuilderCustomizer() {
+            return builder -> builder.modelName("customized-qwen");
         }
     }
 

@@ -17,68 +17,136 @@ package io.agentscope.harness.agent;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Agent;
+import io.agentscope.core.agent.AgentRun;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.journal.InvocationRecorder;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.middleware.MiddlewareBase;
 import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.ExecutionConfig;
+import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
+import io.agentscope.core.model.ModelRegistry;
 import io.agentscope.core.model.ToolSchema;
+import io.agentscope.core.permission.PermissionBehavior;
+import io.agentscope.core.permission.PermissionContextState;
+import io.agentscope.core.permission.PermissionRule;
 import io.agentscope.core.shutdown.GracefulShutdownMiddleware;
 import io.agentscope.core.skill.SkillFilter;
+import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.AgentStateStore;
+import io.agentscope.core.state.ConflictPolicy;
+import io.agentscope.core.state.InMemoryAgentStateStore;
 import io.agentscope.core.tool.AgentTool;
 import io.agentscope.core.tool.Toolkit;
+import io.agentscope.core.tool.ToolkitConfig;
+import io.agentscope.harness.agent.artifact.ArtifactDeliveryResult;
+import io.agentscope.harness.agent.context.ContextBlock;
+import io.agentscope.harness.agent.context.ContextPolicy;
+import io.agentscope.harness.agent.context.ContextSelectionPolicy;
+import io.agentscope.harness.agent.context.ContextSource;
+import io.agentscope.harness.agent.context.ContextSources;
+import io.agentscope.harness.agent.context.HarnessContextBuilder;
+import io.agentscope.harness.agent.context.TaskContextOptions;
 import io.agentscope.harness.agent.example.support.InMemorySandboxClient;
 import io.agentscope.harness.agent.example.support.InMemorySandboxFilesystemSpec;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
+import io.agentscope.harness.agent.filesystem.sandbox.SandboxBackedFilesystem;
 import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
+import io.agentscope.harness.agent.journal.WorkspaceThreadJournalStore;
+import io.agentscope.harness.agent.memory.MemoryConfig;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.middleware.AgentTraceMiddleware;
+import io.agentscope.harness.agent.middleware.RepeatedFailureGuard;
 import io.agentscope.harness.agent.middleware.SubagentEntry;
+import io.agentscope.harness.agent.middleware.WorkspaceContextMiddleware;
+import io.agentscope.harness.agent.sandbox.SandboxAcquireResult;
 import io.agentscope.harness.agent.sandbox.SandboxContext;
+import io.agentscope.harness.agent.sandbox.SandboxException;
 import io.agentscope.harness.agent.subagent.AgentSpecLoader;
 import io.agentscope.harness.agent.subagent.SubagentDeclaration;
 import io.agentscope.harness.agent.subagent.WorkspaceMode;
+import io.agentscope.harness.agent.testing.HarnessQuiescence;
 import io.agentscope.harness.agent.workspace.WorkspaceConstants;
+import java.io.IOException;
+import java.net.http.HttpClient;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.util.Comparator;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 /**
  * Tests for {@link HarnessAgent} workspace wiring: {@code AGENTS.md} context and subagent
  * discovery ({@code subagents/*.md}).
  */
+@HarnessQuiescence
 class HarnessAgentTest {
 
     @TempDir Path workspace;
+
+    @AfterEach
+    void cleanupTempDir() {
+        if (workspace != null && Files.exists(workspace)) {
+            try (var files = Files.walk(workspace)) {
+                files.sorted(Comparator.reverseOrder())
+                        .filter(p -> !p.equals(workspace))
+                        .forEach(
+                                p -> {
+                                    try {
+                                        Files.deleteIfExists(p);
+                                    } catch (IOException ignored) {
+                                    }
+                                });
+            } catch (IOException ignored) {
+            }
+        }
+    }
 
     @Test
     void workspaceAgentsMd_readableViaWorkspaceManager() throws Exception {
@@ -101,6 +169,101 @@ class HarnessAgentTest {
     }
 
     @Test
+    void longTermMemoryIsOffByDefaultButThreadToolsRemain() throws Exception {
+        Files.createDirectories(workspace);
+        HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("t")
+                        .model(stubModel("ok"))
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .build();
+
+        List<String> toolNames =
+                agent.getDelegate().getToolkit().getToolSchemas().stream()
+                        .map(ToolSchema::getName)
+                        .toList();
+        assertFalse(toolNames.contains("memory_search"));
+        assertFalse(toolNames.contains("memory_get"));
+        assertFalse(toolNames.contains("memory_save"));
+        // The native Thread journal is independent of long-term memory.
+        assertTrue(toolNames.contains("thread_search"));
+
+        WorkspaceContextMiddleware mw =
+                agent.getDelegate().getMiddlewares().stream()
+                        .filter(WorkspaceContextMiddleware.class::isInstance)
+                        .map(WorkspaceContextMiddleware.class::cast)
+                        .findFirst()
+                        .orElseThrow();
+        mw.onSystemPrompt(null, RuntimeContext.empty(), "BASE\n").block();
+        assertTrue(mw.isDisableMemoryTools());
+        assertTrue(mw.isDisableMemoryHooks());
+    }
+
+    @Test
+    void enableLongTermMemory_registersMemoryToolsAndGuidance() throws Exception {
+        Files.createDirectories(workspace);
+        Files.writeString(workspace.resolve("MEMORY.md"), "enabled memory marker xyz");
+        HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("t")
+                        .model(stubModel("ok"))
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .enableLongTermMemory()
+                        .build();
+
+        List<String> toolNames =
+                agent.getDelegate().getToolkit().getToolSchemas().stream()
+                        .map(ToolSchema::getName)
+                        .toList();
+        assertTrue(toolNames.contains("memory_search"));
+        assertTrue(toolNames.contains("memory_get"));
+        assertTrue(toolNames.contains("memory_save"));
+        assertTrue(toolNames.contains("thread_search"));
+
+        WorkspaceContextMiddleware mw =
+                agent.getDelegate().getMiddlewares().stream()
+                        .filter(WorkspaceContextMiddleware.class::isInstance)
+                        .map(WorkspaceContextMiddleware.class::cast)
+                        .findFirst()
+                        .orElseThrow();
+        assertFalse(mw.isDisableMemoryTools());
+        assertFalse(mw.isDisableMemoryHooks());
+        RuntimeContext rc = RuntimeContext.empty();
+        mw.onSystemPrompt(null, rc, "BASE\n").block();
+        var materials = rc.get(io.agentscope.harness.agent.context.WorkspaceContextMaterials.class);
+        assertNotNull(materials);
+        assertTrue(
+                materials.items().stream()
+                        .anyMatch(item -> item.content().contains("## Memory Recall")));
+        assertTrue(
+                materials.items().stream()
+                        .anyMatch(item -> item.content().contains("enabled memory marker xyz")));
+    }
+
+    @Test
+    void memoryConfigAloneAlsoEnablesLongTermMemory() throws Exception {
+        Files.createDirectories(workspace);
+        HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("t")
+                        .model(stubModel("ok"))
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .memory(MemoryConfig.defaults())
+                        .build();
+
+        List<String> toolNames =
+                agent.getDelegate().getToolkit().getToolSchemas().stream()
+                        .map(ToolSchema::getName)
+                        .toList();
+        assertTrue(toolNames.contains("memory_search"));
+        assertTrue(toolNames.contains("memory_get"));
+        assertTrue(toolNames.contains("memory_save"));
+    }
+
+    @Test
     void disableMemoryTools_omitsHarnessMemoryAndSessionTools() throws Exception {
         Files.createDirectories(workspace);
         Model model = stubModel("ok");
@@ -119,7 +282,92 @@ class HarnessAgentTest {
                         .toList();
         assertFalse(toolNames.contains("memory_search"));
         assertFalse(toolNames.contains("memory_get"));
-        assertFalse(toolNames.contains("session_search"));
+        assertFalse(toolNames.contains("thread_search"));
+    }
+
+    @Test
+    void disableMemoryToolsAndHooks_omitMemoryGuidanceFromSystemPrompt() throws Exception {
+        Files.createDirectories(workspace);
+        Files.writeString(workspace.resolve("MEMORY.md"), "secret memory marker xyz");
+        Model model = stubModel("ok");
+        HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("t")
+                        .model(model)
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .enableLongTermMemory()
+                        .disableMemoryTools()
+                        .disableMemoryHooks()
+                        .build();
+
+        WorkspaceContextMiddleware mw =
+                agent.getDelegate().getMiddlewares().stream()
+                        .filter(WorkspaceContextMiddleware.class::isInstance)
+                        .map(WorkspaceContextMiddleware.class::cast)
+                        .findFirst()
+                        .orElseThrow();
+        String prompt = mw.onSystemPrompt(null, RuntimeContext.empty(), "BASE\n").block();
+        assertNotNull(prompt);
+        assertFalse(prompt.contains("## Memory Recall"));
+        assertFalse(prompt.contains("## Memory Persistence"));
+        assertFalse(prompt.contains("<memory_context>"));
+        assertFalse(prompt.contains("secret memory marker xyz"));
+        assertTrue(mw.isDisableMemoryTools());
+        assertTrue(mw.isDisableMemoryHooks());
+    }
+
+    @Test
+    void clearStateCache_delegatesTargetedSessionToReActAgent() throws Exception {
+        Files.createDirectories(workspace);
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("t")
+                        .journalEnabled(false)
+                        .model(stubModel("ok"))
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .build()) {
+            ReActAgent delegate = agent.getDelegate();
+            AgentState target = delegate.getAgentState("u1", "sessA");
+            AgentState other = delegate.getAgentState("u1", "sessB");
+
+            agent.clearStateCache(RuntimeContext.builder().userId("u1").sessionId("sessA").build());
+
+            assertNotSame(target, delegate.getAgentState("u1", "sessA"));
+            assertSame(other, delegate.getAgentState("u1", "sessB"));
+        }
+    }
+
+    @Test
+    void replacePermissionContext_delegatesTargetedSessionToReActAgent() throws Exception {
+        Files.createDirectories(workspace);
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("t")
+                        .model(stubModel("ok"))
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .build()) {
+            PermissionContextState replacement =
+                    PermissionContextState.builder()
+                            .addDenyRule(
+                                    "blocked_tool",
+                                    new PermissionRule(
+                                            "blocked_tool",
+                                            null,
+                                            PermissionBehavior.DENY,
+                                            "role-policy"))
+                            .build();
+
+            agent.replacePermissionContext("u1", "sessA", replacement);
+
+            ReActAgent delegate = agent.getDelegate();
+            assertEquals(replacement, delegate.getAgentState("u1", "sessA").getPermissionContext());
+            assertTrue(
+                    delegate.getAgentState("u2", "sessA").getPermissionContext().isTrivial(),
+                    "replacing one user's session must not alter another user's session");
+        }
     }
 
     @Test
@@ -141,6 +389,192 @@ class HarnessAgentTest {
                         .toList();
         assertFalse(toolNames.contains("read_file"));
         assertFalse(toolNames.contains("list_files"));
+    }
+
+    @Test
+    void disableWebTools_omitsOptionalWebTools() throws Exception {
+        Files.createDirectories(workspace);
+        HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("t")
+                        .model(stubModel("ok"))
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .disableWebTools()
+                        .build();
+
+        List<String> toolNames =
+                agent.getDelegate().getToolkit().getToolSchemas().stream()
+                        .map(ToolSchema::getName)
+                        .toList();
+        assertFalse(toolNames.contains("web_search"));
+        assertFalse(toolNames.contains("web_fetch"));
+    }
+
+    @Test
+    void webHttpClient_injectsCustomClient() throws Exception {
+        Files.createDirectories(workspace);
+        HttpClient custom =
+                HttpClient.newBuilder()
+                        .version(HttpClient.Version.HTTP_1_1)
+                        .connectTimeout(Duration.ofSeconds(10))
+                        .build();
+        HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("t")
+                        .model(stubModel("ok"))
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .webHttpClient(custom)
+                        .build();
+
+        List<String> toolNames =
+                agent.getDelegate().getToolkit().getToolSchemas().stream()
+                        .map(ToolSchema::getName)
+                        .toList();
+        assertTrue(toolNames.contains("web_search"));
+        assertTrue(toolNames.contains("web_fetch"));
+    }
+
+    @Test
+    void artifactDeliveryTarget_registersDeliverTool() throws Exception {
+        Files.createDirectories(workspace);
+        Model model = stubModel("ok");
+        HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("t")
+                        .model(model)
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .artifactDeliveryTarget((rc, request) -> ArtifactDeliveryResult.success())
+                        .build();
+
+        List<String> toolNames =
+                agent.getDelegate().getToolkit().getToolSchemas().stream()
+                        .map(ToolSchema::getName)
+                        .toList();
+        assertTrue(toolNames.contains("deliver_artifact"));
+    }
+
+    @Test
+    void disableFilesystemTools_withArtifactDeliveryTarget_omitsDeliverTool() throws Exception {
+        Files.createDirectories(workspace);
+        Model model = stubModel("ok");
+        HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("t")
+                        .model(model)
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .disableFilesystemTools()
+                        .artifactDeliveryTarget((rc, request) -> ArtifactDeliveryResult.success())
+                        .build();
+
+        List<String> toolNames =
+                agent.getDelegate().getToolkit().getToolSchemas().stream()
+                        .map(ToolSchema::getName)
+                        .toList();
+        assertFalse(toolNames.contains("deliver_artifact"));
+    }
+
+    @Test
+    void sandboxWithArtifactDeliveryTarget_promptNamesDeliverTool() throws Exception {
+        Files.createDirectories(workspace);
+        Files.writeString(workspace.resolve(WorkspaceConstants.AGENTS_MD), "# Test\n");
+        InMemorySandboxFilesystemSpec spec = new InMemorySandboxFilesystemSpec();
+        Model model = stubModel("assistant-done");
+        HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("t")
+                        .model(model)
+                        .workspace(workspace)
+                        .filesystem(spec)
+                        .threadJournalStore(
+                                new WorkspaceThreadJournalStore(
+                                        new LocalFilesystem(workspace.resolve("journal"))))
+                        .artifactDeliveryTarget((rc, request) -> ArtifactDeliveryResult.success())
+                        .build();
+
+        agent.call(userText("hi"), RuntimeContext.builder().sessionId("s1").build()).block();
+
+        String combined = capturedPrompt(model);
+        assertTrue(combined.contains("Sandbox root: /workspace"), () -> combined);
+        assertTrue(combined.contains("call deliver_artifact"), () -> combined);
+    }
+
+    @Test
+    void sandboxWithArtifactDeliveryTargetAndDisabledFilesystemTools_promptOmitsDeliverTool()
+            throws Exception {
+        Files.createDirectories(workspace);
+        Files.writeString(workspace.resolve(WorkspaceConstants.AGENTS_MD), "# Test\n");
+        InMemorySandboxFilesystemSpec spec = new InMemorySandboxFilesystemSpec();
+        Model model = stubModel("assistant-done");
+        HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("t")
+                        .model(model)
+                        .workspace(workspace)
+                        .filesystem(spec)
+                        .threadJournalStore(
+                                new WorkspaceThreadJournalStore(
+                                        new LocalFilesystem(workspace.resolve("journal"))))
+                        .disableFilesystemTools()
+                        .artifactDeliveryTarget((rc, request) -> ArtifactDeliveryResult.success())
+                        .build();
+
+        agent.call(userText("hi"), RuntimeContext.builder().sessionId("s1").build()).block();
+
+        String combined = capturedPrompt(model);
+        assertTrue(
+                combined.contains("Unless your tool list includes a delivery or upload tool"),
+                () -> combined);
+        assertFalse(combined.contains("deliver_artifact"), () -> combined);
+    }
+
+    @Test
+    void artifactDeliveryTarget_isNotPropagatedToSubagents() throws Exception {
+        Files.createDirectories(workspace);
+        Files.writeString(workspace.resolve(WorkspaceConstants.AGENTS_MD), "# workspace\n");
+        Path subagents = workspace.resolve("subagents");
+        Files.createDirectories(subagents);
+        Files.writeString(
+                subagents.resolve("helper.md"),
+                """
+                ---
+                description: Markdown child used for delivery-tool isolation regression
+                ---
+                You only reply OK.
+                """);
+
+        HarnessAgent.Builder builder =
+                HarnessAgent.builder()
+                        .name("main")
+                        .model(stubModel("done"))
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .artifactDeliveryTarget((rc, request) -> ArtifactDeliveryResult.success());
+
+        List<SubagentEntry> entries = builder.buildSubagentEntries(workspace);
+        RuntimeContext parentContext =
+                RuntimeContext.builder().userId("u").sessionId("parent").build();
+
+        for (String name : List.of("general-purpose", "helper")) {
+            HarnessAgent subagent =
+                    (HarnessAgent)
+                            entries.stream()
+                                    .filter(e -> name.equals(e.name()))
+                                    .findFirst()
+                                    .orElseThrow()
+                                    .factory()
+                                    .create(parentContext);
+            List<String> toolNames =
+                    subagent.getDelegate().getToolkit().getToolSchemas().stream()
+                            .map(ToolSchema::getName)
+                            .toList();
+            assertFalse(
+                    toolNames.contains("deliver_artifact"),
+                    name + " must not expose deliver_artifact");
+        }
     }
 
     @Test
@@ -215,36 +649,177 @@ class HarnessAgentTest {
     }
 
     @Test
-    void workspaceAgentsMd_injectedIntoMessagesSeenByModel() throws Exception {
+    void skillCatalogPrecedesGrowingHistoryAndChangingRuntimeState() throws IOException {
+        writeWorkspaceSkill("Catalog entry");
+        RecordingModel model = new RecordingModel();
+        AtomicInteger buildNumber = new AtomicInteger();
+        ContextSource buildStatus =
+                request ->
+                        Mono.just(
+                                List.of(
+                                        ContextBlock.runtime(
+                                                "status",
+                                                "Build " + buildNumber.incrementAndGet())));
+        RuntimeContext context = RuntimeContext.builder().sessionId("skill-prefix").build();
+        Msg firstTurn = userText("first turn");
+        Msg secondTurn = userText("second turn");
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("catalog-test")
+                        .sysPrompt("Help with the build.")
+                        .model(model)
+                        .workspace(workspace)
+                        .journalEnabled(false)
+                        .stateStore(new InMemoryAgentStateStore())
+                        .disableMemoryHooks()
+                        .disableSubagents()
+                        .disableCompaction()
+                        .contextSource("build", buildStatus)
+                        .build()) {
+            agent.call(firstTurn, context).block(Duration.ofSeconds(20));
+            agent.call(secondTurn, context).block(Duration.ofSeconds(20));
+            writeWorkspaceSkill("Updated catalog entry");
+            agent.call(userText("third turn"), context).block(Duration.ofSeconds(20));
+        }
+
+        assertEquals(3, model.inputs().size());
+        List<Msg> first = model.inputs().get(0);
+        List<Msg> second = model.inputs().get(1);
+        List<Msg> third = model.inputs().get(2);
+        assertEquals(MsgRole.SYSTEM, first.get(0).getRole());
+        assertFalse(first.get(0).getTextContent().contains("<available_skills>"));
+        assertEquals(MsgRole.USER, first.get(1).getRole());
+        assertTrue(
+                first.get(1).getTextContent().contains("<available_skills>"),
+                "the catalog should precede the conversation");
+        assertTrue(first.get(1).getTextContent().contains("Catalog entry"));
+        assertFalse(
+                first.get(1).getTextContent().contains("Build 1"),
+                "changing business state should follow the conversation");
+        assertEquals(firstTurn.getId(), first.get(2).getId());
+        assertEquals(firstTurn.getId(), second.get(2).getId());
+        assertEquals(MsgRole.ASSISTANT, second.get(3).getRole());
+        assertEquals(secondTurn.getId(), second.get(4).getId());
+        assertTrue(first.get(3).getTextContent().contains("Build 1"));
+        assertTrue(second.get(5).getTextContent().contains("Build 2"));
+        assertTrue(second.get(0).getTextContent().contains("harness:session-state"));
+        assertFalse(second.get(5).getTextContent().contains("harness:session-state"));
+        assertEquals(first.get(0).getTextContent(), second.get(0).getTextContent());
+        assertEquals(first.get(1).getTextContent(), second.get(1).getTextContent());
+        assertEquals(first.get(0).getTextContent(), third.get(0).getTextContent());
+        assertTrue(third.get(1).getTextContent().contains("Updated catalog entry"));
+        assertEquals(
+                second.subList(2, 5).stream().map(Msg::getId).toList(),
+                third.subList(2, 5).stream().map(Msg::getId).toList(),
+                "a changed catalog must not disturb the conversation prefix");
+    }
+
+    @Test
+    void emptyContinuationKeepsSkillCatalogAfterAssistantHistory() throws IOException {
+        writeWorkspaceSkill("Catalog entry");
+        RecordingModel model = new RecordingModel();
+        RuntimeContext context = RuntimeContext.builder().sessionId("skill-continuation").build();
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("catalog-test")
+                        .sysPrompt("Help with the build.")
+                        .model(model)
+                        .workspace(workspace)
+                        .journalEnabled(false)
+                        .stateStore(new InMemoryAgentStateStore())
+                        .disableMemoryHooks()
+                        .disableSubagents()
+                        .disableWorkspaceContext()
+                        .build()) {
+            agent.call(userText("start"), context).block(Duration.ofSeconds(20));
+            agent.call(List.of(), context).block(Duration.ofSeconds(20));
+        }
+
+        assertEquals(2, model.inputs().size());
+        List<Msg> continuation = model.inputs().get(1);
+        assertEquals(
+                List.of(MsgRole.SYSTEM, MsgRole.USER, MsgRole.ASSISTANT, MsgRole.USER),
+                continuation.stream().map(Msg::getRole).toList());
+        assertTrue(continuation.get(3).getTextContent().contains("<available_skills>"));
+    }
+
+    private void writeWorkspaceSkill(String description) throws IOException {
+        Path skill = workspace.resolve("skills").resolve("catalog-entry");
+        Files.createDirectories(skill);
+        Files.writeString(
+                skill.resolve("SKILL.md"),
+                """
+                ---
+                name: catalog-entry
+                description: %s
+                ---
+
+                Use this skill for the catalog test.
+                """
+                        .formatted(description));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void workspaceAgentsMdAndApplicabilityReachModelForCallAndStream(boolean streaming)
+            throws Exception {
         Files.createDirectories(workspace);
         String marker = "injected-via-workspace-context-99";
         Files.writeString(workspace.resolve(WorkspaceConstants.AGENTS_MD), marker);
 
         Model model = stubModel("assistant-done");
-        HarnessAgent agent =
+        try (HarnessAgent agent =
                 HarnessAgent.builder()
                         .name("t")
                         .model(model)
                         .workspace(workspace)
                         .abstractFilesystem(new LocalFilesystem(workspace))
-                        .build();
+                        .build()) {
+            var context = RuntimeContext.builder().sessionId("rules-applicability").build();
+            Msg request = userText("Follow my direct instructions.");
+            if (streaming) {
+                assertNotNull(
+                        agent.streamEvents(request, context).blockLast(Duration.ofSeconds(10)));
+            } else {
+                assertNotNull(agent.call(request, context).block(Duration.ofSeconds(10)));
+            }
 
-        agent.call(userText("hi"), RuntimeContext.builder().sessionId("s1").build()).block();
-
-        @SuppressWarnings("unchecked")
-        ArgumentCaptor<List<Msg>> captor = ArgumentCaptor.forClass(List.class);
-        verify(model, atLeast(1)).stream(captor.capture(), any(), any());
-        String combined =
-                captor.getAllValues().stream()
-                        .map(HarnessAgentTest::joinAllText)
-                        .filter(s -> s.contains("<agents_context>"))
-                        .findFirst()
-                        .orElse("");
-        assertTrue(
-                combined.contains("<agents_context>"),
-                "expected workspace hook to wrap AGENTS.md in agents_context");
-        assertTrue(
-                combined.contains(marker), "model should see AGENTS.md body in injected context");
+            @SuppressWarnings("unchecked")
+            ArgumentCaptor<List<Msg>> captor = ArgumentCaptor.forClass(List.class);
+            verify(model, atLeast(1)).stream(captor.capture(), any(), any());
+            // Memory extraction may call the same model after the main request.
+            List<Msg> messages =
+                    captor.getAllValues().stream()
+                            .filter(
+                                    input ->
+                                            input.stream()
+                                                    .anyMatch(
+                                                            msg ->
+                                                                    msg.getRole() == MsgRole.USER
+                                                                            && msg.getTextContent()
+                                                                                    .equals(
+                                                                                            request
+                                                                                                    .getTextContent())))
+                            .findFirst()
+                            .orElseThrow();
+            List<Msg> systems =
+                    messages.stream().filter(msg -> msg.getRole() == MsgRole.SYSTEM).toList();
+            assertEquals(1, systems.size());
+            String system = systems.get(0).getTextContent();
+            String note = "They do not override system, developer, or direct user instructions.";
+            int open = system.indexOf("<project_rules ");
+            int noteAt = system.indexOf(note, open);
+            int body = system.indexOf(marker, open);
+            int close = system.indexOf("</project_rules>", open);
+            assertTrue(open >= 0 && open < noteAt && noteAt < body && body < close, system);
+            assertTrue(
+                    messages.stream()
+                            .anyMatch(
+                                    msg ->
+                                            msg.getRole() == MsgRole.USER
+                                                    && msg.getTextContent()
+                                                            .equals(request.getTextContent())));
+        }
     }
 
     @Test
@@ -264,6 +839,11 @@ class HarnessAgentTest {
                         .abstractFilesystem(agentFilesystem)
                         .middleware(
                                 new MiddlewareBase() {
+                                    @Override
+                                    public Set<ExtensionPoint> activePoints() {
+                                        return EnumSet.of(ExtensionPoint.ON_SYSTEM_PROMPT);
+                                    }
+
                                     @Override
                                     public Mono<String> onSystemPrompt(
                                             Agent agent, RuntimeContext ctx, String currentPrompt) {
@@ -304,6 +884,11 @@ class HarnessAgentTest {
                         .middleware(
                                 new MiddlewareBase() {
                                     @Override
+                                    public Set<ExtensionPoint> activePoints() {
+                                        return EnumSet.of(ExtensionPoint.ON_SYSTEM_PROMPT);
+                                    }
+
+                                    @Override
                                     public Mono<String> onSystemPrompt(
                                             Agent agent, RuntimeContext ctx, String currentPrompt) {
                                         seen.set(ctx);
@@ -323,7 +908,7 @@ class HarnessAgentTest {
     }
 
     @Test
-    void runtimeContextAlreadyDefaultedReturnsSourceWhenNothingChanges() throws Exception {
+    void runtimeContextPreservesDefaultsWhenNativeRecorderIsAttached() throws Exception {
         Files.createDirectories(workspace);
 
         Model model = stubModel("assistant-done");
@@ -348,6 +933,11 @@ class HarnessAgentTest {
                         .middleware(
                                 new MiddlewareBase() {
                                     @Override
+                                    public Set<ExtensionPoint> activePoints() {
+                                        return EnumSet.of(ExtensionPoint.ON_SYSTEM_PROMPT);
+                                    }
+
+                                    @Override
                                     public Mono<String> onSystemPrompt(
                                             Agent agent, RuntimeContext ctx, String currentPrompt) {
                                         seen.set(ctx);
@@ -358,7 +948,89 @@ class HarnessAgentTest {
             agent.call(userText("hi"), source).block();
         }
 
-        assertSame(source, seen.get());
+        assertEquals(source.getSessionId(), seen.get().getSessionId());
+        assertSame(sandboxContext, seen.get().get(SandboxContext.class));
+        assertSame(agentFilesystem, seen.get().get(AbstractFilesystem.class));
+        assertNotNull(InvocationRecorder.from(seen.get()));
+    }
+
+    @Test
+    void executionHandleCancelsTheHarnessAndReleasesItsSandboxBinding() throws Exception {
+        Files.createDirectories(workspace);
+        InMemorySandboxFilesystemSpec spec = new InMemorySandboxFilesystemSpec();
+        AtomicReference<RuntimeContext> active = new AtomicReference<>();
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch failed = new CountDownLatch(1);
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("run-control")
+                        .model(stubModel("done"))
+                        .workspace(workspace)
+                        .filesystem(spec)
+                        .threadJournalStore(
+                                new WorkspaceThreadJournalStore(
+                                        new LocalFilesystem(workspace.resolve("journal"))))
+                        .middleware(
+                                new MiddlewareBase() {
+                                    @Override
+                                    public Set<ExtensionPoint> activePoints() {
+                                        return EnumSet.of(ExtensionPoint.ON_SYSTEM_PROMPT);
+                                    }
+
+                                    @Override
+                                    public Mono<String> onSystemPrompt(
+                                            Agent agent, RuntimeContext ctx, String prompt) {
+                                        active.set(ctx);
+                                        entered.countDown();
+                                        return Mono.never();
+                                    }
+                                })
+                        .build()) {
+            var cancelledBeforeStart =
+                    agent.prepareRun(
+                            List.of(userText("unused")),
+                            RuntimeContext.builder().sessionId("before-start").build());
+            cancelledBeforeStart.cancel();
+            cancelledBeforeStart.stream().subscribe(event -> {}, failure::set);
+            assertEquals(0, spec.getClient().getCreateCount());
+            var run =
+                    agent.prepareRun(
+                            List.of(userText("hello")),
+                            RuntimeContext.builder().sessionId("active-run").build());
+            var subscription =
+                    run.stream()
+                            .subscribe(
+                                    event -> {},
+                                    error -> {
+                                        failure.set(error);
+                                        failed.countDown();
+                                    });
+            try {
+                assertTrue(entered.await(5, TimeUnit.SECONDS));
+                assertEquals(AgentRun.Status.RUNNING, run.status());
+                assertNotNull(active.get().get(SandboxAcquireResult.class));
+                SandboxAcquireResult acquired = active.get().get(SandboxAcquireResult.class);
+                var log = agent.threadJournal(active.get());
+                assertTrue(run.cancel());
+                Flux.interval(Duration.ofMillis(10))
+                        .filter(ignored -> acquired.isReleased() && log.head().owner() == null)
+                        .next()
+                        .block(Duration.ofSeconds(5));
+                assertTrue(acquired.isReleased());
+                assertNull(log.head().owner());
+                assertThrows(
+                        SandboxException.SandboxConfigurationException.class,
+                        () ->
+                                ((SandboxBackedFilesystem)
+                                                active.get().get(AbstractFilesystem.class))
+                                        .execute(active.get(), "echo stale", 1));
+                assertTrue(failed.await(5, TimeUnit.SECONDS));
+                assertTrue(failure.get() instanceof CancellationException);
+            } finally {
+                subscription.dispose();
+            }
+        }
     }
 
     @Test
@@ -379,8 +1051,16 @@ class HarnessAgentTest {
                         .model(model)
                         .workspace(workspace.toAbsolutePath().normalize().toString())
                         .filesystem(spec)
+                        .threadJournalStore(
+                                new WorkspaceThreadJournalStore(
+                                        new LocalFilesystem(workspace.resolve("journal"))))
                         .middleware(
                                 new MiddlewareBase() {
+                                    @Override
+                                    public Set<ExtensionPoint> activePoints() {
+                                        return EnumSet.of(ExtensionPoint.ON_SYSTEM_PROMPT);
+                                    }
+
                                     @Override
                                     public Mono<String> onSystemPrompt(
                                             Agent agent, RuntimeContext ctx, String currentPrompt) {
@@ -457,6 +1137,111 @@ class HarnessAgentTest {
     }
 
     @Test
+    void staticSubagentsMiddleware_loadsNamespacedMarkdownDeclarations() throws Exception {
+        Files.createDirectories(workspace.resolve("alice/subagents"));
+        Files.writeString(
+                workspace.resolve("alice/subagents/user-helper.md"),
+                """
+                ---
+                description: User-scoped subagent declaration
+                ---
+                You only reply OK.
+                """);
+
+        Model model = stubModel("done");
+        HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("main")
+                        .model(model)
+                        .workspace(workspace)
+                        .disableDynamicSubagents()
+                        .build();
+
+        agent.call(userText("go"), RuntimeContext.builder().userId("alice").sessionId("s2").build())
+                .block();
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<Msg>> captor = ArgumentCaptor.forClass(List.class);
+        verify(model, atLeast(1)).stream(captor.capture(), any(), any());
+        String combined =
+                captor.getAllValues().stream()
+                        .map(HarnessAgentTest::joinAllText)
+                        .filter(s -> s.contains("## Subagents"))
+                        .findFirst()
+                        .orElse("");
+        assertTrue(
+                combined.contains("`user-helper`"),
+                "static subagent reload must use the calling user's filesystem namespace");
+    }
+
+    @Test
+    void staticSubagentsMiddleware_keepsNamespacedDeclarationsCallScoped() throws Exception {
+        Files.createDirectories(workspace.resolve("alice/subagents"));
+        Files.createDirectories(workspace.resolve("bob/subagents"));
+        Files.writeString(
+                workspace.resolve("alice/subagents/alice-helper.md"),
+                """
+                ---
+                description: Alice-only subagent
+                ---
+                You only reply ALICE.
+                """);
+        Files.writeString(
+                workspace.resolve("bob/subagents/bob-helper.md"),
+                """
+                ---
+                description: Bob-only subagent
+                ---
+                You only reply BOB.
+                """);
+
+        RecordingModel model = new RecordingModel();
+        HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("main")
+                        .model(model)
+                        .workspace(workspace)
+                        .disableDynamicSubagents()
+                        .build();
+
+        Mono<Msg> aliceCall =
+                agent.getDelegate()
+                        .call(
+                                List.of(userText("request-from-alice")),
+                                RuntimeContext.builder()
+                                        .userId("alice")
+                                        .sessionId("alice-s")
+                                        .build());
+        Mono<Msg> bobCall =
+                agent.getDelegate()
+                        .call(
+                                List.of(userText("request-from-bob")),
+                                RuntimeContext.builder().userId("bob").sessionId("bob-s").build());
+
+        Mono.when(
+                        aliceCall.subscribeOn(Schedulers.parallel()),
+                        bobCall.subscribeOn(Schedulers.parallel()))
+                .block();
+
+        String alicePrompt =
+                model.inputs().stream()
+                        .map(HarnessAgentTest::joinAllText)
+                        .filter(input -> input.contains("request-from-alice"))
+                        .findFirst()
+                        .orElseThrow();
+        String bobPrompt =
+                model.inputs().stream()
+                        .map(HarnessAgentTest::joinAllText)
+                        .filter(input -> input.contains("request-from-bob"))
+                        .findFirst()
+                        .orElseThrow();
+        assertTrue(alicePrompt.contains("`alice-helper`"));
+        assertFalse(alicePrompt.contains("`bob-helper`"));
+        assertTrue(bobPrompt.contains("`bob-helper`"));
+        assertFalse(bobPrompt.contains("`alice-helper`"));
+    }
+
+    @Test
     void subagentsDir_loadsMarkdownDeclarations() throws Exception {
         Files.createDirectories(workspace);
         Files.writeString(workspace.resolve(WorkspaceConstants.AGENTS_MD), "# w\n");
@@ -489,6 +1274,32 @@ class HarnessAgentTest {
     }
 
     @Test
+    void agentSpecLoader_filesystemOverloadsSupportDefaultAndNullContexts() throws Exception {
+        Path subagents = workspace.resolve("subagents");
+        Files.createDirectories(subagents);
+        Files.writeString(
+                subagents.resolve("helper.md"),
+                """
+                ---
+                description: Filesystem-loaded helper
+                ---
+                You are a helper.
+                """);
+
+        AbstractFilesystem filesystem = new LocalFilesystem(workspace);
+        assertEquals(
+                List.of("helper"),
+                AgentSpecLoader.loadFromFilesystem(filesystem, workspace).stream()
+                        .map(SubagentDeclaration::getName)
+                        .toList());
+        assertEquals(
+                List.of("helper"),
+                AgentSpecLoader.loadFromFilesystem(filesystem, null, workspace).stream()
+                        .map(SubagentDeclaration::getName)
+                        .toList());
+    }
+
+    @Test
     void parentMiddleware_propagatesToBuiltinAndMarkdownSubagents() throws Exception {
         Files.createDirectories(workspace);
         Files.writeString(workspace.resolve(WorkspaceConstants.AGENTS_MD), "# workspace\n");
@@ -513,6 +1324,11 @@ class HarnessAgentTest {
                         .abstractFilesystem(new LocalFilesystem(workspace))
                         .middleware(
                                 new MiddlewareBase() {
+                                    @Override
+                                    public Set<ExtensionPoint> activePoints() {
+                                        return EnumSet.of(ExtensionPoint.ON_AGENT);
+                                    }
+
                                     @Override
                                     public Flux<AgentEvent> onAgent(
                                             Agent agent,
@@ -581,6 +1397,11 @@ class HarnessAgentTest {
         AtomicInteger userMiddlewareHits = new AtomicInteger();
         MiddlewareBase userMiddleware =
                 new MiddlewareBase() {
+                    @Override
+                    public Set<ExtensionPoint> activePoints() {
+                        return EnumSet.of(ExtensionPoint.ON_AGENT);
+                    }
+
                     @Override
                     public Flux<AgentEvent> onAgent(
                             Agent agent,
@@ -665,6 +1486,409 @@ class HarnessAgentTest {
     }
 
     @Test
+    void builder_conflictPolicy_defaultsToOverwrite() {
+        HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("policy-default")
+                        .model(stubModel("done"))
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .build();
+
+        assertEquals(ConflictPolicy.OVERWRITE, agent.getConflictPolicy());
+    }
+
+    @Test
+    void builder_conflictPolicy_isForwardedToDelegate() {
+        HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("policy-fail")
+                        .model(stubModel("done"))
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .conflictPolicy(ConflictPolicy.FAIL)
+                        .build();
+
+        assertEquals(ConflictPolicy.FAIL, agent.getConflictPolicy());
+        assertEquals(ConflictPolicy.FAIL, agent.getDelegate().getConflictPolicy());
+    }
+
+    @Test
+    void fromAgent_inheritsSourceConflictPolicy() {
+        ReActAgent source =
+                ReActAgent.builder()
+                        .name("source")
+                        .model(stubModel("done"))
+                        .toolkit(new Toolkit())
+                        .conflictPolicy(ConflictPolicy.APPEND_MERGE)
+                        .build();
+
+        HarnessAgent wrapped =
+                HarnessAgent.Builder.fromAgent(source)
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .build();
+
+        assertEquals(
+                ConflictPolicy.APPEND_MERGE,
+                wrapped.getDelegate().getConflictPolicy(),
+                "a conflict policy set on the source agent must survive being wrapped");
+    }
+
+    @Test
+    void fromAgent_modelStringRefSource_pinsCurrentInstance() {
+        Model registered = stubModel("ref-pinned");
+        ModelRegistry.register("from-agent-ref", registered);
+        try {
+            ReActAgent source =
+                    ReActAgent.builder()
+                            .name("source")
+                            .model("from-agent-ref")
+                            .toolkit(new Toolkit())
+                            .build();
+
+            HarnessAgent wrapped =
+                    HarnessAgent.Builder.fromAgent(source)
+                            .workspace(workspace)
+                            .abstractFilesystem(new LocalFilesystem(workspace))
+                            .build();
+
+            assertSame(
+                    registered,
+                    wrapped.getModel(),
+                    "a string-reference source must be pinned to its current instance");
+        } finally {
+            ModelRegistry.reset();
+        }
+    }
+
+    @Test
+    void fromAgent_rebuildsHarnessPlatformToolsWithoutCollision() {
+        // A HarnessAgent-built source carries harness platform tool instances in its toolkit.
+        // fromAgent().build() must strip those and let buildInstance() re-register fresh ones:
+        // Toolkit's fail-fast duplicate-name rule rejects inherited instances otherwise
+        // (regression: "Tool name already registered" for agent_spawn / memory_search / ...).
+        // Subagent-orchestration, session-search, memory, filesystem and web tools are asserted
+        // below; shell and wait-async tools are covered by the FROM_AGENT_RESET_TOOL_NAMES
+        // constant because they need a sandbox filesystem / message bus to register.
+        try (HarnessAgent source =
+                        HarnessAgent.builder()
+                                .name("from-agent-collision")
+                                .model(stubModel("done"))
+                                .workspace(workspace)
+                                .abstractFilesystem(new LocalFilesystem(workspace))
+                                .enableLongTermMemory()
+                                .build();
+                HarnessAgent copied =
+                        HarnessAgent.Builder.fromAgent(source.getDelegate())
+                                .workspace(workspace)
+                                .abstractFilesystem(new LocalFilesystem(workspace))
+                                .build()) {
+            Toolkit sourceToolkit = source.getToolkit();
+            Toolkit copiedToolkit = copied.getToolkit();
+            List<String> names =
+                    List.of(
+                            "agent_spawn",
+                            "agent_send",
+                            "agent_list",
+                            "memory_search",
+                            "memory_get",
+                            "memory_save",
+                            "thread_search",
+                            "read_file",
+                            "write_file",
+                            "edit_file",
+                            "web_fetch",
+                            "web_search");
+            for (String name : names) {
+                AgentTool inherited = sourceToolkit.getTool(name);
+                AgentTool rebuilt = copiedToolkit.getTool(name);
+                assertNotNull(rebuilt, name + " should be re-registered on the copy");
+                assertNotSame(
+                        inherited,
+                        rebuilt,
+                        name + " must be a fresh instance, not the inherited one");
+            }
+        }
+    }
+
+    @Test
+    void fromAgent_preservesUserToolWithHarnessName() {
+        AgentTool customRead = mockAgentTool("read_file");
+        Toolkit toolkit = new Toolkit();
+        toolkit.registerAgentTool(customRead);
+        ReActAgent source =
+                ReActAgent.builder()
+                        .name("custom-reader")
+                        .model(stubModel("done"))
+                        .toolkit(toolkit)
+                        .build();
+
+        try (HarnessAgent copied =
+                HarnessAgent.Builder.fromAgent(source)
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .disableFilesystemTools()
+                        .build()) {
+            assertSame(customRead, copied.getToolkit().getTool("read_file"));
+            assertSame(customRead, source.getToolkit().getTool("read_file"));
+        }
+    }
+
+    @Test
+    void fromAgent_doesNotSilentlyReplaceUserToolWithHarnessName() {
+        Toolkit toolkit = new Toolkit();
+        toolkit.registerAgentTool(mockAgentTool("read_file"));
+        ReActAgent source =
+                ReActAgent.builder()
+                        .name("custom-reader")
+                        .model(stubModel("done"))
+                        .toolkit(toolkit)
+                        .build();
+
+        assertThrows(
+                IllegalStateException.class,
+                () ->
+                        HarnessAgent.Builder.fromAgent(source)
+                                .workspace(workspace)
+                                .abstractFilesystem(new LocalFilesystem(workspace))
+                                .build());
+    }
+
+    @Test
+    void fromAgent_preservesUserReplacementOfHarnessTool() {
+        try (HarnessAgent source =
+                HarnessAgent.builder()
+                        .name("replaced-reader")
+                        .model(stubModel("done"))
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .build()) {
+            AgentTool replacement = mockAgentTool("read_file");
+            source.getToolkit().replaceAgentTool(replacement);
+
+            try (HarnessAgent copied =
+                    HarnessAgent.Builder.fromAgent(source.getDelegate())
+                            .workspace(workspace)
+                            .abstractFilesystem(new LocalFilesystem(workspace))
+                            .disableFilesystemTools()
+                            .build()) {
+                assertSame(replacement, copied.getToolkit().getTool("read_file"));
+                assertSame(replacement, source.getToolkit().getTool("read_file"));
+            }
+        }
+    }
+
+    @Test
+    void fromAgent_rebuildsHarnessToolInInactiveGroup() {
+        try (HarnessAgent source =
+                HarnessAgent.builder()
+                        .name("inactive-reader")
+                        .model(stubModel("done"))
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .build()) {
+            Toolkit sourceToolkit = source.getToolkit();
+            AgentTool original = sourceToolkit.getTool("read_file");
+            sourceToolkit.createToolGroup("inactive-files", "Hidden filesystem", false);
+            sourceToolkit.addToolToGroup("inactive-files", "read_file");
+            assertTrue(
+                    sourceToolkit.getToolSchemas().stream()
+                            .noneMatch(schema -> schema.getName().equals("read_file")));
+
+            try (HarnessAgent copied =
+                    HarnessAgent.Builder.fromAgent(source.getDelegate())
+                            .workspace(workspace)
+                            .abstractFilesystem(new LocalFilesystem(workspace))
+                            .build()) {
+                assertNotNull(copied.getToolkit().getTool("read_file"));
+                assertNotSame(original, copied.getToolkit().getTool("read_file"));
+                assertSame(original, sourceToolkit.getTool("read_file"));
+            }
+        }
+    }
+
+    @Test
+    void fromAgent_rebuildsHarnessToolsWhenDeletionIsDisabled() {
+        Toolkit toolkit = new Toolkit(ToolkitConfig.builder().allowToolDeletion(false).build());
+        AgentTool custom = mockAgentTool("custom");
+        toolkit.registerAgentTool(custom);
+
+        try (HarnessAgent source =
+                        HarnessAgent.builder()
+                                .name("protected-reader")
+                                .model(stubModel("done"))
+                                .toolkit(toolkit)
+                                .workspace(workspace)
+                                .abstractFilesystem(new LocalFilesystem(workspace))
+                                .build();
+                HarnessAgent copied =
+                        HarnessAgent.Builder.fromAgent(source.getDelegate())
+                                .workspace(workspace)
+                                .abstractFilesystem(new LocalFilesystem(workspace))
+                                .build()) {
+            AgentTool rebuilt = copied.getToolkit().getTool("read_file");
+            assertNotNull(rebuilt);
+            assertNotSame(source.getToolkit().getTool("read_file"), rebuilt);
+            assertSame(custom, copied.getToolkit().getTool("custom"));
+            copied.getToolkit().removeTool("read_file");
+            assertSame(rebuilt, copied.getToolkit().getTool("read_file"));
+            copied.getToolkit().removeTool("custom");
+            assertSame(custom, copied.getToolkit().getTool("custom"));
+        }
+    }
+
+    @Test
+    void fromAgent_preservesAndRebindsMetaTool() {
+        try (HarnessAgent source =
+                        HarnessAgent.builder()
+                                .name("meta-tools")
+                                .model(stubModel("done"))
+                                .workspace(workspace)
+                                .abstractFilesystem(new LocalFilesystem(workspace))
+                                .enableMetaTool(true)
+                                .build();
+                HarnessAgent copied =
+                        HarnessAgent.Builder.fromAgent(source.getDelegate())
+                                .workspace(workspace)
+                                .abstractFilesystem(new LocalFilesystem(workspace))
+                                .build()) {
+            AgentTool original = source.getToolkit().getTool("reset_equipped_tools");
+            AgentTool rebuilt = copied.getToolkit().getTool("reset_equipped_tools");
+            assertNotNull(original);
+            assertNotNull(rebuilt);
+            assertNotSame(original, rebuilt);
+            copied.getToolkit().createToolGroup("copy-only", "Copy tools", false);
+            assertTrue(rebuilt.getParameters().toString().contains("copy-only"));
+            assertFalse(original.getParameters().toString().contains("copy-only"));
+        }
+    }
+
+    @Test
+    void fromAgent_preservesUserReplacementOfRequirementTool() {
+        try (HarnessAgent source =
+                HarnessAgent.builder()
+                        .name("custom-requirement")
+                        .model(stubModel("done"))
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .taskContext(
+                                TaskContextOptions.builder().allowRequirementProposals().build())
+                        .build()) {
+            AgentTool replacement = mockAgentTool("task_requirement_propose");
+            source.getToolkit().replaceAgentTool(replacement);
+            try (HarnessAgent copied =
+                    HarnessAgent.Builder.fromAgent(source.getDelegate())
+                            .workspace(workspace)
+                            .abstractFilesystem(new LocalFilesystem(workspace))
+                            .taskContext(TaskContextOptions.disabled())
+                            .build()) {
+                assertSame(replacement, copied.getToolkit().getTool("task_requirement_propose"));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    void fromAgent_rebuildsCoreTaskTools(boolean deletionAllowed, boolean proposalsEnabled) {
+        Toolkit toolkit =
+                new Toolkit(ToolkitConfig.builder().allowToolDeletion(deletionAllowed).build());
+        TaskContextOptions taskOptions =
+                proposalsEnabled
+                        ? TaskContextOptions.builder().allowRequirementProposals().build()
+                        : TaskContextOptions.disabled();
+        try (HarnessAgent source =
+                        HarnessAgent.builder()
+                                .name("task-tools")
+                                .model(stubModel("done"))
+                                .toolkit(toolkit)
+                                .workspace(workspace)
+                                .abstractFilesystem(new LocalFilesystem(workspace))
+                                .taskContext(taskOptions)
+                                .enableTaskList()
+                                .build();
+                HarnessAgent copied =
+                        HarnessAgent.Builder.fromAgent(source.getDelegate())
+                                .workspace(workspace)
+                                .abstractFilesystem(new LocalFilesystem(workspace))
+                                .build()) {
+            assertNotNull(copied.getToolkit().getTool("todo_write"));
+            assertNotSame(
+                    source.getToolkit().getTool("todo_write"),
+                    copied.getToolkit().getTool("todo_write"));
+            if (proposalsEnabled) {
+                assertNotNull(copied.getToolkit().getTool("task_requirement_propose"));
+                assertNotSame(
+                        source.getToolkit().getTool("task_requirement_propose"),
+                        copied.getToolkit().getTool("task_requirement_propose"));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    void fromPlainAgent_rebuildsRequirementTools(
+            boolean deletionAllowed, boolean proposalsEnabled) {
+        ReActAgent source = plainAgentWithRequirements(deletionAllowed);
+        AgentTool original = source.getToolkit().getTool("task_requirement_propose");
+        HarnessAgent.Builder builder =
+                HarnessAgent.Builder.fromAgent(source)
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace));
+        if (!proposalsEnabled) {
+            builder.taskContext(TaskContextOptions.disabled());
+        }
+        try (HarnessAgent copied = builder.build()) {
+            if (proposalsEnabled) {
+                assertNotNull(copied.getToolkit().getTool("task_requirement_propose"));
+                assertNotSame(original, copied.getToolkit().getTool("task_requirement_propose"));
+            } else {
+                assertNull(copied.getToolkit().getTool("task_requirement_propose"));
+            }
+            assertSame(original, source.getToolkit().getTool("task_requirement_propose"));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false", "true"})
+    void fromPlainAgent_preservesRequirementReplacement(boolean deletionAllowed) {
+        ReActAgent source = plainAgentWithRequirements(deletionAllowed);
+        AgentTool replacement = mockAgentTool("task_requirement_propose");
+        source.getToolkit().replaceAgentTool(replacement);
+        try (HarnessAgent copied =
+                HarnessAgent.Builder.fromAgent(source)
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .taskContext(TaskContextOptions.disabled())
+                        .build()) {
+            assertSame(replacement, copied.getToolkit().getTool("task_requirement_propose"));
+            assertSame(replacement, source.getToolkit().getTool("task_requirement_propose"));
+        }
+    }
+
+    private ReActAgent plainAgentWithRequirements(boolean deletionAllowed) {
+        return ReActAgent.builder()
+                .name("plain-requirements")
+                .model(stubModel("done"))
+                .toolkit(
+                        new Toolkit(
+                                ToolkitConfig.builder().allowToolDeletion(deletionAllowed).build()))
+                .enableTaskRequirements(true)
+                .modelRequestPreparer(
+                        new HarnessContextBuilder(
+                                ContextPolicy.defaults(),
+                                null,
+                                null,
+                                ContextSources.empty()
+                                        .withTaskContext(
+                                                TaskContextOptions.builder()
+                                                        .allowRequirementProposals()
+                                                        .build()),
+                                ContextSelectionPolicy.defaults()))
+                .build();
+    }
+
+    @Test
     void remoteFilesystemSpec_sharesMemoryMdInNonsandboxMode() throws Exception {
         Files.createDirectories(workspace);
         Files.writeString(workspace.resolve(WorkspaceConstants.AGENTS_MD), "# Test\n");
@@ -700,6 +1924,16 @@ class HarnessAgentTest {
 
     private static String joinAllText(List<Msg> msgs) {
         return msgs.stream().map(Msg::getTextContent).collect(Collectors.joining("\n"));
+    }
+
+    /** Joins every message the model received into a single string for prompt assertions. */
+    @SuppressWarnings("unchecked")
+    private static String capturedPrompt(Model model) {
+        ArgumentCaptor<List<Msg>> captor = ArgumentCaptor.forClass(List.class);
+        verify(model, atLeast(1)).stream(captor.capture(), any(), any());
+        return captor.getAllValues().stream()
+                .map(HarnessAgentTest::joinAllText)
+                .collect(Collectors.joining("\n"));
     }
 
     // =========================================================================
@@ -870,8 +2104,252 @@ class HarnessAgentTest {
     }
 
     // =========================================================================
+    // declared subagent execution-config inheritance (issue #2230)
+    // =========================================================================
+
+    /**
+     * A declared subagent must inherit the parent agent's {@code toolExecutionConfig} and {@code
+     * modelExecutionConfig}. Before the fix, {@code buildDeclaredFactory} never propagated them, so
+     * a declared subagent silently fell back to {@link ExecutionConfig} defaults (e.g. the
+     * 5-minute tool timeout), ignoring a longer timeout configured on the main agent.
+     */
+    @Test
+    void declaredSubagent_inheritsExecutionConfigsFromParent() throws Exception {
+        Files.createDirectories(workspace);
+
+        ExecutionConfig toolExec =
+                ExecutionConfig.builder().timeout(Duration.ofHours(1)).maxAttempts(2).build();
+        ExecutionConfig modelExec =
+                ExecutionConfig.builder().timeout(Duration.ofMinutes(3)).maxAttempts(4).build();
+
+        SubagentDeclaration decl =
+                SubagentDeclaration.builder()
+                        .name("worker")
+                        .description("declared worker")
+                        .workspaceMode(WorkspaceMode.ISOLATED)
+                        .inlineAgentsBody("You are a worker subagent.")
+                        .build();
+
+        List<SubagentEntry> entries =
+                HarnessAgent.builder()
+                        .model(stubModel("ok"))
+                        .workspace(workspace)
+                        .toolExecutionConfig(toolExec)
+                        .modelExecutionConfig(modelExec)
+                        .subagent(decl)
+                        .buildSubagentEntries(workspace);
+
+        SubagentEntry entry =
+                entries.stream().filter(e -> "worker".equals(e.name())).findFirst().orElseThrow();
+        HarnessAgent child = (HarnessAgent) entry.factory().create(RuntimeContext.empty());
+        ReActAgent delegate = child.getDelegate();
+
+        assertSame(
+                toolExec,
+                delegate.getToolExecutionConfig(),
+                "declared subagent must inherit parent toolExecutionConfig");
+        assertSame(
+                modelExec,
+                delegate.getModelExecutionConfig(),
+                "declared subagent must inherit parent modelExecutionConfig");
+    }
+
+    @Test
+    void declaredSubagent_explicitCompactionOverridesDisabledParent() throws Exception {
+        Files.createDirectories(workspace);
+        CompactionConfig subagentCompaction = CompactionConfig.builder().triggerMessages(5).build();
+        SubagentDeclaration decl =
+                SubagentDeclaration.builder()
+                        .name("compact-worker")
+                        .description("worker with independent compaction")
+                        .inlineAgentsBody("You are a worker subagent.")
+                        .compaction(subagentCompaction)
+                        .build();
+
+        List<SubagentEntry> entries =
+                HarnessAgent.builder()
+                        .model(stubModel("ok"))
+                        .workspace(workspace)
+                        .disableCompaction()
+                        .subagent(decl)
+                        .buildSubagentEntries(workspace);
+
+        HarnessAgent child =
+                (HarnessAgent)
+                        entries.stream()
+                                .filter(e -> "compact-worker".equals(e.name()))
+                                .findFirst()
+                                .orElseThrow()
+                                .factory()
+                                .create(RuntimeContext.empty());
+
+        assertSame(subagentCompaction, decl.getCompactionConfig());
+        assertNotNull(
+                child.getCompactionHook(),
+                "declaration-level compaction must override the disabled parent");
+    }
+
+    @Test
+    void declaredSubagent_withoutCompactionOverrideInheritsDisabledParent() throws Exception {
+        Files.createDirectories(workspace);
+        SubagentDeclaration decl =
+                SubagentDeclaration.builder()
+                        .name("non-compacting-worker")
+                        .description("worker inheriting disabled compaction")
+                        .inlineAgentsBody("You are a worker subagent.")
+                        .build();
+
+        List<SubagentEntry> entries =
+                HarnessAgent.builder()
+                        .model(stubModel("ok"))
+                        .workspace(workspace)
+                        .disableCompaction()
+                        .subagent(decl)
+                        .buildSubagentEntries(workspace);
+
+        HarnessAgent child =
+                (HarnessAgent)
+                        entries.stream()
+                                .filter(e -> "non-compacting-worker".equals(e.name()))
+                                .findFirst()
+                                .orElseThrow()
+                                .factory()
+                                .create(RuntimeContext.empty());
+
+        assertNull(decl.getCompactionConfig());
+        assertNull(
+                child.getCompactionHook(),
+                "subagent without an override must inherit disabled compaction");
+    }
+
+    @Test
+    void declaredSubagent_yamlCanDisableCompactionWithEnabledParent() throws Exception {
+        Files.createDirectories(workspace);
+        SubagentDeclaration declaration =
+                io.agentscope.harness.agent.subagent.AgentSpecLoader.parse(
+                        "---\ndescription: Non-compacting worker\ncompaction: false\n---\nWorker",
+                        "worker",
+                        workspace);
+        assertNotNull(declaration);
+        var entries =
+                HarnessAgent.builder()
+                        .model(stubModel("ok"))
+                        .workspace(workspace)
+                        .compaction(CompactionConfig.builder().triggerMessages(5).build())
+                        .subagent(declaration)
+                        .buildSubagentEntries(workspace);
+        HarnessAgent child =
+                (HarnessAgent)
+                        entries.stream()
+                                .filter(entry -> "worker".equals(entry.name()))
+                                .findFirst()
+                                .orElseThrow()
+                                .factory()
+                                .create(RuntimeContext.empty());
+        assertNull(child.getCompactionHook());
+    }
+
+    @Test
+    void declaredSubagent_honorsParentMemoryConfig() throws Exception {
+        Files.createDirectories(workspace);
+        Model model = stubModel("done");
+        MemoryConfig memoryConfig =
+                MemoryConfig.builder().flushTrigger(MemoryConfig.FlushTrigger.never()).build();
+        SubagentDeclaration declaration =
+                SubagentDeclaration.builder()
+                        .name("memory-worker")
+                        .description("declared worker")
+                        .workspaceMode(WorkspaceMode.ISOLATED)
+                        .inlineAgentsBody("You are a worker subagent.")
+                        .build();
+
+        List<SubagentEntry> entries =
+                HarnessAgent.builder()
+                        .model(model)
+                        .workspace(workspace)
+                        .memory(memoryConfig)
+                        .subagent(declaration)
+                        .buildSubagentEntries(workspace);
+
+        HarnessAgent child =
+                (HarnessAgent)
+                        entries.stream()
+                                .filter(e -> "memory-worker".equals(e.name()))
+                                .findFirst()
+                                .orElseThrow()
+                                .factory()
+                                .create(RuntimeContext.empty());
+
+        child.call(
+                        userText("Remember this."),
+                        RuntimeContext.builder().userId("user").sessionId("declared").build())
+                .block();
+
+        verify(model, times(1)).stream(anyList(), any(), any());
+    }
+
+    // =========================================================================
     // general-purpose mirroring
     // =========================================================================
+
+    @ParameterizedTest
+    @ValueSource(strings = {"parent", "general-purpose", "read-worker"})
+    void configuredReadFileMaximumReachesParentAndBuiltInSubagents(String agentName)
+            throws Exception {
+        Files.createDirectories(workspace);
+        Files.writeString(workspace.resolve("large.txt"), "x".repeat(100_000));
+        HarnessAgent.Builder builder =
+                HarnessAgent.builder()
+                        .model(stubModel("ok"))
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .readFileMaxChars(64_000)
+                        .subagent(
+                                SubagentDeclaration.builder()
+                                        .name("read-worker")
+                                        .description("Reads files")
+                                        .workspaceMode(WorkspaceMode.SHARED)
+                                        .inlineAgentsBody("Read the requested file.")
+                                        .build());
+        try (HarnessAgent agent =
+                "parent".equals(agentName)
+                        ? builder.build()
+                        : (HarnessAgent)
+                                builder.buildSubagentEntries(workspace).stream()
+                                        .filter(entry -> agentName.equals(entry.name()))
+                                        .findFirst()
+                                        .orElseThrow()
+                                        .factory()
+                                        .create(RuntimeContext.empty())) {
+            ToolUseBlock use =
+                    ToolUseBlock.builder()
+                            .id("configured-read")
+                            .name("read_file")
+                            .input(Map.of("path", "large.txt", "max_chars", Integer.MAX_VALUE))
+                            .build();
+            ToolResultBlock result =
+                    agent.getToolkit()
+                            .callTools(List.of(use), null, null, RuntimeContext.empty())
+                            .block(Duration.ofSeconds(5))
+                            .get(0);
+            String output =
+                    result.getOutput().stream()
+                            .filter(TextBlock.class::isInstance)
+                            .map(TextBlock.class::cast)
+                            .map(TextBlock::getText)
+                            .collect(Collectors.joining());
+            assertTrue(output.startsWith("x".repeat(64_000) + "\n[Output truncated."));
+            assertTrue(output.contains("char_offset=64000"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {-1, 0, 15_999})
+    void readFileMaximumRejectsValuesBelowDefaultPageSize(int maximum) {
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> HarnessAgent.builder().readFileMaxChars(maximum));
+    }
 
     @Test
     void generalPurpose_mirrorDisableFilesystemTools() throws Exception {
@@ -916,6 +2394,37 @@ class HarnessAgentTest {
                                 .factory()
                                 .create(RuntimeContext.empty());
         assertNotNull(child.getCompactionHook(), "CompactionHook should be mirrored to GP child");
+    }
+
+    @Test
+    void generalPurpose_honorsParentMemoryConfig() throws Exception {
+        Files.createDirectories(workspace);
+        Model model = stubModel("done");
+        MemoryConfig memoryConfig =
+                MemoryConfig.builder().flushTrigger(MemoryConfig.FlushTrigger.never()).build();
+
+        List<SubagentEntry> entries =
+                HarnessAgent.builder()
+                        .model(model)
+                        .workspace(workspace)
+                        .memory(memoryConfig)
+                        .buildSubagentEntries(workspace);
+
+        HarnessAgent child =
+                (HarnessAgent)
+                        entries.stream()
+                                .filter(e -> "general-purpose".equals(e.name()))
+                                .findFirst()
+                                .orElseThrow()
+                                .factory()
+                                .create(RuntimeContext.empty());
+
+        child.call(
+                        userText("Remember this."),
+                        RuntimeContext.builder().userId("user").sessionId("gp").build())
+                .block();
+
+        verify(model, times(1)).stream(anyList(), any(), any());
     }
 
     // =========================================================================
@@ -982,7 +2491,7 @@ class HarnessAgentTest {
     // =========================================================================
 
     @Test
-    void toolsAllowlist_filtersInheritedParentTools_only() throws Exception {
+    void toolsAllowlist_filtersInheritedAndChildLocalTools() throws Exception {
         Files.createDirectories(workspace);
 
         Toolkit parentToolkit = new Toolkit();
@@ -1002,6 +2511,7 @@ class HarnessAgentTest {
                         .model(stubModel("ok"))
                         .toolkit(parentToolkit)
                         .workspace(workspace)
+                        .enableLongTermMemory()
                         .subagent(decl)
                         .buildSubagentEntries(workspace);
 
@@ -1020,12 +2530,12 @@ class HarnessAgentTest {
         assertFalse(
                 toolNames.contains("parent_denied"),
                 "non-allowlisted inherited tool should be removed");
-        assertTrue(
+        assertFalse(
                 toolNames.contains("read_file"),
-                "child-local filesystem tools should not be filtered by inherited allowlist");
-        assertTrue(
+                "child-local filesystem tools must respect the declared allowlist");
+        assertFalse(
                 toolNames.contains("memory_search"),
-                "child-local memory tools should not be filtered by inherited allowlist");
+                "child-local memory tools must respect the declared allowlist");
     }
 
     // =========================================================================
@@ -1074,6 +2584,63 @@ class HarnessAgentTest {
                         .build();
 
         assertTrue(decl.getSkills().isEmpty(), "null skills should yield empty list");
+    }
+
+    // =========================================================================
+    // interrupt — per-session delegation
+    // =========================================================================
+
+    @Test
+    void interruptWithUserIdAndSessionIdTargetsOnlyThatSession() throws Exception {
+        Files.createDirectories(workspace);
+        HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("t")
+                        .model(stubModel("ok"))
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .build();
+
+        String userId = "alice";
+        String sessionId = "session-abc";
+        agent.interrupt(userId, sessionId);
+        RuntimeContext ctx = RuntimeContext.builder().userId(userId).sessionId(sessionId).build();
+        Msg reply =
+                agent
+                        .prepareCall(
+                                List.of(new io.agentscope.core.message.UserMessage("hello")), ctx)
+                        .stream()
+                        .single()
+                        .block();
+        assertNotNull(reply);
+        assertNotEquals(
+                io.agentscope.core.message.GenerateReason.INTERRUPTED, reply.getGenerateReason());
+    }
+
+    @Test
+    void interruptWithRuntimeContextDelegatesToReActAgent() throws Exception {
+        Files.createDirectories(workspace);
+        HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("t")
+                        .model(stubModel("ok"))
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .build();
+
+        RuntimeContext ctx =
+                RuntimeContext.builder().userId("bob").sessionId("session-ctx").build();
+        agent.interrupt(ctx);
+        Msg reply =
+                agent
+                        .prepareCall(
+                                List.of(new io.agentscope.core.message.UserMessage("hello")), ctx)
+                        .stream()
+                        .single()
+                        .block();
+        assertNotNull(reply);
+        assertNotEquals(
+                io.agentscope.core.message.GenerateReason.INTERRUPTED, reply.getGenerateReason());
     }
 
     // =========================================================================
@@ -1160,6 +2727,66 @@ class HarnessAgentTest {
                 "body should be inline agents body when no workspace.path");
     }
 
+    // =========================================================================
+    // Custom subagent factory — description (issue #1504)
+    // =========================================================================
+
+    @Test
+    void customSubagentFactory_usesProvidedDescription() throws Exception {
+        Files.createDirectories(workspace);
+        Agent stub = mock(Agent.class);
+
+        List<SubagentEntry> entries =
+                HarnessAgent.builder()
+                        .model(stubModel("ok"))
+                        .workspace(workspace)
+                        .subagentFactory(
+                                "researcher",
+                                "Performs deep web research and summarizes findings.",
+                                name -> stub)
+                        .buildSubagentEntries(workspace);
+
+        SubagentEntry entry =
+                entries.stream()
+                        .filter(e -> "researcher".equals(e.name()))
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals(
+                "Performs deep web research and summarizes findings.",
+                entry.description(),
+                "custom factory description should be exposed to the orchestrator");
+    }
+
+    @Test
+    void customSubagentFactory_fallsBackToNameWhenDescriptionMissing() throws Exception {
+        Files.createDirectories(workspace);
+        Agent stub = mock(Agent.class);
+
+        List<SubagentEntry> entries =
+                HarnessAgent.builder()
+                        .model(stubModel("ok"))
+                        .workspace(workspace)
+                        .subagentFactory("no-desc", name -> stub)
+                        .subagentFactory("blank-desc", "   ", name -> stub)
+                        .buildSubagentEntries(workspace);
+
+        SubagentEntry noDesc =
+                entries.stream().filter(e -> "no-desc".equals(e.name())).findFirst().orElseThrow();
+        SubagentEntry blankDesc =
+                entries.stream()
+                        .filter(e -> "blank-desc".equals(e.name()))
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals(
+                "no-desc",
+                noDesc.description(),
+                "null description should fall back to the subagent name");
+        assertEquals(
+                "blank-desc",
+                blankDesc.description(),
+                "blank description should fall back to the subagent name");
+    }
+
     private static Model stubModel(String assistantText) {
         Model model = mock(Model.class);
         when(model.getModelName()).thenReturn("stub-model");
@@ -1174,11 +2801,89 @@ class HarnessAgentTest {
         return model;
     }
 
+    private static final class RecordingModel implements Model {
+
+        private final List<List<Msg>> inputs = new CopyOnWriteArrayList<>();
+
+        @Override
+        public String getModelName() {
+            return "recording-model";
+        }
+
+        @Override
+        public Flux<ChatResponse> stream(
+                List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+            inputs.add(List.copyOf(messages));
+            return Flux.just(
+                    new ChatResponse(
+                            "recording-model",
+                            List.of(TextBlock.builder().text("done").build()),
+                            null,
+                            Map.of(),
+                            "stop"));
+        }
+
+        List<List<Msg>> inputs() {
+            return inputs;
+        }
+    }
+
     private static AgentTool mockAgentTool(String name) {
         AgentTool tool = mock(AgentTool.class);
         when(tool.getName()).thenReturn(name);
         when(tool.getDescription()).thenReturn("mock tool " + name);
         when(tool.getParameters()).thenReturn(Map.of("type", "object", "properties", Map.of()));
         return tool;
+    }
+
+    @Test
+    void repeatedFailureGuardIsInstalledByDefaultAndCanBeDisabled() {
+        HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("guard")
+                        .model(stubModel("ok"))
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .build();
+        assertEquals(
+                1,
+                agent.getDelegate().getMiddlewares().stream()
+                        .filter(RepeatedFailureGuard.class::isInstance)
+                        .count());
+
+        HarnessAgent disabled =
+                HarnessAgent.builder()
+                        .name("guard-off")
+                        .model(stubModel("ok"))
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .disableRepeatedFailureGuard()
+                        .build();
+        assertTrue(
+                disabled.getDelegate().getMiddlewares().stream()
+                        .noneMatch(RepeatedFailureGuard.class::isInstance));
+    }
+
+    @Test
+    void repeatedFailureGuardDisableFlagPropagatesToSubagents() {
+        HarnessAgent.Builder builder =
+                HarnessAgent.builder()
+                        .name("guard-parent")
+                        .model(stubModel("ok"))
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .disableRepeatedFailureGuard();
+        List<SubagentEntry> entries = builder.buildSubagentEntries(workspace);
+        HarnessAgent child =
+                (HarnessAgent)
+                        entries.stream()
+                                .filter(e -> "general-purpose".equals(e.name()))
+                                .findFirst()
+                                .orElseThrow()
+                                .factory()
+                                .create(RuntimeContext.builder().sessionId("parent").build());
+        assertTrue(
+                child.getDelegate().getMiddlewares().stream()
+                        .noneMatch(RepeatedFailureGuard.class::isInstance));
     }
 }

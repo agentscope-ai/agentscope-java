@@ -16,6 +16,7 @@
 package io.agentscope.harness.agent.sandbox;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.harness.agent.sandbox.snapshot.SandboxSnapshotSpec;
 import java.util.Objects;
 import java.util.Optional;
 import org.slf4j.Logger;
@@ -26,7 +27,9 @@ import org.slf4j.LoggerFactory;
  *
  * <p>Acquire priority: {@link SandboxContext#getExternalSandbox()} &gt; {@link
  * SandboxContext#getExternalSandboxState()} &gt; persisted {@link SandboxState} &gt; {@link
- * SandboxClient#create}.
+ * SandboxClient#create}. When a persisted state exists but the resume fails, the fresh-create
+ * fallback keeps the persisted snapshot id so the workspace restores from the previous archive
+ * instead of silently resetting.
  *
  * <p>When a {@link SandboxExecutionGuard} is configured, the manager acquires an execution
  * {@link SandboxLease} before sandbox resume/create for isolation keys that are present. The
@@ -58,9 +61,50 @@ public class SandboxManager {
             SandboxExecutionGuard executionGuard) {
         this.client = Objects.requireNonNull(client, "client must not be null");
         this.stateStore = Objects.requireNonNull(stateStore, "stateStore must not be null");
-        this.agentId = Objects.requireNonNull(agentId, "agentId must not be null");
+        this.agentId = requireConsistentAgentId(stateStore, agentId);
         this.executionGuard =
                 executionGuard != null ? executionGuard : SandboxExecutionGuard.noop();
+    }
+
+    /**
+     * The execution guard and the persisted slot must be scoped by the <b>same</b> agent id:
+     * {@link SandboxManager} uses it for the guard key (see
+     * {@link SandboxIsolationKey#forExecutionGuard}), while {@link SessionSandboxStateStore}
+     * uses it to compose the slot ({@code sandbox/user/{agentId}/{userId}},
+     * {@code sandbox/agent/{agentId}}). If the two ever diverge, equal slots no longer imply
+     * equal locks and the guard silently stops serialising the right executions — so fail at
+     * build time rather than at first acquire.
+     *
+     * <p>Also rejects a null/blank agentId here: a blank id would make the guard-key derivation
+     * throw on the first call — including on the default {@code noop()} guard path, where a
+     * configuration that previously worked would suddenly fail. Failing in the constructor
+     * instead moves that to build time.
+     *
+     * @param stateStore the store whose agent id must match
+     * @param agentId the agent id supplied for guard-key derivation
+     * @return the validated agent id
+     */
+    private static String requireConsistentAgentId(
+            SessionSandboxStateStore stateStore, String agentId) {
+        if (agentId == null || agentId.isBlank()) {
+            throw new IllegalArgumentException(
+                    "agentId must not be null or blank: guard-key derivation for the USER scope"
+                            + " requires it, and failing at first acquire is harder to diagnose"
+                            + " than failing here");
+        }
+        String storeAgentId = stateStore.getAgentId();
+        // getAgentId() returns a final field the store's constructor requires to be non-null,
+        // so the equality check below holds unconditionally.
+        if (!agentId.equals(storeAgentId)) {
+            throw new IllegalArgumentException(
+                    "agentId '"
+                            + agentId
+                            + "' does not match the state store's agent id '"
+                            + storeAgentId
+                            + "' — guard keys and persisted slots would be scoped by different"
+                            + " agents, and equal slots would no longer imply equal locks");
+        }
+        return agentId;
     }
 
     public SandboxAcquireResult acquire(
@@ -90,11 +134,20 @@ public class SandboxManager {
 
         SandboxLease lease = SandboxLease.noop();
         if (scopeKey.isPresent()) {
-            log.debug("[sandbox] Acquiring execution guard for scope {}", scopeKey.get());
-            lease = executionGuard.tryEnter(scopeKey.get());
+            // The persisted slot key and the guard key differ for USER scope: the slot is
+            // sandbox/user/{agentId}/{userId}, so the guard must discriminate by agent too.
+            // Otherwise a subagent spawned inside its parent's call window would request the
+            // key its parent holds for the whole call and deadlock.
+            SandboxIsolationKey guardKey = scopeKey.get().forExecutionGuard(agentId);
+            log.debug(
+                    "[sandbox] Acquiring execution guard for scope {} (guard key {})",
+                    scopeKey.get(),
+                    guardKey);
+            lease = executionGuard.tryEnter(guardKey);
         }
 
         try {
+            String persistedSnapshotId = null;
             if (scopeKey.isPresent()) {
                 try {
                     Optional<String> stateJson = stateStore.load(scopeKey.get());
@@ -102,7 +155,16 @@ public class SandboxManager {
                         log.debug(
                                 "[sandbox] Priority 3: resuming from persisted state (scope={})",
                                 scopeKey.get());
-                        SandboxState state = client.deserializeState(stateJson.get());
+                        SandboxState state =
+                                client.deserializeState(
+                                        stateJson.get(), sandboxContext.getSnapshotSpec());
+                        // Overwrite stale WorkspaceSpec with current application config
+                        if (sandboxContext.getWorkspaceSpec() != null) {
+                            state.setWorkspaceSpec(sandboxContext.getWorkspaceSpec().copy());
+                        }
+                        if (state.getSnapshot() != null) {
+                            persistedSnapshotId = state.getSnapshot().getId();
+                        }
                         Sandbox sandbox = client.resume(state);
                         return SandboxAcquireResult.selfManaged(sandbox, lease);
                     }
@@ -130,6 +192,8 @@ public class SandboxManager {
                             spec,
                             sandboxContext.getSnapshotSpec(),
                             sandboxContext.getClientOptions());
+            carryOverPersistedSnapshotId(
+                    sandbox, persistedSnapshotId, sandboxContext.getSnapshotSpec());
             return SandboxAcquireResult.selfManaged(sandbox, lease);
 
         } catch (Exception e) {
@@ -137,6 +201,33 @@ public class SandboxManager {
             lease.close();
             throw e;
         }
+    }
+
+    /**
+     * Keeps workspace continuity when a failed resume falls through to a fresh create: points
+     * the new sandbox at the snapshot id persisted for this scope, so {@link Sandbox#start()}
+     * restores the workspace from the previous archive instead of silently resetting it, and
+     * {@link Sandbox#stop()} overwrites that same archive instead of orphaning it. The snapshot
+     * is rebuilt from the current spec, so it carries a bound client regardless of how the
+     * persisted state deserialized.
+     */
+    private static void carryOverPersistedSnapshotId(
+            Sandbox sandbox, String persistedSnapshotId, SandboxSnapshotSpec snapshotSpec) {
+        SandboxState state = sandbox.getState();
+        if (persistedSnapshotId == null
+                || persistedSnapshotId.isBlank()
+                || snapshotSpec == null
+                || state == null
+                || state.getSnapshot() == null
+                || persistedSnapshotId.equals(state.getSnapshot().getId())) {
+            return;
+        }
+        log.info(
+                "[sandbox] Resume fell back to fresh create; carrying over snapshot id {} (fresh"
+                        + " id was {})",
+                persistedSnapshotId,
+                state.getSnapshot().getId());
+        state.setSnapshot(snapshotSpec.build(persistedSnapshotId));
     }
 
     public void release(SandboxAcquireResult result) {

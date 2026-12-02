@@ -92,7 +92,8 @@ public final class ShellPathPolicy {
 
     /**
      * Returns the absolute {@code filesRoot} for the given skill, or {@code null} when shell
-     * is unavailable / the skill has no shell-reachable representation.
+     * is unavailable / the skill has no shell-reachable representation. The path is not shell-escaped;
+     * the caller must quote it for the execution environment's shell.
      *
      * @param skillName the skill's {@code name}
      * @param stage     staging outcome from {@link MarketplaceStager#stage}
@@ -105,7 +106,7 @@ public final class ShellPathPolicy {
             return joinSkills(skillName);
         }
         if (stage instanceof StageResult.Cached cached) {
-            return joinCache(cached.sourceNamespace(), cached.skillName());
+            return joinCache(cached.scopeSegment(), cached.sourceNamespace(), cached.skillName());
         }
         return null;
     }
@@ -119,12 +120,14 @@ public final class ShellPathPolicy {
         };
     }
 
-    private String joinCache(String sourceNs, String skillName) {
+    private String joinCache(String scopeSegment, String sourceNs, String skillName) {
         return switch (mode) {
             case SANDBOX ->
                     sandboxPrefix
                             + "/"
                             + MarketplaceStager.CACHE_DIR
+                            + "/"
+                            + scopeSegment
                             + "/"
                             + sourceNs
                             + "/"
@@ -132,6 +135,7 @@ public final class ShellPathPolicy {
             case LOCAL_WITH_SHELL ->
                     workspaceRoot
                             .resolve(MarketplaceStager.CACHE_DIR)
+                            .resolve(scopeSegment)
                             .resolve(sourceNs)
                             .resolve(skillName)
                             .toAbsolutePath()
