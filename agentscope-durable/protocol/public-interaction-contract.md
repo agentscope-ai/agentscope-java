@@ -338,3 +338,8 @@ Run/Step 来源和固定请求摘要在整个流程中保持不变。跨 Session
 子 Thread。父执行 ID 同时是 `jobId`。Backend 的 `job` 和 `awaitJob` 是特权操作，Job 查询
 限定在发起 Thread，等待登记绑定到已派发的 `await_job` 执行与冻结参数。
 首次登记时使用存储时钟计算等待期限。结果交付在发起 Thread 的事务中更新等待结果和调度记录。超时只结束等待。已受理 Job 的生命周期由子 Turn 管理。
+
+独立 Job 在受理时固定 `wakeOnCompletion`。父 Thread 保留 Job ID、子 Turn 引用、终态和限长预览，
+直至推理 checkpoint 消费通知或应用同一任务的 `await_job` 终态。开启唤醒后，空闲且开放的
+父 Thread 可受理自动 Turn。其 `turn.queued` 事件的 `data.source` 为 `"background"`，
+`inputMessageId` 为 null。

@@ -34,8 +34,11 @@ import io.agentscope.harness.agent.bus.MessageBus;
 import io.agentscope.harness.agent.bus.WorkspaceMessageBus;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
@@ -150,6 +153,72 @@ class AsyncToolMiddlewareTest {
 
         String hint = inbox.get(0).payload().get("hint").toString();
         assertTrue(hint.contains("slow result"), "Inbox should contain the actual result");
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "agent_spawn, false, agent_send, false, false, 1, 0",
+        "agent_send, false, agent_spawn, true, false, 1, 1",
+        "agent_send, false, ordinary_tool, false, false, 1, 1",
+        "agent_send, true, agent_spawn, true, true, 0, 0"
+    })
+    void offloadedBatchRespectsSubagentCompletionPolicy(
+            String first,
+            boolean firstWake,
+            String second,
+            boolean secondWake,
+            boolean suppressed,
+            int hints,
+            int wakeups) {
+        var input =
+                new ActingInput(
+                        List.of(
+                                new ToolUseBlock(
+                                        "a", first, Map.of("wake_on_completion", firstWake)),
+                                new ToolUseBlock(
+                                        "b", second, Map.of("wake_on_completion", secondWake))));
+        var completion = reactor.core.publisher.Sinks.<AgentEvent>one();
+        var middleware = new AsyncToolMiddleware(bus, Duration.ofMillis(10));
+        var context =
+                RuntimeContext.builder(ctx)
+                        .put(
+                                io.agentscope.harness.agent.subagent.task.TaskRepository
+                                        .SUPPRESS_COMPLETION_CALLBACK,
+                                suppressed)
+                        .build();
+        middleware
+                .onActing(stubAgent(), context, input, ignored -> completion.asMono().flux())
+                .blockLast(Duration.ofSeconds(5));
+        completion
+                .tryEmitValue(new ToolResultTextDeltaEvent("r", "a", first, "finished"))
+                .orThrow();
+        assertEquals(hints, bus.inboxDrain("session-1", 10).block().size());
+        assertEquals(wakeups, bus.queueDrain("agentscope:wakeups", 10).block().size());
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"accepted", "timeout_promoted"})
+    void anOffloadedSubagentReceiptCanBeReadWithoutWakingBeforeCompletion(String status) {
+        var call = new ToolUseBlock("call", "agent_send", Map.of("wake_on_completion", true));
+        var completion = reactor.core.publisher.Sinks.<AgentEvent>one();
+        var middleware = new AsyncToolMiddleware(bus, Duration.ofMillis(10));
+        middleware
+                .onActing(
+                        stubAgent(),
+                        ctx,
+                        new ActingInput(List.of(call)),
+                        input -> completion.asMono().flux())
+                .blockLast(Duration.ofSeconds(5));
+        completion
+                .tryEmitValue(
+                        new ToolResultTextDeltaEvent(
+                                "reply",
+                                "call",
+                                "agent_send",
+                                "status: " + status + "\ntask_id: child_task"))
+                .orThrow();
+        assertEquals(1, bus.inboxDrain("session-1", 10).block().size());
+        assertTrue(bus.queueDrain("agentscope:wakeups", 10).block().isEmpty());
     }
 
     private static io.agentscope.core.agent.Agent stubAgent() {

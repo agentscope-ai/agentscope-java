@@ -151,6 +151,7 @@ import java.util.stream.StreamSupport;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -2803,7 +2804,11 @@ class AgentScopeAdapterTest {
                                     jobCall(
                                             "start",
                                             DelegatedJobExecutor.START,
-                                            Map.of("prompt", "child work"));
+                                            Map.of(
+                                                    "prompt",
+                                                    "child work",
+                                                    "wake_on_completion",
+                                                    true));
                             case 1 -> {
                                 var receipt = jobResult(messages, "start");
                                 assertEquals("ACCEPTED", receipt.path("status").asText());
@@ -2823,6 +2828,10 @@ class AgentScopeAdapterTest {
                                         Map.of("jobId", jobId.get(), "timeoutMillis", 60000));
                             }
                             case 3 -> {
+                                assertTrue(
+                                        messages.stream()
+                                                .noneMatch(
+                                                        m -> m.getId().startsWith("background:")));
                                 var completed = jobResult(messages, "await");
                                 assertEquals(jobId.get(), completed.path("jobId").asText());
                                 assertEquals("SUCCEEDED", completed.path("status").asText());
@@ -2906,7 +2915,8 @@ class AgentScopeAdapterTest {
                                                         "v1",
                                                         AgentScopeCheckpointCodec.STATE_VERSION)),
                                         request.call().arguments().path("prompt"));
-                            });
+                            },
+                            true);
             var runtime =
                     DurableRuntime.builder()
                             .backend(backend)
@@ -2946,10 +2956,227 @@ class AgentScopeAdapterTest {
                 var turn = replacement.getSession(key).getTurn(turnId);
                 assertEquals(TurnStatus.SUCCEEDED, turn.status().status());
                 assertTrue(turn.getToolCall("await").applied());
+                assertTrue(backend.pendingDispatch(thread).isEmpty());
             }
             assertEquals(1, admissions.get());
             assertEquals(1, childModel.inputs.size());
             assertEquals(4, calls.get());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "true, true, true",
+        "true, false, false",
+        "false, true, false",
+        "cancel, true, true",
+        "omit, true, false",
+        "cancel-user, true, true",
+        "user-next, true, true"
+    })
+    void detachedJobCompletionPolicyReachesTheParentModel(
+            String policy, boolean hostAllowsWakeup, boolean shouldWake) {
+        var calls = new AtomicInteger();
+        var jobId = new AtomicReference<String>();
+        var delivered = new AtomicReference<List<Msg>>();
+        var model =
+                new Model() {
+                    @Override
+                    public String getModelName() {
+                        return "detached-completion";
+                    }
+
+                    @Override
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        int call = calls.getAndIncrement();
+                        if (call == 0) {
+                            boolean wake =
+                                    policy.startsWith("cancel")
+                                            || policy.equals("user-next")
+                                            || Boolean.parseBoolean(policy);
+                            return jobCall(
+                                    "start",
+                                    DelegatedJobExecutor.START,
+                                    policy.equals("omit")
+                                            ? Map.of("prompt", "child task")
+                                            : Map.of(
+                                                    "prompt",
+                                                    "child task",
+                                                    "wake_on_completion",
+                                                    wake));
+                        }
+                        if (call == 1)
+                            jobId.set(jobResult(messages, "start").required("jobId").asText());
+                        else delivered.set(messages);
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .content(
+                                                List.of(
+                                                        TextBlock.builder()
+                                                                .text("parent reply")
+                                                                .build()))
+                                        .build());
+                    }
+                };
+        var parent =
+                AgentScopeAdapter.forReAct(
+                        binding -> {
+                            var toolkit = new Toolkit();
+                            toolkit.registerSchema(
+                                    ToolSchema.builder()
+                                            .name(DelegatedJobExecutor.START)
+                                            .description("dispatch child")
+                                            .parameters(Map.of("type", "object"))
+                                            .build());
+                            return ReActAgent.builder()
+                                    .name("job-parent")
+                                    .model(model)
+                                    .toolkit(toolkit)
+                                    .permissionContext(
+                                            PermissionContextState.builder()
+                                                    .mode(PermissionMode.BYPASS)
+                                                    .build());
+                        },
+                        Map.of(DelegatedJobExecutor.START, "jobs"));
+        String childReply = "done " + "long output ".repeat(256);
+        var child =
+                adapter(
+                        new Model() {
+                            @Override
+                            public String getModelName() {
+                                return "large-child-result";
+                            }
+
+                            @Override
+                            public Flux<ChatResponse> stream(
+                                    List<Msg> messages,
+                                    List<ToolSchema> tools,
+                                    GenerateOptions options) {
+                                return Flux.just(
+                                        ChatResponse.builder()
+                                                .content(
+                                                        List.of(
+                                                                TextBlock.builder()
+                                                                        .text(childReply)
+                                                                        .build()))
+                                                .build());
+                            }
+                        },
+                        PermissionMode.BYPASS,
+                        Map.of());
+        var thread = new ThreadKey(key, "main");
+        try (var backend = LocalBackend.open(directory.resolve("job-completion-policy"))) {
+            java.util.function.Function<ExecutionRequest, DelegationTarget> target =
+                    request ->
+                            new DelegationTarget(
+                                    new ThreadSpec(
+                                            DelegationExecutor.childThread(request),
+                                            new ThreadBinding(
+                                                    "child",
+                                                    "v1",
+                                                    AgentScopeCheckpointCodec.STATE_VERSION)),
+                                    request.call().arguments().path("prompt"));
+            var jobs = new DelegatedJobExecutor(backend, target, hostAllowsWakeup);
+            try (var runtime =
+                    DurableRuntime.builder()
+                            .backend(backend)
+                            .harness("parent", "v1", parent)
+                            .harness("child", "v1", child)
+                            .executor("jobs", jobs)
+                            .releaseDelay(Duration.ZERO)
+                            .build()) {
+                var session = runtime.createSession(key, "parent");
+                var source = session.submit("start", "start work");
+                for (int index = 0; index < 6 && !source.status().status().terminal(); index++) {
+                    runtime.tick(thread);
+                    assertNull(runtime.lastFailure(thread));
+                }
+                assertEquals(TurnStatus.SUCCEEDED, source.status().status());
+                var job = backend.job(thread, jobId.get());
+                assertEquals(TurnStatus.QUEUED, job.status());
+                boolean userContinues = policy.equals("user-next");
+                if (userContinues) {
+                    var childLease =
+                            backend.claim(job.child().thread(), "child", Duration.ofSeconds(30))
+                                    .orElseThrow();
+                    var next = session.submit("user-next", "another question");
+                    runtime.tick(thread);
+                    assertNull(runtime.lastFailure(thread));
+                    assertEquals(TurnStatus.SUCCEEDED, next.status().status());
+                    assertEquals(TurnStatus.RUNNING, backend.job(thread, jobId.get()).status());
+                    backend.release(childLease, Duration.ZERO);
+                }
+                var queuedUser =
+                        policy.equals("cancel-user")
+                                ? session.submit("queued", "user input")
+                                : null;
+                runtime.tick(job.child().thread());
+                assertNull(runtime.lastFailure(job.child().thread()));
+                var finishedJob = backend.job(thread, jobId.get());
+                assertEquals(TurnStatus.SUCCEEDED, finishedJob.status());
+                assertEquals(
+                        childReply,
+                        finishedJob.output().path("content").get(0).path("text").asText());
+                if (queuedUser != null) {
+                    assertEquals(
+                            queuedUser.turnId(),
+                            backend.pendingDispatch(thread).orElseThrow().turnId());
+                    queuedUser.cancel("cancel-queued-user-turn");
+                    assertEquals(TurnStatus.CANCELLED, queuedUser.status().status());
+                }
+                assertEquals(shouldWake, backend.pendingDispatch(thread).isPresent());
+                boolean cancelWakeup = policy.equals("cancel");
+                if (cancelWakeup) {
+                    String wakeup = backend.pendingDispatch(thread).orElseThrow().turnId();
+                    backend.cancel(thread, wakeup, "cancel-automatic-turn");
+                    assertEquals(TurnStatus.CANCELLED, session.getTurn(wakeup).status().status());
+                    assertTrue(backend.pendingDispatch(thread).isEmpty());
+                }
+                String nextTurn =
+                        shouldWake && !cancelWakeup
+                                ? backend.pendingDispatch(thread).orElseThrow().turnId()
+                                : session.submit("manual", "continue").turnId();
+                boolean automatic = shouldWake && !cancelWakeup;
+                if (automatic) {
+                    assertNull(session.getTurn(nextTurn).status().inputMessageId());
+                    var events = session.getTurn(nextTurn).listEvents(null, 200).events();
+                    assertTrue(
+                            events.stream()
+                                    .anyMatch(
+                                            event ->
+                                                    event.type().equals("turn.queued")
+                                                            && "background"
+                                                                    .equals(
+                                                                            event.data()
+                                                                                    .path("source")
+                                                                                    .asText())));
+                    assertTrue(
+                            events.stream()
+                                    .noneMatch(event -> event.type().equals("message.completed")));
+                }
+                runtime.tick(thread);
+                assertNull(runtime.lastFailure(thread));
+                assertEquals(TurnStatus.SUCCEEDED, session.getTurn(nextTurn).status().status());
+                assertEquals(userContinues ? 4 : 3, calls.get());
+                var notices =
+                        delivered.get().stream()
+                                .filter(message -> message.getId().startsWith("background:"))
+                                .toList();
+                assertEquals(1, notices.size());
+                assertTrue(notices.get(0).getTextContent().contains("done"));
+                assertTrue(notices.get(0).getTextContent().contains("…"));
+                assertFalse(notices.get(0).getTextContent().contains(childReply));
+                assertEquals(true, notices.get(0).getMetadata().get(Msg.METADATA_SYNTHETIC));
+                assertTrue(notices.get(0).getMetadata().containsKey("backgroundCompletion"));
+                assertTrue(
+                        delivered.get().stream()
+                                .noneMatch(
+                                        message ->
+                                                message.getTextContent()
+                                                        .startsWith("Automated wakeup")));
+                assertTrue(backend.pendingDispatch(thread).isEmpty());
+            }
         }
     }
 

@@ -2976,6 +2976,16 @@ public class HarnessAgent implements Agent, AutoCloseable {
             SandboxContext defaultSandboxContext = null;
             SandboxBackedFilesystem capturedSandboxFs = null;
             if (sandboxFilesystemSpec != null) {
+                if (sandboxFilesystemSpec.getIsolationScope() == IsolationScope.GLOBAL
+                        && !leafSubagent
+                        && !disableSubagents
+                        && model != null) {
+                    throw new IllegalStateException(
+                            "GLOBAL sandbox isolation cannot be combined with subagents: a child"
+                                    + " spawned inside the parent call would block on the lease the"
+                                    + " parent already holds. Use USER/SESSION/AGENT isolation or"
+                                    + " disableSubagents()");
+                }
                 capturedSandboxFs = new SandboxBackedFilesystem();
                 filesystem =
                         filesystemRoutes.isEmpty()

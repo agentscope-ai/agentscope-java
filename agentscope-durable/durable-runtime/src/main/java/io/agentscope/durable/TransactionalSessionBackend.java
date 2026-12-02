@@ -16,11 +16,13 @@
 package io.agentscope.durable;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.agentscope.durable.DurableMessages.ToolResponse;
 import io.agentscope.durable.DurableTypes.ActiveTurnCancellation;
 import io.agentscope.durable.DurableTypes.AppliedResult;
+import io.agentscope.durable.DurableTypes.BackgroundCompletion;
 import io.agentscope.durable.DurableTypes.BlockerKind;
 import io.agentscope.durable.DurableTypes.CancelTarget;
 import io.agentscope.durable.DurableTypes.CheckpointMetadata;
@@ -121,7 +123,8 @@ import java.util.stream.LongStream;
  */
 public final class TransactionalSessionBackend implements SessionBackend {
     private static final String DISPATCH_QUEUE = "turn-dispatch";
-    private static final int STATE_FORMAT = 27;
+    private static final int STATE_FORMAT = 28;
+    private static final int BACKGROUND_SUMMARY_LIMIT = 1024;
     private final RecordStore store;
     private final ObjectStore objects;
     private static final CommitPolicy NO_POLICY = (tx, definition, lease, commit) -> {};
@@ -279,6 +282,11 @@ public final class TransactionalSessionBackend implements SessionBackend {
         public Lifecycle status = Lifecycle.OPEN;
         public long admitted;
         public long settled;
+
+        /** Delivery IDs stay here until committed in a parent's native checkpoint. */
+        @JsonInclude(JsonInclude.Include.NON_EMPTY)
+        public Map<String, Boolean> backgroundInputs = new LinkedHashMap<>();
+
         public TurnData head;
         public CheckpointMetadata checkpointMetadata;
         public long checkpointPosition;
@@ -312,6 +320,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
         public DelegationParent parent;
         public long invocationCount;
         public String inputRequestId;
+        public boolean backgroundWakeup;
         public long inputRevision;
         public TurnStatus status = TurnStatus.QUEUED;
         public long revision;
@@ -641,7 +650,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
 
     private static void scheduleThread(State state) {
         var tx = state.tx;
-        var turn = state.thread.status == Lifecycle.OPEN ? current(state) : null;
+        var turn = state.thread.status == Lifecycle.OPEN ? scheduleBackgroundWakeup(state) : null;
         scheduleThread(state, turn, readyAt(turn, tx.now()));
     }
 
@@ -979,9 +988,18 @@ public final class TransactionalSessionBackend implements SessionBackend {
 
     private static TurnReceipt submit(
             State state, ThreadKey key, String requestId, JsonNode input) {
+        return submit(state, key, requestId, input, false);
+    }
+
+    private static TurnReceipt submit(
+            State state,
+            ThreadKey key,
+            String requestId,
+            JsonNode input,
+            boolean backgroundWakeup) {
         DurableJson.text(requestId, "requestId");
         JsonNode frozen = DurableJson.copy(input);
-        String digest = DurableJson.hash(List.of(key, frozen));
+        String digest = DurableJson.hash(List.of(key, frozen, backgroundWakeup));
         String id = "turn_" + UUID.randomUUID();
         if (state.commands.containsKey("control:" + requestId))
             throw error(
@@ -999,6 +1017,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
         state.dispatchReason = TurnDispatch.Reason.SUBMIT;
         turn.id = id;
         turn.threadId = key.threadId();
+        turn.backgroundWakeup = backgroundWakeup;
         state.tx.put(inputPart(id), frozen);
         turn.inputRequestId = requestId;
         // Order new admissions by storage time, not lexical Session/Thread identity.
@@ -1015,8 +1034,11 @@ public final class TransactionalSessionBackend implements SessionBackend {
                 new EventInput(
                         "admitted:" + id,
                         "turn.queued",
-                        DurableJson.value(Map.of("requestId", requestId))));
-        if (frozen.has("schemaVersion") && frozen.has("content")) {
+                        DurableJson.value(
+                                backgroundWakeup
+                                        ? Map.of("requestId", requestId, "source", "background")
+                                        : Map.of("requestId", requestId))));
+        if (!backgroundWakeup && frozen.has("schemaVersion") && frozen.has("content")) {
             DurableProtocol.validate("input", frozen);
             inputMessage(state, turn, requestId, "submit", frozen);
         }
@@ -1333,6 +1355,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
         if (turn.status != TurnStatus.QUEUED
                 || turn.epoch != 0
                 || turn.parent != null
+                || turn.backgroundWakeup
                 || turn.inputRevision != revision)
             throw error(DurableException.Code.CONFLICT, "Queued Turn or input revision changed");
         if (!(s.messages.get(submissionMessageId(turn)) instanceof ObjectNode message))
@@ -1377,7 +1400,9 @@ public final class TransactionalSessionBackend implements SessionBackend {
     }
 
     private static String submissionMessageId(TurnData turn) {
-        return inputMessageId(turn.id, turn.inputRequestId, "submit");
+        return turn.backgroundWakeup
+                ? null
+                : inputMessageId(turn.id, turn.inputRequestId, "submit");
     }
 
     private static String inputMessageId(String turnId, String requestId, String kind) {
@@ -1790,6 +1815,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
                     long ready = readyAt(turn, now);
                     if (ready < 0) return ClaimOutcome.unavailable(ClaimStatus.WAITING);
                     if (ready > now) return ClaimOutcome.unavailable(ClaimStatus.NOT_DUE);
+                    if (!turn.cancel) attachBackgroundInputs(s, turn);
                     Long eligibleAt = s.thread.dispatchEligibleAt;
                     invocations(s, turn).abandon(now, true);
                     turn.owner = owner;
@@ -1850,8 +1876,31 @@ public final class TransactionalSessionBackend implements SessionBackend {
                             turn.pendingInputs.stream()
                                     .map(id -> TransactionMap.partKey(prefix, id))
                                     .toList());
+                    var inputs = turn.pendingInputs.stream().map(turn.signals::get).toList();
+                    if (!turn.jobWaitRegistered
+                            || inputs.stream()
+                                    .noneMatch(
+                                            input ->
+                                                    BackgroundCompletion.SIGNAL_KEY.equals(
+                                                            input.key())))
+                        return new TurnInputs(control, inputs);
+                    // A native reasoning boundary may read inputs before checkpointing normalized
+                    // tool results. Keep these notices pending for recovery, but let the wait
+                    // supply the result when both would enter the same model request.
+                    var waited =
+                            turn.tools.values().stream()
+                                    .filter(TransactionalSessionBackend::hasTerminalJobWaitResult)
+                                    .map(tool -> backgroundInputId(tool.jobWait.jobId()))
+                                    .collect(Collectors.toSet());
                     return new TurnInputs(
-                            control, turn.pendingInputs.stream().map(turn.signals::get).toList());
+                            control,
+                            inputs.stream()
+                                    .filter(
+                                            input ->
+                                                    !BackgroundCompletion.SIGNAL_KEY.equals(
+                                                                    input.key())
+                                                            || !waited.contains(input.id()))
+                                    .toList());
                 });
     }
 
@@ -2220,6 +2269,10 @@ public final class TransactionalSessionBackend implements SessionBackend {
                             tool.applied = true;
                             r.unappliedToolResults--;
                             tool.appliedAt = application.appliedAt();
+                            if (hasTerminalJobWaitResult(tool)) {
+                                consumeBackgroundInput(
+                                        s, r, backgroundInputId(tool.jobWait.jobId()));
+                            }
                             append(
                                     s,
                                     r,
@@ -2246,6 +2299,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
                         if (!r.consumed.contains(id)) {
                             r.consumed.add(id);
                             r.pendingInputs.remove(id);
+                            consumeBackgroundInput(s, r, id);
                             append(
                                     s,
                                     r,
@@ -2720,6 +2774,12 @@ public final class TransactionalSessionBackend implements SessionBackend {
         };
     }
 
+    private static boolean hasTerminalJobWaitResult(ToolData tool) {
+        return tool.jobWait != null
+                && tool.result.equals(tool.jobWait.outcome())
+                && !tool.result.result().isNull();
+    }
+
     private static final String THREAD_RESULTS = "durable-thread-results";
 
     private record ThreadResult(
@@ -2814,6 +2874,10 @@ public final class TransactionalSessionBackend implements SessionBackend {
                                                 child.error()));
                                 state.scheduleUnchanged = false;
                             } else if (tool.delegation.target.detached()) {
+                                stageBackgroundCompletion(
+                                        state,
+                                        result.child(),
+                                        tool.delegation.target.wakeOnCompletion());
                                 var waiting = current(state);
                                 if (waiting != null
                                         && waiting.jobWaitRegistered
@@ -2855,6 +2919,86 @@ public final class TransactionalSessionBackend implements SessionBackend {
                     return null;
                 });
         return schedule;
+    }
+
+    /** Called under the owning Thread's transaction after deduplicating the terminal result. */
+    private static void stageBackgroundCompletion(State state, JobView job, boolean wake) {
+        var thread = state.thread;
+        if (thread.status != Lifecycle.OPEN || thread.sessionClosed) return;
+        String id = backgroundInputId(job.jobId());
+        if (thread.backgroundInputs.putIfAbsent(id, wake) != null) return;
+        state.tx.put(
+                "background-input:" + id,
+                DurableJson.value(
+                        new BackgroundCompletion(
+                                job.jobId(), job.child(), job.status(), backgroundSummary(job))));
+        var active = current(state);
+        if (active != null && !active.cancel) attachBackgroundInputs(state, active);
+        if (active == null && wake) state.scheduleUnchanged = false;
+    }
+
+    private static String backgroundSummary(JobView job) {
+        if (job.error() != null) return truncateSummary(job.error());
+        var output = job.output();
+        if (output.isTextual()) return truncateSummary(output.textValue());
+        for (var block : output.path("content")) {
+            var text = block.path("text");
+            if ("text".equals(block.path("type").asText()) && text.isTextual())
+                return truncateSummary(text.textValue());
+        }
+        return "";
+    }
+
+    private static String truncateSummary(String text) {
+        if (text.length() <= BACKGROUND_SUMMARY_LIMIT) return text;
+        int end = BACKGROUND_SUMMARY_LIMIT - 1;
+        if (Character.isHighSurrogate(text.charAt(end - 1))) end--;
+        return text.substring(0, end) + "…";
+    }
+
+    private static String backgroundInputId(String jobId) {
+        return "background:" + jobId;
+    }
+
+    private static void consumeBackgroundInput(State state, TurnData turn, String id) {
+        if (state.thread.backgroundInputs.remove(id) == null) return;
+        state.tx.put("background-input:" + id, null);
+        if (turn.pendingInputs.remove(id)) turn.consumed.add(id);
+    }
+
+    private static TurnData scheduleBackgroundWakeup(State state) {
+        var thread = state.thread;
+        if (thread.status != Lifecycle.OPEN || thread.sessionClosed) return null;
+        var active = current(state);
+        if (active == null && thread.backgroundInputs.containsValue(true)) {
+            // Preserve the result for a natural Turn if the admitted wakeup fails or is cancelled.
+            thread.backgroundInputs.replaceAll((id, wake) -> false);
+            var receipt =
+                    submit(
+                            state,
+                            thread.definition.key(),
+                            "background:" + UUID.randomUUID(),
+                            null,
+                            true);
+            active = requireTurn(state, receipt.turnId());
+        }
+        return active;
+    }
+
+    private static void attachBackgroundInputs(State state, TurnData turn) {
+        for (String id : state.thread.backgroundInputs.keySet()) {
+            if (turn.signals.containsKey(id)) continue;
+            // A background result is available at the next reasoning boundary. It never resolves
+            // an unrelated tool wait, approval or pause, or advances a retry deadline.
+            turn.signals.put(
+                    id,
+                    new Signal(
+                            id,
+                            BackgroundCompletion.SIGNAL_KEY,
+                            state.tx.get("background-input:" + id),
+                            id));
+            turn.pendingInputs.add(id);
+        }
     }
 
     /** Follow unfinished delegation edges under the Session catalogue lock. */
