@@ -107,6 +107,8 @@ public class McpClientBuilder {
     private Function<ElicitFormRequest, ElicitResult> syncElicitationHandler;
     private List<String> protocolVersions;
     private boolean modernProtocol;
+    private boolean legacyHttpRequestCustomizerSet;
+    private McpHttpRequestCustomizer modernHttpRequestCustomizer;
     private boolean propagateMeta = true;
     private List<McpToolResultCustomizer> resultCustomizers = List.of();
 
@@ -284,6 +286,7 @@ public class McpClientBuilder {
      * @since 2.0.0
      */
     public McpClientBuilder httpRequestCustomizer(McpSyncHttpClientRequestCustomizer customizer) {
+        this.legacyHttpRequestCustomizerSet = customizer != null;
         if (transportConfig instanceof HttpTransportConfig) {
             ((HttpTransportConfig) transportConfig).setHttpRequestCustomizer(customizer);
         }
@@ -302,10 +305,7 @@ public class McpClientBuilder {
      * @since 2.1.0
      */
     public McpClientBuilder modernHttpRequestCustomizer(McpHttpRequestCustomizer customizer) {
-        if (transportConfig instanceof StreamableHttpTransportConfig) {
-            ((StreamableHttpTransportConfig) transportConfig)
-                    .setModernHttpRequestCustomizer(customizer);
-        }
+        this.modernHttpRequestCustomizer = customizer;
         return this;
     }
 
@@ -598,6 +598,7 @@ public class McpClientBuilder {
 
         return Mono.fromCallable(
                 () -> {
+                    validateLegacyConfiguration();
                     McpClientTransport transport = transportConfig.createTransport();
 
                     if (protocolVersions != null) {
@@ -646,6 +647,7 @@ public class McpClientBuilder {
             return buildModernSync();
         }
 
+        validateLegacyConfiguration();
         McpClientTransport transport = transportConfig.createTransport();
 
         if (protocolVersions != null) {
@@ -679,54 +681,63 @@ public class McpClientBuilder {
     }
 
     private Mono<McpClientWrapper> buildModernAsync() {
-        return Mono.fromCallable(
-                () -> {
-                    validateModernConfiguration();
-                    io.modelcontextprotocol.modern.client.transport.McpClientTransport transport =
-                            transportConfig.createModernTransport();
-                    try {
-                        io.modelcontextprotocol.modern.McpSchema.Implementation clientInfo =
-                                io.modelcontextprotocol.modern.McpSchema.Implementation.builder(
-                                                "agentscope-java", VERSION)
-                                        .title("AgentScope Java Framework")
-                                        .build();
-                        var clientBuilder =
-                                io.modelcontextprotocol.modern.client.McpClient.async(transport)
-                                        .roundTimeout(requestTimeout)
-                                        .callTimeout(requestTimeout)
-                                        .clientInfo(clientInfo)
-                                        .jsonMapper(
-                                                new JacksonMcpJsonMapper(
-                                                        new com.fasterxml.jackson.databind
-                                                                .ObjectMapper()));
-                        if (asyncElicitationHandler != null) {
-                            clientBuilder =
-                                    clientBuilder.formElicitation(
-                                            request ->
-                                                    asyncElicitationHandler
-                                                            .apply(
-                                                                    ModernMcpSchemaConverter
-                                                                            .toLegacy(request))
-                                                            .map(
-                                                                    ModernMcpSchemaConverter
-                                                                            ::toModern));
-                        }
-                        ModernMcpAsyncClientWrapper wrapper =
-                                new ModernMcpAsyncClientWrapper(
-                                        name, clientBuilder.build(), transport, resultCustomizers);
-                        wrapper.setPropagateMeta(propagateMeta);
-                        return wrapper;
-                    } catch (RuntimeException | Error failure) {
-                        closeModernTransportAfterFailure(transport, failure);
-                        throw failure;
-                    }
-                });
+        return Mono.<McpClientWrapper>fromCallable(
+                        () -> {
+                            validateModernConfiguration();
+                            io.modelcontextprotocol.modern.client.transport.McpClientTransport
+                                    transport =
+                                            transportConfig.createModernTransport(
+                                                    modernHttpRequestCustomizer);
+                            try {
+                                io.modelcontextprotocol.modern.McpSchema.Implementation clientInfo =
+                                        io.modelcontextprotocol.modern.McpSchema.Implementation
+                                                .builder("agentscope-java", VERSION)
+                                                .title("AgentScope Java Framework")
+                                                .build();
+                                var clientBuilder =
+                                        io.modelcontextprotocol.modern.client.McpClient.async(
+                                                        transport)
+                                                .roundTimeout(requestTimeout)
+                                                .callTimeout(requestTimeout)
+                                                .clientInfo(clientInfo)
+                                                .jsonMapper(
+                                                        new JacksonMcpJsonMapper(
+                                                                new com.fasterxml.jackson.databind
+                                                                        .ObjectMapper()));
+                                var elicitationHandler = asyncElicitationHandler;
+                                if (elicitationHandler != null) {
+                                    clientBuilder =
+                                            clientBuilder.formElicitation(
+                                                    request ->
+                                                            elicitationHandler
+                                                                    .apply(
+                                                                            ModernMcpSchemaConverter
+                                                                                    .toLegacy(
+                                                                                            request))
+                                                                    .map(
+                                                                            ModernMcpSchemaConverter
+                                                                                    ::toModern));
+                                }
+                                ModernMcpAsyncClientWrapper wrapper =
+                                        new ModernMcpAsyncClientWrapper(
+                                                name,
+                                                clientBuilder.build(),
+                                                transport,
+                                                resultCustomizers);
+                                wrapper.setPropagateMeta(propagateMeta);
+                                return wrapper;
+                            } catch (RuntimeException | Error failure) {
+                                closeModernTransportAfterFailure(transport, failure);
+                                throw failure;
+                            }
+                        })
+                .doOnDiscard(McpClientWrapper.class, McpClientWrapper::close);
     }
 
     private McpClientWrapper buildModernSync() {
         validateModernConfiguration();
         io.modelcontextprotocol.modern.client.transport.McpClientTransport transport =
-                transportConfig.createModernTransport();
+                transportConfig.createModernTransport(modernHttpRequestCustomizer);
         try {
             io.modelcontextprotocol.modern.McpSchema.Implementation clientInfo =
                     io.modelcontextprotocol.modern.McpSchema.Implementation.builder(
@@ -741,12 +752,13 @@ public class McpClientBuilder {
                             .jsonMapper(
                                     new JacksonMcpJsonMapper(
                                             new com.fasterxml.jackson.databind.ObjectMapper()));
-            if (syncElicitationHandler != null) {
+            var elicitationHandler = syncElicitationHandler;
+            if (elicitationHandler != null) {
                 clientBuilder =
                         clientBuilder.formElicitation(
                                 request ->
                                         ModernMcpSchemaConverter.toModern(
-                                                syncElicitationHandler.apply(
+                                                elicitationHandler.apply(
                                                         ModernMcpSchemaConverter.toLegacy(
                                                                 request))));
             }
@@ -786,11 +798,21 @@ public class McpClientBuilder {
                     "protocolVersions is legacy-only; the modern client negotiates MCP"
                             + " 2026-07-28 automatically");
         }
-        if (transportConfig instanceof HttpTransportConfig httpConfig
-                && httpConfig.httpRequestCustomizer != null) {
+        if (legacyHttpRequestCustomizerSet) {
             throw new IllegalStateException(
                     "httpRequestCustomizer is legacy-only; use modernHttpRequestCustomizer with"
                             + " modernProtocol");
+        }
+        if (modernHttpRequestCustomizer != null
+                && !(transportConfig instanceof StreamableHttpTransportConfig)) {
+            throw new IllegalStateException(
+                    "modernHttpRequestCustomizer requires streamableHttpTransport");
+        }
+    }
+
+    private void validateLegacyConfiguration() {
+        if (modernHttpRequestCustomizer != null) {
+            throw new IllegalStateException("modernHttpRequestCustomizer requires modernProtocol");
         }
     }
 
@@ -814,7 +836,7 @@ public class McpClientBuilder {
         McpClientTransport createTransport();
 
         default io.modelcontextprotocol.modern.client.transport.McpClientTransport
-                createModernTransport() {
+                createModernTransport(McpHttpRequestCustomizer requestCustomizer) {
             throw new IllegalStateException(
                     "This transport does not support the modern MCP protocol");
         }
@@ -902,7 +924,7 @@ public class McpClientBuilder {
 
         @Override
         public io.modelcontextprotocol.modern.client.transport.McpClientTransport
-                createModernTransport() {
+                createModernTransport(McpHttpRequestCustomizer requestCustomizer) {
             return StdioMcpClientTransport.builder(serverParameters())
                     .jsonMapper(
                             new JacksonMcpJsonMapper(
@@ -927,7 +949,6 @@ public class McpClientBuilder {
         protected Map<String, String> headers = new HashMap<>();
         protected Map<String, String> queryParams = new HashMap<>();
         protected McpSyncHttpClientRequestCustomizer httpRequestCustomizer;
-        protected McpHttpRequestCustomizer modernHttpRequestCustomizer;
 
         protected HttpTransportConfig(String url) {
             this.url = url;
@@ -960,14 +981,6 @@ public class McpClientBuilder {
 
         public void setHttpRequestCustomizer(McpSyncHttpClientRequestCustomizer customizer) {
             this.httpRequestCustomizer = customizer;
-        }
-
-        public void setModernHttpRequestCustomizer(McpHttpRequestCustomizer customizer) {
-            this.modernHttpRequestCustomizer = customizer;
-        }
-
-        protected String endpointUrl() {
-            return URI.create(url).resolve(extractEndpoint()).toString();
         }
 
         /**
@@ -1096,10 +1109,6 @@ public class McpClientBuilder {
 
         @Override
         public McpClientTransport createTransport() {
-            if (modernHttpRequestCustomizer != null) {
-                throw new IllegalStateException(
-                        "modernHttpRequestCustomizer requires modernProtocol");
-            }
             if (clientTransportBuilder == null) {
                 clientTransportBuilder = HttpClientStreamableHttpTransport.builder(url);
             }
@@ -1122,25 +1131,61 @@ public class McpClientBuilder {
 
         @Override
         public io.modelcontextprotocol.modern.client.transport.McpClientTransport
-                createModernTransport() {
+                createModernTransport(McpHttpRequestCustomizer requestCustomizer) {
             HttpClientMcpTransport.Builder builder =
-                    HttpClientMcpTransport.builder(endpointUrl())
+                    HttpClientMcpTransport.builder(modernEndpoint())
                             .jsonMapper(
                                     new JacksonMcpJsonMapper(
                                             new com.fasterxml.jackson.databind.ObjectMapper()));
             if (httpClientCustomizer != null) {
                 builder.customizeClient(httpClientCustomizer);
             }
-            if (!headers.isEmpty()) {
+            Map<String, String> staticHeaders = Map.copyOf(headers);
+            if (!staticHeaders.isEmpty()) {
                 builder.requestCustomizer(
                         McpHttpRequestCustomizer.fromSync(
                                 (request, requestHeaders, context) ->
-                                        headers.forEach(requestHeaders::set)));
+                                        staticHeaders.forEach(requestHeaders::set)));
             }
-            if (modernHttpRequestCustomizer != null) {
-                builder.requestCustomizer(modernHttpRequestCustomizer);
+            if (requestCustomizer != null) {
+                builder.requestCustomizer(requestCustomizer);
             }
             return builder.build();
+        }
+
+        private URI modernEndpoint() {
+            URI endpoint = URI.create(url);
+            if (queryParams.isEmpty()) {
+                return endpoint;
+            }
+
+            List<String> merged = new ArrayList<>();
+            String rawQuery = endpoint.getRawQuery();
+            if (rawQuery != null && !rawQuery.isEmpty()) {
+                // 只解码用于比较的参数名，保留其余参数的原始编码和顺序。
+                for (String parameter : rawQuery.split("&", -1)) {
+                    int separator = parameter.indexOf('=');
+                    String rawKey = separator < 0 ? parameter : parameter.substring(0, separator);
+                    if (!queryParams.containsKey(
+                            URLDecoder.decode(rawKey, StandardCharsets.UTF_8))) {
+                        merged.add(parameter);
+                    }
+                }
+            }
+            queryParams.forEach(
+                    (key, value) ->
+                            merged.add(
+                                    URLEncoder.encode(key, StandardCharsets.UTF_8)
+                                            + "="
+                                            + URLEncoder.encode(value, StandardCharsets.UTF_8)));
+
+            int fragmentStart = url.indexOf('#');
+            String fragment = fragmentStart < 0 ? "" : url.substring(fragmentStart);
+            String base = fragmentStart < 0 ? url : url.substring(0, fragmentStart);
+            if (rawQuery != null) {
+                base = base.substring(0, base.indexOf('?'));
+            }
+            return URI.create(base + "?" + String.join("&", merged) + fragment);
         }
     }
 

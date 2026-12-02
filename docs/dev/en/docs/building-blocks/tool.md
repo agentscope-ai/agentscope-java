@@ -427,7 +427,7 @@ The builder uses legacy MCP revisions (2025-11-25 and earlier) by default, so ex
 
 The existing `Toolkit` registration API works with either protocol. For a modern wrapper, `initialize()` only performs AgentScope's initial tool discovery; it does not send the removed MCP `initialize` request. Static headers and query parameters work with both HTTP clients. For dynamic modern HTTP requests, use `modernHttpRequestCustomizer()` instead of the legacy `httpRequestCustomizer()`.
 
-A wrapper represents one configured client identity. Create separate wrappers when different users require different credentials instead of sharing an authenticated wrapper across users.
+A wrapper represents one configured client identity. Building a modern wrapper captures its static headers and form elicitation handler. A `modernHttpRequestCustomizer()` still runs for each request. Create separate wrappers when different users require different credentials. To reconnect after `close()`, build a new modern wrapper.
 
 Runnable examples: `agentscope-examples/documentation/.../mcp/McpStdioExample.java`, `mcp/McpSseExample.java`, `mcp/McpStreamableHttpExample.java`.
 

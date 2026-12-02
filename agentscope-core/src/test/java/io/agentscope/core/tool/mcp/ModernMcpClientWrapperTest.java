@@ -16,18 +16,23 @@
 package io.agentscope.core.tool.mcp;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
+import io.modelcontextprotocol.modern.McpSchema;
 import io.modelcontextprotocol.modern.client.McpAsyncClient;
 import io.modelcontextprotocol.modern.client.McpSyncClient;
 import io.modelcontextprotocol.modern.client.transport.StdioMcpClientTransport;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import reactor.core.publisher.Sinks;
+import reactor.test.StepVerifier;
 
 class ModernMcpClientWrapperTest {
 
@@ -75,5 +80,28 @@ class ModernMcpClientWrapperTest {
         assertThrows(IllegalStateException.class, () -> async.listTools().block());
         assertThrows(IllegalStateException.class, () -> async.callTool("echo", Map.of()).block());
         verifyNoInteractions(syncClient, asyncClient);
+    }
+
+    @Test
+    void discoveryCompletingAfterCloseCannotReinitializeWrapper() {
+        McpAsyncClient client = mock(McpAsyncClient.class);
+        McpAsyncClient.ListToolsSpec discovery = mock(McpAsyncClient.ListToolsSpec.class);
+        Sinks.One<McpSchema.ListToolsResult> response = Sinks.one();
+        when(client.listTools()).thenReturn(discovery);
+        when(discovery.list()).thenReturn(response.asMono());
+        var tool = McpSchema.Tool.builder("echo", Map.of("type", "object")).build();
+        var tools = McpSchema.ListToolsResult.builder(List.of(tool)).build();
+        var wrapper =
+                new ModernMcpAsyncClientWrapper(
+                        "async", client, mock(StdioMcpClientTransport.class), List.of());
+
+        StepVerifier.create(wrapper.initialize())
+                .then(wrapper::close)
+                .then(() -> response.emitValue(tools, Sinks.EmitFailureHandler.FAIL_FAST))
+                .expectErrorMessage("MCP client 'async' is closed")
+                .verify();
+
+        assertFalse(wrapper.isInitialized());
+        assertNull(wrapper.getCachedTool("echo"));
     }
 }

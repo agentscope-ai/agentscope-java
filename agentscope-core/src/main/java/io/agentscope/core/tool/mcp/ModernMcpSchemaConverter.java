@@ -51,7 +51,7 @@ final class ModernMcpSchemaConverter {
         return McpSchema.CallToolResult.builder()
                 .content(content)
                 .structuredContent(result.structuredContent())
-                .isError(result.isError())
+                .isError(Boolean.TRUE.equals(result.isError()))
                 .meta(result.meta())
                 .build();
     }

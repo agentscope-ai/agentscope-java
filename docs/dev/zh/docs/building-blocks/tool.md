@@ -427,7 +427,7 @@ Builder 默认使用 legacy MCP 协议版本（2025-11-25 及更早版本），�
 
 同一套 `Toolkit` 注册 API 同时支持新旧协议。对 modern wrapper 调用 `initialize()` 只会执行 AgentScope 的首次工具发现，不会发送已被删除的 MCP `initialize` 请求。静态请求头和查询参数在两种 HTTP client 中都可使用；modern 动态 HTTP 请求请使用 `modernHttpRequestCustomizer()`，不要使用 legacy 的 `httpRequestCustomizer()`。
 
-一个 wrapper 对应一个已配置的 client 身份。如果不同用户需要不同凭据，请分别创建 wrapper，不要在用户之间共享同一个已认证 wrapper。
+一个 wrapper 对应一个已配置的 client 身份。构建 modern wrapper 时会固定静态请求头和表单 elicitation handler，`modernHttpRequestCustomizer()` 仍会逐请求执行。不同用户需要不同凭据时，请分别创建 wrapper。调用 `close()` 后如需重新连接，请构建新的 modern wrapper。
 
 完整运行示例：`agentscope-examples/documentation/.../mcp/McpStdioExample.java`、`mcp/McpSseExample.java`、`mcp/McpStreamableHttpExample.java`。
 

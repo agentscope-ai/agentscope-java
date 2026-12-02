@@ -244,7 +244,7 @@ public final class McpServerRegistrar {
                                     + "' (expected: stdio, sse, http).");
         }
         String protocol = cfg.getProtocol();
-        if (protocol != null && !protocol.isBlank()) {
+        if (protocol != null) {
             switch (protocol.toLowerCase(Locale.ROOT)) {
                 case "legacy" -> {}
                 case "modern" -> builder.modernProtocol();

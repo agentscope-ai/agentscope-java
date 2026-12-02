@@ -42,6 +42,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import reactor.core.publisher.Mono;
 
@@ -364,12 +366,13 @@ class McpServerRegistrarTest {
         verify(fixture.builder()).modernProtocol();
     }
 
-    @Test
-    void register_rejectsUnsupportedProtocol() {
+    @ParameterizedTest
+    @ValueSource(strings = {"future", "", " "})
+    void register_rejectsUnsupportedProtocol(String protocol) {
         McpServerConfig config = new McpServerConfig();
         config.setTransport("stdio");
         config.setCommand("test-command");
-        config.setProtocol("future");
+        config.setProtocol(protocol);
         RegistrationFixture fixture = registrationFixture();
         List<McpServerRegistrationResult> results = new ArrayList<>();
 

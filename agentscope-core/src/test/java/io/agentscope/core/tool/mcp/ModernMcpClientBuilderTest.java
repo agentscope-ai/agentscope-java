@@ -32,6 +32,7 @@ import java.time.Duration;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
+import reactor.core.publisher.BaseSubscriber;
 
 class ModernMcpClientBuilderTest {
 
@@ -109,6 +110,33 @@ class ModernMcpClientBuilderTest {
     }
 
     @Test
+    void modernProtocolRejectsLegacyCustomizerConfiguredBeforeTransport() {
+        McpClientBuilder builder =
+                McpClientBuilder.create("modern-customizer")
+                        .httpRequestCustomizer((request, method, uri, body, context) -> {})
+                        .streamableHttpTransport("https://mcp.example.com/mcp")
+                        .modernProtocol();
+
+        assertThrows(IllegalStateException.class, builder::buildSync);
+        assertThrows(IllegalStateException.class, () -> builder.buildAsync().block());
+    }
+
+    @Test
+    void modernHttpCustomizerRequiresStreamableHttpTransport() {
+        McpClientBuilder builder =
+                McpClientBuilder.create("modern-stdio")
+                        .modernProtocol()
+                        .stdioTransport("unused")
+                        .modernHttpRequestCustomizer(
+                                McpHttpRequestCustomizer.fromSync(
+                                        (request, headers, context) -> {}));
+
+        IllegalStateException error = assertThrows(IllegalStateException.class, builder::buildSync);
+        assertTrue(error.getMessage().contains("requires streamableHttpTransport"));
+        assertThrows(IllegalStateException.class, () -> builder.buildAsync().block());
+    }
+
+    @Test
     void syncConstructionFailureClosesStartedStdioTransport() {
         StdioMcpClientTransport.Builder transportBuilder =
                 mock(StdioMcpClientTransport.Builder.class);
@@ -143,6 +171,35 @@ class ModernMcpClientBuilderTest {
             McpClientBuilder builder = invalidTimeoutStdioBuilder();
 
             assertThrows(IllegalArgumentException.class, () -> builder.buildAsync().block());
+
+            verify(transport).close();
+        }
+    }
+
+    @Test
+    void asyncCancellationClosesStartedStdioTransport() {
+        StdioMcpClientTransport.Builder transportBuilder =
+                mock(StdioMcpClientTransport.Builder.class);
+        StdioMcpClientTransport transport = mock(StdioMcpClientTransport.class);
+        BaseSubscriber<McpClientWrapper> subscriber = new BaseSubscriber<>() {};
+        when(transportBuilder.jsonMapper(any())).thenReturn(transportBuilder);
+        when(transportBuilder.start())
+                .thenAnswer(
+                        ignored -> {
+                            subscriber.cancel();
+                            return transport;
+                        });
+        try (MockedStatic<StdioMcpClientTransport> transports =
+                mockStatic(StdioMcpClientTransport.class)) {
+            transports
+                    .when(() -> StdioMcpClientTransport.builder(any()))
+                    .thenReturn(transportBuilder);
+
+            McpClientBuilder.create("cancel")
+                    .modernProtocol()
+                    .stdioTransport("unused")
+                    .buildAsync()
+                    .subscribe(subscriber);
 
             verify(transport).close();
         }
