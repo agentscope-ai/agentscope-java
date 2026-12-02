@@ -18,8 +18,12 @@ package io.agentscope.harness.agent.sandbox.impl.docker;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.agentscope.harness.agent.sandbox.SandboxErrorCode;
+import io.agentscope.harness.agent.sandbox.SandboxException;
 import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -30,6 +34,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Regression tests for issue #3644: the container name is derived from the session id, so a
@@ -54,6 +60,7 @@ class DockerSandboxContainerReconcileTest {
         private final List<String> calls = new ArrayList<>();
         private int created;
         private boolean daemonUnreachable;
+        private CliResult idProbeResult;
 
         FakeDocker(DockerSandboxState state) {
             super(state);
@@ -128,7 +135,7 @@ class DockerSandboxContainerReconcileTest {
                 return new CliResult(1, "", "Error: No such object: " + target);
             }
             if (format.contains("{{.Id}}")) {
-                return new CliResult(0, id, "");
+                return idProbeResult != null ? idProbeResult : new CliResult(0, id, "");
             }
             return new CliResult(0, runningIds.contains(id) ? "true" : "false", "");
         }
@@ -178,6 +185,33 @@ class DockerSandboxContainerReconcileTest {
         assertFalse(
                 sandbox.createdAnyContainer(),
                 "a second container must never be created under a claimed name");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void startRejectsAdoptionWhenTheIdProbeDoesNotSupplyAnId(boolean probeFails) {
+        DockerSandboxState state = stateWithContainerId("stale-id");
+        FakeDocker sandbox = new FakeDocker(state);
+        sandbox.createContainer(CONTAINER_NAME, "live-id", true);
+        sandbox.idProbeResult =
+                probeFails
+                        ? new DockerSandbox.CliResult(1, "", "daemon connection lost")
+                        : new DockerSandbox.CliResult(0, "", "");
+
+        SandboxException.SandboxRuntimeException error =
+                assertThrows(SandboxException.SandboxRuntimeException.class, sandbox::start);
+
+        assertEquals(SandboxErrorCode.WORKSPACE_START_ERROR, error.getErrorCode());
+        assertTrue(error.getMessage().contains(CONTAINER_NAME), error::getMessage);
+        assertTrue(
+                error.getMessage()
+                        .contains(probeFails ? "daemon connection lost" : "no container ID"),
+                error::getMessage);
+        assertNull(state.getContainerId());
+        assertFalse(state.isWorkspaceRootReady());
+        assertFalse(sandbox.isRunning());
+        assertFalse(sandbox.createdAnyContainer());
+        assertFalse(sandbox.calls.stream().anyMatch(c -> c.startsWith("docker exec ")));
     }
 
     @Test

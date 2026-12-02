@@ -557,11 +557,24 @@ public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTra
         return false;
     }
 
-    private void adoptContainer(String containerName) {
-        String resolved = resolveContainerId(containerName);
-        if (resolved != null) {
-            dockerState.setContainerId(resolved);
+    private void adoptContainer(String containerName) throws Exception {
+        CliResult result = runDockerCli(10, "docker", "inspect", "-f", "{{.Id}}", containerName);
+        if (!result.succeeded()) {
+            throw new SandboxException.SandboxRuntimeException(
+                    SandboxErrorCode.WORKSPACE_START_ERROR,
+                    "Failed to resolve Docker container ID for "
+                            + containerName
+                            + " (exit="
+                            + result.exitCode()
+                            + "): "
+                            + result.stderr());
         }
+        if (result.stdout().isBlank()) {
+            throw new SandboxException.SandboxRuntimeException(
+                    SandboxErrorCode.WORKSPACE_START_ERROR,
+                    "docker inspect returned no container ID for " + containerName);
+        }
+        dockerState.setContainerId(result.stdout());
         dockerState.setContainerName(containerName);
         // The workspace inside an adopted container has unknown provenance.
         dockerState.setWorkspaceRootReady(false);
@@ -706,26 +719,6 @@ public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTra
                     identifier,
                     e.getMessage());
             return ContainerState.UNKNOWN;
-        }
-    }
-
-    /**
-     * Resolves the id of a container by name.
-     *
-     * @param containerName the container name
-     * @return the container id, or {@code null} when it cannot be resolved
-     */
-    private String resolveContainerId(String containerName) {
-        try {
-            CliResult result =
-                    runDockerCli(10, "docker", "inspect", "-f", "{{.Id}}", containerName);
-            return result.succeeded() && !result.stdout().isBlank() ? result.stdout() : null;
-        } catch (Exception e) {
-            log.debug(
-                    "[sandbox-docker] Failed to resolve id of container {}: {}",
-                    containerName,
-                    e.getMessage());
-            return null;
         }
     }
 
