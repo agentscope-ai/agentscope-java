@@ -88,8 +88,15 @@ public final class SseHandsExecutor implements ManagedExecutor, BatchDispatchExe
                         route,
                         storage.records(),
                         backend,
-                        batch -> mailbox.publish(new Message(batch, null)),
-                        control -> mailbox.publish(new Message(null, control)),
+                        publication -> {
+                            var batch = publication.batch();
+                            mailbox.publish(new Message(batch, null));
+                            executor.acknowledge(batch);
+                        },
+                        control -> {
+                            mailbox.publish(new Message(null, control));
+                            executor.acknowledgeCancellation(control);
+                        },
                         retryInterval,
                         responseTimeout,
                         liveEvents);

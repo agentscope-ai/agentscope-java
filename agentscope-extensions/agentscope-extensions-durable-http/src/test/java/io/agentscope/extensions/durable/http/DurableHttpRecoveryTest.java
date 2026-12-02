@@ -17,6 +17,7 @@ package io.agentscope.extensions.durable.http;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -85,6 +86,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import reactor.core.publisher.Flux;
@@ -127,6 +129,55 @@ class DurableHttpRecoveryTest {
                 for (var schema : schemas.values())
                     statement.execute("DROP SCHEMA " + schema + " CASCADE");
             }
+    }
+
+    @Test
+    void durableMailboxConfirmsExecutionAndCancellationWithoutAConnectedWorker() throws Exception {
+        var execute = request("mailbox", "execute", "x");
+        var cancel = request("mailbox", "cancel", "x");
+        try (var records = open(directory.resolve("confirmed.db"));
+                var executor = new SseHandsExecutor(POLL, Duration.ofMinutes(1), POLL, POLL)) {
+            var backend = new TransactionalSessionBackend(records);
+            executor.bind("hands", backend, LiveEvents.none());
+            executor.startExecution(execute);
+            executor.cancel(cancel, null);
+            executor.open();
+            var mailbox = new HandsMailbox(records, "hands", Duration.ofMinutes(1));
+            var seen = new ArrayList<String>();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(AWAIT_DEADLINE_SECONDS);
+            while (seen.size() < 2 && System.nanoTime() < deadline) {
+                var delivery = mailbox.claim();
+                if (delivery == null) {
+                    Thread.sleep(POLL.toMillis());
+                } else {
+                    var message = delivery.message();
+                    seen.add(message.id());
+                    assertTrue(
+                            mailbox.acknowledge(
+                                    new HandsMailbox.Receipt(
+                                            message.id(), delivery.token(), message.session())));
+                }
+            }
+            assertTrue(seen.contains(ExecutionMessages.batch(List.of(execute)).batchId()));
+            assertTrue(seen.contains(ExecutionMessages.command(Kind.CANCEL, cancel).commandId()));
+            // Let both publication leases expire without sending any Hands update.
+            Thread.sleep(4 * POLL.toMillis());
+            executor.close();
+            var retries = new ArrayList<String>();
+            var replacement =
+                    new QueuedExecutor(
+                            "hands",
+                            records,
+                            backend,
+                            publication -> retries.add(publication.batch().batchId()),
+                            control -> retries.add(control.commandId()),
+                            POLL,
+                            POLL,
+                            LiveEvents.none());
+            replacement.tick(Assertions::fail);
+            assertTrue(retries.isEmpty());
+            assertNull(mailbox.claim());
+        }
     }
 
     private static ExecutionRequest request(String session, String id, String data) {
