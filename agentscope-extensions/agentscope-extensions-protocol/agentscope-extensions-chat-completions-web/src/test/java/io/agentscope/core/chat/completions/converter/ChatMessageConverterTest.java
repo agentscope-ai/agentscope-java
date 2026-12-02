@@ -401,8 +401,31 @@ class ChatMessageConverterTest {
         private final ObjectMapper mapper = new ObjectMapper();
 
         @Test
-        @DisplayName("Should convert text and image parts in order")
-        void shouldConvertTextAndImagePartsInOrder() throws Exception {
+        @DisplayName("Should reject remote image URLs by default")
+        void shouldRejectRemoteImageUrlsByDefault() throws Exception {
+            ChatMessage chatMsg =
+                    mapper.readValue(
+                            """
+                            {"role": "user", "content": [
+                              {"type": "text", "text": "What is in this image?"},
+                              {"type": "image_url", "image_url": {
+                                "url": "https://example.com/cat.png"}}
+                            ]}
+                            """,
+                            ChatMessage.class);
+
+            IllegalArgumentException exception =
+                    assertThrows(
+                            IllegalArgumentException.class,
+                            () -> converter.convertMessages(List.of(chatMsg)));
+            assertTrue(exception.getMessage().contains("Remote image URLs are disabled"));
+            assertTrue(exception.getMessage().contains("SSRF"));
+        }
+
+        @Test
+        @DisplayName("Should accept remote image URLs when explicitly enabled")
+        void shouldAcceptRemoteImageUrlsWhenEnabled() throws Exception {
+            ChatMessageConverter enabledConverter = new ChatMessageConverter(true);
             ChatMessage chatMsg =
                     mapper.readValue(
                             """
@@ -416,7 +439,7 @@ class ChatMessageConverterTest {
                             """,
                             ChatMessage.class);
 
-            Msg msg = converter.convertMessages(List.of(chatMsg)).get(0);
+            Msg msg = enabledConverter.convertMessages(List.of(chatMsg)).get(0);
 
             assertEquals(MsgRole.USER, msg.getRole());
             List<ContentBlock> blocks = msg.getContent();
@@ -432,6 +455,31 @@ class ChatMessageConverterTest {
             Base64Source source = assertInstanceOf(Base64Source.class, inline.getSource());
             assertEquals("image/jpeg", source.getMediaType());
             assertEquals("/9j/4AAQ", source.getData());
+        }
+
+        @Test
+        @DisplayName("Should always accept inline base64 images")
+        void shouldAlwaysAcceptInlineBase64Images() throws Exception {
+            ChatMessage chatMsg =
+                    mapper.readValue(
+                            """
+                            {"role": "user", "content": [
+                              {"type": "text", "text": "What is this?"},
+                              {"type": "image_url", "image_url": {
+                                "url": "data:image/png;base64,iVBORw0KGgo="}}
+                            ]}
+                            """,
+                            ChatMessage.class);
+
+            Msg msg = converter.convertMessages(List.of(chatMsg)).get(0);
+
+            assertEquals(MsgRole.USER, msg.getRole());
+            List<ContentBlock> blocks = msg.getContent();
+            assertEquals(2, blocks.size());
+            ImageBlock inline = assertInstanceOf(ImageBlock.class, blocks.get(1));
+            Base64Source source = assertInstanceOf(Base64Source.class, inline.getSource());
+            assertEquals("image/png", source.getMediaType());
+            assertEquals("iVBORw0KGgo=", source.getData());
         }
 
         @Test

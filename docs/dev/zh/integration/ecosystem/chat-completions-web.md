@@ -49,12 +49,20 @@ Flux<ChatCompletionsChunk> stream = adapter.stream(agent, request);
 | content part | 转换结果 |
 | --- | --- |
 | `{"type": "text", "text": "..."}` | `TextBlock` |
-| `{"type": "image_url", "image_url": {"url": "https://..."}}` | 带 `URLSource` 的 `ImageBlock` |
+| `{"type": "image_url", "image_url": {"url": "https://..."}}` | 带 `URLSource` 的 `ImageBlock`（需开启远程图片地址） |
 | `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}` | 带 `Base64Source` 的 `ImageBlock` |
 
 其他类型的 part（如 `input_audio`、`file`）和其他形式的图片地址（如本地路径、`file://` 地址）会在反序列化时失败，starter 对这类请求返回 HTTP 400。拒绝本地路径是为了不让客户端借此读取服务器上的文件。
 
-远程图片地址会原样交给 Agent 使用的模型。部分模型集成（如 Gemini、Ollama）会由服务器自己去下载这些图片；如果不受信任的客户端也能访问这个端点，请限制服务器的出站网络访问。
+远程 HTTP(S) 图片地址默认会被拒绝，starter 返回 HTTP 400。部分模型集成（如 Gemini、Ollama）会由服务器自己去下载远程图片，如果接受不受信任客户端传来的地址，对方就能让服务器向它能访问到的任意地址发请求。只有在端点只对受信任的客户端开放，或服务器的出站网络访问已受限时，才开启这个选项：
+
+```yaml
+agentscope:
+  chat-completions:
+    allow-remote-image-urls: true
+```
+
+不使用 starter 时，在创建转换器时传入：`new ChatMessageConverter(true)`。
 
 ## 在 Spring Boot 里暴露 SSE
 
