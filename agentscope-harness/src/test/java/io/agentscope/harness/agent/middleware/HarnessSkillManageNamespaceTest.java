@@ -24,6 +24,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.journal.InMemoryThreadJournalStore;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
@@ -63,6 +64,7 @@ class HarnessSkillManageNamespaceTest {
         try (HarnessAgent agent =
                 HarnessAgent.builder()
                         .name("assistant")
+                        .threadJournalStore(new InMemoryThreadJournalStore())
                         .model(neverRespondingModel())
                         .workspace(workspace)
                         .enableSkillManageTool(SkillManageConfig.defaults())
@@ -161,6 +163,7 @@ class HarnessSkillManageNamespaceTest {
         try (HarnessAgent agent =
                 HarnessAgent.builder()
                         .name("assistant")
+                        .threadJournalStore(new InMemoryThreadJournalStore())
                         .model(neverRespondingModel())
                         .workspace(workspace)
                         .enableSkillManageTool(SkillManageConfig.defaults())

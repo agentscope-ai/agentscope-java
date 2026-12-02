@@ -231,12 +231,10 @@ HarnessAgent.builder()
 
 ## 给 agent 自己用的记忆工具
 
-启用记忆能力时，agent 自动获得四个工具：
+启用记忆能力时，agent 自动获得两个工具：
 
-- `memory_search query="..."` —— 关键词扫 `MEMORY.md` + `memory/*.md`
+- `memory_search query="..."` —— 关键词扫 `MEMORY.md` + `memory/*.md`，最多返回 30 条命中
 - `memory_get path="memory/2026-06-02.md" startLine=10 endLine=40` —— 读指定行范围
-- `memory_save content="..."` —— 通过 `MEMORY.md` 与每日台账持久化记忆
-- `session_search query="..."` —— 搜索过往会话记录
 
 模型在看到 `MEMORY.md` 已被截断的提示时通常会自己调 `memory_search` 找老内容。
 
@@ -249,6 +247,8 @@ HarnessAgent.builder()
 - 清理超过 `sessionRetentionDays`（默认 180 天）的会话日志
 
 进入维护流程不一定会调用模型：如果自上次成功合并以来没有新增日流水账内容，consolidation 会跳过 LLM 请求。`FlushTrigger.never()` 不会关闭这条维护路径。
+
+合并结果设有提交门：只有**完整**（未被模型输出上限截断）、纯文本、非空且不超过 `consolidationMaxTokens` 正文目标的结果，在写入 `MEMORY.md` 并确认成功后，才会推进合并水位（watermark）。截断、混入工具调用、超目标、模型异常或写入前取消时，原 `MEMORY.md` 与水位保持原样。写入未确认时，记忆正文可能已经改变，但水位不会推进，下一次维护仍会对同一批流水账重试。合并调用走仅预算检查的辅助边界：不携带父对话历史、工具或任务投影，也不会递归触发压缩。
 
 所有阈值都可以通过 `.memory(MemoryConfig.builder()...)` 调，绝大多数项目不需要碰。
 

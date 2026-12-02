@@ -28,6 +28,7 @@ import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 /**
  * Abstract filesystem API for agents: list, read, write, edit, grep, glob, upload, download.
@@ -42,6 +43,16 @@ import java.util.Map;
  * should pass {@link RuntimeContext#empty()}.
  */
 public interface AbstractFilesystem {
+    /** Run a synchronous set of related reads using one view when the backend supports it. */
+    default <T> T readSnapshot(Supplier<T> read) {
+        return read.get();
+    }
+
+    /** Optional durable atomic storage capability. No silent fallback to local or unversioned writes. */
+    default io.agentscope.core.journal.AtomicJournalStorage journalStorage(RuntimeContext context) {
+        throw new UnsupportedOperationException(
+                "Filesystem does not support durable session storage: " + getClass().getName());
+    }
 
     /**
      * List all files in a directory with metadata.
@@ -64,7 +75,9 @@ public interface AbstractFilesystem {
     ReadResult read(RuntimeContext runtimeContext, String filePath, int offset, int limit);
 
     /**
-     * Write content to a new file, error if file already exists.
+     * Write content to a new file, failing if the path already exists. Atomicity across concurrent
+     * calls depends on the backend; callers that require exactly one concurrent create to succeed
+     * must use a backend that provides atomic create-if-absent behavior.
      *
      * @param runtimeContext per-call agent runtime; {@link RuntimeContext#empty()} when none
      * @param filePath absolute path where the file should be created

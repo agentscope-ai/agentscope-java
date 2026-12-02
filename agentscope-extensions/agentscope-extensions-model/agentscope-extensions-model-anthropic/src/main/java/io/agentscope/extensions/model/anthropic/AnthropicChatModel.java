@@ -18,6 +18,7 @@ package io.agentscope.extensions.model.anthropic;
 import com.anthropic.client.AnthropicClient;
 import com.anthropic.client.okhttp.AnthropicOkHttpClient;
 import com.anthropic.core.http.StreamResponse;
+import com.anthropic.errors.AnthropicServiceException;
 import com.anthropic.models.messages.MessageCreateParams;
 import com.anthropic.models.messages.MessageParam;
 import com.anthropic.models.messages.RawMessageStreamEvent;
@@ -28,20 +29,26 @@ import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ModelContextWindows;
 import io.agentscope.core.model.ModelException;
+import io.agentscope.core.model.ModelSchedulers;
 import io.agentscope.core.model.ModelUtils;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.model.transport.ProxyConfig;
+import io.agentscope.core.tool.search.ToolSearchMode;
 import io.agentscope.extensions.model.anthropic.formatter.AnthropicBaseFormatter;
 import io.agentscope.extensions.model.anthropic.formatter.AnthropicChatFormatter;
 import io.agentscope.extensions.model.anthropic.formatter.AnthropicResponseParser;
+import io.agentscope.extensions.model.anthropic.formatter.AnthropicToolsHelper;
+import io.agentscope.extensions.model.anthropic.tool.AnthropicServerTool;
 import java.net.Proxy;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import reactor.core.Exceptions;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
-import reactor.core.scheduler.Schedulers;
 
 /**
  * Anthropic Chat Model implementation using the official Anthropic Java SDK.
@@ -56,7 +63,7 @@ import reactor.core.scheduler.Schedulers;
  *
  * <ul>
  * <li>System messages are handled via the system parameter, not as messages
- * <li>Tool results must be in separate user messages
+ * <li>All results for a tool batch must be in one following user message
  * <li>Supports Claude models (claude-3-*, claude-sonnet-*, etc.)
  * </ul>
  */
@@ -71,6 +78,17 @@ public class AnthropicChatModel extends ChatModelBase {
     private final AnthropicClient client;
     private final GenerateOptions defaultOptions;
     private final AnthropicBaseFormatter formatter;
+    private final List<AnthropicServerTool> serverTools;
+
+    @Override
+    public boolean observesProviderAttempts() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsToolChoiceSpecific() {
+        return true;
+    }
 
     public AnthropicChatModel(
             String baseUrl,
@@ -90,6 +108,44 @@ public class AnthropicChatModel extends ChatModelBase {
                 defaultOptions,
                 formatter,
                 proxyConfig,
+                null,
+                cacheTtl);
+    }
+
+    /**
+     * Creates a new Anthropic chat model instance with built-in server tools enabled.
+     *
+     * @param baseUrl        the base URL for Anthropic API (null for default)
+     * @param apiKey         the API key for authentication (null to load from
+     *                       ANTHROPIC_API_KEY env var)
+     * @param modelName      the model name to use
+     * @param streamEnabled  whether streaming should be enabled
+     * @param defaultOptions default generation options
+     * @param formatter      the message formatter to use (null for default)
+     * @param proxyConfig    the proxy configuration (null for no proxy)
+     * @param serverTools    Anthropic built-in server tools to enable
+     * @param cacheTtl       the TTL for prompt-caching markers (null for default 5m)
+     */
+    public AnthropicChatModel(
+            String baseUrl,
+            String apiKey,
+            String modelName,
+            boolean streamEnabled,
+            GenerateOptions defaultOptions,
+            AnthropicBaseFormatter formatter,
+            ProxyConfig proxyConfig,
+            List<AnthropicServerTool> serverTools,
+            String cacheTtl) {
+        this(
+                baseUrl,
+                apiKey,
+                null,
+                modelName,
+                streamEnabled,
+                defaultOptions,
+                formatter,
+                proxyConfig,
+                serverTools,
                 cacheTtl);
     }
 
@@ -119,6 +175,47 @@ public class AnthropicChatModel extends ChatModelBase {
             AnthropicBaseFormatter formatter,
             ProxyConfig proxyConfig,
             String cacheTtl) {
+        this(
+                baseUrl,
+                apiKey,
+                authToken,
+                modelName,
+                streamEnabled,
+                defaultOptions,
+                formatter,
+                proxyConfig,
+                null,
+                cacheTtl);
+    }
+
+    /**
+     * Creates an Anthropic chat model with optional bearer authentication and built-in server tools.
+     *
+     * <p>{@code apiKey} and {@code authToken} are mutually exclusive.
+     *
+     * @param baseUrl the base URL for the Anthropic API (null for default)
+     * @param apiKey the API key for authentication (null to omit)
+     * @param authToken the bearer token without the {@code Bearer } prefix (null to omit)
+     * @param modelName the model name to use
+     * @param streamEnabled whether streaming should be enabled
+     * @param defaultOptions default generation options
+     * @param formatter the message formatter to use (null for the default formatter)
+     * @param proxyConfig the proxy configuration (null for no proxy)
+     * @param serverTools Anthropic built-in server tools to enable
+     * @param cacheTtl the TTL for prompt-caching markers (null for default 5m)
+     * @throws IllegalArgumentException if both API key and bearer token are configured
+     */
+    public AnthropicChatModel(
+            String baseUrl,
+            String apiKey,
+            String authToken,
+            String modelName,
+            boolean streamEnabled,
+            GenerateOptions defaultOptions,
+            AnthropicBaseFormatter formatter,
+            ProxyConfig proxyConfig,
+            List<AnthropicServerTool> serverTools,
+            String cacheTtl) {
         if (apiKey != null && authToken != null) {
             throw new IllegalArgumentException(
                     "apiKey and authToken are mutually exclusive; configure only one credential");
@@ -130,13 +227,15 @@ public class AnthropicChatModel extends ChatModelBase {
         this.defaultOptions =
                 defaultOptions != null ? defaultOptions : GenerateOptions.builder().build();
         this.formatter = formatter != null ? formatter : new AnthropicChatFormatter();
+        this.serverTools = serverTools != null ? List.copyOf(serverTools) : List.of();
         this.formatter.cacheTtl(cacheTtl);
 
         // Initialize Anthropic client
-        AnthropicOkHttpClient.Builder clientBuilder = AnthropicOkHttpClient.builder();
+        // ModelUtils records each framework retry before invoking the provider.
+        AnthropicOkHttpClient.Builder clientBuilder = AnthropicOkHttpClient.builder().maxRetries(0);
 
         if (apiKey != null) {
-            clientBuilder.apiKey(apiKey);
+            clientBuilder.putHeader("X-Api-Key", apiKey);
         }
 
         if (authToken != null) {
@@ -235,13 +334,13 @@ public class AnthropicChatModel extends ChatModelBase {
                                 // Apply generation options via formatter
                                 formatter.applyOptions(paramsBuilder, options, defaultOptions);
 
-                                // Add tools if provided
-                                if (tools != null && !tools.isEmpty()) {
-                                    formatter.applyTools(paramsBuilder, tools);
-                                }
+                                // Add client and server tools through one path so name
+                                // validation, tool choice, and parallel tool use cover both.
+                                formatter.applyTools(paramsBuilder, tools, serverTools);
 
                                 // Create the request
                                 MessageCreateParams params = paramsBuilder.build();
+                                AnthropicToolsHelper.validateMessageHistory(params);
 
                                 if (streamEnabled) {
                                     // Make streaming API call
@@ -250,9 +349,7 @@ public class AnthropicChatModel extends ChatModelBase {
 
                                     // Convert the SDK's Stream to Flux
                                     return AnthropicResponseParser.parseStreamEvents(
-                                                    Flux.fromStream(streamResponse.stream())
-                                                            .subscribeOn(
-                                                                    Schedulers.boundedElastic()),
+                                                    Flux.fromStream(streamResponse.stream()),
                                                     startTime)
                                             .doFinally(
                                                     signalType -> {
@@ -287,7 +384,44 @@ public class AnthropicChatModel extends ChatModelBase {
 
         // Apply timeout and retry if configured
         return ModelUtils.applyTimeoutAndRetry(
-                responseFlux, options, defaultOptions, modelName, "anthropic");
+                        responseFlux.subscribeOn(
+                                streamEnabled
+                                        ? ModelSchedulers.streams()
+                                        : ModelSchedulers.requests()),
+                        options,
+                        defaultOptions,
+                        modelName,
+                        "anthropic")
+                .onErrorMap(this::describeServiceError);
+    }
+
+    private Throwable describeServiceError(Throwable error) {
+        // Enrich the final failure so retry predicates still receive the original exception.
+        boolean exhausted = Exceptions.isRetryExhausted(error);
+        Throwable failure = exhausted ? error.getCause() : error;
+        Throwable cause = failure instanceof ModelException ? failure.getCause() : failure;
+        if (!(cause instanceof AnthropicServiceException serviceError)) {
+            return error;
+        }
+
+        var code = serviceError.errorCode();
+        var requestId = serviceError.requestId();
+        if (code.isEmpty() && requestId.isEmpty()) {
+            return error;
+        }
+
+        StringBuilder message =
+                new StringBuilder(
+                        Objects.toString(error.getMessage(), "Anthropic API request failed"));
+        if (exhausted) {
+            message.append(": ").append(failure.getMessage());
+        }
+        code.ifPresent(value -> message.append(" [error_code=").append(value).append(']'));
+        requestId.ifPresent(value -> message.append(" [request_id=").append(value).append(']'));
+        if (exhausted) {
+            return Exceptions.retryExhausted(message.toString(), failure);
+        }
+        return new ModelException(message.toString(), cause, modelName, "anthropic");
     }
 
     /**
@@ -298,6 +432,11 @@ public class AnthropicChatModel extends ChatModelBase {
     @Override
     public String getModelName() {
         return modelName;
+    }
+
+    @Override
+    public ToolSearchMode getToolSearchMode() {
+        return ToolSearchMode.DEFERRED;
     }
 
     /**
@@ -314,12 +453,13 @@ public class AnthropicChatModel extends ChatModelBase {
         private String baseUrl;
         private String apiKey;
         private String authToken;
-        private String modelName = "claude-sonnet-4-5-20250929";
+        private String modelName = "claude-sonnet-5-5";
         private boolean streamEnabled = true;
         private GenerateOptions defaultOptions;
         private AnthropicBaseFormatter formatter;
         private ProxyConfig proxyConfig;
         private int contextWindowSize = -1;
+        private final List<AnthropicServerTool> serverTools = new ArrayList<>();
         private String cacheTtl;
 
         /**
@@ -434,6 +574,21 @@ public class AnthropicChatModel extends ChatModelBase {
         }
 
         /**
+         * Adds an Anthropic built-in server tool (e.g. web search) to enable on every request.
+         * Server tools are executed on Anthropic's infrastructure within a single model call,
+         * independently of client tools registered in the toolkit.
+         *
+         * @param serverTool the server tool definition
+         * @return this builder
+         */
+        public Builder addServerTool(AnthropicServerTool serverTool) {
+            if (serverTool != null) {
+                this.serverTools.add(serverTool);
+            }
+            return this;
+        }
+
+        /**
          * Builds the AnthropicChatModel instance.
          *
          * @return a new AnthropicChatModel
@@ -449,11 +604,13 @@ public class AnthropicChatModel extends ChatModelBase {
                             defaultOptions,
                             formatter,
                             proxyConfig,
+                            serverTools,
                             cacheTtl);
             model.setContextWindowSize(
                     contextWindowSize >= 0
                             ? contextWindowSize
-                            : ModelContextWindows.lookup(modelName, ModelContextWindows.ANTHROPIC));
+                            : ModelContextWindows.resolve(
+                                    modelName, ModelContextWindows.ANTHROPIC));
             return model;
         }
     }

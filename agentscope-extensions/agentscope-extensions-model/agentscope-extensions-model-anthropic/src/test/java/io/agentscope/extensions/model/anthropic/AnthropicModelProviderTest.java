@@ -25,12 +25,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.ExecutionConfig;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ModelCreationContext;
 import io.agentscope.core.model.ModelRegistry;
 import io.agentscope.core.model.transport.ProxyConfig;
 import java.time.Duration;
+import java.util.List;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import okhttp3.mockwebserver.RecordedRequest;
@@ -79,6 +81,42 @@ class AnthropicModelProviderTest {
         assertTrue(model instanceof AnthropicChatModel);
         assertTrue(model.getModelName().equals("claude-sonnet-4.5"));
         assertEquals(200000, model.getContextWindowSize());
+    }
+
+    @Test
+    void sdkDoesNotRetryOutsideTheFrameworkAttemptBudget() throws Exception {
+        try (var server = new MockWebServer()) {
+            server.start();
+            for (int attempt = 0; attempt < 3; attempt++) {
+                server.enqueue(
+                        new MockResponse()
+                                .setResponseCode(429)
+                                .setHeader("Content-Type", "application/json")
+                                .setHeader("Retry-After", "0")
+                                .setBody(
+                                        """
+                                        {"type":"error","error":{"type":"rate_limit_error","message":"fixture"}}
+                                        """));
+            }
+            var model =
+                    AnthropicChatModel.builder()
+                            .apiKey("test")
+                            .baseUrl(server.url("/").toString())
+                            .modelName("claude-sonnet-4.5")
+                            .stream(false)
+                            .build();
+            var message = Msg.builder().role(MsgRole.USER).textContent("Hello").build();
+            var options =
+                    GenerateOptions.builder()
+                            .executionConfig(ExecutionConfig.builder().maxAttempts(1).build())
+                            .build();
+            assertThrows(
+                    RuntimeException.class,
+                    () ->
+                            model.stream(List.of(message), List.of(), options)
+                                    .blockLast(Duration.ofSeconds(10)));
+            assertEquals(1, server.getRequestCount());
+        }
     }
 
     @Test
