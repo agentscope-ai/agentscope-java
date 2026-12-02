@@ -607,7 +607,7 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
         ordered.addAll(state);
         ordered.addAll(references);
         if (catalog != null) {
-            // 避免请求以 assistant 消息结尾，被模型解释为预填充。
+            // A trailing assistant message can be interpreted as a prefill.
             int end = ordered.size();
             if (end > 0 && ordered.get(end - 1).getRole() == MsgRole.ASSISTANT) {
                 ordered.add(catalog);

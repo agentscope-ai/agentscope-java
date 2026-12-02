@@ -244,7 +244,7 @@ public abstract class AnthropicBaseFormatter
     /** TTL for ephemeral cache control, set once at model construction. */
     private String cacheTtl;
 
-    // 用对象身份区分框架生成的自动断点和内容相同的显式断点。
+    // Distinguish framework-managed automatic markers from explicit ones by object identity.
     private CacheControlEphemeral automaticPrefixCacheControl =
             CacheControlEphemeral.builder().build();
 

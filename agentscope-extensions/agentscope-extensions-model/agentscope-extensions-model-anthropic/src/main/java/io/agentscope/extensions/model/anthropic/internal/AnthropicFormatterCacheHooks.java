@@ -22,7 +22,7 @@ import io.agentscope.extensions.model.anthropic.formatter.AnthropicChatFormatter
 import io.agentscope.extensions.model.anthropic.formatter.AnthropicMultiAgentFormatter;
 import java.util.List;
 
-/** Anthropic formatter 的内部缓存扩展点兼容路由。 */
+/** Internal compatibility routing for Anthropic formatter prompt-caching hooks. */
 public final class AnthropicFormatterCacheHooks {
 
     private AnthropicFormatterCacheHooks() {}
@@ -70,7 +70,7 @@ public final class AnthropicFormatterCacheHooks {
                 current.getDeclaredMethod(name, parameters);
                 return current;
             } catch (NoSuchMethodException ignored) {
-                // 继续查找继承的扩展点。
+                // Continue walking up the superclass chain.
             }
         }
         return null;
@@ -88,7 +88,7 @@ public final class AnthropicFormatterCacheHooks {
                 || declaringClass == AnthropicMultiAgentFormatter.class;
     }
 
-    /** 根据实际覆写的格式化入口选择请求级缓存策略。 */
+    /** Selects request-scoped cache control based on the formatter hooks actually overridden. */
     public static boolean usesRequestScopedCacheControl(AnthropicBaseFormatter formatter) {
         return CACHE_HOOKS.get(formatter.getClass()).requestScoped();
     }

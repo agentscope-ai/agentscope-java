@@ -121,7 +121,7 @@ public class AnthropicMessageConverter {
                     if (msg.getRole() == MsgRole.ASSISTANT) {
                         result.add(regular);
                         if (cacheDirectives != null) {
-                            // 指令归到此源消息最后输出的工具结果。
+                            // Defer the source message directive to its final tool-result message.
                             boolean excluded =
                                     Boolean.FALSE.equals(directive)
                                             || PromptCacheMetadata.isThinkingOnly(nonToolBlocks);

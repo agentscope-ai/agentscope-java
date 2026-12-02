@@ -25,10 +25,10 @@ import io.agentscope.core.model.GenerateOptions;
 import java.util.List;
 import java.util.Map;
 
-/** Harness 和模型扩展之间的内部缓存元数据协议。 */
+/** Internal prompt-caching metadata protocol shared between Harness and model extensions. */
 public final class PromptCacheMetadata {
 
-    /** 该消息位于持久历史之后，属于请求专用投影。 */
+    /** Marks a request-only projection placed after durable conversation history. */
     public static final String CACHE_CONTROL_PROJECTION = "_cache_control_projection";
 
     private PromptCacheMetadata() {}
