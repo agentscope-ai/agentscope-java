@@ -18,6 +18,8 @@ package io.agentscope.harness.agent.context;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.AgentExecutionHost;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.internal.PromptCacheMetadata;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.ToolResultBlock;
@@ -512,7 +514,7 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                                             kind))
                             .build());
         }
-        return layout(copy(input, List.copyOf(messages)), canonical);
+        return layout(copy(input, List.copyOf(messages)), canonical, false);
     }
 
     private static String materialKind(ContextItem item) {
@@ -546,6 +548,11 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
 
     /** Stable layout: system, skills, conversation, pending deliveries, state, references. */
     private static ModelCallInput layout(ModelCallInput input, List<Msg> canonical) {
+        return layout(input, canonical, true);
+    }
+
+    private static ModelCallInput layout(
+            ModelCallInput input, List<Msg> canonical, boolean markTrailingCacheControl) {
         List<Msg> ordered = new ArrayList<>();
         List<Msg> systems =
                 input.messages().stream().filter(msg -> msg.getRole() == MsgRole.SYSTEM).toList();
@@ -595,19 +602,39 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
             }
         }
         int afterSystem = systems.isEmpty() ? 0 : 1;
+        int tailSize = deliveries.size() + state.size() + references.size();
         ordered.addAll(deliveries);
         ordered.addAll(state);
         ordered.addAll(references);
         if (catalog != null) {
             // A trailing assistant message can be interpreted as a prefill.
             int end = ordered.size();
-            ordered.add(
-                    end > 0 && ordered.get(end - 1).getRole() == MsgRole.ASSISTANT
-                            ? end
-                            : afterSystem,
-                    catalog);
+            if (end > 0 && ordered.get(end - 1).getRole() == MsgRole.ASSISTANT) {
+                ordered.add(catalog);
+                tailSize++;
+            } else {
+                ordered.add(afterSystem, catalog);
+            }
+        }
+        if (markTrailingCacheControl) {
+            ordered.subList(ordered.size() - tailSize, ordered.size())
+                    .replaceAll(HarnessContextBuilder::markTailProjection);
         }
         return copy(input, List.copyOf(ordered));
+    }
+
+    private static Msg markTailProjection(Msg msg) {
+        Map<String, Object> existing = msg.getMetadata();
+        Map<String, Object> updated =
+                existing == null ? new LinkedHashMap<>() : new LinkedHashMap<>(existing);
+        if (!updated.containsKey(MessageMetadataKeys.CACHE_CONTROL)) {
+            updated.put(MessageMetadataKeys.CACHE_CONTROL, Boolean.FALSE);
+        }
+        updated.put(PromptCacheMetadata.CACHE_CONTROL_PROJECTION, Boolean.TRUE);
+        if (updated.equals(existing)) {
+            return msg;
+        }
+        return msg.withMetadata(updated);
     }
 
     private ModelCallInput project(ModelCallInput input, ProjectionSnapshot state) {

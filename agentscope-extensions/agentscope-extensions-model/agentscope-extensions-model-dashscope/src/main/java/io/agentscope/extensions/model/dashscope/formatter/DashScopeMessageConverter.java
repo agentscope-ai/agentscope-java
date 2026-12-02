@@ -22,7 +22,6 @@ import io.agentscope.core.message.DataBlock;
 import io.agentscope.core.message.DocumentBlock;
 import io.agentscope.core.message.HintBlock;
 import io.agentscope.core.message.ImageBlock;
-import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
@@ -338,11 +337,7 @@ public class DashScopeMessageConverter {
      * @param result the converted DashScope message
      */
     void applyCacheControlFromMetadata(Msg msg, DashScopeMessage result) {
-        if (msg.getMetadata() == null) {
-            return;
-        }
-        Object cacheFlag = msg.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL);
-        if (Boolean.TRUE.equals(cacheFlag)) {
+        if (Boolean.TRUE.equals(DashScopeChatFormatter.cacheControlDirective(msg))) {
             DashScopeChatFormatter.setCacheControlOnContent(result);
         }
     }

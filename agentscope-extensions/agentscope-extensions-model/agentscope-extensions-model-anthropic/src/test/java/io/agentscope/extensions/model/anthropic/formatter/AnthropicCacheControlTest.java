@@ -28,12 +28,20 @@ import com.anthropic.models.messages.MessageParam;
 import com.anthropic.models.messages.TextBlockParam;
 import com.anthropic.models.messages.ThinkingBlockParam;
 import com.anthropic.models.messages.ToolUseBlockParam;
+import io.agentscope.core.internal.PromptCacheMetadata;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ToolSchema;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
@@ -58,6 +66,9 @@ class AnthropicCacheControlTest {
     }
 
     private static boolean lastBlockHasCacheControl(MessageParam param) {
+        if (!param.content().isContentBlockParams()) {
+            return false;
+        }
         List<ContentBlockParam> blocks = param.content().asContentBlockParams();
         ContentBlockParam last = blocks.get(blocks.size() - 1);
         if (last.isText()) {
@@ -403,6 +414,457 @@ class AnthropicCacheControlTest {
             List<TextBlockParam> blocks = params.system().get().asTextBlockParams();
             assertTrue(blocks.get(0).cacheControl().isPresent());
             assertFalse(blocks.get(0).cacheControl().get().ttl().isPresent());
+        }
+    }
+
+    @Nested
+    @DisplayName("request-scoped formatting and Msg.metadata CACHE_CONTROL")
+    class RequestScopedCacheControlTest {
+
+        private static Msg msgWithCache(MsgRole role, String text, Boolean cacheControl) {
+            Map<String, Object> metadata = new HashMap<>();
+            if (cacheControl != null) {
+                metadata.put(MessageMetadataKeys.CACHE_CONTROL, cacheControl);
+            }
+            return Msg.builder().role(role).textContent(text).metadata(metadata).build();
+        }
+
+        private static List<Msg> harnessConversationMessages() {
+            return List.of(
+                    userMsg("<available_skills>skill-a</available_skills>"),
+                    userMsg("Check weather"),
+                    Msg.builder()
+                            .role(MsgRole.ASSISTANT)
+                            .content(
+                                    ToolUseBlock.builder()
+                                            .id("call_1")
+                                            .name("weather")
+                                            .input(Map.of("city", "HZ"))
+                                            .build())
+                            .build(),
+                    Msg.builder()
+                            .role(MsgRole.TOOL)
+                            .content(
+                                    ToolResultBlock.of(
+                                            "call_1",
+                                            "weather",
+                                            TextBlock.builder().text("Sunny").build()))
+                            .build(),
+                    msgWithCache(MsgRole.USER, "<RUNTIME_STATE>session</RUNTIME_STATE>", false));
+        }
+
+        @Test
+        @DisplayName("harness tail exclusion falls back to the preceding tool_result block")
+        void harnessTailFallbackMarksToolResultAndSkipsTail() {
+            List<MessageParam> result =
+                    formatter.format(
+                            harnessConversationMessages(),
+                            GenerateOptions.builder().cacheControl(true).build());
+
+            assertEquals(5, result.size());
+            assertFalse(lastBlockHasCacheControl(result.get(0)));
+            assertFalse(lastBlockHasCacheControl(result.get(1)));
+            assertFalse(lastBlockHasCacheControl(result.get(2)));
+            assertTrue(lastBlockHasCacheControl(result.get(3)));
+            assertTrue(result.get(3).content().asContentBlockParams().get(0).isToolResult());
+            assertFalse(lastBlockHasCacheControl(result.get(4)));
+        }
+
+        @Test
+        @DisplayName("disabled cacheControl produces zero automatic markers")
+        void disabledCacheControlProducesNoMarkers() {
+            List<Msg> messages = harnessConversationMessages();
+            for (GenerateOptions opts :
+                    new GenerateOptions[] {
+                        null, GenerateOptions.builder().cacheControl(false).build()
+                    }) {
+                List<MessageParam> result = formatter.format(messages, opts);
+                assertEquals(5, result.size());
+                for (MessageParam param : result) {
+                    assertFalse(lastBlockHasCacheControl(param));
+                }
+            }
+        }
+
+        @Test
+        @DisplayName("explicit CACHE_CONTROL=true works when global cacheControl is disabled")
+        void explicitTrueWorksWhenGlobalDisabled() {
+            formatter.cacheTtl("1h");
+            Msg explicit = msgWithCache(MsgRole.USER, "Cache me", true);
+
+            List<MessageParam> oneArg = formatter.format(List.of(explicit));
+            assertTrue(lastBlockHasCacheControl(oneArg.get(0)));
+            assertEquals(
+                    "1h",
+                    oneArg.get(0)
+                            .content()
+                            .asContentBlockParams()
+                            .get(0)
+                            .asText()
+                            .cacheControl()
+                            .get()
+                            .ttl()
+                            .get()
+                            .asString());
+
+            List<MessageParam> twoArg =
+                    formatter.format(
+                            List.of(explicit, userMsg("Tail")),
+                            GenerateOptions.builder().cacheControl(false).build());
+            assertTrue(lastBlockHasCacheControl(twoArg.get(0)));
+            assertFalse(lastBlockHasCacheControl(twoArg.get(1)));
+        }
+
+        @Test
+        @DisplayName("system message honors explicit CACHE_CONTROL=false and true metadata")
+        void systemMessageHonorsExplicitMetadata() {
+            Msg disabledSystem = msgWithCache(MsgRole.SYSTEM, "Volatile system", false);
+            MessageCreateParams.Builder disabledBuilder = createBuilder();
+            formatter.applySystemMessage(disabledBuilder, List.of(disabledSystem), true);
+            MessageCreateParams disabledParams = disabledBuilder.build();
+            assertTrue(disabledParams.system().get().isString());
+
+            formatter.cacheTtl("1h");
+            Msg enabledSystem = msgWithCache(MsgRole.SYSTEM, "Pinned system", true);
+            MessageCreateParams.Builder enabledBuilder = createBuilder();
+            formatter.applySystemMessage(enabledBuilder, List.of(enabledSystem), false);
+            MessageCreateParams enabledParams = enabledBuilder.build();
+            assertTrue(enabledParams.system().get().isTextBlockParams());
+            assertEquals(
+                    "1h",
+                    enabledParams
+                            .system()
+                            .get()
+                            .asTextBlockParams()
+                            .get(0)
+                            .cacheControl()
+                            .get()
+                            .ttl()
+                            .get()
+                            .asString());
+        }
+
+        @Test
+        @DisplayName("explicit true on durable tail stops backward scan before earlier messages")
+        void explicitTrueStopsBackwardScan() {
+            List<Msg> messages =
+                    List.of(
+                            userMsg("Earlier"),
+                            msgWithCache(MsgRole.USER, "Durable tail", true),
+                            msgWithCache(MsgRole.USER, "Session state", false));
+
+            List<MessageParam> result =
+                    formatter.format(
+                            messages, GenerateOptions.builder().cacheControl(true).build());
+
+            assertFalse(lastBlockHasCacheControl(result.get(0)));
+            assertTrue(lastBlockHasCacheControl(result.get(1)));
+            assertFalse(lastBlockHasCacheControl(result.get(2)));
+        }
+
+        @Test
+        @DisplayName("merged consecutive tool messages honor the last explicit Boolean directive")
+        void mergedToolMessagesUseLastExplicitDirective() {
+            Msg tool1True =
+                    Msg.builder()
+                            .role(MsgRole.TOOL)
+                            .content(
+                                    ToolResultBlock.of(
+                                            "c1", "t1", TextBlock.builder().text("r1").build()))
+                            .metadata(Map.of(MessageMetadataKeys.CACHE_CONTROL, true))
+                            .build();
+            Msg tool2Null =
+                    Msg.builder()
+                            .role(MsgRole.TOOL)
+                            .content(
+                                    ToolResultBlock.of(
+                                            "c2", "t2", TextBlock.builder().text("r2").build()))
+                            .build();
+            Msg tool3False =
+                    Msg.builder()
+                            .role(MsgRole.TOOL)
+                            .content(
+                                    ToolResultBlock.of(
+                                            "c3", "t3", TextBlock.builder().text("r3").build()))
+                            .metadata(Map.of(MessageMetadataKeys.CACHE_CONTROL, false))
+                            .build();
+
+            // [true, null] -> true wins even without global cacheControl
+            List<MessageParam> keepTrue = formatter.format(List.of(tool1True, tool2Null), null);
+            assertEquals(1, keepTrue.size());
+            assertTrue(lastBlockHasCacheControl(keepTrue.get(0)));
+
+            // [true, false] -> false overrides prior true and blocks automatic marker
+            List<MessageParam> overriddenFalse =
+                    formatter.format(
+                            List.of(tool1True, tool3False),
+                            GenerateOptions.builder().cacheControl(true).build());
+            assertEquals(1, overriddenFalse.size());
+            assertFalse(lastBlockHasCacheControl(overriddenFalse.get(0)));
+        }
+
+        @Test
+        @DisplayName("multi-agent formatter skips tail exclusion and honors merged directives")
+        void multiAgentFormatterRespectsTailExclusionAndMergedDirectives() {
+            AnthropicMultiAgentFormatter multiFormatter = new AnthropicMultiAgentFormatter();
+            List<MessageParam> result =
+                    multiFormatter.format(
+                            harnessConversationMessages(),
+                            GenerateOptions.builder().cacheControl(true).build());
+
+            // [0]=merged(skills, turn1), [1]=assistant(tool_use), [2]=user(tool_result),
+            // [3]=merged(session-state, CACHE_CONTROL=false)
+            assertEquals(4, result.size());
+            assertFalse(lastBlockHasCacheControl(result.get(0)));
+            assertFalse(lastBlockHasCacheControl(result.get(1)));
+            assertTrue(lastBlockHasCacheControl(result.get(2)));
+            assertFalse(lastBlockHasCacheControl(result.get(3)));
+
+            List<MessageParam> suppressedMerge =
+                    multiFormatter.format(
+                            List.of(
+                                    msgWithCache(MsgRole.USER, "Keep", true),
+                                    msgWithCache(MsgRole.ASSISTANT, "Exclude", false)),
+                            GenerateOptions.builder().cacheControl(true).build());
+            assertEquals(1, suppressedMerge.size());
+            assertFalse(lastBlockHasCacheControl(suppressedMerge.get(0)));
+        }
+
+        @Test
+        void preservesCacheBoundaryWithoutAToolSequence() {
+            var multi = new AnthropicMultiAgentFormatter();
+            Msg durable = msgWithCache(MsgRole.USER, "Keep", true);
+            Msg tail =
+                    userMsg("Tail")
+                            .withMetadata(
+                                    Map.of(
+                                            MessageMetadataKeys.CACHE_CONTROL, false,
+                                            PromptCacheMetadata.CACHE_CONTROL_PROJECTION, true));
+            for (boolean automatic : new boolean[] {false, true}) {
+                GenerateOptions options = GenerateOptions.builder().cacheControl(automatic).build();
+                List<MessageParam> result = multi.format(List.of(durable, tail), options);
+                assertEquals(2, result.size());
+                assertTrue(lastBlockHasCacheControl(result.get(0)));
+                assertFalse(lastBlockHasCacheControl(result.get(1)));
+                assertEquals(
+                        result.get(0),
+                        multi.format(
+                                        List.of(
+                                                durable,
+                                                tail.withContent(
+                                                        List.of(
+                                                                TextBlock.builder()
+                                                                        .text("Updated tail")
+                                                                        .build()))),
+                                        options)
+                                .get(0));
+            }
+            assertEquals(1, multi.format(List.of(userMsg("Keep"), tail)).size());
+        }
+
+        @Test
+        void thinkingWithEmptyTextSkipsAutomaticPlacementButHonorsExplicitTrue() {
+            Msg thinking =
+                    Msg.builder()
+                            .role(MsgRole.ASSISTANT)
+                            .content(
+                                    ThinkingBlock.builder().thinking("reasoning").build(),
+                                    TextBlock.builder().text("").build())
+                            .build();
+            Msg tail = msgWithCache(MsgRole.USER, "Tail", false);
+            GenerateOptions options = GenerateOptions.builder().cacheControl(true).build();
+            List<MessageParam> automatic =
+                    formatter.format(List.of(userMsg("Keep"), thinking, tail), options);
+            assertTrue(lastBlockHasCacheControl(automatic.get(0)));
+            assertFalse(
+                    automatic
+                            .get(1)
+                            .content()
+                            .asContentBlockParams()
+                            .get(0)
+                            .cacheControl()
+                            .isPresent());
+
+            Msg marked = thinking.withMetadata(Map.of(MessageMetadataKeys.CACHE_CONTROL, true));
+            List<MessageParam> explicit =
+                    formatter.format(List.of(userMsg("Keep"), marked, tail), options);
+            assertFalse(lastBlockHasCacheControl(explicit.get(0)));
+            var reasoning = explicit.get(1).content().asContentBlockParams().get(0).asText();
+            assertEquals("reasoning", reasoning.text());
+            assertTrue(reasoning.cacheControl().isPresent());
+            assertTrue(
+                    new AnthropicMultiAgentFormatter()
+                            .format(List.of(thinking), options).stream()
+                                    .noneMatch(
+                                            AnthropicCacheControlTest::lastBlockHasCacheControl));
+        }
+
+        @Test
+        void removingAutomaticSystemMarkerPreservesOtherSystemBlocks() {
+            var request = createBuilder();
+            formatter.applySystemMessage(
+                    request, List.of(msgWithCache(MsgRole.SYSTEM, "Framework text", null)), true);
+            TextBlockParam automatic =
+                    request.build().system().orElseThrow().asTextBlockParams().get(0);
+            TextBlockParam explicit =
+                    TextBlockParam.builder()
+                            .text("Caller text")
+                            .cacheControl(CacheControlEphemeral.builder().build())
+                            .build();
+            var prefix = request.systemOfTextBlockParams(List.of(automatic, explicit)).build();
+            List<MessageParam> messages =
+                    formatter.format(
+                            List.of(
+                                    msgWithCache(MsgRole.USER, "1", true),
+                                    msgWithCache(MsgRole.USER, "2", true),
+                                    msgWithCache(MsgRole.USER, "3", true)));
+
+            var result = AnthropicToolsHelper.applyCacheControlBudget(prefix, messages, formatter);
+            var blocks = result.system().orElseThrow().asTextBlockParams();
+            assertEquals(2, blocks.size());
+            assertEquals("Framework text", blocks.get(0).text());
+            assertTrue(blocks.get(0).cacheControl().isEmpty());
+            assertEquals(explicit, blocks.get(1));
+        }
+
+        @Test
+        void directScopedFormatRetainsInheritedPolicyAndLegacyDoFormat() {
+            var extended =
+                    new AnthropicChatFormatter() {
+                        @Override
+                        public ChatResponse parseResponse(Object response, Instant startTime) {
+                            return super.parseResponse(response, startTime);
+                        }
+                    };
+            GenerateOptions options = GenerateOptions.builder().cacheControl(true).build();
+            assertTrue(
+                    lastBlockHasCacheControl(
+                            extended.format(List.of(userMsg("Keep")), options).get(0)));
+
+            var legacy =
+                    new AnthropicChatFormatter() {
+                        @Override
+                        public List<MessageParam> doFormat(List<Msg> msgs) {
+                            return List.of(MessageParam.ofUser("Legacy doFormat"));
+                        }
+                    };
+            assertEquals(
+                    "Legacy doFormat",
+                    legacy.format(List.of(userMsg("Keep")), options).get(0).content().asString());
+
+            var multi =
+                    new AnthropicMultiAgentFormatter() {
+                        @Override
+                        public ChatResponse parseResponse(Object response, Instant startTime) {
+                            return super.parseResponse(response, startTime);
+                        }
+                    };
+            assertTrue(
+                    lastBlockHasCacheControl(
+                            multi.format(List.of(userMsg("Keep")), options).get(0)));
+        }
+
+        @Test
+        void ineligibleExplicitMarkerDoesNotStopFallback() {
+            Msg serverToolUse =
+                    Msg.builder()
+                            .role(MsgRole.ASSISTANT)
+                            .content(
+                                    ToolUseBlock.builder()
+                                            .id("srvtoolu_1")
+                                            .name("web_search")
+                                            .metadata(
+                                                    Map.of(ToolUseBlock.METADATA_SERVER_TOOL, true))
+                                            .build())
+                            .metadata(Map.of(MessageMetadataKeys.CACHE_CONTROL, true))
+                            .build();
+            List<MessageParam> result =
+                    formatter.format(
+                            List.of(
+                                    userMsg("Keep"),
+                                    serverToolUse,
+                                    msgWithCache(MsgRole.USER, "Tail", false)),
+                            GenerateOptions.builder().cacheControl(true).build());
+            assertTrue(lastBlockHasCacheControl(result.get(0)));
+            assertTrue(result.get(1).content().asContentBlockParams().get(0).isServerToolUse());
+            assertFalse(lastBlockHasCacheControl(result.get(2)));
+        }
+
+        @Test
+        void splitAssistantToolResultConsumesItsExplicitDirectiveOnce() {
+            Msg mixed =
+                    Msg.builder()
+                            .role(MsgRole.ASSISTANT)
+                            .content(
+                                    List.of(
+                                            TextBlock.builder().text("Done").build(),
+                                            ToolResultBlock.of(
+                                                    "c1",
+                                                    "t1",
+                                                    TextBlock.builder().text("r1").build())))
+                            .metadata(Map.of(MessageMetadataKeys.CACHE_CONTROL, true))
+                            .build();
+            List<MessageParam> result = formatter.format(List.of(mixed));
+            assertEquals(2, result.size());
+            assertFalse(lastBlockHasCacheControl(result.get(0)));
+            assertTrue(lastBlockHasCacheControl(result.get(1)));
+        }
+
+        @Test
+        @DisplayName("backward scan skips pure thinking-only message and marks preceding message")
+        void backwardScanSkipsThinkingOnlyMessage() {
+            MessageParam user = MessageParam.ofUser("Preceding user");
+            MessageParam thinkingOnly =
+                    MessageParam.ofAssistantOfContentBlockParams(
+                            List.of(
+                                    ContentBlockParam.ofThinking(
+                                            ThinkingBlockParam.builder()
+                                                    .thinking("reasoning")
+                                                    .signature("sig")
+                                                    .build())));
+            MessageParam tailExcluded = MessageParam.ofUser("Session state");
+
+            List<Boolean> directives = new ArrayList<>();
+            directives.add(null);
+            directives.add(null);
+            directives.add(Boolean.FALSE);
+
+            List<MessageParam> result =
+                    formatter.applyAutomaticCacheControl(
+                            List.of(user, thinkingOnly, tailExcluded),
+                            directives,
+                            GenerateOptions.builder().cacheControl(true).build(),
+                            0);
+
+            assertTrue(lastBlockHasCacheControl(result.get(0)));
+            assertTrue(result.get(1).content().asContentBlockParams().get(0).isThinking());
+            assertFalse(lastBlockHasCacheControl(result.get(2)));
+        }
+
+        @Test
+        @DisplayName("automatic strategy never exceeds Anthropic four-breakpoint limit")
+        void fourBreakpointGuardrail() {
+            List<Msg> messages =
+                    List.of(
+                            msgWithCache(MsgRole.USER, "Explicit 1", true),
+                            msgWithCache(MsgRole.ASSISTANT, "Explicit 2", true),
+                            userMsg("Auto tail"));
+
+            // reserved=2 (tools + system) + 2 explicit = 4 -> auto tail must stay unmarked
+            List<MessageParam> capped =
+                    formatter.format(
+                            messages, GenerateOptions.builder().cacheControl(true).build(), 2);
+            assertTrue(lastBlockHasCacheControl(capped.get(0)));
+            assertTrue(lastBlockHasCacheControl(capped.get(1)));
+            assertFalse(lastBlockHasCacheControl(capped.get(2)));
+
+            // reserved=1 + 2 explicit = 3 -> auto tail gets the 4th slot
+            List<MessageParam> roomForOneMore =
+                    formatter.format(
+                            messages, GenerateOptions.builder().cacheControl(true).build(), 1);
+            assertTrue(lastBlockHasCacheControl(roomForOneMore.get(0)));
+            assertTrue(lastBlockHasCacheControl(roomForOneMore.get(1)));
+            assertTrue(lastBlockHasCacheControl(roomForOneMore.get(2)));
         }
     }
 }
