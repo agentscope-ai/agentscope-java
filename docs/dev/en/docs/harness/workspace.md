@@ -430,6 +430,11 @@ A JSON file at the workspace root, read once during `build()`:
       "command": "python",
       "args": ["mcp_servers/my_server.py"],
       "env": {"PYTHONUNBUFFERED": "1"}
+    },
+    "modern-service": {
+      "transport": "http",
+      "protocol": "modern",
+      "url": "https://mcp.example.com/mcp"
     }
   }
 }
@@ -438,6 +443,7 @@ A JSON file at the workspace root, read once during `build()`:
 Behavior notes:
 
 - **MCP servers are registered into the toolkit once at build time**; the agent sees the tools they expose.
+- `protocol` defaults to `legacy`. Set it to `modern` only when the server implements the stateless MCP 2026-07-28 revision. Modern protocol supports `stdio` and `http`, but not `sse`.
 - **`allow` / `deny` are applied after every tool has been registered** — including Harness built-ins (`read_file` / `memory_search` / `agent_spawn` / …). **When you use `allow` to whitelist, list the built-ins you want to keep too**, otherwise they get filtered out alongside everything else.
 - `${ENV_VAR}` syntax substitutes environment variables; missing variables warn and substitute the empty string.
 - Don't want a file? Pass `builder.toolsConfig(ToolsConfig.builder()...)` directly, or fully disable reading with `disableToolsConfig()`.

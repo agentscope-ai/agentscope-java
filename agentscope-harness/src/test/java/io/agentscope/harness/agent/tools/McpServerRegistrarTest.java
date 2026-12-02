@@ -138,6 +138,7 @@ class McpServerRegistrarTest {
         verify(fixture.registration()).apply();
         verify(fixture.wrapper(), never()).close();
         verify(fixture.builder(), never()).propagateMeta(anyBoolean());
+        verify(fixture.builder(), never()).modernProtocol();
         verify(fixture.registration(), never()).propagateMeta(anyBoolean());
         verify(fixture.registration(), never()).propagateMeta(anyString(), anyBoolean());
     }
@@ -346,6 +347,37 @@ class McpServerRegistrarTest {
                                 }));
 
         assertEquals(List.of("first", "second"), notified);
+    }
+
+    @Test
+    void register_appliesModernProtocol() {
+        McpServerConfig config = new McpServerConfig();
+        config.setTransport("stdio");
+        config.setCommand("test-command");
+        config.setProtocol("modern");
+        RegistrationFixture fixture = registrationFixture();
+        List<McpServerRegistrationResult> results = new ArrayList<>();
+
+        registerServer("modern", config, fixture, results);
+
+        assertEquals(McpServerRegistrationResult.Status.SUCCESS, results.get(0).status());
+        verify(fixture.builder()).modernProtocol();
+    }
+
+    @Test
+    void register_rejectsUnsupportedProtocol() {
+        McpServerConfig config = new McpServerConfig();
+        config.setTransport("stdio");
+        config.setCommand("test-command");
+        config.setProtocol("future");
+        RegistrationFixture fixture = registrationFixture();
+        List<McpServerRegistrationResult> results = new ArrayList<>();
+
+        registerServer("unknown-protocol", config, fixture, results);
+
+        assertEquals(McpServerRegistrationResult.Status.FAILED, results.get(0).status());
+        assertInstanceOf(IllegalArgumentException.class, results.get(0).cause());
+        verify(fixture.builder(), never()).buildAsync();
     }
 
     /**

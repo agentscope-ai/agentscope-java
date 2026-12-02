@@ -424,6 +424,11 @@ tools: [read_file, grep_files]   # 可选；继承工具的白名单
       "command": "python",
       "args": ["mcp_servers/my_server.py"],
       "env": {"PYTHONUNBUFFERED": "1"}
+    },
+    "modern-service": {
+      "transport": "http",
+      "protocol": "modern",
+      "url": "https://mcp.example.com/mcp"
     }
   }
 }
@@ -432,6 +437,7 @@ tools: [read_file, grep_files]   # 可选；继承工具的白名单
 行为细节：
 
 - **MCP server 在构建期一次性注册到 toolkit**，agent 看到的就是这些 server 暴露的工具。
+- `protocol` 默认为 `legacy`。只有 server 明确实现无状态的 MCP 2026-07-28 版本时才设置为 `modern`；modern 支持 `stdio` 和 `http`，不支持 `sse`。
 - **`allow` / `deny` 在所有工具注册完之后才应用**——所以也会过滤掉 Harness 的内置工具（`read_file` / `memory_search` / `agent_spawn` 等）。**用 `allow` 列白名单时务必把要保留的内置工具一并列出**，否则会一起被砍掉。
 - `${ENV_VAR}` 语法做环境变量替换；未设置时给 warning 并替换成空字符串。
 - 不想用文件？直接 `builder.toolsConfig(ToolsConfig.builder()...)` 编程注入；要完全关掉读取用 `disableToolsConfig()`。

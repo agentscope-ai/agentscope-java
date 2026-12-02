@@ -243,6 +243,20 @@ public final class McpServerRegistrar {
                                     + transport
                                     + "' (expected: stdio, sse, http).");
         }
+        String protocol = cfg.getProtocol();
+        if (protocol != null && !protocol.isBlank()) {
+            switch (protocol.toLowerCase(Locale.ROOT)) {
+                case "legacy" -> {}
+                case "modern" -> builder.modernProtocol();
+                default ->
+                        throw new IllegalArgumentException(
+                                "MCP server '"
+                                        + name
+                                        + "' has unsupported protocol '"
+                                        + protocol
+                                        + "' (expected: legacy, modern).");
+            }
+        }
         if (cfg.getTimeout() != null) {
             builder.timeout(cfg.getTimeout());
         }
