@@ -32,6 +32,7 @@ import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.GenerateOptions;
@@ -624,6 +625,107 @@ class AnthropicCacheControlTest {
                             GenerateOptions.builder().cacheControl(true).build());
             assertEquals(1, suppressedMerge.size());
             assertFalse(lastBlockHasCacheControl(suppressedMerge.get(0)));
+        }
+
+        @Test
+        void preservesCacheBoundaryWithoutAToolSequence() {
+            var multi = new AnthropicMultiAgentFormatter();
+            Msg durable = msgWithCache(MsgRole.USER, "Keep", true);
+            Msg tail =
+                    userMsg("Tail")
+                            .withMetadata(
+                                    Map.of(
+                                            MessageMetadataKeys.CACHE_CONTROL, false,
+                                            MessageMetadataKeys.CACHE_CONTROL_PROJECTION, true));
+            for (boolean automatic : new boolean[] {false, true}) {
+                GenerateOptions options = GenerateOptions.builder().cacheControl(automatic).build();
+                List<MessageParam> result = multi.format(List.of(durable, tail), options);
+                assertEquals(2, result.size());
+                assertTrue(lastBlockHasCacheControl(result.get(0)));
+                assertFalse(lastBlockHasCacheControl(result.get(1)));
+                assertEquals(
+                        result.get(0),
+                        multi.format(
+                                        List.of(
+                                                durable,
+                                                tail.withContent(
+                                                        List.of(
+                                                                TextBlock.builder()
+                                                                        .text("Updated tail")
+                                                                        .build()))),
+                                        options)
+                                .get(0));
+            }
+            assertEquals(1, multi.format(List.of(userMsg("Keep"), tail)).size());
+        }
+
+        @Test
+        void skipsThinkingOnlySourceMessageEvenWithExplicitTrue() {
+            Msg thinking =
+                    Msg.builder()
+                            .role(MsgRole.ASSISTANT)
+                            .content(ThinkingBlock.builder().thinking("reasoning").build())
+                            .metadata(Map.of(MessageMetadataKeys.CACHE_CONTROL, true))
+                            .build();
+            List<MessageParam> result =
+                    formatter.format(
+                            List.of(
+                                    userMsg("Keep"),
+                                    thinking,
+                                    msgWithCache(MsgRole.USER, "Tail", false)),
+                            GenerateOptions.builder().cacheControl(true).build());
+            assertTrue(lastBlockHasCacheControl(result.get(0)));
+            assertEquals(
+                    "reasoning",
+                    result.get(1).content().asContentBlockParams().get(0).asText().text());
+            assertFalse(lastBlockHasCacheControl(result.get(1)));
+            assertFalse(lastBlockHasCacheControl(result.get(2)));
+        }
+
+        @Test
+        void ineligibleExplicitMarkerDoesNotStopFallback() {
+            Msg serverToolUse =
+                    Msg.builder()
+                            .role(MsgRole.ASSISTANT)
+                            .content(
+                                    ToolUseBlock.builder()
+                                            .id("srvtoolu_1")
+                                            .name("web_search")
+                                            .metadata(
+                                                    Map.of(ToolUseBlock.METADATA_SERVER_TOOL, true))
+                                            .build())
+                            .metadata(Map.of(MessageMetadataKeys.CACHE_CONTROL, true))
+                            .build();
+            List<MessageParam> result =
+                    formatter.format(
+                            List.of(
+                                    userMsg("Keep"),
+                                    serverToolUse,
+                                    msgWithCache(MsgRole.USER, "Tail", false)),
+                            GenerateOptions.builder().cacheControl(true).build());
+            assertTrue(lastBlockHasCacheControl(result.get(0)));
+            assertTrue(result.get(1).content().asContentBlockParams().get(0).isServerToolUse());
+            assertFalse(lastBlockHasCacheControl(result.get(2)));
+        }
+
+        @Test
+        void splitAssistantToolResultConsumesItsExplicitDirectiveOnce() {
+            Msg mixed =
+                    Msg.builder()
+                            .role(MsgRole.ASSISTANT)
+                            .content(
+                                    List.of(
+                                            TextBlock.builder().text("Done").build(),
+                                            ToolResultBlock.of(
+                                                    "c1",
+                                                    "t1",
+                                                    TextBlock.builder().text("r1").build())))
+                            .metadata(Map.of(MessageMetadataKeys.CACHE_CONTROL, true))
+                            .build();
+            List<MessageParam> result = formatter.format(List.of(mixed));
+            assertEquals(2, result.size());
+            assertFalse(lastBlockHasCacheControl(result.get(0)));
+            assertTrue(lastBlockHasCacheControl(result.get(1)));
         }
 
         @Test

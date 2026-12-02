@@ -114,7 +114,7 @@ System 来源合并为一个文本块，来源之间用一个空行分隔，来�
 
 已持久化通知按消息 ID 识别，复制或反序列化不会改变其生命周期。请求内改写的内容或元数据不会因此持久化：只有模型视图仍与 canonical 对话一致时，压缩结果才会替换工作历史。
 
-启用显式提示词缓存（`GenerateOptions.cacheControl(true)`）时，Harness 会在请求副本上为排在持久对话历史之后的请求级投影（包括为避免以 Assistant 消息结尾而移到末尾的技能目录）补充 `MessageMetadataKeys.CACHE_CONTROL = false`，同时保留调用方显式设置的原值且不修改持久历史。Anthropic、DashScope 与 OpenAI 兼容 formatter 会从末尾倒序跳过标记为 `false` 或无可缓存内容块的消息，将自动对话断点落到之前最近一条可缓存的持久消息上；未开启 `GenerateOptions.cacheControl` 时，线协议输出保持不变。
+Harness 在放置自动缓存断点时会跳过对话末尾的请求级投影，包括为避免以 Assistant 消息结尾而移到末尾的技能目录。若调用方未指定缓存指令，Harness 会在请求副本上设置 `MessageMetadataKeys.CACHE_CONTROL = false`。启用 `GenerateOptions.cacheControl(true)` 时，Anthropic、DashScope 和 OpenAI 兼容 formatter 会向前寻找最近一条可缓存的消息。多 Agent formatter 会保留可缓存对话前缀与尾部投影之间的边界，包括调用方手动指定消息断点的情况。
 
 这也给出了控制模型可见内容的几个入口：稳定规则放进指令，最新业务事实由动态来源读取，长篇资料按相关性选择片段，工具则通过工具配置和权限控制。**来源读取时仍应按用户和会话校验访问权限。** 将内容标为“参考资料”、设置优先级或关闭某项状态展示，都不会清除已经写入历史的内容，也不能替代权限检查。
 

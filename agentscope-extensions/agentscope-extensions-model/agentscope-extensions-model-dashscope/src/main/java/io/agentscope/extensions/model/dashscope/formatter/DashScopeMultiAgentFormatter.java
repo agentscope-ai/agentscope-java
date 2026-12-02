@@ -16,7 +16,6 @@
 package io.agentscope.extensions.model.dashscope.formatter;
 
 import io.agentscope.core.formatter.AbstractBaseFormatter;
-import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.ToolResultBlock;
@@ -34,6 +33,7 @@ import io.agentscope.extensions.model.dashscope.dto.DashScopeResponse;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -108,7 +108,9 @@ public class DashScopeMultiAgentFormatter
 
         // Group remaining messages and process each group
         List<MessageGroup> groups =
-                groupMessagesSequentially(msgs.subList(startIndex, msgs.size()));
+                groupMessagesSequentially(
+                        msgs.subList(startIndex, msgs.size()),
+                        hasPromptCacheDirective(msgs, options));
         boolean isFirstAgentMessage = true;
 
         for (MessageGroup group : groups) {
@@ -233,7 +235,9 @@ public class DashScopeMultiAgentFormatter
 
         // Group remaining messages and process each group
         List<MessageGroup> groups =
-                groupMessagesSequentially(msgs.subList(startIndex, msgs.size()));
+                groupMessagesSequentially(
+                        msgs.subList(startIndex, msgs.size()),
+                        hasPromptCacheDirective(msgs, options));
         boolean isFirstAgentMessage = true;
 
         for (MessageGroup group : groups) {
@@ -294,7 +298,8 @@ public class DashScopeMultiAgentFormatter
      * @param msgs Messages to group (excluding system message)
      * @return List of MessageGroup objects in order
      */
-    private List<MessageGroup> groupMessagesSequentially(List<Msg> msgs) {
+    private List<MessageGroup> groupMessagesSequentially(
+            List<Msg> msgs, boolean preserveCacheBoundaries) {
         List<MessageGroup> result = new ArrayList<>();
         if (msgs.isEmpty()) {
             return result;
@@ -303,6 +308,7 @@ public class DashScopeMultiAgentFormatter
         GroupType currentType = null;
         List<Msg> currentGroup = new ArrayList<>();
 
+        Boolean currentProjection = null;
         for (Msg msg : msgs) {
             boolean isToolRelated =
                     msg.getRole() == MsgRole.TOOL
@@ -311,11 +317,13 @@ public class DashScopeMultiAgentFormatter
 
             GroupType msgType = isToolRelated ? GroupType.TOOL_SEQUENCE : GroupType.AGENT_MESSAGE;
 
+            Boolean projection =
+                    isToolRelated ? null : cacheProjectionDirective(msg, preserveCacheBoundaries);
             if (currentType == null) {
                 // First message
                 currentType = msgType;
                 currentGroup.add(msg);
-            } else if (currentType == msgType) {
+            } else if (currentType == msgType && Objects.equals(currentProjection, projection)) {
                 // Same type, add to current group
                 currentGroup.add(msg);
             } else {
@@ -325,6 +333,7 @@ public class DashScopeMultiAgentFormatter
                 currentGroup.add(msg);
                 currentType = msgType;
             }
+            currentProjection = projection;
         }
 
         // Add the last group
@@ -386,11 +395,13 @@ public class DashScopeMultiAgentFormatter
         // A merged output has one content boundary, so the last explicit directive wins.
         for (int i = messages.size() - 1; i >= 0; i--) {
             Msg message = messages.get(i);
-            if (message.getMetadata() != null
-                    && message.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL)
-                            instanceof Boolean) {
+            if (isThinkingOnly(message)) {
+                continue;
+            }
+            Boolean directive = DashScopeChatFormatter.cacheControlDirective(message);
+            if (directive != null) {
                 messageConverter.applyCacheControlFromMetadata(message, mergedMessage);
-                return (Boolean) message.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL);
+                return directive;
             }
         }
         return null;

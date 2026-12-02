@@ -24,6 +24,7 @@ import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.GenerateOptions;
@@ -276,6 +277,60 @@ class OpenAICacheControlTest {
         assertNoMarker(result.get(1));
         assertMarker(result.get(2), EPHEMERAL);
         assertNoMarker(result.get(3));
+    }
+
+    @Test
+    void preservesCacheBoundaryWithoutAToolSequence() {
+        var multi = new OpenAIMultiAgentFormatter();
+        Msg durable = message(MsgRole.USER, "Keep", true);
+        Msg tail =
+                message(MsgRole.USER, "Tail")
+                        .withMetadata(
+                                Map.of(
+                                        MessageMetadataKeys.CACHE_CONTROL, false,
+                                        MessageMetadataKeys.CACHE_CONTROL_PROJECTION, true));
+
+        for (boolean automatic : new boolean[] {false, true}) {
+            GenerateOptions options = GenerateOptions.builder().cacheControl(automatic).build();
+            List<OpenAIMessage> result = multi.format(List.of(durable, tail), options);
+            assertEquals(2, result.size());
+            assertMarker(result.get(0), EPHEMERAL);
+            assertNoMarker(result.get(1));
+            assertEquals(
+                    serialize(result.get(0)),
+                    serialize(
+                            multi.format(
+                                            List.of(
+                                                    durable,
+                                                    tail.withContent(
+                                                            List.of(
+                                                                    TextBlock.builder()
+                                                                            .text("Updated tail")
+                                                                            .build()))),
+                                            options)
+                                    .get(0)));
+        }
+        assertEquals(1, multi.format(List.of(message(MsgRole.USER, "Keep"), tail)).size());
+    }
+
+    @Test
+    void skipsThinkingOnlySourceMessageEvenWithExplicitTrue() {
+        Msg thinking =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(ThinkingBlock.builder().thinking("reasoning").build())
+                        .metadata(Map.of(MessageMetadataKeys.CACHE_CONTROL, true))
+                        .build();
+        List<Msg> messages =
+                List.of(
+                        message(MsgRole.USER, "Keep"),
+                        thinking,
+                        message(MsgRole.USER, "Tail", false));
+        GenerateOptions options = GenerateOptions.builder().cacheControl(true).build();
+        var result = formatter.format(messages, options);
+        assertMarker(result.get(0), EPHEMERAL);
+        assertNoMarker(result.get(1));
+        assertNoMarker(result.get(2));
     }
 
     private static List<Msg> harnessToolLayout() {

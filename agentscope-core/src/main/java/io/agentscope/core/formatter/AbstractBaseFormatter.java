@@ -91,6 +91,31 @@ public abstract class AbstractBaseFormatter<TReq, TResp, TParams>
 
     protected abstract List<TReq> doFormat(List<Msg> msgs);
 
+    protected static boolean hasPromptCacheDirective(List<Msg> messages, GenerateOptions options) {
+        return options != null && Boolean.TRUE.equals(options.getCacheControl())
+                || messages.stream()
+                        .anyMatch(
+                                msg ->
+                                        Boolean.TRUE.equals(
+                                                msg.getMetadata()
+                                                        .get(MessageMetadataKeys.CACHE_CONTROL)));
+    }
+
+    protected static Boolean cacheProjectionDirective(Msg msg, boolean preserveBoundaries) {
+        if (!preserveBoundaries
+                || !Boolean.TRUE.equals(
+                        msg.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL_PROJECTION))) {
+            return null;
+        }
+        Object directive = msg.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL);
+        return directive instanceof Boolean value ? value : Boolean.FALSE;
+    }
+
+    protected static boolean isThinkingOnly(Msg msg) {
+        return !msg.getContent().isEmpty()
+                && msg.getContent().stream().allMatch(ThinkingBlock.class::isInstance);
+    }
+
     /**
      * Format AgentScope messages using request-scoped generation options.
      *

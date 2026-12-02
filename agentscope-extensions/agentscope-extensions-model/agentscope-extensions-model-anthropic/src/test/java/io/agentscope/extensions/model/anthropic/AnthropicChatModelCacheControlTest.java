@@ -18,9 +18,13 @@ package io.agentscope.extensions.model.anthropic;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.anthropic.models.messages.CacheControlEphemeral;
 import com.anthropic.models.messages.MessageParam;
+import com.anthropic.models.messages.ToolUnion;
+import com.anthropic.models.messages.WebSearchTool20250305;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.message.MessageMetadataKeys;
@@ -33,8 +37,10 @@ import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.extensions.model.anthropic.formatter.AnthropicBaseFormatter;
 import io.agentscope.extensions.model.anthropic.formatter.AnthropicChatFormatter;
+import io.agentscope.extensions.model.anthropic.tool.AnthropicServerTool;
 import java.io.IOException;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -221,6 +227,101 @@ class AnthropicChatModelCacheControlTest {
         assertEquals("ephemeral", body.at("/messages/1/content/0/cache_control/type").asText());
     }
 
+    @Test
+    void explicitMessageBreakpointsDisplaceAutomaticSystemThenTool() throws Exception {
+        var model = modelBuilder().build();
+        GenerateOptions options = GenerateOptions.builder().cacheControl(true).build();
+        JsonNode threeExplicit =
+                captureRequestBody(model, explicitMessages(3), List.of(tool("read_file")), options);
+        assertTrue(threeExplicit.path("system").isTextual());
+        assertEquals("ephemeral", threeExplicit.at("/tools/0/cache_control/type").asText());
+        assertEquals(4, countCacheControls(threeExplicit));
+
+        JsonNode fourExplicit =
+                captureRequestBody(model, explicitMessages(4), List.of(tool("read_file")), options);
+        assertTrue(fourExplicit.path("system").isTextual());
+        assertTrue(fourExplicit.at("/tools/0/cache_control").isMissingNode());
+        assertEquals(4, countCacheControls(fourExplicit));
+    }
+
+    @Test
+    void countsServerToolAndTopLevelBreakpoints() throws Exception {
+        var serverTool =
+                AnthropicServerTool.of(
+                        ToolUnion.ofWebSearchTool20250305(
+                                WebSearchTool20250305.builder()
+                                        .cacheControl(CacheControlEphemeral.builder().build())
+                                        .build()));
+        var model = modelBuilder().addServerTool(serverTool).build();
+        GenerateOptions options =
+                GenerateOptions.builder()
+                        .cacheControl(true)
+                        .additionalBodyParams(Map.of("cache_control", Map.of("type", "ephemeral")))
+                        .build();
+        var messages = explicitMessages(1);
+        messages.add(Msg.builder().role(MsgRole.USER).textContent("Automatic candidate").build());
+        JsonNode body = captureRequestBody(model, messages, List.of(tool("read_file")), options);
+        assertTrue(body.path("system").isTextual());
+        assertEquals("ephemeral", body.at("/cache_control/type").asText());
+        assertEquals("ephemeral", body.at("/tools/0/cache_control/type").asText());
+        assertEquals("ephemeral", body.at("/tools/1/cache_control/type").asText());
+        assertEquals("ephemeral", body.at("/messages/0/content/0/cache_control/type").asText());
+        assertTrue(body.at("/messages/1/content/0/cache_control").isMissingNode());
+        assertEquals(4, countCacheControls(body));
+    }
+
+    @Test
+    void rejectsFiveExplicitBreakpointsEvenWhenAutomaticCachingIsOff() {
+        var model = modelBuilder().build();
+        var error =
+                assertThrows(
+                        RuntimeException.class,
+                        () ->
+                                model.stream(explicitMessages(5), null, null)
+                                        .collectList()
+                                        .block(Duration.ofSeconds(10)));
+        assertTrue(error.getMessage().contains("exceeds the four cache_control breakpoint limit"));
+        assertEquals(0, server.getRequestCount());
+    }
+
+    @Test
+    void customFormatterStillCallsBothPublicHooks() throws Exception {
+        var custom =
+                new AnthropicChatFormatter() {
+                    @Override
+                    public List<MessageParam> format(List<Msg> msgs) {
+                        return List.of(MessageParam.ofUser("Custom public format"));
+                    }
+
+                    @Override
+                    public List<MessageParam> applyCacheControl(List<MessageParam> messages) {
+                        assertEquals("Custom public format", messages.get(0).content().asString());
+                        return List.of(MessageParam.ofUser("Custom cache policy"));
+                    }
+                };
+        JsonNode body =
+                captureRequestBody(
+                        modelBuilder().formatter(custom).build(),
+                        explicitMessages(1),
+                        null,
+                        GenerateOptions.builder().cacheControl(true).build());
+        assertEquals("Custom cache policy", body.at("/messages/0/content").asText());
+    }
+
+    private static List<Msg> explicitMessages(int count) {
+        var messages = new ArrayList<Msg>();
+        messages.add(Msg.builder().role(MsgRole.SYSTEM).textContent("System").build());
+        for (int i = 0; i < count; i++) {
+            messages.add(
+                    Msg.builder()
+                            .role(MsgRole.USER)
+                            .textContent("Explicit " + i)
+                            .metadata(Map.of(MessageMetadataKeys.CACHE_CONTROL, true))
+                            .build());
+        }
+        return messages;
+    }
+
     private AnthropicChatModel.Builder modelBuilder() {
         return AnthropicChatModel.builder()
                 .baseUrl(server.url("/anthropic/").toString())
@@ -294,18 +395,21 @@ class AnthropicChatModelCacheControlTest {
                 .build();
     }
 
-    private static int countCacheControls(JsonNode node) {
+    private static int countCacheControls(JsonNode request) {
+        int count = request.hasNonNull("cache_control") ? 1 : 0;
+        count += countBlockMarkers(request.path("tools"));
+        count += countBlockMarkers(request.path("system"));
+        for (JsonNode message : request.path("messages")) {
+            count += countBlockMarkers(message.path("content"));
+        }
+        return count;
+    }
+
+    private static int countBlockMarkers(JsonNode blocks) {
         int count = 0;
-        if (node.isObject()) {
-            if (node.has("cache_control")) {
+        for (JsonNode block : blocks) {
+            if (block.hasNonNull("cache_control")) {
                 count++;
-            }
-            for (JsonNode child : node) {
-                count += countCacheControls(child);
-            }
-        } else if (node.isArray()) {
-            for (JsonNode child : node) {
-                count += countCacheControls(child);
             }
         }
         return count;

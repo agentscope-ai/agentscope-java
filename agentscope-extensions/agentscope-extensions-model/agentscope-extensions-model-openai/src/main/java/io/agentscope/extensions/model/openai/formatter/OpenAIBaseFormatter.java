@@ -180,24 +180,26 @@ public abstract class OpenAIBaseFormatter
 
     static void setCacheControlOnContent(OpenAIMessage message) {
         OpenAIContentPart lastPart = getOrCreateLastContentPart(message);
-        if (lastPart == null) {
-            throw new IllegalStateException(
-                    "Cannot place cache_control on a message without a content part");
-        }
-        if (lastPart.getCacheControl() == null) {
+        if (lastPart != null && lastPart.getCacheControl() == null) {
             lastPart.setCacheControl(EPHEMERAL_CACHE_CONTROL);
         }
     }
 
     private static OpenAIContentPart getOrCreateLastContentPart(OpenAIMessage message) {
         Object content = message.getContent();
-        if (content instanceof String text) {
+        if (content instanceof String text && !text.isEmpty()) {
             OpenAIContentPart textPart = OpenAIContentPart.text(text);
             message.setContent(List.of(textPart));
             return textPart;
-        } else if (content instanceof List<?> parts) {
+        }
+        return lastCacheableContentPart(content);
+    }
+
+    private static OpenAIContentPart lastCacheableContentPart(Object content) {
+        if (content instanceof List<?> parts) {
             for (int i = parts.size() - 1; i >= 0; i--) {
-                if (parts.get(i) instanceof OpenAIContentPart part) {
+                if (parts.get(i) instanceof OpenAIContentPart part
+                        && (part.getText() == null || !part.getText().isEmpty())) {
                     return part;
                 }
             }
@@ -206,6 +208,9 @@ public abstract class OpenAIBaseFormatter
     }
 
     static Boolean cacheControlDirective(Msg msg) {
+        if (msg != null && isThinkingOnly(msg)) {
+            return Boolean.FALSE;
+        }
         if (msg == null || msg.getMetadata() == null) {
             return null;
         }
@@ -243,10 +248,13 @@ public abstract class OpenAIBaseFormatter
                 continue;
             }
             Boolean directive = cacheDirectives.get(i);
+            if (!hasCacheableContent(message)) {
+                continue;
+            }
             if (Boolean.TRUE.equals(directive)) {
                 break;
             }
-            if (shouldAutoCache(directive) && hasCacheableContent(message)) {
+            if (shouldAutoCache(directive)) {
                 candidates.add(i);
                 break;
             }
@@ -274,17 +282,10 @@ public abstract class OpenAIBaseFormatter
             return false;
         }
         Object content = message.getContent();
-        if (content instanceof String) {
-            return true;
+        if (content instanceof String text) {
+            return !text.isEmpty();
         }
-        if (content instanceof List<?> parts) {
-            for (int i = parts.size() - 1; i >= 0; i--) {
-                if (parts.get(i) instanceof OpenAIContentPart) {
-                    return true;
-                }
-            }
-        }
-        return false;
+        return lastCacheableContentPart(content) != null;
     }
 
     private static boolean shouldAutoCache(Boolean directive) {

@@ -466,24 +466,26 @@ public class DashScopeChatFormatter
 
     static void setCacheControlOnContent(DashScopeMessage message) {
         DashScopeContentPart lastPart = getOrCreateLastContentPart(message);
-        if (lastPart == null) {
-            throw new IllegalStateException(
-                    "Cannot place cache_control on a message without a content part");
-        }
-        if (lastPart.getCacheControl() == null) {
+        if (lastPart != null && lastPart.getCacheControl() == null) {
             lastPart.setCacheControl(EPHEMERAL_CACHE_CONTROL);
         }
     }
 
     private static DashScopeContentPart getOrCreateLastContentPart(DashScopeMessage message) {
         Object content = message.getContent();
-        if (content instanceof String text) {
+        if (content instanceof String text && !text.isEmpty()) {
             DashScopeContentPart textPart = DashScopeContentPart.text(text);
             message.setContent(List.of(textPart));
             return textPart;
-        } else if (content instanceof List<?> parts) {
+        }
+        return lastCacheableContentPart(content);
+    }
+
+    private static DashScopeContentPart lastCacheableContentPart(Object content) {
+        if (content instanceof List<?> parts) {
             for (int i = parts.size() - 1; i >= 0; i--) {
-                if (parts.get(i) instanceof DashScopeContentPart part) {
+                if (parts.get(i) instanceof DashScopeContentPart part
+                        && (part.getText() == null || !part.getText().isEmpty())) {
                     return part;
                 }
             }
@@ -492,6 +494,9 @@ public class DashScopeChatFormatter
     }
 
     static Boolean cacheControlDirective(Msg msg) {
+        if (msg != null && isThinkingOnly(msg)) {
+            return Boolean.FALSE;
+        }
         if (msg == null || msg.getMetadata() == null) {
             return null;
         }
@@ -529,10 +534,13 @@ public class DashScopeChatFormatter
                 continue;
             }
             Boolean directive = directives.get(i);
+            if (!hasCacheableContent(message)) {
+                continue;
+            }
             if (Boolean.TRUE.equals(directive)) {
                 break;
             }
-            if (shouldAutoCache(directive) && hasCacheableContent(message)) {
+            if (shouldAutoCache(directive)) {
                 candidates.add(i);
                 break;
             }
@@ -560,17 +568,10 @@ public class DashScopeChatFormatter
             return false;
         }
         Object content = message.getContent();
-        if (content instanceof String) {
-            return true;
+        if (content instanceof String text) {
+            return !text.isEmpty();
         }
-        if (content instanceof List<?> parts) {
-            for (int i = parts.size() - 1; i >= 0; i--) {
-                if (parts.get(i) instanceof DashScopeContentPart) {
-                    return true;
-                }
-            }
-        }
-        return false;
+        return lastCacheableContentPart(content) != null;
     }
 
     private static boolean shouldAutoCache(Boolean directive) {

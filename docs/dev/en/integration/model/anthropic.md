@@ -78,21 +78,24 @@ AgentScope includes the available fields in the reported error.
 
 Enable automatic prompt-caching breakpoints per request or via `defaultOptions` with
 `GenerateOptions.builder().cacheControl(true).build()`, and optionally configure `cacheTtl("1h")` on
-`AnthropicChatModel.builder()` (defaulting to Anthropic's 5-minute ephemeral cache). When enabled,
-AgentScope marks the last eager client tool definition, the leading system prompt, and the latest
-cacheable conversation message, while enforcing Anthropic's 4-breakpoint limit across tools, system,
-and messages.
+`AnthropicChatModel.builder()` (defaulting to Anthropic's 5-minute ephemeral cache).
+The built-in formatters reserve space for explicit breakpoints on tools, the system prompt,
+and conversation messages, including a top-level `cache_control` supplied through
+`additionalBodyParams`. AgentScope uses the remaining slots in order for the last eager client tool,
+the leading system prompt, and the latest eligible conversation message. When the supplied
+breakpoints exceed four, request preparation fails before the API call.
 
-You can override caching at the message level with `MessageMetadataKeys.CACHE_CONTROL`:
+`MessageMetadataKeys.CACHE_CONTROL` controls where the built-in formatters place breakpoints:
 
-- `true` explicitly places `cache_control` on that message (or leading `SYSTEM` prompt) even when
-  `GenerateOptions.cacheControl` is not enabled.
-- `false` excludes that message (or leading `SYSTEM` prompt) from `cache_control` and causes
-  automatic placement to fall back backward to the latest preceding cacheable message (including
-  skipping Harness trailing transient projections and thinking-only messages).
+- `true` places a breakpoint on the last eligible block of the message or the leading
+  `SYSTEM` prompt, even when automatic placement is disabled.
+- `false` skips that message or leading `SYSTEM` prompt when placing a breakpoint.
+  A later breakpoint can still cache the prefix that contains it.
 
-When `GenerateOptions.cacheControl` is `null` or `false`, no automatic `cache_control` markers are
-emitted.
+With automatic placement enabled, the formatters look backward past excluded messages and
+thinking-only messages. Setting `GenerateOptions.cacheControl` to `null` or `false` disables
+AgentScope's automatic placement. Custom formatters retain the legacy `format(List)` and
+`applyCacheControl(List)` hooks.
 
 ## Server-side tools
 

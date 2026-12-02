@@ -22,16 +22,16 @@ import com.anthropic.models.messages.MessageCreateParams;
 import com.anthropic.models.messages.MessageParam;
 import com.anthropic.models.messages.TextBlockParam;
 import io.agentscope.core.formatter.AbstractBaseFormatter;
+import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.extensions.model.anthropic.tool.AnthropicServerTool;
 import java.util.ArrayList;
 import java.util.List;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /**
  * Abstract base formatter for Anthropic API with shared logic for handling Anthropic-specific
@@ -47,7 +47,6 @@ import org.slf4j.LoggerFactory;
 public abstract class AnthropicBaseFormatter
         extends AbstractBaseFormatter<MessageParam, Object, MessageCreateParams.Builder> {
 
-    private static final Logger log = LoggerFactory.getLogger(AnthropicBaseFormatter.class);
     static final int MAX_CACHE_MARKERS = 4;
 
     protected final AnthropicMessageConverter messageConverter;
@@ -173,11 +172,16 @@ public abstract class AnthropicBaseFormatter
      */
     public List<MessageParam> format(
             List<Msg> msgs, GenerateOptions options, int reservedCacheMarkers) {
+        Integer previous = currentReservedCacheMarkers.get();
         currentReservedCacheMarkers.set(Math.max(0, reservedCacheMarkers));
         try {
             return format(msgs, options);
         } finally {
-            currentReservedCacheMarkers.remove();
+            if (previous == null) {
+                currentReservedCacheMarkers.remove();
+            } else {
+                currentReservedCacheMarkers.set(previous);
+            }
         }
     }
 
@@ -194,12 +198,24 @@ public abstract class AnthropicBaseFormatter
         return directive instanceof Boolean value ? value : null;
     }
 
+    static Boolean messageCacheDirective(Msg msg) {
+        return isThinkingOnly(msg) ? Boolean.FALSE : cacheControlDirective(msg);
+    }
+
+    static boolean isThinkingOnlyContent(List<ContentBlock> blocks) {
+        return !blocks.isEmpty() && blocks.stream().allMatch(ThinkingBlock.class::isInstance);
+    }
+
     static Boolean lastExplicitCacheDirective(List<Msg> messages) {
         if (messages == null) {
             return null;
         }
         for (int i = messages.size() - 1; i >= 0; i--) {
-            Boolean directive = cacheControlDirective(messages.get(i));
+            Msg msg = messages.get(i);
+            if (isThinkingOnly(msg)) {
+                continue;
+            }
+            Boolean directive = cacheControlDirective(msg);
             if (directive != null) {
                 return directive;
             }
@@ -289,7 +305,7 @@ public abstract class AnthropicBaseFormatter
         for (int i = 0; i < result.size(); i++) {
             if (Boolean.TRUE.equals(cacheDirectives.get(i))) {
                 MessageParam original = result.get(i);
-                MessageParam marked = markLastCacheableBlock(original, cacheControl);
+                MessageParam marked = markLastCacheableBlock(original, cacheControl, true);
                 if (marked != original) {
                     result.set(i, marked);
                     updated = true;
@@ -318,14 +334,6 @@ public abstract class AnthropicBaseFormatter
         }
 
         int totalMarkers = Math.max(0, reservedMarkers) + countCacheMarkers(formattedMessages);
-        if (totalMarkers > MAX_CACHE_MARKERS) {
-            log.warn(
-                    "Request contains {} explicit cache_control markers; provider limit is {};"
-                            + " skipping automatic markers",
-                    totalMarkers,
-                    MAX_CACHE_MARKERS);
-            return formattedMessages;
-        }
         if (totalMarkers >= MAX_CACHE_MARKERS) {
             return formattedMessages;
         }
@@ -333,14 +341,14 @@ public abstract class AnthropicBaseFormatter
         CacheControlEphemeral cacheControl = buildCacheControl(this.cacheTtl);
         for (int i = formattedMessages.size() - 1; i >= 0; i--) {
             Boolean directive = cacheDirectives.get(i);
-            if (Boolean.TRUE.equals(directive)) {
+            MessageParam original = formattedMessages.get(i);
+            if (Boolean.TRUE.equals(directive) && countCacheMarkers(List.of(original)) > 0) {
                 break;
             }
-            if (Boolean.FALSE.equals(directive)) {
+            if (directive != null) {
                 continue;
             }
-            MessageParam original = formattedMessages.get(i);
-            MessageParam marked = markLastCacheableBlock(original, cacheControl);
+            MessageParam marked = markLastCacheableBlock(original, cacheControl, true);
             if (marked != original) {
                 List<MessageParam> result = new ArrayList<>(formattedMessages);
                 result.set(i, marked);
@@ -350,7 +358,7 @@ public abstract class AnthropicBaseFormatter
         return formattedMessages;
     }
 
-    private static int countCacheMarkers(List<MessageParam> messages) {
+    static int countCacheMarkers(List<MessageParam> messages) {
         int count = 0;
         for (MessageParam message : messages) {
             MessageContentParam content = message.content();
@@ -358,31 +366,12 @@ public abstract class AnthropicBaseFormatter
                 continue;
             }
             for (ContentBlockParam block : content.asContentBlockParams()) {
-                if (hasCacheControl(block)) {
+                if (block.cacheControl().isPresent()) {
                     count++;
                 }
             }
         }
         return count;
-    }
-
-    private static boolean hasCacheControl(ContentBlockParam block) {
-        if (block.isText()) {
-            return block.asText().cacheControl().isPresent();
-        }
-        if (block.isDocument()) {
-            return block.asDocument().cacheControl().isPresent();
-        }
-        if (block.isImage()) {
-            return block.asImage().cacheControl().isPresent();
-        }
-        if (block.isToolUse()) {
-            return block.asToolUse().cacheControl().isPresent();
-        }
-        if (block.isToolResult()) {
-            return block.asToolResult().cacheControl().isPresent();
-        }
-        return false;
     }
 
     /**
@@ -392,12 +381,20 @@ public abstract class AnthropicBaseFormatter
      */
     private static MessageParam markLastCacheableBlock(
             MessageParam message, CacheControlEphemeral cacheControl) {
+        return markLastCacheableBlock(message, cacheControl, false);
+    }
+
+    private static MessageParam markLastCacheableBlock(
+            MessageParam message, CacheControlEphemeral cacheControl, boolean skipEmptyText) {
         if (!message.isUser() && !message.isAssistant() && !message.isSystem()) {
             return message;
         }
         MessageContentParam content = message.content();
 
         if (content.isString()) {
+            if (skipEmptyText && content.asString().isEmpty()) {
+                return message;
+            }
             TextBlockParam text =
                     TextBlockParam.builder()
                             .text(content.asString())
@@ -409,7 +406,14 @@ public abstract class AnthropicBaseFormatter
         if (content.isContentBlockParams()) {
             List<ContentBlockParam> blocks = new ArrayList<>(content.asContentBlockParams());
             for (int i = blocks.size() - 1; i >= 0; i--) {
-                ContentBlockParam marked = withCacheControl(blocks.get(i), cacheControl);
+                ContentBlockParam block = blocks.get(i);
+                if (skipEmptyText && block.isText() && block.asText().text().isEmpty()) {
+                    continue;
+                }
+                if (skipEmptyText && block.cacheControl().isPresent()) {
+                    return message;
+                }
+                ContentBlockParam marked = withCacheControl(block, cacheControl);
                 if (marked == null) {
                     continue;
                 }

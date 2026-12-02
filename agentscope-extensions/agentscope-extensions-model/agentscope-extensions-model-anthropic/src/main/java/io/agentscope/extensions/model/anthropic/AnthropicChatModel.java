@@ -22,12 +22,8 @@ import com.anthropic.errors.AnthropicServiceException;
 import com.anthropic.models.messages.MessageCreateParams;
 import com.anthropic.models.messages.MessageParam;
 import com.anthropic.models.messages.RawMessageStreamEvent;
-import io.agentscope.core.formatter.AbstractBaseFormatter;
-import io.agentscope.core.message.ContentBlock;
-import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
-import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.model.ChatModelBase;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
@@ -320,38 +316,45 @@ public class AnthropicChatModel extends ChatModelBase {
                                     conversationMessages = messages.subList(1, messages.size());
                                 }
 
-                                // Use formatter to convert Msg to Anthropic MessageParam
-                                List<MessageParam> formattedMessages;
-                                if (usesRequestScopedCacheControl(formatter)) {
-                                    int reservedMarkers =
-                                            countNonMessageCacheMarkers(
-                                                    messages, tools, cacheControlEnabled);
-                                    formattedMessages =
-                                            formatter.format(
-                                                    conversationMessages,
-                                                    effectiveOptions,
-                                                    reservedMarkers);
-                                } else {
-                                    formattedMessages = formatter.format(conversationMessages);
+                                boolean builtInFormatter = usesRequestScopedCacheControl(formatter);
+                                if (!builtInFormatter) {
+                                    List<MessageParam> formattedMessages =
+                                            formatter.format(conversationMessages);
                                     if (cacheControlEnabled) {
                                         formattedMessages =
                                                 formatter.applyCacheControl(formattedMessages);
                                     }
+                                    for (MessageParam param : formattedMessages) {
+                                        paramsBuilder.addMessage(param);
+                                    }
                                 }
 
-                                for (MessageParam param : formattedMessages) {
-                                    paramsBuilder.addMessage(param);
-                                }
-
-                                // Apply generation options via formatter
                                 formatter.applyOptions(paramsBuilder, options, defaultOptions);
-
-                                // Add client and server tools through one path so name
-                                // validation, tool choice, and parallel tool use cover both.
                                 formatter.applyTools(paramsBuilder, tools, serverTools);
 
-                                // Create the request
-                                MessageCreateParams params = paramsBuilder.build();
+                                MessageCreateParams params;
+                                if (builtInFormatter) {
+                                    MessageCreateParams prefix =
+                                            paramsBuilder.messages(List.of()).build();
+                                    List<MessageParam> formattedMessages =
+                                            formatter.format(
+                                                    conversationMessages,
+                                                    effectiveOptions,
+                                                    AnthropicToolsHelper
+                                                            .countNonMessageCacheMarkers(prefix));
+                                    Msg leadingSystem =
+                                            conversationMessages == messages
+                                                    ? null
+                                                    : messages.get(0);
+                                    params =
+                                            AnthropicToolsHelper.applyCacheControlBudget(
+                                                    prefix,
+                                                    formattedMessages,
+                                                    leadingSystem,
+                                                    cacheControlEnabled);
+                                } else {
+                                    params = paramsBuilder.build();
+                                }
                                 AnthropicToolsHelper.validateMessageHistory(params);
 
                                 if (streamEnabled) {
@@ -408,73 +411,8 @@ public class AnthropicChatModel extends ChatModelBase {
     }
 
     private static boolean usesRequestScopedCacheControl(AnthropicBaseFormatter formatter) {
-        Class<?> clazz = formatter.getClass();
-        if (clazz == AnthropicChatFormatter.class || clazz == AnthropicMultiAgentFormatter.class) {
-            return true;
-        }
-        Class<?> oneArgDeclarer = findDoFormatDeclarer(clazz, List.class);
-        Class<?> twoArgDeclarer = findDoFormatDeclarer(clazz, List.class, GenerateOptions.class);
-        if (twoArgDeclarer == null || twoArgDeclarer == AbstractBaseFormatter.class) {
-            return false;
-        }
-        return oneArgDeclarer == null || oneArgDeclarer.isAssignableFrom(twoArgDeclarer);
-    }
-
-    private static Class<?> findDoFormatDeclarer(Class<?> start, Class<?>... parameterTypes) {
-        for (Class<?> current = start; current != null; current = current.getSuperclass()) {
-            try {
-                current.getDeclaredMethod("doFormat", parameterTypes);
-                return current;
-            } catch (NoSuchMethodException ignored) {
-                // Walk up superclass chain
-            }
-        }
-        return null;
-    }
-
-    private static int countNonMessageCacheMarkers(
-            List<Msg> messages, List<ToolSchema> tools, boolean cacheControlEnabled) {
-        int markers = 0;
-        if (hasSystemCacheMarker(messages, cacheControlEnabled)) {
-            markers++;
-        }
-        if (cacheControlEnabled && tools != null) {
-            for (ToolSchema tool : tools) {
-                if (!Boolean.TRUE.equals(tool.getDeferLoading())) {
-                    markers++;
-                    break;
-                }
-            }
-        }
-        return markers;
-    }
-
-    private static boolean hasSystemCacheMarker(List<Msg> messages, boolean cacheControlEnabled) {
-        if (messages == null || messages.isEmpty()) {
-            return false;
-        }
-        Msg first = messages.get(0);
-        if (first.getRole() != MsgRole.SYSTEM) {
-            return false;
-        }
-        boolean hasText = false;
-        for (ContentBlock block : first.getContent()) {
-            if (block instanceof TextBlock tb && tb.getText() != null && !tb.getText().isEmpty()) {
-                hasText = true;
-                break;
-            }
-        }
-        if (!hasText) {
-            return false;
-        }
-        Object directive =
-                first.getMetadata() == null
-                        ? null
-                        : first.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL);
-        if (directive instanceof Boolean value) {
-            return value;
-        }
-        return cacheControlEnabled;
+        Class<?> type = formatter.getClass();
+        return type == AnthropicChatFormatter.class || type == AnthropicMultiAgentFormatter.class;
     }
 
     private Throwable describeServiceError(Throwable error) {

@@ -427,7 +427,9 @@ class ContextPipelineV2Test {
                                 Msg.METADATA_REMINDER_KIND,
                                 "subagent_state",
                                 MessageMetadataKeys.CACHE_CONTROL,
-                                Boolean.FALSE));
+                                Boolean.FALSE,
+                                MessageMetadataKeys.CACHE_CONTROL_PROJECTION,
+                                Boolean.TRUE));
         var plain =
                 new HarnessContextBuilder(ContextPolicy.defaults(), null, null)
                         .prepare(mock(Agent.class), rc, input, "plain", Purpose.REASONING)

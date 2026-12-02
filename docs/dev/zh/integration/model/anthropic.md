@@ -70,14 +70,16 @@ GenerateOptions legacyOptions = GenerateOptions.builder()
 
 ## 提示词缓存（Prompt caching）
 
-可以通过单次请求的选项或 `defaultOptions` 设置 `GenerateOptions.builder().cacheControl(true).build()` 开启自动缓存断点，也可在 `AnthropicChatModel.builder()` 上通过 `cacheTtl("1h")` 配置 TTL（默认为 Anthropic 5 分钟 ephemeral 缓存）。开启后，AgentScope 会为最后一个非延迟加载的客户端工具定义、前置系统提示词以及最近一条可缓存的对话消息打上 `cache_control` 断点，并在工具、system 与消息之间严格遵守 Anthropic 的 4 断点上限。
+可以通过单次请求的选项或 `defaultOptions` 设置 `GenerateOptions.builder().cacheControl(true).build()` 开启自动断点。也可以在 `AnthropicChatModel.builder()` 上通过 `cacheTtl("1h")` 配置 TTL（默认使用 Anthropic 的 5 分钟临时缓存）。
 
-可通过消息元数据 `MessageMetadataKeys.CACHE_CONTROL` 进行消息级覆盖：
+内置 formatter 会先为工具、系统提示词、对话消息上的显式断点预留名额，也会计入通过 `additionalBodyParams` 传入的顶层 `cache_control`。AgentScope 按最后一个非延迟加载的客户端工具、前置系统提示词、最近一条可缓存的对话消息的顺序分配剩余自动断点。调用方提供的断点超过四个时，请求会在发送前报错。
 
-- `true`：即使未开启全局 `GenerateOptions.cacheControl`，也会显式为该消息（或首条 `SYSTEM` 提示词）添加 `cache_control`。
-- `false`：将该消息（或首条 `SYSTEM` 提示词）排除在缓存之外；开启自动缓存时，断点会倒序回退到之前最近一条可缓存消息（例如自动跳过 Harness 尾部瞬态投影和纯 Thinking 消息）。
+可通过 `MessageMetadataKeys.CACHE_CONTROL` 控制内置 formatter 的断点位置：
 
-当 `GenerateOptions.cacheControl` 为 `null` 或 `false` 时，不会输出任何自动 `cache_control` 标记。
+- `true` 会在该消息最后一个可缓存块或首条 `SYSTEM` 提示词上设置显式断点，关闭自动断点时也生效。
+- `false` 会让 formatter 在放置断点时跳过该消息或首条 `SYSTEM` 提示词。后续断点仍可能缓存包含该消息的前缀。
+
+开启自动断点时，formatter 会倒序跳过已排除的消息和只含思考内容的消息。将 `GenerateOptions.cacheControl` 设为 `null` 或 `false` 会关闭 AgentScope 的自动断点。自定义 formatter 继续使用原有的 `format(List)` 和 `applyCacheControl(List)` 扩展点。
 
 ## 服务端工具
 

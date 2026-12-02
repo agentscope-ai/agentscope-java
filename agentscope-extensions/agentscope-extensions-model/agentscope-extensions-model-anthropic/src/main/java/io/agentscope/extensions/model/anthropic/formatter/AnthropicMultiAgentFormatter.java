@@ -32,6 +32,7 @@ import io.agentscope.core.model.GenerateOptions;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -81,6 +82,9 @@ public class AnthropicMultiAgentFormatter extends AnthropicBaseFormatter {
 
     @Override
     protected List<MessageParam> doFormat(List<Msg> msgs, GenerateOptions options) {
+        if (getClass() != AnthropicMultiAgentFormatter.class) {
+            return doFormat(msgs);
+        }
         return formatWithCacheControl(msgs, options, reservedCacheMarkers());
     }
 
@@ -91,7 +95,9 @@ public class AnthropicMultiAgentFormatter extends AnthropicBaseFormatter {
         boolean isFirstAgentMessageGroup = true;
 
         // Group messages
-        List<MessageGroup> groups = groupMessages(msgs);
+        boolean builtInFormatter = getClass() == AnthropicMultiAgentFormatter.class;
+        List<MessageGroup> groups =
+                groupMessages(msgs, builtInFormatter && hasPromptCacheDirective(msgs, options));
 
         for (MessageGroup group : groups) {
             switch (group.type) {
@@ -116,7 +122,9 @@ public class AnthropicMultiAgentFormatter extends AnthropicBaseFormatter {
             }
         }
 
-        return applyCacheControlPolicy(result, cacheDirectives, options, reservedMarkers);
+        return builtInFormatter
+                ? applyCacheControlPolicy(result, cacheDirectives, options, reservedMarkers)
+                : result;
     }
 
     @Override
@@ -147,13 +155,18 @@ public class AnthropicMultiAgentFormatter extends AnthropicBaseFormatter {
     }
 
     /** Group messages into system, tool sequences, and agent conversations. */
-    private List<MessageGroup> groupMessages(List<Msg> msgs) {
+    private List<MessageGroup> groupMessages(List<Msg> msgs, boolean preserveCacheBoundaries) {
         List<MessageGroup> groups = new ArrayList<>();
         List<Msg> currentGroup = new ArrayList<>();
         GroupType currentType = null;
 
+        Boolean currentProjection = null;
         for (Msg msg : msgs) {
             GroupType msgType = determineMessageType(msg);
+            Boolean projection =
+                    msgType == GroupType.AGENT_CONVERSATION
+                            ? cacheProjectionDirective(msg, preserveCacheBoundaries)
+                            : null;
 
             if (msgType == GroupType.SYSTEM) {
                 if (!currentGroup.isEmpty()) {
@@ -162,7 +175,8 @@ public class AnthropicMultiAgentFormatter extends AnthropicBaseFormatter {
                 }
                 groups.add(new MessageGroup(GroupType.SYSTEM, List.of(msg)));
                 currentType = null;
-            } else if (msgType != currentType && !currentGroup.isEmpty()) {
+            } else if ((msgType != currentType || !Objects.equals(currentProjection, projection))
+                    && !currentGroup.isEmpty()) {
                 groups.add(new MessageGroup(currentType, new ArrayList<>(currentGroup)));
                 currentGroup.clear();
                 currentType = msgType;
@@ -171,6 +185,7 @@ public class AnthropicMultiAgentFormatter extends AnthropicBaseFormatter {
                 currentType = msgType;
                 currentGroup.add(msg);
             }
+            currentProjection = projection;
         }
 
         if (!currentGroup.isEmpty()) {

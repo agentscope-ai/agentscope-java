@@ -601,36 +601,38 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
             }
         }
         int afterSystem = systems.isEmpty() ? 0 : 1;
-        for (Msg delivery : deliveries) {
-            ordered.add(markTrailingCacheControl ? excludeFromAutoCache(delivery) : delivery);
-        }
-        for (Msg entry : state) {
-            ordered.add(markTrailingCacheControl ? excludeFromAutoCache(entry) : entry);
-        }
-        for (Msg reference : references) {
-            ordered.add(markTrailingCacheControl ? excludeFromAutoCache(reference) : reference);
-        }
+        int tailSize = deliveries.size() + state.size() + references.size();
+        ordered.addAll(deliveries);
+        ordered.addAll(state);
+        ordered.addAll(references);
         if (catalog != null) {
-            // A trailing assistant message can be interpreted as a prefill.
+            // 避免请求以 assistant 消息结尾，被模型解释为预填充。
             int end = ordered.size();
-            boolean moveToEnd = end > 0 && ordered.get(end - 1).getRole() == MsgRole.ASSISTANT;
-            ordered.add(
-                    moveToEnd ? end : afterSystem,
-                    moveToEnd && markTrailingCacheControl
-                            ? excludeFromAutoCache(catalog)
-                            : catalog);
+            if (end > 0 && ordered.get(end - 1).getRole() == MsgRole.ASSISTANT) {
+                ordered.add(catalog);
+                tailSize++;
+            } else {
+                ordered.add(afterSystem, catalog);
+            }
+        }
+        if (markTrailingCacheControl) {
+            ordered.subList(ordered.size() - tailSize, ordered.size())
+                    .replaceAll(HarnessContextBuilder::markTailProjection);
         }
         return copy(input, List.copyOf(ordered));
     }
 
-    private static Msg excludeFromAutoCache(Msg msg) {
+    private static Msg markTailProjection(Msg msg) {
         Map<String, Object> existing = msg.getMetadata();
-        if (existing != null && existing.containsKey(MessageMetadataKeys.CACHE_CONTROL)) {
-            return msg;
-        }
         Map<String, Object> updated =
                 existing == null ? new LinkedHashMap<>() : new LinkedHashMap<>(existing);
-        updated.put(MessageMetadataKeys.CACHE_CONTROL, Boolean.FALSE);
+        if (!updated.containsKey(MessageMetadataKeys.CACHE_CONTROL)) {
+            updated.put(MessageMetadataKeys.CACHE_CONTROL, Boolean.FALSE);
+        }
+        updated.put(MessageMetadataKeys.CACHE_CONTROL_PROJECTION, Boolean.TRUE);
+        if (updated.equals(existing)) {
+            return msg;
+        }
         return msg.withMetadata(updated);
     }
 

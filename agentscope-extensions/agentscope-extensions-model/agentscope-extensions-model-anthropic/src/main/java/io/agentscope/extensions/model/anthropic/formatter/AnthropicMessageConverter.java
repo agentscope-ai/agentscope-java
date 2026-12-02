@@ -90,7 +90,7 @@ public class AnthropicMessageConverter {
                 if (param != null) {
                     result.add(param);
                     if (cacheDirectives != null) {
-                        cacheDirectives.add(AnthropicBaseFormatter.cacheControlDirective(msg));
+                        cacheDirectives.add(AnthropicBaseFormatter.messageCacheDirective(msg));
                     }
                 }
                 i++;
@@ -120,7 +120,14 @@ public class AnthropicMessageConverter {
                     if (msg.getRole() == MsgRole.ASSISTANT) {
                         result.add(regular);
                         if (cacheDirectives != null) {
-                            cacheDirectives.add(directive);
+                            // 指令归到此源消息最后输出的工具结果。
+                            cacheDirectives.add(
+                                    Boolean.FALSE.equals(directive)
+                                            ? Boolean.FALSE
+                                            : AnthropicBaseFormatter.isThinkingOnlyContent(
+                                                            nonToolBlocks)
+                                                    ? Boolean.FALSE
+                                                    : null);
                         }
                     } else {
                         trailingContent.addAll(regular.content().asContentBlockParams());

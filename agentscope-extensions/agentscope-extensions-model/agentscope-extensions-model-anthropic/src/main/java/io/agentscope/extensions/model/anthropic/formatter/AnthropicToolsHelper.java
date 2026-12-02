@@ -20,6 +20,7 @@ import static com.anthropic.models.messages.ToolChoice.ofAuto;
 import static com.anthropic.models.messages.ToolChoice.ofNone;
 import static com.anthropic.models.messages.ToolChoice.ofTool;
 
+import com.anthropic.core.JsonMissing;
 import com.anthropic.core.JsonValue;
 import com.anthropic.models.messages.ContentBlockParam;
 import com.anthropic.models.messages.ContentBlockSourceContent;
@@ -34,10 +35,13 @@ import com.anthropic.models.messages.ToolChoiceAuto;
 import com.anthropic.models.messages.ToolChoiceNone;
 import com.anthropic.models.messages.ToolChoiceTool;
 import com.anthropic.models.messages.ToolResultBlockParam;
+import com.anthropic.models.messages.ToolUnion;
+import io.agentscope.core.message.Msg;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.extensions.model.anthropic.tool.AnthropicServerTool;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -352,6 +356,76 @@ public class AnthropicToolsHelper {
             throw new IllegalArgumentException("anthropic-version must not contain line breaks");
         }
         return value.strip();
+    }
+
+    public static int countNonMessageCacheMarkers(MessageCreateParams params) {
+        JsonValue additionalCacheControl = params._additionalBodyProperties().get("cache_control");
+        int requestMarker =
+                params.cacheControl().isPresent()
+                                || (additionalCacheControl != null
+                                        && !additionalCacheControl.isNull())
+                        ? 1
+                        : 0;
+        return requestMarker
+                + countSystemCacheMarkers(params)
+                + (int)
+                        params.tools().stream()
+                                .flatMap(List::stream)
+                                .filter(tool -> tool.cacheControl().isPresent())
+                                .count();
+    }
+
+    private static int countSystemCacheMarkers(MessageCreateParams params) {
+        return (int)
+                params.system().stream()
+                        .filter(MessageCreateParams.System::isTextBlockParams)
+                        .flatMap(system -> system.asTextBlockParams().stream())
+                        .filter(block -> block.cacheControl().isPresent())
+                        .count();
+    }
+
+    public static MessageCreateParams applyCacheControlBudget(
+            MessageCreateParams prefix,
+            List<MessageParam> messages,
+            Msg leadingSystem,
+            boolean automaticCacheControl) {
+        MessageCreateParams.Builder request = prefix.toBuilder().messages(messages);
+        int overflow =
+                countNonMessageCacheMarkers(prefix)
+                        + AnthropicBaseFormatter.countCacheMarkers(messages)
+                        - AnthropicBaseFormatter.MAX_CACHE_MARKERS;
+
+        // 消息 formatter 已优先保留工具和 system 的自动断点。
+        // 显式消息超出剩余名额时，先撤销 system 的自动断点，再撤销客户端工具的自动断点。
+        if (automaticCacheControl
+                && overflow > 0
+                && !Boolean.TRUE.equals(AnthropicBaseFormatter.cacheControlDirective(leadingSystem))
+                && countSystemCacheMarkers(prefix) > 0) {
+            request.system(prefix.system().orElseThrow().asTextBlockParams().get(0).text());
+            overflow--;
+        }
+        if (automaticCacheControl && overflow > 0 && prefix.tools().isPresent()) {
+            List<ToolUnion> tools = new ArrayList<>(prefix.tools().orElseThrow());
+            for (int i = tools.size() - 1; i >= 0; i--) {
+                ToolUnion tool = tools.get(i);
+                if (tool.isTool() && tool.cacheControl().isPresent()) {
+                    tools.set(
+                            i,
+                            ToolUnion.ofTool(
+                                    tool.asTool().toBuilder()
+                                            .cacheControl(JsonMissing.of())
+                                            .build()));
+                    request.tools(tools);
+                    overflow--;
+                    break;
+                }
+            }
+        }
+        if (overflow > 0) {
+            throw new IllegalArgumentException(
+                    "Anthropic request exceeds the four cache_control breakpoint limit");
+        }
+        return request.build();
     }
 
     /** Validate message content restrictions for the current Messages API before sending. */

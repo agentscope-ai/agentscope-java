@@ -40,11 +40,17 @@ public class AnthropicChatFormatter extends AnthropicBaseFormatter {
 
     @Override
     public List<MessageParam> doFormat(List<Msg> msgs) {
+        if (getClass() != AnthropicChatFormatter.class) {
+            return messageConverter.convert(msgs);
+        }
         return formatWithCacheControl(msgs, null, 0);
     }
 
     @Override
     protected List<MessageParam> doFormat(List<Msg> msgs, GenerateOptions options) {
+        if (getClass() != AnthropicChatFormatter.class) {
+            return doFormat(msgs);
+        }
         return formatWithCacheControl(msgs, options, reservedCacheMarkers());
     }
 
