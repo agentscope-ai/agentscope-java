@@ -20,6 +20,7 @@ import com.anthropic.models.messages.ImageBlockParam;
 import com.anthropic.models.messages.Message;
 import com.anthropic.models.messages.MessageParam;
 import com.anthropic.models.messages.TextBlockParam;
+import io.agentscope.core.internal.PromptCacheMetadata;
 import io.agentscope.core.message.DataBlock;
 import io.agentscope.core.message.DocumentBlock;
 import io.agentscope.core.message.ImageBlock;
@@ -29,6 +30,7 @@ import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.extensions.model.anthropic.internal.AnthropicFormatterCacheHooks;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -77,27 +79,33 @@ public class AnthropicMultiAgentFormatter extends AnthropicBaseFormatter {
 
     @Override
     public List<MessageParam> doFormat(List<Msg> msgs) {
-        return formatWithCacheControl(msgs, null, 0);
+        return formatWithCacheControl(
+                msgs, null, 0, AnthropicFormatterCacheHooks.usesRequestScopedCacheControl(this));
     }
 
     @Override
     protected List<MessageParam> doFormat(List<Msg> msgs, GenerateOptions options) {
-        if (getClass() != AnthropicMultiAgentFormatter.class) {
+        if (AnthropicFormatterCacheHooks.usesLegacyDoFormat(this)) {
             return doFormat(msgs);
         }
-        return formatWithCacheControl(msgs, options, reservedCacheMarkers());
+        return formatWithCacheControl(msgs, options, reservedCacheMarkers(), true);
     }
 
     private List<MessageParam> formatWithCacheControl(
-            List<Msg> msgs, GenerateOptions options, int reservedMarkers) {
+            List<Msg> msgs,
+            GenerateOptions options,
+            int reservedMarkers,
+            boolean applyCachePolicy) {
         List<MessageParam> result = new ArrayList<>();
-        List<Boolean> cacheDirectives = new ArrayList<>();
+        List<Boolean> cacheDirectives = applyCachePolicy ? new ArrayList<>() : null;
         boolean isFirstAgentMessageGroup = true;
 
         // Group messages
-        boolean builtInFormatter = getClass() == AnthropicMultiAgentFormatter.class;
         List<MessageGroup> groups =
-                groupMessages(msgs, builtInFormatter && hasPromptCacheDirective(msgs, options));
+                groupMessages(
+                        msgs,
+                        applyCachePolicy
+                                && PromptCacheMetadata.hasConversationCacheControl(msgs, options));
 
         for (MessageGroup group : groups) {
             switch (group.type) {
@@ -112,17 +120,27 @@ public class AnthropicMultiAgentFormatter extends AnthropicBaseFormatter {
                             formatAgentConversation(group.messages, isFirstAgentMessageGroup);
                     isFirstAgentMessageGroup = false;
                     if (!conversationParams.isEmpty()) {
-                        Boolean directive = lastExplicitCacheDirective(group.messages);
                         result.addAll(conversationParams);
-                        for (int i = 0; i < conversationParams.size(); i++) {
-                            cacheDirectives.add(directive);
+                        if (cacheDirectives != null) {
+                            Boolean directive = lastExplicitCacheDirective(group.messages);
+                            if (directive == null
+                                    && group.messages.stream()
+                                            .allMatch(
+                                                    msg ->
+                                                            PromptCacheMetadata.isThinkingOnly(
+                                                                    msg.getContent()))) {
+                                directive = Boolean.FALSE;
+                            }
+                            for (int i = 0; i < conversationParams.size(); i++) {
+                                cacheDirectives.add(directive);
+                            }
                         }
                     }
                 }
             }
         }
 
-        return builtInFormatter
+        return applyCachePolicy
                 ? applyCacheControlPolicy(result, cacheDirectives, options, reservedMarkers)
                 : result;
     }
@@ -165,7 +183,7 @@ public class AnthropicMultiAgentFormatter extends AnthropicBaseFormatter {
             GroupType msgType = determineMessageType(msg);
             Boolean projection =
                     msgType == GroupType.AGENT_CONVERSATION
-                            ? cacheProjectionDirective(msg, preserveCacheBoundaries)
+                            ? PromptCacheMetadata.projectionDirective(msg, preserveCacheBoundaries)
                             : null;
 
             if (msgType == GroupType.SYSTEM) {

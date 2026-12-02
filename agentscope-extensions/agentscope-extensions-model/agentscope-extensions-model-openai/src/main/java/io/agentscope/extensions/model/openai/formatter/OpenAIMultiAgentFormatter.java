@@ -15,6 +15,7 @@
  */
 package io.agentscope.extensions.model.openai.formatter;
 
+import io.agentscope.core.internal.PromptCacheMetadata;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.ThinkingBlock;
@@ -75,7 +76,9 @@ public class OpenAIMultiAgentFormatter extends OpenAIChatFormatter {
         List<OpenAIMessage> result = new ArrayList<>();
         List<Boolean> cacheDirectives = new ArrayList<>();
 
-        for (MessageGroup group : groupMessages(msgs, hasPromptCacheDirective(msgs, options))) {
+        for (MessageGroup group :
+                groupMessages(
+                        msgs, PromptCacheMetadata.hasConversationCacheControl(msgs, options))) {
             switch (group.type) {
                 case SYSTEM -> {
                     Msg systemMsg = group.messages.get(0);
@@ -115,18 +118,20 @@ public class OpenAIMultiAgentFormatter extends OpenAIChatFormatter {
     private Boolean applyMergedCacheControlMetadata(
             List<Msg> messages, OpenAIMessage mergedMessage) {
         // A merged output has one content boundary, so the last explicit directive wins.
+        boolean hasNonThinkingMessage = false;
         for (int i = messages.size() - 1; i >= 0; i--) {
             Msg message = messages.get(i);
-            if (isThinkingOnly(message)) {
+            if (PromptCacheMetadata.isThinkingOnly(message.getContent())) {
                 continue;
             }
+            hasNonThinkingMessage = true;
             Boolean directive = OpenAIBaseFormatter.cacheControlDirective(message);
             if (directive != null) {
                 messageConverter.applyCacheControlFromMetadata(message, mergedMessage);
                 return directive;
             }
         }
-        return null;
+        return hasNonThinkingMessage ? null : Boolean.FALSE;
     }
 
     // ========== Private Helper Methods ==========
@@ -144,7 +149,7 @@ public class OpenAIMultiAgentFormatter extends OpenAIChatFormatter {
             MessageGroupType msgType = determineGroupType(msg);
             Boolean projection =
                     msgType == MessageGroupType.AGENT_CONVERSATION
-                            ? cacheProjectionDirective(msg, preserveCacheBoundaries)
+                            ? PromptCacheMetadata.projectionDirective(msg, preserveCacheBoundaries)
                             : null;
 
             if (currentType == null

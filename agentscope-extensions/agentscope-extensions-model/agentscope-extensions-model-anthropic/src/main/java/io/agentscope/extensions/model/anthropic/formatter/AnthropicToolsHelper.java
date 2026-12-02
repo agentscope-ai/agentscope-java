@@ -21,7 +21,10 @@ import static com.anthropic.models.messages.ToolChoice.ofNone;
 import static com.anthropic.models.messages.ToolChoice.ofTool;
 
 import com.anthropic.core.JsonMissing;
+import com.anthropic.core.JsonObject;
+import com.anthropic.core.JsonString;
 import com.anthropic.core.JsonValue;
+import com.anthropic.models.messages.CacheControlEphemeral;
 import com.anthropic.models.messages.ContentBlockParam;
 import com.anthropic.models.messages.ContentBlockSourceContent;
 import com.anthropic.models.messages.DocumentBlockParam;
@@ -36,7 +39,6 @@ import com.anthropic.models.messages.ToolChoiceNone;
 import com.anthropic.models.messages.ToolChoiceTool;
 import com.anthropic.models.messages.ToolResultBlockParam;
 import com.anthropic.models.messages.ToolUnion;
-import io.agentscope.core.message.Msg;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
@@ -109,6 +111,20 @@ public class AnthropicToolsHelper {
             List<AnthropicServerTool> serverTools,
             GenerateOptions options,
             String cacheTtl) {
+        applyToolsWithCacheMarker(
+                builder,
+                tools,
+                serverTools,
+                options,
+                AnthropicBaseFormatter.buildCacheControl(cacheTtl));
+    }
+
+    static void applyToolsWithCacheMarker(
+            MessageCreateParams.Builder builder,
+            List<ToolSchema> tools,
+            List<AnthropicServerTool> serverTools,
+            GenerateOptions options,
+            CacheControlEphemeral automaticCacheControl) {
         List<ToolSchema> clientTools = tools != null ? tools : List.of();
         List<AnthropicServerTool> anthropicServerTools =
                 serverTools != null ? serverTools : List.of();
@@ -146,7 +162,7 @@ public class AnthropicToolsHelper {
                     toolBuilder.deferLoading(schema.getDeferLoading());
                 }
                 if (cacheControlEnabled && i == lastEagerToolIndex) {
-                    toolBuilder.cacheControl(AnthropicBaseFormatter.buildCacheControl(cacheTtl));
+                    toolBuilder.cacheControl(automaticCacheControl);
                 }
 
                 builder.addTool(toolBuilder.build());
@@ -360,12 +376,11 @@ public class AnthropicToolsHelper {
 
     public static int countNonMessageCacheMarkers(MessageCreateParams params) {
         JsonValue additionalCacheControl = params._additionalBodyProperties().get("cache_control");
-        int requestMarker =
-                params.cacheControl().isPresent()
-                                || (additionalCacheControl != null
-                                        && !additionalCacheControl.isNull())
-                        ? 1
-                        : 0;
+        boolean additionalMarker =
+                additionalCacheControl instanceof JsonObject object
+                        && object.values().get("type") instanceof JsonString type
+                        && "ephemeral".equals(type.value());
+        int requestMarker = params.cacheControl().isPresent() || additionalMarker ? 1 : 0;
         return requestMarker
                 + countSystemCacheMarkers(params)
                 + (int)
@@ -387,45 +402,83 @@ public class AnthropicToolsHelper {
     public static MessageCreateParams applyCacheControlBudget(
             MessageCreateParams prefix,
             List<MessageParam> messages,
-            Msg leadingSystem,
-            boolean automaticCacheControl) {
+            AnthropicBaseFormatter formatter) {
         MessageCreateParams.Builder request = prefix.toBuilder().messages(messages);
         int overflow =
                 countNonMessageCacheMarkers(prefix)
                         + AnthropicBaseFormatter.countCacheMarkers(messages)
                         - AnthropicBaseFormatter.MAX_CACHE_MARKERS;
-
-        // 消息 formatter 已优先保留工具和 system 的自动断点。
-        // 显式消息超出剩余名额时，先撤销 system 的自动断点，再撤销客户端工具的自动断点。
-        if (automaticCacheControl
-                && overflow > 0
-                && !Boolean.TRUE.equals(AnthropicBaseFormatter.cacheControlDirective(leadingSystem))
-                && countSystemCacheMarkers(prefix) > 0) {
-            request.system(prefix.system().orElseThrow().asTextBlockParams().get(0).text());
-            overflow--;
+        if (overflow <= 0) {
+            return request.build();
         }
-        if (automaticCacheControl && overflow > 0 && prefix.tools().isPresent()) {
-            List<ToolUnion> tools = new ArrayList<>(prefix.tools().orElseThrow());
-            for (int i = tools.size() - 1; i >= 0; i--) {
-                ToolUnion tool = tools.get(i);
-                if (tool.isTool() && tool.cacheControl().isPresent()) {
-                    tools.set(
-                            i,
-                            ToolUnion.ofTool(
-                                    tool.asTool().toBuilder()
-                                            .cacheControl(JsonMissing.of())
-                                            .build()));
-                    request.tools(tools);
-                    overflow--;
-                    break;
-                }
-            }
+
+        CacheControlEphemeral automatic = formatter.automaticPrefixCacheControl();
+        overflow -= removeAutomaticSystemMarkers(prefix, request, automatic, overflow);
+        if (overflow > 0) {
+            overflow -= removeAutomaticToolMarkers(prefix, request, automatic, overflow);
         }
         if (overflow > 0) {
-            throw new IllegalArgumentException(
-                    "Anthropic request exceeds the four cache_control breakpoint limit");
+            log.warn(
+                    "Anthropic request contains {} supplied cache_control markers; provider limit"
+                            + " is {}. Sending supplied markers unchanged.",
+                    AnthropicBaseFormatter.MAX_CACHE_MARKERS + overflow,
+                    AnthropicBaseFormatter.MAX_CACHE_MARKERS);
         }
         return request.build();
+    }
+
+    private static int removeAutomaticSystemMarkers(
+            MessageCreateParams prefix,
+            MessageCreateParams.Builder request,
+            CacheControlEphemeral automatic,
+            int overflow) {
+        List<TextBlockParam> blocks =
+                prefix.system()
+                        .filter(MessageCreateParams.System::isTextBlockParams)
+                        .map(MessageCreateParams.System::asTextBlockParams)
+                        .orElse(List.of());
+        List<TextBlockParam> updated = new ArrayList<>(blocks);
+        int removed = 0;
+        for (int i = blocks.size() - 1; i >= 0 && removed < overflow; i--) {
+            TextBlockParam block = blocks.get(i);
+            if (block.cacheControl().orElse(null) == automatic) {
+                updated.set(i, block.toBuilder().cacheControl(JsonMissing.of()).build());
+                removed++;
+            }
+        }
+        if (removed > 0) {
+            if (updated.size() == 1
+                    && updated.get(0)
+                            .equals(TextBlockParam.builder().text(updated.get(0).text()).build())) {
+                request.system(updated.get(0).text());
+            } else {
+                request.systemOfTextBlockParams(updated);
+            }
+        }
+        return removed;
+    }
+
+    private static int removeAutomaticToolMarkers(
+            MessageCreateParams prefix,
+            MessageCreateParams.Builder request,
+            CacheControlEphemeral automatic,
+            int overflow) {
+        List<ToolUnion> tools = new ArrayList<>(prefix.tools().orElse(List.of()));
+        int removed = 0;
+        for (int i = tools.size() - 1; i >= 0 && removed < overflow; i--) {
+            ToolUnion tool = tools.get(i);
+            if (tool.isTool() && tool.asTool().cacheControl().orElse(null) == automatic) {
+                tools.set(
+                        i,
+                        ToolUnion.ofTool(
+                                tool.asTool().toBuilder().cacheControl(JsonMissing.of()).build()));
+                removed++;
+            }
+        }
+        if (removed > 0) {
+            request.tools(tools);
+        }
+        return removed;
     }
 
     /** Validate message content restrictions for the current Messages API before sending. */

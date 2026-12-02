@@ -21,6 +21,7 @@ import com.anthropic.models.messages.MessageParam;
 import com.anthropic.models.messages.TextBlockParam;
 import com.anthropic.models.messages.ToolResultBlockParam;
 import com.anthropic.models.messages.ToolUseBlockParam;
+import io.agentscope.core.internal.PromptCacheMetadata;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.DataBlock;
 import io.agentscope.core.message.DocumentBlock;
@@ -121,13 +122,10 @@ public class AnthropicMessageConverter {
                         result.add(regular);
                         if (cacheDirectives != null) {
                             // 指令归到此源消息最后输出的工具结果。
-                            cacheDirectives.add(
+                            boolean excluded =
                                     Boolean.FALSE.equals(directive)
-                                            ? Boolean.FALSE
-                                            : AnthropicBaseFormatter.isThinkingOnlyContent(
-                                                            nonToolBlocks)
-                                                    ? Boolean.FALSE
-                                                    : null);
+                                            || PromptCacheMetadata.isThinkingOnly(nonToolBlocks);
+                            cacheDirectives.add(excluded ? Boolean.FALSE : null);
                         }
                     } else {
                         trailingContent.addAll(regular.content().asContentBlockParams());

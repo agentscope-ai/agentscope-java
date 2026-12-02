@@ -16,6 +16,7 @@
 package io.agentscope.extensions.model.dashscope.formatter;
 
 import io.agentscope.core.formatter.AbstractBaseFormatter;
+import io.agentscope.core.internal.PromptCacheMetadata;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.ToolResultBlock;
@@ -110,7 +111,7 @@ public class DashScopeMultiAgentFormatter
         List<MessageGroup> groups =
                 groupMessagesSequentially(
                         msgs.subList(startIndex, msgs.size()),
-                        hasPromptCacheDirective(msgs, options));
+                        PromptCacheMetadata.hasConversationCacheControl(msgs, options));
         boolean isFirstAgentMessage = true;
 
         for (MessageGroup group : groups) {
@@ -237,7 +238,7 @@ public class DashScopeMultiAgentFormatter
         List<MessageGroup> groups =
                 groupMessagesSequentially(
                         msgs.subList(startIndex, msgs.size()),
-                        hasPromptCacheDirective(msgs, options));
+                        PromptCacheMetadata.hasConversationCacheControl(msgs, options));
         boolean isFirstAgentMessage = true;
 
         for (MessageGroup group : groups) {
@@ -318,7 +319,9 @@ public class DashScopeMultiAgentFormatter
             GroupType msgType = isToolRelated ? GroupType.TOOL_SEQUENCE : GroupType.AGENT_MESSAGE;
 
             Boolean projection =
-                    isToolRelated ? null : cacheProjectionDirective(msg, preserveCacheBoundaries);
+                    isToolRelated
+                            ? null
+                            : PromptCacheMetadata.projectionDirective(msg, preserveCacheBoundaries);
             if (currentType == null) {
                 // First message
                 currentType = msgType;
@@ -393,18 +396,20 @@ public class DashScopeMultiAgentFormatter
     private Boolean applyMergedCacheControlMetadata(
             List<Msg> messages, DashScopeMessage mergedMessage) {
         // A merged output has one content boundary, so the last explicit directive wins.
+        boolean hasNonThinkingMessage = false;
         for (int i = messages.size() - 1; i >= 0; i--) {
             Msg message = messages.get(i);
-            if (isThinkingOnly(message)) {
+            if (PromptCacheMetadata.isThinkingOnly(message.getContent())) {
                 continue;
             }
+            hasNonThinkingMessage = true;
             Boolean directive = DashScopeChatFormatter.cacheControlDirective(message);
             if (directive != null) {
                 messageConverter.applyCacheControlFromMetadata(message, mergedMessage);
                 return directive;
             }
         }
-        return null;
+        return hasNonThinkingMessage ? null : Boolean.FALSE;
     }
 
     /**

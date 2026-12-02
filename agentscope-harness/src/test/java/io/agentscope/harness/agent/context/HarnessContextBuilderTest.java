@@ -27,6 +27,7 @@ import static org.mockito.Mockito.when;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.agent.ThreadKey;
+import io.agentscope.core.internal.PromptCacheMetadata;
 import io.agentscope.core.journal.JournalEvent;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
@@ -477,6 +478,8 @@ class HarnessContextBuilderTest {
         assertNotNull(prepared);
         assertEquals(List.of(userTurn), state.contextMutable());
         assertFalse(userTurn.getMetadata().containsKey(MessageMetadataKeys.CACHE_CONTROL));
+        assertFalse(
+                userTurn.getMetadata().containsKey(PromptCacheMetadata.CACHE_CONTROL_PROJECTION));
 
         Msg catalogMsg = findByReminderKind(prepared.messages(), "skill_catalog");
         Msg deliveryMsg = findByReminderKind(prepared.messages(), "task_delivery");
@@ -487,6 +490,8 @@ class HarnessContextBuilderTest {
 
         assertNotNull(catalogMsg);
         assertFalse(catalogMsg.getMetadata().containsKey(MessageMetadataKeys.CACHE_CONTROL));
+        assertFalse(
+                catalogMsg.getMetadata().containsKey(PromptCacheMetadata.CACHE_CONTROL_PROJECTION));
         assertFalse(
                 prepared.messages().stream()
                         .filter(m -> m.getRole() == MsgRole.USER && m.equals(userTurn))
@@ -499,6 +504,9 @@ class HarnessContextBuilderTest {
             assertNotNull(trailing);
             assertEquals(
                     Boolean.FALSE, trailing.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL));
+            assertEquals(
+                    Boolean.TRUE,
+                    trailing.getMetadata().get(PromptCacheMetadata.CACHE_CONTROL_PROJECTION));
         }
     }
 
@@ -534,6 +542,9 @@ class HarnessContextBuilderTest {
         assertEquals("skill_catalog", movedCatalog.getMetadata().get(Msg.METADATA_REMINDER_KIND));
         assertEquals(
                 Boolean.FALSE, movedCatalog.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL));
+        assertEquals(
+                Boolean.TRUE,
+                movedCatalog.getMetadata().get(PromptCacheMetadata.CACHE_CONTROL_PROJECTION));
 
         // When todo_state follows assistantTurn, the request already ends in USER, so
         // skill_catalog stays before conversation and must NOT be marked CACHE_CONTROL=false.
@@ -563,6 +574,10 @@ class HarnessContextBuilderTest {
         Msg stayedCatalog = stayedResult.messages().get(0);
         assertEquals("skill_catalog", stayedCatalog.getMetadata().get(Msg.METADATA_REMINDER_KIND));
         assertFalse(stayedCatalog.getMetadata().containsKey(MessageMetadataKeys.CACHE_CONTROL));
+        assertFalse(
+                stayedCatalog
+                        .getMetadata()
+                        .containsKey(PromptCacheMetadata.CACHE_CONTROL_PROJECTION));
         Msg trailingTodo = findByReminderKind(stayedResult.messages(), "todo_state");
         assertEquals(
                 Boolean.FALSE, trailingTodo.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL));
@@ -630,6 +645,11 @@ class HarnessContextBuilderTest {
         assertEquals(
                 first.messages().stream().map(Msg::getMetadata).toList(),
                 second.messages().stream().map(Msg::getMetadata).toList());
+        assertEquals(
+                Boolean.TRUE,
+                findByReminderKind(second.messages(), "task_delivery")
+                        .getMetadata()
+                        .get(PromptCacheMetadata.CACHE_CONTROL_PROJECTION));
         assertEquals(
                 Boolean.TRUE,
                 findByReminderKind(second.messages(), "task_delivery")

@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import io.agentscope.core.internal.PromptCacheMetadata;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
@@ -288,7 +289,7 @@ class OpenAICacheControlTest {
                         .withMetadata(
                                 Map.of(
                                         MessageMetadataKeys.CACHE_CONTROL, false,
-                                        MessageMetadataKeys.CACHE_CONTROL_PROJECTION, true));
+                                        PromptCacheMetadata.CACHE_CONTROL_PROJECTION, true));
 
         for (boolean automatic : new boolean[] {false, true}) {
             GenerateOptions options = GenerateOptions.builder().cacheControl(automatic).build();
@@ -314,11 +315,34 @@ class OpenAICacheControlTest {
     }
 
     @Test
+    void explicitSystemMarkerDoesNotSplitConversationWithAutomaticCachingOff() {
+        var multi = new OpenAIMultiAgentFormatter();
+        Msg tail =
+                message(MsgRole.USER, "Tail")
+                        .withMetadata(
+                                Map.of(
+                                        MessageMetadataKeys.CACHE_CONTROL, false,
+                                        PromptCacheMetadata.CACHE_CONTROL_PROJECTION, true));
+        var result =
+                multi.format(
+                        List.of(
+                                message(MsgRole.SYSTEM, "System", true),
+                                message(MsgRole.USER, "Keep"),
+                                tail),
+                        GenerateOptions.builder().cacheControl(false).build());
+        assertEquals(2, result.size());
+        assertMarker(result.get(0), EPHEMERAL);
+        assertNoMarker(result.get(1));
+    }
+
+    @Test
     void skipsThinkingOnlySourceMessageEvenWithExplicitTrue() {
         Msg thinking =
                 Msg.builder()
                         .role(MsgRole.ASSISTANT)
-                        .content(ThinkingBlock.builder().thinking("reasoning").build())
+                        .content(
+                                ThinkingBlock.builder().thinking("reasoning").build(),
+                                TextBlock.builder().text("").build())
                         .metadata(Map.of(MessageMetadataKeys.CACHE_CONTROL, true))
                         .build();
         List<Msg> messages =
@@ -331,6 +355,9 @@ class OpenAICacheControlTest {
         assertMarker(result.get(0), EPHEMERAL);
         assertNoMarker(result.get(1));
         assertNoMarker(result.get(2));
+        assertEquals(
+                0,
+                countMarkers(new OpenAIMultiAgentFormatter().format(List.of(thinking), options)));
     }
 
     private static List<Msg> harnessToolLayout() {

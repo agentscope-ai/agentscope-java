@@ -18,6 +18,7 @@ package io.agentscope.harness.agent.context;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.AgentExecutionHost;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.internal.PromptCacheMetadata;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
@@ -629,7 +630,7 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
         if (!updated.containsKey(MessageMetadataKeys.CACHE_CONTROL)) {
             updated.put(MessageMetadataKeys.CACHE_CONTROL, Boolean.FALSE);
         }
-        updated.put(MessageMetadataKeys.CACHE_CONTROL_PROJECTION, Boolean.TRUE);
+        updated.put(PromptCacheMetadata.CACHE_CONTROL_PROJECTION, Boolean.TRUE);
         if (updated.equals(existing)) {
             return msg;
         }

@@ -28,6 +28,7 @@ import com.anthropic.models.messages.MessageParam;
 import com.anthropic.models.messages.TextBlockParam;
 import com.anthropic.models.messages.ThinkingBlockParam;
 import com.anthropic.models.messages.ToolUseBlockParam;
+import io.agentscope.core.internal.PromptCacheMetadata;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
@@ -35,8 +36,10 @@ import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ToolSchema;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -636,7 +639,7 @@ class AnthropicCacheControlTest {
                             .withMetadata(
                                     Map.of(
                                             MessageMetadataKeys.CACHE_CONTROL, false,
-                                            MessageMetadataKeys.CACHE_CONTROL_PROJECTION, true));
+                                            PromptCacheMetadata.CACHE_CONTROL_PROJECTION, true));
             for (boolean automatic : new boolean[] {false, true}) {
                 GenerateOptions options = GenerateOptions.builder().cacheControl(automatic).build();
                 List<MessageParam> result = multi.format(List.of(durable, tail), options);
@@ -660,26 +663,105 @@ class AnthropicCacheControlTest {
         }
 
         @Test
-        void skipsThinkingOnlySourceMessageEvenWithExplicitTrue() {
+        void thinkingWithEmptyTextSkipsAutomaticPlacementButHonorsExplicitTrue() {
             Msg thinking =
                     Msg.builder()
                             .role(MsgRole.ASSISTANT)
-                            .content(ThinkingBlock.builder().thinking("reasoning").build())
-                            .metadata(Map.of(MessageMetadataKeys.CACHE_CONTROL, true))
+                            .content(
+                                    ThinkingBlock.builder().thinking("reasoning").build(),
+                                    TextBlock.builder().text("").build())
                             .build();
-            List<MessageParam> result =
+            Msg tail = msgWithCache(MsgRole.USER, "Tail", false);
+            GenerateOptions options = GenerateOptions.builder().cacheControl(true).build();
+            List<MessageParam> automatic =
+                    formatter.format(List.of(userMsg("Keep"), thinking, tail), options);
+            assertTrue(lastBlockHasCacheControl(automatic.get(0)));
+            assertFalse(
+                    automatic
+                            .get(1)
+                            .content()
+                            .asContentBlockParams()
+                            .get(0)
+                            .cacheControl()
+                            .isPresent());
+
+            Msg marked = thinking.withMetadata(Map.of(MessageMetadataKeys.CACHE_CONTROL, true));
+            List<MessageParam> explicit =
+                    formatter.format(List.of(userMsg("Keep"), marked, tail), options);
+            assertFalse(lastBlockHasCacheControl(explicit.get(0)));
+            var reasoning = explicit.get(1).content().asContentBlockParams().get(0).asText();
+            assertEquals("reasoning", reasoning.text());
+            assertTrue(reasoning.cacheControl().isPresent());
+            assertTrue(
+                    new AnthropicMultiAgentFormatter()
+                            .format(List.of(thinking), options).stream()
+                                    .noneMatch(
+                                            AnthropicCacheControlTest::lastBlockHasCacheControl));
+        }
+
+        @Test
+        void removingAutomaticSystemMarkerPreservesOtherSystemBlocks() {
+            var request = createBuilder();
+            formatter.applySystemMessage(
+                    request, List.of(msgWithCache(MsgRole.SYSTEM, "Framework text", null)), true);
+            TextBlockParam automatic =
+                    request.build().system().orElseThrow().asTextBlockParams().get(0);
+            TextBlockParam explicit =
+                    TextBlockParam.builder()
+                            .text("Caller text")
+                            .cacheControl(CacheControlEphemeral.builder().build())
+                            .build();
+            var prefix = request.systemOfTextBlockParams(List.of(automatic, explicit)).build();
+            List<MessageParam> messages =
                     formatter.format(
                             List.of(
-                                    userMsg("Keep"),
-                                    thinking,
-                                    msgWithCache(MsgRole.USER, "Tail", false)),
-                            GenerateOptions.builder().cacheControl(true).build());
-            assertTrue(lastBlockHasCacheControl(result.get(0)));
+                                    msgWithCache(MsgRole.USER, "1", true),
+                                    msgWithCache(MsgRole.USER, "2", true),
+                                    msgWithCache(MsgRole.USER, "3", true)));
+
+            var result = AnthropicToolsHelper.applyCacheControlBudget(prefix, messages, formatter);
+            var blocks = result.system().orElseThrow().asTextBlockParams();
+            assertEquals(2, blocks.size());
+            assertEquals("Framework text", blocks.get(0).text());
+            assertTrue(blocks.get(0).cacheControl().isEmpty());
+            assertEquals(explicit, blocks.get(1));
+        }
+
+        @Test
+        void directScopedFormatRetainsInheritedPolicyAndLegacyDoFormat() {
+            var extended =
+                    new AnthropicChatFormatter() {
+                        @Override
+                        public ChatResponse parseResponse(Object response, Instant startTime) {
+                            return super.parseResponse(response, startTime);
+                        }
+                    };
+            GenerateOptions options = GenerateOptions.builder().cacheControl(true).build();
+            assertTrue(
+                    lastBlockHasCacheControl(
+                            extended.format(List.of(userMsg("Keep")), options).get(0)));
+
+            var legacy =
+                    new AnthropicChatFormatter() {
+                        @Override
+                        public List<MessageParam> doFormat(List<Msg> msgs) {
+                            return List.of(MessageParam.ofUser("Legacy doFormat"));
+                        }
+                    };
             assertEquals(
-                    "reasoning",
-                    result.get(1).content().asContentBlockParams().get(0).asText().text());
-            assertFalse(lastBlockHasCacheControl(result.get(1)));
-            assertFalse(lastBlockHasCacheControl(result.get(2)));
+                    "Legacy doFormat",
+                    legacy.format(List.of(userMsg("Keep")), options).get(0).content().asString());
+
+            var multi =
+                    new AnthropicMultiAgentFormatter() {
+                        @Override
+                        public ChatResponse parseResponse(Object response, Instant startTime) {
+                            return super.parseResponse(response, startTime);
+                        }
+                    };
+            assertTrue(
+                    lastBlockHasCacheControl(
+                            multi.format(List.of(userMsg("Keep")), options).get(0)));
         }
 
         @Test

@@ -16,7 +16,7 @@
 package io.agentscope.extensions.model.openai.formatter;
 
 import io.agentscope.core.formatter.AbstractBaseFormatter;
-import io.agentscope.core.message.MessageMetadataKeys;
+import io.agentscope.core.internal.PromptCacheMetadata;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
@@ -208,14 +208,7 @@ public abstract class OpenAIBaseFormatter
     }
 
     static Boolean cacheControlDirective(Msg msg) {
-        if (msg != null && isThinkingOnly(msg)) {
-            return Boolean.FALSE;
-        }
-        if (msg == null || msg.getMetadata() == null) {
-            return null;
-        }
-        Object directive = msg.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL);
-        return directive instanceof Boolean value ? value : null;
+        return PromptCacheMetadata.directive(msg);
     }
 
     static void applyAutomaticCacheControl(

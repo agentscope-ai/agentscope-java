@@ -36,9 +36,9 @@ import io.agentscope.core.model.transport.ProxyConfig;
 import io.agentscope.core.tool.search.ToolSearchMode;
 import io.agentscope.extensions.model.anthropic.formatter.AnthropicBaseFormatter;
 import io.agentscope.extensions.model.anthropic.formatter.AnthropicChatFormatter;
-import io.agentscope.extensions.model.anthropic.formatter.AnthropicMultiAgentFormatter;
 import io.agentscope.extensions.model.anthropic.formatter.AnthropicResponseParser;
 import io.agentscope.extensions.model.anthropic.formatter.AnthropicToolsHelper;
+import io.agentscope.extensions.model.anthropic.internal.AnthropicFormatterCacheHooks;
 import io.agentscope.extensions.model.anthropic.tool.AnthropicServerTool;
 import java.net.Proxy;
 import java.time.Instant;
@@ -316,8 +316,10 @@ public class AnthropicChatModel extends ChatModelBase {
                                     conversationMessages = messages.subList(1, messages.size());
                                 }
 
-                                boolean builtInFormatter = usesRequestScopedCacheControl(formatter);
-                                if (!builtInFormatter) {
+                                boolean requestScopedCaching =
+                                        AnthropicFormatterCacheHooks.usesRequestScopedCacheControl(
+                                                formatter);
+                                if (!requestScopedCaching) {
                                     List<MessageParam> formattedMessages =
                                             formatter.format(conversationMessages);
                                     if (cacheControlEnabled) {
@@ -333,7 +335,7 @@ public class AnthropicChatModel extends ChatModelBase {
                                 formatter.applyTools(paramsBuilder, tools, serverTools);
 
                                 MessageCreateParams params;
-                                if (builtInFormatter) {
+                                if (requestScopedCaching) {
                                     MessageCreateParams prefix =
                                             paramsBuilder.messages(List.of()).build();
                                     List<MessageParam> formattedMessages =
@@ -342,16 +344,9 @@ public class AnthropicChatModel extends ChatModelBase {
                                                     effectiveOptions,
                                                     AnthropicToolsHelper
                                                             .countNonMessageCacheMarkers(prefix));
-                                    Msg leadingSystem =
-                                            conversationMessages == messages
-                                                    ? null
-                                                    : messages.get(0);
                                     params =
                                             AnthropicToolsHelper.applyCacheControlBudget(
-                                                    prefix,
-                                                    formattedMessages,
-                                                    leadingSystem,
-                                                    cacheControlEnabled);
+                                                    prefix, formattedMessages, formatter);
                                 } else {
                                     params = paramsBuilder.build();
                                 }
@@ -408,11 +403,6 @@ public class AnthropicChatModel extends ChatModelBase {
                         modelName,
                         "anthropic")
                 .onErrorMap(this::describeServiceError);
-    }
-
-    private static boolean usesRequestScopedCacheControl(AnthropicBaseFormatter formatter) {
-        Class<?> type = formatter.getClass();
-        return type == AnthropicChatFormatter.class || type == AnthropicMultiAgentFormatter.class;
     }
 
     private Throwable describeServiceError(Throwable error) {

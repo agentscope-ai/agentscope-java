@@ -18,11 +18,13 @@ package io.agentscope.extensions.model.anthropic;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.spy;
 
 import com.anthropic.models.messages.CacheControlEphemeral;
+import com.anthropic.models.messages.MessageCreateParams;
 import com.anthropic.models.messages.MessageParam;
+import com.anthropic.models.messages.TextBlockParam;
 import com.anthropic.models.messages.ToolUnion;
 import com.anthropic.models.messages.WebSearchTool20250305;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -271,17 +273,108 @@ class AnthropicChatModelCacheControlTest {
     }
 
     @Test
-    void rejectsFiveExplicitBreakpointsEvenWhenAutomaticCachingIsOff() {
+    void forwardsFiveSuppliedBreakpointsWithoutAutomaticallyAddingMore() throws Exception {
         var model = modelBuilder().build();
-        var error =
-                assertThrows(
-                        RuntimeException.class,
-                        () ->
-                                model.stream(explicitMessages(5), null, null)
-                                        .collectList()
-                                        .block(Duration.ofSeconds(10)));
-        assertTrue(error.getMessage().contains("exceeds the four cache_control breakpoint limit"));
-        assertEquals(0, server.getRequestCount());
+        for (boolean automatic : new boolean[] {false, true}) {
+            JsonNode body =
+                    captureRequestBody(
+                            model,
+                            explicitMessages(5),
+                            List.of(tool("read_file")),
+                            GenerateOptions.builder().cacheControl(automatic).build());
+            assertTrue(body.path("system").isTextual());
+            assertTrue(body.at("/tools/0/cache_control").isMissingNode());
+            assertEquals(5, countCacheControls(body));
+        }
+    }
+
+    @Test
+    void countsOnlyValidAdditionalCacheControlObjects() throws Exception {
+        var model = modelBuilder().build();
+        JsonNode body =
+                captureRequestBody(
+                        model,
+                        explicitMessages(2),
+                        List.of(tool("read_file")),
+                        GenerateOptions.builder()
+                                .cacheControl(true)
+                                .additionalBodyParams(Map.of("cache_control", false))
+                                .build());
+        assertTrue(body.at("/cache_control").isBoolean());
+        assertEquals("ephemeral", body.at("/system/0/cache_control/type").asText());
+        assertEquals("ephemeral", body.at("/tools/0/cache_control/type").asText());
+    }
+
+    @Test
+    void keepsExplicitSystemBlocksSuppliedByASubclassWhenOverBudget() throws Exception {
+        var custom =
+                new AnthropicChatFormatter() {
+                    @Override
+                    public void applyOptions(
+                            MessageCreateParams.Builder request,
+                            GenerateOptions options,
+                            GenerateOptions defaults) {
+                        super.applyOptions(request, options, defaults);
+                        var marker = CacheControlEphemeral.builder().build();
+                        request.systemOfTextBlockParams(
+                                List.of(
+                                        TextBlockParam.builder()
+                                                .text("First")
+                                                .cacheControl(marker)
+                                                .build(),
+                                        TextBlockParam.builder()
+                                                .text("Second")
+                                                .cacheControl(marker)
+                                                .build()));
+                    }
+                };
+        JsonNode body =
+                captureRequestBody(
+                        modelBuilder().formatter(custom).build(),
+                        explicitMessages(3),
+                        List.of(tool("read_file")),
+                        GenerateOptions.builder().cacheControl(true).build());
+        assertEquals("First", body.at("/system/0/text").asText());
+        assertEquals("Second", body.at("/system/1/text").asText());
+        assertEquals("ephemeral", body.at("/system/0/cache_control/type").asText());
+        assertEquals("ephemeral", body.at("/system/1/cache_control/type").asText());
+        assertTrue(body.at("/tools/0/cache_control").isMissingNode());
+        assertEquals(5, countCacheControls(body));
+    }
+
+    @Test
+    void spyRetainsStandardConversationBreakpoints() throws Exception {
+        var model = modelBuilder().formatter(spy(new AnthropicChatFormatter())).build();
+        JsonNode body =
+                captureRequestBody(
+                        model,
+                        explicitMessages(1),
+                        null,
+                        GenerateOptions.builder().cacheControl(false).build());
+        assertEquals("ephemeral", body.at("/messages/0/content/0/cache_control/type").asText());
+    }
+
+    @Test
+    void scopedOverrideTakesPrecedenceOverLegacyHook() throws Exception {
+        var custom =
+                new AnthropicChatFormatter() {
+                    @Override
+                    public List<MessageParam> format(List<Msg> msgs) {
+                        return List.of(MessageParam.ofUser("Legacy format"));
+                    }
+
+                    @Override
+                    protected List<MessageParam> doFormat(List<Msg> msgs, GenerateOptions options) {
+                        return List.of(MessageParam.ofUser("Scoped format"));
+                    }
+                };
+        JsonNode body =
+                captureRequestBody(
+                        modelBuilder().formatter(custom).build(),
+                        explicitMessages(1),
+                        null,
+                        GenerateOptions.builder().cacheControl(true).build());
+        assertEquals("Scoped format", body.at("/messages/0/content").asText());
     }
 
     @Test

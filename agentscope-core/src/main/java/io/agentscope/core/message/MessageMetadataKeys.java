@@ -147,9 +147,6 @@ public final class MessageMetadataKeys {
      */
     public static final String CACHE_CONTROL = "_cache_control";
 
-    /** 请求尾投影的内部标记，用于防止多 Agent formatter 将其合入可缓存的历史。 */
-    public static final String CACHE_CONTROL_PROJECTION = "_cache_control_projection";
-
     /**
      * Metadata key marking an assistant message synthesized by the {@code returnDirect}
      * tool path (the tool result presented as the turn's final answer).

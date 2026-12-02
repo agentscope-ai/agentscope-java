@@ -83,7 +83,8 @@ The built-in formatters reserve space for explicit breakpoints on tools, the sys
 and conversation messages, including a top-level `cache_control` supplied through
 `additionalBodyParams`. AgentScope uses the remaining slots in order for the last eager client tool,
 the leading system prompt, and the latest eligible conversation message. When the supplied
-breakpoints exceed four, request preparation fails before the API call.
+breakpoints exceed four, AgentScope logs a warning and sends them unchanged. The provider
+decides whether to accept the request.
 
 `MessageMetadataKeys.CACHE_CONTROL` controls where the built-in formatters place breakpoints:
 
@@ -94,8 +95,9 @@ breakpoints exceed four, request preparation fails before the API call.
 
 With automatic placement enabled, the formatters look backward past excluded messages and
 thinking-only messages. Setting `GenerateOptions.cacheControl` to `null` or `false` disables
-AgentScope's automatic placement. Custom formatters retain the legacy `format(List)` and
-`applyCacheControl(List)` hooks.
+AgentScope's automatic placement. Subclasses inherit the built-in cache policy unless they
+override a legacy hook such as `format(List)` or `applyCacheControl(List)`. A formatter that
+overrides an options-aware formatting hook uses the request-scoped path.
 
 ## Server-side tools
 

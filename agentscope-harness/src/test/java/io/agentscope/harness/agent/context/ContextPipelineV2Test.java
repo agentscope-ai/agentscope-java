@@ -29,6 +29,7 @@ import static org.mockito.Mockito.when;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.internal.PromptCacheMetadata;
 import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
@@ -428,7 +429,7 @@ class ContextPipelineV2Test {
                                 "subagent_state",
                                 MessageMetadataKeys.CACHE_CONTROL,
                                 Boolean.FALSE,
-                                MessageMetadataKeys.CACHE_CONTROL_PROJECTION,
+                                PromptCacheMetadata.CACHE_CONTROL_PROJECTION,
                                 Boolean.TRUE));
         var plain =
                 new HarnessContextBuilder(ContextPolicy.defaults(), null, null)

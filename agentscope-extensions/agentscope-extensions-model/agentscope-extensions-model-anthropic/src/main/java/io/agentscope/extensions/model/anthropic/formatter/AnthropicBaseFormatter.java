@@ -22,11 +22,10 @@ import com.anthropic.models.messages.MessageCreateParams;
 import com.anthropic.models.messages.MessageParam;
 import com.anthropic.models.messages.TextBlockParam;
 import io.agentscope.core.formatter.AbstractBaseFormatter;
-import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.internal.PromptCacheMetadata;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
-import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.extensions.model.anthropic.tool.AnthropicServerTool;
@@ -107,7 +106,8 @@ public abstract class AnthropicBaseFormatter
         GenerateOptions options = currentOptions.get();
 
         try {
-            AnthropicToolsHelper.applyTools(paramsBuilder, tools, serverTools, options, cacheTtl);
+            AnthropicToolsHelper.applyToolsWithCacheMarker(
+                    paramsBuilder, tools, serverTools, options, automaticPrefixCacheControl);
         } finally {
             // Clean up thread-local storage even when tool validation fails.
             currentOptions.remove();
@@ -154,7 +154,11 @@ public abstract class AnthropicBaseFormatter
                     List.of(
                             TextBlockParam.builder()
                                     .text(systemMessage)
-                                    .cacheControl(buildCacheControl(this.cacheTtl))
+                                    .cacheControl(
+                                            Boolean.TRUE.equals(
+                                                            cacheControlDirective(messages.get(0)))
+                                                    ? buildCacheControl(this.cacheTtl)
+                                                    : automaticPrefixCacheControl)
                                     .build()));
         } else {
             paramsBuilder.system(systemMessage);
@@ -191,19 +195,17 @@ public abstract class AnthropicBaseFormatter
     }
 
     static Boolean cacheControlDirective(Msg msg) {
-        if (msg == null || msg.getMetadata() == null) {
-            return null;
-        }
-        Object directive = msg.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL);
-        return directive instanceof Boolean value ? value : null;
+        return PromptCacheMetadata.directive(msg);
     }
 
     static Boolean messageCacheDirective(Msg msg) {
-        return isThinkingOnly(msg) ? Boolean.FALSE : cacheControlDirective(msg);
-    }
-
-    static boolean isThinkingOnlyContent(List<ContentBlock> blocks) {
-        return !blocks.isEmpty() && blocks.stream().allMatch(ThinkingBlock.class::isInstance);
+        Boolean directive = cacheControlDirective(msg);
+        if (directive == null
+                && msg != null
+                && PromptCacheMetadata.isThinkingOnly(msg.getContent())) {
+            return Boolean.FALSE;
+        }
+        return directive;
     }
 
     static Boolean lastExplicitCacheDirective(List<Msg> messages) {
@@ -212,7 +214,7 @@ public abstract class AnthropicBaseFormatter
         }
         for (int i = messages.size() - 1; i >= 0; i--) {
             Msg msg = messages.get(i);
-            if (isThinkingOnly(msg)) {
+            if (msg == null || PromptCacheMetadata.isThinkingOnly(msg.getContent())) {
                 continue;
             }
             Boolean directive = cacheControlDirective(msg);
@@ -242,9 +244,18 @@ public abstract class AnthropicBaseFormatter
     /** TTL for ephemeral cache control, set once at model construction. */
     private String cacheTtl;
 
+    // 用对象身份区分框架生成的自动断点和内容相同的显式断点。
+    private CacheControlEphemeral automaticPrefixCacheControl =
+            CacheControlEphemeral.builder().build();
+
+    CacheControlEphemeral automaticPrefixCacheControl() {
+        return automaticPrefixCacheControl;
+    }
+
     /** Configure the TTL applied to prompt-caching markers (e.g. {@code "1h"}). */
     public void cacheTtl(String cacheTtl) {
         this.cacheTtl = cacheTtl;
+        this.automaticPrefixCacheControl = buildCacheControl(cacheTtl).toBuilder().build();
     }
 
     /**

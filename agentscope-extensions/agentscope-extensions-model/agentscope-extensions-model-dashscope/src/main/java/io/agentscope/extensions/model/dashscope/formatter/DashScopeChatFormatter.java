@@ -17,9 +17,9 @@ package io.agentscope.extensions.model.dashscope.formatter;
 
 import io.agentscope.core.formatter.AbstractBaseFormatter;
 import io.agentscope.core.formatter.DocumentReferenceRenderer;
+import io.agentscope.core.internal.PromptCacheMetadata;
 import io.agentscope.core.message.DocumentBlock;
 import io.agentscope.core.message.FileIdSource;
-import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.Source;
@@ -494,14 +494,7 @@ public class DashScopeChatFormatter
     }
 
     static Boolean cacheControlDirective(Msg msg) {
-        if (msg != null && isThinkingOnly(msg)) {
-            return Boolean.FALSE;
-        }
-        if (msg == null || msg.getMetadata() == null) {
-            return null;
-        }
-        Object directive = msg.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL);
-        return directive instanceof Boolean value ? value : null;
+        return PromptCacheMetadata.directive(msg);
     }
 
     static void applyAutomaticCacheControl(
