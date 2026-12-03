@@ -143,7 +143,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
     }
 
     private static final String DISPATCH_QUEUE = "turn-dispatch";
-    private static final int STATE_FORMAT = 29;
+    private static final int STATE_FORMAT = 30;
     private static final int BACKGROUND_SUMMARY_LIMIT = 1024;
     private final RecordStore store;
     private final ObjectStore objects;

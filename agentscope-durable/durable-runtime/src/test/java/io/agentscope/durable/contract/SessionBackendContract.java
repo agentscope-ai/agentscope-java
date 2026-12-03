@@ -224,13 +224,13 @@ public abstract class SessionBackendContract {
                 scope,
                 tx -> {
                     var data = (ObjectNode) tx.get("");
-                    data.put("format", 15);
+                    data.put("format", 29);
                     tx.put("", data);
                     return null;
                 });
         code(DurableException.Code.INCOMPATIBLE, () -> backend.session(key));
         int format = store.transaction(scope, tx -> tx.get("").path("format").asInt());
-        assertEquals(15, format);
+        assertEquals(29, format);
     }
 
     @Test
