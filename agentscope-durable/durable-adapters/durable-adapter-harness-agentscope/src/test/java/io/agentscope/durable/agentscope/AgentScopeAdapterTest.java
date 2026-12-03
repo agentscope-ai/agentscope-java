@@ -3904,6 +3904,21 @@ class AgentScopeAdapterTest {
             assertFalse(pending.path("automatic").asBoolean());
 
             var approval = runtime.getSession(key).getTurn(turn.turnId());
+            var events = approval.listEvents(null, 200).events();
+            var request =
+                    events.stream()
+                            .filter(event -> event.type().equals("interaction.requested"))
+                            .findFirst()
+                            .orElseThrow();
+            var ended =
+                    events.stream()
+                            .filter(event -> event.type().equals("run.ended"))
+                            .findFirst()
+                            .orElseThrow();
+            assertEquals(request.runId(), ended.runId());
+            assertTrue(events.indexOf(request) < events.indexOf(ended));
+            assertEquals(1, ended.data().path("interrupts").size());
+            assertEquals(pending, ended.data().path("interrupts").get(0));
             var interaction = approval.pendingInteractions().get(0);
             approval.steer("focus", "use the blue notebook");
             approval.inject("drop-context", DurableMessages.Input.text("discard this"));
@@ -3920,6 +3935,12 @@ class AgentScopeAdapterTest {
             runtime.tick(new ThreadKey(key, "main"));
             assertNull(runtime.lastFailure(new ThreadKey(key, "main")));
             assertTrue(backend.turn(new ThreadKey(key, "main"), turn.turnId()).status().terminal());
+            assertEquals(
+                    ended,
+                    approval.listEvents(null, 200).events().stream()
+                            .filter(event -> event.eventId().equals(ended.eventId()))
+                            .findFirst()
+                            .orElseThrow());
             assertEquals(
                     "resolved",
                     backend.snapshot(key)
@@ -4329,7 +4350,13 @@ class AgentScopeAdapterTest {
                 turnId = turn.turnId();
                 first.tick(thread);
                 assertEquals(TurnStatus.WAITING, turn.status().status());
+                var ended =
+                        turn.listEvents(null, 200).events().stream()
+                                .filter(event -> event.type().equals("run.ended"))
+                                .findFirst()
+                                .orElseThrow();
                 if (automatic) {
+                    assertFalse(ended.data().has("interrupts"));
                     var lease =
                             backend.claim(thread, "fixture", Duration.ofSeconds(5)).orElseThrow();
                     var execution = backend.frame(lease).tools().get(0).request().executionId();
@@ -4344,10 +4371,11 @@ class AgentScopeAdapterTest {
                                     null));
                     backend.release(lease, Duration.ZERO);
                 } else {
-                    turn.respond(
-                            "manual-result",
-                            turn.pendingInteractions().get(0).id(),
-                            DurableJson.value("raw result"));
+                    var pending = turn.pendingInteractions().get(0);
+                    assertEquals(
+                            pending.id(),
+                            ended.data().path("interrupts").get(0).path("id").asText());
+                    turn.respond("manual-result", pending.id(), DurableJson.value("raw result"));
                 }
                 turn.cancel("cancel-before-application");
             }

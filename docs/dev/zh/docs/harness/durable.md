@@ -464,6 +464,9 @@ Java 原生入口为 `session.cancelActiveTurns(requestId, threadId)`，全部�
 返回的 `next_page` 延续首屏的历史水位和事件类型筛选条件。
 `agentscope-durable-adapter-agui` 通过
 `DurableAguiEventStreamSink` 将同一规范化事件流映射到现有 AG-UI 1.0 `AguiEvent` 类型。
+等待外部交互的 Run 通过 `run.ended` 中已提交的交互快照生成带 interrupt outcome 的
+`RUN_FINISHED`，不依赖后续的 `turn.waiting`。发出 `RUN_FINISHED` 或 `RUN_ERROR` 后，
+适配器不再转发事件，直到下一次 Run 开始。
 
 ### Claude 事件端点
 
@@ -1325,7 +1328,8 @@ Plan Mode 继承时只授予只读工具。将 `Child` 的 `includeParentContext
 
 客户端通过父 `DurableThread` 的 `listJobs`、`getJob` 和 `commandJob` 读取或控制 Job。
 `getJob` 返回子 Turn 的交互 ID，用户在相应子 Turn 上调用 `respond`。AG-UI 适配器将委派、
-审批、Turn 状态和远端回执输出为 `agentscope.*` 自定义事件，事件数据携带原始 Turn ID 和游标。
+审批、Turn 状态和远端回执在 AG-UI 终帧之前输出为 `agentscope.*` 自定义事件，事件数据
+携带原始 Turn ID 和游标。Run 结束后的变化可通过 Durable 事件流或 Job 查询接口读取。
 可在 HTTP Server 示例的 `/jobs.html` 查看 Job、切换子 Turn 和提交审批。该页面读取同一
 Durable Backend 上运行的 Agent 创建的 Job。
 

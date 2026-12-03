@@ -229,6 +229,10 @@ signal.accepted/applied/withdrawn; interaction.requested/resolved;
 message.completed; tool.call.updated/progress; tool.requested/dispatching/progress/result.accepted/result.applied;
 tool.output/output.gap; artifact.published; checkpoint.restored; turn.recovery.
 
+For a suspended Run that requires external input, `run.ended.data.interrupts` is an optional,
+non-empty snapshot of its pending manual interactions. The snapshot is fixed at commit time and
+does not change after a reply. Older events may omit it. `turn.waiting` is a separate Turn-level fact.
+
 Committed output events report sealed byte ranges or gaps. Clients can read accepted
 pages by calling `toolOutput` with the scoped execution ID, starting at zero and
 following `nextOffset`. Opted-in live `tool.output.delta` preview frames carry Base64

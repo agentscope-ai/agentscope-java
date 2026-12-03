@@ -201,6 +201,10 @@ tool.requested/dispatching/progress/result.accepted/result.applied/output 记录
 message.completed；tool.call.updated/progress；tool.requested/dispatching/progress/result.accepted/result.applied；
 tool.output/output.gap；artifact.published；checkpoint.restored；turn.recovery。
 
+Run 暂停并需要外部输入时，`run.ended.data.interrupts` 可携带该 Run 尚待人工处理的交互快照。
+该数组存在时非空，内容以提交时为准，不随答复改变。历史事件可能没有该字段。
+`turn.waiting` 仍是独立的 Turn 状态事实。
+
 持久输出事件记录封闭范围或缺口。客户端用带作用域的 executionId 调用 `toolOutput`，
 从零开始按 `nextOffset` 读取已受理的输出页。按需订阅的 `tool.output.delta` 预览
 携带 Base64 字节、调用身份、attempt、revision 和偏移。实时帧无事件游标。
