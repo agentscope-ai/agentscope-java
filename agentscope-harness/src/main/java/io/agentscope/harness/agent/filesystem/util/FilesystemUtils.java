@@ -55,6 +55,12 @@ public final class FilesystemUtils {
      */
     public static Object[] performStringReplacement(
             String content, String oldString, String newString, boolean replaceAll) {
+        if (oldString == null || oldString.isEmpty()) {
+            // An empty needle would spin countOccurrences forever (indexOf("", n) returns n and
+            // the loop step is +0) and the tool timeout's interrupt cannot break it (#4593).
+            return new Object[] {"Error: oldString must not be null or empty"};
+        }
+
         int occurrences = countOccurrences(content, oldString);
 
         if (occurrences == 0) {
@@ -86,8 +92,11 @@ public final class FilesystemUtils {
         return new Object[] {newContent, occurrences};
     }
 
-    /** Count non-overlapping occurrences of a substring. */
+    /** Count non-overlapping occurrences of a substring; an empty substring has zero matches. */
     public static int countOccurrences(String text, String sub) {
+        if (sub == null || sub.isEmpty()) {
+            return 0;
+        }
         int count = 0;
         int idx = 0;
         while ((idx = text.indexOf(sub, idx)) >= 0) {
