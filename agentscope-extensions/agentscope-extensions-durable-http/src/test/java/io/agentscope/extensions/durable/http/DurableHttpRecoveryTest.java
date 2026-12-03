@@ -17,6 +17,7 @@ package io.agentscope.extensions.durable.http;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -51,7 +52,6 @@ import io.agentscope.durable.DurableTypes.TurnStatus;
 import io.agentscope.durable.ExecutionMessages;
 import io.agentscope.durable.ExecutionMessages.Kind;
 import io.agentscope.durable.Executor;
-import io.agentscope.durable.LiveEvents;
 import io.agentscope.durable.TransactionalSessionBackend;
 import io.agentscope.durable.agentscope.AgentScopeAdapter;
 import io.agentscope.durable.codec.agentscope.AgentScopeCheckpointCodec;
@@ -85,6 +85,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import reactor.core.publisher.Flux;
@@ -129,6 +130,54 @@ class DurableHttpRecoveryTest {
             }
     }
 
+    @Test
+    void durableMailboxConfirmsExecutionAndCancellationWithoutAConnectedWorker() throws Exception {
+        var execute = request("mailbox", "execute", "x");
+        var cancel = request("mailbox", "cancel", "x");
+        try (var records = open(directory.resolve("confirmed.db"));
+                var executor = new SseHandsExecutor(POLL, Duration.ofMinutes(1), POLL, POLL)) {
+            var backend = new TransactionalSessionBackend(records);
+            executor.bind("hands", backend);
+            executor.startExecution(execute);
+            executor.cancel(cancel, null);
+            executor.open();
+            var mailbox = new HandsMailbox(records, "hands", Duration.ofMinutes(1));
+            var seen = new ArrayList<String>();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(AWAIT_DEADLINE_SECONDS);
+            while (seen.size() < 2 && System.nanoTime() < deadline) {
+                var delivery = mailbox.claim();
+                if (delivery == null) {
+                    Thread.sleep(POLL.toMillis());
+                } else {
+                    var message = delivery.message();
+                    seen.add(message.id());
+                    assertTrue(
+                            mailbox.acknowledge(
+                                    new HandsMailbox.Receipt(
+                                            message.id(), delivery.token(), message.session())));
+                }
+            }
+            assertTrue(seen.contains(ExecutionMessages.batch(List.of(execute)).batchId()));
+            assertTrue(seen.contains(ExecutionMessages.command(Kind.CANCEL, cancel).commandId()));
+            // Let both publication leases expire without sending any Hands update.
+            Thread.sleep(4 * POLL.toMillis());
+            executor.close();
+            var retries = new ArrayList<String>();
+            var replacement =
+                    new QueuedExecutor(
+                            "hands",
+                            records,
+                            backend,
+                            publication -> retries.add(publication.batch().batchId()),
+                            control -> retries.add(control.commandId()),
+                            POLL,
+                            POLL);
+            replacement.tick(Assertions::fail);
+            assertTrue(retries.isEmpty());
+            assertNull(mailbox.claim());
+        }
+    }
+
     private static ExecutionRequest request(String session, String id, String data) {
         return new ExecutionRequest(
                 id,
@@ -150,7 +199,7 @@ class DurableHttpRecoveryTest {
         var batch = List.of(first, second);
         try (var records = open(directory.resolve("payload.db"));
                 var executor = new SseHandsExecutor()) {
-            executor.bind("hands", new TransactionalSessionBackend(records), LiveEvents.none());
+            executor.bind("hands", new TransactionalSessionBackend(records));
             var mailbox = new HandsMailbox(records, "hands", Duration.ofMinutes(1));
             // Replay an already staged logical batch twice, as after loss of the publisher.
             var logical = new HandsMailbox.Message(ExecutionMessages.batch(batch), null);
@@ -498,8 +547,10 @@ class DurableHttpRecoveryTest {
                             "hands",
                             brain,
                             backend,
-                            batch ->
-                                    batch.requests()
+                            publication ->
+                                    publication
+                                            .batch()
+                                            .requests()
                                             .forEach(
                                                     call ->
                                                             ledger.receive(
@@ -507,8 +558,7 @@ class DurableHttpRecoveryTest {
                                                                             Kind.EXECUTE, call))),
                             ledger::receive,
                             POLL,
-                            Duration.ofSeconds(5),
-                            LiveEvents.none());
+                            POLL);
             var transport = Executors.newSingleThreadScheduledExecutor();
             try (var worker =
                             WorkerRuntime.builder()
