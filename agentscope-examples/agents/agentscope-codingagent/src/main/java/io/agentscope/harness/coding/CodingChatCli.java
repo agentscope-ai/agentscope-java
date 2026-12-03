@@ -20,10 +20,6 @@ import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.harness.agent.gateway.channel.chatui.ChatUiChannel;
-import io.agentscope.harness.coding.tools.FetchUrlTool;
-import io.agentscope.harness.coding.tools.GitHubApiTool;
-import io.agentscope.harness.coding.tools.HttpRequestTool;
-import io.agentscope.harness.coding.tools.WebSearchTool;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.nio.file.Path;
@@ -69,11 +65,7 @@ public class CodingChatCli {
         Path cwd = Paths.get(System.getProperty("user.dir"));
         Model model = buildModel();
 
-        Toolkit codingToolkit = new Toolkit();
-        codingToolkit.registerTool(new HttpRequestTool());
-        codingToolkit.registerTool(new FetchUrlTool());
-        codingToolkit.registerTool(new WebSearchTool());
-        codingToolkit.registerTool(new GitHubApiTool());
+        Toolkit codingToolkit = CodingBootstrap.createCodingToolkit();
 
         // skipConfigFile: the local CLI configures coding+reviewer entirely in code (the
         // withDualCodingAgents call below), so the bootstrap must NOT also try to load

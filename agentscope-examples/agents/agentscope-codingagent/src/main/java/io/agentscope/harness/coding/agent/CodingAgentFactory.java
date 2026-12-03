@@ -34,7 +34,7 @@ import java.nio.file.Path;
  * <ul>
  *   <li>Coding-focused system prompt (workspace env, repo setup, GitHub via {@code
  *       github_api_request})
- *   <li>Custom toolkit (http, fetch_url, web_search, github_api_request, request_pr_review)
+ *   <li>Custom toolkit (http, fetch_url, github_api_request, request_pr_review)
  *   <li>Compaction for long-running sessions
  *   <li>Configurable model from environment ({@code CODING_MODEL_ID})
  *   <li>Sandbox integration wired at phase 2
