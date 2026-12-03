@@ -349,6 +349,16 @@ class BaseSandboxFilesystemTest {
         }
 
         @Test
+        void read_binary_nullOutput_yieldsAnEmptyPayload() {
+            ReadResult result =
+                    new FixedResponseFilesystem(new ExecuteResponse(null, 0, false))
+                            .read(RT, "/workspace/logo.png", 0, 10);
+
+            assertTrue(result.isSuccess(), "a sandbox answering without output is still a read");
+            assertEquals("", result.fileData().content(), "the payload falls back to empty");
+        }
+
+        @Test
         void grep_executeFailure_shouldFailInsteadOfEmptySuccess() {
             GrepResult result =
                     new FixedResponseFilesystem(sandboxRequestFailed())
