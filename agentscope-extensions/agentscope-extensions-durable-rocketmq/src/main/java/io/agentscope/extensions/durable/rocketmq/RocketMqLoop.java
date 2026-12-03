@@ -285,7 +285,7 @@ final class RocketMqLoop implements AutoCloseable {
                         try {
                             repair.run();
                         } catch (RuntimeException error) {
-                            report(error);
+                            if (!repairs.isShutdown()) report(error);
                         }
                     },
                     0,
@@ -404,6 +404,10 @@ final class RocketMqLoop implements AutoCloseable {
                                 || durable.code() == DurableException.Code.INCOMPATIBLE);
     }
 
+    void stopRepair() {
+        repairs.shutdownNow();
+    }
+
     void quiesce() {
         synchronized (admission) {
             accepting = false;
@@ -446,7 +450,7 @@ final class RocketMqLoop implements AutoCloseable {
             closed = true;
             quiesce();
             started = consumer;
-            repairs.shutdownNow();
+            stopRepair();
         }
         if (callbacks.contains(Thread.currentThread()) || Thread.currentThread() == repairThread) {
             var closer = new Thread(() -> finishClose(started), "durable-rocketmq-close");

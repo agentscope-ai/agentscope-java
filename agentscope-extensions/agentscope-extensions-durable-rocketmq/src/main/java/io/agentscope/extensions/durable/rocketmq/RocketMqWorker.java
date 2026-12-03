@@ -440,6 +440,8 @@ public final class RocketMqWorker implements AutoCloseable {
     /** Stops delivery/execution loops and clients created from clientConfiguration. */
     @Override
     public void close() {
+        loop.stopRepair();
+        controls.stopRepair();
         publications.close();
         worker.close();
         controls.close();
