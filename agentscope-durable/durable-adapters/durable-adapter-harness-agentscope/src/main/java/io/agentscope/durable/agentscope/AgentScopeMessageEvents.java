@@ -97,6 +97,12 @@ final class AgentScopeMessageEvents {
         return reference == null ? "message:" + key : reference.messageId();
     }
 
+    /** Step message of a model call, or null when its request is not in this machine yet. */
+    String stepMessageId(String modelCallId) {
+        var reference = calls.get(modelCallId);
+        return reference == null ? null : reference.messageId();
+    }
+
     static String reasoningMessageId(String turnId, int iteration) {
         return "message:" + DurableJson.hash(List.of(turnId, "reasoning", iteration));
     }

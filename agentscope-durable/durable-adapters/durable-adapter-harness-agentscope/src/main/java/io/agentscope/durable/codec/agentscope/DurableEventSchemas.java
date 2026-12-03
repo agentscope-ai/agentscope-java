@@ -33,6 +33,8 @@ public final class DurableEventSchemas {
     public static final String MODEL_ACCEPTED = "durable/model_accepted";
     public static final String TOOL_POLICY = "durable/tool_policy";
     public static final String TOOL_NORMALIZED = "durable/tool_normalized";
+    public static final String WAIT_RECONCILING = "durable/wait_reconciling";
+    public static final String RESULT_METADATA = "durable/result_metadata";
 
     public static void register(JournalEventCodecRegistry registry) {
         registry.register(
@@ -56,6 +58,19 @@ public final class DurableEventSchemas {
                                         "Missing normalized tool output");
                         },
                         (state, data) -> {}));
+        registry.register(
+                WAIT_RECONCILING,
+                new JournalEventCodecRegistry.Codec(
+                        data -> {
+                            if (!(data.get("startedAt") instanceof Number)
+                                    || !(data.get("attempt") instanceof Number)
+                                    || !(data.get("pending") instanceof List<?>))
+                                throw new IllegalArgumentException("Invalid reconciliation wait");
+                        },
+                        (state, data) -> {}));
+        registry.register(
+                RESULT_METADATA,
+                new JournalEventCodecRegistry.Codec(data -> {}, (state, data) -> {}));
         registry.register(
                 QUEUED_MODEL,
                 new JournalEventCodecRegistry.Codec(
