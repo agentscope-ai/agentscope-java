@@ -46,6 +46,8 @@ Model model = ModelRegistry.resolve(
 
 The Ark formatter converts audio blocks into `input_audio` parts: remote URLs pass through as `{url, format}`, base64 sources as `{data, format}`, and `file://` URLs are read and base64-encoded. Supported MIME-to-format mapping covers mp3 (`audio/mpeg`, `audio/mp3`), wav (`audio/wav`), aac (`audio/aac`) and m4a (`audio/mp4`); unsupported audio MIME is skipped rather than mislabeled.
 
+Local files are read when the model call is subscribed to. Unreadable files fail the call. Use `Path.toUri()` to build a file URL and supply the MIME type explicitly if it cannot be inferred.
+
 ## Reasoning history replay
 
 Assistant turns replay every `ThinkingBlock` joined into `reasoning_content` (newline-separated), preserving multi-block reasoning across tool-calling rounds.

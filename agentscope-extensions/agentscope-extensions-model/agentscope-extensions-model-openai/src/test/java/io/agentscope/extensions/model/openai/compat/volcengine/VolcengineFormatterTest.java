@@ -18,17 +18,22 @@ package io.agentscope.extensions.model.openai.compat.volcengine;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.message.AudioBlock;
 import io.agentscope.core.message.Base64Source;
+import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.message.DataBlock;
 import io.agentscope.core.message.ImageBlock;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
+import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.URLSource;
 import io.agentscope.core.message.VideoBlock;
@@ -36,6 +41,7 @@ import io.agentscope.core.util.JsonUtils;
 import io.agentscope.extensions.model.openai.dto.OpenAIContentPart;
 import io.agentscope.extensions.model.openai.dto.OpenAIMessage;
 import io.agentscope.extensions.model.openai.formatter.OpenAIChatFormatter;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Base64;
@@ -51,11 +57,11 @@ class VolcengineFormatterTest {
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private final VolcengineFormatter formatter = new VolcengineFormatter();
 
-    private static Msg assistant(io.agentscope.core.message.ContentBlock... blocks) {
+    private static Msg assistant(ContentBlock... blocks) {
         return Msg.builder().role(MsgRole.ASSISTANT).content(List.of(blocks)).build();
     }
 
-    private static Msg user(io.agentscope.core.message.ContentBlock... blocks) {
+    private static Msg user(ContentBlock... blocks) {
         return Msg.builder().role(MsgRole.USER).content(List.of(blocks)).build();
     }
 
@@ -76,6 +82,16 @@ class VolcengineFormatterTest {
         assertEquals("A\nB", out.getReasoningContent());
         assertEquals(1, out.getToolCalls().size());
         assertEquals("call_1", out.getToolCalls().get(0).getId());
+    }
+
+    @Test
+    void multiThinkingRetainsEmptyMiddleBlock() {
+        Msg msg =
+                assistant(
+                        ThinkingBlock.builder().thinking("A").build(),
+                        ThinkingBlock.builder().thinking("").build(),
+                        ThinkingBlock.builder().thinking("B").build());
+        assertEquals("A\n\nB", formatter.format(List.of(msg)).get(0).getReasoningContent());
     }
 
     @Test
@@ -158,6 +174,104 @@ class VolcengineFormatterTest {
         assertEquals(Base64.getEncoder().encodeToString(bytes), audio.getData());
         assertEquals("wav", audio.getFormat());
         assertNull(audio.getUrl());
+    }
+
+    @Test
+    void readsLocalhostAndUppercaseFileUris(@TempDir Path tempDir) throws Exception {
+        Path file = Files.writeString(tempDir.resolve("sample audio.wav"), "audio");
+        String path = file.toUri().getRawPath();
+        for (String url : List.of("file://localhost" + path, "FILE://" + path)) {
+            Msg msg = user(new AudioBlock(new URLSource(url, "audio/wav")));
+            OpenAIContentPart part =
+                    formatter.format(List.of(msg)).get(0).getContentAsList().get(0);
+            assertEquals("YXVkaW8=", part.getInputAudio().getData());
+            assertEquals("wav", part.getInputAudio().getFormat());
+            assertNull(assertInstanceOf(ArkInputAudio.class, part.getInputAudio()).getUrl());
+        }
+    }
+
+    @Test
+    void unreadableFileFailsClearly(@TempDir Path tempDir) {
+        String url = tempDir.resolve("missing.wav").toUri().toString();
+        Msg msg = user(new AudioBlock(new URLSource(url, "audio/wav")));
+        UncheckedIOException error =
+                assertThrows(UncheckedIOException.class, () -> formatter.format(List.of(msg)));
+        assertEquals("Failed to read local Ark audio", error.getMessage());
+    }
+
+    @Test
+    void audioReplacementPreservesMixedUserAndToolParts() {
+        ContentBlock skippedVideo = new VideoBlock(null);
+        ContentBlock unsupported = new AudioBlock(new Base64Source("audio/ogg", "Zm9v"));
+        ContentBlock text = TextBlock.builder().text("keep the text").build();
+        ContentBlock image =
+                new ImageBlock(new URLSource("https://example.com/a.png", "image/png"));
+        ContentBlock audio =
+                DataBlock.builder()
+                        .source(new URLSource("https://example.com/a.mp3", "audio/mpeg"))
+                        .build();
+        ContentBlock base64Audio = new AudioBlock(new Base64Source("audio/wav", "YmFy"));
+        List<ContentBlock> mixed =
+                List.of(skippedVideo, unsupported, audio, text, image, base64Audio);
+
+        Msg user = user(mixed.toArray(ContentBlock[]::new));
+        Msg tool =
+                Msg.builder()
+                        .role(MsgRole.TOOL)
+                        .content(List.of(ToolResultBlock.of("call_1", "demo", mixed)))
+                        .build();
+        OpenAIChatFormatter generic = new OpenAIChatFormatter();
+        for (Msg msg : List.of(user, tool)) {
+            OpenAIMessage formatted = formatter.format(List.of(msg)).get(0);
+            List<OpenAIContentPart> parts = formatted.getContentAsList();
+            assertEquals(4, parts.size());
+            assertEquals(
+                    "https://example.com/a.mp3",
+                    assertInstanceOf(ArkInputAudio.class, parts.get(0).getInputAudio()).getUrl());
+            assertEquals("YmFy", parts.get(3).getInputAudio().getData());
+            assertEquals("wav", parts.get(3).getInputAudio().getFormat());
+            List<OpenAIContentPart> genericParts =
+                    generic.format(List.of(msg)).get(0).getContentAsList();
+            assertEquals(
+                    JsonUtils.getJsonCodec().toJson(genericParts.subList(2, 4)),
+                    JsonUtils.getJsonCodec().toJson(parts.subList(1, 3)));
+        }
+        assertEquals("call_1", formatter.format(List.of(tool)).get(0).getToolCallId());
+    }
+
+    @Test
+    void retainsManualCacheControlWhenAudioIsLast() {
+        Msg msg =
+                user(
+                                TextBlock.builder().text("transcribe").build(),
+                                new AudioBlock(
+                                        new URLSource("https://example.com/a.mp3", "audio/mpeg")))
+                        .withMetadata(Map.of(MessageMetadataKeys.CACHE_CONTROL, true));
+        List<OpenAIContentPart> parts = formatter.format(List.of(msg)).get(0).getContentAsList();
+        assertEquals(Map.of("type", "ephemeral"), parts.get(1).getCacheControl());
+    }
+
+    @Test
+    void skippedToolAudioPreservesTextPartAndItsCacheMarker() {
+        ToolResultBlock result =
+                ToolResultBlock.of(
+                        "call_1",
+                        "demo",
+                        List.of(
+                                TextBlock.builder().text("keep the text").build(),
+                                new AudioBlock(new Base64Source("audio/ogg", "Zm9v"))));
+        Msg msg =
+                Msg.builder()
+                        .role(MsgRole.TOOL)
+                        .content(List.of(result))
+                        .metadata(Map.of(MessageMetadataKeys.CACHE_CONTROL, true))
+                        .build();
+        OpenAIMessage formatted = formatter.format(List.of(msg)).get(0);
+        assertEquals("call_1", formatted.getToolCallId());
+        List<OpenAIContentPart> parts = formatted.getContentAsList();
+        assertEquals(1, parts.size());
+        assertEquals("keep the text", parts.get(0).getText());
+        assertEquals(Map.of("type", "ephemeral"), parts.get(0).getCacheControl());
     }
 
     @Test

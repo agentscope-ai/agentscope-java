@@ -25,32 +25,25 @@ import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.Source;
 import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolResultBlock;
-import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.URLSource;
 import io.agentscope.extensions.model.openai.dto.OpenAIContentPart;
 import io.agentscope.extensions.model.openai.dto.OpenAIMessage;
 import io.agentscope.extensions.model.openai.formatter.OpenAIChatFormatter;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.URI;
 import java.nio.file.Files;
-import java.nio.file.Paths;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/**
- * Ark-specific formatter. Delegates to the generic OpenAI conversion and then applies two
- * add-only deltas: join every {@link ThinkingBlock} on an assistant turn into {@code
- * reasoning_content}, and rebuild audio content parts into {@link ArkInputAudio} (remote URL,
- * base64, or {@code file://} read) with an Ark MIME-to-format map. Non-audio parts are preserved
- * exactly as the generic converter produced them, so other providers and shared classes are
- * untouched.
- */
+/** 为 Ark 转换音频输入和 assistant 推理历史。 */
 public class VolcengineFormatter extends OpenAIChatFormatter {
 
     private static final Logger log = LoggerFactory.getLogger(VolcengineFormatter.class);
@@ -63,49 +56,72 @@ public class VolcengineFormatter extends OpenAIChatFormatter {
                     "audio/aac", "aac",
                     "audio/mp4", "m4a");
 
+    // 保留通用转换器的多媒体路径，用 input_audio 位置匹配替换项。
+    private static final AudioBlock AUDIO_PLACEHOLDER =
+            new AudioBlock(new Base64Source("audio/wav", "AA=="));
+
     @Override
     protected OpenAIMessage convertMessage(Msg msg, boolean hasMedia) {
-        OpenAIMessage result = super.convertMessage(msg, hasMedia);
-        if (result == null) {
-            return null;
+        ToolResultBlock toolResult =
+                msg.getRole() == MsgRole.TOOL
+                        ? msg.getFirstContentBlock(ToolResultBlock.class)
+                        : null;
+        List<ContentBlock> blocks =
+                toolResult != null
+                        ? toolResult.getOutput()
+                        : (msg.getRole() == MsgRole.USER ? msg.getContent() : List.of());
+        if (blocks.stream().anyMatch(this::isAudio)) {
+            return convertAudioMessage(msg, toolResult, blocks, hasMedia);
         }
 
-        if (msg.getRole() == MsgRole.ASSISTANT) {
-            String joined =
+        OpenAIMessage result = super.convertMessage(msg, hasMedia);
+        if (result != null && msg.getRole() == MsgRole.ASSISTANT) {
+            List<String> thinking =
                     msg.getContentBlocks(ThinkingBlock.class).stream()
                             .map(ThinkingBlock::getThinking)
-                            .filter(s -> s != null && !s.isEmpty())
-                            .collect(Collectors.joining("\n"));
-            if (!joined.isEmpty()) {
-                result.setReasoningContent(joined);
-            }
-        }
-
-        List<ContentBlock> audioBlocks = audioBearingBlocks(msg);
-        if (audioBlocks != null && result.getContent() instanceof List) {
-            List<OpenAIContentPart> parts = result.getContentAsList();
-            if (parts != null) {
-                result.setContent(replaceAudioParts(audioBlocks, parts));
+                            .toList();
+            if (thinking.stream().anyMatch(text -> !text.isEmpty())) {
+                result.setReasoningContent(String.join("\n", thinking));
             }
         }
         return result;
     }
 
-    /** Source blocks whose audio parts need rebuilding, or null when the turn carries no audio. */
-    private List<ContentBlock> audioBearingBlocks(Msg msg) {
-        List<ContentBlock> blocks;
-        if (msg.getRole() == MsgRole.USER) {
-            blocks = msg.getContent();
-        } else if (msg.getRole() == MsgRole.TOOL) {
-            ToolResultBlock result = msg.getFirstContentBlock(ToolResultBlock.class);
-            blocks = result != null ? result.getOutput() : null;
+    private OpenAIMessage convertAudioMessage(
+            Msg msg, ToolResultBlock toolResult, List<ContentBlock> blocks, boolean hasMedia) {
+        List<ContentBlock> prepared = new ArrayList<>();
+        List<ArkInputAudio> audioInputs = new ArrayList<>();
+        for (ContentBlock block : blocks) {
+            if (isAudio(block)) {
+                prepared.add(AUDIO_PLACEHOLDER);
+                audioInputs.add(buildArkAudio(block));
+            } else {
+                prepared.add(block);
+            }
+        }
+
+        Msg preparedMsg;
+        if (toolResult == null) {
+            preparedMsg = msg.withContent(prepared);
         } else {
-            return null;
+            List<ContentBlock> toolContent = new ArrayList<>(msg.getContent());
+            toolContent.set(
+                    toolContent.indexOf(toolResult),
+                    new ToolResultBlock(
+                            toolResult.getId(),
+                            toolResult.getName(),
+                            prepared,
+                            toolResult.getMetadata(),
+                            toolResult.getState(),
+                            toolResult.getExecutionDetails()));
+            preparedMsg = msg.withContent(toolContent);
         }
-        if (blocks == null || blocks.stream().noneMatch(this::isAudio)) {
-            return null;
+
+        OpenAIMessage result = super.convertMessage(preparedMsg, hasMedia);
+        if (!audioInputs.isEmpty()) {
+            replaceAudioParts(result, audioInputs.iterator());
         }
-        return blocks;
+        return result;
     }
 
     private boolean isAudio(ContentBlock block) {
@@ -119,40 +135,42 @@ public class VolcengineFormatter extends OpenAIChatFormatter {
         return false;
     }
 
-    /**
-     * Walk source blocks and the generic parts in lockstep (the generic converter emits one part
-     * per block except thinking/tool blocks, which emit none), swapping only audio-derived parts.
-     */
-    private List<OpenAIContentPart> replaceAudioParts(
-            List<ContentBlock> blocks, List<OpenAIContentPart> parts) {
-        List<OpenAIContentPart> out = new ArrayList<>();
-        int pi = 0;
-        for (ContentBlock block : blocks) {
-            if (block instanceof ThinkingBlock
-                    || block instanceof ToolUseBlock
-                    || block instanceof ToolResultBlock) {
+    private void replaceAudioParts(OpenAIMessage result, Iterator<ArkInputAudio> audioInputs) {
+        List<OpenAIContentPart> parts = result.getContentAsList();
+        Map<String, String> cacheControl = null;
+        var iterator = parts.listIterator();
+        while (iterator.hasNext()) {
+            OpenAIContentPart original = iterator.next();
+            if (original.getInputAudio() == null) {
                 continue;
             }
-            if (pi >= parts.size()) {
-                break;
-            }
-            OpenAIContentPart part = parts.get(pi++);
-            if (isAudio(block)) {
-                OpenAIContentPart ark = buildArkAudioPart(block);
-                if (ark != null) {
-                    out.add(ark);
+            ArkInputAudio audio = audioInputs.next();
+            if (audio == null) {
+                if (original.getCacheControl() != null) {
+                    cacheControl = original.getCacheControl();
                 }
+                iterator.remove();
             } else {
-                out.add(part);
+                original.setInputAudio(audio);
             }
         }
-        while (pi < parts.size()) {
-            out.add(parts.get(pi++));
+        if (audioInputs.hasNext()) {
+            throw new IllegalStateException(
+                    "OpenAI formatter did not emit all Ark audio placeholders");
         }
-        return out;
+        if (parts.isEmpty()) {
+            if (cacheControl == null) {
+                result.setContent("");
+                return;
+            }
+            parts.add(OpenAIContentPart.text(""));
+        }
+        if (cacheControl != null) {
+            parts.get(parts.size() - 1).setCacheControl(cacheControl);
+        }
     }
 
-    private OpenAIContentPart buildArkAudioPart(ContentBlock block) {
+    private ArkInputAudio buildArkAudio(ContentBlock block) {
         Source source =
                 block instanceof AudioBlock audio
                         ? audio.getSource()
@@ -166,30 +184,33 @@ public class VolcengineFormatter extends OpenAIChatFormatter {
             log.warn("Unsupported Ark audio MIME '{}'; skipping instead of mislabeling", mime);
             return null;
         }
-        ArkInputAudio payload;
         if (source instanceof Base64Source b64) {
-            payload = new ArkInputAudio(b64.getData(), format);
-        } else if (source instanceof URLSource urlSource) {
-            String url = urlSource.getUrl();
-            if (url != null && url.startsWith("file:")) {
-                try {
-                    byte[] bytes = Files.readAllBytes(Paths.get(URI.create(url)));
-                    payload = new ArkInputAudio(Base64.getEncoder().encodeToString(bytes), format);
-                } catch (IOException | IllegalArgumentException e) {
-                    log.warn("Failed to read local Ark audio '{}': {}", url, e.getMessage());
-                    return null;
-                }
-            } else {
-                payload = new ArkInputAudio(null, format);
-                payload.setUrl(url);
-            }
-        } else {
-            return null;
+            return new ArkInputAudio(b64.getData(), format);
         }
-        OpenAIContentPart part = new OpenAIContentPart();
-        part.setType("input_audio");
-        part.setInputAudio(payload);
-        return part;
+        if (source instanceof URLSource urlSource) {
+            String url = urlSource.getUrl();
+            if (url.regionMatches(true, 0, "file:", 0, 5)) {
+                return new ArkInputAudio(readLocalAudio(url), format);
+            }
+            ArkInputAudio audio = new ArkInputAudio(null, format);
+            audio.setUrl(url);
+            return audio;
+        }
+        return null;
+    }
+
+    private String readLocalAudio(String url) {
+        URI uri = URI.create(url);
+        // 只移除 localhost，保留 Windows UNC 路径的主机名。
+        if ("localhost".equalsIgnoreCase(uri.getRawAuthority())) {
+            uri = URI.create("file://" + uri.getRawPath());
+        }
+        try {
+            byte[] bytes = Files.readAllBytes(Path.of(uri));
+            return Base64.getEncoder().encodeToString(bytes);
+        } catch (IOException e) {
+            throw new UncheckedIOException("Failed to read local Ark audio", e);
+        }
     }
 
     private String resolveMime(Source source) {

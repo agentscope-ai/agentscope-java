@@ -24,14 +24,17 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.agent.accumulator.ReasoningContext;
+import io.agentscope.core.message.AudioBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.message.URLSource;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
@@ -41,13 +44,19 @@ import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.model.transport.HttpRequest;
 import io.agentscope.core.model.transport.HttpResponse;
 import io.agentscope.core.model.transport.HttpTransport;
-import io.agentscope.extensions.model.openai.OpenAIChatModel;
+import io.agentscope.extensions.model.openai.dto.OpenAIMessage;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 @DisplayName("VolcengineModelProvider Unit Tests")
 class VolcengineModelProviderTest {
@@ -85,9 +94,11 @@ class VolcengineModelProviderTest {
         VolcengineModelProvider provider = new VolcengineModelProvider();
         assertTrue(provider.supports(MODEL_ID));
         assertFalse(provider.supports("volcengine:"));
+        assertFalse(provider.supports("volcengine:  "));
         assertFalse(provider.supports("openai:gpt-4"));
         assertFalse(provider.supports(null));
         assertThrows(IllegalArgumentException.class, () -> provider.create("volcengine:"));
+        assertThrows(IllegalArgumentException.class, () -> provider.create("volcengine:  "));
         assertThrows(IllegalArgumentException.class, () -> provider.create("openai:gpt-4"));
         assertThrows(IllegalArgumentException.class, () -> provider.create(null));
     }
@@ -129,10 +140,15 @@ class VolcengineModelProviderTest {
         ModelCreationContext optIn =
                 ModelCreationContext.builder().apiKey("test-key").stream(false)
                         .option("nativeStructuredOutput", true)
+                        .option("nativeStructuredOutputWithTools", false)
+                        .option("contextWindowSize", 12345)
                         .option("supportsToolChoiceSpecific", true)
                         .build();
         Model enabled = new VolcengineModelProvider().create(MODEL_ID, optIn);
         assertTrue(enabled.supportsNativeStructuredOutput());
+        assertFalse(enabled.supportsNativeStructuredOutputWithTools());
+        assertTrue(enabled.observesProviderAttempts());
+        assertEquals(12345, enabled.getContextWindowSize());
         assertTrue(enabled.supportsToolChoiceSpecific());
     }
 
@@ -146,15 +162,13 @@ class VolcengineModelProviderTest {
     @Test
     void defaultEndpointAuthAndModel() throws Exception {
         CapturingTransport transport = new CapturingTransport(completionJson());
-        OpenAIChatModel model =
-                (OpenAIChatModel)
-                        new VolcengineModelProvider()
-                                .create(
-                                        MODEL_ID,
-                                        ModelCreationContext.builder().apiKey("test-key").stream(
-                                                        false)
-                                                .component(HttpTransport.class, transport)
-                                                .build());
+        Model model =
+                new VolcengineModelProvider()
+                        .create(
+                                MODEL_ID,
+                                ModelCreationContext.builder().apiKey("test-key").stream(false)
+                                        .component(HttpTransport.class, transport)
+                                        .build());
         assertEquals(BARE_MODEL, model.getModelName());
         model.stream(userMessages(), null, null).blockLast();
         assertTrue(
@@ -165,20 +179,62 @@ class VolcengineModelProviderTest {
     }
 
     @Test
+    void readsLocalAudioAfterSubscription(@TempDir Path tempDir) throws Exception {
+        Path audioFile = tempDir.resolve("spoken words.wav");
+        Msg turn =
+                Msg.builder()
+                        .role(MsgRole.USER)
+                        .content(
+                                List.of(
+                                        new AudioBlock(
+                                                new URLSource(
+                                                        audioFile.toUri().toString(),
+                                                        "audio/wav"))))
+                        .build();
+        CapturingTransport transport = new CapturingTransport(completionJson());
+        VolcengineFormatter formatter =
+                new VolcengineFormatter() {
+                    @Override
+                    protected OpenAIMessage convertMessage(Msg msg, boolean hasMedia) {
+                        assertFalse(Schedulers.isInNonBlockingThread());
+                        return super.convertMessage(msg, hasMedia);
+                    }
+                };
+        Model model =
+                ModelRegistry.resolve(
+                        MODEL_ID,
+                        ModelCreationContext.builder().apiKey("test-key").stream(false)
+                                .component(HttpTransport.class, transport)
+                                .component(VolcengineFormatter.class, formatter)
+                                .build());
+        Flux<ChatResponse> response =
+                Mono.fromCallable(() -> model.stream(List.of(turn), null, null))
+                        .subscribeOn(Schedulers.parallel())
+                        .block(Duration.ofSeconds(5));
+        assertNull(transport.request);
+
+        Files.writeString(audioFile, "audio");
+        response.subscribeOn(Schedulers.parallel()).blockLast(Duration.ofSeconds(5));
+        JsonNode audio =
+                MAPPER.readTree(transport.request.getBody())
+                        .at("/messages/0/content/0/input_audio");
+        assertEquals(MAPPER.valueToTree(Map.of("format", "wav", "data", "YXVkaW8=")), audio);
+    }
+
+    @Test
     void contextOverridesEndpoint() throws Exception {
         CapturingTransport transport = new CapturingTransport(completionJson());
-        OpenAIChatModel model =
-                (OpenAIChatModel)
-                        new VolcengineModelProvider()
-                                .create(
-                                        MODEL_ID,
-                                        ModelCreationContext.builder()
-                                                .apiKey("test-key")
-                                                .baseUrl("https://ark.example.com")
-                                                .endpointPath("/custom/chat")
-                                                .stream(false)
-                                                .component(HttpTransport.class, transport)
-                                                .build());
+        Model model =
+                new VolcengineModelProvider()
+                        .create(
+                                MODEL_ID,
+                                ModelCreationContext.builder()
+                                        .apiKey("test-key")
+                                        .baseUrl("https://ark.example.com")
+                                        .endpointPath("/custom/chat")
+                                        .stream(false)
+                                        .component(HttpTransport.class, transport)
+                                        .build());
         model.stream(userMessages(), null, null).blockLast();
         assertEquals("https://ark.example.com/custom/chat", transport.request.getUrl());
     }
@@ -194,8 +250,7 @@ class VolcengineModelProviderTest {
         if (opts != null) {
             ctx.component(GenerateOptions.class, opts);
         }
-        OpenAIChatModel model =
-                (OpenAIChatModel) new VolcengineModelProvider().create(MODEL_ID, ctx.build());
+        Model model = new VolcengineModelProvider().create(MODEL_ID, ctx.build());
         model.stream(userMessages(), null, null).blockLast();
         return transport;
     }
@@ -252,15 +307,13 @@ class VolcengineModelProviderTest {
     @Test
     void toolSchemaAndCallRoundTrip() throws Exception {
         CapturingTransport transport = new CapturingTransport(toolCallResponseJson());
-        OpenAIChatModel model =
-                (OpenAIChatModel)
-                        new VolcengineModelProvider()
-                                .create(
-                                        MODEL_ID,
-                                        ModelCreationContext.builder().apiKey("test-key").stream(
-                                                        false)
-                                                .component(HttpTransport.class, transport)
-                                                .build());
+        Model model =
+                new VolcengineModelProvider()
+                        .create(
+                                MODEL_ID,
+                                ModelCreationContext.builder().apiKey("test-key").stream(false)
+                                        .component(HttpTransport.class, transport)
+                                        .build());
         ToolSchema schema =
                 ToolSchema.builder()
                         .name("get_weather")
@@ -270,7 +323,17 @@ class VolcengineModelProviderTest {
         ChatResponse response = model.stream(userMessages(), List.of(schema), null).blockLast();
         List<Map<String, Object>> tools =
                 (List<Map<String, Object>>) parseBody(transport.request.getBody()).get("tools");
-        assertEquals(1, tools.size());
+        assertEquals(
+                List.of(
+                        Map.of(
+                                "type",
+                                "function",
+                                "function",
+                                Map.of(
+                                        "name", "get_weather",
+                                        "description", "weather",
+                                        "parameters", Map.of("type", "object")))),
+                tools);
         ToolUseBlock call =
                 assertInstanceOf(
                         ToolUseBlock.class,
@@ -280,20 +343,19 @@ class VolcengineModelProviderTest {
                                 .orElseThrow());
         assertEquals("call_1", call.getId());
         assertEquals("get_weather", call.getName());
+        assertEquals(Map.of("city", "BJ"), call.getInput());
     }
 
     @Test
     void multiRoundToolResultReplay() throws Exception {
         CapturingTransport transport = new CapturingTransport(completionJson());
-        OpenAIChatModel model =
-                (OpenAIChatModel)
-                        new VolcengineModelProvider()
-                                .create(
-                                        MODEL_ID,
-                                        ModelCreationContext.builder().apiKey("test-key").stream(
-                                                        false)
-                                                .component(HttpTransport.class, transport)
-                                                .build());
+        Model model =
+                new VolcengineModelProvider()
+                        .create(
+                                MODEL_ID,
+                                ModelCreationContext.builder().apiKey("test-key").stream(false)
+                                        .component(HttpTransport.class, transport)
+                                        .build());
         Msg assistantTurn =
                 Msg.builder()
                         .role(MsgRole.ASSISTANT)
@@ -331,15 +393,13 @@ class VolcengineModelProviderTest {
     @Test
     void providerEndToEndMultiThinking() throws Exception {
         CapturingTransport transport = new CapturingTransport(completionJson());
-        OpenAIChatModel model =
-                (OpenAIChatModel)
-                        new VolcengineModelProvider()
-                                .create(
-                                        MODEL_ID,
-                                        ModelCreationContext.builder().apiKey("test-key").stream(
-                                                        false)
-                                                .component(HttpTransport.class, transport)
-                                                .build());
+        Model model =
+                new VolcengineModelProvider()
+                        .create(
+                                MODEL_ID,
+                                ModelCreationContext.builder().apiKey("test-key").stream(false)
+                                        .component(HttpTransport.class, transport)
+                                        .build());
         Msg history =
                 Msg.builder()
                         .role(MsgRole.ASSISTANT)
@@ -363,14 +423,13 @@ class VolcengineModelProviderTest {
 
     // ---- streaming ----
 
-    private OpenAIChatModel streamingModel(SseTransport transport) {
-        return (OpenAIChatModel)
-                new VolcengineModelProvider()
-                        .create(
-                                MODEL_ID,
-                                ModelCreationContext.builder().apiKey("test-key").stream(true)
-                                        .component(HttpTransport.class, transport)
-                                        .build());
+    private Model streamingModel(SseTransport transport) {
+        return new VolcengineModelProvider()
+                .create(
+                        MODEL_ID,
+                        ModelCreationContext.builder().apiKey("test-key").stream(true)
+                                .component(HttpTransport.class, transport)
+                                .build());
     }
 
     @Test
@@ -390,9 +449,9 @@ class VolcengineModelProviderTest {
         List<ChatResponse> chunks =
                 streamingModel(transport).stream(userMessages(), null, null).collectList().block();
         ReasoningContext ctx = new ReasoningContext("assistant");
-        for (ChatResponse chunk : chunks) {
-            ctx.processChunk(chunk);
-        }
+        assertEquals(2, chunks.size());
+        assertEquals(1, ctx.processChunk(chunks.get(0)).size());
+        assertTrue(ctx.processChunk(chunks.get(1)).isEmpty());
         Msg finalMsg = ctx.buildFinalMessage();
         assertEquals("hi", finalMsg.getTextContent());
         assertEquals(100, finalMsg.getUsage().getInputTokens());

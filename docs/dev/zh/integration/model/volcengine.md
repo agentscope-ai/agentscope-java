@@ -46,6 +46,8 @@ Model model = ModelRegistry.resolve(
 
 Ark formatter 把音频块转换为 `input_audio` 部分：远程 URL 透传为 `{url, format}`，base64 源为 `{data, format}`，`file://` URL 会被读取并 base64 编码。MIME 到格式映射覆盖 mp3（`audio/mpeg`、`audio/mp3`）、wav（`audio/wav`）、aac（`audio/aac`）、m4a（`audio/mp4`）；不支持的音频 MIME 会被跳过而非误标。
 
+模型调用在订阅时读取本地文件，文件不可读时会返回错误。可用 `Path.toUri()` 构造本地文件 URL，无法从 URL 推断 MIME 时请显式指定。
+
 ## 推理历史回放
 
 assistant 轮次会把全部 `ThinkingBlock` 用换行拼接进 `reasoning_content`，在多轮工具调用中保留多块推理内容。

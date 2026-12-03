@@ -25,13 +25,11 @@ import io.agentscope.core.model.ModelCreationContext;
 import io.agentscope.core.model.spi.ModelProvider;
 import io.agentscope.extensions.model.openai.OpenAIChatModel;
 import java.util.Map;
-import java.util.regex.Pattern;
 
 /** Volcengine Ark provider registered through {@link java.util.ServiceLoader}. */
 public final class VolcengineModelProvider implements ModelProvider {
 
     private static final String PREFIX = "volcengine:";
-    private static final Pattern MODEL_ID = Pattern.compile("volcengine:.+");
     public static final String DEFAULT_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3";
 
     @Override
@@ -41,7 +39,9 @@ public final class VolcengineModelProvider implements ModelProvider {
 
     @Override
     public boolean supports(String modelId) {
-        return modelId != null && MODEL_ID.matcher(modelId).matches();
+        return modelId != null
+                && modelId.startsWith(PREFIX)
+                && !modelId.substring(PREFIX.length()).isBlank();
     }
 
     @Override
@@ -61,7 +61,7 @@ public final class VolcengineModelProvider implements ModelProvider {
                     "Environment variable VOLCENGINE_API_KEY is required to auto-create model: "
                             + modelId);
         }
-        String modelName = trimToNull(modelId.substring(PREFIX.length()));
+        String modelName = modelId.substring(PREFIX.length()).strip();
         String baseUrl = firstNonBlank(context.getBaseUrl(), DEFAULT_BASE_URL);
         String endpointPath = trimToNull(context.getEndpointPath());
         boolean stream = context.getStream() != null ? context.getStream() : true;
@@ -80,7 +80,7 @@ public final class VolcengineModelProvider implements ModelProvider {
         GenerateOptions volcengineDefaults = volcengineDefaultOptions(context);
         applyAdvancedOptions(
                 builder, context, GenerateOptions.mergeOptions(userOptions, volcengineDefaults));
-        return builder.build();
+        return new VolcengineModel(builder.build());
     }
 
     private static GenerateOptions volcengineDefaultOptions(ModelCreationContext context) {
