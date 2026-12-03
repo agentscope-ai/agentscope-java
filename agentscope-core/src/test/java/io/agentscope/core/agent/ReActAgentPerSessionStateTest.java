@@ -60,6 +60,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -308,8 +309,7 @@ class ReActAgentPerSessionStateTest {
 
     @Test
     @DisplayName(
-            "evictStateCacheAfterCall with a Thread journal drops the per-call permission engine"
-                    + " but keeps the journal baseline in the state cache")
+            "evictStateCacheAfterCall with a Thread journal drops the per-call permission engine")
     void evictStateCacheAfterCallWithThreadJournalDropsPermissionEngine() throws Exception {
         InMemoryAgentStateStore store = new InMemoryAgentStateStore();
         ReActAgent agent =
@@ -328,6 +328,39 @@ class ReActAgentPerSessionStateTest {
         assertEquals(0, permissionEngineCacheSize(agent), "the per-call engine goes with its slot");
         List<String> history = allText(agent.getAgentState("u1", "sessA"));
         assertTrue(history.contains("hello"), "the journalled turn is still readable");
+    }
+
+    @Test
+    @DisplayName("evictStateCacheAfterCall drops the slot before completion reaches the caller")
+    void evictStateCacheAfterCallDropsSlotBeforeCompletionReachesCaller() {
+        InMemoryAgentStateStore store = new InMemoryAgentStateStore();
+        ReActAgent agent =
+                ReActAgent.builder()
+                        .name("asst")
+                        .sysPrompt("hi")
+                        .model(new NoopModel())
+                        .stateStore(store)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
+                        .evictStateCacheAfterCall(true)
+                        .build();
+        RuntimeContext ctx = RuntimeContext.builder().userId("u1").sessionId("sessA").build();
+        AtomicInteger enginesAtCompletion = new AtomicInteger(-1);
+
+        agent.call(List.of(userMsg("hello")), ctx)
+                .doOnSuccess(
+                        ignored -> {
+                            try {
+                                enginesAtCompletion.set(permissionEngineCacheSize(agent));
+                            } catch (Exception e) {
+                                throw new AssertionError(e);
+                            }
+                        })
+                .block(Duration.ofSeconds(5));
+
+        assertEquals(
+                0,
+                enginesAtCompletion.get(),
+                "a caller observing completion must not see the slot's permission engine");
     }
 
     @Test

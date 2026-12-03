@@ -1107,8 +1107,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         } else {
             finish = recorder.finish(ce.state, status);
         }
+        // doOnTerminate, not doFinally: doFinally runs after the terminal signal has gone
+        // downstream, so the caller could observe completion while the entries are still cached.
         return ("cancelled".equals(status) ? finish.then(Mono.defer(ce::closeStateWrites)) : finish)
-                .doFinally(ignored -> evictStateCache(ce));
+                .doOnTerminate(() -> evictStateCache(ce));
     }
 
     /**
