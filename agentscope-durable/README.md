@@ -185,6 +185,10 @@ request whose result was never committed may need another model invocation.
 Workspace files and remote resources must also remain accessible; a saved checkpoint
 cannot reconstruct a deleted workspace or an expired external operation.
 
+Large journal entries and checkpoints share
+immutable content-defined chunks within a Session. The profiler accounts for inline
+entries, whole-object references and chunk manifests.
+
 ### 2. Queue Turns, add instructions, and cancel work
 
 While an assistant investigates an incident, the user asks for a follow-up summary
@@ -387,14 +391,17 @@ Infrastructure extensions all live in [`../agentscope-extensions`](../agentscope
 
 | Extension directory | Use |
 | --- | --- |
-| [durable-jdbc](../agentscope-extensions/agentscope-extensions-durable-jdbc) | SQLite and PostgreSQL backends |
+| [durable-jdbc](../agentscope-extensions/agentscope-extensions-durable-jdbc) | File, SQLite and PostgreSQL backends |
 | [durable-http](../agentscope-extensions/agentscope-extensions-durable-http) | Public/internal HTTP clients, handlers and SSE |
 | [durable-sandbox](../agentscope-extensions/agentscope-extensions-durable-sandbox) | Sandbox bindings, detached operations, output and cleanup |
 | [durable-rocketmq](../agentscope-extensions/agentscope-extensions-durable-rocketmq) | Queued Brain–Hands execution and optional wakeups |
 | [durable-objects](../agentscope-extensions/agentscope-extensions-durable-objects) | S3/MinIO and OSS object stores |
 | [durable-mcp](../agentscope-extensions/agentscope-extensions-durable-mcp) | MCP connections and explicit recovery extensions |
 
-SQLite needs no database service. PostgreSQL requires a service and an explicit dependency
+`LocalBackend.open(directory)` uses SQLite without an external database service.
+Choose `LocalBackend.file(directory)` for a pure-file backend. Each commit atomically
+replaces the complete record snapshot in `records/state.json`. Use SQLite for
+larger local stores. PostgreSQL requires a service and an explicit dependency
 on the optional `org.postgresql:postgresql` driver. Applications own models, pools,
 credentials, resource authorization and host lifecycle.
 
@@ -430,6 +437,20 @@ From the repository root:
 ```sh
 make -C agentscope-durable check
 make -C agentscope-durable independent
+```
+
+For a single-Thread PostgreSQL test database, the read-only profiler attributes
+`durable_parts.payload` bytes to native checkpoints, other journal entries, public events and shared immutable chunks. Each shared chunk is counted once. The record-backed
+object store compresses each compressible chunk after deduplication, preserving
+its original content digest. The profiler reports the stored payload length. With `--detail-turn`, the per-type breakdown attributes a shared chunk to the first
+event that wrote it. The milestone is the
+number of distinct Turns encountered in journal order. Take the measurement after
+the last measured Turn finishes. Public-event totals include events attributed to those
+Turns. Checkpoint-history rows, PostgreSQL indexes
+and TOAST statistics can be measured separately.
+
+```sh
+python3 agentscope-durable/scripts/docker-regression/profile_journal.py CONTAINER DATABASE USER 100 1000 --detail-turn 100
 ```
 
 Normal checking covers build, formatting and tests. Isolation checking builds source

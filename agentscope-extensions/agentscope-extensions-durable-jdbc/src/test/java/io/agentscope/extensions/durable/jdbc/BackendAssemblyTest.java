@@ -16,10 +16,12 @@
 
 package io.agentscope.extensions.durable.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -35,6 +37,7 @@ import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.SessionStreamEvent.Committed;
 import io.agentscope.durable.SessionStreamEvent.SnapshotReset;
 import io.agentscope.durable.Wakeups;
+import io.agentscope.durable.store.ObjectStore;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.DriverManager;
@@ -51,6 +54,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.postgresql.ds.PGConnectionPoolDataSource;
 import org.postgresql.ds.PGSimpleDataSource;
 
 /** Complete adapters use the same application API, locally and on a real PostgreSQL server. */
@@ -111,6 +115,79 @@ class BackendAssemblyTest {
                     var statement = connection.createStatement()) {
                 statement.execute("DROP SCHEMA " + schema + " CASCADE");
             }
+    }
+
+    @Test
+    void snapshotDoesNotMakeTheNextPooledBorrowReadOnly() throws Exception {
+        assumeTrue(dataSource != null);
+        var pool = new PGConnectionPoolDataSource();
+        pool.setUrl(postgresUrl);
+        pool.setCurrentSchema(schema);
+        var physical = pool.getPooledConnection();
+        try {
+            var source = mock(DataSource.class);
+            when(source.getConnection()).thenAnswer(call -> physical.getConnection());
+            try (var pooled = PostgresBackend.builder().dataSource(source).build()) {
+                assertTrue(pooled.snapshot(session).turns().isEmpty());
+                var second = new SessionKey("application", "next");
+                pooled.create(
+                        new SessionSpec(
+                                second,
+                                new ThreadBinding("fixture", "v1", "1"),
+                                DurableJson.value(null)));
+                assertTrue(pooled.snapshot(second).turns().isEmpty());
+            }
+        } finally {
+            physical.close();
+        }
+    }
+
+    @Test
+    void localBackendsReopenAndCannotShadowEachOther() {
+        var sqlite = directory.resolve("explicit-sqlite");
+        try (var first = LocalBackend.open(sqlite)) {
+            first.create(
+                    new SessionSpec(
+                            session,
+                            new ThreadBinding("fixture", "v1", "1"),
+                            DurableJson.value(null)));
+        }
+        try (var reopened = LocalBackend.open(sqlite)) {
+            assertTrue(reopened.snapshot(session).turns().isEmpty());
+            assertThrows(IllegalArgumentException.class, () -> LocalBackend.file(sqlite));
+            assertFalse(Files.exists(sqlite.resolve("records")));
+        }
+        var files = directory.resolve("only-files");
+        try (var local = LocalBackend.file(files)) {
+            assertThrows(IllegalArgumentException.class, () -> LocalBackend.open(files));
+            assertFalse(Files.exists(files.resolve("durable.db")));
+            local.create(
+                    new SessionSpec(
+                            session,
+                            new ThreadBinding("fixture", "v1", "1"),
+                            DurableJson.value(null)));
+        }
+        try (var reopened = LocalBackend.file(files)) {
+            assertTrue(reopened.snapshot(session).turns().isEmpty());
+        }
+    }
+
+    @Test
+    void immutableFilePublicationReusesAndVerifiesTheExistingDestination() throws Exception {
+        var root = directory.resolve("objects");
+        var writer = new FileObjectStore(root);
+        var reopened = new FileObjectStore(root);
+        byte[] content = {1, 2, 3};
+        String scope = ObjectStore.digest(content);
+        var ref = writer.put(scope, content);
+        assertArrayEquals(content, reopened.read(ref));
+        assertEquals(ref, reopened.put(scope, content));
+        byte[] damaged = {3, 2, 1};
+        Files.write(root.resolve(ref.key()), damaged);
+        assertEquals(
+                DurableException.Code.INVALID,
+                assertThrows(DurableException.class, () -> writer.put(scope, content)).code());
+        assertArrayEquals(damaged, Files.readAllBytes(root.resolve(ref.key())));
     }
 
     @Test

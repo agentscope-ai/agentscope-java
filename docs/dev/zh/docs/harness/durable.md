@@ -1034,7 +1034,7 @@ Agent 工厂返回全新的 `ReActAgent.Builder` 或 `HarnessAgent.Builder`；ad
 原生日志增量、检查点，以及该边界产生的工具和输入记录在同一个 Thread 事务中提交。
 宿主可通过 `CommitPolicy` 事务性校验新的模型或工具意图及终态提交，回调内只访问事务存储。
 
-`LocalBackend` 同时装配 SQLite、文件对象存储和本地通知。生产环境可向 PostgreSQL Backend 提供 `ObjectStore`。`agentscope-extensions-durable-objects` 提供 S3/MinIO 与 OSS，采用不可变、按会话隔离的摘要引用并在读取时校验。SDK 依赖为 optional，应用显式选择所用 SDK；客户端由宿主管理。配置外部对象存储时，大检查点、原生日志和私有资源用对象引用保存。使用数据库对象存储时，检查点和原生日志与所属 Thread 在同一事务中持久化。HTTP 支持有界二进制对象读写；MQ 的大消息可配置两侧共享的对象存储，原始内容不进入公共事件。
+`LocalBackend` 同时装配 SQLite、文件对象存储和本地通知。使用 `LocalBackend.file(directory)` 可将参与同一事务的 scope 原子保存到同一个文件快照。生产环境可向 PostgreSQL Backend 提供 `ObjectStore`。`agentscope-extensions-durable-objects` 提供 S3/MinIO 与 OSS，采用不可变、按会话隔离的摘要引用并在读取时校验。SDK 依赖为 optional，应用显式选择所用 SDK；客户端由宿主管理。大型检查点和日志条目引用共享的不可变分块。配置外部对象存储时，大型私有资源也通过对象引用保存。HTTP 支持有界二进制对象读写；MQ 的大消息可配置两侧共享的对象存储，原始内容不进入公共事件。
 
 `binding.workspace()` 实现 Harness `BaseStore`，通过 Backend 执行带版本的 GET/SEARCH/PUT/CAS/DELETE；Brain 不需要数据库凭据。可使用 `new RemoteFilesystem(binding.workspace(), List.of("workspace"))` 接入 Harness。该存储已按 Session 隔离，内部命名空间使用稳定相对名称。外部共享文件或 Sandbox 内容由相应挂载负责，不自动成为私有检查点的一部分。
 
