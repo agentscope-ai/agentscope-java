@@ -1,6 +1,6 @@
 # A Super Agent for customer service ticket CS-0317
 
-[简体中文](README.md) · [Durable examples](../../README.en.md)
+[简体中文](README.md) · [Durable examples](../durable/README.en.md)
 
 A merchant finds 1,001 orders in the order system but only 1,000 rows in the month-end CSV. Customer support opens ticket **CS-0317** for the missing order. The order support agent acts as the router and delegates the investigation. Finance follows up on the same ticket because its scripts read the CSV columns by position. Four workers collect evidence, repair the query and review the candidate on separate Threads. The router returns the verdict to the ticket’s Session.
 
@@ -9,7 +9,7 @@ A merchant finds 1,001 orders in the order system but only 1,000 rows in the mon
 From the repository root, use JDK 17+ and Maven. The example uses an offline model and local SQLite.
 
 ```sh
-bash agentscope-examples/durable/integrated/super-agent/run.sh
+bash agentscope-examples/super-agent/run.sh
 ```
 
 The script builds the application and starts two JVMs in succession against one data directory.
@@ -36,9 +36,9 @@ The review worker has verified the candidate, which now awaits maintainer approv
 The default script removes its temporary directory on exit. Supply a directory to retain the database and candidate SQL. Resume the same ticket to see its result again.
 
 ```sh
-bash agentscope-examples/durable/integrated/super-agent/run.sh ./CS-0317-data
+bash agentscope-examples/super-agent/run.sh ./CS-0317-data
 
-java -jar agentscope-examples/durable/integrated/super-agent/target/agentscope-durable-example-super-agent.jar \
+java -jar agentscope-examples/super-agent/target/agentscope-durable-example-super-agent.jar \
   --durable.super-agent.phase=resume --durable.super-agent.data-directory=./CS-0317-data
 ```
 

@@ -25,10 +25,12 @@ execution. The quickstart uses an offline model and needs no API key:
 bash agentscope-examples/durable/integrated/quickstart/run.sh
 ```
 
-The [Super Agent example](durable/integrated/super-agent/README.en.md) ([中文](durable/integrated/super-agent/README.md)) follows customer service ticket **CS-0317** across a restart. A merchant reports a missing order in a CSV export. The router delegates to four workers and returns the verified row count and CSV header to the same ticket.
+## Super Agent
+
+The [Super Agent example](super-agent/README.en.md) ([中文](super-agent/README.md)) follows customer service ticket **CS-0317** across a restart. A merchant reports a missing order in a CSV export. The router delegates to four workers and returns the verified row count and CSV header to the same ticket.
 
 ```bash
-bash agentscope-examples/durable/integrated/super-agent/run.sh
+bash agentscope-examples/super-agent/run.sh
 ```
 
 ## 🚀 Quick Start

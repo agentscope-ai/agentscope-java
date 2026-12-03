@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 example_dir="$(cd "$(dirname "$0")" && pwd)"
-repo_dir="$(cd "$example_dir/../../../.." && pwd)"
+repo_dir="$(cd "$example_dir/../.." && pwd)"
 if [[ $# -gt 1 ]]; then
   echo "Usage: $0 [data-directory]" >&2
   exit 2

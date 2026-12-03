@@ -15,7 +15,6 @@ dependencies. The libraries do not depend on the example modules.
 agentscope-examples/durable/
 ├── integrated/                 # No queue boundary between Brain and Hands
 │   ├── quickstart/             # Minimal in-process integration
-│   ├── super-agent/            # Customer service ticket CS-0317 for a missing order in an export
 │   ├── http-server/            # HTTP API and SSE host
 │   └── tool-in-sandbox/        # Colocated Brain + Sandbox tool, restart recovery
 └── brain-hands/                # Independent Brain and Hands processes
@@ -28,18 +27,18 @@ The directories distinguish colocated tools from independently deployed Hands wo
 Brain and Hands colocated in each JVM. `http-server` is an API-only host: it starts neither Brain
 nor a queue Worker.
 
+The [Super Agent example](../super-agent/README.en.md) uses Durable to follow customer service ticket CS-0317 across a restart.
+
 ## Integrated
 
 | Scenario | Demonstrates | artifactId | Configuration prefix |
 | --- | --- | --- | --- |
 | [`quickstart`](integrated/quickstart/README.en.md) | In-process Brain; one model invocation for the same request across restarts | `agentscope-durable-example-quickstart` | `durable.quickstart` |
-| [`super-agent`](integrated/super-agent/README.en.md) | Two processes handling customer service ticket CS-0317, with four worker Threads for reproduction, compatibility, repair and review | `agentscope-durable-example-super-agent` | `durable.super-agent` |
 | [`http-server`](integrated/http-server/README.en.md) | Spring Boot HTTP API, cancellation, history, and SSE | `agentscope-durable-example-http-server` | `durable.http-server` |
 | [`tool-in-sandbox`](integrated/tool-in-sandbox/README.en.md) | Colocated Brain → Sandbox tool → Brain, original-execution recovery and safe cleanup | `agentscope-durable-example-tool-in-sandbox` | `durable.tool-in-sandbox` |
 
 ```sh
 bash agentscope-examples/durable/integrated/quickstart/run.sh
-bash agentscope-examples/durable/integrated/super-agent/run.sh
 bash agentscope-examples/durable/integrated/http-server/run.sh
 bash agentscope-examples/durable/integrated/tool-in-sandbox/run.sh
 ```
@@ -100,7 +99,7 @@ Select only tests in the example packages without requiring full upstream integr
 
 ```sh
 mvn -B -ntp -T1 \
-  -pl :agentscope-durable-example-quickstart,:agentscope-durable-example-super-agent,:agentscope-durable-example-http-server,:agentscope-durable-example-tool-in-sandbox,:agentscope-durable-example-echo-tool,:agentscope-durable-example-sse-echo-tool,:agentscope-durable-example-brain-hands-tool-in-sandbox \
+  -pl :agentscope-durable-example-quickstart,:agentscope-durable-example-http-server,:agentscope-durable-example-tool-in-sandbox,:agentscope-durable-example-echo-tool,:agentscope-durable-example-sse-echo-tool,:agentscope-durable-example-brain-hands-tool-in-sandbox \
   -am -Djacoco.skip=true \
   '-Dtest=%regex[io/agentscope/durable/examples/.*Test.class]' \
   -Dsurefire.failIfNoSpecifiedTests=false test

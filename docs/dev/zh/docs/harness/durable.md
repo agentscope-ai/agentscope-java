@@ -1178,7 +1178,6 @@ integrated 包含 quickstart、http-server 和 tool-in-sandbox；brain-hands 包
 
 ```sh
 bash agentscope-examples/durable/integrated/quickstart/run.sh
-bash agentscope-examples/durable/integrated/super-agent/run.sh
 bash agentscope-examples/durable/integrated/http-server/run.sh
 bash agentscope-examples/durable/integrated/tool-in-sandbox/run.sh
 bash agentscope-examples/durable/brain-hands/echo-tool/run.sh --compile-only
@@ -1260,7 +1259,11 @@ RocketMQ 向父 Thread 的 LiteTopic 发通知，漏投后从持久待投递索�
 
 ### 独立运行的 Job
 
-仓库中的 `agentscope-examples/durable/integrated/super-agent` 是可运行示例。它用两个 JVM 接力处理 客服工单 CS-0317，四个 Worker 分别复现 CSV 漏行、确认旧表头、修复查询、评审指定版本。
+Super Agent 示例用两个 JVM 接力处理客服工单 CS-0317，四个 Worker 分别复现 CSV 漏行、确认旧表头、修复查询、评审指定版本。从仓库根目录运行即可。
+
+```sh
+bash agentscope-examples/super-agent/run.sh
+```
 
 在 Router 的静态定义上列出允许委派的 Worker，然后向 Durable 注册一次根定义。下面的工厂在每次执行时返回新的 Harness builder，模型、工具和工作区都在工厂中配置。
 

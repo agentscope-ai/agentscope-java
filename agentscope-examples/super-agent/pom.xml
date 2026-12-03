@@ -20,13 +20,24 @@
     <modelVersion>4.0.0</modelVersion>
     <parent>
         <groupId>io.agentscope</groupId>
-        <artifactId>agentscope-durable-examples-integrated</artifactId>
+        <artifactId>agentscope-examples</artifactId>
         <version>${revision}</version>
         <relativePath>../pom.xml</relativePath>
     </parent>
     <artifactId>agentscope-durable-example-super-agent</artifactId>
     <name>AgentScope Durable - Super Agent Example</name>
     <description>Durable Router and four async workers investigating order exports for customer service ticket CS-0317</description>
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-dependencies</artifactId>
+                <version>${spring.boot.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
     <dependencies>
         <dependency>
             <groupId>io.agentscope</groupId>
@@ -68,4 +79,18 @@
             </plugin>
         </plugins>
     </build>
+    <profiles>
+        <profile>
+            <id>skip-durable-windows-tests</id>
+            <activation>
+                <property>
+                    <name>skipDurableWindowsTests</name>
+                    <value>true</value>
+                </property>
+            </activation>
+            <properties>
+                <skipTests>true</skipTests>
+            </properties>
+        </profile>
+    </profiles>
 </project>

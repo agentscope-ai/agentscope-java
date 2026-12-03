@@ -1385,7 +1385,6 @@ Integrated scenarios are quickstart, http-server and tool-in-sandbox; brain-hand
 
 ```sh
 bash agentscope-examples/durable/integrated/quickstart/run.sh
-bash agentscope-examples/durable/integrated/super-agent/run.sh
 bash agentscope-examples/durable/integrated/http-server/run.sh
 bash agentscope-examples/durable/integrated/tool-in-sandbox/run.sh
 bash agentscope-examples/durable/brain-hands/echo-tool/run.sh --compile-only
@@ -1478,7 +1477,11 @@ uses local notifications and repairs the same outbox after a restart.
 
 ### Detached jobs
 
-For a runnable example, see `agentscope-examples/durable/integrated/super-agent`. Two JVMs handle customer service ticket CS-0317 in succession. Four workers reproduce a CSV export bug, check the finance header, repair the query and review the exact revision.
+The Super Agent example uses two JVMs to handle customer service ticket CS-0317 in succession. Four workers reproduce a CSV export bug, check the finance header, repair the query and review the exact revision. Run it from the repository root.
+
+```sh
+bash agentscope-examples/super-agent/run.sh
+```
 
 Declare the workers on a static root definition and register the root once. The factories below return a fresh Harness builder for each execution. Configure the model, tools and workspace on that builder.
 

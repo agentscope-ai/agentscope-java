@@ -1,6 +1,6 @@
 # Super Agent 跟进客服工单 CS-0317
 
-[English](README.en.md) · [Durable 示例](../../README.md)
+[English](README.en.md) · [Durable 示例](../durable/README.md)
 
 商户在月结时发现，后台有 1,001 条订单，导出的 CSV 却只有 1,000 行。客服在客户服务系统登记了“订单导出异常”工单 **CS-0317**。订单客服 Agent 担任 Router，派出 Worker 调查。财务随后补充，月结脚本按列号读取数据，修复时必须保留原表头的列名和顺序。四个 Worker 分别取证、修复和评审，Router 将结论写回同一张工单的会话。
 
@@ -9,7 +9,7 @@
 从仓库根目录执行。需要 JDK 17+ 和 Maven，默认使用离线模型和本地 SQLite。
 
 ```sh
-bash agentscope-examples/durable/integrated/super-agent/run.sh
+bash agentscope-examples/super-agent/run.sh
 ```
 
 脚本构建示例并先后启动两个 JVM，两者共用同一个数据目录。
@@ -36,9 +36,9 @@ Customer service ticket CS-0317: candidate verified. 1001/1001 orders, header or
 默认脚本在结束时清理临时目录。传入目录可保留数据库和候选 SQL，多次恢复也可以查看同一结果。
 
 ```sh
-bash agentscope-examples/durable/integrated/super-agent/run.sh ./CS-0317-data
+bash agentscope-examples/super-agent/run.sh ./CS-0317-data
 
-java -jar agentscope-examples/durable/integrated/super-agent/target/agentscope-durable-example-super-agent.jar \
+java -jar agentscope-examples/super-agent/target/agentscope-durable-example-super-agent.jar \
   --durable.super-agent.phase=resume --durable.super-agent.data-directory=./CS-0317-data
 ```
 
