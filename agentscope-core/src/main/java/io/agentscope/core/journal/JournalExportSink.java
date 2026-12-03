@@ -34,5 +34,12 @@ public interface JournalExportSink {
         return null;
     }
 
+    /**
+     * Pushes events accepted so far to the store. Called when the invocation suspends or closes:
+     * a parked turn produces no further commits, so anything left buffered here would otherwise
+     * wait for the next resume. Best effort; failures are logged by the caller.
+     */
+    default void flush() {}
+
     void accept(JournalEvent event);
 }

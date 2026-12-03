@@ -57,6 +57,10 @@ public final class DurableThread {
         return key;
     }
 
+    DurableRuntime runtime() {
+        return runtime;
+    }
+
     public DurableSession session() {
         return session;
     }
@@ -154,6 +158,14 @@ public final class DurableThread {
 
     public DurableTurn getTurn(String turnId) {
         call("getTurn", "turnId", turnId);
+        return new DurableTurn(this, turnId);
+    }
+
+    /**
+     * Wraps an existing Turn without reading its record; the first state read validates it. Used
+     * when the Turn was just returned by {@link #listTurns} and its metadata is already known.
+     */
+    public DurableTurn turn(String turnId) {
         return new DurableTurn(this, turnId);
     }
 

@@ -2474,19 +2474,39 @@ public final class TransactionalSessionBackend implements SessionBackend {
                     if (next.terminal()
                             || next == TurnStatus.WAITING
                             || next == TurnStatus.PAUSED) {
-                        if (command.run() == null
+                        var pending =
+                                next == TurnStatus.WAITING
+                                        ? r.pendingInteractions.stream()
+                                                .map(s.interactions::get)
+                                                .filter(java.util.Objects::nonNull)
+                                                .map(v -> DurableJson.convert(v, Interaction.class))
+                                                .toList()
+                                        : List.<Interaction>of();
+                        if (!pending.isEmpty()) {
+                            // A Turn parked for human input ends its native Run quietly. Without
+                            // this, abandon() emits run.ended(STOPPED, host_released), which AG-UI
+                            // treats as terminal and suppresses the interrupt frame on
+                            // turn.waiting.
+                            invocations(s, r).suspend(now);
+                        } else if (command.run() == null
                                 || !command.run().status().terminal()
-                                || !command.run().runId().equals(r.lastRunId))
+                                || !command.run().runId().equals(r.lastRunId)) {
                             invocations(s, r).abandon(now, false);
+                        }
                         r.owner = null;
                         r.expiresAt = 0;
+                        var data = (com.fasterxml.jackson.databind.node.ObjectNode) lifecycle(r);
+                        if (!pending.isEmpty())
+                            data.set("interactions", DurableJson.value(pending));
                         append(
                                 s,
                                 r,
                                 new EventInput(
                                         "state:" + r.id + ":" + r.revision,
                                         "turn." + next.name().toLowerCase(Locale.ROOT),
-                                        lifecycle(r)));
+                                        data,
+                                        r.lastRunId,
+                                        null));
                     }
                     if (next.terminal()) closePendingInteractions(s, r);
                     if (next == TurnStatus.CANCELLED) settleActiveCancellations(s, r);

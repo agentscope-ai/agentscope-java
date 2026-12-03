@@ -188,6 +188,7 @@ public final class DurableRuntime implements AutoCloseable {
         volatile Thread thread;
         volatile Lease lease;
         volatile boolean invoking;
+        volatile Runnable localAbort;
         Active next;
         boolean wakeAgain;
 
@@ -735,8 +736,42 @@ public final class DurableRuntime implements AutoCloseable {
     private void interruptActive(ThreadKey key, Active invocation, boolean onlyWhileInvoking) {
         synchronized (active) {
             if (active.get(key) != invocation || onlyWhileInvoking && !invocation.invoking) return;
+        }
+        // Run the adapter's local stop hook before fencing: once stopped/interrupt is set, every
+        // journal write is rejected, so partial output must be committed first.
+        runLocalAbort(invocation);
+        synchronized (active) {
+            if (active.get(key) != invocation) return;
             if (invocation.stopped.compareAndSet(false, true)) invocation.thread.interrupt();
         }
+    }
+
+    private static void runLocalAbort(Active invocation) {
+        Runnable abort = invocation.localAbort;
+        if (abort == null) return;
+        try {
+            abort.run();
+        } catch (RuntimeException ignored) {
+            // Best effort: a broken stop hook must not prevent fencing the invocation.
+        }
+    }
+
+    /** Cancel the local attempt in the same process; a remote deployment has no Active. */
+    public void cancelLocal(ThreadKey key, String turnId) {
+        Active invocation = active.get(key);
+        if (invocation == null && turnId != null) {
+            for (Active candidate : active.values()) {
+                if (candidate.lease != null && turnId.equals(candidate.lease.turnId())) {
+                    invocation = candidate;
+                    break;
+                }
+            }
+        }
+        if (invocation == null) return;
+        runLocalAbort(invocation);
+        invocation.stopped.set(true);
+        Thread thread = invocation.thread;
+        if (thread != null) thread.interrupt();
     }
 
     private boolean offer(ThreadKey key, Active invocation, Source source) {
@@ -1109,7 +1144,8 @@ public final class DurableRuntime implements AutoCloseable {
                 liveEvents,
                 () -> !accepting.get(),
                 frame,
-                () -> observeControl(activeCall, lease));
+                () -> observeControl(activeCall, lease),
+                abort -> activeCall.localAbort = abort);
     }
 
     private void settleFailure(Frame frame, HarnessContext context) throws Exception {
@@ -1282,8 +1318,6 @@ public final class DurableRuntime implements AutoCloseable {
         waits.forEach(
                 wait -> wait.completeExceptionally(new IllegalStateException("Runtime closed")));
         observers.shutdownNow();
-        awaitDeadlines.shutdownNow();
-        awaitCompletions.shutdownNow();
         active.values()
                 .forEach(
                         a -> {
@@ -1293,6 +1327,8 @@ public final class DurableRuntime implements AutoCloseable {
         timer.shutdownNow();
         heartbeats.shutdownNow();
         pendingWakeups.clear();
+        awaitDeadlines.shutdownNow();
+        awaitCompletions.shutdownNow();
         workers.shutdownNow();
         if (wakeupSubscription != null)
             try {
@@ -1305,14 +1341,7 @@ public final class DurableRuntime implements AutoCloseable {
         if (!ownedThreads.contains(Thread.currentThread())) {
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
             try {
-                for (var executor :
-                        List.of(
-                                observers,
-                                awaitDeadlines,
-                                awaitCompletions,
-                                timer,
-                                heartbeats,
-                                workers))
+                for (var executor : List.of(observers, timer, heartbeats, workers))
                     executor.awaitTermination(
                             Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
             } catch (InterruptedException interrupted) {

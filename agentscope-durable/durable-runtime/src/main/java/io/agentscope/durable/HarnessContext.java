@@ -35,6 +35,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /** Invocation-scoped fenced access, never stored in a reusable Agent field. */
@@ -52,6 +53,7 @@ public final class HarnessContext {
     private final String invocationRequest = UUID.randomUUID().toString();
     private RunView invocation;
     private volatile boolean ownershipReleased;
+    private final Consumer<Runnable> localAbortSink;
 
     public HarnessContext(SessionBackend backend, Lease lease, AtomicBoolean stopped) {
         this(backend, lease, stopped, LiveEvents.none());
@@ -75,7 +77,8 @@ public final class HarnessContext {
                 liveEvents,
                 draining,
                 null,
-                () -> backend.leaseControl(lease));
+                () -> backend.leaseControl(lease),
+                abort -> {});
     }
 
     HarnessContext(
@@ -86,6 +89,18 @@ public final class HarnessContext {
             BooleanSupplier draining,
             Frame initialFrame,
             Supplier<LeaseControl> controls) {
+        this(backend, lease, stopped, liveEvents, draining, initialFrame, controls, abort -> {});
+    }
+
+    HarnessContext(
+            SessionBackend backend,
+            Lease lease,
+            AtomicBoolean stopped,
+            LiveEvents liveEvents,
+            BooleanSupplier draining,
+            Frame initialFrame,
+            Supplier<LeaseControl> controls,
+            Consumer<Runnable> localAbortSink) {
         this.backend = Objects.requireNonNull(backend);
         this.lease = Objects.requireNonNull(lease);
         this.stopped = Objects.requireNonNull(stopped);
@@ -94,6 +109,24 @@ public final class HarnessContext {
         this.initialFrame = initialFrame;
         if (initialFrame != null) revision.set(initialFrame.turn().revision());
         this.controls = Objects.requireNonNull(controls);
+        this.localAbortSink = Objects.requireNonNull(localAbortSink);
+    }
+
+    /** Register the adapter's local stop hook; the runtime runs it before fencing the attempt. */
+    public void registerLocalAbort(Runnable abort) {
+        localAbortSink.accept(abort);
+    }
+
+    /** Whether this Turn has been cancelled; adapters poll this to stop native execution. */
+    public boolean cancelled() {
+        // The runtime sets stopped before fencing, which is faster and more reliable than a
+        // backend round-trip.
+        if (stopped.get()) return true;
+        try {
+            return backend.turn(lease.thread(), lease.turnId()).cancellationRequested();
+        } catch (RuntimeException error) {
+            return true;
+        }
     }
 
     public Lease lease() {

@@ -51,6 +51,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
@@ -70,7 +71,19 @@ import reactor.core.scheduler.Schedulers;
 public final class InvocationRecorder {
     public static final String CONTEXT_KEY = "agentscope.journal.recorder";
     public static final String PARENT_KEY = "agentscope.journal.parent";
+    public static final String SESSION_SEQ_KEY = "agentscope.session.seq";
     private final AtomicBoolean exporting = new AtomicBoolean();
+
+    /** A commit arrived while a drain was running and must not be dropped. */
+    private final AtomicBoolean exportRequested = new AtomicBoolean();
+
+    /** Consecutive export drain failures, used for bounded backoff. */
+    private final AtomicInteger exportFailures = new AtomicInteger();
+
+    /** A backoff redrive is already waiting; further failures must not stack another one. */
+    private final AtomicBoolean exportRetryScheduled = new AtomicBoolean();
+
+    private static final int EXPORT_MAX_RETRIES = 5;
     private static final Duration LEASE = Duration.ofMinutes(2);
     private final ThreadJournal log;
     private final ThreadJournal.Writer writer;
@@ -112,6 +125,10 @@ public final class InvocationRecorder {
     private final Disposable heartbeat;
     private final JournalProjection initial;
     private final JournalExporter exporter;
+
+    /** Identity of the last checkpoint written, chained through {@code parentCheckpointId}. */
+    private String lastCheckpointId;
+
     private static final Logger LOGGER = LoggerFactory.getLogger(InvocationRecorder.class);
 
     public InvocationRecorder(ThreadJournal log, String turnId) {
@@ -152,9 +169,14 @@ public final class InvocationRecorder {
                                             .map(Msg::getId)
                                             .forEach(recordedMessages::add);
                                 }
+                                if ("state/checkpoint".equals(event.type())
+                                        && event.data().get("checkpointId") instanceof String id)
+                                    lastCheckpointId = id;
                                 for (var message : ThreadHistory.messages(log, event))
                                     recordedMessages.add(message.getId());
                             });
+            // Message identities and the checkpoint chain come from the checkpoint state itself,
+            // already read above; no pre-anchor journal scan is required.
             durableSeq = initial.asOfSeq();
             if (!initial.uncertainToolCalls().isEmpty())
                 throw new JournalException(
@@ -634,20 +656,122 @@ public final class InvocationRecorder {
 
     private void exportCommitted() {
         if (exporter == null) return;
+        exportRequested.set(true);
         if (!exporting.compareAndSet(false, true)) return;
-        JournalSchedulers.maintenance()
-                .schedule(
-                        () -> {
-                            try {
-                                exporter.drain();
-                            } catch (RuntimeException error) {
-                                LOGGER.warn(
-                                        "Committed session export pending retry: {}",
-                                        error.toString());
-                            } finally {
-                                exporting.set(false);
-                            }
-                        });
+        try {
+            JournalSchedulers.maintenance().schedule(this::drainExport);
+        } catch (RuntimeException rejected) {
+            // A rejected/closed scheduler must not latch exporting forever: every later commit
+            // would then only set the demand and return, stalling projection permanently. Redrive
+            // through the timer scheduler (independent of maintenance) so the demand is consumed
+            // even if this was the last commit (e.g. close()).
+            exporting.set(false);
+            LOGGER.warn("Committed session export schedule rejected: {}", rejected.toString());
+            if (exportRetryScheduled.compareAndSet(false, true)) {
+                try {
+                    JournalSchedulers.timer()
+                            .schedule(
+                                    () -> {
+                                        exportRetryScheduled.set(false);
+                                        exportCommitted();
+                                    },
+                                    1,
+                                    TimeUnit.SECONDS);
+                } catch (RuntimeException timerRejected) {
+                    exportRetryScheduled.set(false);
+                    LOGGER.warn(
+                            "Committed session export redrive rejected: {}",
+                            timerRejected.toString());
+                }
+            }
+        }
+    }
+
+    private void drainExport() {
+        long startNanos = System.nanoTime();
+        boolean giveUp = false;
+        try {
+            // A commit that arrives while a drain is running must not be dropped: keep
+            // draining until no request is left.
+            drainLoop();
+            // Push whatever the sink buffered (e.g. a parked turn's tail below the last
+            // flush boundary). This is the asynchronous counterpart of the close path: the
+            // backend report must never wait for projection export, so this runs here and
+            // not under the recorder lock.
+            exporter.flush();
+            exportFailures.set(0);
+            long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
+            if (elapsedMs > 5000) {
+                // A slow drain here delays nothing on the completion path (it is async), but it
+                // tells us the projection is the bottleneck when history lags the live stream.
+                LOGGER.warn("Committed session export took {}ms", elapsedMs);
+            }
+        } catch (RuntimeException error) {
+            // A parked (WAITING) turn produces no further commits, so without a redrive the
+            // projection would lag until the next resume. Redrive with backoff; a concurrent
+            // commit still redrives immediately through the finally block below.
+            int failures = exportFailures.incrementAndGet();
+            if (failures <= EXPORT_MAX_RETRIES && exportRetryScheduled.compareAndSet(false, true)) {
+                long delaySecs = 1L << Math.min(failures, 5);
+                LOGGER.warn(
+                        "Committed session export failed (attempt {}), retrying in {}s: {}",
+                        failures,
+                        delaySecs,
+                        error.toString());
+                try {
+                    JournalSchedulers.timer()
+                            .schedule(
+                                    () -> {
+                                        exportRetryScheduled.set(false);
+                                        exportRequested.set(true);
+                                        exportCommitted();
+                                    },
+                                    delaySecs,
+                                    TimeUnit.SECONDS);
+                } catch (RuntimeException rejected) {
+                    exportRetryScheduled.set(false);
+                    LOGGER.warn("Committed session export retry rejected: {}", rejected.toString());
+                }
+            } else if (failures > EXPORT_MAX_RETRIES) {
+                LOGGER.warn(
+                        "Committed session export gave up after {} attempts;"
+                                + " scheduling a slow redrive: {}",
+                        failures,
+                        error.toString());
+                // drainLoop() consumed this round's demand. Keeping only the flag would strand
+                // the tail when the turn is closed/parked and produces no further commit.
+                exportFailures.set(0);
+                exportRequested.set(true);
+                giveUp = true;
+                if (exportRetryScheduled.compareAndSet(false, true)) {
+                    try {
+                        JournalSchedulers.timer()
+                                .schedule(
+                                        () -> {
+                                            exportRetryScheduled.set(false);
+                                            exportRequested.set(true);
+                                            exportCommitted();
+                                        },
+                                        60,
+                                        TimeUnit.SECONDS);
+                    } catch (RuntimeException rejected) {
+                        exportRetryScheduled.set(false);
+                        // No scheduler left to consume the demand (shutdown in progress).
+                        exportRequested.set(false);
+                        LOGGER.warn(
+                                "Committed session export slow redrive rejected: {}",
+                                rejected.toString());
+                    }
+                }
+            }
+        } finally {
+            exporting.set(false);
+            if (!giveUp && exportRequested.get()) exportCommitted();
+        }
+    }
+
+    private void drainLoop() {
+        while (exportRequested.compareAndSet(true, false)) exporter.drain();
     }
 
     /** Explicit acknowledged boundary for existing synchronous domain mutation code. */
@@ -751,7 +875,9 @@ public final class InvocationRecorder {
                                         : "permission/changed",
                         Map.of("state", value));
         }
-        append("state/checkpoint", checkpointData(json, reason));
+        String checkpointId = UUID.randomUUID().toString();
+        append("state/checkpoint", checkpointData(json, reason, checkpointId, lastCheckpointId));
+        lastCheckpointId = checkpointId;
         previousState = json;
         previousPosition = executionPosition;
         previousPendingModelCallId = pendingModelCallId;
@@ -759,7 +885,8 @@ public final class InvocationRecorder {
         previousMessages = messages;
     }
 
-    private Map<String, Object> checkpointData(String json, String reason) {
+    private Map<String, Object> checkpointData(
+            String json, String reason, String checkpointId, String parentCheckpointId) {
         var data =
                 new LinkedHashMap<String, Object>(
                         Map.of(
@@ -773,6 +900,9 @@ public final class InvocationRecorder {
                                 executionPosition));
         if (pendingModelCallId != null) data.put("pendingModelCallId", pendingModelCallId);
         if (modelAnswerId != null) data.put("modelAnswerId", modelAnswerId);
+        // LangGraph-style chain: a checkpoint knows its predecessor, so a branch can be traced.
+        data.put("checkpointId", checkpointId);
+        if (parentCheckpointId != null) data.put("parentCheckpointId", parentCheckpointId);
         return data;
     }
 
@@ -812,7 +942,13 @@ public final class InvocationRecorder {
                 boolean checkpoint =
                         pending.stream().anyMatch(event -> "state/checkpoint".equals(event.type()));
                 append(type, payload);
-                if (!checkpoint) append("state/checkpoint", checkpointData(state.toJson(), reason));
+                if (!checkpoint) {
+                    String checkpointId = UUID.randomUUID().toString();
+                    append(
+                            "state/checkpoint",
+                            checkpointData(state.toJson(), reason, checkpointId, lastCheckpointId));
+                    lastCheckpointId = checkpointId;
+                }
             }
             flushNow();
         } finally {
@@ -883,7 +1019,11 @@ public final class InvocationRecorder {
         append("input/received", Map.of("messages", input == null ? List.of() : input));
         // A crash before the first model boundary must recover this invocation's
         // starting position, not counters from an earlier completed call.
-        append("state/checkpoint", checkpointData(state.toJson(), "run_start"));
+        String checkpointId = UUID.randomUUID().toString();
+        append(
+                "state/checkpoint",
+                checkpointData(state.toJson(), "run_start", checkpointId, lastCheckpointId));
+        lastCheckpointId = checkpointId;
     }
 
     private synchronized boolean bufferedStartup() {
@@ -1039,6 +1179,9 @@ public final class InvocationRecorder {
                 heartbeat.dispose();
                 cancelDelayedFlush();
             }
+            // Hand the tail to the async drain instead of pushing it synchronously: the backend
+            // completion report must not wait for projection export.
+            exportCommitted();
             try {
                 log.release(writer);
             } catch (RuntimeException error) {

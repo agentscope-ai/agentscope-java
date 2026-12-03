@@ -17,7 +17,10 @@ package io.agentscope.core.journal;
 
 import io.agentscope.core.agent.AgentExecutionHost;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.middleware.ModelCallInput;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.ChatUsage;
@@ -26,18 +29,123 @@ import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ModelRequestObserver;
 import io.agentscope.core.model.ModelSchedulers;
 import io.agentscope.core.model.ToolSchema;
+import io.agentscope.core.state.AgentState;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import org.reactivestreams.Subscription;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 /** Records the final adapter boundary, including auxiliary/fallback calls and cancellation. */
 public final class RecordedModels {
     private RecordedModels() {}
+
+    /**
+     * In-flight model subscriptions by turn. The stop path calls {@link #cancelTurn(String)} to
+     * dispose every tracked subscription of the turn synchronously, so a leaked subscription
+     * cannot keep streaming after the gateway acknowledged a stop.
+     */
+    private static final ConcurrentHashMap<String, Turn> IN_FLIGHT = new ConcurrentHashMap<>();
+
+    private record InFlight(Subscription subscription, Runnable commit) {}
+
+    /** Per-turn registry state; every field is guarded by {@code synchronized (this)}. */
+    private static final class Turn {
+        java.util.Set<InFlight> subscriptions =
+                java.util.Collections.newSetFromMap(new ConcurrentHashMap<>());
+        boolean cancelled;
+        long cancelledAtNanos;
+        boolean cleanupScheduled;
+    }
+
+    /** How long a cancelled turn id is remembered so late-registering subscriptions are caught. */
+    private static final long CANCEL_MEMORY_NANOS = TimeUnit.SECONDS.toNanos(2);
+
+    /** Commit partial output and dispose every tracked model subscription of the turn. */
+    public static void cancelTurn(String turnId) {
+        if (turnId == null || turnId.isBlank()) return;
+        Turn turn = IN_FLIGHT.computeIfAbsent(turnId, key -> new Turn());
+        List<InFlight> snapshot;
+        boolean scheduleCleanup;
+        synchronized (turn) {
+            turn.cancelled = true;
+            turn.cancelledAtNanos = System.nanoTime();
+            snapshot = new ArrayList<>(turn.subscriptions);
+            scheduleCleanup = !turn.cleanupScheduled;
+            turn.cleanupScheduled = true;
+        }
+        for (InFlight entry : snapshot) dispose(entry);
+        if (scheduleCleanup) scheduleTombstoneCleanup(turnId, turn);
+    }
+
+    private static void scheduleTombstoneCleanup(String turnId, Turn turn) {
+        try {
+            JournalSchedulers.timer()
+                    .schedule(
+                            () -> {
+                                synchronized (turn) {
+                                    if (turn.cancelled
+                                            && System.nanoTime() - turn.cancelledAtNanos
+                                                    >= CANCEL_MEMORY_NANOS)
+                                        IN_FLIGHT.remove(turnId, turn);
+                                }
+                            },
+                            CANCEL_MEMORY_NANOS,
+                            TimeUnit.NANOSECONDS);
+        } catch (RuntimeException ignored) {
+            // Shutting down: no further registrations to protect.
+        }
+    }
+
+    private static void dispose(InFlight entry) {
+        try {
+            entry.commit().run();
+        } catch (RuntimeException ignored) {
+            // Best effort: one bad commit must not spare the other subscriptions.
+        }
+        try {
+            entry.subscription().cancel();
+        } catch (RuntimeException ignored) {
+            // Best effort: one bad subscription must not spare the rest.
+        }
+    }
+
+    private static void track(Set<String> turnIds, InFlight entry) {
+        if (turnIds == null || turnIds.isEmpty() || entry == null) return;
+        long now = System.nanoTime();
+        for (String turnId : turnIds) {
+            Turn turn = IN_FLIGHT.computeIfAbsent(turnId, key -> new Turn());
+            boolean disposeNow;
+            synchronized (turn) {
+                disposeNow = turn.cancelled && now - turn.cancelledAtNanos < CANCEL_MEMORY_NANOS;
+                if (!disposeNow) turn.subscriptions.add(entry);
+            }
+            if (disposeNow) dispose(entry);
+        }
+    }
+
+    private static void untrack(Set<String> turnIds, InFlight entry) {
+        if (turnIds == null || turnIds.isEmpty() || entry == null) return;
+        for (String turnId : turnIds) {
+            Turn turn = IN_FLIGHT.get(turnId);
+            if (turn == null) continue;
+            synchronized (turn) {
+                turn.subscriptions.remove(entry);
+                if (turn.subscriptions.isEmpty()
+                        && turn.cancelled
+                        && System.nanoTime() - turn.cancelledAtNanos >= CANCEL_MEMORY_NANOS)
+                    IN_FLIGHT.remove(turnId, turn);
+            }
+        }
+    }
 
     public interface ManagedModel extends Model {}
 
@@ -67,18 +175,36 @@ public final class RecordedModels {
         public Flux<ChatResponse> stream(
                 List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
             return Flux.defer(
-                    () -> {
-                        var invocation = context.get(ModelInvocation.class);
-                        return invocation == null
-                                ? invoke(UUID.randomUUID().toString(), messages, tools, options)
-                                : invocation.stream(
-                                        delegate.getModelName(),
-                                        purpose,
-                                        messages,
-                                        tools,
-                                        options,
-                                        id -> invoke(id, messages, tools, options));
-                    });
+                            () -> {
+                                var invocation = context.get(ModelInvocation.class);
+                                return invocation == null
+                                        ? invoke(
+                                                UUID.randomUUID().toString(),
+                                                messages,
+                                                tools,
+                                                options)
+                                        : invocation.stream(
+                                                delegate.getModelName(),
+                                                purpose,
+                                                messages,
+                                                tools,
+                                                options,
+                                                id -> invoke(id, messages, tools, options));
+                            })
+                    .transform(source -> trackStream(source, context.getTurnId()));
+        }
+
+        private static Flux<ChatResponse> trackStream(Flux<ChatResponse> source, String turnId) {
+            if (turnId == null) return source;
+            Set<String> ids = Set.of(turnId);
+            var ref = new AtomicReference<InFlight>();
+            return source.doOnSubscribe(
+                            subscription -> {
+                                var entry = new InFlight(subscription, () -> {});
+                                ref.set(entry);
+                                track(ids, entry);
+                            })
+                    .doFinally(signal -> untrack(ids, ref.getAndSet(null)));
         }
 
         private Flux<ChatResponse> invoke(
@@ -140,6 +266,24 @@ public final class RecordedModels {
                         }
                         var last = new AtomicReference<ChatResponse>();
                         var usage = new AtomicReference<ChatUsage>();
+                        // StringBuffer: onNext (model thread) appends while cancelTurn (gateway
+                        // thread) snapshots; a plain StringBuilder can yield a torn snapshot.
+                        var partialText = new StringBuffer();
+                        final boolean[] partialCommitted = {false};
+                        final Object partialLock = new Object();
+                        Runnable partialCommit =
+                                () -> {
+                                    synchronized (partialLock) {
+                                        if (partialCommitted[0]) return;
+                                        boolean ok =
+                                                commitPartial(
+                                                        recorder,
+                                                        callId,
+                                                        partialText.toString(),
+                                                        context);
+                                        partialCommitted[0] = ok;
+                                    }
+                                };
                         boolean observesAttempts = !handoff && delegate.observesProviderAttempts();
                         var requests =
                                 new RecordedModelRequests(
@@ -181,6 +325,11 @@ public final class RecordedModels {
                                                                             + " observing its"
                                                                             + " provider attempt");
                                                             last.set(chunk);
+                                                            for (ContentBlock block :
+                                                                    chunk.getContent())
+                                                                if (block instanceof TextBlock text)
+                                                                    partialText.append(
+                                                                            text.getText());
                                                             if (chunk.getUsage() != null)
                                                                 usage.set(chunk.getUsage());
                                                             Map<String, Object> payload =
@@ -241,7 +390,8 @@ public final class RecordedModels {
                                                         requests.count(),
                                                         error),
                                 id ->
-                                        requests.cancel()
+                                        Mono.fromRunnable(partialCommit)
+                                                .then(requests.cancel())
                                                 .then(
                                                         Mono.defer(
                                                                 () ->
@@ -314,6 +464,43 @@ public final class RecordedModels {
             return Mono.<Void>fromRunnable(
                             () -> configured.beforeCall(callId, delegate.getModelName(), context))
                     .subscribeOn(ModelSchedulers.requests());
+        }
+    }
+
+    /** Persist a stopped model call's accumulated text as one assistant fact. */
+    private static boolean commitPartial(
+            InvocationRecorder recorder, String id, String text, RuntimeContext context) {
+        if (text == null || text.isBlank()) return true;
+        try {
+            Msg partial =
+                    Msg.builder()
+                            .id("partial:" + id)
+                            .role(MsgRole.ASSISTANT)
+                            .content(TextBlock.builder().text(text).build())
+                            .build();
+            recorder.append(
+                    "message/assistant",
+                    Map.of("message", partial, "modelCallId", id, "partial", true));
+            // The checkpoint state is the recovery source for AgentState. Add the partial there
+            // too, otherwise a crash right after cancellation loses it from the native context.
+            AgentState state = context.getAgentState();
+            if (state != null) {
+                if (state.getContext().stream().noneMatch(m -> partial.getId().equals(m.getId()))) {
+                    state.contextMutable().add(partial);
+                }
+                Map<String, Object> checkpoint = new java.util.LinkedHashMap<>();
+                checkpoint.put("stateJson", state.toJson());
+                checkpoint.put("projectorVersion", 1);
+                checkpoint.put("reason", "partial-on-cancel");
+                recorder.append("state/checkpoint", checkpoint);
+            }
+            // message/assistant is not a flush boundary; without this the partial never reaches
+            // the projection export.
+            recorder.flushNow();
+            return true;
+        } catch (RuntimeException failed) {
+            // Leave the latch clear so the other cancellation path can retry.
+            return false;
         }
     }
 }

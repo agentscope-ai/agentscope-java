@@ -47,6 +47,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -213,7 +214,10 @@ class QueuedModelRecoveryTest {
                 Thread.sleep(25);
             }
             assertEquals(TurnStatus.WAITING, turn.status().status());
-            assertEquals(evidenceWait, turn.status().waiting());
+            var waiting = turn.status().waiting();
+            assertEquals(WaitCondition.NATIVE_TOOL_RECONCILIATION, waiting.key());
+            assertEquals(List.of("effect-1"), waiting.targets());
+            assertTrue(waiting.deadline() > 0);
             assertEquals(ToolExecutionStatus.UNKNOWN, turn.getToolCall("effect-1").status());
             assertNull(turn.status().recovery());
             assertTrue(fixture.ledger().ready("reasoning", 1).isEmpty());
@@ -247,6 +251,66 @@ class QueuedModelRecoveryTest {
             next.tick(THREAD);
             assertEquals(TurnStatus.SUCCEEDED, turn.status().status());
             assertEquals(List.of("effect-1"), Files.readAllLines(directory.resolve("receipts")));
+        }
+    }
+
+    @Test
+    @Timeout(120)
+    void unconfirmedNativeToolEscalatesToUnknownAfterBoundedWaits() throws Exception {
+        Path db = directory.resolve("effect-unknown.db");
+        ModelExecutionStore.Lease original;
+        try (var first = effectRuntime(db, false)) {
+            first.runtime().createSession(KEY, "agent").submit("request", "record receipt");
+            first.runtime().tick(THREAD);
+            original = claim(first);
+            var call = ToolUseBlock.builder().id("effect-1").name("effect").input(Map.of()).build();
+            complete(first, original, ChatResponse.builder().content(List.of(call)).build());
+        }
+        runCrashingChild(db, "effect", 23);
+        assertEquals(List.of("effect-1"), Files.readAllLines(directory.resolve("receipts")));
+        try (var fixture = effectRuntime(db, false);
+                var operator = new TransactionalSessionBackend(JdbcRecordStore.sqlite(db))) {
+            var next = fixture.runtime();
+            var turn = next.getSession(KEY).getTurn(original.request().key().turnId());
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            var waiting = turn.status().waiting();
+            while ((waiting == null
+                            || !WaitCondition.NATIVE_TOOL_RECONCILIATION.equals(waiting.key()))
+                    && System.nanoTime() < until) {
+                next.tick(THREAD);
+                Thread.sleep(25);
+                waiting = turn.status().waiting();
+            }
+            assertEquals(TurnStatus.WAITING, turn.status().status());
+            assertTrue(waiting.deadline() > 0);
+            for (int i = 0; i < 30; i++) {
+                var decoy =
+                        ToolResultBlock.text("decoy")
+                                .withIdAndName("effect-other", "effect")
+                                .withState(ToolResultState.SUCCESS);
+                new NativeToolReconciliation(
+                                "verify-" + i, "audit:receipt/effect-1", List.of(decoy))
+                        .submit(operator, THREAD, turn.turnId());
+                next.tick(THREAD);
+                assertNull(next.lastFailure(THREAD));
+                if (turn.status().status().terminal()) break;
+            }
+            // The bound is observed on the next wakeup after the final park.
+            next.tick(THREAD);
+            assertEquals(TurnStatus.SUCCEEDED, turn.status().status());
+            assertEquals(ToolExecutionStatus.UNKNOWN, turn.getToolCall("effect-1").status());
+            assertTrue(fixture.ledger().ready("reasoning", 1).isEmpty());
+            var texts = new ArrayList<String>();
+            var unknownCount = 0;
+            for (var event : operator.events(KEY, null, 1000).events()) {
+                if (!"tool.call.updated".equals(event.type())) continue;
+                if (!"UNKNOWN".equals(event.data().path("status").asText())) continue;
+                if (!"effect-1".equals(event.data().path("callId").asText())) continue;
+                unknownCount++;
+                texts.addAll(event.data().findValuesAsText("text"));
+            }
+            assertTrue(unknownCount >= 1);
+            assertTrue(texts.stream().anyMatch(text -> text.contains("Outcome unknown")));
         }
     }
 }

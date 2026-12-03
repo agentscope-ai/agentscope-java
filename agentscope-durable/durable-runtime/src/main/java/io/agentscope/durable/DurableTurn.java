@@ -192,6 +192,11 @@ public final class DurableTurn {
     }
 
     public CommandReceipt cancel(String requestId) {
+        // Stop the local attempt before the control command marks the Turn as cancelling. The
+        // adapter's abort hook must commit its partial output while the Run is still RUNNING;
+        // once cancellation is observed the Run is ended and journal writes are rejected.
+        // A remote deployment has no Active and this is a no-op.
+        thread.runtime().cancelLocal(thread.key(), id);
         return control(requestId, ControlKind.CANCEL, null, null, 0);
     }
 

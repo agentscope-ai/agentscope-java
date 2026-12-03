@@ -43,6 +43,29 @@ public interface ThreadJournal {
 
     record Writer(String owner, long epoch) {}
 
+    /**
+     * A backend-specific state replay boundary. Consumers that need historical facts, including
+     * pending interactions and per-sink exports, must not infer they are represented in state.
+     */
+    default long replayStart() {
+        return 0;
+    }
+
+    /** Hosted thread identity, or {@code null} when the backend cannot expose one. */
+    default String threadId() {
+        return null;
+    }
+
+    /** Sequence of the most recent committed state baseline, or {@code 0} when unknown. */
+    default long lastCheckpointSeq() {
+        return 0;
+    }
+
+    /** Sequence of the most recent {@code run/start}, or {@code 0} when unknown. */
+    default long lastRunStartSeq() {
+        return 0;
+    }
+
     /** A runtime observation that does not occupy a recoverable log position. */
     record Observation(
             String eventId,
