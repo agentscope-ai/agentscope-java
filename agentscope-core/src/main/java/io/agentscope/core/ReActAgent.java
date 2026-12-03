@@ -2067,9 +2067,13 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                             .flatMap(
                                     result -> {
                                         Msg out =
-                                                wrapNativeStructuredResult(
-                                                        result,
-                                                        scope.nativeResponseFormat.getJsonSchema());
+                                                result.getGenerateReason()
+                                                                == GenerateReason.TOOL_SUSPENDED
+                                                        ? result
+                                                        : wrapNativeStructuredResult(
+                                                                result,
+                                                                scope.nativeResponseFormat
+                                                                        .getJsonSchema());
                                         return saveStateToSession(scope).thenReturn(out);
                                     })
                             .switchIfEmpty(

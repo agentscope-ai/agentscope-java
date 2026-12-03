@@ -77,6 +77,7 @@ public final class TransactionalExecutionStore implements ExecutionStore {
         public long nextAttemptAt;
         public long createdAt;
         public long publicationPendingAt;
+        public long publicationRetryAt;
         public int consecutiveFailures;
         public boolean outputEnabled;
         public boolean attempted;
@@ -125,7 +126,9 @@ public final class TransactionalExecutionStore implements ExecutionStore {
         boolean recovery = state.attempted || state.cancelled;
         long readyAt = settled ? -1 : Math.max(state.expiresAt, state.nextAttemptAt);
         return new WorkTimes(
-                state.publishedSequence < state.sequence ? 0 : -1,
+                state.publishedSequence < state.sequence
+                        ? Math.max(state.publicationPendingAt, state.publicationRetryAt)
+                        : -1,
                 recovery ? -1 : readyAt,
                 recovery ? readyAt : -1,
                 readyAt);
@@ -320,8 +323,10 @@ public final class TransactionalExecutionStore implements ExecutionStore {
                         if (!DurableJson.hash(event).equals(DurableJson.hash(original)))
                             throw failure(
                                     DurableException.Code.CONFLICT, "Published event changed");
-                        if (event.sequence() == state.publishedSequence + 1)
+                        if (event.sequence() == state.publishedSequence + 1) {
                             state.publishedSequence++;
+                            state.publicationRetryAt = 0;
+                        }
                     }
                     return null;
                 });
@@ -445,6 +450,17 @@ public final class TransactionalExecutionStore implements ExecutionStore {
                 settled ? 0 : Math.max(0, now - state.createdAt),
                 unpublished ? Math.max(0, now - state.publicationPendingAt) : 0,
                 phase == QueuePhase.READY ? Math.max(0, now - eligibleAt) : 0);
+    }
+
+    /** Keep unconfirmed events for replay while allowing other executions to publish first. */
+    public void deferPublication(String key, Duration delay) {
+        transact(
+                key,
+                (state, now) -> {
+                    if (state.publishedSequence < state.sequence)
+                        state.publicationRetryAt = Math.addExact(now, delay.toMillis());
+                    return null;
+                });
     }
 
     public List<String> pendingPublications(int limit) {

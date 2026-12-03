@@ -70,6 +70,22 @@ class LocalFilesystemStreamingTest {
     }
 
     @Test
+    void streamingTransfers_respectExcludedSubtree() throws IOException {
+        Path excluded = Files.createDirectory(workspace.resolve("excluded"));
+        Files.writeString(excluded.resolve("file.txt"), "original");
+        LocalFilesystem filesystem = new LocalFilesystem(workspace).excludeSubtree(excluded);
+        String key = "excluded/file.txt";
+        ByteArrayInputStream input = new ByteArrayInputStream(new byte[] {1});
+        ByteArrayOutputStream sink = new ByteArrayOutputStream();
+
+        assertFalse(filesystem.uploadFile(RuntimeContext.empty(), key, input, 1).isSuccess());
+        assertFalse(filesystem.downloadFile(RuntimeContext.empty(), key, sink).isSuccess());
+        assertEquals(1, input.available());
+        assertEquals(0, sink.size());
+        assertEquals("original", Files.readString(excluded.resolve("file.txt")));
+    }
+
+    @Test
     void uploadFile_rejectsShortAndLongContentWithoutClosingInput() {
         LocalFilesystem filesystem = new LocalFilesystem(workspace);
         TrackingInput shortInput = new TrackingInput(new byte[] {1});

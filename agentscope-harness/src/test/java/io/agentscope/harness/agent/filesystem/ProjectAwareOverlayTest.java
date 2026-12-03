@@ -487,6 +487,76 @@ class ProjectAwareOverlayTest {
             assertEquals("hello", r.fileData().content());
         }
 
+        /**
+         * The project layer this overlay writes to is namespace-scoped, so reads have to consult
+         * it before the shared project: otherwise the write succeeds at {@code <project>/u1/...}
+         * while every read looks at {@code <project>/...} and reports the file missing.
+         */
+        @Test
+        void projectWrite_isReadableBackAtTheKeyItUsed() throws IOException {
+            assertTrue(nsOverlay.write(nsRc, "src/App.java", "class App {}").isSuccess());
+
+            assertTrue(
+                    nsOverlay.exists(nsRc, "src/App.java"),
+                    "the project write layer is missing from the read view");
+            ReadResult read = nsOverlay.read(nsRc, "src/App.java", 0, 10);
+            assertTrue(read.isSuccess(), () -> "read failed: " + read.error());
+            assertEquals("class App {}", read.fileData().content());
+            assertTrue(
+                    nsOverlay.ls(nsRc, "src").entries().stream()
+                            .anyMatch(e -> e.path().equals("src/App.java")),
+                    "ls() lost the project write: " + nsOverlay.ls(nsRc, "src").entries());
+            assertFalse(
+                    nsOverlay.grep(nsRc, "class App", "src", null).matches().isEmpty(),
+                    "grep() lost the project write");
+            assertFalse(
+                    nsOverlay.glob(nsRc, "**/*.java", "src").matches().isEmpty(),
+                    "glob() lost the project write");
+
+            // The shared project stays readable where the caller has no copy of its own.
+            Files.writeString(
+                    project.resolve("README.md"), "shared readme", StandardCharsets.UTF_8);
+            ReadResult shared = nsOverlay.read(nsRc, "README.md", 0, 10);
+            assertTrue(shared.isSuccess(), () -> "shared read failed: " + shared.error());
+        }
+
+        @Test
+        void streamingDownload_readsNamespacedUploadBeforeSharedProject() throws IOException {
+            String key = "report.txt";
+            Files.writeString(project.resolve(key), "shared");
+            byte[] data = "user copy".getBytes(StandardCharsets.UTF_8);
+            FileUploadResponse upload =
+                    nsOverlay.uploadFile(nsRc, key, new ByteArrayInputStream(data), data.length);
+            assertTrue(upload.isSuccess(), upload::error);
+
+            ByteArrayOutputStream sink = new ByteArrayOutputStream();
+            FileDownloadResponse download = nsOverlay.downloadFile(nsRc, key, sink);
+            assertTrue(download.isSuccess(), download::error);
+            assertEquals("user copy", sink.toString(StandardCharsets.UTF_8));
+            assertEquals("shared", Files.readString(project.resolve(key)));
+        }
+
+        @Test
+        void streamingUpload_rejectsShadowedProjectFileBeforeReadingInput() throws IOException {
+            Path workspaceFile = workspace.resolve("u1/report.txt");
+            Path projectFile = project.resolve("u1/report.txt");
+            Files.createDirectories(workspaceFile.getParent());
+            Files.createDirectories(projectFile.getParent());
+            Files.writeString(workspaceFile, "workspace");
+            Files.writeString(projectFile, "project");
+            ByteArrayInputStream input = new ByteArrayInputStream(new byte[] {42});
+            String requestedPath = workspaceFile.toString();
+
+            FileUploadResponse response = nsOverlay.uploadFile(nsRc, requestedPath, input, 1);
+
+            assertFalse(response.isSuccess());
+            assertEquals(requestedPath, response.path());
+            assertTrue(response.error().contains("workspace copy"), response::error);
+            assertEquals(42, input.read());
+            assertEquals("workspace", Files.readString(workspaceFile));
+            assertEquals("project", Files.readString(projectFile));
+        }
+
         @Test
         void edit_absolutePath_copiesProjectOriginalToWorkspace() throws IOException {
             Files.createDirectories(project.resolve("src"));

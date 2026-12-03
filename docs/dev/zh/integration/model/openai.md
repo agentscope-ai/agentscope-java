@@ -46,6 +46,19 @@ AgentScope Core 自带 Reactor Netty 作为默认 HTTP 传输。OpenAI 通过它
 
 可从 `OpenAIChatModel.httpTransportDefaults()` 开始定制 `.httpTransportConfig(...)`。PING 间隔设为零可关闭 PING。通过 `.proxy(...)` 配置 HTTP 代理时，代理需支持 CONNECT 隧道。显式传入的 `.httpTransport(...)` 优先，应用级工厂覆盖在 builder 使用默认传输时生效。
 
+## 拒绝响应
+
+当 Chat Completions 响应包含 `message.refusal` 或流式 `delta.refusal` 时，拒绝文本会保留为助手文本，流式片段按顺序拼接。如果普通 `content` 和 `refusal` 同时出现，两者都会保留，同一响应或分片内先放 `content`。
+
+包含非空拒绝文本的响应会在 `ChatResponse` 元数据中设置 `openai.refusal=true`。该标记也会传递到 `call()` 或 `streamEvents()` 返回的最终 `Msg`：
+
+```java
+boolean refused = Boolean.TRUE.equals(reply.getMetadata().get("openai.refusal"));
+String text = reply.getTextContent();
+```
+
+模型返回的结束原因保持原样。这项处理不改变结构化输出校验及重试策略。
+
 ## Spring Boot
 
 Spring Boot 应用可以使用 OpenAI starter：

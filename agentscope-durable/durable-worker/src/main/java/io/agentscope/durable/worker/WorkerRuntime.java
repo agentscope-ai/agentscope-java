@@ -374,7 +374,7 @@ public final class WorkerRuntime implements AutoCloseable {
                 throw new DurableException(
                         DurableException.Code.INCOMPATIBLE, "Worker provider unavailable");
             if (!work.attempted() && !work.cancellationRequested())
-                provider.validateStart(work.request());
+                provider.prepareStart(work.request());
             var before = store.begin(work, provider.capabilities().output());
             ExecutionResult result;
             providerCall.enter(before.cancellationRequested());
