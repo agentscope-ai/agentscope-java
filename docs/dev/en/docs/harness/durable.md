@@ -1385,7 +1385,6 @@ Integrated scenarios are quickstart, http-server and tool-in-sandbox; brain-hand
 
 ```sh
 bash agentscope-examples/durable/integrated/quickstart/run.sh
-bash agentscope-examples/durable/integrated/super-agent/run.sh
 bash agentscope-examples/durable/integrated/http-server/run.sh
 bash agentscope-examples/durable/integrated/tool-in-sandbox/run.sh
 bash agentscope-examples/durable/brain-hands/echo-tool/run.sh --compile-only
@@ -1478,7 +1477,11 @@ uses local notifications and repairs the same outbox after a restart.
 
 ### Detached jobs
 
-For a runnable example, see `agentscope-examples/durable/integrated/super-agent`. Two JVMs handle Issue #317 in succession. Four workers reproduce a CSV export bug, check the finance header, repair the query and review the exact revision.
+The Super Agent example uses two JVMs to handle customer service ticket CS-0317 in succession. Four workers reproduce a CSV export bug, check the finance header, repair the query and review the exact revision. Run it from the repository root.
+
+```sh
+bash agentscope-examples/super-agent/run.sh
+```
 
 Declare the workers on a static root definition and register the root once. The factories below return a fresh Harness builder for each execution. Configure the model, tools and workspace on that builder.
 
@@ -1493,8 +1496,9 @@ var router = HarnessAgent.definition("orders-router", "v1", routerFactory)
 var runtime = DurableRuntime.builder().backend(backend)
         .harness(AgentScopeAdapter.forHarness(router)).build();
 runtime.start();
-var issue = runtime.createSession(new SessionKey("orders", "issue-317"), "orders-router");
-issue.submit("issue-317-opened", "Fix the missing order in the CSV export.");
+var ticketNo = "CS-0317";
+var ticket = runtime.createSession(new SessionKey("customer-service", ticketNo), "orders-router");
+ticket.submit("support:ticket-created:" + ticketNo, "Fix the missing order in the CSV export.");
 ```
 
 Each worker inherits the root definition version. The runtime installs the six Job tools and their executor, then pins the selected worker and state format when admitting a Job. A replacement host needs the same definition version to resume it. Keep the old root version available for outstanding Jobs when deploying a new version.

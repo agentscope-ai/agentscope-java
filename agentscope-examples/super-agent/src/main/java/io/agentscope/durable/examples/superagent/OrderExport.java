@@ -26,7 +26,7 @@ import java.sql.DriverManager;
 import java.util.HexFormat;
 import java.util.StringJoiner;
 
-/** The issue's repository and regression fixture. Each worker gets just its own operation. */
+/** Local order export query and regression data used by the ticket's workers. */
 final class OrderExport {
     private final Path candidate;
 
@@ -48,7 +48,8 @@ final class OrderExport {
         if (evidence.required("rows").asInt() != 1000
                 || !financeHeader().equals(evidence.required("header").asText())
                 || !SuperAgentExample.FINANCE.equals(evidence.required("constraint").asText())) {
-            throw new IllegalStateException("Missing reproduction or finance evidence for #317");
+            throw new IllegalStateException(
+                    "Missing reproduction or finance evidence for " + SuperAgentExample.TICKET_NO);
         }
         String sql = resource("export.sql").replace(" LIMIT 1000;", ";");
         Files.createDirectories(candidate.getParent());
@@ -114,7 +115,9 @@ final class OrderExport {
     }
 
     private static String resource(String name) throws IOException {
-        try (var input = OrderExport.class.getResourceAsStream("/issue-317/" + name)) {
+        try (var input =
+                OrderExport.class.getResourceAsStream(
+                        "/" + SuperAgentExample.TICKET_NO + "/" + name)) {
             if (input == null) throw new IOException("Missing example fixture " + name);
             return new String(input.readAllBytes(), StandardCharsets.UTF_8);
         }

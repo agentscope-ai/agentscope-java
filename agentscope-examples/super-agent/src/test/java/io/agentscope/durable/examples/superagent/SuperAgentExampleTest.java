@@ -23,6 +23,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableRuntime;
 import io.agentscope.durable.DurableTypes.JobView;
+import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.TurnStatus;
 import io.agentscope.extensions.durable.jdbc.LocalBackend;
 import java.nio.file.Files;
@@ -38,18 +39,20 @@ class SuperAgentExampleTest {
     @TempDir Path directory;
 
     @Test
-    void newRuntimeFinishesTheSameJobsAndWakesTheIssue() throws Exception {
-        assertTrue(
-                SuperAgentExample.run(directory, "dispatch")
-                        .contains("Finance's column constraint is recorded"));
+    void newRuntimeFinishesTheSameJobsAndReportsBackToTheTicket() throws Exception {
+        var dispatch = SuperAgentExample.run(directory, "dispatch");
+        assertTrue(dispatch.startsWith("Customer service ticket CS-0317: 2 jobs recorded."));
+        assertTrue(dispatch.contains("Finance's column constraint is recorded"));
         var queued = jobs();
         assertEquals(2, queued.size());
         assertTrue(queued.stream().allMatch(job -> job.status() == TurnStatus.QUEUED));
         assertEquals(2, queued.stream().map(job -> job.child().thread()).distinct().count());
-        assertFalse(Files.exists(directory.resolve("issue-317/candidate.sql")));
+        assertFalse(Files.exists(directory.resolve("CS-0317/candidate.sql")));
 
         var reply = SuperAgentExample.run(directory, "resume");
+        assertTrue(reply.startsWith("Customer service ticket CS-0317: candidate verified. "));
         assertTrue(reply.contains("1001/1001 orders, header order_id,total_cents"));
+        assertTrue(Files.isRegularFile(directory.resolve("CS-0317/candidate.sql")));
         assertTrue(reply.endsWith("Awaiting maintainer approval."));
         var finished = jobs();
         assertEquals(4, finished.size());
@@ -88,7 +91,8 @@ class SuperAgentExampleTest {
     private List<JobView> jobs() {
         try (var backend = LocalBackend.open(directory.resolve("backend"));
                 var reader = DurableRuntime.builder().backend(backend).build()) {
-            var owner = reader.getSession(SuperAgentExample.ISSUE).mainThread();
+            var owner =
+                    reader.getSession(new SessionKey("customer-service", "CS-0317")).mainThread();
             return owner.listJobs(null, null, 10).items().stream()
                     .map(job -> owner.getJob(job.jobId(), null))
                     .toList();
