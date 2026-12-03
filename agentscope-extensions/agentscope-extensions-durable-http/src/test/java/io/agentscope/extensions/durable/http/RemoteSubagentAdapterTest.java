@@ -66,9 +66,10 @@ import io.agentscope.durable.HarnessContext;
 import io.agentscope.durable.TransactionalSessionBackend;
 import io.agentscope.durable.agentscope.AgentScopeAdapter;
 import io.agentscope.durable.agentscope.DurableSubagentTools;
-import io.agentscope.durable.codec.agentscope.AgentScopeCheckpointCodec;
+import io.agentscope.durable.store.RecordStore;
 import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
 import io.agentscope.harness.agent.HarnessAgent;
+import io.agentscope.harness.agent.subagent.SubagentDeclaration;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -85,20 +86,19 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 class RemoteSubagentAdapterTest {
     private static final String REMOTE_NAMESPACE = "delegation";
     private static final ThreadBinding REMOTE = new ThreadBinding("research", "v1", "test");
-    private static final ThreadBinding SECURE =
-            new ThreadBinding("restricted", "v1", AgentScopeCheckpointCodec.STATE_VERSION);
-    private static final ThreadBinding PROXY =
-            new ThreadBinding("remote-research", "v1", RemoteSubagentAdapter.STATE_VERSION);
     private static final SessionKey PARENT = new SessionKey("tenant", "parent");
     private static final ThreadKey MAIN = new ThreadKey(PARENT, "main");
     private static final Duration POLL = Duration.ofMillis(20);
@@ -110,6 +110,7 @@ class RemoteSubagentAdapterTest {
     private DurableRuntime remoteHost;
     private HttpServer server;
     private DurableHttp http;
+    private final AtomicReference<String> publishedVersion = new AtomicReference<>("v1");
     private final AtomicBoolean dropSubmitResponse = new AtomicBoolean();
     private final AtomicBoolean blockCancel = new AtomicBoolean();
     private final AtomicInteger submitCalls = new AtomicInteger();
@@ -121,11 +122,28 @@ class RemoteSubagentAdapterTest {
     void startRemote() throws Exception {
         remoteStore = JdbcRecordStore.sqlite(directory.resolve("remote.db"));
         remoteBackend = new TransactionalSessionBackend(remoteStore);
+        var restricted = restrictedHarness();
         remoteHost =
                 DurableRuntime.builder()
                         .backend(remoteBackend)
                         .harness("research", "v1", new Research())
-                        .harness("restricted", "v1", restrictedHarness())
+                        .harness("research", "v2", new Research())
+                        .harness("restricted", "v1", restricted)
+                        .definitionResolver(
+                                (session, name) ->
+                                        switch (name) {
+                                            case "research" ->
+                                                    new ThreadBinding(
+                                                            name, publishedVersion.get(), "test");
+                                            case "restricted" ->
+                                                    new ThreadBinding(
+                                                            name,
+                                                            "v1",
+                                                            restricted
+                                                                    .capabilities()
+                                                                    .stateVersion());
+                                            default -> null;
+                                        })
                         .releaseDelay(Duration.ZERO)
                         .build();
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -172,6 +190,8 @@ class RemoteSubagentAdapterTest {
             local.runtime().tick(child.threadKey());
             assertEquals(TurnStatus.WAITING, child.status().status());
             assertEquals(1, submitCalls.get());
+            assertEquals(REMOTE, remoteThread().view().definition().binding());
+            publishedVersion.set("v2");
             remoteTurnId = remoteTurns().get(0).turnId();
             var next = parent.submit("another", "answer a separate question");
             tickUntil(local.runtime(), MAIN, () -> next.status().status().terminal());
@@ -197,6 +217,15 @@ class RemoteSubagentAdapterTest {
             assertEquals("initial", text(child.result().output()));
             assertEquals(1, model.wakeups.get());
             assertEquals(2, submitCalls.get());
+            assertEquals(REMOTE, remoteThread().view().definition().binding());
+            assertEquals(
+                    "v2",
+                    remoteHost
+                            .createSession(new SessionKey("new-deployment", "fresh"), "research")
+                            .mainThread()
+                            .view()
+                            .definition()
+                            .definitionVersion());
             assertEquals(
                     List.of(remoteTurnId),
                     remoteTurns().stream().map(DurableTurn::turnId).toList());
@@ -285,19 +314,14 @@ class RemoteSubagentAdapterTest {
             try (var store = JdbcRecordStore.sqlite(directory.resolve("parent.db"));
                     var client = DurableRuntime.builder().transport(transport).build()) {
                 var backend = new TransactionalSessionBackend(store);
-                var jobs =
-                        new DurableSubagentTools(
-                                backend,
-                                "jobs",
-                                true,
-                                List.of(
-                                        new DurableSubagentTools.Child(
-                                                "research", "Research remotely", PROXY)));
                 var model = new ParentModel("initial");
                 model.first.set(false);
                 var parent =
-                        AgentScopeAdapter.forHarness(
-                                binding ->
+                        remoteParent(
+                                deployment(client, POLL, null),
+                                "research",
+                                false,
+                                () ->
                                         HarnessAgent.builder()
                                                 .name("parent")
                                                 .model(model)
@@ -306,23 +330,11 @@ class RemoteSubagentAdapterTest {
                                                         PermissionContextState.builder()
                                                                 .mode(PermissionMode.BYPASS)
                                                                 .build())
-                                                .workspace(directory.resolve("workspace")),
-                                jobs.bindings());
+                                                .workspace(directory.resolve("workspace")));
                 try (var runtime =
                         DurableRuntime.builder()
                                 .backend(backend)
-                                .harness("parent", "v1", parent)
-                                .harness(
-                                        "remote-research",
-                                        "v1",
-                                        new RemoteSubagentAdapter(
-                                                client,
-                                                "research-deployment",
-                                                REMOTE_NAMESPACE,
-                                                "research",
-                                                REMOTE,
-                                                POLL))
-                                .executor("jobs", jobs.executor())
+                                .harness(AgentScopeAdapter.forHarness(parent))
                                 .leaseDuration(Duration.ofSeconds(1))
                                 .pollInterval(POLL)
                                 .build()) {
@@ -521,9 +533,13 @@ class RemoteSubagentAdapterTest {
         return URI.create("http://127.0.0.1:" + server.getAddress().getPort() + path);
     }
 
-    @Test
-    void signedWebhookWakesTheDurableWaitBeforeItsPollingDeadline() throws Exception {
-        try (var local = openParent(new ParentModel("initial"), Duration.ofSeconds(30))) {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void signedWebhookWakesTheDurableWaitBeforeItsPollingDeadline(boolean explicitRegistration)
+            throws Exception {
+        try (var local =
+                openParent(
+                        new ParentModel("initial"), Duration.ofSeconds(30), explicitRegistration)) {
             var parent = startJob(local);
             var child = child(local, parent);
             local.runtime().tick(child.threadKey());
@@ -591,7 +607,7 @@ class RemoteSubagentAdapterTest {
 
     @Test
     void optedInParentSnapshotAndDenyRulesReachTheRemoteHarness() throws Exception {
-        try (var local = openParent(new ParentModel("restricted task"), null)) {
+        try (var local = openParent(new ParentModel("restricted task"))) {
             var parent = startJob(local);
             var child = child(local, parent);
             local.runtime().tick(child.threadKey());
@@ -762,13 +778,14 @@ class RemoteSubagentAdapterTest {
     }
 
     private Local openParent(ParentModel model) {
-        return openParent(model, null);
+        return openParent(model, null, false);
     }
 
-    private Local openParent(ParentModel model, Duration webhookPoll) {
+    private Local openParent(
+            ParentModel model, Duration webhookPoll, boolean explicitRegistration) {
         boolean restricted = "restricted task".equals(model.task);
         var client =
-                webhookPoll != null
+                explicitRegistration
                         ? null
                         : DurableRuntime.builder()
                                 .transport(
@@ -798,8 +815,20 @@ class RemoteSubagentAdapterTest {
         var store = JdbcRecordStore.sqlite(directory.resolve("parent.db"));
         var backend = new TransactionalSessionBackend(store);
         var builder = DurableRuntime.builder().backend(backend);
-        ThreadBinding proxy;
-        if (webhookPoll != null) {
+        var permission = PermissionContextState.builder().mode(PermissionMode.BYPASS);
+        if (restricted)
+            permission.addDenyRule(
+                    "inspect_secret",
+                    new PermissionRule("inspect_secret", null, PermissionBehavior.DENY, "test"));
+        Supplier<HarnessAgent.Builder> factory =
+                () ->
+                        HarnessAgent.builder()
+                                .name("parent")
+                                .model(model)
+                                .permissionContext(permission.build())
+                                .stateStore(new InMemoryAgentStateStore())
+                                .workspace(directory.resolve("workspace"));
+        if (explicitRegistration) {
             var config =
                     new RemoteSubagentAdapter.Config(
                             "research-deployment",
@@ -814,55 +843,67 @@ class RemoteSubagentAdapterTest {
             config =
                     DurableJson.convert(
                             DurableJson.value(config), RemoteSubagentAdapter.Config.class);
-            proxy =
+            var proxy =
                     config.register(
                             builder,
                             HttpClient.newHttpClient(),
                             request -> request.header("Authorization", "allowed"),
                             store);
-        } else {
-            proxy = PROXY;
+            var jobs =
+                    new DurableSubagentTools(
+                            backend,
+                            "jobs",
+                            true,
+                            List.of(
+                                    new DurableSubagentTools.Child(
+                                            "research",
+                                            "Research remotely",
+                                            proxy,
+                                            true,
+                                            restricted)));
             builder.harness(
-                    "remote-research",
-                    "v1",
-                    new RemoteSubagentAdapter(
-                            client,
-                            "research-deployment",
-                            REMOTE_NAMESPACE,
-                            restricted ? "restricted" : "research",
-                            restricted ? SECURE : REMOTE,
-                            POLL));
+                            "parent",
+                            "v1",
+                            AgentScopeAdapter.forHarness(ignored -> factory.get(), jobs.bindings()))
+                    .executor("jobs", jobs.executor());
+        } else {
+            builder.harness(
+                    AgentScopeAdapter.forHarness(
+                            remoteParent(
+                                    deployment(
+                                            client,
+                                            webhookPoll == null ? POLL : webhookPoll,
+                                            webhookPoll == null ? null : store),
+                                    restricted ? "restricted" : "research",
+                                    restricted,
+                                    factory)));
         }
-        var jobs =
-                new DurableSubagentTools(
-                        backend,
-                        "jobs",
-                        true,
-                        List.of(
-                                new DurableSubagentTools.Child(
-                                        "research", "Research remotely", proxy, true, restricted)));
-        var permission = PermissionContextState.builder().mode(PermissionMode.BYPASS);
-        if (restricted)
-            permission.addDenyRule(
-                    "inspect_secret",
-                    new PermissionRule("inspect_secret", null, PermissionBehavior.DENY, "test"));
-        var adapter =
-                AgentScopeAdapter.forHarness(
-                        binding ->
-                                HarnessAgent.builder()
-                                        .name("parent")
-                                        .model(model)
-                                        .permissionContext(permission.build())
-                                        .stateStore(new InMemoryAgentStateStore())
-                                        .workspace(directory.resolve("workspace")),
-                        jobs.bindings());
-        var runtime =
-                builder.harness("parent", "v1", adapter)
-                        .executor("jobs", jobs.executor())
-                        .releaseDelay(Duration.ZERO)
-                        .pollInterval(POLL)
-                        .build();
+        var runtime = builder.releaseDelay(Duration.ZERO).pollInterval(POLL).build();
         return new Local(store, client, backend, runtime);
+    }
+
+    private static AgentScopeAdapter.Deployment deployment(
+            DurableRuntime client, Duration poll, RecordStore webhookRoutes) {
+        return new AgentScopeAdapter.Deployment(
+                definition ->
+                        new RemoteSubagentAdapter(
+                                client,
+                                "research-deployment",
+                                REMOTE_NAMESPACE,
+                                definition,
+                                poll,
+                                webhookRoutes));
+    }
+
+    private static HarnessAgent.Definition remoteParent(
+            AgentScopeAdapter.Deployment deployment,
+            String name,
+            boolean includeContext,
+            Supplier<HarnessAgent.Builder> factory) {
+        var researcher =
+                SubagentDeclaration.async("research", "Research remotely", deployment.agent(name))
+                        .includeParentContext(includeContext);
+        return HarnessAgent.definition("parent", "v1", factory).subagents(List.of(researcher));
     }
 
     private record Local(

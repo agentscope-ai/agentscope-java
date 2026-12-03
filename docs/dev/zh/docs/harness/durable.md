@@ -1178,6 +1178,7 @@ integrated 包含 quickstart、http-server 和 tool-in-sandbox；brain-hands 包
 
 ```sh
 bash agentscope-examples/durable/integrated/quickstart/run.sh
+bash agentscope-examples/durable/integrated/super-agent/run.sh
 bash agentscope-examples/durable/integrated/http-server/run.sh
 bash agentscope-examples/durable/integrated/tool-in-sandbox/run.sh
 bash agentscope-examples/durable/brain-hands/echo-tool/run.sh --compile-only
@@ -1259,20 +1260,28 @@ RocketMQ 向父 Thread 的 LiteTopic 发通知，漏投后从持久待投递索�
 
 ### 独立运行的 Job
 
-使用 `DurableSubagentTools` 为父 Harness 声明允许派发的子 Harness 及其固定版本。将它的
-bindings 传给父 Adapter，在同一路由注册 executor。注册子 Harness 时配置它自己的工具、权限和工作区。
+仓库中的 `agentscope-examples/durable/integrated/super-agent` 是可运行示例。它用两个 JVM 接力处理 Issue #317，四个 Worker 分别复现 CSV 漏行、确认旧表头、修复查询、评审指定版本。
+
+在 Router 的静态定义上列出允许委派的 Worker，然后向 Durable 注册一次根定义。下面的工厂在每次执行时返回新的 Harness builder，模型、工具和工作区都在工厂中配置。
 
 ```java
-var jobs = new DurableSubagentTools(backend, "jobs", true, List.of(
-        new DurableSubagentTools.Child("researcher", "查找支持证据",
-                new ThreadBinding("research", "v1", AgentScopeCheckpointCodec.STATE_VERSION))));
-var parent = AgentScopeAdapter.forHarness(parentFactory, jobs.bindings());
+Supplier<HarnessAgent.Builder> fixFactory = () -> HarnessAgent.builder()
+        .name("csv-fix").model(codingModel);
+var fix = SubagentDeclaration.async("csv-fix", "Repair CSV exports and report the PR", fixFactory);
+Supplier<HarnessAgent.Builder> routerFactory = () -> HarnessAgent.builder()
+        .name("orders-router").model(routerModel);
+var router = HarnessAgent.definition("orders-router", "v1", routerFactory)
+        .subagents(List.of(fix));
 var runtime = DurableRuntime.builder().backend(backend)
-        .harness("parent", "v1", parent)
-        .harness("research", "v1", researchAdapter)
-        .executor("jobs", jobs.executor())
-        .build();
+        .harness(AgentScopeAdapter.forHarness(router)).build();
+runtime.start();
+var issue = runtime.createSession(new SessionKey("orders", "issue-317"), "orders-router");
+issue.submit("issue-317-opened", "Fix the missing order in the CSV export.");
 ```
+
+Worker 沿用根定义的版本。运行时安装六个 Job 工具和对应执行器，受理 Job 时固定 Worker 定义和状态格式。部署新版本时，为尚未完成的 Job 保留旧版根定义，兼容副本即可接手。
+
+Worker 默认收到委派任务和适用的权限限制。声明上设置 `.includeParentContext(true)` 会附带有长度限制的父会话摘录。声明式 Worker 默认请求唤醒空闲父 Thread，`.wakeOnCompletion(false)` 可改变单个 Worker 的默认值。工具调用显式传入的 `wake_on_completion` 优先。宿主可用 `DurableRuntime.builder().allowCompletionWakeups(false)` 关闭新受理 Job 的自动唤醒。Job 在受理时保存最终策略，完成通知仍会进入父 Thread 收件箱。
 
 宿主也可以直接注册 `DelegatedJobExecutor`，自行提供 Schema 和子任务输入。启动目标使用
 `DelegationExecutor.childThread(request)` 作为固定 Thread。
@@ -1293,9 +1302,7 @@ var runtime = DurableRuntime.builder().backend(backend)
 结果交付在发起 Thread 的事务中更新等待结果和调度记录。等待工具的进度包含 Job ID 和毫秒时间戳格式的期限。
 受理后的 Job 独立运行，取消调用方 Turn 或等待只结束调用方的工作。使用 `cancel_job` 或直接取消目标子 Turn 来停止子任务。
 
-在 `start_job` 的工具 Schema 中声明可选布尔字段 `wake_on_completion`，调用方即可选择是否
-唤醒父 Agent。省略该字段时沿用启动目标解析器的设置，解析器未指定时默认为 `false`。
-将 `DelegatedJobExecutor` 的第三个构造参数设为 `true` 后，宿主才允许自动受理父 Turn。
+高级接入若自行安装 `DelegatedJobExecutor`，可在其构造器里指定宿主唤醒策略，在委派目标上设置默认值。
 
 父 Thread 的自动通知包含 Job ID、子 Thread 和 Turn、终态和限长预览。通过 `get_job` 读取完整
 输出。若 `await_job` 已应用同一终态结果，该提交同时确认通知。等待超时后仍可收到通知。
@@ -1322,31 +1329,26 @@ Durable Backend 上运行的 Agent 创建的 Job。
 
 子 Agent 运行在独立的 Durable 部署时，在远端挂载 `DurableRuntimeHandler`，启动远端执行
 Runtime，为每个调用方部署分配独立的委派 Session namespace，并通过 authorizer 授权。需要 SSE
-的客户端可以访问 `SessionEventHandler`。父端使用 `agentscope-extensions-durable-http`，将
-`RemoteSubagentAdapter` 注册为子 Harness。
+的客户端可以访问 `SessionEventHandler`。由远端注册并运行 `code-review`。父端宿主用
+`agentscope-extensions-durable-http` 配好工程团队的连接后，Router 即可按名称引用远端 Worker，和本地的 `fix` 一起声明。
 
 ```java
 var remote = DurableRuntime.builder()
         .transport(new DurableHttp(remoteApiUri, httpClient, Duration.ofSeconds(5),
                 request -> request.header("Authorization", serviceAuthorization)))
         .build();
-var remoteResearch = new RemoteSubagentAdapter(remote, "research-service", "delegation",
-        "research", new ThreadBinding("research", "v1", AgentScopeCheckpointCodec.STATE_VERSION),
-        Duration.ofSeconds(1));
-var jobs = new DurableSubagentTools(backend, "jobs", true, List.of(
-        new DurableSubagentTools.Child("researcher", "查找支持证据",
-                new ThreadBinding("remote-research", "v1", RemoteSubagentAdapter.STATE_VERSION))));
-var parent = AgentScopeAdapter.forHarness(parentFactory, jobs.bindings());
+var engineering = new AgentScopeAdapter.Deployment(name ->
+        new RemoteSubagentAdapter(remote, "engineering", "orders-delegation", name, Duration.ofSeconds(1)));
+var review = SubagentDeclaration.async("review", "Review a specific commit",
+        engineering.agent("code-review"));
+var router = HarnessAgent.definition("orders-router", "v1", routerFactory)
+        .subagents(List.of(fix, review));
 var runtime = DurableRuntime.builder().backend(backend)
-        .harness("parent", "v1", parent)
-        .harness("remote-research", "v1", remoteResearch)
-        .executor("jobs", jobs.executor())
-        .build();
+        .harness(AgentScopeAdapter.forHarness(router)).build();
 runtime.start();
 ```
 
-使用远端实际注册的定义名称和冻结绑定。各父端执行节点使用相同的端点 ID 与绑定，父端 Runtime
-停止后再关闭远端 API Runtime。`start_job` 确认本地受理。子任务为该 Job 建立独立的远端
+远端创建 Job Session 时解析已发布的定义，父端代理将实际受理的 Thread 绑定写入检查点。接管节点使用相同的端点 ID 和 namespace，父端停止后再关闭远端客户端。`start_job` 确认本地受理。子任务为该 Job 建立独立的远端
 Session，续办沿用其主 Thread。HTTP 响应丢失时以原请求身份重试。子任务按持久游标分页读取
 已提交事件，游标过期时加载快照。Durable 调度后续读取，因此父端节点更换后仍可完成对账，并向
 空闲父 Thread 交付结果。
@@ -1356,12 +1358,12 @@ Session，续办沿用其主 Thread。HTTP 响应丢失时以原请求身份重�
 查询远端身份。取消会等待确认远端终态。远端若先于取消完成，`x.remote-subagent.outcome`
 会保留远端实际终态，本地取消状态依旧可查。
 
-宿主可从配置加载 `RemoteSubagentAdapter.Config`，再调用 `config.register(builder, httpClient,
+已有显式注册的宿主也可从配置加载 `RemoteSubagentAdapter.Config`，再调用 `config.register(builder, httpClient,
 authenticate, recordStore)`。返回的 `ThreadBinding` 用于 `DurableSubagentTools.Child`。
 服务端凭据由宿主通过 `authenticate` 提供。远端 Job 的 `remote.confirmed` 标记最近状态是否
 完成对账。
 
-配置共享 `RecordStore` 后，可在父端挂载 `RemoteSubagentWebhookHandler`。用相同的端点 ID
+要启用 Webhook，将共享的 `RecordStore` 作为上例 `RemoteSubagentAdapter` 构造器的最后一个参数，再在父端挂载 `RemoteSubagentWebhookHandler`。用相同的端点 ID
 和记录存储配置 Adapter 与接收端。远端用 `CommittedEventOutbox` 和 `DurableWebhookPublisher`
 投递签名事件，父端验签并按事件 ID 幂等触发对账。结果、审批与状态仍从远端公共 API
 确认，漏投时由持久轮询补偿。

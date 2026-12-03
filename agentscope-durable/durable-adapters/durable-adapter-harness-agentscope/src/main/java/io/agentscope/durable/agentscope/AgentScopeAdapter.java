@@ -48,10 +48,14 @@ import io.agentscope.core.util.MessageUtils;
 import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableMessages.ToolResponse;
+import io.agentscope.durable.DurableRuntime.HarnessBundle;
+import io.agentscope.durable.DurableRuntime.HarnessModule;
+import io.agentscope.durable.DurableRuntime.Registration;
 import io.agentscope.durable.DurableTypes.Commit;
 import io.agentscope.durable.DurableTypes.EventInput;
 import io.agentscope.durable.DurableTypes.JournalAppend;
 import io.agentscope.durable.DurableTypes.Signal;
+import io.agentscope.durable.DurableTypes.ThreadBinding;
 import io.agentscope.durable.DurableTypes.ThreadSpec;
 import io.agentscope.durable.DurableTypes.TurnStatus;
 import io.agentscope.durable.DurableTypes.WaitCondition;
@@ -64,6 +68,7 @@ import io.agentscope.durable.codec.agentscope.AgentScopeCheckpointCodec;
 import io.agentscope.durable.codec.agentscope.DurableEventSchemas;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.middleware.MemoryFlushMiddleware;
+import io.agentscope.harness.agent.subagent.AsyncSubagent;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -205,6 +210,65 @@ public final class AgentScopeAdapter implements HarnessAdapter {
             Function<Binding, ReActAgent.Builder> factory, Collection<ToolBinding> tools) {
         var frozen = ToolBinding.catalog(tools);
         return createReAct(factory, ToolBinding.routes(frozen.values()), frozen);
+    }
+
+    /** A host-provided deployment connection. Resolving a target constructs only a local adapter. */
+    public record Deployment(Function<String, HarnessAdapter> agents) {
+        public Deployment {
+            Objects.requireNonNull(agents, "agents");
+        }
+
+        public AsyncSubagent.Target agent(String definition) {
+            return new Deployed(this, DurableJson.text(definition, "remote definition"));
+        }
+    }
+
+    private record Deployed(Deployment deployment, String definition)
+            implements AsyncSubagent.Target {}
+
+    /** Assemble the root and its allowed workers without invoking any Harness builder factory. */
+    public static HarnessModule forHarness(HarnessAgent.Definition root) {
+        return (backend, allowWakeups) -> {
+            var children = new ArrayList<Registration>();
+            var allowed = new ArrayList<DurableSubagentTools.Child>();
+            for (var child : root.subagents()) {
+                HarnessAdapter adapter;
+                if (child.target() instanceof AsyncSubagent.Local local) {
+                    adapter = forHarness(ignored -> local.factory().get(), List.of());
+                } else if (child.target() instanceof Deployed deployed) {
+                    adapter = deployed.deployment().agents().apply(deployed.definition());
+                } else {
+                    throw new IllegalArgumentException("Unsupported async target: " + child.name());
+                }
+                // Root-scoped keys allow different routers to use the same model-facing role name.
+                String key = "async-child-" + DurableJson.hash(List.of(root.name(), child.name()));
+                children.add(new Registration(key, root.version(), adapter));
+                allowed.add(
+                        new DurableSubagentTools.Child(
+                                child.name(),
+                                child.description(),
+                                new ThreadBinding(
+                                        key, root.version(), adapter.capabilities().stateVersion()),
+                                true,
+                                child.includeParentContext(),
+                                child.wakeOnCompletion()));
+            }
+            Function<Binding, HarnessAgent.Builder> factory = ignored -> root.factory().get();
+            if (allowed.isEmpty()) {
+                return new HarnessBundle(
+                        new Registration(
+                                root.name(), root.version(), forHarness(factory, List.of())),
+                        children,
+                        Map.of());
+            }
+            String route = "async-jobs-" + DurableJson.hash(List.of(root.name(), root.version()));
+            var jobs = new DurableSubagentTools(backend, route, allowWakeups, allowed);
+            return new HarnessBundle(
+                    new Registration(
+                            root.name(), root.version(), forHarness(factory, jobs.bindings())),
+                    children,
+                    Map.of(route, jobs.executor()));
+        };
     }
 
     public static AgentScopeAdapter forHarness(

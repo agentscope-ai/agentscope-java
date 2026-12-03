@@ -1385,6 +1385,7 @@ Integrated scenarios are quickstart, http-server and tool-in-sandbox; brain-hand
 
 ```sh
 bash agentscope-examples/durable/integrated/quickstart/run.sh
+bash agentscope-examples/durable/integrated/super-agent/run.sh
 bash agentscope-examples/durable/integrated/http-server/run.sh
 bash agentscope-examples/durable/integrated/tool-in-sandbox/run.sh
 bash agentscope-examples/durable/brain-hands/echo-tool/run.sh --compile-only
@@ -1477,21 +1478,28 @@ uses local notifications and repairs the same outbox after a restart.
 
 ### Detached jobs
 
-Use `DurableSubagentTools` to give a parent Harness an allowlist of registered, version-pinned
-child Harnesses. Pass its bindings to the parent adapter and register its executor on the same
-route. Configure the child Harness's own tools, permissions and workspace when registering it.
+For a runnable example, see `agentscope-examples/durable/integrated/super-agent`. Two JVMs handle Issue #317 in succession. Four workers reproduce a CSV export bug, check the finance header, repair the query and review the exact revision.
+
+Declare the workers on a static root definition and register the root once. The factories below return a fresh Harness builder for each execution. Configure the model, tools and workspace on that builder.
 
 ```java
-var jobs = new DurableSubagentTools(backend, "jobs", true, List.of(
-        new DurableSubagentTools.Child("researcher", "Find supporting evidence",
-                new ThreadBinding("research", "v1", AgentScopeCheckpointCodec.STATE_VERSION))));
-var parent = AgentScopeAdapter.forHarness(parentFactory, jobs.bindings());
+Supplier<HarnessAgent.Builder> fixFactory = () -> HarnessAgent.builder()
+        .name("csv-fix").model(codingModel);
+var fix = SubagentDeclaration.async("csv-fix", "Repair CSV exports and report the PR", fixFactory);
+Supplier<HarnessAgent.Builder> routerFactory = () -> HarnessAgent.builder()
+        .name("orders-router").model(routerModel);
+var router = HarnessAgent.definition("orders-router", "v1", routerFactory)
+        .subagents(List.of(fix));
 var runtime = DurableRuntime.builder().backend(backend)
-        .harness("parent", "v1", parent)
-        .harness("research", "v1", researchAdapter)
-        .executor("jobs", jobs.executor())
-        .build();
+        .harness(AgentScopeAdapter.forHarness(router)).build();
+runtime.start();
+var issue = runtime.createSession(new SessionKey("orders", "issue-317"), "orders-router");
+issue.submit("issue-317-opened", "Fix the missing order in the CSV export.");
 ```
+
+Each worker inherits the root definition version. The runtime installs the six Job tools and their executor, then pins the selected worker and state format when admitting a Job. A replacement host needs the same definition version to resume it. Keep the old root version available for outstanding Jobs when deploying a new version.
+
+A worker receives its task and the applicable permission restrictions. Set `.includeParentContext(true)` on its declaration to include a bounded excerpt of the parent conversation. Declarative workers default to requesting an idle-parent wakeup. Use `.wakeOnCompletion(false)` to change the default for one worker. An explicit `wake_on_completion` on the tool call overrides that default. The host can disable automatic parent Turns for new Jobs with `DurableRuntime.builder().allowCompletionWakeups(false)`. Each Job saves its effective policy at admission. Completion notices still reach the parent inbox.
 
 Hosts that supply their own schemas and child input can register `DelegatedJobExecutor` directly.
 The start target uses `DelegationExecutor.childThread(request)` as its Thread key.
@@ -1515,10 +1523,7 @@ The waiting tool's progress includes the Job ID and deadline in epoch millisecon
 After admission, cancelling the caller or its wait leaves the Job running. Use `cancel_job` or
 cancel the desired child Turn directly to stop its work.
 
-Declare optional boolean `wake_on_completion` in the `start_job` tool schema to let the caller
-choose whether to wake the parent. Omission uses the target resolver's value, which defaults to
-`false` when the resolver does not specify it. Pass `true` as the third constructor argument to
-`DelegatedJobExecutor` to let the host admit automatic parent Turns.
+When installing `DelegatedJobExecutor` directly, pass the host wakeup policy in its constructor and set the default on the delegation target.
 
 The parent Thread receives an automated notice with the Job ID, child Thread and Turn, terminal
 status, and a bounded preview. Read the full output with `get_job`. If an `await_job` call applies
@@ -1552,32 +1557,27 @@ For a child hosted by a separate Durable deployment, mount `DurableRuntimeHandle
 remote server and start its execution Runtime. Assign each calling deployment its own delegated
 Session namespace and configure access in the authorizer. Mount `SessionEventHandler` if clients
 also need SSE.
-On the parent side, use `agentscope-extensions-durable-http` and register a
-`RemoteSubagentAdapter` as the child Harness.
+Register and run `code-review` on the remote deployment. On the parent side, the host configures
+the engineering team's connection using `agentscope-extensions-durable-http`. The router can then
+reference the remote worker by name alongside the local `fix` worker.
 
 ```java
 var remote = DurableRuntime.builder()
         .transport(new DurableHttp(remoteApiUri, httpClient, Duration.ofSeconds(5),
                 request -> request.header("Authorization", serviceAuthorization)))
         .build();
-var remoteResearch = new RemoteSubagentAdapter(remote, "research-service", "delegation",
-        "research", new ThreadBinding("research", "v1", AgentScopeCheckpointCodec.STATE_VERSION),
-        Duration.ofSeconds(1));
-var jobs = new DurableSubagentTools(backend, "jobs", true, List.of(
-        new DurableSubagentTools.Child("researcher", "Find supporting evidence",
-                new ThreadBinding("remote-research", "v1", RemoteSubagentAdapter.STATE_VERSION))));
-var parent = AgentScopeAdapter.forHarness(parentFactory, jobs.bindings());
+var engineering = new AgentScopeAdapter.Deployment(name ->
+        new RemoteSubagentAdapter(remote, "engineering", "orders-delegation", name, Duration.ofSeconds(1)));
+var review = SubagentDeclaration.async("review", "Review a specific commit",
+        engineering.agent("code-review"));
+var router = HarnessAgent.definition("orders-router", "v1", routerFactory)
+        .subagents(List.of(fix, review));
 var runtime = DurableRuntime.builder().backend(backend)
-        .harness("parent", "v1", parent)
-        .harness("remote-research", "v1", remoteResearch)
-        .executor("jobs", jobs.executor())
-        .build();
+        .harness(AgentScopeAdapter.forHarness(router)).build();
 runtime.start();
 ```
 
-Use the actual remote definition name and its frozen binding. Keep the endpoint ID and binding
-stable across parent workers, and close the remote API Runtime after the parent Runtime stops.
-`start_job` acknowledges local admission. The child creates a dedicated remote Session for the
+The remote server resolves the published definition when it creates the Job Session. The proxy records the admitted Thread binding in its checkpoint. Use the same endpoint ID and namespace on replacement hosts and close the remote client after the parent stops. `start_job` acknowledges local admission. The child creates a dedicated remote Session for the
 Job, and each follow-up reuses its primary Thread. Lost HTTP replies are retried with the original
 request identity. The child pages committed events from its saved cursor and loads a snapshot
 on expiry. Durable schedules each read, so a replacement parent worker can finish reconciliation
@@ -1590,13 +1590,13 @@ for remote acceptance or rejection of a relayed instruction or response, and
 terminal state. If remote completion beats cancellation, `x.remote-subagent.outcome` retains the
 remote status separately from the local cancellation.
 
-The host can load `RemoteSubagentAdapter.Config` and call
+Hosts using explicit registration can load `RemoteSubagentAdapter.Config` and call
 `config.register(builder, httpClient, authenticate, recordStore)`. Use the returned
 `ThreadBinding` in `DurableSubagentTools.Child`. The host supplies service credentials through
 `authenticate`. The Job view's `remote.confirmed` indicates whether the latest remote status
 has been confirmed.
 
-With a shared `RecordStore`, mount `RemoteSubagentWebhookHandler` on the parent and configure
+To enable webhooks, pass the shared `RecordStore` as the last argument to the `RemoteSubagentAdapter` constructor above. Mount `RemoteSubagentWebhookHandler` on the parent and configure
 the adapter and receiver with the same endpoint ID and store. The remote deployment uses
 `CommittedEventOutbox` and `DurableWebhookPublisher` to deliver signed event references.
 The receiver verifies the signature and idempotently signals reconciliation. The remote public

@@ -91,6 +91,70 @@ public final class DurableRuntime implements AutoCloseable {
             DurableJson.text(definitionVersion, "definitionVersion");
             Objects.requireNonNull(adapter);
         }
+
+        private String versionKey() {
+            return DurableJson.hash(List.of(harness, definitionVersion));
+        }
+
+        private ThreadBinding binding() {
+            return new ThreadBinding(
+                    harness, definitionVersion, adapter.capabilities().stateVersion());
+        }
+    }
+
+    /** Static Agent definitions are assembled against the configured backend at build time. */
+    @FunctionalInterface
+    public interface HarnessModule {
+        HarnessBundle bind(SessionBackend backend, boolean allowCompletionWakeups);
+    }
+
+    /** One public root, its executable child definitions, and their executor routes. */
+    public record HarnessBundle(
+            Registration root, List<Registration> children, Map<String, Executor> executors) {
+        public HarnessBundle {
+            Objects.requireNonNull(root);
+            children = List.copyOf(children);
+            executors = Map.copyOf(executors);
+        }
+    }
+
+    /** Collect one runtime's registrations in builder order, including backend-bound modules. */
+    private static final class Registry {
+        final Map<String, ThreadBinding> definitions = new LinkedHashMap<>();
+        final Map<String, Registration> harnesses = new LinkedHashMap<>();
+        final Map<String, Registration> versions = new LinkedHashMap<>();
+        final Map<String, Executor> executors = new LinkedHashMap<>();
+
+        private final Set<String> moduleVersions = new HashSet<>();
+        private final Set<String> moduleRoutes = new HashSet<>();
+
+        void register(Registration registration, boolean fromModule) {
+            String key = registration.versionKey();
+            if (moduleVersions.contains(key) || (fromModule && versions.containsKey(key)))
+                throw new IllegalArgumentException(
+                        "Duplicate Harness definition: "
+                                + registration.harness()
+                                + " "
+                                + registration.definitionVersion());
+            if (fromModule) moduleVersions.add(key);
+            harnesses.put(registration.harness(), registration);
+            versions.put(key, registration);
+        }
+
+        void executor(String route, Executor executor, boolean fromModule) {
+            if (moduleRoutes.contains(route) || (fromModule && executors.containsKey(route)))
+                throw new IllegalArgumentException("Duplicate executor route: " + route);
+            if (fromModule) moduleRoutes.add(route);
+            executors.put(route, executor);
+        }
+
+        void install(HarnessBundle bundle) {
+            for (var child : bundle.children()) register(child, true);
+            var root = bundle.root();
+            register(root, true);
+            definitions.put(root.harness(), root.binding());
+            bundle.executors().forEach((route, executor) -> executor(route, executor, true));
+        }
     }
 
     private final SessionBackend backend;
@@ -242,10 +306,8 @@ public final class DurableRuntime implements AutoCloseable {
             throw new IllegalArgumentException(
                     "Configure exactly one Backend or public operation transport");
         if (b.transport != null
-                && (!b.harnesses.isEmpty()
+                && (!b.registrations.isEmpty()
                         || !b.resolvers.isEmpty()
-                        || !b.executors.isEmpty()
-                        || !b.definitions.isEmpty()
                         || b.definitionResolver != null
                         || !b.restorers.isEmpty()))
             throw new IllegalArgumentException(
@@ -253,11 +315,13 @@ public final class DurableRuntime implements AutoCloseable {
         backend = b.backend;
         transport = b.transport;
         operations = backend == null ? null : new DurableOperations(this, backend);
-        definitions = Map.copyOf(b.definitions);
+        var registry = new Registry();
+        b.registrations.forEach(add -> add.accept(registry));
+        definitions = Map.copyOf(registry.definitions);
         definitionResolver = b.definitionResolver;
         restorers = Map.copyOf(b.restorers);
-        harnesses = Map.copyOf(b.harnesses);
-        versions = Map.copyOf(b.versions);
+        harnesses = Map.copyOf(registry.harnesses);
+        versions = Map.copyOf(registry.versions);
         resolvers = Map.copyOf(b.resolvers);
         capacity = new Semaphore(b.parallelism == 0 ? Integer.MAX_VALUE : b.parallelism);
         discoveryInterval = Objects.requireNonNullElse(b.pollInterval, DEFAULT_POLL);
@@ -287,7 +351,7 @@ public final class DurableRuntime implements AutoCloseable {
                 || b.observerParallelism < 1)
             throw new IllegalArgumentException(
                     "Positive poll interval, lease >= 100ms and valid parallelism required");
-        var boundExecutors = new LinkedHashMap<>(b.executors);
+        var boundExecutors = registry.executors;
         var managedExecutors = new ArrayList<ManagedExecutor>();
         try {
             for (var entry : boundExecutors.entrySet())
@@ -1354,7 +1418,8 @@ public final class DurableRuntime implements AutoCloseable {
     public static final class Builder {
         private SessionBackend backend;
         private Function<DurableProtocol.Request, JsonNode> transport;
-        private final Map<String, ThreadBinding> definitions = new LinkedHashMap<>();
+        private final List<Consumer<Registry>> registrations = new ArrayList<>();
+        private boolean allowCompletionWakeups = true;
         private BiFunction<SessionKey, String, ThreadBinding> definitionResolver;
         private final Map<String, BiFunction<SessionBackend, CheckpointRestore, CommitReceipt>>
                 restorers = new LinkedHashMap<>();
@@ -1367,7 +1432,8 @@ public final class DurableRuntime implements AutoCloseable {
 
         /** Register frozen definition metadata without loading a local Agent or model. */
         public Builder definition(String name, String version, String stateVersion) {
-            definitions.put(name, new ThreadBinding(name, version, stateVersion));
+            var binding = new ThreadBinding(name, version, stateVersion);
+            registrations.add(registry -> registry.definitions.put(name, binding));
             return this;
         }
 
@@ -1383,11 +1449,8 @@ public final class DurableRuntime implements AutoCloseable {
             return this;
         }
 
-        private final Map<String, Registration> harnesses = new LinkedHashMap<>();
-        private final Map<String, Registration> versions = new LinkedHashMap<>();
         private final Map<String, Function<ThreadSpec, HarnessAdapter>> resolvers =
                 new LinkedHashMap<>();
-        private final Map<String, Executor> executors = new LinkedHashMap<>();
         private Duration pollInterval;
         private Duration releaseDelay;
         private Duration observationInterval;
@@ -1408,12 +1471,28 @@ public final class DurableRuntime implements AutoCloseable {
             return this;
         }
 
+        /** Install a complete definition. No Agent instance is created at registration time. */
+        public Builder harness(HarnessModule module) {
+            Objects.requireNonNull(module);
+            registrations.add(
+                    registry -> registry.install(module.bind(backend, allowCompletionWakeups)));
+            return this;
+        }
+
+        /** Upper bound on automatic parent Turns for declarative async subagents on this host. */
+        public Builder allowCompletionWakeups(boolean enabled) {
+            allowCompletionWakeups = enabled;
+            return this;
+        }
+
         public Builder harness(String name, String version, HarnessAdapter adapter) {
-            DurableJson.text(name, "harness");
             var registration = new Registration(name, version, adapter);
-            versions.put(DurableJson.hash(List.of(name, version)), registration);
-            harnesses.put(name, registration);
-            definition(name, version, adapter.capabilities().stateVersion());
+            var binding = registration.binding();
+            registrations.add(
+                    registry -> {
+                        registry.register(registration, false);
+                        registry.definitions.put(name, binding);
+                    });
             return this;
         }
 
@@ -1424,7 +1503,9 @@ public final class DurableRuntime implements AutoCloseable {
         }
 
         public Builder executor(String name, Executor executor) {
-            executors.put(DurableJson.text(name, "executor"), Objects.requireNonNull(executor));
+            DurableJson.text(name, "executor");
+            Objects.requireNonNull(executor);
+            registrations.add(registry -> registry.executor(name, executor, false));
             return this;
         }
 

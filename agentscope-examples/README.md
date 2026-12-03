@@ -25,6 +25,12 @@ execution. The quickstart uses an offline model and needs no API key:
 bash agentscope-examples/durable/integrated/quickstart/run.sh
 ```
 
+The [Super Agent example](durable/integrated/super-agent/README.en.md) ([中文](durable/integrated/super-agent/README.md)) follows order export issue #317 across a restart. A router delegates to four workers and reports the reviewed patch on the original issue.
+
+```bash
+bash agentscope-examples/durable/integrated/super-agent/run.sh
+```
+
 ## 🚀 Quick Start
 
 ### Prerequisites
