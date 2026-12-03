@@ -34,6 +34,7 @@ import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -81,6 +82,12 @@ public final class SandboxBindings implements AutoCloseable {
         void accept(Sandbox sandbox) throws Exception;
     }
 
+    /** Idempotently creates or reopens the same initialized resource, with its creation identity marker. */
+    @FunctionalInterface
+    public interface RecoverableCreation {
+        Sandbox ensure(String creationId) throws Exception;
+    }
+
     /**
      * All clients are borrowed. Creation returns a pre-start Sandbox; attach must never reconstruct it.
      * Identity names the physical original instance. Destroy must confirm absence and be idempotent.
@@ -90,7 +97,17 @@ public final class SandboxBindings implements AutoCloseable {
             Supplier<Sandbox> creation,
             Function<Sandbox, String> identity,
             Action keepAlive,
-            Action destroy) {
+            Action destroy,
+            RecoverableCreation recoverableCreation) {
+        public Target(
+                SandboxClient<?> client,
+                Supplier<Sandbox> creation,
+                Function<Sandbox, String> identity,
+                Action keepAlive,
+                Action destroy) {
+            this(client, creation, identity, keepAlive, destroy, null);
+        }
+
         public Target {
             Objects.requireNonNull(client);
             Objects.requireNonNull(creation);
@@ -112,12 +129,17 @@ public final class SandboxBindings implements AutoCloseable {
                     Sandbox::shutdown);
         }
 
+        public Target withRecoverableCreation(RecoverableCreation action) {
+            return new Target(
+                    client, creation, identity, keepAlive, destroy, Objects.requireNonNull(action));
+        }
+
         public Target withKeepAlive(Action action) {
-            return new Target(client, creation, identity, action, destroy);
+            return new Target(client, creation, identity, action, destroy, recoverableCreation);
         }
 
         public Target withDestroy(Action action) {
-            return new Target(client, creation, identity, keepAlive, action);
+            return new Target(client, creation, identity, keepAlive, action, recoverableCreation);
         }
     }
 
@@ -134,6 +156,7 @@ public final class SandboxBindings implements AutoCloseable {
         public Binding binding;
         public String digest;
         public String creationId;
+        public boolean recoverableCreation;
         public String resourceId;
         public String sealed;
         public boolean ready;
@@ -245,9 +268,14 @@ public final class SandboxBindings implements AutoCloseable {
             }
 
             public void prepareStart(ExecutionRequest request) {
-                verify(request);
-                // Once ready, a later preparation request cannot close the admission gate.
-                entry(resource, true);
+                var invocation = mapped(request);
+                entry(resource, true).executor().prepareStart(invocation);
+            }
+
+            public Optional<ExecutionResult> recoverPrepared(
+                    ExecutionRequest request, String handle) {
+                var invocation = mapped(request);
+                return entry(resource, false).executor().recoverPrepared(invocation, handle);
             }
 
             public ExecutionResult startExecution(ExecutionRequest request) {
@@ -258,6 +286,13 @@ public final class SandboxBindings implements AutoCloseable {
             public ExecutionResult query(ExecutionRequest request, String handle) {
                 var invocation = mapped(request);
                 return entry(resource, false).executor().query(invocation, handle);
+            }
+
+            @Override
+            public Optional<Observation> observe(
+                    ExecutionRequest request, String handle, long offset) {
+                var invocation = mapped(request);
+                return entry(resource, false).executor().observe(invocation, handle, offset);
             }
 
             public ExecutionResult cancel(ExecutionRequest request, String handle) {
@@ -350,7 +385,9 @@ public final class SandboxBindings implements AutoCloseable {
                     var state = read(tx, binding);
                     if (state != null && (state.ready || state.deletionRequested)) {
                         clearPreparation(tx, binding);
-                    } else if (state != null && state.sealed == null) {
+                    } else if (state != null
+                            && state.sealed == null
+                            && !state.recoverableCreation) {
                         // Creation has been attempted. Retain the tool gate until an operator
                         // verifies and reconciles the original resource.
                         schedulePreparation(tx, new Preparation(binding, null, Long.MAX_VALUE), -1);
@@ -363,7 +400,7 @@ public final class SandboxBindings implements AutoCloseable {
     }
 
     public Status status(Binding binding) {
-        var state = records.transaction(binding.key(), tx -> read(tx, binding));
+        var state = records.snapshot(binding.key(), tx -> read(tx, binding));
         return state == null
                 ? null
                 : new Status(
@@ -406,7 +443,7 @@ public final class SandboxBindings implements AutoCloseable {
     private Entry entry(Binding binding, boolean create, Preparation claim) {
         ensureOpen();
         String token = UUID.randomUUID().toString();
-        var state = records.transaction(binding.key(), tx -> opening(tx, binding, create, claim));
+        var state = records.snapshot(binding.key(), tx -> opening(tx, binding, create, claim));
         Entry cached;
         synchronized (this) {
             cached = cache.get(binding.key());
@@ -436,6 +473,8 @@ public final class SandboxBindings implements AutoCloseable {
                                 var saved = opening(tx, binding, create, claim);
                                 if (saved == null) {
                                     saved = initial(binding, token);
+                                    saved.recoverableCreation =
+                                            target.recoverableCreation() != null;
                                     tx.put("", DurableJson.value(saved));
                                     tx.schedule(
                                             ALIVE,
@@ -447,7 +486,18 @@ public final class SandboxBindings implements AutoCloseable {
                             });
         Sandbox sandbox;
         try {
-            if (token.equals(state.creationId)) {
+            if (create && state.sealed == null && target.recoverableCreation() != null) {
+                sandbox = target.recoverableCreation().ensure(state.creationId);
+                String id =
+                        DurableJson.text(
+                                target.identity().apply(sandbox), "Sandbox resource identity");
+                persistResource(
+                        binding,
+                        state.creationId,
+                        id,
+                        target.client().serializeState(sandbox.getState()),
+                        true);
+            } else if (token.equals(state.creationId)) {
                 sandbox = target.creation().get();
                 try {
                     sandbox.start();
@@ -465,7 +515,7 @@ public final class SandboxBindings implements AutoCloseable {
                             id,
                             target.client().serializeState(sandbox.getState()),
                             true);
-                } finally {
+                } catch (Exception error) {
                     // Preserve a known physical identity even if initialization/marker response was
                     // lost.
                     String id = target.identity().apply(sandbox);
@@ -476,6 +526,7 @@ public final class SandboxBindings implements AutoCloseable {
                                 id,
                                 target.client().serializeState(sandbox.getState()),
                                 false);
+                    throw error;
                 }
             } else {
                 if (state.sealed == null)
@@ -609,7 +660,7 @@ public final class SandboxBindings implements AutoCloseable {
         DurableJson.text(evidenceRef, "Sandbox reconciliation evidence");
         String digest =
                 DurableJson.hash(List.of(creationId, resourceId, serializedState, evidenceRef));
-        var state = records.transaction(binding.key(), tx -> read(tx, binding));
+        var state = records.snapshot(binding.key(), tx -> read(tx, binding));
         if (state == null || !creationId.equals(state.creationId) || state.deleted)
             throw failure(DurableException.Code.CONFLICT, "No matching uncertain Sandbox creation");
         if (state.reconciliationDigest != null) {
