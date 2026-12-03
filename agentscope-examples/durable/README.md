@@ -13,7 +13,7 @@ profile 也显式纳入本目录，使启动脚本及 `make -C agentscope-durabl
 agentscope-examples/durable/
 ├── integrated/                 # 不通过队列拆分 Brain 与 Hands
 │   ├── quickstart/             # 最小进程内集成
-│   ├── super-agent/            # 四个异步 Worker 协作修复订单导出
+│   ├── super-agent/            # 客服工单 CS-0317：订单导出异常
 │   ├── http-server/            # HTTP API 与 SSE 宿主
 │   └── tool-in-sandbox/        # 同 JVM Brain + Sandbox 工具，跨重启恢复
 └── brain-hands/                # Brain 与 Hands 独立进程
@@ -31,7 +31,7 @@ agentscope-examples/durable/
 | 场景 | 演示内容 | artifactId | 配置前缀 |
 | --- | --- | --- | --- |
 | [`quickstart`](integrated/quickstart/README.md) | 进程内 Brain；同一请求跨重启只调用模型一次 | `agentscope-durable-example-quickstart` | `durable.quickstart` |
-| [`super-agent`](integrated/super-agent/README.md) | 两个进程接力处理工单，复现、兼容性、修复与评审各有独立 Thread | `agentscope-durable-example-super-agent` | `durable.super-agent` |
+| [`super-agent`](integrated/super-agent/README.md) | 两个进程接力处理客服工单 CS-0317，复现、兼容性、修复与评审各有独立 Thread | `agentscope-durable-example-super-agent` | `durable.super-agent` |
 | [`http-server`](integrated/http-server/README.md) | Spring Boot HTTP API、取消、历史查询与 SSE | `agentscope-durable-example-http-server` | `durable.http-server` |
 | [`tool-in-sandbox`](integrated/tool-in-sandbox/README.md) | 同 JVM Brain → Sandbox 工具 → Brain，恢复原执行并安全清理 | `agentscope-durable-example-tool-in-sandbox` | `durable.tool-in-sandbox` |
 

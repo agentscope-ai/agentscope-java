@@ -26,7 +26,7 @@
     </parent>
     <artifactId>agentscope-durable-example-super-agent</artifactId>
     <name>AgentScope Durable - Super Agent Example</name>
-    <description>Durable Router and four async workers collaborating on an order export issue</description>
+    <description>Durable Router and four async workers investigating order exports for customer service ticket CS-0317</description>
     <dependencies>
         <dependency>
             <groupId>io.agentscope</groupId>

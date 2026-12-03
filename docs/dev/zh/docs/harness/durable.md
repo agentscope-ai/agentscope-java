@@ -1260,7 +1260,7 @@ RocketMQ 向父 Thread 的 LiteTopic 发通知，漏投后从持久待投递索�
 
 ### 独立运行的 Job
 
-仓库中的 `agentscope-examples/durable/integrated/super-agent` 是可运行示例。它用两个 JVM 接力处理 Issue #317，四个 Worker 分别复现 CSV 漏行、确认旧表头、修复查询、评审指定版本。
+仓库中的 `agentscope-examples/durable/integrated/super-agent` 是可运行示例。它用两个 JVM 接力处理 客服工单 CS-0317，四个 Worker 分别复现 CSV 漏行、确认旧表头、修复查询、评审指定版本。
 
 在 Router 的静态定义上列出允许委派的 Worker，然后向 Durable 注册一次根定义。下面的工厂在每次执行时返回新的 Harness builder，模型、工具和工作区都在工厂中配置。
 
@@ -1275,8 +1275,9 @@ var router = HarnessAgent.definition("orders-router", "v1", routerFactory)
 var runtime = DurableRuntime.builder().backend(backend)
         .harness(AgentScopeAdapter.forHarness(router)).build();
 runtime.start();
-var issue = runtime.createSession(new SessionKey("orders", "issue-317"), "orders-router");
-issue.submit("issue-317-opened", "Fix the missing order in the CSV export.");
+var ticketNo = "CS-0317";
+var ticket = runtime.createSession(new SessionKey("customer-service", ticketNo), "orders-router");
+ticket.submit("support:ticket-created:" + ticketNo, "Fix the missing order in the CSV export.");
 ```
 
 Worker 沿用根定义的版本。运行时安装六个 Job 工具和对应执行器，受理 Job 时固定 Worker 定义和状态格式。部署新版本时，为尚未完成的 Job 保留旧版根定义，兼容副本即可接手。

@@ -36,7 +36,7 @@ import java.util.Map;
 import reactor.core.publisher.Flux;
 
 /** Offline model for the example. Decisions are reconstructed from the Thread's actual messages. */
-record IssueModel(String role) implements Model {
+record TicketModel(String role) implements Model {
     @Override
     public String getModelName() {
         return "offline-" + role;

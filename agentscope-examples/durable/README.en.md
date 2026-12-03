@@ -15,7 +15,7 @@ dependencies. The libraries do not depend on the example modules.
 agentscope-examples/durable/
 ├── integrated/                 # No queue boundary between Brain and Hands
 │   ├── quickstart/             # Minimal in-process integration
-│   ├── super-agent/            # Four async workers handle an order export issue
+│   ├── super-agent/            # Customer service ticket CS-0317 for a missing order in an export
 │   ├── http-server/            # HTTP API and SSE host
 │   └── tool-in-sandbox/        # Colocated Brain + Sandbox tool, restart recovery
 └── brain-hands/                # Independent Brain and Hands processes
@@ -33,7 +33,7 @@ nor a queue Worker.
 | Scenario | Demonstrates | artifactId | Configuration prefix |
 | --- | --- | --- | --- |
 | [`quickstart`](integrated/quickstart/README.en.md) | In-process Brain; one model invocation for the same request across restarts | `agentscope-durable-example-quickstart` | `durable.quickstart` |
-| [`super-agent`](integrated/super-agent/README.en.md) | Two processes, one issue and four worker Threads for reproduction, compatibility, repair and review | `agentscope-durable-example-super-agent` | `durable.super-agent` |
+| [`super-agent`](integrated/super-agent/README.en.md) | Two processes handling customer service ticket CS-0317, with four worker Threads for reproduction, compatibility, repair and review | `agentscope-durable-example-super-agent` | `durable.super-agent` |
 | [`http-server`](integrated/http-server/README.en.md) | Spring Boot HTTP API, cancellation, history, and SSE | `agentscope-durable-example-http-server` | `durable.http-server` |
 | [`tool-in-sandbox`](integrated/tool-in-sandbox/README.en.md) | Colocated Brain → Sandbox tool → Brain, original-execution recovery and safe cleanup | `agentscope-durable-example-tool-in-sandbox` | `durable.tool-in-sandbox` |
 
