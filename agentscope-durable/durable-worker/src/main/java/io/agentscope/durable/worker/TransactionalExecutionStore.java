@@ -36,6 +36,7 @@ import io.agentscope.durable.store.RecordStore.InitialWork;
 import io.agentscope.durable.store.RecordStore.Part;
 import io.agentscope.durable.store.RecordStore.ScopeSeed;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -56,6 +57,27 @@ public final class TransactionalExecutionStore implements ExecutionStore {
     private final RecordStore records;
     private final String prefix;
     private final Consumer<String> publications;
+    private final OutboxDispatch direct;
+
+    /**
+     * Bounded dispatch for an outbox page reserved by its terminal writer. tryAcquire must never
+     * block or do I/O. A successful submit owns the slot until delivery completes. The store
+     * releases it on rollback, ambiguous commit, or a rejected handoff.
+     */
+    public record OutboxDispatch(
+            int pageSize,
+            Duration lease,
+            Predicate<String> tryAcquire,
+            Consumer<ClaimedPublication> submit,
+            Consumer<String> release) {
+        public OutboxDispatch {
+            if (pageSize < 1 || pageSize > 100 || lease.toMillis() < 100)
+                throw new IllegalArgumentException("Invalid publication limits");
+            Objects.requireNonNull(tryAcquire);
+            Objects.requireNonNull(submit);
+            Objects.requireNonNull(release);
+        }
+    }
 
     public record Received(String key, boolean runnable, boolean recovery) {}
 
@@ -111,6 +133,7 @@ public final class TransactionalExecutionStore implements ExecutionStore {
         this.records = records;
         prefix = "execution:";
         publications = key -> {};
+        direct = null;
     }
 
     public TransactionalExecutionStore(RecordStore records, String pool) {
@@ -119,6 +142,15 @@ public final class TransactionalExecutionStore implements ExecutionStore {
 
     public TransactionalExecutionStore(
             RecordStore records, String pool, Consumer<String> publications) {
+        this(records, pool, publications, null);
+    }
+
+    public TransactionalExecutionStore(
+            RecordStore records,
+            String pool,
+            Consumer<String> publications,
+            OutboxDispatch direct) {
+        this.direct = direct;
         this.records = records;
         prefix = "execution-pool:" + DurableJson.hash(DurableJson.text(pool, "pool")) + ":";
         this.publications = Objects.requireNonNull(publications);
@@ -151,6 +183,7 @@ public final class TransactionalExecutionStore implements ExecutionStore {
         public ExecutionResult result =
                 new ExecutionResult(ExecutionState.PENDING, null, null, null);
         @JsonIgnore public RecordStore.Transaction tx;
+        @JsonIgnore private List<Event> appended;
     }
 
     private String key(ExecutionRequest request) {
@@ -221,28 +254,106 @@ public final class TransactionalExecutionStore implements ExecutionStore {
     }
 
     private <T> T transact(String key, BiFunction<State, Long, T> change) {
-        Mutation<T> committed =
-                records.transaction(
-                        key,
-                        tx -> {
-                            var state = read(tx);
-                            if (state == null)
-                                throw failure(
-                                        DurableException.Code.NOT_FOUND, "Execution not found");
-                            long sequence = state.sequence;
-                            var schedule = workTimes(state);
-                            var value = change.apply(state, tx.now());
-                            save(state, schedule);
-                            boolean pending = state.sequence > sequence;
-                            var timing =
-                                    pending && state.outputSealed && state.result.state().terminal()
-                                            ? TerminalOutboxEvent.of(state)
-                                            : null;
-                            return new Mutation<>(value, pending, timing);
-                        });
-        if (committed.timing() != null) committed.timing().commit();
-        if (committed.pendingEvents()) publicationHint(key);
-        return committed.result();
+        return transact(key, change, null);
+    }
+
+    // A slot is acquired without waiting, under the execution's existing write fence.
+    // A rollback or ambiguous COMMIT must release local capacity and leave repair to the ledger.
+    private final class TerminalDispatch implements AutoCloseable {
+        private final String key;
+        private boolean acquired;
+        private Publication page;
+
+        TerminalDispatch(String key) {
+            this.key = key;
+        }
+
+        void beginAttempt(State state) {
+            // A RecordStore may retry the callback. Only the committing attempt's page may escape.
+            page = null;
+            state.appended = new ArrayList<>(2);
+        }
+
+        void reserve(State state) {
+            if (Math.max(state.publicationUntil, state.publicationRetryAt) > state.tx.now()) return;
+            if (!acquired) acquired = direct.tryAcquire().test(key);
+            if (!acquired) return;
+            int count = (int) Math.min(direct.pageSize(), state.sequence - state.publishedSequence);
+            int older =
+                    (int)
+                            Math.min(
+                                    count,
+                                    state.sequence
+                                            - state.appended.size()
+                                            - state.publishedSequence);
+            var keys = new ArrayList<String>(older);
+            for (int i = 1; i <= older; i++) keys.add(eventKey(state.publishedSequence + i));
+            state.tx.prefetch(keys);
+            var events = new ArrayList<Event>(count);
+            for (var part : keys) {
+                var value = state.tx.get(part);
+                if (value == null)
+                    throw failure(DurableException.Code.CONFLICT, "Execution outbox has a gap");
+                events.add(DurableJson.convert(value, Event.class));
+            }
+            events.addAll(state.appended.subList(0, count - older));
+            page = reservePage(state, events, direct.lease());
+        }
+
+        boolean dispatch() {
+            if (page == null) return false;
+            try {
+                direct.submit().accept(new ClaimedPublication(key, page));
+                acquired = false;
+                return true;
+            } catch (RuntimeException failure) {
+                System.getLogger(TransactionalExecutionStore.class.getName())
+                        .log(
+                                System.Logger.Level.WARNING,
+                                "Outbox delivery deferred to lease recovery",
+                                failure);
+                return false;
+            }
+        }
+
+        @Override
+        public void close() {
+            if (acquired) direct.release().accept(key);
+        }
+    }
+
+    private <T> T transact(
+            String key, BiFunction<State, Long, T> change, TerminalDispatch delivery) {
+        try (delivery) {
+            Mutation<T> committed =
+                    records.transaction(
+                            key,
+                            tx -> {
+                                var state = read(tx);
+                                if (state == null)
+                                    throw failure(
+                                            DurableException.Code.NOT_FOUND, "Execution not found");
+                                if (delivery != null) delivery.beginAttempt(state);
+                                long sequence = state.sequence;
+                                var schedule = workTimes(state);
+                                var value = change.apply(state, tx.now());
+                                boolean pending = state.sequence > sequence;
+                                boolean sealed =
+                                        pending
+                                                && state.outputSealed
+                                                && state.result.state().terminal();
+                                if (sealed && delivery != null) delivery.reserve(state);
+                                save(state, schedule);
+                                return new Mutation<>(
+                                        value,
+                                        pending,
+                                        sealed ? TerminalOutboxEvent.of(state) : null);
+                            });
+            if (committed.timing() != null) committed.timing().commit();
+            if (committed.pendingEvents() && (delivery == null || !delivery.dispatch()))
+                publicationHint(key);
+            return committed.result();
+        }
     }
 
     private void publicationHint(String key) {
@@ -348,6 +459,7 @@ public final class TransactionalExecutionStore implements ExecutionStore {
         if (output != null) state.tx.put("output:" + output.offset(), DurableJson.value(output));
         var event = ExecutionMessages.event(state.request, ++state.sequence, result, output);
         state.tx.put(eventKey(event.sequence()), DurableJson.value(event));
+        if (state.appended != null) state.appended.add(event);
     }
 
     public ExecutionResult admit(ExecutionRequest request) {
@@ -469,9 +581,14 @@ public final class TransactionalExecutionStore implements ExecutionStore {
         var events = pending(state, limit);
         if (events.isEmpty()) return null;
         var previous = workTimes(state);
-        state.publicationOwner = UUID.randomUUID().toString();
-        state.publicationUntil = Math.addExact(tx.now(), lease.toMillis());
+        var page = reservePage(state, events, lease);
         save(state, previous);
+        return page;
+    }
+
+    private static Publication reservePage(State state, List<Event> events, Duration lease) {
+        state.publicationOwner = UUID.randomUUID().toString();
+        state.publicationUntil = Math.addExact(state.tx.now(), lease.toMillis());
         return new Publication(state.publicationOwner, events, state.publicationPendingAt);
     }
 
@@ -804,7 +921,8 @@ public final class TransactionalExecutionStore implements ExecutionStore {
                     fence(state, work, now);
                     appendOutput(state, page);
                     return releaseSettled(state);
-                });
+                },
+                direct != null && page.terminal() ? new TerminalDispatch(work.key()) : null);
     }
 
     private static void appendOutput(State state, OutputPage page) {
@@ -842,7 +960,10 @@ public final class TransactionalExecutionStore implements ExecutionStore {
                     }
                     if (page != null) appendOutput(state, page);
                     return releaseSettled(state);
-                });
+                },
+                direct != null && result.state().terminal()
+                        ? new TerminalDispatch(work.key())
+                        : null);
     }
 
     public void release(Work work, Duration delay) {

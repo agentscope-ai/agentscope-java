@@ -728,6 +728,10 @@ The Brain transport ledger and ObjectStore automatically reuse the SessionBacken
 Runtime binds, starts, and closes the remote Executor. Users do not repeat the store, backend, or
 route name. The Worker host supplies its execution ledger, tool Executor, and authorization policy.
 Committed commands, Worker admissions, and outbox events trigger delivery by execution.
+When a tool result and its final output are durable, RocketMQ Hands can reserve the next contiguous
+outbox page in that same transaction using an available publication slot. Sending starts after
+commit. If the slot is busy, an earlier page is in flight, or the sender exits, indexed repair
+delivers the remaining events. The cursor advances only on broker confirmation.
 Indexed repair defaults to two seconds. After a tool command send fails, Brain schedules a
 retry using `retryInterval` (two seconds by default). Once send confirmation is recorded,
 MQ handles delivery.

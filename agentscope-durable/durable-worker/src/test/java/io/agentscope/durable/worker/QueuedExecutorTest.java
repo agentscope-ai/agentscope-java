@@ -58,6 +58,8 @@ import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.TransactionalSessionBackend;
 import io.agentscope.durable.store.RecordStore;
 import io.agentscope.durable.worker.QueuedExecutor.Publication;
+import io.agentscope.durable.worker.TransactionalExecutionStore.ClaimedPublication;
+import io.agentscope.durable.worker.TransactionalExecutionStore.OutboxDispatch;
 import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
 import java.nio.file.Path;
 import java.sql.DriverManager;
@@ -494,6 +496,164 @@ class QueuedExecutorTest {
             store.published(List.of(terminal));
             assertTrue(store.pendingEvents(key, 1).isEmpty());
             assertTrue(store.claim(key, "other", Duration.ofSeconds(5)).isEmpty());
+        }
+    }
+
+    @Test
+    void terminalWriteReservesCommittedContiguousEventsAndSurvivesPublisherLoss() throws Exception {
+        try (var records = open(directory.resolve("direct-outbox.db"))) {
+            var received = new ArrayList<ClaimedPublication>();
+            var observer = new TransactionalExecutionStore(records, "hands");
+            var direct =
+                    new OutboxDispatch(
+                            16,
+                            Duration.ofMillis(100),
+                            ignored -> true,
+                            claim -> {
+                                assertEquals(completed, observer.query(request));
+                                assertEquals(
+                                        observer.pendingEvents(claim.key(), 16),
+                                        claim.publication().events());
+                                received.add(claim);
+                            },
+                            key -> fail("submitted slot released by writer"));
+            var store = new TransactionalExecutionStore(records, "hands", key -> {}, direct);
+            var key = store.receive(ExecutionMessages.command(Kind.EXECUTE, request)).key();
+            var work = store.claim(key, "worker", Duration.ofSeconds(5)).orElseThrow();
+            store.begin(work, false);
+            assertTrue(store.update(work, completed));
+            assertEquals(1, received.size());
+            var first = received.get(0).publication();
+            assertEquals(
+                    List.of(1L, 2L),
+                    first.events().stream().map(ExecutionMessages.Event::sequence).toList());
+            Thread.sleep(160);
+            var next = observer.claimPublication(key, 16, Duration.ofSeconds(5)).orElseThrow();
+            assertEquals(first.events(), next.events());
+            assertFalse(store.finishPublication(first, true));
+            assertEquals(next.events(), observer.pendingEvents(key, 16));
+            observer.finishPublication(next, true);
+            assertTrue(observer.pendingEvents(key, 16).isEmpty());
+        }
+    }
+
+    @Test
+    void terminalWriteKeepsReadyWorkWhenCapacityIsFullOrAHeadIsInFlight() {
+        for (boolean inFlight : List.of(false, true)) {
+            try (var records = open(directory.resolve("outbox-fallback-" + inFlight + ".db"))) {
+                var direct =
+                        new OutboxDispatch(
+                                16,
+                                Duration.ofSeconds(5),
+                                ignored -> inFlight,
+                                claim -> fail("unexpected dispatch"),
+                                key -> fail("no slot acquired"));
+                var store = new TransactionalExecutionStore(records, "hands", key -> {}, direct);
+                var key = store.receive(ExecutionMessages.command(Kind.EXECUTE, request)).key();
+                var head =
+                        inFlight
+                                ? store.claimPublication(key, 16, Duration.ofSeconds(10))
+                                        .orElseThrow()
+                                : null;
+                var work = store.claim(key, "worker", Duration.ofSeconds(5)).orElseThrow();
+                store.begin(work, false);
+                assertTrue(store.update(work, completed));
+                if (head != null) {
+                    assertTrue(store.claimPublication(key, 16, Duration.ofSeconds(1)).isEmpty());
+                    assertTrue(store.finishPublication(head, true));
+                }
+                var next = store.claimPublication(key, 16, Duration.ofSeconds(1)).orElseThrow();
+                assertEquals(completed, next.events().get(next.events().size() - 1).result());
+            }
+        }
+    }
+
+    @Test
+    void rolledBackTerminalWriteReleasesLocalSlotWithoutPublishing() {
+        try (var records = open(directory.resolve("direct-rollback.db"))) {
+            var ledger = new TransactionalExecutionStore(records, "hands");
+            var key = ledger.receive(ExecutionMessages.command(Kind.EXECUTE, request)).key();
+            var work = ledger.claim(key, "worker", Duration.ofSeconds(5)).orElseThrow();
+            ledger.begin(work, false);
+            var broken = mock(RecordStore.class);
+            doAnswer(
+                            call -> {
+                                Function<RecordStore.Transaction, Object> apply =
+                                        call.getArgument(1);
+                                return records.transaction(
+                                        key,
+                                        tx -> {
+                                            apply.apply(tx);
+                                            throw new IllegalStateException(
+                                                    "rollback before commit");
+                                        });
+                            })
+                    .when(broken)
+                    .transaction(any(), any());
+            var releases = new ArrayList<String>();
+            var direct =
+                    new OutboxDispatch(
+                            16,
+                            Duration.ofSeconds(5),
+                            ignored -> true,
+                            item -> fail("uncommitted result dispatched"),
+                            releases::add);
+            var store = new TransactionalExecutionStore(broken, "hands", ignored -> {}, direct);
+            assertThrows(IllegalStateException.class, () -> store.update(work, completed));
+            assertEquals(List.of(key), releases);
+            assertEquals(ExecutionState.PENDING, ledger.query(request).state());
+            assertTrue(ledger.update(work, completed));
+            assertEquals(
+                    2,
+                    ledger.claimPublication(key, 16, Duration.ofSeconds(5))
+                            .orElseThrow()
+                            .events()
+                            .size());
+        }
+    }
+
+    @Test
+    void retriedWriteCannotDispatchAPageFromItsRolledBackAttempt() {
+        try (var records = open(directory.resolve("outbox-retry.db"))) {
+            var ledger = new TransactionalExecutionStore(records, "hands");
+            var key = ledger.receive(ExecutionMessages.command(Kind.EXECUTE, request)).key();
+            var work = ledger.claim(key, "worker", Duration.ofSeconds(5)).orElseThrow();
+            ledger.begin(work, false);
+            var retrying = mock(RecordStore.class);
+            doAnswer(
+                            call -> {
+                                Function<RecordStore.Transaction, Object> change =
+                                        call.getArgument(1);
+                                assertThrows(
+                                        IllegalStateException.class,
+                                        () ->
+                                                records.transaction(
+                                                        key,
+                                                        tx -> {
+                                                            change.apply(tx);
+                                                            throw new IllegalStateException(
+                                                                    "serialization retry");
+                                                        }));
+                                assertTrue(
+                                        ledger.claimPublication(key, 16, Duration.ofSeconds(5))
+                                                .isPresent());
+                                return records.transaction(key, change);
+                            })
+                    .when(retrying)
+                    .transaction(any(), any());
+            var releases = new ArrayList<String>();
+            var direct =
+                    new OutboxDispatch(
+                            16,
+                            Duration.ofSeconds(5),
+                            ignored -> true,
+                            claim -> fail("page from rolled back transaction"),
+                            releases::add);
+            var store = new TransactionalExecutionStore(retrying, "hands", ignored -> {}, direct);
+            assertTrue(store.update(work, completed));
+            assertEquals(List.of(key), releases);
+            assertEquals(completed, ledger.query(request));
+            assertEquals(2, ledger.pendingEvents(key, 16).size());
         }
     }
 
