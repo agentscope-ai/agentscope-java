@@ -37,10 +37,12 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @Timeout(30)
 class HttpServerApplicationTest {
     @TempDir static Path directory;
@@ -81,6 +83,24 @@ class HttpServerApplicationTest {
 
         assertThat(readFirstSseCursor(base, key, turnId)).isNotBlank();
         assertThat(forbiddenNamespaceStatus(base, key, turnId)).isEqualTo(403);
+    }
+
+    @Test
+    void servesTheJobClientAndItsApprovalApiBinding() throws Exception {
+        var base = URI.create("http://127.0.0.1:" + port);
+        var http = HttpClient.newHttpClient();
+        var page =
+                http.send(
+                        HttpRequest.newBuilder(base.resolve("/jobs.html")).build(),
+                        HttpResponse.BodyHandlers.ofString());
+        assertThat(page.statusCode()).isEqualTo(200);
+        assertThat(page.body()).contains("Durable Jobs", "./jobs.js");
+        var script =
+                http.send(
+                        HttpRequest.newBuilder(base.resolve("/jobs.js")).build(),
+                        HttpResponse.BodyHandlers.ofString());
+        assertThat(script.statusCode()).isEqualTo(200);
+        assertThat(script.body()).contains("listJobs", "RESPOND");
     }
 
     private static String readFirstSseCursor(URI base, SessionKey key, String turnId)

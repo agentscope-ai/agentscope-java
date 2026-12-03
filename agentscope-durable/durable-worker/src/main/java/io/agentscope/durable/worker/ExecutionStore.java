@@ -60,7 +60,12 @@ public interface ExecutionStore {
             int unknown,
             int pendingPublications,
             long oldestPendingAgeMillis,
-            long oldestPublicationBacklogAgeMillis) {}
+            long oldestPublicationBacklogAgeMillis,
+            int readyToStart,
+            int leased,
+            int awaitingProvider,
+            int deferred,
+            long oldestReadyAgeMillis) {}
 
     /** Bounded operational inspection. Counts are lower bounds when truncated is true. */
     Statistics statistics(int limit);
@@ -70,15 +75,20 @@ public interface ExecutionStore {
     /** Claim an exact admitted identity without exposing a provider's physical storage keys. */
     Optional<Work> claim(ExecutionRequest request, String owner, Duration lease);
 
-    void renew(Work work, Duration lease);
+    /** Renews ownership and returns the current durable cancellation flag. */
+    boolean renew(Work work, Duration lease);
 
-    Work begin(Work work);
+    /** Records provider capabilities together with the first start marker. */
+    Work begin(Work work, boolean outputEnabled);
 
-    void configureOutput(Work work, boolean enabled);
+    /** Records a business denial of an admitted call before its first provider attempt. */
+    void denyStart(Work work, String reason);
 
-    void appendOutput(Work work, OutputPage page);
+    /** Returns whether terminal result and sealed output released ownership in this write. */
+    boolean appendOutput(Work work, OutputPage page);
 
-    void update(Work work, ExecutionResult result);
+    /** Returns whether terminal result and sealed output released ownership in this write. */
+    boolean update(Work work, ExecutionResult result);
 
     /**
      * Host-only resolution of UNKNOWN under a claimed lease. The host must authorize the operator

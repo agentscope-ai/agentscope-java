@@ -41,6 +41,15 @@ public interface Model {
      */
     String getModelName();
 
+    /**
+     * Whether every provider attempt uses the call-scoped {@link ModelRequestObserver}.
+     * Implementations opting in must defer all provider effects until the observed publisher is
+     * subscribed, including retries and the first invocation of {@link #stream}.
+     */
+    default boolean observesProviderAttempts() {
+        return false;
+    }
+
     /** Native client-side tool loading protocol; ordinary function calling is the default. */
     default ToolSearchMode getToolSearchMode() {
         return ToolSearchMode.FUNCTION;
