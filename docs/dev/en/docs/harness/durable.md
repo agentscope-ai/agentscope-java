@@ -534,7 +534,10 @@ The stream reports the interrupt's processing time when all selected Turns have 
 Use `listEvents(page, limit, types)` to read Claude-shaped history in commit order. The returned
 `next_page` token retains the first page's history boundary and event-type selection.
 `agentscope-durable-adapter-agui` maps the same typed stream to the existing AG-UI 1.0
-`AguiEvent` types through `DurableAguiEventStreamSink`.
+`AguiEvent` types through `DurableAguiEventStreamSink`. A suspended `run.ended` with
+pending external interactions produces `RUN_FINISHED` with an interrupt outcome. The adapter
+uses the committed interaction snapshot, not a later `turn.waiting` event. After
+`RUN_FINISHED` or `RUN_ERROR`, the sink stops forwarding events until the next Run starts.
 
 ### Claude event endpoints
 
@@ -1551,8 +1554,9 @@ Public checkpoint restore and fork return a conflict for those Threads.
 Clients use `listJobs`, `getJob` and `commandJob` on the originating `DurableThread`.
 Use the child Turn and interaction ID from `getJob` to respond to an approval. The AG-UI adapter
 emits delegation, interaction, Turn status and remote command events as `agentscope.*` custom
-events with their Durable Turn identities and cursors. The HTTP Server example serves
-`/jobs.html` for viewing Jobs, selecting a child Turn and responding to approval. It reads Jobs
+events with their Durable Turn identities and cursors before the AG-UI terminal event. To observe
+changes after a Run ends, use the Durable event stream or the Job query APIs. The HTTP Server
+example serves `/jobs.html` for viewing Jobs, selecting a child Turn and responding to approval. It reads Jobs
 created by an Agent using the same Durable Backend.
 
 #### Remote subagent jobs
