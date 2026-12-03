@@ -15,6 +15,7 @@
  */
 package io.agentscope.durable;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionResult;
 import io.agentscope.durable.DurableTypes.OutputPage;
@@ -56,6 +57,17 @@ public interface Executor extends AutoCloseable {
 
     /** Starts or recovers the execution identified by the request. */
     ExecutionResult startExecution(ExecutionRequest request);
+
+    /** Optional display channel for tools that produce progress while startExecution is running. */
+    interface Preview {
+        void progress(JsonNode detail);
+
+        void output(OutputPage page);
+    }
+
+    default ExecutionResult startExecution(ExecutionRequest request, Preview preview) {
+        return startExecution(request);
+    }
 
     ExecutionResult query(ExecutionRequest request, String handle);
 

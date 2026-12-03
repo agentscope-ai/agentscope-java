@@ -22,7 +22,6 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -39,8 +38,6 @@ import io.agentscope.durable.DurableTypes.ExecutionReconciliation;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionResult;
 import io.agentscope.durable.DurableTypes.ExecutionState;
-import io.agentscope.durable.DurableTypes.LiveEvent;
-import io.agentscope.durable.DurableTypes.OutputPage;
 import io.agentscope.durable.DurableTypes.RunStepRef;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.SessionSpec;
@@ -53,7 +50,6 @@ import io.agentscope.durable.ExecutionMessages.Command;
 import io.agentscope.durable.ExecutionMessages.Event;
 import io.agentscope.durable.ExecutionMessages.ExecuteBatch;
 import io.agentscope.durable.ExecutionMessages.Kind;
-import io.agentscope.durable.LiveEvents;
 import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.TransactionalSessionBackend;
 import io.agentscope.durable.store.RecordStore;
@@ -88,16 +84,7 @@ class QueuedExecutorTest {
             SessionBackend backend,
             Consumer<Command> send,
             Duration retry) {
-        return singleQueue(route, records, backend, send, retry, LiveEvents.none());
-    }
 
-    private static QueuedExecutor singleQueue(
-            String route,
-            RecordStore records,
-            SessionBackend backend,
-            Consumer<Command> send,
-            Duration retry,
-            LiveEvents live) {
         if (mockingDetails(backend).isMock()) stubDelivery(backend, records);
         return new QueuedExecutor(
                 route,
@@ -110,8 +97,7 @@ class QueuedExecutorTest {
                 },
                 send,
                 retry,
-                retry,
-                live);
+                retry);
     }
 
     private static void stubDelivery(SessionBackend backend, RecordStore records) {
@@ -141,29 +127,6 @@ class QueuedExecutorTest {
                                             }
                                             backend.acceptExecutionEvent(event);
                                             tx.put(key, DurableJson.value(digest));
-                                            if (event.output() != null) {
-                                                String output =
-                                                        "test-output:"
-                                                                + event.request().executionId()
-                                                                + ":";
-                                                tx.put(
-                                                        output + event.output().offset(),
-                                                        DurableJson.value(event.output()));
-                                                if (event.output().terminal())
-                                                    tx.put(
-                                                            output + event.output().nextOffset(),
-                                                            DurableJson.value(
-                                                                    new OutputPage(
-                                                                            event.output()
-                                                                                    .nextOffset(),
-                                                                            event.output()
-                                                                                    .nextOffset(),
-                                                                            "",
-                                                                            event.output()
-                                                                                    .nextOffset(),
-                                                                            true,
-                                                                            null)));
-                                            }
                                             accepted.add(event);
                                         }
                                         return new SessionBackend.ExecutionUpdate(accepted, null);
@@ -171,22 +134,6 @@ class QueuedExecutorTest {
                         })
                 .when(backend)
                 .acceptExecutionEvents(any(), any());
-        doAnswer(
-                        call -> {
-                            ThreadKey thread = call.getArgument(0);
-                            return records.snapshot(
-                                    thread.storageKey(),
-                                    tx ->
-                                            DurableJson.convert(
-                                                    tx.get(
-                                                            "test-output:"
-                                                                    + call.getArgument(2)
-                                                                    + ":"
-                                                                    + call.getArgument(3)),
-                                                    OutputPage.class));
-                        })
-                .when(backend)
-                .toolOutput(any(), any(), any(), anyLong());
     }
 
     @TempDir Path directory;
@@ -300,8 +247,7 @@ class QueuedExecutorTest {
             queue.tick(error -> fail(error));
             var key = hands.keys(null, 1).get(0);
             var original = hands.claim(key, "original", Duration.ofSeconds(30)).orElseThrow();
-            hands.begin(original, true);
-            hands.appendOutput(original, new OutputPage(0, 3, "YWJj", 3, false, null));
+            hands.begin(original);
             hands.update(original, ExecutionResult.unknown("Provider result was lost"));
             hands.release(original, Duration.ZERO);
             var operator =
@@ -343,10 +289,9 @@ class QueuedExecutorTest {
                 queue.receive(event);
                 reopened.published(List.of(event));
             }
-            assertTrue(source.get(source.size() - 2).output().terminal());
             assertEquals(
-                    "Output unavailable after external reconciliation",
-                    source.get(source.size() - 2).output().gap());
+                    List.of(ExecutionState.UNKNOWN, ExecutionState.SUCCEEDED),
+                    source.stream().map(e -> e.result().state()).toList());
             assertEquals(ExecutionState.SUCCEEDED, source.get(source.size() - 1).result().state());
             assertEquals(
                     reconciled,
@@ -354,7 +299,7 @@ class QueuedExecutorTest {
             assertEquals(reconciled, queue.query(admitted, null));
             assertTrue(
                     backend.events(admitted.session(), null, 100).events().stream()
-                            .anyMatch(event -> event.type().equals("tool.output.gap")));
+                            .noneMatch(event -> event.type().equals("tool.output.gap")));
             var replacement =
                     backend.claim(admitted.thread(), "replacement-brain", Duration.ofSeconds(30))
                             .orElseThrow();
@@ -482,9 +427,10 @@ class QueuedExecutorTest {
             var store = new TransactionalExecutionStore(records);
             store.receive(ExecutionMessages.command(Kind.EXECUTE, request));
             var key = store.keys(null, 10).get(0);
-            var pending = store.pendingEvents(key, 1).get(0);
             var work = store.claim(key, "worker", Duration.ofSeconds(5)).orElseThrow();
-            store.begin(work, false);
+            store.begin(work);
+            store.update(work, ExecutionResult.unknown("Needs verification"));
+            var pending = store.pendingEvents(key, 1).get(0);
             assertTrue(store.update(work, completed));
             var batch = store.pendingEvents(key, 100);
             assertEquals(List.of(pending, batch.get(1)), batch);
@@ -522,12 +468,12 @@ class QueuedExecutorTest {
             var store = new TransactionalExecutionStore(records, "hands", key -> {}, direct);
             var key = observer.receive(ExecutionMessages.command(Kind.EXECUTE, request)).key();
             var work = store.claim(key, "worker", Duration.ofSeconds(5)).orElseThrow();
-            store.begin(work, false);
+            store.begin(work);
             assertTrue(store.update(work, completed));
             assertEquals(1, received.size());
             var first = received.get(0).publication();
             assertEquals(
-                    List.of(1L, 2L),
+                    List.of(1L),
                     first.events().stream().map(ExecutionMessages.Event::sequence).toList());
             Thread.sleep(160);
             var next = observer.claimPublication(key, 16, Duration.ofSeconds(5)).orElseThrow();
@@ -570,7 +516,8 @@ class QueuedExecutorTest {
                                     returned::addAndGet));
             var key = original.admitBatch(List.of(request, request)).get(0).received().key();
             var work = other.claim(key, "worker", Duration.ofSeconds(5)).orElseThrow();
-            other.begin(work, false);
+            other.begin(work);
+            original.update(work, ExecutionResult.unknown("Uncertain"));
             assertTrue(other.update(work, completed));
             assertEquals(1, returned.get());
             assertEquals(1, received.size());
@@ -609,7 +556,7 @@ class QueuedExecutorTest {
             var ledger = new TransactionalExecutionStore(records, "hands");
             var key = ledger.receive(ExecutionMessages.command(Kind.EXECUTE, request)).key();
             var work = ledger.claim(key, "worker", Duration.ofSeconds(5)).orElseThrow();
-            ledger.begin(work, false);
+            ledger.begin(work);
             var broken = mock(RecordStore.class);
             doAnswer(
                             call -> {
@@ -640,7 +587,7 @@ class QueuedExecutorTest {
             assertEquals(ExecutionState.PENDING, ledger.query(request).state());
             assertTrue(ledger.update(work, completed));
             assertEquals(
-                    2,
+                    1,
                     ledger.claimPublication(key, 16, Duration.ofSeconds(5))
                             .orElseThrow()
                             .events()
@@ -654,7 +601,8 @@ class QueuedExecutorTest {
             var ledger = new TransactionalExecutionStore(records, "hands");
             var key = ledger.receive(ExecutionMessages.command(Kind.EXECUTE, request)).key();
             var work = ledger.claim(key, "worker", Duration.ofSeconds(5)).orElseThrow();
-            ledger.begin(work, false);
+            ledger.begin(work);
+            ledger.update(work, ExecutionResult.unknown("Uncertain"));
             var retrying = mock(RecordStore.class);
             doAnswer(
                             call -> {
@@ -699,6 +647,8 @@ class QueuedExecutorTest {
         try (var records = open(directory.resolve("takeover.db"))) {
             var store = new TransactionalExecutionStore(records);
             var key = store.receive(ExecutionMessages.command(Kind.EXECUTE, request)).key();
+            var work = store.claim(key, "worker", Duration.ofSeconds(5)).orElseThrow();
+            store.update(work, completed);
             var first = store.claimPublication(key, 16, Duration.ofMillis(100)).orElseThrow();
             Thread.sleep(160);
             var recovered = new TransactionalExecutionStore(records);
@@ -832,9 +782,7 @@ class QueuedExecutorTest {
             assertEquals(sent.get(0), sent.get(1));
             executor.receive(
                     ExecutionMessages.event(
-                            request,
-                            1,
-                            new ExecutionResult(ExecutionState.RUNNING, "execution", null, null)));
+                            request, 1, ExecutionResult.unknown("operation unavailable")));
             Thread.sleep(5);
             executor.tick(error -> fail(error));
             assertEquals(2, sent.size());
@@ -862,8 +810,7 @@ class QueuedExecutorTest {
                             },
                             command -> fail("Unexpected control"),
                             Duration.ofMillis(1),
-                            Duration.ofMillis(1),
-                            LiveEvents.none());
+                            Duration.ofMillis(1));
             queue.stageBatch(requests);
             queue.tick(
                     requests.get(0),
@@ -879,8 +826,7 @@ class QueuedExecutorTest {
                             publication -> sent.add(publication.batch()),
                             command -> fail("Unexpected control"),
                             Duration.ofMillis(1),
-                            Duration.ofMillis(1),
-                            LiveEvents.none());
+                            Duration.ofMillis(1));
             queue.stageBatch(List.of(requests.get(1), requests.get(0)));
             queue.tick(requests.get(1), error -> fail(error));
         }
@@ -921,8 +867,7 @@ class QueuedExecutorTest {
                             publication -> batches.add(publication.batch()),
                             controls::add,
                             Duration.ofSeconds(30),
-                            Duration.ofSeconds(30),
-                            LiveEvents.none());
+                            Duration.ofSeconds(30));
             queue.stageBatch(requests);
             queue.cancel(second, null);
             queue.tick(error -> fail(error));
@@ -1037,8 +982,7 @@ class QueuedExecutorTest {
                 publications::add,
                 controls::add,
                 Duration.ofMillis(5),
-                Duration.ofMillis(250),
-                LiveEvents.none());
+                Duration.ofMillis(250));
     }
 
     @Test
@@ -1049,9 +993,13 @@ class QueuedExecutorTest {
                     new ExecutionRequest(
                             "sibling", request.thread(), request.turnId(), request.call());
             String oldKey = store.receive(ExecutionMessages.command(Kind.EXECUTE, request)).key();
+            store.update(
+                    store.claim(oldKey, "worker", Duration.ofSeconds(5)).orElseThrow(), completed);
             Thread.sleep(30);
             String newKey = store.receive(ExecutionMessages.command(Kind.EXECUTE, sibling)).key();
 
+            store.update(
+                    store.claim(newKey, "worker", Duration.ofSeconds(5)).orElseThrow(), completed);
             assertEquals(oldKey, store.pendingPublications(1).get(0));
             var original = store.claimPublication(oldKey, 16, Duration.ofSeconds(5)).orElseThrow();
             assertFalse(store.finishPublication(original, true));
@@ -1081,7 +1029,7 @@ class QueuedExecutorTest {
                                             request,
                                             1,
                                             new ExecutionResult(
-                                                    ExecutionState.RUNNING,
+                                                    ExecutionState.UNKNOWN,
                                                     "execution",
                                                     null,
                                                     null))));
@@ -1094,47 +1042,21 @@ class QueuedExecutorTest {
     }
 
     @Test
-    void outOfOrderOutputWaitsForPrefixAndTerminalSealThenSurvivesRestart() throws Exception {
-        Path file = directory.resolve("ordered.db");
+    void displayEventsCannotBlockTerminalDeliveryOrEnterTheBrainLedger() {
         var backend = mock(SessionBackend.class);
-        var sent = new ArrayList<Command>();
-        var pending =
-                ExecutionMessages.event(
-                        request,
-                        1,
-                        new ExecutionResult(ExecutionState.RUNNING, "execution", null, null));
-        var output =
-                ExecutionMessages.event(
-                        request, 2, null, new OutputPage(0, 3, "YWJj", 3, true, null));
-        var terminal = ExecutionMessages.event(request, 3, completed);
-        var previews = new ArrayList<LiveEvent>();
-        var live = LiveEvents.local();
-        try (var subscription = live.subscribe(previews::add);
-                var records = open(file)) {
-            var executor =
-                    singleQueue("hands", records, backend, sent::add, Duration.ofSeconds(1), live);
-            executor.startExecution(request);
-            executor.receive(terminal);
-            executor.receive(output);
-            assertTrue(previews.isEmpty());
-            assertEquals(ExecutionState.PENDING, executor.query(request, null).state());
-            verify(backend, times(0)).acceptExecutionEvent(any());
-            executor.tick(error -> fail(error));
-            assertTrue(sent.isEmpty());
-            executor.receive(pending);
-            executor.receive(output);
-            verify(backend, times(3)).acceptExecutionEvent(any());
-            assertEquals(completed, executor.query(request, null));
-            assertEquals(1, previews.size());
-            assertEquals("tool.output.delta", previews.get(0).type());
-            assertEquals("YWJj", previews.get(0).data().path("data").asText());
-        }
-        try (var records = open(file)) {
-            var executor = singleQueue("hands", records, backend, sent::add, Duration.ofSeconds(1));
-            assertEquals("YWJj", executor.output(request, 0).data());
-            assertTrue(executor.output(request, 3).terminal());
-            executor.tick(error -> fail(error));
-            verify(backend, times(3)).acceptExecutionEvent(any());
+        try (var records = open(directory.resolve("decisions.db"))) {
+            var queue =
+                    singleQueue("hands", records, backend, ignored -> {}, Duration.ofSeconds(1));
+            queue.startExecution(request);
+            var progress =
+                    ExecutionMessages.event(
+                            request,
+                            1,
+                            new ExecutionResult(ExecutionState.RUNNING, "execution", null, null));
+            assertThrows(DurableException.class, () -> queue.receive(progress));
+            queue.receive(ExecutionMessages.event(request, 1, completed));
+            assertEquals(completed, queue.query(request, null));
+            verify(backend, times(1)).acceptExecutionEvent(any());
         }
     }
 

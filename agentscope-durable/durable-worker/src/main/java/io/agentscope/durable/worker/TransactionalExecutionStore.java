@@ -25,7 +25,6 @@ import io.agentscope.durable.DurableTypes.ExecutionReconciliation;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionResult;
 import io.agentscope.durable.DurableTypes.ExecutionState;
-import io.agentscope.durable.DurableTypes.OutputPage;
 import io.agentscope.durable.ExecutionMessages;
 import io.agentscope.durable.ExecutionMessages.Command;
 import io.agentscope.durable.ExecutionMessages.Event;
@@ -33,7 +32,6 @@ import io.agentscope.durable.ExecutionMessages.Kind;
 import io.agentscope.durable.store.RecordStore;
 import io.agentscope.durable.store.RecordStore.InitialScope;
 import io.agentscope.durable.store.RecordStore.InitialWork;
-import io.agentscope.durable.store.RecordStore.Part;
 import io.agentscope.durable.store.RecordStore.ScopeSeed;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -166,7 +164,7 @@ public final class TransactionalExecutionStore implements ExecutionStore {
         this.publications = Objects.requireNonNull(publications);
     }
 
-    private static final int FORMAT = 4;
+    private static final int FORMAT = 5;
 
     public static final class State {
         public int format = FORMAT;
@@ -180,16 +178,12 @@ public final class TransactionalExecutionStore implements ExecutionStore {
         public long publicationPendingAt;
         public long publicationRetryAt;
         public int consecutiveFailures;
-        public boolean outputEnabled;
         public boolean attempted;
         public boolean cancelled;
         public long sequence;
         public long publishedSequence;
         public String publicationOwner;
         public long publicationUntil;
-        public long outputOffset;
-        public boolean outputSealed = true;
-        public boolean outputConfigured;
         public ExecutionResult result =
                 new ExecutionResult(ExecutionState.PENDING, null, null, null);
         @JsonIgnore public RecordStore.Transaction tx;
@@ -217,11 +211,9 @@ public final class TransactionalExecutionStore implements ExecutionStore {
 
     private static ExecutionResult publicResult(State state) {
         return new ExecutionResult(
-                state.result.state().terminal() && !state.outputSealed
-                        ? ExecutionState.RUNNING
-                        : state.result.state(),
+                state.result.state(),
                 state.request.executionId(),
-                state.outputSealed ? state.result.result() : null,
+                state.result.result(),
                 state.result.error());
     }
 
@@ -229,7 +221,7 @@ public final class TransactionalExecutionStore implements ExecutionStore {
 
     private static WorkTimes workTimes(State state) {
         if (state == null) return new WorkTimes(-1, -1, -1, -1);
-        boolean settled = state.result.state().terminal() && state.outputSealed;
+        boolean settled = state.result.state().terminal();
         boolean recovery = state.attempted || state.cancelled;
         long readyAt = settled ? -1 : Math.max(state.expiresAt, state.nextAttemptAt);
         return new WorkTimes(
@@ -339,13 +331,7 @@ public final class TransactionalExecutionStore implements ExecutionStore {
                                 long sequence = created ? 0 : state.sequence;
                                 if (created) state = initialState(initial, tx.now());
                                 if (mayEmit && direct != null) state.appended = new ArrayList<>(2);
-                                if (created) {
-                                    state.tx = tx;
-                                    storeEvent(
-                                            state,
-                                            ExecutionMessages.event(
-                                                    initial, state.sequence, publicResult(state)));
-                                }
+                                if (created) state.tx = tx;
                                 boolean cancelled = state.cancelled;
                                 var value = change.apply(state, created);
                                 boolean pending = state.sequence > sequence;
@@ -355,9 +341,7 @@ public final class TransactionalExecutionStore implements ExecutionStore {
                                         || pending
                                         || cancelled != state.cancelled) save(state, previous);
                                 var timing =
-                                        pending
-                                                        && state.outputSealed
-                                                        && state.result.state().terminal()
+                                        pending && state.result.state().terminal()
                                                 ? TerminalOutboxEvent.of(state, page)
                                                 : null;
                                 return new Mutation<>(value, pending, page, timing);
@@ -391,45 +375,19 @@ public final class TransactionalExecutionStore implements ExecutionStore {
         state.publicationPendingAt = now;
         state.request = request;
         state.digest = DurableJson.hash(request);
-        state.sequence = 1;
         return state;
     }
 
     /** Create independent execution ledgers in one durable admission batch. */
     public List<Admission> admitBatch(List<ExecutionRequest> requests) {
-        if (direct != null && requests.size() > direct.capacity()) {
-            var results = new ArrayList<Admission>(requests.size());
-            for (int from = 0; from < requests.size(); ) {
-                int end = from + Math.min(direct.capacity(), requests.size() - from);
-                results.addAll(admitBatch(requests.subList(from, end)));
-                from = end;
-            }
-            return results;
-        }
         var unique = new LinkedHashMap<String, ExecutionRequest>();
         for (var request : requests) unique.putIfAbsent(key(request), request);
-        Map<String, JsonNode> existing;
-        try (var capacity = new DispatchBudget(unique.size())) {
-            var pages = new LinkedHashMap<String, Publication>();
-            existing =
-                    records.createScopes(
-                            unique.entrySet().stream()
-                                    .map(
-                                            e ->
-                                                    new ScopeSeed(
-                                                            e.getKey(),
-                                                            now ->
-                                                                    seed(
-                                                                            e.getKey(),
-                                                                            e.getValue(),
-                                                                            now,
-                                                                            pages)))
-                                    .toList(),
-                            "hands.admit-batch");
-            unique.keySet().stream()
-                    .filter(key -> !existing.containsKey(key))
-                    .forEach(key -> capacity.committed(key, pages.get(key)));
-        }
+        var existing =
+                records.createScopes(
+                        unique.entrySet().stream()
+                                .map(e -> new ScopeSeed(e.getKey(), now -> seed(e.getValue(), now)))
+                                .toList(),
+                        "hands.admit-batch");
         var offered = new HashSet<String>();
         return requests.stream()
                 .map(
@@ -454,19 +412,15 @@ public final class TransactionalExecutionStore implements ExecutionStore {
                 .toList();
     }
 
-    private InitialScope seed(
-            String key, ExecutionRequest request, long now, Map<String, Publication> pages) {
+    private InitialScope seed(ExecutionRequest request, long now) {
         var state = initialState(request, now);
-        var event = ExecutionMessages.event(request, state.sequence, publicResult(state));
-        if (direct != null) pages.put(key, reservePage(state, List.of(event), direct.lease(), now));
         var ready = workTimes(state);
         String id = request.executionId();
         var empty = DurableJson.value(null);
         return new InitialScope(
                 DurableJson.value(state),
-                List.of(new Part(eventKey(state.sequence), DurableJson.value(event))),
+                List.of(),
                 List.of(
-                        new InitialWork("hands-events:" + prefix, id, ready.publication(), empty),
                         new InitialWork("hands-start:" + prefix, id, ready.start(), empty),
                         new InitialWork(
                                 "hands:" + prefix,
@@ -479,13 +433,9 @@ public final class TransactionalExecutionStore implements ExecutionStore {
         return "event:" + String.format("%020d", sequence);
     }
 
-    private static void emit(State state, ExecutionResult result, OutputPage output) {
+    private static void emit(State state, ExecutionResult result) {
         if (state.publishedSequence == state.sequence) state.publicationPendingAt = state.tx.now();
-        if (output != null) state.tx.put("output:" + output.offset(), DurableJson.value(output));
-        storeEvent(state, ExecutionMessages.event(state.request, ++state.sequence, result, output));
-    }
-
-    private static void storeEvent(State state, Event event) {
+        var event = ExecutionMessages.event(state.request, ++state.sequence, result);
         state.tx.put(eventKey(event.sequence()), DurableJson.value(event));
         if (state.appended != null) state.appended.add(event);
     }
@@ -494,7 +444,7 @@ public final class TransactionalExecutionStore implements ExecutionStore {
         return mutate(
                 key(request),
                 request,
-                true,
+                false,
                 (state, created) -> {
                     if (!created) same(state, request);
                     return publicResult(state);
@@ -522,8 +472,7 @@ public final class TransactionalExecutionStore implements ExecutionStore {
         state.nextAttemptAt = 0;
         if (!state.attempted && !state.result.state().terminal()) {
             state.result = new ExecutionResult(ExecutionState.CANCELLED, null, null, null);
-            state.outputSealed = true;
-            emit(state, publicResult(state), null);
+            emit(state, publicResult(state));
         }
     }
 
@@ -533,15 +482,14 @@ public final class TransactionalExecutionStore implements ExecutionStore {
         return mutate(
                 key,
                 command.request(),
-                true,
+                command.kind() == Kind.CANCEL,
                 (state, created) -> {
                     if (!created) same(state, command.request());
                     if (command.kind() == Kind.CANCEL
                             && !state.cancelled
-                            && (!state.result.state().terminal() || !state.outputSealed))
-                        cancel(state);
+                            && !state.result.state().terminal()) cancel(state);
                     boolean runnable =
-                            !(state.result.state().terminal() && state.outputSealed)
+                            !state.result.state().terminal()
                                     && Math.max(state.expiresAt, state.nextAttemptAt)
                                             <= state.tx.now();
                     return new Received(key, runnable, state.attempted || state.cancelled);
@@ -780,31 +728,6 @@ public final class TransactionalExecutionStore implements ExecutionStore {
     }
 
     @Override
-    public OutputPage output(ExecutionRequest request, long offset) {
-        if (offset < 0) throw new IllegalArgumentException("Negative output cursor");
-        return records.snapshot(
-                key(request),
-                tx -> {
-                    var state = read(tx);
-                    if (state == null)
-                        throw failure(DurableException.Code.NOT_FOUND, "Execution not admitted");
-                    same(state, request);
-                    var page = tx.get("output:" + offset);
-                    if (page != null) return DurableJson.convert(page, OutputPage.class);
-                    if (offset != state.outputOffset)
-                        throw failure(
-                                DurableException.Code.INVALID, "Use a returned output cursor");
-                    return new OutputPage(
-                            offset,
-                            offset,
-                            "",
-                            offset,
-                            state.outputSealed && state.result.state().terminal(),
-                            null);
-                });
-    }
-
-    @Override
     public Statistics statistics(int limit) {
         if (limit < 1 || limit > 10000)
             throw new IllegalArgumentException("Inspection limit must be 1..10000");
@@ -860,7 +783,7 @@ public final class TransactionalExecutionStore implements ExecutionStore {
             long readyAge) {}
 
     private static Inspection inspect(State state, long now) {
-        boolean settled = state.result.state().terminal() && state.outputSealed;
+        boolean settled = state.result.state().terminal();
         boolean unpublished = state.sequence > state.publishedSequence;
         QueuePhase phase;
         if (settled) phase = QueuePhase.SETTLED;
@@ -904,9 +827,7 @@ public final class TransactionalExecutionStore implements ExecutionStore {
                 state.epoch,
                 state.attempted,
                 state.cancelled,
-                state.result,
-                state.outputOffset,
-                state.outputSealed);
+                state.result);
     }
 
     public Optional<Work> claim(String key, String owner, Duration lease) {
@@ -926,7 +847,7 @@ public final class TransactionalExecutionStore implements ExecutionStore {
                 key,
                 (state, now) -> {
                     if (request != null) same(state, request);
-                    if (state.result.state().terminal() && state.outputSealed
+                    if (state.result.state().terminal()
                             || state.expiresAt > now
                             || state.nextAttemptAt > now) return Optional.empty();
                     state.owner = owner;
@@ -953,20 +874,11 @@ public final class TransactionalExecutionStore implements ExecutionStore {
                 });
     }
 
-    public Work begin(Work work, boolean outputEnabled) {
+    public Work begin(Work work) {
         return transact(
                 work.key(),
                 (state, now) -> {
                     fence(state, work, now);
-                    if (!state.outputConfigured) {
-                        state.outputConfigured = true;
-                        state.outputEnabled = outputEnabled;
-                        state.outputSealed = state.result.state().terminal() || !outputEnabled;
-                    } else if (state.outputEnabled != outputEnabled) {
-                        throw failure(
-                                DurableException.Code.INCOMPATIBLE,
-                                "Provider output capability changed");
-                    }
                     var before = work(work.key(), state);
                     if (!state.cancelled && !state.result.state().terminal())
                         state.attempted = true;
@@ -975,7 +887,7 @@ public final class TransactionalExecutionStore implements ExecutionStore {
     }
 
     private static boolean releaseSettled(State state) {
-        if (!state.outputSealed || !state.result.state().terminal()) return false;
+        if (!state.result.state().terminal()) return false;
         state.owner = null;
         state.expiresAt = 0;
         state.nextAttemptAt = 0;
@@ -992,59 +904,30 @@ public final class TransactionalExecutionStore implements ExecutionStore {
                     if (state.result.state().terminal()) return null;
                     if (state.attempted)
                         throw failure(DurableException.Code.CONFLICT, "Execution already started");
-                    state.outputSealed = true;
                     state.result = new ExecutionResult(ExecutionState.DENIED, null, null, reason);
-                    emit(state, publicResult(state), null);
+                    emit(state, publicResult(state));
                     releaseSettled(state);
                     return null;
                 });
     }
 
-    public boolean appendOutput(Work work, OutputPage page) {
-        ExecutionMessages.validate(page);
-        return writeEvents(
-                work.key(),
-                (state, now) -> {
-                    fence(state, work, now);
-                    appendOutput(state, page);
-                    return releaseSettled(state);
-                });
-    }
-
-    private static void appendOutput(State state, OutputPage page) {
-        if (state.outputSealed || page.offset() != state.outputOffset)
-            throw failure(DurableException.Code.CONFLICT, "Output offset or seal differs");
-        if (page.offset() == page.nextOffset() && !page.terminal()) return;
-        state.outputOffset = page.nextOffset();
-        state.outputSealed = page.terminal();
-        emit(state, null, page);
-        if (state.outputSealed && state.result.state().terminal())
-            emit(state, publicResult(state), null);
-    }
-
-    public boolean update(Work work, ExecutionResult result) {
-        return update(work, result, null);
-    }
-
-    @Override
-    public boolean update(Work work, ExecutionResult result, OutputPage page) {
+    public boolean update(Work work, ExecutionResult observation) {
+        var result = observation.recoveryState();
         if (result.state() == ExecutionState.NOT_FOUND)
-            throw new IllegalArgumentException("Persist UNKNOWN, not NOT_FOUND");
-        if (page != null) ExecutionMessages.validate(page);
-        return writeEvents(
+            throw new IllegalArgumentException("Persist UNKNOWN for a missing operation");
+        boolean decision = result.state().decision();
+        return mutate(
                 work.key(),
-                (state, now) -> {
-                    fence(state, work, now);
-                    if (state.result.state().terminal()) {
-                        if (!state.result.equals(result))
-                            throw failure(
-                                    DurableException.Code.CONFLICT, "Terminal result changed");
-                    } else if (!state.result.equals(result)) {
+                null,
+                decision,
+                (state, created) -> {
+                    fence(state, work, state.tx.now());
+                    if (state.result.state().terminal() && !state.result.equals(result))
+                        throw failure(DurableException.Code.CONFLICT, "Terminal result changed");
+                    if (!state.result.equals(result)) {
                         state.result = result;
-                        if (!result.state().terminal() || state.outputSealed)
-                            emit(state, publicResult(state), null);
+                        if (decision) emit(state, publicResult(state));
                     }
-                    if (page != null) appendOutput(state, page);
                     return releaseSettled(state);
                 });
     }
@@ -1107,21 +990,6 @@ public final class TransactionalExecutionStore implements ExecutionStore {
                                 DurableException.Code.CONFLICT,
                                 "Only an UNKNOWN effect can be reconciled");
                     state.result = reconciliation.result();
-                    if (!state.outputSealed) {
-                        // The external result is verified; absent output bytes must remain an
-                        // explicit gap.
-                        state.outputSealed = true;
-                        emit(
-                                state,
-                                null,
-                                new OutputPage(
-                                        state.outputOffset,
-                                        state.outputOffset,
-                                        "",
-                                        state.outputOffset,
-                                        true,
-                                        "Output unavailable after external reconciliation"));
-                    }
                     state.tx.put(
                             receiptKey,
                             DurableJson.value(
@@ -1134,7 +1002,7 @@ public final class TransactionalExecutionStore implements ExecutionStore {
                                             work.epoch(),
                                             "at",
                                             now)));
-                    emit(state, publicResult(state), null);
+                    emit(state, publicResult(state));
                     return publicResult(state);
                 });
     }

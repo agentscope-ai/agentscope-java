@@ -58,7 +58,6 @@ import io.agentscope.durable.DurableTypes.LeaseControl;
 import io.agentscope.durable.DurableTypes.Lifecycle;
 import io.agentscope.durable.DurableTypes.ModelCallPage;
 import io.agentscope.durable.DurableTypes.ModelCallView;
-import io.agentscope.durable.DurableTypes.OutputPage;
 import io.agentscope.durable.DurableTypes.PublicEvent;
 import io.agentscope.durable.DurableTypes.RecoveryView;
 import io.agentscope.durable.DurableTypes.RemoteJobProgress;
@@ -84,7 +83,6 @@ import io.agentscope.durable.DurableTypes.ToolCall;
 import io.agentscope.durable.DurableTypes.ToolExecution;
 import io.agentscope.durable.DurableTypes.ToolExecutionStatus;
 import io.agentscope.durable.DurableTypes.ToolExecutionView;
-import io.agentscope.durable.DurableTypes.ToolOutputView;
 import io.agentscope.durable.DurableTypes.TurnBlocker;
 import io.agentscope.durable.DurableTypes.TurnInputs;
 import io.agentscope.durable.DurableTypes.TurnPage;
@@ -393,10 +391,6 @@ public final class TransactionalSessionBackend implements SessionBackend {
         public Executor.Capabilities executorCapabilities;
         public long resultRevision;
         public long sourceSequence;
-        public long outputOffset;
-        public boolean hasOutput;
-        public boolean outputSealed;
-        public boolean outputHasGaps;
         public ExecutionResult result =
                 new ExecutionResult(ExecutionState.PENDING, null, null, null);
         public boolean applied;
@@ -3417,7 +3411,9 @@ public final class TransactionalSessionBackend implements SessionBackend {
                 });
     }
 
-    private void acceptResult(State s, TurnData r, ToolData t, String id, ExecutionResult result) {
+    private void acceptResult(
+            State s, TurnData r, ToolData t, String id, ExecutionResult observation) {
+        var result = observation.recoveryState();
         if (!t.attempted && result.state() != ExecutionState.CANCELLED)
             throw error(DurableException.Code.CONFLICT, "Execution has not been dispatched");
         if (t.result.state().terminal()) {
@@ -3485,8 +3481,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
                                             "Execution event targets another Thread");
                                 if (applyExecutionEvent(state, event)) accepted.add(event);
                             }
-                            state.scheduleUnchanged =
-                                    accepted.stream().allMatch(event -> event.output() != null);
+                            state.scheduleUnchanged = accepted.isEmpty();
                             return List.copyOf(accepted);
                         },
                         (state, accepted) ->
@@ -3531,37 +3526,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
             throw error(DurableException.Code.CONFLICT, "Source event prefix is incomplete");
         if (!t.attempted || t.result.state().terminal())
             throw error(DurableException.Code.CONFLICT, "Source event outside active execution");
-        if (event.output() != null) {
-            var page = event.output();
-            if (t.outputSealed || page.offset() != t.outputOffset)
-                throw error(DurableException.Code.CONFLICT, "Output offset or seal differs");
-            t.hasOutput = true;
-            t.outputOffset = page.nextOffset();
-            t.outputSealed = page.terminal();
-            t.outputHasGaps |= page.gap() != null;
-            s.tx.put(outputPart(request.executionId(), page.offset()), DurableJson.value(page));
-            if (page.terminal() || page.gap() != null) {
-                var range = (ObjectNode) DurableJson.value(page);
-                range.remove("data");
-                append(
-                        s,
-                        r,
-                        toolEvent(
-                                event.eventId(),
-                                page.gap() != null ? "tool.output.gap" : "tool.output",
-                                DurableJson.value(
-                                        Map.of(
-                                                "executionId", request.executionId(),
-                                                "callId", request.call().callId(),
-                                                "sourceSequence", event.sequence(),
-                                                "output", range)),
-                                request.call().origin()));
-            }
-        } else {
-            if (event.result().state().terminal() && t.hasOutput && !t.outputSealed)
-                throw error(DurableException.Code.CONFLICT, "Output is not sealed");
-            acceptResult(s, r, t, request.executionId(), event.result());
-        }
+        acceptResult(s, r, t, request.executionId(), event.result());
         t.sourceSequence = event.sequence();
         s.tx.put(part, DurableJson.value(digest));
         return true;
@@ -3604,8 +3569,6 @@ public final class TransactionalSessionBackend implements SessionBackend {
                                         ? data.path("reason").asText(null)
                                         : null,
                                 updatedAt,
-                                null,
-                                data.get("progress"),
                                 null);
                     }
                     var status =
@@ -3614,15 +3577,6 @@ public final class TransactionalSessionBackend implements SessionBackend {
                                             ? ToolExecutionStatus.DISPATCHED
                                             : ToolExecutionStatus.REQUESTED)
                                     : ToolExecutionStatus.valueOf(tool.result.state().name());
-                    var output =
-                            tool.hasOutput
-                                            || tool.executorCapabilities != null
-                                                    && tool.executorCapabilities.output()
-                                    ? new ToolOutputView(
-                                            tool.outputOffset,
-                                            tool.outputSealed || tool.result.state().terminal(),
-                                            tool.outputHasGaps)
-                                    : null;
                     return new ToolExecutionView(
                             resolvedCall,
                             id,
@@ -3633,38 +3587,8 @@ public final class TransactionalSessionBackend implements SessionBackend {
                             tool.appliedAt,
                             tool.result.error(),
                             updatedAt,
-                            tool.executorCapabilities,
-                            data.get("providerProgress"),
-                            output);
+                            tool.executorCapabilities);
                 });
-    }
-
-    @Override
-    public OutputPage toolOutput(ThreadKey key, String turnId, String executionId, long offset) {
-        return inspect(
-                key,
-                (s, now) -> {
-                    var tool = requireTool(requireTurn(s, turnId), executionId);
-                    if (offset >= 0 && offset <= tool.outputOffset) {
-                        var data = s.tx.get(outputPart(executionId, offset));
-                        if (data != null && !data.isNull())
-                            return DurableJson.convert(data, OutputPage.class);
-                        if (offset == tool.outputOffset)
-                            return new OutputPage(
-                                    offset,
-                                    offset,
-                                    "",
-                                    offset,
-                                    tool.outputSealed || tool.result.state().terminal(),
-                                    null);
-                    }
-                    throw error(
-                            DurableException.Code.INVALID, "Offset must identify an output page");
-                });
-    }
-
-    private static String outputPart(String executionId, long offset) {
-        return "output:" + DurableJson.hash(executionId) + ":" + positionKey(offset);
     }
 
     private record ResourceReceipt(String digest, JsonNode result) {}

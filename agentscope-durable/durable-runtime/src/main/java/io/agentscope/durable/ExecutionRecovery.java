@@ -35,13 +35,28 @@ public final class ExecutionRecovery {
             ExecutionResult previous,
             boolean attempted,
             boolean cancellationRequested) {
+        return resolve(executor, request, previous, attempted, cancellationRequested, null);
+    }
+
+    public static ExecutionResult resolve(
+            Executor executor,
+            ExecutionRequest request,
+            ExecutionResult previous,
+            boolean attempted,
+            boolean cancellationRequested,
+            Executor.Preview preview) {
         if (previous.state().terminal()) return previous;
         if (cancellationRequested && !attempted)
             return new ExecutionResult(ExecutionState.CANCELLED, previous.handle(), null, null);
         ExecutionResult observed = previous;
         try {
             if (!attempted) {
-                observed = retainHandle(executor.startExecution(request), observed);
+                observed =
+                        retainHandle(
+                                preview == null
+                                        ? executor.startExecution(request)
+                                        : executor.startExecution(request, preview),
+                                observed);
             } else {
                 var capabilities = executor.capabilities();
                 boolean queryable = capabilities.lookupByExecutionId() || observed.handle() != null;
@@ -77,11 +92,21 @@ public final class ExecutionRecovery {
                                     observed);
                     if (observed.state() == ExecutionState.NOT_FOUND
                             && capabilities.idempotentStart())
-                        observed = retainHandle(executor.startExecution(request), observed);
+                        observed =
+                                retainHandle(
+                                        preview == null
+                                                ? executor.startExecution(request)
+                                                : executor.startExecution(request, preview),
+                                        observed);
                 } else if (capabilities.idempotentStart()) {
                     // The provider guarantees that repeating this exact identity reuses one
                     // operation.
-                    observed = retainHandle(executor.startExecution(request), observed);
+                    observed =
+                            retainHandle(
+                                    preview == null
+                                            ? executor.startExecution(request)
+                                            : executor.startExecution(request, preview),
+                                    observed);
                 } else {
                     observed = unknown(observed, "Provider cannot locate the original operation");
                 }

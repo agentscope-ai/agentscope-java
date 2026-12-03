@@ -17,7 +17,6 @@ package io.agentscope.durable;
 
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionResult;
-import io.agentscope.durable.DurableTypes.ExecutionState;
 import io.agentscope.durable.DurableTypes.OutputPage;
 import java.util.HashSet;
 import java.util.List;
@@ -45,8 +44,7 @@ public final class ExecutionMessages {
             String requestDigest,
             long sequence,
             ExecutionRequest request,
-            ExecutionResult result,
-            OutputPage output) {}
+            ExecutionResult result) {}
 
     /** One Hands dispatch envelope for the approved calls of a single action and route. */
     public record ExecuteBatch(String version, String batchId, List<ExecutionRequest> requests) {
@@ -92,11 +90,6 @@ public final class ExecutionMessages {
     }
 
     public static Event event(ExecutionRequest request, long sequence, ExecutionResult result) {
-        return event(request, sequence, result, null);
-    }
-
-    public static Event event(
-            ExecutionRequest request, long sequence, ExecutionResult result, OutputPage output) {
         String digest = DurableJson.hash(request);
         return new Event(
                 DurableProtocol.VERSION,
@@ -104,8 +97,7 @@ public final class ExecutionMessages {
                 digest,
                 sequence,
                 request,
-                result,
-                output);
+                result);
     }
 
     public static void validate(Command command) {
@@ -115,12 +107,9 @@ public final class ExecutionMessages {
 
     public static void validate(Event event) {
         DurableProtocol.validate("executionEvent", event);
-        var expected = event(event.request(), event.sequence(), event.result(), event.output());
-        if (!expected.equals(event)
-                || (event.result() == null) == (event.output() == null)
-                || event.result() != null && event.result().state() == ExecutionState.NOT_FOUND)
+        var expected = event(event.request(), event.sequence(), event.result());
+        if (!expected.equals(event) || event.result() == null || !event.result().state().decision())
             invalid();
-        if (event.output() != null) validate(event.output());
     }
 
     public static void validate(OutputPage page) {

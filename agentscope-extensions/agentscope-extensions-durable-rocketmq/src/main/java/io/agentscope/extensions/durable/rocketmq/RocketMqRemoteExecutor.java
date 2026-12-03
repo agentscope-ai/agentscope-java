@@ -21,9 +21,7 @@ import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionResult;
 import io.agentscope.durable.DurableTypes.Lease;
-import io.agentscope.durable.DurableTypes.OutputPage;
 import io.agentscope.durable.ExecutionMessages.Command;
-import io.agentscope.durable.LiveEvents;
 import io.agentscope.durable.ManagedExecutor;
 import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.worker.QueuedExecutor;
@@ -69,7 +67,7 @@ public final class RocketMqRemoteExecutor implements ManagedExecutor, BatchDispa
     }
 
     @Override
-    public synchronized void bind(String route, SessionBackend backend, LiveEvents liveEvents) {
+    public synchronized void bind(String route, SessionBackend backend) {
         if (executor != null) throw new IllegalStateException("RocketMQ executor is already bound");
         var storage =
                 backend.localStorage()
@@ -138,8 +136,7 @@ public final class RocketMqRemoteExecutor implements ManagedExecutor, BatchDispa
                             }
                         },
                         configuration.retry,
-                        publicationLease(),
-                        liveEvents);
+                        publicationLease());
     }
 
     private Duration publicationLease() {
@@ -298,7 +295,7 @@ public final class RocketMqRemoteExecutor implements ManagedExecutor, BatchDispa
     @Override
     public Capabilities capabilities() {
         return executor == null
-                ? new Capabilities(true, true, true, true)
+                ? new Capabilities(true, true, true, false)
                 : executor.capabilities();
     }
 
@@ -335,12 +332,6 @@ public final class RocketMqRemoteExecutor implements ManagedExecutor, BatchDispa
             if (staged.command() != null) sendControl(staged.command(), permit);
             return staged.result();
         }
-    }
-
-    @Override
-    public OutputPage output(ExecutionRequest request, long offset) {
-        bound();
-        return executor.output(request, offset);
     }
 
     private RocketMqLoop bound() {

@@ -821,15 +821,17 @@ inbox persistence and SessionBackend acceptance.
 ExecutionMessages and the Runtime-packaged schema define versions, request digests,
 command/event IDs and source sequences. The inbox accepts a continuous prefix;
 duplicate events are idempotent and out-of-order events wait for missing events from the broker.
-Output pages carry byte offsets and explicit gaps, and are sealed before terminal
-publication. Read accepted Hands bytes with `turn.toolOutput(executionId, offset)`,
-beginning at zero and following each page's next offset. Provider capabilities determine
-which bytes are available. The committed event stream records sealed ranges and gaps.
-Select `EventDeltaType.TOOL_OUTPUT` for best-effort previews of local tool text and
-Hands output. Each preview carries a Base64 byte range and has no event cursor. In
-the AG-UI adapter, run-scoped output previews use the `agentscope.tool_output_delta` custom event.
-Native SSE enables selected previews with a comma-separated `deltas` query parameter,
-such as `deltas=MESSAGE,TOOL_OUTPUT`.
+Hands sends terminal outcomes and unresolved decisions to the owning Thread. To stream tool
+output and progress, configure the Hands builder (`RocketMqWorker`, `SseHandsWorker` or
+`WorkerRuntime`) with `.liveEvents(publisher)` and connect the API Runtime to the same preview
+transport. Separate hosts can share `RedisLiveEvents` on the same channel. Subscribe with
+`deltas=TOOL_OUTPUT,TOOL_PROGRESS` on the native SSE endpoint. Output previews carry Base64 byte
+ranges. Both preview types have no SSE resume ID. A slow or disconnected client may miss previews.
+Reconnecting with the last committed cursor recovers decisions and terminal results.
+A provider can publish during its start call through `Executor.Preview`, or provide display
+progress in a nonterminal result. For a complete log, store an artifact and return its reference
+in the terminal result. Hands keeps the provider handle for recovery and keeps preview bytes out of
+the execution ledger. A lost preview never delays application of the result.
 Arbitrary external effects are not exactly-once; unqueryable outcomes remain UNKNOWN.
 
 Wire envelopes are limited to 1 MiB. Configure the same accessible ObjectStore via
@@ -985,15 +987,14 @@ call receives the results in the original tool-call order, including denials and
 
 Use `turn.getToolCall(callId)` for native calls and `turn.getToolExecution(executionId)`
 for routed executions. A routed call can be looked up by either ID. The view reports
-the last committed status, progress and result application. `DISPATCHED` records a handoff
+the last committed status and result application. `DISPATCHED` records a handoff
 attempt. `RUNNING` reflects a running observation. The original Run/Step and application
 Run/Step can differ after a takeover.
 
 The view includes the registered executor's capabilities once dispatch begins. For queued
 executors, these describe the transport's controls. An outcome can stay `UNKNOWN` when the
-provider cannot confirm it. When the view reports retained output, use
-`turn.toolOutput(executionId, offset)` starting at zero. Continue from each page's
-`nextOffset`. A gap identifies output that is unavailable.
+provider cannot confirm it. Hands streams display output and progress via the live subscription.
+For retained output, the tool can return an artifact reference in its final result.
 
 `agentscope-extensions-durable-sandbox` supplies `DirectSandboxExecutor` for an existing,
 pinned `HarnessSandbox` connection. Its POSIX/Python operation journal keeps detached
@@ -1256,7 +1257,7 @@ model and tool intents, and for terminal commits. Keep the callback local to sto
 
 Completed model outcomes persist before state application and replay during recovery. Auxiliary model calls, Finalization and its workspace IO have stable receipts. Tool intents and result application still use native ThreadJournal boundaries. Arbitrary callbacks and unqueryable external effects are not promised exactly-once execution.
 
-Hands numbers events for each execution. Brain saves events that arrive early and applies each event once, in order, when MQ delivers the missing events. Output uses byte cursors and is sealed before a terminal result is published. Explicit `gap` pages report truncation. SSE notifications prompt clients to read persisted public events.
+Hands numbers durable decisions for each execution. Brain deduplicates these decisions and applies them in order. Live tool output and progress use an independent channel.
 
 `BatchExecutor` persists child manifests and identities, queries original operations during recovery and stops admitting children after cancellation. The `McpExecutor` in `agentscope-extensions-durable-mcp` preserves MCP content and structured results. Ordinary MCP has no reliable operation lookup or cancellation confirmation, so uncertain effects remain UNKNOWN; the Worker ledger prevents blind retries.
 
@@ -1274,7 +1275,7 @@ ExecutionStore provides a controlled host operations entry point. First check
 `claim(request, owner, lease)`, then submit an
 `ExecutionReconciliation(requestId, verifiedTerminalResult, evidenceRef)` through
 `reconcile(work, command)`. Only UNKNOWN can be resolved this way. The audit receipt and
-ordinary result outbox commit atomically; missing output is sealed with an explicit gap.
+ordinary result outbox commit atomically.
 Brain still receives and applies the result through the original path. Hosts must authorize
 the operator and independently verify the fact. No HTTP/MQ command or model tool is exposed
 automatically; requesting cancellation does not prove the operation stopped.
@@ -1323,8 +1324,7 @@ behavior is unchanged. Arbitrary Java methods cannot survive their Worker proces
 not gain operation lookup, confirmed cancellation or a durable progress stream.
 
 `BatchExecutor` supports ORDERED and bounded PARALLEL modes. Its admitted mode, limit and
-child identities survive replacement. Replayable output identifies the child call and
-execution. Hosts authorize each child in the frozen manifest.
+child identities survive replacement. The final result identifies each child call and execution in manifest order. Hosts authorize each child in the frozen manifest.
 
 ## MCP connections and explicit recovery
 

@@ -56,7 +56,6 @@ import io.agentscope.durable.DurableTypes.Lease;
 import io.agentscope.durable.DurableTypes.Lifecycle;
 import io.agentscope.durable.DurableTypes.ModelObservation;
 import io.agentscope.durable.DurableTypes.ModelStatus;
-import io.agentscope.durable.DurableTypes.OutputPage;
 import io.agentscope.durable.DurableTypes.PublicEvent;
 import io.agentscope.durable.DurableTypes.RecoveryPolicy;
 import io.agentscope.durable.DurableTypes.Restoration;
@@ -77,7 +76,6 @@ import io.agentscope.durable.DurableTypes.TokenUsage;
 import io.agentscope.durable.DurableTypes.ToolCall;
 import io.agentscope.durable.DurableTypes.ToolExecution;
 import io.agentscope.durable.DurableTypes.ToolExecutionStatus;
-import io.agentscope.durable.DurableTypes.ToolOutputView;
 import io.agentscope.durable.DurableTypes.TurnBlocker;
 import io.agentscope.durable.DurableTypes.TurnReceipt;
 import io.agentscope.durable.DurableTypes.TurnStatus;
@@ -2523,7 +2521,7 @@ public abstract class SessionBackendContract {
     }
 
     @Test
-    protected void sourceStreamRejectsMissingPrefixAndUnsealedTerminalAndPreservesGapFacts() {
+    protected void sourceStreamRejectsMissingDecisionPrefixAndDeduplicatesTerminalOutcome() {
         submit();
         var lease = claim();
         backend.commit(
@@ -2537,66 +2535,27 @@ public abstract class SessionBackendContract {
                         List.of()));
         var execution = backend.frame(lease).tools().get(0).request();
         backend.beginDispatch(lease, execution.executionId());
-        var first =
-                ExecutionMessages.event(
-                        execution,
-                        1,
-                        new ExecutionResult(
-                                ExecutionState.RUNNING, execution.executionId(), null, null));
-        var second =
-                ExecutionMessages.event(
-                        execution, 2, null, new OutputPage(0, 3, "YWJj", 10, false, null));
-        code(DurableException.Code.CONFLICT, () -> backend.acceptExecutionEvent(second));
-        backend.acceptExecutionEvent(first);
-        backend.acceptExecutionEvent(second);
-        backend.acceptExecutionEvent(second);
+        var unknown =
+                ExecutionMessages.event(execution, 1, ExecutionResult.unknown("awaiting evidence"));
         var terminal =
-                new ExecutionResult(
-                        ExecutionState.SUCCEEDED,
-                        execution.executionId(),
-                        DurableJson.value("done"),
-                        null);
-        code(
-                DurableException.Code.CONFLICT,
-                () ->
-                        backend.acceptExecutionEvent(
-                                ExecutionMessages.event(execution, 3, terminal)));
-        var gap =
                 ExecutionMessages.event(
                         execution,
-                        3,
-                        null,
-                        new OutputPage(3, 10, "", 10, true, "provider output retention expired"));
-        backend.acceptExecutionEvent(gap);
-        backend.acceptExecutionEvent(ExecutionMessages.event(execution, 4, terminal));
-        assertEquals(terminal, backend.frame(lease).tools().get(0).result());
-        var output =
-                backend.events(key, null, 1000).events().stream()
-                        .filter(event -> event.type().startsWith("tool.output"))
-                        .toList();
-        assertEquals(1, output.size());
-        assertEquals("tool.output.gap", output.get(0).type());
-        output.forEach(event -> DurableProtocol.validate("event", event));
-        assertFalse(output.get(0).data().path("output").has("data"));
+                        2,
+                        new ExecutionResult(
+                                ExecutionState.SUCCEEDED,
+                                execution.executionId(),
+                                DurableJson.value("done"),
+                                null));
+        code(DurableException.Code.CONFLICT, () -> backend.acceptExecutionEvent(terminal));
+        backend.acceptExecutionEvent(unknown);
+        backend.acceptExecutionEvent(terminal);
+        backend.acceptExecutionEvent(terminal);
         backend.pruneEvents(key, backend.snapshot(key).cursor());
         var view =
                 backend.toolExecution(
                         execution.thread(), execution.turnId(), null, execution.executionId());
         assertEquals(ToolExecutionStatus.SUCCEEDED, view.status());
-        assertEquals(new ToolOutputView(10, true, true), view.output());
         assertFalse(view.applied());
-        assertEquals(
-                view,
-                backend.toolExecution(
-                        execution.thread(), execution.turnId(), execution.call().callId(), null));
-        assertEquals(
-                second.output(),
-                backend.toolOutput(
-                        execution.thread(), execution.turnId(), execution.executionId(), 0));
-        assertEquals(
-                gap.output(),
-                backend.toolOutput(
-                        execution.thread(), execution.turnId(), execution.executionId(), 3));
     }
 
     private Commit commit(

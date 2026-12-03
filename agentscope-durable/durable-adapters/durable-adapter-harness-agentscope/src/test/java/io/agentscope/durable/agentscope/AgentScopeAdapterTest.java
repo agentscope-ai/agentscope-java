@@ -2923,8 +2923,12 @@ class AgentScopeAdapterTest {
                 assertEquals(TurnStatus.WAITING, turn.status().status());
                 var pending = turn.getToolCall("await");
                 assertEquals(ToolExecutionStatus.RUNNING, pending.status());
-                assertEquals(jobId.get(), pending.progress().path("jobId").asText());
-                assertTrue(pending.progress().path("deadline").asLong() > pending.updatedAt());
+                var wait =
+                        turn.progress().blockers().stream()
+                                .filter(blocker -> jobId.get().equals(blocker.targetId()))
+                                .findFirst()
+                                .orElseThrow();
+                assertTrue(wait.readyAt() > pending.updatedAt());
                 assertEquals(3, calls.get());
                 assertTrue(childModel.inputs.isEmpty());
                 assertTrue(backend.pendingDispatch(thread).isEmpty());

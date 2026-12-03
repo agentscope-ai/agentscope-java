@@ -21,10 +21,10 @@ import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionResult;
 import io.agentscope.durable.DurableTypes.ExecutionState;
-import io.agentscope.durable.DurableTypes.OutputPage;
 import io.agentscope.durable.ExecutionRecovery;
 import io.agentscope.durable.ExecutionThreads;
 import io.agentscope.durable.Executor;
+import io.agentscope.durable.LiveEvents;
 import io.agentscope.durable.store.RecordStore;
 import io.agentscope.durable.worker.ExecutionStore.Work;
 import java.time.Duration;
@@ -100,6 +100,7 @@ public final class WorkerRuntime implements AutoCloseable {
     private final int recoveryParallelism;
     private final Consumer<Throwable> errors;
     private final LocalWorkerExecutor localExecutor;
+    private final WorkerPreviews previews;
     private final String owner = UUID.randomUUID().toString();
     private final Set<String> active = ConcurrentHashMap.newKeySet();
     private final Set<String> recovering = ConcurrentHashMap.newKeySet();
@@ -191,6 +192,7 @@ public final class WorkerRuntime implements AutoCloseable {
         parallelism = builder.parallelism;
         recoveryParallelism = builder.recoveryParallelism;
         errors = builder.errors;
+        previews = new WorkerPreviews(builder.liveEvents);
         localExecutor = new LocalWorkerExecutor(this);
         workers = ExecutionThreads.create(parallelism, "durable-executor", this::trackThread);
         recoveries =
@@ -240,10 +242,6 @@ public final class WorkerRuntime implements AutoCloseable {
 
     ExecutionResult cancelExecution(ExecutionRequest request) {
         return store.cancel(request);
-    }
-
-    OutputPage readOutput(ExecutionRequest request, long offset) {
-        return store.output(request, offset);
     }
 
     public Status status() {
@@ -376,6 +374,7 @@ public final class WorkerRuntime implements AutoCloseable {
         private Executor provider;
         private ScheduledFuture<?> renewal;
         private volatile boolean observing;
+        private WorkerPreviews.Stream preview;
         private boolean released;
         private boolean retry;
 
@@ -438,6 +437,7 @@ public final class WorkerRuntime implements AutoCloseable {
         }
 
         private void finish() {
+            if (preview != null) preview.stop();
             if (renewal != null) renewal.cancel(false);
             providerCalls.remove(key, call);
             try {
@@ -489,7 +489,7 @@ public final class WorkerRuntime implements AutoCloseable {
             } else if (!accepting.get()) {
                 return;
             }
-            if (job.work.result().state().terminal() && job.work.outputSealed()) return;
+            if (job.work.result().state().terminal()) return;
             observe(job);
             if (background && !job.released && !job.retry) retained = job.observeAgain();
         } catch (RuntimeException error) {
@@ -536,55 +536,33 @@ public final class WorkerRuntime implements AutoCloseable {
                     DurableException.Code.INCOMPATIBLE, "Worker provider unavailable");
         if (!claimed.attempted() && !claimed.cancellationRequested())
             job.provider.prepareStart(claimed.request());
-        job.work = store.begin(claimed, job.provider.capabilities().output());
+        job.work = store.begin(claimed);
+        if (previews.enabled()) {
+            job.preview = previews.stream(job.work);
+            if (!claimed.attempted()) job.preview.status(ExecutionState.PENDING, null);
+        }
         return true;
     }
 
     private void observe(Job job) {
         var before = job.work;
         var provider = job.provider;
-        if (job.call.requested() && !before.cancellationRequested())
-            before = progress(before, before.attempted(), true, before.result(), null);
+        boolean cancelling = before.cancellationRequested() || job.call.requested();
         ExecutionResult result;
-        OutputPage output = null;
+
         var timing =
                 HandsStageEvent.start(
-                        before.cancellationRequested()
-                                ? "cancel"
-                                : before.attempted() ? "query" : "start",
-                        before);
-        job.call.enter(before.cancellationRequested());
+                        cancelling ? "cancel" : before.attempted() ? "query" : "start", before);
+        job.call.enter(cancelling);
         try {
-            var observed =
-                    before.attempted()
-                                    && before.result().state() == ExecutionState.RUNNING
-                                    && !before.cancellationRequested()
-                                    && !before.outputSealed()
-                            ? provider.observe(
-                                    before.request(),
-                                    before.result().handle(),
-                                    before.outputOffset())
-                            : Optional.<Executor.Observation>empty();
-            if (observed.isPresent()) {
-                var pair = observed.get();
-                result = pair.result();
-                if (result.state() == ExecutionState.NOT_FOUND)
-                    result =
-                            new ExecutionResult(
-                                    ExecutionState.UNKNOWN,
-                                    before.result().handle(),
-                                    null,
-                                    "Original operation missing; outcome remains unconfirmed");
-                output = pair.output();
-            } else {
-                result =
-                        ExecutionRecovery.resolve(
-                                provider,
-                                before.request(),
-                                before.result(),
-                                before.attempted(),
-                                before.cancellationRequested());
-            }
+            result =
+                    ExecutionRecovery.resolve(
+                            provider,
+                            before.request(),
+                            before.result(),
+                            before.attempted(),
+                            cancelling,
+                            job.preview);
             if (timing != null) timing.outcome = result.state().name();
         } finally {
             job.call.leave();
@@ -592,68 +570,26 @@ public final class WorkerRuntime implements AutoCloseable {
         }
         job.retry = result.state() == ExecutionState.UNKNOWN;
         if (job.stopped.get() || closed.get()) return;
-        if (before.cancellationRequested() && !before.attempted() && !before.outputSealed())
-            output = new OutputPage(0, 0, "", 0, true, null);
-        boolean outputAdvanced =
-                output != null
-                        && (output.terminal() || output.nextOffset() != before.outputOffset());
-        if (outputAdvanced || !before.result().equals(result))
-            job.released = store.update(before, result, outputAdvanced ? output : null);
-        job.work =
-                progress(
-                        before,
-                        before.attempted() || !before.cancellationRequested(),
-                        before.cancellationRequested(),
-                        result,
-                        outputAdvanced ? output : null);
-        if (!job.work.outputSealed()
-                && (output == null || output.nextOffset() < output.size())
-                && !(before.cancellationRequested() && !before.attempted())) drainOutput(job);
-    }
-
-    private void drainOutput(Job job) {
-        for (int i = 0; i < 16 && !job.stopped.get() && !closed.get(); i++) {
-            var before = job.work;
-            if (job.call.requested() && !before.cancellationRequested()) return;
-            OutputPage page;
-            var timing = HandsStageEvent.start("output", before);
-            job.call.enter(before.cancellationRequested());
-            try {
-                page = job.provider.output(before.request(), before.outputOffset());
-                if (timing != null) timing.outcome = page.terminal() ? "terminal" : "open";
-            } finally {
-                job.call.leave();
-                if (timing != null) timing.commit();
-            }
-            if (!page.terminal() && page.nextOffset() == before.outputOffset()) return;
-            job.released = store.appendOutput(before, page);
-            job.work =
-                    progress(
-                            before,
-                            before.attempted(),
-                            before.cancellationRequested(),
-                            before.result(),
-                            page);
-            if (page.terminal() || page.nextOffset() == page.size()) return;
+        if (!result.state().decision()) {
+            if (job.preview != null
+                    && (result.result() != null || before.result().state() != result.state()))
+                job.preview.status(result.state(), result.result());
+            result = result.recoveryState();
         }
-    }
-
-    private static Work progress(
-            Work before,
-            boolean attempted,
-            boolean cancelled,
-            ExecutionResult result,
-            OutputPage page) {
-        return new Work(
-                before.key(),
-                before.request(),
-                before.owner(),
-                before.epoch(),
-                attempted,
-                cancelled,
-                result,
-                page == null ? before.outputOffset() : page.nextOffset(),
-                before.outputSealed() || page != null && page.terminal());
+        if (!before.result().equals(result)) job.released = store.update(before, result);
+        job.work =
+                new Work(
+                        before.key(),
+                        before.request(),
+                        before.owner(),
+                        before.epoch(),
+                        before.attempted() || !cancelling,
+                        cancelling,
+                        result);
+        if (job.preview != null
+                && !cancelling
+                && provider.capabilities().output()
+                && !result.state().terminal()) job.preview.read(provider);
     }
 
     /** Signals a locally hosted provider after cancellation is durable. */
@@ -744,6 +680,7 @@ public final class WorkerRuntime implements AutoCloseable {
             accepting.set(false);
             lifecycle.notifyAll();
         }
+        previews.close();
         scheduler.shutdownNow();
         stopJobs(workers);
         stopJobs(recoveries);
@@ -774,6 +711,7 @@ public final class WorkerRuntime implements AutoCloseable {
     }
 
     public static final class Builder {
+        private LiveEvents liveEvents;
         private ExecutionStore store;
         private Function<ExecutionRequest, Executor> resolver;
         private Function<ExecutionRequest, Optional<String>> authorizeStart =
@@ -793,6 +731,12 @@ public final class WorkerRuntime implements AutoCloseable {
                                         error);
 
         private Builder() {}
+
+        /** Publish optional tool previews directly to observers on this borrowed transport. */
+        public Builder liveEvents(LiveEvents value) {
+            liveEvents = Objects.requireNonNull(value);
+            return this;
+        }
 
         /** Use a custom Hands execution ledger. */
         public Builder executionStore(ExecutionStore value) {

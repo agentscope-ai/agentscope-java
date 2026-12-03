@@ -27,7 +27,6 @@ import io.agentscope.durable.ExecutionMessages;
 import io.agentscope.durable.ExecutionMessages.Command;
 import io.agentscope.durable.ExecutionMessages.Event;
 import io.agentscope.durable.ExecutionMessages.Kind;
-import io.agentscope.durable.LiveEvents;
 import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.worker.QueuedExecutor;
 import io.agentscope.durable.worker.TransactionalExecutionStore;
@@ -291,8 +290,7 @@ class SandboxRoundTripTest {
                                                                             request))),
                             pending::add,
                             Duration.ofMillis(10),
-                            Duration.ofMillis(10),
-                            LiveEvents.none());
+                            Duration.ofMillis(10));
             runtime = SandboxBrainExample.runtime(backend, queue);
         }
 

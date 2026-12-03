@@ -41,7 +41,6 @@ import io.agentscope.durable.DurableTypes.Lease;
 import io.agentscope.durable.DurableTypes.LeaseControl;
 import io.agentscope.durable.DurableTypes.ModelCallPage;
 import io.agentscope.durable.DurableTypes.ModelCallView;
-import io.agentscope.durable.DurableTypes.OutputPage;
 import io.agentscope.durable.DurableTypes.RecoveryView;
 import io.agentscope.durable.DurableTypes.Restoration;
 import io.agentscope.durable.DurableTypes.RunPage;
@@ -481,12 +480,6 @@ public interface SessionBackend extends AutoCloseable {
     }
 
     void acceptResult(ThreadKey session, String executionId, ExecutionResult result);
-
-    /** Read an accepted output page by its byte offset within the named Turn and execution. */
-    default OutputPage toolOutput(
-            ThreadKey thread, String turnId, String executionId, long offset) {
-        throw new DurableException(DurableException.Code.INCOMPATIBLE, "Tool output unavailable");
-    }
 
     void signal(ThreadKey session, String turnId, Signal signal);
 

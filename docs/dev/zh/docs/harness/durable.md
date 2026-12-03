@@ -702,13 +702,14 @@ Brain 持久去重并向 SessionBackend 提交后才确认结果事件。
 
 执行消息使用 ExecutionMessages 和随 Runtime 打包的 JSON Schema，包含版本、请求摘要、
 命令/事件 ID 和源序号。收件箱只应用连续前缀，重复消息幂等，乱序事件等待 Broker 送达缺失事件后再应用。
-输出页携带字节偏移和明确缺口，终态发布前先封闭输出。通过
-`turn.toolOutput(executionId, offset)` 查询已受理的 Hands 输出，从零开始并使用每页返回
-的下一偏移。实际可用字节取决于 Provider 能力。持久事件记录封闭范围与缺口。
-订阅 `EventDeltaType.TOOL_OUTPUT` 可预览本地工具文本和 Hands 输出。预览携带 Base64
-字节范围，无事件游标。AG-UI 适配器将关联到 Run 的输出预览映射为
-`agentscope.tool_output_delta` 自定义事件。原生 SSE 通过逗号分隔的 `deltas` 查询参数
-启用所需预览，例如 `deltas=MESSAGE,TOOL_OUTPUT`。
+Hands 将终态结果和需要裁决的事件可靠地交给所属 Thread。工具输出和进度直接发给观察端。
+在 `RocketMqWorker`、`SseHandsWorker` 或 `WorkerRuntime` 的 builder 上配置
+`.liveEvents(publisher)`，并让 API Runtime 订阅同一通道。独立部署可使用同一频道的
+`RedisLiveEvents`。原生 SSE 使用 `deltas=TOOL_OUTPUT,TOOL_PROGRESS` 订阅。
+输出预览包含 Base64 字节范围，两种预览都没有 SSE 恢复 ID。慢客户端或断线期间可能错过预览。
+使用最后提交的游标重连可以恢复决策和终态结果。Provider 可在启动调用期间通过 `Executor.Preview`
+推送，或在非终态结果中携带展示用进度。需要交付完整日志的工具应保存产物，并在终态中返回引用。
+Hands 保留接管所需的外部操作句柄，预览字节不写执行账本。预览缺失不会阻塞结果应用。
 不承诺任意外部副作用 exactly-once，不可查询的未知结果保持 UNKNOWN。
 
 信封上限为 1 MiB。Brain 自动使用 SessionBackend 的 ObjectStore，Worker 可通过
@@ -841,14 +842,12 @@ Backend 关闭自己拥有的记录存储访问；PostgreSQL 不关闭传入的 
 整组结果结清后，下一次推理按模型发起调用的原始顺序接收结果，其中包括拒绝和失败。
 
 用 `turn.getToolCall(callId)` 查询原生工具，用 `turn.getToolExecution(executionId)`
-查询外部执行。已路由的工具支持两种 ID。查询返回已提交的状态、最近进度和结果应用状态。
+查询外部执行。已路由的工具支持两种 ID。查询返回已提交的状态和结果应用状态。
 `DISPATCHED` 表示已记录派发尝试，`RUNNING` 表示已收到运行观察。接管后，原工具调用和
 结果应用可以属于不同的 Run/Step。
 
 派发开始后，查询还会返回已登记的 Executor 能力。对于消息驱动执行器，这些能力描述传输层
-提供的控制。执行者无法核实结果时，状态仍可为 `UNKNOWN`。如果查询返回输出摘要，
-从零偏移调用 `turn.toolOutput(executionId, offset)`，再用每页的 `nextOffset` 续读。
-输出缺口标明无法读取的范围。
+提供的控制。执行者无法核实结果时，状态仍可为 `UNKNOWN`。Hands 通过实时订阅发送展示用输出和进度。需要保留输出时，工具可在最终结果中返回制品引用。
 
 `agentscope-extensions-durable-sandbox` 提供 `DirectSandboxExecutor`，
 使用已存在且固定身份的 `HarnessSandbox` 连接。POSIX/Python 操作日志让 Agent
@@ -1071,7 +1070,7 @@ Agent 工厂返回全新的 `ReActAgent.Builder` 或 `HarnessAgent.Builder`；ad
 
 模型完成结果在状态应用前持久化。恢复时可重放已完成结果；辅助模型调用、Finalization 阶段和该阶段的工作区 IO 都有稳定回执。工具意图/结果应用继续沿原生 ThreadJournal 边界恢复，不保证任意自定义回调或不可查询外部副作用恰好一次。
 
-每次 Hands 执行的事件按序编号。Brain 保存先到的事件，等 MQ 投递缺失的事件后按序应用，每个事件只应用一次。输出按字节游标提交，终态发布前先封闭输出，裁剪用显式 `gap` 表示。SSE 通知提示客户端读取持久事件。
+每次 Hands 执行的持久决策按序编号，Brain 去重并按序应用。实时输出和进度使用独立的观察通道。
 
 `BatchExecutor` 持久化子调用清单与稳定身份，恢复时查询原操作，取消后不接纳新子调用。`agentscope-extensions-durable-mcp` 的 `McpExecutor` 保留 MCP 内容块和结构化结果；普通 MCP 协议没有可靠的操作查询/取消确认，因此故障时返回 UNKNOWN，由 Worker 账本防止盲目重放。
 
@@ -1083,7 +1082,7 @@ Agent 工厂返回全新的 `ReActAgent.Builder` 或 `HarnessAgent.Builder`；ad
 无回执时通过 `claim(request, owner, lease)` 认领原执行，再提交
 `ExecutionReconciliation(requestId, verifiedTerminalResult, evidenceRef)`。
 `reconcile(work, command)` 仅接受 UNKNOWN，原子保存审计回执并写入原 outbox；
-缺失输出以显式 gap 封口，Brain 仍通过原结果链路继续。核实失败或取消请求不等于已经停止。
+Brain 通过原结果链路继续。核实失败或取消请求不等于已经停止。
 宿主负责授权和外部证据核实；此入口没有自动开放为 HTTP/MQ 命令或模型工具。
 
 原生 Harness 工具已派发但结果未知时，当前 Turn 会等待证据。即使收到取消请求，
@@ -1121,7 +1120,7 @@ Brain 工厂可使用空 Toolkit，由 Adapter 注册 schema。Hands 保留 Tool
 也不会自动获得原操作查询、确认取消或持久进度流。
 
 `BatchExecutor` 支持 ORDERED 与有界 PARALLEL，受理时固定模式、并发上限及子调用身份；
-替换实例继续原批次，可回放输出关联原子调用及执行。宿主逐项授权冻结清单。
+替换实例继续原批次，最终结果按清单顺序标识各子调用和执行。宿主逐项授权冻结清单。
 
 ## MCP 连接与显式恢复
 

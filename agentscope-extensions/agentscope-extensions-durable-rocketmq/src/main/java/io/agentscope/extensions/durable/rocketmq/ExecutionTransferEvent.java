@@ -76,9 +76,6 @@ final class ExecutionTransferEvent extends Event {
         request(event.request());
         eventId = event.eventId();
         sequence = event.sequence();
-        kind =
-                event.result() != null
-                        ? event.result().state().name()
-                        : event.output().terminal() ? "terminal-output" : "output";
+        kind = event.result().state().name();
     }
 }

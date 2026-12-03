@@ -21,17 +21,13 @@ import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionResult;
 import io.agentscope.durable.DurableTypes.ExecutionState;
 import io.agentscope.durable.DurableTypes.Lease;
-import io.agentscope.durable.DurableTypes.LiveEvent;
-import io.agentscope.durable.DurableTypes.OutputPage;
 import io.agentscope.durable.DurableTypes.ThreadKey;
-import io.agentscope.durable.DurableTypes.ToolOutputDelta;
 import io.agentscope.durable.ExecutionMessages;
 import io.agentscope.durable.ExecutionMessages.Command;
 import io.agentscope.durable.ExecutionMessages.Event;
 import io.agentscope.durable.ExecutionMessages.ExecuteBatch;
 import io.agentscope.durable.ExecutionMessages.Kind;
 import io.agentscope.durable.Executor;
-import io.agentscope.durable.LiveEvents;
 import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.store.RecordStore;
 import java.time.Duration;
@@ -57,7 +53,6 @@ public final class QueuedExecutor implements Executor {
     private final Consumer<Command> control;
     private final long retryMillis;
     private final long publicationLeaseMillis;
-    private final LiveEvents liveEvents;
 
     public QueuedExecutor(
             String name,
@@ -66,15 +61,13 @@ public final class QueuedExecutor implements Executor {
             Consumer<Publication> dispatch,
             Consumer<Command> control,
             Duration retry,
-            Duration publicationLease,
-            LiveEvents liveEvents) {
+            Duration publicationLease) {
         this.name = DurableJson.text(name, "executor name");
         prefix = "queued:v6:" + DurableJson.hash(name) + ":";
         this.records = Objects.requireNonNull(records);
         this.backend = Objects.requireNonNull(backend);
         this.dispatch = Objects.requireNonNull(dispatch);
         this.control = Objects.requireNonNull(control);
-        this.liveEvents = Objects.requireNonNull(liveEvents);
         retryMillis = retry.toMillis();
         publicationLeaseMillis = publicationLease.toMillis();
         if (retryMillis < 1 || publicationLeaseMillis < 1)
@@ -146,7 +139,7 @@ public final class QueuedExecutor implements Executor {
     }
 
     public Capabilities capabilities() {
-        return new Capabilities(true, true, true, true);
+        return new Capabilities(true, true, true, false);
     }
 
     public ExecutionResult startExecution(ExecutionRequest request) {
@@ -365,111 +358,65 @@ public final class QueuedExecutor implements Executor {
 
     private boolean deliver(ThreadKey thread, String id, List<Event> arriving) {
         var drainDue = new AtomicBoolean();
-        var update =
-                backend.acceptExecutionEvents(
-                        thread,
-                        tx -> {
-                            var state = read(tx, id);
-                            if (state == null)
-                                throw failure(
-                                        DurableException.Code.NOT_FOUND,
-                                        "Unsolicited execution event");
-                            var accepted = new ArrayList<Event>();
-                            long previousDelivered = state.deliveredSequence;
-                            long previousReceived = state.receivedSequence;
-                            for (var event : arriving) {
-                                same(state, event.request());
-                                if (event.sequence() <= state.deliveredSequence) {
-                                    // The backend verifies the original digest before discarding
-                                    // it.
-                                    accepted.add(event);
-                                    continue;
-                                }
-                                if (state.result.state().terminal())
-                                    throw failure(
-                                            DurableException.Code.CONFLICT,
-                                            "Event after terminal outcome");
-                                String part = eventKey(id, event.sequence());
-                                var buffered =
-                                        event.sequence() <= state.receivedSequence
-                                                ? tx.get(part)
-                                                : null;
-                                if (buffered != null
-                                        && !DurableJson.hash(buffered)
-                                                .equals(DurableJson.hash(event)))
-                                    throw failure(
-                                            DurableException.Code.CONFLICT,
-                                            "Event sequence content changed");
-                                state.receivedSequence =
-                                        Math.max(state.receivedSequence, event.sequence());
-                                if (event.sequence() > state.deliveredSequence + 1) {
-                                    if (buffered == null) tx.put(part, DurableJson.value(event));
-                                } else {
-                                    if (buffered != null) tx.put(part, null);
-                                    apply(state, accepted, event);
-                                }
-                            }
-                            while (state.receivedSequence > state.deliveredSequence
-                                    && accepted.size() < 100) {
-                                String part = eventKey(id, state.deliveredSequence + 1);
-                                var buffered = tx.get(part);
-                                if (buffered == null) break;
-                                tx.put(part, null);
-                                apply(state, accepted, DurableJson.convert(buffered, Event.class));
-                            }
-                            boolean progressed = previousDelivered != state.deliveredSequence;
-                            if (progressed || previousReceived != state.receivedSequence) {
-                                state.dispatchConfirmed = true;
-                                drainDue.set(save(tx, state));
-                            }
-                            return accepted;
-                        });
-        for (var event : update.accepted())
-            if (event.output() != null && !event.output().data().isEmpty()) preview(event);
+        backend.acceptExecutionEvents(
+                thread,
+                tx -> {
+                    var state = read(tx, id);
+                    if (state == null)
+                        throw failure(
+                                DurableException.Code.NOT_FOUND, "Unsolicited execution event");
+                    var accepted = new ArrayList<Event>();
+                    long previousDelivered = state.deliveredSequence;
+                    long previousReceived = state.receivedSequence;
+                    for (var event : arriving) {
+                        same(state, event.request());
+                        if (event.sequence() <= state.deliveredSequence) {
+                            // The backend verifies the original digest before discarding
+                            // it.
+                            accepted.add(event);
+                            continue;
+                        }
+                        if (state.result.state().terminal())
+                            throw failure(
+                                    DurableException.Code.CONFLICT, "Event after terminal outcome");
+                        String part = eventKey(id, event.sequence());
+                        var buffered =
+                                event.sequence() <= state.receivedSequence ? tx.get(part) : null;
+                        if (buffered != null
+                                && !DurableJson.hash(buffered).equals(DurableJson.hash(event)))
+                            throw failure(
+                                    DurableException.Code.CONFLICT,
+                                    "Event sequence content changed");
+                        state.receivedSequence = Math.max(state.receivedSequence, event.sequence());
+                        if (event.sequence() > state.deliveredSequence + 1) {
+                            if (buffered == null) tx.put(part, DurableJson.value(event));
+                        } else {
+                            if (buffered != null) tx.put(part, null);
+                            apply(state, accepted, event);
+                        }
+                    }
+                    while (state.receivedSequence > state.deliveredSequence
+                            && accepted.size() < 100) {
+                        String part = eventKey(id, state.deliveredSequence + 1);
+                        var buffered = tx.get(part);
+                        if (buffered == null) break;
+                        tx.put(part, null);
+                        apply(state, accepted, DurableJson.convert(buffered, Event.class));
+                    }
+                    boolean progressed = previousDelivered != state.deliveredSequence;
+                    if (progressed || previousReceived != state.receivedSequence) {
+                        state.dispatchConfirmed = true;
+                        drainDue.set(save(tx, state));
+                    }
+                    return accepted;
+                });
         return drainDue.get();
     }
 
     private static void apply(State state, List<Event> accepted, Event event) {
-        if (event.result() != null) state.result = event.result();
+        state.result = event.result();
         state.deliveredSequence = event.sequence();
         accepted.add(event);
-    }
-
-    private void preview(Event event) {
-        var request = event.request();
-        var origin = request.call().origin();
-        var page = event.output();
-        try {
-            liveEvents.publish(
-                    new LiveEvent(
-                            "1",
-                            event.eventId(),
-                            request.session(),
-                            request.thread().threadId(),
-                            request.turnId(),
-                            origin == null ? null : origin.runId(),
-                            origin == null ? null : origin.stepId(),
-                            System.currentTimeMillis(),
-                            ToolOutputDelta.TYPE,
-                            DurableJson.value(
-                                    new ToolOutputDelta(
-                                            request.call().callId(),
-                                            request.executionId(),
-                                            1,
-                                            0,
-                                            page.offset(),
-                                            page.nextOffset(),
-                                            page.data()))));
-        } catch (RuntimeException error) {
-            System.getLogger(QueuedExecutor.class.getName())
-                    .log(System.Logger.Level.WARNING, "Tool output preview unavailable", error);
-        }
-    }
-
-    public OutputPage output(ExecutionRequest request, long offset) {
-        key(request);
-        return backend.toolOutput(
-                request.thread(), request.turnId(), request.executionId(), offset);
     }
 
     public void tick(Consumer<Throwable> errors) {

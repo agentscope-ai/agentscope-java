@@ -59,7 +59,6 @@ import io.agentscope.durable.ExecutionMessages.Command;
 import io.agentscope.durable.ExecutionMessages.ExecuteBatch;
 import io.agentscope.durable.ExecutionMessages.Kind;
 import io.agentscope.durable.Executor;
-import io.agentscope.durable.LiveEvents;
 import io.agentscope.durable.TransactionalSessionBackend;
 import io.agentscope.durable.Wakeups;
 import io.agentscope.durable.agentscope.AgentScopeAdapter;
@@ -288,7 +287,7 @@ class RocketMqExecutionTest {
                                 .clients(FACTORY, producer, listener -> () -> {})
                                 .publicationLimit(1)
                                 .build()) {
-            remote.bind("hands", new TransactionalSessionBackend(db), LiveEvents.none());
+            remote.bind("hands", new TransactionalSessionBackend(db));
             remote.startExecution(request);
             var first = commandAcks.poll(5, TimeUnit.SECONDS);
             assertTrue(first != null);
@@ -338,7 +337,7 @@ class RocketMqExecutionTest {
                                     .clientConfiguration(config)
                                     .authorize(command -> {})
                                     .build()) {
-                remote.bind("hands", new TransactionalSessionBackend(records), LiveEvents.local());
+                remote.bind("hands", new TransactionalSessionBackend(records));
                 remote.open();
                 worker.start();
                 verify(results).setConsumptionThreadCount(32);
@@ -373,8 +372,7 @@ class RocketMqExecutionTest {
                             .build()) {
                 remote.bind(
                         "hands",
-                        new TransactionalSessionBackend(open(directory.resolve("credits.db"))),
-                        LiveEvents.local());
+                        new TransactionalSessionBackend(open(directory.resolve("credits.db"))));
                 remote.open();
                 verify(consumer).setConsumptionThreadCount(3);
                 verify(consumer).setMaxCacheMessageCount(12);
@@ -769,7 +767,7 @@ class RocketMqExecutionTest {
                                 .map(req -> req.call().callId())
                                 .sorted()
                                 .toList());
-                assertTrue(executor.capabilities().output());
+                assertFalse(executor.capabilities().output());
                 assertNull(runtime.lastFailure(new ThreadKey(session, "main")));
                 assertTrue(
                         errors.stream()
@@ -948,19 +946,19 @@ class RocketMqExecutionTest {
                                     queue::release));
             ledger.set(store);
             queue.start();
-            store.admit(request);
+            produceOutcome(store, request);
             assertTrue(entered.await(AWAIT_DEADLINE_SECONDS, TimeUnit.SECONDS));
-            store.admit(second);
+            produceOutcome(store, second);
             var admitted =
                     producer.submit(
                             () -> {
                                 thirdAttempt.countDown();
-                                return store.admit(third);
+                                return produceOutcome(store, third);
                             });
             try {
                 assertTrue(thirdAttempt.await(AWAIT_DEADLINE_SECONDS, TimeUnit.SECONDS));
                 assertThrows(TimeoutException.class, () -> admitted.get(50, TimeUnit.MILLISECONDS));
-                assertEquals(ExecutionResult.missing(), store.query(third));
+                assertEquals(ExecutionState.PENDING, store.query(third).state());
                 long until = System.nanoTime() + lease.multipliedBy(2).toNanos();
                 do {
                     queue.renewOwned();
@@ -1017,6 +1015,7 @@ class RocketMqExecutionTest {
                                     queue::submit,
                                     queue::release));
             var key = store.admitBatch(List.of(request)).get(0).received().key();
+            produceOutcome(store, request);
             var expected = store.pendingEvents(key, 16);
             assertEquals(1, expected.size());
             queue.acquire(1);
@@ -1073,7 +1072,7 @@ class RocketMqExecutionTest {
                                         queue::acquire,
                                         queue::submit,
                                         queue::release));
-                original.admit(request);
+                produceOutcome(original, request);
                 assertEquals(1, queue.outstanding());
                 await(() -> !successor.pendingPublications(1).isEmpty());
                 var reclaimed = successor.claimPublications(1, 16, Duration.ofSeconds(5)).get(0);
@@ -1086,6 +1085,20 @@ class RocketMqExecutionTest {
                 assertTrue(successor.pendingEvents(reclaimed.key(), 16).isEmpty());
             }
         }
+    }
+
+    private static boolean produceOutcome(
+            TransactionalExecutionStore store, ExecutionRequest request) {
+        store.admit(request);
+        var work = store.claim(request, "test", Duration.ofMinutes(1)).orElseThrow();
+        store.begin(work);
+        return store.update(
+                work,
+                new ExecutionResult(
+                        ExecutionState.SUCCEEDED,
+                        request.executionId(),
+                        DurableJson.value("ok"),
+                        null));
     }
 
     @Test

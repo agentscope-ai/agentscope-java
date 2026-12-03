@@ -302,7 +302,7 @@ public final class DurableRuntime implements AutoCloseable {
                         throw new IllegalArgumentException(
                                 "Managed executors require a local SessionBackend");
                     managedExecutors.add(managed);
-                    managed.bind(entry.getKey(), backend, liveEvents);
+                    managed.bind(entry.getKey(), backend);
                 }
         } catch (RuntimeException failure) {
             for (var managed : managedExecutors)

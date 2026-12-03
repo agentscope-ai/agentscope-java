@@ -25,6 +25,7 @@ import io.agentscope.durable.ExecutionMessages.Command;
 import io.agentscope.durable.ExecutionMessages.ExecuteBatch;
 import io.agentscope.durable.ExecutionMessages.Kind;
 import io.agentscope.durable.Executor;
+import io.agentscope.durable.LiveEvents;
 import io.agentscope.durable.store.ObjectStore;
 import io.agentscope.durable.store.RecordStore;
 import io.agentscope.durable.worker.ExecutionStore;
@@ -163,7 +164,7 @@ public final class RocketMqWorker implements AutoCloseable {
                                 publications::submit,
                                 publications::release));
         worker =
-                WorkerRuntime.builder()
+                workerBuilder(builder)
                         .executionStore(store)
                         .resolver(builder.resolver)
                         .authorizeStart(builder.authorizeStart)
@@ -189,6 +190,11 @@ public final class RocketMqWorker implements AutoCloseable {
                         batch ->
                                 store.finishAndContinue(
                                         batch, ExecutionUpdates.LIMIT, PUBLICATION_LEASE));
+    }
+
+    private static WorkerRuntime.Builder workerBuilder(Builder builder) {
+        var worker = WorkerRuntime.builder();
+        return builder.liveEvents == null ? worker : worker.liveEvents(builder.liveEvents);
     }
 
     public static Builder builder() {
@@ -454,6 +460,13 @@ public final class RocketMqWorker implements AutoCloseable {
     }
 
     public static final class Builder {
+        private LiveEvents liveEvents;
+
+        public Builder liveEvents(LiveEvents value) {
+            liveEvents = Objects.requireNonNull(value);
+            return this;
+        }
+
         private String name;
         private String namespace = RocketMqTopology.DEFAULT_NAMESPACE;
         private Function<ExecutionRequest, Executor> resolver;
