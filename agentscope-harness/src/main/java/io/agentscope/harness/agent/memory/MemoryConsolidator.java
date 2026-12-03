@@ -34,8 +34,10 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Mono;
@@ -57,8 +59,8 @@ import reactor.core.publisher.Mono;
  * the last successful consolidation. Daily files whose {@code modifiedAt} is at or before
  * that timestamp are skipped — reducing token usage and protecting MEMORY.md from being
  * re-rewritten with stale content. When a run could merge only part of the pending entries
- * (the bounded batch was cut), the watermark stays and a second state line records the
- * ledger position the next run resumes at.
+ * (the bounded batch was cut), the watermark stays and the state records how far each
+ * ledger has been read, which is where the next run resumes.
  *
  * <p>All file I/O is performed via the {@link AbstractFilesystem} obtained from the
  * {@link WorkspaceManager}, so this class is backend-agnostic (works with Local,
@@ -190,8 +192,9 @@ public class MemoryConsolidator {
      * uses the LLM to merge them, overwrites MEMORY.md, and advances the watermark on success.
      *
      * <p>If no daily entries are pending, this is a no-op. When the batch was cut by the input
-     * cap, the watermark stays and a continuation cursor takes the place of the next run's
-     * starting point, so every entry is eventually merged.
+     * cap, the watermark stays and the state records how far each ledger has been read, so
+     * the next run resumes there and still merges what was appended to an earlier ledger in
+     * the meantime. No entry is skipped, only deferred.
      */
     public Mono<Void> consolidate(RuntimeContext rc) {
         ConsolidationState state = readState(rc);
@@ -199,7 +202,7 @@ public class MemoryConsolidator {
         Instant runStart = Instant.now();
 
         String currentMemory = workspaceManager.readMemoryMd(rc);
-        DailyBatch batch = readDailyBatch(rc, watermark, state.cursor());
+        DailyBatch batch = readDailyBatch(rc, watermark, state.progress());
         String dailyEntries = batch.entries();
 
         if (dailyEntries.isBlank()) {
@@ -284,20 +287,20 @@ public class MemoryConsolidator {
                                                 + " watermark so the next run retries");
                                 return Mono.empty();
                             }
-                            if (batch.next() != null) {
+                            if (batch.progress().pending()) {
                                 // Only part of the selected entries was merged: the watermark
-                                // must not move past the rest, a cursor resumes the next run.
-                                writeState(rc, watermark, batch.next());
+                                // must not move past the rest, the recorded offsets resume
+                                // the next run.
+                                writeState(rc, watermark, batch.progress());
                                 log.info(
                                         "MEMORY.md consolidated ({} chars) from a bounded batch"
                                                 + " of new ledger entries; the next run resumes"
-                                                + " at {}:{}",
+                                                + " at {}",
                                         consolidated.length(),
-                                        batch.next().path(),
-                                        batch.next().offset());
+                                        batch.progress().consumed());
                                 return Mono.empty();
                             }
-                            writeState(rc, runStart, null);
+                            writeState(rc, runStart, Progress.NONE);
                             log.info(
                                     "MEMORY.md consolidated ({} chars), watermark advanced to {}",
                                     consolidated.length(),
@@ -361,33 +364,55 @@ public class MemoryConsolidator {
         }
     }
 
-    /** The selected ledger entries, and where the input cap stopped when it cut the batch. */
-    record DailyBatch(String entries, Cursor next) {
+    /** The selected ledger entries, and the reading progress to keep when the cap cut the batch. */
+    record DailyBatch(String entries, Progress progress) {
 
-        static final DailyBatch EMPTY = new DailyBatch("", null);
+        static final DailyBatch EMPTY = new DailyBatch("", Progress.NONE);
     }
 
-    /** First unconsumed ledger entry: workspace-relative file path and character offset. */
-    record Cursor(String path, int offset) {
+    /**
+     * Per-ledger reading progress while a bounded backlog is pending: workspace-relative ledger
+     * path to the number of characters already merged. Ledgers are append-only, so the next
+     * run resumes each one at its offset and still reads what was appended to it since,
+     * whichever ledger it is.
+     */
+    record Progress(Map<String, Integer> consumed) {
 
-        /** Serialized form, the second line of the state file. */
-        @Override
-        public String toString() {
-            return path + "\t" + offset;
+        static final Progress NONE = new Progress(Map.of());
+
+        boolean pending() {
+            return !consumed.isEmpty();
         }
 
-        /** Parses {@link #toString()}, or returns {@code null} for anything unparsable. */
-        static Cursor parse(String value) {
-            int tab = value.indexOf('\t');
-            if (tab <= 0 || tab == value.length() - 1) {
-                return null;
+        /** Serialized form: one {@code path<TAB>offset} line per ledger. */
+        String encode() {
+            return consumed.entrySet().stream()
+                    .map(e -> e.getKey() + "\t" + e.getValue())
+                    .collect(Collectors.joining("\n"));
+        }
+
+        /**
+         * Parses {@link #encode()}. An unparsable line is dropped, so its ledger is read again
+         * from the start.
+         */
+        static Progress parse(String value) {
+            Map<String, Integer> consumed = new LinkedHashMap<>();
+            for (String line : value.split("\\R")) {
+                int tab = line.indexOf('\t');
+                if (tab <= 0 || tab == line.length() - 1) {
+                    continue;
+                }
+                int offset;
+                try {
+                    offset = Integer.parseInt(line.substring(tab + 1).strip());
+                } catch (NumberFormatException e) {
+                    continue;
+                }
+                if (offset >= 0) {
+                    consumed.put(line.substring(0, tab), offset);
+                }
             }
-            try {
-                int offset = Integer.parseInt(value.substring(tab + 1).strip());
-                return offset < 0 ? null : new Cursor(value.substring(0, tab), offset);
-            } catch (NumberFormatException e) {
-                return null;
-            }
+            return new Progress(consumed);
         }
     }
 
@@ -395,13 +420,13 @@ public class MemoryConsolidator {
      * Selects the daily entries pending since the watermark, oldest first (files by name,
      * entries in append order) and at most {@link #INPUT_CAP_FLOOR_CHARS} characters in
      * total. A single entry larger than the cap is merged head-truncated so the batch is
-     * always bounded. Reading resumes at the cursor when the previous run was cut; ledgers
-     * are append-only, so every file before the cursor's was consumed back then.
+     * always bounded. Every ledger is read from where the previous run stopped in it; being
+     * append-only, what was added since is what is left to merge.
      *
      * <p>All I/O is done through the {@link AbstractFilesystem} so this works equally well
      * with Local, Sandbox, and Store stores.
      */
-    private DailyBatch readDailyBatch(RuntimeContext rc, Instant watermark, Cursor cursor) {
+    private DailyBatch readDailyBatch(RuntimeContext rc, Instant watermark, Progress progress) {
         AbstractFilesystem fs = workspaceManager.getFilesystem();
         if (fs == null) {
             return DailyBatch.EMPTY;
@@ -433,24 +458,18 @@ public class MemoryConsolidator {
 
         StringBuilder sb = new StringBuilder();
         String headedFile = null;
+        Map<String, Integer> consumed = new LinkedHashMap<>();
         for (FileInfo fi : eligible) {
             String name = fileName(fi.path());
-            if (cursor != null && name.compareTo(fileName(cursor.path())) < 0) {
-                continue;
-            }
             String rel = toRelative(fi.path());
             String content = workspaceManager.readMemoryFileUtf8(rc, rel);
             if (content == null || content.isBlank()) {
                 continue;
             }
-            // A ledger that is shorter than the cursor was rewritten, not appended: read it
+            // A ledger shorter than its recorded offset was rewritten, not appended: read it
             // again from the start rather than trust a stale offset.
-            int from =
-                    cursor != null
-                                    && rel.equals(cursor.path())
-                                    && cursor.offset() <= content.length()
-                            ? cursor.offset()
-                            : 0;
+            int recorded = progress.consumed().getOrDefault(rel, 0);
+            int from = recorded <= content.length() ? recorded : 0;
             List<Integer> starts = entryStarts(content);
             for (int i = 0; i < starts.size(); i++) {
                 int start = starts.get(i);
@@ -465,7 +484,8 @@ public class MemoryConsolidator {
                 boolean needsHeading = !rel.equals(headedFile);
                 int cost = entry.length() + 2 + (needsHeading ? name.length() + 5 : 0);
                 if (sb.length() > 0 && sb.length() + cost > INPUT_CAP_FLOOR_CHARS) {
-                    return new DailyBatch(sb.toString(), new Cursor(rel, start));
+                    consumed.put(rel, start);
+                    return new DailyBatch(sb.toString(), new Progress(consumed));
                 }
                 if (entry.length() > INPUT_CAP_FLOOR_CHARS) {
                     entry = MemoryInputBudget.head(name, entry, INPUT_CAP_FLOOR_CHARS);
@@ -476,8 +496,9 @@ public class MemoryConsolidator {
                 }
                 sb.append(entry).append("\n\n");
             }
+            consumed.put(rel, content.length());
         }
-        return new DailyBatch(sb.toString(), null);
+        return new DailyBatch(sb.toString(), Progress.NONE);
     }
 
     /**
@@ -533,13 +554,13 @@ public class MemoryConsolidator {
 
     static final String STATE_REL_PATH = "memory/" + STATE_FILE;
 
-    private static final String CURSOR_PATH_KEY = "cursorPath";
-    private static final String CURSOR_OFFSET_KEY = "cursorOffset";
+    private static final String PROGRESS_KEY = "progress";
 
-    /** The persisted watermark and, while a bounded run is pending, its continuation cursor. */
-    record ConsolidationState(Instant watermark, Cursor cursor) {
+    /** The persisted watermark and, while a bounded backlog is pending, the per-ledger progress. */
+    record ConsolidationState(Instant watermark, Progress progress) {
 
-        static final ConsolidationState INITIAL = new ConsolidationState(Instant.EPOCH, null);
+        static final ConsolidationState INITIAL =
+                new ConsolidationState(Instant.EPOCH, Progress.NONE);
     }
 
     /** Reads the last consolidation Instant, or {@link Instant#EPOCH} if none recorded. */
@@ -555,13 +576,10 @@ public class MemoryConsolidator {
                 if (item != null && item.value() != null) {
                     Object ts = item.value().get("ts");
                     if (ts instanceof Number n) {
-                        Object path = item.value().get(CURSOR_PATH_KEY);
-                        Object offset = item.value().get(CURSOR_OFFSET_KEY);
-                        Cursor cursor =
-                                path instanceof String p && offset instanceof Number o
-                                        ? new Cursor(p, o.intValue())
-                                        : null;
-                        return new ConsolidationState(Instant.ofEpochMilli(n.longValue()), cursor);
+                        Object encoded = item.value().get(PROGRESS_KEY);
+                        return new ConsolidationState(
+                                Instant.ofEpochMilli(n.longValue()),
+                                encoded instanceof String s ? Progress.parse(s) : Progress.NONE);
                     }
                 }
             } catch (RuntimeException e) {
@@ -580,10 +598,11 @@ public class MemoryConsolidator {
             if (value == null || value.isBlank()) {
                 return ConsolidationState.INITIAL;
             }
-            // Line 1 is the watermark; an optional line 2 is the continuation cursor.
+            // Line 1 is the watermark; the optional lines after it are the reading progress.
             String[] lines = value.strip().split("\\R", 2);
-            Cursor cursor = lines.length > 1 ? Cursor.parse(lines[1].strip()) : null;
-            return new ConsolidationState(Instant.parse(lines[0].strip()), cursor);
+            return new ConsolidationState(
+                    Instant.parse(lines[0].strip()),
+                    lines.length > 1 ? Progress.parse(lines[1]) : Progress.NONE);
         } catch (Exception e) {
             log.warn(
                     "Failed to read consolidation watermark at {}: {} — treating as EPOCH",
@@ -593,13 +612,13 @@ public class MemoryConsolidator {
         }
     }
 
-    /** Persists the watermark together with the cursor the next run resumes at, if any. */
-    private void writeState(RuntimeContext rc, Instant ts, Cursor cursor) {
+    /** Persists the watermark together with the per-ledger progress, when any is pending. */
+    private void writeState(RuntimeContext rc, Instant ts, Progress progress) {
         if (baseStore != null) {
-            writeStateToStore(ts, cursor);
+            writeStateToStore(ts, progress);
         }
         try {
-            String value = cursor == null ? ts.toString() : ts + "\n" + cursor;
+            String value = progress.pending() ? ts + "\n" + progress.encode() : ts.toString();
             workspaceManager.writeMemoryFileUtf8(rc, STATE_REL_PATH, value);
         } catch (Exception e) {
             log.warn(
@@ -609,12 +628,11 @@ public class MemoryConsolidator {
         }
     }
 
-    private void writeStateToStore(Instant ts, Cursor cursor) {
+    private void writeStateToStore(Instant ts, Progress progress) {
         Map<String, Object> value = new HashMap<>();
         value.put("ts", ts.toEpochMilli());
-        if (cursor != null) {
-            value.put(CURSOR_PATH_KEY, cursor.path());
-            value.put(CURSOR_OFFSET_KEY, cursor.offset());
+        if (progress.pending()) {
+            value.put(PROGRESS_KEY, progress.encode());
         }
         for (int attempt = 0; attempt < MAX_CAS_RETRIES; attempt++) {
             StoreItem item;

@@ -288,6 +288,19 @@ class MemoryConsolidatorCommitGateTest {
                     Instant.EPOCH,
                     consolidator.readWatermark(rc),
                     "a cut batch must not advance the watermark past the unmerged entries");
+            // The state keeps the watermark and, per ledger, how far it has been read.
+            String today = "memory/" + LocalDate.now() + ".md";
+            assertTrue(
+                    wsm.readMemoryFileUtf8(rc, MemoryConsolidator.STATE_REL_PATH)
+                            .startsWith(
+                                    Instant.EPOCH
+                                            + "\nmemory/"
+                                            + OLDER_DAY
+                                            + ".md\t"
+                                            + "- fresh fact one".length()
+                                            + "\n"
+                                            + today
+                                            + "\t"));
 
             // Second run: only the skipped entry remains, so the watermark may advance.
             consolidator.consolidate(rc).block();
@@ -304,7 +317,7 @@ class MemoryConsolidatorCommitGateTest {
     }
 
     @Test
-    void cutBatchCursorIsVisibleThroughTheWatermarkStore() throws Exception {
+    void writesToEarlierLedgersBetweenPassesAreMergedBeforeTheWatermarkAdvances() throws Exception {
         InMemoryStore store = new InMemoryStore();
         List<String> ns = List.of("gate-test");
         RemoteFilesystem fs = new RemoteFilesystem(store, ns);
@@ -314,7 +327,59 @@ class MemoryConsolidatorCommitGateTest {
 
         try (WorkspaceManager wsm = new WorkspaceManager(workspace, fs)) {
             RuntimeContext rc = RuntimeContext.empty();
-            // Watermark reads prefer the store, so the cursor must travel with it.
+            MemoryConsolidator consolidator = new MemoryConsolidator(wsm, model, 4000);
+
+            // First run: the older ledger is consumed, the batch is cut inside today's.
+            consolidator.consolidate(rc).block();
+            assertEquals(Instant.EPOCH, consolidator.readWatermark(rc));
+
+            // Between the passes a writer on another local date appends to the already
+            // consumed ledger and creates an even earlier one.
+            seedFile(
+                    store,
+                    ns,
+                    "memory/" + OLDER_DAY + ".md",
+                    "- fresh fact one\n\n"
+                            + "## Memory Save — 2026-01-01T03:00:00Z\n"
+                            + "- late fact from another date\n");
+            String earliest = LocalDate.now().minusDays(2).toString();
+            seedFile(store, ns, "memory/" + earliest + ".md", "- fresh fact from an earlier date");
+
+            // Second run: the batch fits, so it completes — the writes in between must be
+            // merged before the watermark may move past them.
+            consolidator.consolidate(rc).block();
+
+            String second = ledgerSection(text(model.inputs.get(1).get(1)));
+            assertTrue(second.contains("- late fact from another date"));
+            assertTrue(second.contains("- fresh fact from an earlier date"));
+            assertTrue(second.contains("- fresh fact three"));
+            assertFalse(second.contains("- fresh fact one"), "consumed entries are not re-sent");
+            assertFalse(second.contains("yyy"), "consumed entries are not re-sent");
+            assertTrue(
+                    second.indexOf("- late fact from another date") < second.indexOf("zzz"),
+                    "the earlier ledger still comes first");
+            assertTrue(
+                    consolidator.readWatermark(rc).isAfter(Instant.EPOCH),
+                    "the watermark may advance once the writes between the passes are merged");
+
+            // Nothing is left pending: a third run reads no entry and calls no model.
+            consolidator.consolidate(rc).block();
+            assertEquals(2, model.inputs.size());
+        }
+    }
+
+    @Test
+    void cutBatchProgressIsVisibleThroughTheWatermarkStore() throws Exception {
+        InMemoryStore store = new InMemoryStore();
+        List<String> ns = List.of("gate-test");
+        RemoteFilesystem fs = new RemoteFilesystem(store, ns);
+        seedFile(store, ns, "MEMORY.md", OLD_MEMORY);
+        seedTwoDayBacklog(store, ns);
+        ScriptedModel model = twoPassModel();
+
+        try (WorkspaceManager wsm = new WorkspaceManager(workspace, fs)) {
+            RuntimeContext rc = RuntimeContext.empty();
+            // Watermark reads prefer the store, so the progress must travel with it.
             MemoryConsolidator consolidator =
                     new MemoryConsolidator(
                             wsm,
@@ -327,10 +392,18 @@ class MemoryConsolidatorCommitGateTest {
 
             StoreItem item = store.get(List.of("memory", "consolidation"), "watermark");
             assertEquals(0L, ((Number) item.value().get("ts")).longValue());
-            assertEquals("memory/" + LocalDate.now() + ".md", item.value().get("cursorPath"));
-            int offset = ((Number) item.value().get("cursorOffset")).intValue();
+            Map<String, Integer> progress =
+                    MemoryConsolidator.Progress.parse((String) item.value().get("progress"))
+                            .consumed();
+            assertEquals(2, progress.size(), "one offset per ledger read so far");
+            assertEquals(
+                    "- fresh fact one".length(),
+                    progress.get("memory/" + OLDER_DAY + ".md"),
+                    "the fully read ledger is recorded at its end");
+            int offset = progress.get("memory/" + LocalDate.now() + ".md");
             assertTrue(
-                    offset > 0 && offset < 40_100, "cursor points at the skipped entry: " + offset);
+                    offset > 0 && offset < 40_100,
+                    "progress points at the skipped entry: " + offset);
 
             consolidator.consolidate(rc).block();
 
@@ -338,7 +411,7 @@ class MemoryConsolidatorCommitGateTest {
                     ledgerSection(text(model.inputs.get(1).get(1))).contains("- fresh fact three"));
             StoreItem advanced = store.get(List.of("memory", "consolidation"), "watermark");
             assertTrue(((Number) advanced.value().get("ts")).longValue() > 0);
-            assertNull(advanced.value().get("cursorPath"), "a fully merged run clears the cursor");
+            assertNull(advanced.value().get("progress"), "a fully merged run clears the progress");
         }
     }
 
