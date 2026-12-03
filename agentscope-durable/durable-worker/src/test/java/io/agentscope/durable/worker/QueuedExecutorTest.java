@@ -776,6 +776,27 @@ class QueuedExecutorTest {
     }
 
     @Test
+    void aBusyRecoveryPublisherLeavesTheCandidateUnreservedForTheNextAvailableSender() {
+        try (var records = open(directory.resolve("repair-capacity.db"))) {
+            var backend = mock(SessionBackend.class);
+            var sent = new ArrayList<Command>();
+            var executor = singleQueue("hands", records, backend, sent::add, Duration.ofMinutes(1));
+            executor.startExecution(request);
+            executor.repairCommands(pending -> false, error -> fail(error));
+            executor.tick(error -> fail(error));
+            assertEquals(List.of(ExecutionMessages.command(Kind.EXECUTE, request)), sent);
+            executor.cancel(request, null);
+            executor.repairCancellations(pending -> false, error -> fail(error));
+            executor.tick(error -> fail(error));
+            assertEquals(
+                    List.of(
+                            ExecutionMessages.command(Kind.EXECUTE, request),
+                            ExecutionMessages.command(Kind.CANCEL, request)),
+                    sent);
+        }
+    }
+
+    @Test
     void failedSendRetriesSameIdentityAcrossRestartUntilHandsResponds() throws Exception {
         Path file = directory.resolve("brain.db");
         var sent = new ArrayList<Command>();

@@ -29,7 +29,6 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
-import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
@@ -129,7 +128,6 @@ final class RocketMqLoop implements AutoCloseable {
     private final RocketMqRejections rejections;
     private final Object admission = new Object();
     private final Set<Thread> callbacks = ConcurrentHashMap.newKeySet();
-    private final Set<String> pendingHints = ConcurrentHashMap.newKeySet();
     private volatile Thread repairThread;
     private final ScheduledExecutorService repairs =
             Executors.newSingleThreadScheduledExecutor(
@@ -404,25 +402,6 @@ final class RocketMqLoop implements AutoCloseable {
                 || error instanceof DurableException durable
                         && (durable.code() == DurableException.Code.INVALID
                                 || durable.code() == DurableException.Code.INCOMPATIBLE);
-    }
-
-    boolean wake(String key, Runnable work) {
-        if (closed || pendingHints.size() >= 1024 || !pendingHints.add(key)) return false;
-        try {
-            repairs.execute(
-                    () -> {
-                        pendingHints.remove(key);
-                        try {
-                            work.run();
-                        } catch (RuntimeException failure) {
-                            report(failure);
-                        }
-                    });
-            return true;
-        } catch (RejectedExecutionException closed) {
-            pendingHints.remove(key);
-            return false;
-        }
     }
 
     void quiesce() {

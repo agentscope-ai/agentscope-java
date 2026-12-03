@@ -745,6 +745,18 @@ repair with `publicationRepairInterval`, and provider retry delay with `provider
 Runtime and Worker close MQ clients created from ClientConfiguration. Stores, SessionBackend, and
 tool providers remain host-owned.
 
+On the Brain, `RocketMqRemoteExecutor.Builder.publicationLimit` bounds outstanding sends
+through receipt persistence (default 2,048 each for EXECUTE and CANCEL). A caller obtains
+capacity before staging its command. Receipt writes run independently of discovery. Hands
+keeps up to 256 admitted tool IDs waiting locally for each of its start and recovery pools.
+When a slot returns, the next queued tool can claim its execution immediately.
+
+Turn dispatches keep their publication reservation while queued locally. A full publisher
+queue backpressures the caller. A runner at capacity holds the original MQ delivery until
+it can claim the Thread. RocketMQ renews visibility during the wait, and acknowledgement
+follows the durable claim. Owner control signals and child result notifications have
+separate send capacity from Turn dispatches and optional change notifications.
+
 On the Brain, `RocketMqRemoteExecutor.Builder.receiveBatchSize` limits the number of cached
 Hands result envelopes (default 128). Use `receiveCacheBytes` for the independent byte budget
 (default 32 MiB) and `consumptionThreads` for concurrent result callbacks (default 32).

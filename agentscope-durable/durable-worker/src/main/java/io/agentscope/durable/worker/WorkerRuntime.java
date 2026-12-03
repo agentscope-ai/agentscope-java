@@ -29,6 +29,7 @@ import io.agentscope.durable.store.RecordStore;
 import io.agentscope.durable.worker.ExecutionStore.Work;
 import java.time.Duration;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -102,6 +103,9 @@ public final class WorkerRuntime implements AutoCloseable {
     private final String owner = UUID.randomUUID().toString();
     private final Set<String> active = ConcurrentHashMap.newKeySet();
     private final Set<String> recovering = ConcurrentHashMap.newKeySet();
+    private static final int PENDING_PER_LANE = 256;
+    private final Set<String> waitingStarts = new LinkedHashSet<>();
+    private final Set<String> waitingRecoveries = new LinkedHashSet<>();
     private final Set<String> parked = new HashSet<>();
     private final Map<String, ProviderCall> providerCalls = new ConcurrentHashMap<>();
     private final Object lifecycle = new Object();
@@ -296,33 +300,71 @@ public final class WorkerRuntime implements AutoCloseable {
     }
 
     private void dispatch(boolean recovery) {
+        synchronized (lifecycle) {
+            if (!hasSlot(recovery)) return;
+        }
         int capacity = recovery ? recoveryParallelism : parallelism;
         int page = capacity == 0 ? 1000 : (int) Math.max(100, Math.min(1000, 2L * capacity));
         for (var key : store.ready(recovery, page)) {
-            if (!offer(key, recovery)) return;
+            synchronized (lifecycle) {
+                if (!accepting.get() || !hasSlot(recovery)) return;
+                if (!active.contains(key)
+                        && !waitingStarts.contains(key)
+                        && !waitingRecoveries.contains(key)) startJob(key, recovery);
+            }
         }
     }
 
-    /** Offers an execution after durable command admission. Discovery repairs a missed offer. */
+    /** Queue a targeted delivery locally after durable admission. A full FIFO backpressures its producer. */
     public boolean offer(String key, boolean recovery) {
         synchronized (lifecycle) {
-            if (closed.get() || !accepting.get()) return false;
-            if (active.contains(key)) return true;
-            int count =
-                    recovery
-                            ? recovering.size() - parked.size()
-                            : active.size() - recovering.size();
-            int limit = recovery ? recoveryParallelism : parallelism;
-            if (limit > 0 && count >= limit) return false;
-            active.add(key);
-            if (recovery) recovering.add(key);
-            try {
-                (recovery ? recoveries : workers).execute(new Job(key));
-            } catch (RejectedExecutionException stopped) {
-                finished(key);
-                return false;
+            var pending = recovery ? waitingRecoveries : waitingStarts;
+            while (accepting.get() && !closed.get()) {
+                if (active.contains(key)
+                        || waitingStarts.contains(key)
+                        || waitingRecoveries.contains(key)) return true;
+                if (hasSlot(recovery)) return startJob(key, recovery);
+                if (pending.size() < PENDING_PER_LANE) return pending.add(key);
+                try {
+                    lifecycle.wait();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new DurableException(
+                            DurableException.Code.UNAVAILABLE,
+                            "Execution admission interrupted",
+                            interrupted);
+                }
             }
+            return false;
+        }
+    }
+
+    private boolean hasSlot(boolean recovery) {
+        int count =
+                recovery ? recovering.size() - parked.size() : active.size() - recovering.size();
+        int limit = recovery ? recoveryParallelism : parallelism;
+        return limit == 0 || count < limit;
+    }
+
+    private boolean startJob(String key, boolean recovery) {
+        active.add(key);
+        if (recovery) recovering.add(key);
+        try {
+            (recovery ? recoveries : workers).execute(new Job(key));
             return true;
+        } catch (RejectedExecutionException stopped) {
+            active.remove(key);
+            recovering.remove(key);
+            return false;
+        }
+    }
+
+    private void drainOffers(boolean recovery) {
+        var pending = (recovery ? waitingRecoveries : waitingStarts).iterator();
+        while (!closed.get() && pending.hasNext() && hasSlot(recovery)) {
+            String key = pending.next();
+            pending.remove();
+            startJob(key, recovery);
         }
     }
 
@@ -370,6 +412,9 @@ public final class WorkerRuntime implements AutoCloseable {
                 // A detached effect waiting for its next observation occupies no call slot.
                 recovering.add(key);
                 parked.add(key);
+                drainOffers(false);
+                drainOffers(true);
+                lifecycle.notifyAll();
             }
             if (!observing) {
                 observing = true;
@@ -416,6 +461,8 @@ public final class WorkerRuntime implements AutoCloseable {
             parked.remove(key);
             recovering.remove(key);
             active.remove(key);
+            drainOffers(false);
+            drainOffers(true);
             lifecycle.notifyAll();
         }
     }
@@ -667,6 +714,7 @@ public final class WorkerRuntime implements AutoCloseable {
     public void quiesce() {
         synchronized (lifecycle) {
             accepting.set(false);
+            lifecycle.notifyAll();
         }
     }
 
@@ -694,6 +742,7 @@ public final class WorkerRuntime implements AutoCloseable {
         synchronized (lifecycle) {
             if (!closed.compareAndSet(false, true)) return;
             accepting.set(false);
+            lifecycle.notifyAll();
         }
         scheduler.shutdownNow();
         stopJobs(workers);
@@ -710,6 +759,8 @@ public final class WorkerRuntime implements AutoCloseable {
         }
         synchronized (lifecycle) {
             active.clear();
+            waitingStarts.clear();
+            waitingRecoveries.clear();
             recovering.clear();
             parked.clear();
             providerCalls.clear();

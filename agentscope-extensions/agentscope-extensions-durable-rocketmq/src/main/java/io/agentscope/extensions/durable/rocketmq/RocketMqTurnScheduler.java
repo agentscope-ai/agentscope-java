@@ -84,9 +84,24 @@ public final class RocketMqTurnScheduler implements TurnScheduler, AutoCloseable
     private final LongAdder repairPublications = new LongAdder();
     private final LongAdder suppressedPublications = new LongAdder();
     private final LongAdder failedPublications = new LongAdder();
+    private final PublicationCapacity childResults =
+            new PublicationCapacity(MAX_IN_FLIGHT_DISPATCHES);
+    private final PublicationCapacity ownerSignals =
+            new PublicationCapacity(MAX_IN_FLIGHT_DISPATCHES);
     private final Semaphore dispatchSends = new Semaphore(MAX_IN_FLIGHT_DISPATCHES);
     private final ArrayBlockingQueue<Runnable> pendingPublications =
             new ArrayBlockingQueue<>(MAX_QUEUED_PUBLICATIONS);
+    private final PublicationCapacity queueSpace = new PublicationCapacity(MAX_QUEUED_PUBLICATIONS);
+    private final Map<TurnDispatch, QueuedReservation> queuedReservations =
+            new ConcurrentHashMap<>();
+    private final ScheduledThreadPoolExecutor leaseRenewals =
+            new ScheduledThreadPoolExecutor(
+                    1,
+                    task -> {
+                        var thread = new Thread(task, "durable-turn-publication-renew");
+                        thread.setDaemon(true);
+                        return thread;
+                    });
     private final AtomicBoolean drainingPublications = new AtomicBoolean();
     private final Map<ThreadKey, DeadlineCheck> pendingDeadlines = new HashMap<>();
     private final ScheduledThreadPoolExecutor deadlines =
@@ -98,6 +113,7 @@ public final class RocketMqTurnScheduler implements TurnScheduler, AutoCloseable
                         return thread;
                     });
     private final ThreadPoolExecutor signals = publisher("durable-rocketmq-signals");
+    private final PublicationReceipts dispatchConfirmations;
     private final ThreadPoolExecutor dispatchPublications =
             publisher("durable-rocketmq-publications");
 
@@ -189,6 +205,7 @@ public final class RocketMqTurnScheduler implements TurnScheduler, AutoCloseable
         public void run() {
             synchronized (pendingDeadlines) {
                 if (!pendingDeadlines.remove(dispatch.thread(), this)) return;
+                pendingDeadlines.notifyAll();
             }
             try {
                 publishIfDue(backend, dispatch, origin);
@@ -323,7 +340,13 @@ public final class RocketMqTurnScheduler implements TurnScheduler, AutoCloseable
         this.signalSubscription = signalSubscription;
         this.ownerSubscription = ownerSubscription;
         this.options = options;
+        dispatchConfirmations =
+                new PublicationReceipts(
+                        "durable-rocketmq-dispatch-confirm", 1, options.republishAfter());
         deadlines.setRemoveOnCancelPolicy(true);
+        long renewalMillis = Math.max(1, options.republishAfter().toMillis() / 4);
+        leaseRenewals.scheduleWithFixedDelay(
+                this::renewQueued, renewalMillis, renewalMillis, TimeUnit.MILLISECONDS);
     }
 
     @Override
@@ -339,25 +362,18 @@ public final class RocketMqTurnScheduler implements TurnScheduler, AutoCloseable
     @Override
     public void threadResultReady(ThreadResultDelivery delivery) {
         var route = RocketMqLiteRouting.thread(delivery.target());
-        var queued =
-                queueSend(
-                        () ->
-                                RocketMqLoop.sendAsync(
-                                        provider,
-                                        producer(),
-                                        topology.signal(),
-                                        route,
-                                        delivery.turnId(),
-                                        delivery,
-                                        null,
-                                        THREAD_RESULT),
-                        (receipt, error) -> {
-                            if (error != null && !closed) report(error);
-                        });
-        if (!queued && !closed)
-            report(
-                    new RejectedExecutionException(
-                            "Durable Thread result publication queue is full"));
+        publishNotice(
+                childResults,
+                () ->
+                        RocketMqLoop.sendAsync(
+                                provider,
+                                producer(),
+                                topology.signal(),
+                                route,
+                                delivery.turnId(),
+                                delivery,
+                                null,
+                                THREAD_RESULT));
     }
 
     private void deliverThreadResult(SessionBackend backend, ThreadResultDelivery delivery) {
@@ -400,7 +416,7 @@ public final class RocketMqTurnScheduler implements TurnScheduler, AutoCloseable
 
     @Override
     public void controlChanged(SessionBackend backend, ThreadKey key, String turnId) {
-        enqueue(signals, () -> backend.ownerSignal(key, turnId).ifPresent(this::publishControl));
+        backend.ownerSignal(key, turnId).ifPresent(this::publishControl);
         changed(backend, key);
     }
 
@@ -413,30 +429,38 @@ public final class RocketMqTurnScheduler implements TurnScheduler, AutoCloseable
     @Override
     public void controlChanged(
             SessionBackend backend, TurnSignal signal, DispatchSchedule schedule) {
-        enqueue(signals, () -> publishControl(signal));
+        publishControl(signal);
         changed(backend, signal.thread(), schedule);
     }
 
     private void publishControl(TurnSignal signal) {
         String route = RocketMqLiteRouting.owner(signal.runnerId());
-        RocketMqLoop.send(provider, producer(), topology.ownerSignal(), route, route, signal, null);
+        publishNotice(
+                ownerSignals,
+                () ->
+                        RocketMqLoop.sendAsync(
+                                provider,
+                                producer(),
+                                topology.ownerSignal(),
+                                route,
+                                route,
+                                signal,
+                                null));
     }
 
-    private boolean enqueue(ThreadPoolExecutor executor, Runnable action) {
-        if (closed) return false;
-        try {
-            executor.execute(
-                    () -> {
-                        try {
-                            action.run();
-                        } catch (RuntimeException error) {
-                            if (!closed) report(error);
-                        }
-                    });
-            return true;
-        } catch (RejectedExecutionException saturated) {
-            if (!closed) report(saturated);
-            return false;
+    private void publishNotice(
+            PublicationCapacity capacity, Supplier<CompletionStage<SendReceipt>> send) {
+        try (var permit = capacity.acquire()) {
+            send.get()
+                    .whenComplete(
+                            (receipt, error) -> {
+                                try {
+                                    if (error != null && !closed) report(error);
+                                } finally {
+                                    capacity.complete();
+                                }
+                            });
+            permit.transfer();
         }
     }
 
@@ -547,30 +571,34 @@ public final class RocketMqTurnScheduler implements TurnScheduler, AutoCloseable
 
     @Override
     public void submitted(SessionBackend backend, ThreadKey thread, DispatchSchedule schedule) {
-        publishReserved(backend, schedule.dispatch(), "submit");
+        publishReserved(backend, schedule, "submit");
         changed(null, thread);
     }
 
     @Override
     public void handedOff(SessionBackend backend, ThreadKey thread, DispatchSchedule schedule) {
-        publishReserved(backend, schedule.dispatch(), "ready");
+        publishReserved(backend, schedule, "ready");
         changed(null, thread);
     }
 
     private void publishSchedule(SessionBackend backend, DispatchSchedule schedule) {
-        scheduleCheck(backend, schedule.dispatch(), schedule.delayMillis());
+        scheduleCheck(backend, schedule);
     }
 
-    private void publishReserved(SessionBackend backend, TurnDispatch dispatch, String origin) {
+    private void publishReserved(SessionBackend backend, DispatchSchedule schedule, String origin) {
+        var dispatch = schedule.dispatch();
         var timing = TurnPublishEvent.offer(dispatch, origin);
-        if (addPublication(dispatch, timing)) queueDispatch(backend, dispatch, false, timing);
+        if (addPublication(dispatch, timing))
+            queueDispatch(backend, dispatch, schedule.reservedUntil(), false, timing);
     }
 
     private void publishIfDue(SessionBackend backend, TurnDispatch dispatch, String origin) {
         var timing = TurnPublishEvent.offer(dispatch, origin);
         if (!addPublication(dispatch, timing)) return;
+        long until;
         try {
-            if (!backend.reserveDispatch(dispatch, options.republishAfter())) {
+            until = backend.reserveDispatch(dispatch, options.republishAfter(), 0);
+            if (until == 0) {
                 suppressedPublications.increment();
                 publications.remove(dispatch);
                 if (timing != null) timing.finish("suppressed");
@@ -582,7 +610,7 @@ public final class RocketMqTurnScheduler implements TurnScheduler, AutoCloseable
             if (timing != null) timing.finish("error");
             throw error;
         }
-        queueDispatch(backend, dispatch, "repair".equals(origin), timing);
+        queueDispatch(backend, dispatch, until, "repair".equals(origin), timing);
     }
 
     private boolean addPublication(TurnDispatch dispatch, TurnPublishEvent timing) {
@@ -591,22 +619,45 @@ public final class RocketMqTurnScheduler implements TurnScheduler, AutoCloseable
         return false;
     }
 
-    private void scheduleCheck(SessionBackend backend, TurnDispatch dispatch, long delayMillis) {
+    private void scheduleCheck(SessionBackend backend, DispatchSchedule schedule) {
+        var dispatch = schedule.dispatch();
+        long delayMillis = schedule.delayMillis();
+        long due = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(delayMillis);
         synchronized (pendingDeadlines) {
-            if (closed) return;
             var key = dispatch.thread();
-            var previous = pendingDeadlines.get(key);
-            if (previous == null && pendingDeadlines.size() >= MAX_DEADLINES) return;
-            if (previous != null) {
-                if (previous.dispatch.generation() > dispatch.generation()) return;
-                if (previous.dispatch.equals(dispatch)
-                        && previous.future.getDelay(TimeUnit.MILLISECONDS) <= delayMillis) return;
-                previous.future.cancel(false);
+            while (!closed) {
+                var previous = pendingDeadlines.get(key);
+                long remaining = Math.max(0, due - System.nanoTime());
+                if (previous != null) {
+                    if (previous.dispatch.generation() > dispatch.generation()) return;
+                    if (previous.dispatch.equals(dispatch)
+                            && previous.future.getDelay(TimeUnit.NANOSECONDS) <= remaining) return;
+                    previous.future.cancel(false);
+                } else if (pendingDeadlines.size() >= MAX_DEADLINES) {
+                    if (remaining == 0) break;
+                    // An active owner's expiry is already indexed. Healthy owners renew it.
+                    if (schedule.leaseExpiry()) return;
+                    try {
+                        TimeUnit.NANOSECONDS.timedWait(pendingDeadlines, remaining);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw new DurableException(
+                                DurableException.Code.UNAVAILABLE,
+                                "Turn deadline admission interrupted",
+                                interrupted);
+                    }
+                    continue;
+                }
+                var task =
+                        new DeadlineCheck(
+                                backend, dispatch, delayMillis > 0 ? "deadline" : "ready");
+                task.future = deadlines.schedule(task, remaining, TimeUnit.NANOSECONDS);
+                pendingDeadlines.put(key, task);
+                return;
             }
-            var task = new DeadlineCheck(backend, dispatch, delayMillis > 0 ? "deadline" : "ready");
-            task.future = deadlines.schedule(task, delayMillis, TimeUnit.MILLISECONDS);
-            pendingDeadlines.put(key, task);
         }
+        // A due dispatch does not need a timer slot. The durable generation still fences it.
+        if (!closed) publishIfDue(backend, dispatch, "ready");
     }
 
     private static boolean awaitStage(CompletionStage<Boolean> stage) {
@@ -648,46 +699,107 @@ public final class RocketMqTurnScheduler implements TurnScheduler, AutoCloseable
         }
     }
 
+    private final class QueuedReservation {
+        final SessionBackend backend;
+        final TurnDispatch dispatch;
+        long until;
+        long checked = System.nanoTime();
+
+        QueuedReservation(SessionBackend backend, TurnDispatch dispatch, long until) {
+            this.backend = backend;
+            this.dispatch = dispatch;
+            this.until = until;
+        }
+
+        synchronized boolean valid() {
+            long now = System.nanoTime();
+            if (until > 0 && now - checked >= options.republishAfter().toNanos() / 3) {
+                until = backend.reserveDispatch(dispatch, options.republishAfter(), until);
+                checked = now;
+            }
+            return until > 0;
+        }
+    }
+
+    private void renewQueued() {
+        queuedReservations.forEach(
+                (dispatch, reservation) -> {
+                    try {
+                        if (!reservation.valid()) queuedReservations.remove(dispatch, reservation);
+                    } catch (RuntimeException error) {
+                        if (!closed) report(error);
+                    }
+                });
+    }
+
     private void queueDispatch(
             SessionBackend backend,
             TurnDispatch dispatch,
+            long until,
             boolean repair,
             TurnPublishEvent timing) {
-        boolean queued =
-                queueSend(
-                        () -> {
-                            if (timing != null) timing.sendAt = System.currentTimeMillis();
-                            return RocketMqLoop.sendAsync(
-                                    provider,
-                                    producer(),
-                                    topology.dispatch(),
-                                    null,
-                                    dispatch.id(),
-                                    dispatch,
-                                    null);
-                        },
-                        (receipt, error) -> {
-                            try {
-                                if (error == null) backend.confirmDispatch(dispatch);
-                            } catch (RuntimeException failure) {
-                                error = failure;
-                            } finally {
-                                publications.remove(dispatch);
-                            }
-                            if (timing != null) {
-                                if (receipt != null)
-                                    timing.messageId = receipt.getMessageId().toString();
-                                timing.finish(error == null ? "confirmed" : "error");
-                            }
-                            if (error != null) {
-                                failedPublications.increment();
-                                if (!closed) report(error);
-                            } else if (repair) repairPublications.increment();
-                        });
-        if (!queued) {
-            publications.remove(dispatch);
-            if (!closed) failedPublications.increment();
-            if (timing != null) timing.finish(closed ? "closed" : "queueFull");
+        var reservation = new QueuedReservation(backend, dispatch, until);
+        if (until > 0) queuedReservations.put(dispatch, reservation);
+        boolean queued = false;
+        try {
+            queued =
+                    queueSend(
+                            () -> {
+                                queuedReservations.remove(dispatch, reservation);
+                                if (until > 0 && !reservation.valid())
+                                    throw new DurableException(
+                                            DurableException.Code.FENCED,
+                                            "Turn publication taken over");
+                                if (timing != null) timing.sendAt = System.currentTimeMillis();
+                                return RocketMqLoop.sendAsync(
+                                        provider,
+                                        producer(),
+                                        topology.dispatch(),
+                                        null,
+                                        dispatch.id(),
+                                        dispatch,
+                                        null);
+                            },
+                            (receipt, error) -> {
+                                if (error == null && until > 0)
+                                    queuedReservations.put(dispatch, reservation);
+                                dispatchConfirmations.submit(
+                                        () -> {
+                                            if (error == null) backend.confirmDispatch(dispatch);
+                                        },
+                                        failure -> {
+                                            try {
+                                                queuedReservations.remove(dispatch, reservation);
+                                                publications.remove(dispatch);
+                                                var problem = failure == null ? error : failure;
+                                                if (timing != null) {
+                                                    if (receipt != null)
+                                                        timing.messageId =
+                                                                String.valueOf(
+                                                                        receipt.getMessageId());
+                                                    timing.finish(
+                                                            problem == null
+                                                                    ? "confirmed"
+                                                                    : "error");
+                                                }
+                                                if (problem != null) {
+                                                    failedPublications.increment();
+                                                    if (!closed) report(problem);
+                                                } else if (repair) repairPublications.increment();
+                                            } finally {
+                                                dispatchSends.release();
+                                                drainWhenWritable();
+                                            }
+                                        },
+                                        this::report);
+                            });
+        } finally {
+            if (!queued) {
+                queuedReservations.remove(dispatch, reservation);
+                publications.remove(dispatch);
+                if (!closed) failedPublications.increment();
+                if (timing != null) timing.finish("closed");
+            }
         }
     }
 
@@ -699,29 +811,18 @@ public final class RocketMqTurnScheduler implements TurnScheduler, AutoCloseable
                     try {
                         sending = send.get();
                     } catch (RuntimeException error) {
-                        completeSend(done, null, error);
+                        done.accept(null, error);
                         return;
                     }
-                    sending.whenCompleteAsync(
-                            (receipt, error) -> completeSend(done, receipt, error),
-                            dispatchPublications);
+                    sending.whenComplete(done);
                 };
-        if (closed || !pendingPublications.offer(publication)) return false;
-        if (closed) {
-            pendingPublications.remove(publication);
-            return false;
-        }
-        drainWhenWritable();
-        return true;
-    }
-
-    private void completeSend(
-            BiConsumer<SendReceipt, Throwable> done, SendReceipt receipt, Throwable error) {
-        try {
-            done.accept(receipt, error);
-        } finally {
-            dispatchSends.release();
+        if (closed) return false;
+        try (var permit = queueSpace.acquire()) {
+            if (closed) return false;
+            pendingPublications.add(publication);
+            permit.transfer();
             drainWhenWritable();
+            return true;
         }
     }
 
@@ -746,6 +847,7 @@ public final class RocketMqTurnScheduler implements TurnScheduler, AutoCloseable
                     dispatchSends.release();
                     break;
                 }
+                queueSpace.complete();
                 publication.run();
             }
         } finally {
@@ -800,14 +902,21 @@ public final class RocketMqTurnScheduler implements TurnScheduler, AutoCloseable
             closed = true;
             client = producer;
         }
+        childResults.close();
+        ownerSignals.close();
+        queueSpace.close();
+        leaseRenewals.shutdownNow();
+        queuedReservations.clear();
         signals.shutdownNow();
         dispatchPublications.shutdownNow();
+        dispatchConfirmations.close();
         pendingPublications.clear();
         publications.clear();
         pendingSignals.clear();
         synchronized (pendingDeadlines) {
             deadlines.shutdownNow();
             pendingDeadlines.clear();
+            pendingDeadlines.notifyAll();
         }
         if (ownerLoop != null) ownerLoop.close();
         if (signalLoop != null) signalLoop.close();

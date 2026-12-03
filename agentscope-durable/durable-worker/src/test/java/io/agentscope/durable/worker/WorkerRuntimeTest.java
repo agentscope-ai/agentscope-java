@@ -52,6 +52,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -77,6 +78,61 @@ class WorkerRuntimeTest {
             assertEquals(
                     new Executor.Capabilities(true, true, true, true),
                     worker.localExecutor().capabilities());
+        }
+    }
+
+    @Test
+    void locallyAdmittedToolsRunInOrderWhenAWorkerSlotReturnsWithoutDiscovery() throws Exception {
+        var provider = mock(Executor.class);
+        when(provider.capabilities()).thenReturn(new Executor.Capabilities(true, true, true));
+        var entered = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        var ids = new CopyOnWriteArrayList<String>();
+        when(provider.startExecution(any()))
+                .thenAnswer(
+                        call -> {
+                            ExecutionRequest req = call.getArgument(0);
+                            ids.add(req.executionId());
+                            if (req.equals(request)) {
+                                entered.countDown();
+                                assertTrue(resume.await(15, TimeUnit.SECONDS));
+                            }
+                            return new ExecutionResult(
+                                    ExecutionState.SUCCEEDED,
+                                    "done",
+                                    DurableJson.value("done"),
+                                    null);
+                        });
+        try (var db = JdbcRecordStore.sqlite(directory.resolve("local-offers.db"))) {
+            var store = new TransactionalExecutionStore(db, "remote");
+            try (var worker =
+                    WorkerRuntime.builder()
+                            .executionStore(store)
+                            .resolver(route -> provider)
+                            .parallelism(1)
+                            .build()) {
+                var second =
+                        new ExecutionRequest(
+                                "second", request.thread(), request.turnId(), request.call());
+                var third =
+                        new ExecutionRequest(
+                                "third", request.thread(), request.turnId(), request.call());
+                var result = store.admitBatch(List.of(request, second, third));
+                try {
+                    assertTrue(worker.offer(result.get(0).received().key(), false));
+                    assertTrue(entered.await(5, TimeUnit.SECONDS));
+                    assertTrue(worker.offer(result.get(1).received().key(), false));
+                    assertTrue(worker.offer(result.get(1).received().key(), false));
+                    assertTrue(worker.offer(result.get(2).received().key(), false));
+                } finally {
+                    resume.countDown();
+                }
+                assertTrue(worker.drain(Duration.ofSeconds(10)));
+                assertEquals(
+                        List.of(request.executionId(), second.executionId(), third.executionId()),
+                        ids);
+                assertEquals(ExecutionState.SUCCEEDED, store.query(third).state());
+            }
         }
     }
 

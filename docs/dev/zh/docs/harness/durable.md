@@ -640,6 +640,10 @@ execution 触发处理。每个 RocketMQ Hands 用本地有界 FIFO 发布事件
 默认 256 页。槽位和等候容量都用完时，生产者在开启事件写事务之前等待。
 索引补漏默认每 2 秒运行。Brain 发送工具命令失败后按
 `retryInterval` 安排重试，默认 2 秒。发送确认被记录后，后续投递由 MQ 负责。
+Brain 的 `RocketMqRemoteExecutor.Builder.publicationLimit` 分别限制 EXECUTE 和 CANCEL 从发送到确认落盘的在途数，默认各 2,048。调用方先取得额度，再提交派发意图。确认回写独立于恢复扫描。Hands 的首次执行和恢复各有本地 FIFO，分别可等待 256 个已受理工具。槽位归还时，下一个工具立即尝试认领自己的执行记录。
+
+Turn 派发在本地排队期间按需续订发布预留，发送队列满时向调用方施加背压。Brain 执行槽满时保留原 MQ 投递，等待期间续延消息不可见时间，持久认领后才确认。定向控制和子 Thread 结果通知各有发送额度，普通变更提示使用独立通道。
+
 可分别配置 `RocketMqWorker` 的 `discoveryInterval`、`publicationRepairInterval`
 和 `providerPollInterval`，控制账本发现、Outbox 补漏及 provider 重试间隔。
 用户只需要装配两侧适配；命令待发送记录、结果去重、补发与消费回调由内部管理。

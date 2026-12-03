@@ -105,6 +105,7 @@ import org.apache.rocketmq.client.apis.message.Message;
 import org.apache.rocketmq.client.apis.message.MessageView;
 import org.apache.rocketmq.client.apis.producer.Producer;
 import org.apache.rocketmq.client.apis.producer.ProducerBuilder;
+import org.apache.rocketmq.client.apis.producer.SendReceipt;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -260,6 +261,55 @@ class RocketMqExecutionTest {
             assertEquals(1, first.get(5, TimeUnit.SECONDS));
         } finally {
             senders.shutdownNow();
+        }
+    }
+
+    @Test
+    void commandAndCancellationCreditsBackpressureBeforeStagingWithoutAnyRepairLoop()
+            throws Exception {
+        var producer = mock(Producer.class);
+        var commandAcks = new LinkedBlockingQueue<CompletableFuture<SendReceipt>>();
+        var cancelAcks = new LinkedBlockingQueue<CompletableFuture<SendReceipt>>();
+        when(producer.sendAsync(any()))
+                .thenAnswer(
+                        call -> {
+                            Message msg = call.getArgument(0);
+                            var ack = new CompletableFuture<SendReceipt>();
+                            (TOPOLOGY.controls().equals(msg.getTopic()) ? cancelAcks : commandAcks)
+                                    .add(ack);
+                            return ack;
+                        });
+        var second =
+                new ExecutionRequest("second", request.thread(), request.turnId(), request.call());
+        var callers = Executors.newFixedThreadPool(2);
+        try (var db = open(directory.resolve("brain-publisher.db"));
+                var remote =
+                        RocketMqRemoteExecutor.builder()
+                                .clients(FACTORY, producer, listener -> () -> {})
+                                .publicationLimit(1)
+                                .build()) {
+            remote.bind("hands", new TransactionalSessionBackend(db), LiveEvents.none());
+            remote.startExecution(request);
+            var first = commandAcks.poll(5, TimeUnit.SECONDS);
+            assertTrue(first != null);
+            var waiting = callers.submit(() -> remote.startExecution(second));
+            assertThrows(TimeoutException.class, () -> waiting.get(100, TimeUnit.MILLISECONDS));
+            assertEquals(ExecutionResult.missing(), remote.query(second, null));
+            remote.cancel(request, null);
+            var cancellation = cancelAcks.poll(5, TimeUnit.SECONDS);
+            assertTrue(cancellation != null);
+            first.complete(null);
+            waiting.get(5, TimeUnit.SECONDS);
+            commandAcks.poll(5, TimeUnit.SECONDS).complete(null);
+            var waitingCancel = callers.submit(() -> remote.cancel(second, null));
+            assertThrows(
+                    TimeoutException.class, () -> waitingCancel.get(100, TimeUnit.MILLISECONDS));
+            cancellation.complete(null);
+            waitingCancel.get(5, TimeUnit.SECONDS);
+            cancelAcks.poll(5, TimeUnit.SECONDS).complete(null);
+            assertTrue(commandAcks.isEmpty());
+        } finally {
+            callers.shutdownNow();
         }
     }
 

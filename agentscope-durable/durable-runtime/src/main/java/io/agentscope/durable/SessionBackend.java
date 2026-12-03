@@ -15,6 +15,7 @@
  */
 package io.agentscope.durable;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.databind.JsonNode;
 import io.agentscope.durable.DurableTypes.ActiveTurnCancellation;
 import io.agentscope.durable.DurableTypes.CheckpointMetadata;
@@ -284,7 +285,19 @@ public interface SessionBackend extends AutoCloseable {
     }
 
     /** A publication delay measured using the same storage clock that governs claims. */
-    record DispatchSchedule(TurnDispatch dispatch, long delayMillis) {}
+    record DispatchSchedule(
+            TurnDispatch dispatch,
+            long delayMillis,
+            @JsonIgnore long reservedUntil,
+            @JsonIgnore boolean leaseExpiry) {
+        public DispatchSchedule(TurnDispatch dispatch, long delayMillis) {
+            this(dispatch, delayMillis, 0, false);
+        }
+
+        public DispatchSchedule(TurnDispatch dispatch, long delayMillis, long reservedUntil) {
+            this(dispatch, delayMillis, reservedUntil, false);
+        }
+    }
 
     default Optional<DispatchSchedule> dispatchSchedule(ThreadKey thread) {
         return Optional.empty();
@@ -305,6 +318,11 @@ public interface SessionBackend extends AutoCloseable {
 
     /** Atomically reserves a publication attempt and schedules retry if confirmation is lost. */
     default boolean reserveDispatch(TurnDispatch dispatch, Duration retry) {
+        return reserveDispatch(dispatch, retry, 0) > 0;
+    }
+
+    /** Reserve due work (expectedUntil = 0), or extend the exact attempt while queued locally. */
+    default long reserveDispatch(TurnDispatch dispatch, Duration retry, long expectedUntil) {
         throw new UnsupportedOperationException("Turn dispatch is not supported");
     }
 

@@ -463,8 +463,8 @@ final class NotifyingSessionBackend implements SessionBackend {
     }
 
     @Override
-    public boolean reserveDispatch(TurnDispatch dispatch, Duration retry) {
-        return delegate.reserveDispatch(dispatch, retry);
+    public long reserveDispatch(TurnDispatch dispatch, Duration retry, long expectedUntil) {
+        return delegate.reserveDispatch(dispatch, retry, expectedUntil);
     }
 
     @Override

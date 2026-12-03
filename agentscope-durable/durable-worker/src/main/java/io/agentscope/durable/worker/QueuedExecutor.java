@@ -39,7 +39,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 /**
  * Caller-side Executor with a persistent transport inbox/outbox, hosted by a Brain or backend service.
@@ -154,13 +156,20 @@ public final class QueuedExecutor implements Executor {
     /** A persisted reservation for one send attempt. Its deadline fences delayed failure callbacks. */
     public record Publication(ExecuteBatch batch, long deadline) {}
 
-    private record Staged(List<ExecutionResult> results, Publication publication) {}
+    public record Staged(List<ExecutionResult> results, Publication publication) {}
 
     public List<ExecutionResult> stageBatch(List<ExecutionRequest> requests) {
         var batch = ExecutionMessages.batch(requests);
         ExecutionMessages.validate(batch);
         return records.transaction(
                 key(requests.get(0)), tx -> stageBatch(tx, requests, false).results());
+    }
+
+    /** Stage a directly submitted command and its first publication in one transaction. */
+    public Staged stageExecution(ExecutionRequest request) {
+        var requests = List.of(request);
+        ExecutionMessages.validate(ExecutionMessages.batch(requests));
+        return records.transaction(key(request), tx -> stageBatch(tx, requests, true));
     }
 
     public Publication stageBatch(Lease lease, List<ExecutionRequest> requests) {
@@ -175,8 +184,12 @@ public final class QueuedExecutor implements Executor {
 
     /** The repair deadline and identity are already persisted by the staging transaction. */
     public void publish(Publication publication) {
+        publish(publication, dispatch);
+    }
+
+    private void publish(Publication publication, Consumer<Publication> send) {
         try {
-            dispatch.accept(publication);
+            send.accept(publication);
         } catch (RuntimeException failure) {
             try {
                 publicationFailed(publication);
@@ -252,19 +265,34 @@ public final class QueuedExecutor implements Executor {
     }
 
     public ExecutionResult cancel(ExecutionRequest request, String handle) {
-        ExecutionMessages.validate(ExecutionMessages.command(Kind.CANCEL, request));
+        return cancel(request, false).result();
+    }
+
+    public record Cancellation(ExecutionResult result, Command command) {}
+
+    /** Stage the cancellation and reserve its first send before releasing the Thread transaction. */
+    public Cancellation stageCancellation(ExecutionRequest request) {
+        return cancel(request, true);
+    }
+
+    private Cancellation cancel(ExecutionRequest request, boolean publishNow) {
+        var command = ExecutionMessages.command(Kind.CANCEL, request);
+        ExecutionMessages.validate(command);
         return records.transaction(
                 key(request),
                 tx -> {
                     var state = read(tx, request.executionId());
                     if (state == null) state = create(request);
                     else same(state, request);
+                    boolean send = false;
                     if (!state.cancelled) {
                         state.cancelled = true;
-                        state.nextCancelAt = 0;
+                        send = publishNow && !state.result.state().terminal();
+                        state.nextCancelAt =
+                                send ? Math.addExact(tx.now(), publicationLeaseMillis) : 0;
+                        save(tx, state);
                     }
-                    save(tx, state);
-                    return state.result;
+                    return new Cancellation(state.result, send ? command : null);
                 });
     }
 
@@ -326,6 +354,13 @@ public final class QueuedExecutor implements Executor {
                 throw failure(DurableException.Code.INVALID, "Execution batch is not contiguous");
         }
         return deliver(request.thread(), request.executionId(), events);
+    }
+
+    /** Finish applying a contiguous buffered tail using the identity of the received message. */
+    public void drainReceived(ExecutionRequest request) {
+        while (deliver(request.thread(), request.executionId(), List.of())) {
+            // Each transaction advances at most one page.
+        }
     }
 
     private boolean deliver(ThreadKey thread, String id, List<Event> arriving) {
@@ -438,41 +473,100 @@ public final class QueuedExecutor implements Executor {
     }
 
     public void tick(Consumer<Throwable> errors) {
-        for (var work : records.ready(prefix + "cancel:", 16))
-            advance(work.scope(), work.workId(), errors);
-        for (var work : records.ready(prefix, 100)) advance(work.scope(), work.workId(), errors);
+        repairCancellations(
+                pending -> {
+                    pending.publish(control);
+                    return true;
+                },
+                errors);
+        repairCommands(
+                pending -> {
+                    pending.publish(dispatch);
+                    return true;
+                },
+                errors);
+    }
+
+    /** Recheck and reserve the current durable work only after the transport admits this callback. */
+    @FunctionalInterface
+    public interface PendingSend<T> {
+        void publish(Consumer<T> sender);
+    }
+
+    public void repairCommands(
+            Predicate<PendingSend<Publication>> admit, Consumer<Throwable> errors) {
+        repair(
+                prefix,
+                100,
+                admit,
+                errors,
+                (work, sender) -> advance(work.scope(), work.workId(), sender, null));
+    }
+
+    public void repairCancellations(
+            Predicate<PendingSend<Command>> admit, Consumer<Throwable> errors) {
+        repair(
+                prefix + "cancel:",
+                16,
+                admit,
+                errors,
+                (work, sender) -> advance(work.scope(), work.workId(), null, sender));
+    }
+
+    private <T> void repair(
+            String queue,
+            int limit,
+            Predicate<PendingSend<T>> admit,
+            Consumer<Throwable> errors,
+            BiConsumer<RecordStore.Work, Consumer<T>> process) {
+        for (var work : records.ready(queue, limit)) {
+            try {
+                if (!admit.test(sender -> process.accept(work, sender))) return;
+            } catch (RuntimeException failure) {
+                errors.accept(failure);
+            }
+        }
     }
 
     /** Publishes any newly staged or due work for this execution after the caller's commit. */
     public void tick(ExecutionRequest request, Consumer<Throwable> errors) {
-        advance(key(request), request.executionId(), errors);
-    }
-
-    private void advance(String key, String id, Consumer<Throwable> errors) {
         try {
-            var send = records.transaction(key, tx -> preparePublication(tx, id));
-            if (send != null) send.run();
+            advance(key(request), request.executionId(), dispatch, control);
         } catch (RuntimeException failure) {
             errors.accept(failure);
         }
     }
 
-    private Runnable preparePublication(RecordStore.Transaction tx, String id) {
+    private void advance(
+            String key, String id, Consumer<Publication> send, Consumer<Command> cancel) {
+        var action = records.transaction(key, tx -> preparePublication(tx, id, send, cancel));
+        if (action != null) action.run();
+    }
+
+    private Runnable preparePublication(
+            RecordStore.Transaction tx,
+            String id,
+            Consumer<Publication> send,
+            Consumer<Command> cancel) {
         var state = read(tx, id);
         if (state == null || state.result.state().terminal()) return null;
         boolean ahead = state.receivedSequence > state.deliveredSequence;
         long now = tx.now();
-        if (state.cancelled && state.nextCancelAt >= 0 && state.nextCancelAt <= now) {
+        if (cancel != null
+                && state.cancelled
+                && state.nextCancelAt >= 0
+                && state.nextCancelAt <= now) {
             state.nextCancelAt = Math.addExact(now, publicationLeaseMillis);
             save(tx, state);
-            var cancel = ExecutionMessages.command(Kind.CANCEL, state.request);
-            return () -> control.accept(cancel);
+            var command = ExecutionMessages.command(Kind.CANCEL, state.request);
+            return () -> cancel.accept(command);
         }
+        if (send == null) return null;
         if (ahead && tx.get(eventKey(id, state.deliveredSequence + 1)) != null)
             return () -> deliver(state.request.thread(), id, List.of());
         if (!state.cancelled && !state.dispatchConfirmed && state.nextSendAt <= now) {
             var publication = reserveBatch(tx, state.batchId, now);
-            return () -> publish(publication);
+            return () -> publish(publication, send);
         }
         return null;
     }

@@ -1023,8 +1023,9 @@ public final class TransactionalSessionBackend implements SessionBackend {
                                     && schedule.delayMillis() == 0
                                     && schedule.dispatch().turnId().equals(receipt.turnId());
                     if (first && grace > 0) {
-                        reservePublication(
-                                state, schedule.dispatch(), Math.addExact(state.tx.now(), grace));
+                        long until = Math.addExact(state.tx.now(), grace);
+                        reservePublication(state, schedule.dispatch(), until);
+                        schedule = new DispatchSchedule(schedule.dispatch(), 0, until);
                         state.tx.put("", DurableJson.value(state));
                     }
                     return new SubmissionUpdate(receipt, schedule, first);
@@ -1759,7 +1760,9 @@ public final class TransactionalSessionBackend implements SessionBackend {
                 ? null
                 : new DispatchSchedule(
                         state.thread.dispatch,
-                        Math.max(0, state.thread.dispatchPublicationAt - now));
+                        Math.max(0, state.thread.dispatchPublicationAt - now),
+                        0,
+                        state.thread.dispatchLeaseEpoch != 0);
     }
 
     @Override
@@ -1789,7 +1792,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
     }
 
     @Override
-    public boolean reserveDispatch(TurnDispatch dispatch, Duration retry) {
+    public long reserveDispatch(TurnDispatch dispatch, Duration retry, long expectedUntil) {
         long retryMillis = positive(retry);
         return change(
                 dispatch.thread(),
@@ -1797,10 +1800,12 @@ public final class TransactionalSessionBackend implements SessionBackend {
                     s.scheduleUnchanged = true;
                     if (!dispatch.equals(s.thread.dispatch)
                             || s.thread.dispatchPublicationAt < 0
-                            || s.thread.dispatchPublicationAt > now) return false;
+                            || (expectedUntil == 0
+                                    ? s.thread.dispatchPublicationAt > now
+                                    : s.thread.dispatchPublicationAt != expectedUntil)) return 0L;
                     long next = Math.addExact(now, retryMillis);
                     reservePublication(s, dispatch, next);
-                    return true;
+                    return next;
                 });
     }
 
@@ -2545,7 +2550,10 @@ public final class TransactionalSessionBackend implements SessionBackend {
                         new CommitUpdate(
                                 receipt,
                                 state.firstHandoffPublication
-                                        ? new DispatchSchedule(state.thread.dispatch, 0)
+                                        ? new DispatchSchedule(
+                                                state.thread.dispatch,
+                                                0,
+                                                state.thread.dispatchPublicationAt)
                                         : state.scheduleUnchanged
                                                 ? null
                                                 : dispatchSchedule(state, state.tx.now()),
@@ -3006,7 +3014,12 @@ public final class TransactionalSessionBackend implements SessionBackend {
                         jobView(state, child.parent.executionId(), child, true),
                         settledAt);
         state.tx.put("thread-result-out:" + child.id, DurableJson.value(result));
-        state.tx.schedule(THREAD_RESULTS, child.id, settledAt, DurableJson.value(delivery));
+        // The committing publisher gets its normal delivery window before orphan repair is due.
+        state.tx.schedule(
+                THREAD_RESULTS,
+                child.id,
+                Math.addExact(settledAt, state.handoffPublicationGrace),
+                DurableJson.value(delivery));
         state.delivery = delivery;
     }
 

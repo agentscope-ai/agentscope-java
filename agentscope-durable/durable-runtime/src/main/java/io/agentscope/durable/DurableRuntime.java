@@ -118,6 +118,8 @@ public final class DurableRuntime implements AutoCloseable {
     private final Predicate<Throwable> retryableFailure;
     private final LiveEvents liveEvents;
     private final String owner = UUID.randomUUID().toString();
+    private static final int MAX_WAITING_DISPATCHES = 1024;
+    private final Map<TurnDispatch, Active> waitingDispatches = new LinkedHashMap<>();
     private final ConcurrentHashMap<ThreadKey, Active> active = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<ThreadKey, Throwable> failures = new ConcurrentHashMap<>();
     private final Set<SessionKey> pendingWakeups = ConcurrentHashMap.newKeySet();
@@ -718,7 +720,31 @@ public final class DurableRuntime implements AutoCloseable {
                 return CompletableFuture.completedFuture(false);
         }
         var invocation = new Active(dispatch);
-        if (!offer(dispatch.thread(), invocation, Source.MQ)) invocation.completion.complete(false);
+        // Keep the broker delivery pending until the Thread is durably claimed.
+        synchronized (active) {
+            while (accepting.get()
+                    && !closed.get()
+                    && !active.containsKey(dispatch.thread())
+                    && capacity.availablePermits() == 0) {
+                var queued = waitingDispatches.get(dispatch);
+                if (queued != null) {
+                    scheduling.duplicate();
+                    return queued.completion;
+                }
+                if (waitingDispatches.size() < MAX_WAITING_DISPATCHES) {
+                    waitingDispatches.put(dispatch, invocation);
+                    return invocation.completion;
+                }
+                try {
+                    active.wait();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return CompletableFuture.completedFuture(false);
+                }
+            }
+            if (!offer(dispatch.thread(), invocation, Source.MQ))
+                invocation.completion.complete(false);
+        }
         return invocation.completion;
     }
 
@@ -799,18 +825,34 @@ public final class DurableRuntime implements AutoCloseable {
             capacity.release();
             next = invocation.next;
             wakeAgain = invocation.wakeAgain;
+            if (next != null && !offer(key, next, Source.MQ)) next.completion.complete(false);
+            var pending = waitingDispatches.values().iterator();
+            while (capacity.availablePermits() > 0 && pending.hasNext()) {
+                var waiting = pending.next();
+                pending.remove();
+                if (!offer(waiting.dispatch.thread(), waiting, Source.MQ))
+                    waiting.completion.complete(false);
+            }
             active.notifyAll();
         }
         invocation.completion.complete(false);
-        if (next != null) {
-            if (!offer(key, next, Source.MQ)) next.completion.complete(false);
-        } else if (wakeAgain) offer(key, null, Source.SESSION_HINT);
+        if (next == null && wakeAgain) offer(key, null, Source.SESSION_HINT);
+    }
+
+    private void stopWaitingDispatches() {
+        synchronized (active) {
+            for (var waiting : waitingDispatches.values()) waiting.completion.complete(false);
+            waitingDispatches.clear();
+            active.notifyAll();
+        }
     }
 
     /** Stops new admission and lets current invocations reach their next durable boundary. */
     public boolean drain(Duration timeout) throws InterruptedException {
         if (timeout.isNegative()) throw new IllegalArgumentException("Negative drain timeout");
-        if (accepting.getAndSet(false)
+        boolean wasAccepting = accepting.getAndSet(false);
+        stopWaitingDispatches();
+        if (wasAccepting
                 && wakeupSubscription != null
                 && backend.wakeups() instanceof TurnScheduler scheduler) scheduler.quiesce();
         long deadline = System.nanoTime() + timeout.toNanos();
@@ -1280,6 +1322,7 @@ public final class DurableRuntime implements AutoCloseable {
     public void close() {
         if (!closed.compareAndSet(false, true)) return;
         accepting.set(false);
+        stopWaitingDispatches();
         synchronized (subscriptions) {
             subscriptions.forEach(SessionEventSubscription::close);
         }
