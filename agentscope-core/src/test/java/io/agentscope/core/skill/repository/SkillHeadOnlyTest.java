@@ -111,6 +111,33 @@ class SkillHeadOnlyTest {
     }
 
     @Test
+    @DisplayName("out-of-root symbolic links are rejected; in-root resources still read")
+    void symlinkContainment() throws IOException {
+        Path dir = writeSkill("linked", "# Body", "references/inside.txt", 32);
+        Path outside = Files.createFile(baseDir.resolve("outside-secret.txt"));
+
+        // A link inside the skill directory pointing OUTSIDE the skill root: rejected
+        Files.createSymbolicLink(
+                dir.resolve("references/escape.txt").toAbsolutePath(), outside.toAbsolutePath());
+        assertEquals(
+                Optional.empty(),
+                SkillFileSystemHelper.readResourceFromDir(dir, "references/escape.txt"));
+
+        // A normal in-root resource keeps reading (guard must not over-reject)
+        Optional<String> inside =
+                SkillFileSystemHelper.readResourceFromDir(dir, "references/inside.txt");
+        assertTrue(inside.isPresent(), "in-root resource must remain readable");
+
+        // SKILL.md containment: a relocated SKILL.md link that points outside is rejected
+        Files.createSymbolicLink(
+                dir.resolve("linked-skill").toAbsolutePath(), baseDir.toAbsolutePath());
+        Path relocatedRoot = dir.resolve("linked-skill");
+        assertThrows(
+                RuntimeException.class,
+                () -> SkillFileSystemHelper.readFullMarkdownFromDir(relocatedRoot));
+    }
+
+    @Test
     @DisplayName("path traversal and missing files read as empty")
     void sanitizeAndMissing() throws IOException {
         Path dir = writeSkill("safe", "# Body", null, 0);

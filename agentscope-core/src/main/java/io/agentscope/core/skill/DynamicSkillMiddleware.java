@@ -554,8 +554,28 @@ public class DynamicSkillMiddleware implements MiddlewareBase {
      * tree cannot be walked, keeping the signature deterministic.
      */
     private static void hashDirManifest(MessageDigest md, Path dir) {
+        Path realRoot;
+        try {
+            realRoot = dir.toRealPath();
+        } catch (IOException e) {
+            md.update(dir.toString().getBytes(StandardCharsets.UTF_8));
+            return;
+        }
         try (var walk = Files.walk(dir)) {
             walk.filter(Files::isRegularFile)
+                    .filter(
+                            f -> {
+                                // The manifest follows the same containment rule as the
+                                // reads: skip entries whose real path leaves the skill
+                                // directory (a symlinked file would leak outside state).
+                                Path real;
+                                try {
+                                    real = f.toRealPath();
+                                } catch (IOException e) {
+                                    return false;
+                                }
+                                return real.startsWith(realRoot);
+                            })
                     .sorted()
                     .forEach(
                             f -> {

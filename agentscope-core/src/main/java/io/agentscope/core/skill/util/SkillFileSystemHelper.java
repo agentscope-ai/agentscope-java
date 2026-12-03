@@ -105,6 +105,27 @@ public final class SkillFileSystemHelper {
     }
 
     /** Lists readable relative support-file paths for a skill's missing-resource response. */
+    /**
+     * Resolves {@code target} to its real path and enforces containment inside {@code
+     * rootDir} on that real path. Returns the real path, or {@code null} when the target
+     * does not exist (dangling link) or resolves outside the root through a symbolic link.
+     */
+    private static Path containedRealPath(Path target, Path rootDir) {
+        Path realRoot;
+        try {
+            realRoot = rootDir.toRealPath();
+        } catch (IOException e) {
+            return null;
+        }
+        try {
+            Path realTarget = target.toRealPath();
+            return realTarget.startsWith(realRoot) ? realTarget : null;
+        } catch (IOException e) {
+            // Dangling symbolic link (or unreadable parent): nothing readable to serve
+            return null;
+        }
+    }
+
     public static List<String> listResourcePaths(Path originDir) {
         List<String> entries = new ArrayList<>();
         try (var stream = Files.walk(originDir)) {
@@ -326,8 +347,14 @@ public final class SkillFileSystemHelper {
      * @return the SKILL.md content as written on disk
      */
     public static String readFullMarkdownFromDir(Path originDir) {
+        Path skillFile = requireSkillFile(originDir);
+        Path realFile = containedRealPath(skillFile, originDir);
+        if (realFile == null) {
+            throw new RuntimeException(
+                    "SKILL.md resolves outside the skill directory: " + originDir);
+        }
         try {
-            return Files.readString(requireSkillFile(originDir), StandardCharsets.UTF_8);
+            return Files.readString(realFile, StandardCharsets.UTF_8);
         } catch (IOException e) {
             throw new RuntimeException("Failed to read SKILL.md from: " + originDir, e);
         }
@@ -362,6 +389,14 @@ public final class SkillFileSystemHelper {
         if (!target.startsWith(originDir.normalize())) {
             return Optional.empty();
         }
+        // The spelling check above cannot see symbolic links: an in-root link resolving
+        // outside the skill directory must be rejected on its REAL path, otherwise the
+        // read below would follow the link out of the boundary.
+        Path realTarget = containedRealPath(target, originDir);
+        if (realTarget == null) {
+            return Optional.empty();
+        }
+        target = realTarget;
         if (!Files.isRegularFile(target) || !Files.isReadable(target)) {
             return Optional.empty();
         }
