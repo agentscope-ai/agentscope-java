@@ -71,6 +71,7 @@ public final class RocketMqWorker implements AutoCloseable {
     private static final int PUBLICATION_COMMIT_BATCH = 8;
     private static final int ADMISSION_BATCH_REQUESTS = 128;
     private final int publicationSlots;
+    private volatile boolean readyBacklog;
     private final ExecutorService publishers;
     private final CommitBatcher<List<ExecutionRequest>, List<Admission>> admissions;
     private final CommitBatcher<PublicationOutcome, Boolean> confirmations;
@@ -160,7 +161,7 @@ public final class RocketMqWorker implements AutoCloseable {
                         new OutboxDispatch(
                                 ExecutionUpdates.LIMIT,
                                 PUBLICATION_LEASE,
-                                this::tryAcquirePublication,
+                                key -> !readyBacklog && tryAcquirePublication(key),
                                 this::submitPublication,
                                 publishing::remove));
         worker =
@@ -369,6 +370,8 @@ public final class RocketMqWorker implements AutoCloseable {
                                 reserved.add(key);
                                 return true;
                             });
+            // A full scan found older work. Give it first access until a scan leaves capacity.
+            readyBacklog = claimed.size() == slots;
             if (claimTiming != null) claimTiming.outcome = claimed.isEmpty() ? "empty" : "acquired";
             for (var item : claimed) {
                 submitPublication(item);
@@ -438,7 +441,7 @@ public final class RocketMqWorker implements AutoCloseable {
             }
             var ackTiming = ExecutionTransferEvent.start("publication-ack");
             try {
-                confirmations.submit(new PublicationOutcome(publication, confirmed));
+                confirmations.submitCooperatively(new PublicationOutcome(publication, confirmed));
                 if (ackTiming != null) ackTiming.outcome = "committed";
             } finally {
                 if (ackTiming != null) {

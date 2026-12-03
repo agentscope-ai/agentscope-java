@@ -119,12 +119,18 @@ public final class TransactionalExecutionStore implements ExecutionStore {
         String turnId;
         long sequence;
 
-        static TerminalOutboxEvent of(State state) {
+        boolean reserved;
+
+        static TerminalOutboxEvent of(State state, Publication page) {
             if (!TYPE.isEnabled()) return null;
             var event = new TerminalOutboxEvent();
             event.executionId = state.request.executionId();
             event.turnId = state.request.turnId();
             event.sequence = state.sequence;
+            event.reserved =
+                    page != null
+                            && page.events().get(page.events().size() - 1).sequence()
+                                    == state.sequence;
             return event;
         }
     }
@@ -286,16 +292,7 @@ public final class TransactionalExecutionStore implements ExecutionStore {
                                     state.sequence
                                             - state.appended.size()
                                             - state.publishedSequence);
-            var keys = new ArrayList<String>(older);
-            for (int i = 1; i <= older; i++) keys.add(eventKey(state.publishedSequence + i));
-            state.tx.prefetch(keys);
-            var events = new ArrayList<Event>(count);
-            for (var part : keys) {
-                var value = state.tx.get(part);
-                if (value == null)
-                    throw failure(DurableException.Code.CONFLICT, "Execution outbox has a gap");
-                events.add(DurableJson.convert(value, Event.class));
-            }
+            var events = readEvents(state, state.publishedSequence, older);
             events.addAll(state.appended.subList(0, count - older));
             page = reservePage(state, events, direct.lease());
         }
@@ -347,7 +344,11 @@ public final class TransactionalExecutionStore implements ExecutionStore {
                                 return new Mutation<>(
                                         value,
                                         pending,
-                                        sealed ? TerminalOutboxEvent.of(state) : null);
+                                        sealed
+                                                ? TerminalOutboxEvent.of(
+                                                        state,
+                                                        delivery == null ? null : delivery.page)
+                                                : null);
                             });
             if (committed.timing() != null) committed.timing().commit();
             if (committed.pendingEvents() && (delivery == null || !delivery.dispatch()))
@@ -542,15 +543,29 @@ public final class TransactionalExecutionStore implements ExecutionStore {
     private static List<Event> pending(State state, int limit) {
         return state == null || state.publishedSequence == state.sequence
                 ? List.of()
-                : readPage(state, state.publishedSequence, state.sequence, limit);
+                : readEvents(
+                        state,
+                        state.publishedSequence,
+                        (int) Math.min(limit, state.sequence - state.publishedSequence));
     }
 
-    private static List<Event> readPage(State state, long after, long through, int limit) {
-        int count = (int) Math.min(limit, through - after);
-        var page = state.tx.parts("event:", eventKey(after), count);
-        if (page.size() != count)
-            throw failure(DurableException.Code.CONFLICT, "Execution outbox has a gap");
-        return page.stream().map(part -> DurableJson.convert(part.value(), Event.class)).toList();
+    private static List<String> eventKeys(long after, int count) {
+        var keys = new ArrayList<String>(count);
+        for (int i = 1; i <= count; i++) keys.add(eventKey(after + i));
+        return keys;
+    }
+
+    private static List<Event> readEvents(State state, long after, int count) {
+        var keys = eventKeys(after, count);
+        state.tx.prefetch(keys);
+        var events = new ArrayList<Event>(count);
+        for (var key : keys) {
+            var value = state.tx.get(key);
+            if (value == null)
+                throw failure(DurableException.Code.CONFLICT, "Execution outbox has a gap");
+            events.add(DurableJson.convert(value, Event.class));
+        }
+        return events;
     }
 
     public Optional<Publication> claimPublication(String key, int limit, Duration lease) {
@@ -568,6 +583,11 @@ public final class TransactionalExecutionStore implements ExecutionStore {
         return records.claimReady(
                 "hands-events:" + prefix,
                 slots,
+                root -> {
+                    long after = root.path("publishedSequence").asLong();
+                    return eventKeys(
+                            after, (int) Math.min(limit, root.path("sequence").asLong() - after));
+                },
                 (work, tx) -> {
                     if (!eligible.test(work.scope())) return null;
                     var result = claimPublication(tx, limit, lease);

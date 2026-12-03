@@ -1088,6 +1088,15 @@ public final class JdbcRecordStore implements RecordStore {
 
     @Override
     public <T> List<T> claimReady(String queue, int limit, BiFunction<Work, Transaction, T> claim) {
+        return claimReady(queue, limit, null, claim);
+    }
+
+    @Override
+    public <T> List<T> claimReady(
+            String queue,
+            int limit,
+            Function<JsonNode, List<String>> parts,
+            BiFunction<Work, Transaction, T> claim) {
         if (dialect != Dialect.POSTGRESQL) return RecordStore.super.claimReady(queue, limit, claim);
         checkKey(queue, 256, "queue");
         checkLimit(limit);
@@ -1127,6 +1136,7 @@ public final class JdbcRecordStore implements RecordStore {
                             }
                         }
                     }
+                    if (parts != null) prefetchReadyParts(scopes, parts);
                     var results = new ArrayList<T>();
                     for (var work : ready) {
                         var value = claim.apply(work, scopes.opened.get(work.scope()));
@@ -1134,6 +1144,40 @@ public final class JdbcRecordStore implements RecordStore {
                     }
                     return results;
                 });
+    }
+
+    private void prefetchReadyParts(Scopes scopes, Function<JsonNode, List<String>> select)
+            throws SQLException {
+        var scopeKeys = new ArrayList<String>();
+        var partKeys = new ArrayList<String>();
+        for (var entry : scopes.opened.entrySet()) {
+            var tx = entry.getValue();
+            var root = tx.get("");
+            if (root == null) continue;
+            for (var key : select.apply(root)) {
+                if (key.isEmpty() || tx.reads.containsKey(key)) continue;
+                scopeKeys.add(entry.getKey());
+                partKeys.add(key);
+                tx.reads.put(key, null);
+            }
+        }
+        if (partKeys.isEmpty()) return;
+        try (var statement =
+                scopes.connection.prepareStatement(
+                        "SELECT p.record_key,p.part_key,p.payload FROM unnest(?::text[],?::text[])"
+                                + " AS requested(record_key,part_key) JOIN durable_parts p"
+                                + " USING(record_key,part_key)")) {
+            statement.setObject(1, scopeKeys.toArray(String[]::new));
+            statement.setObject(2, partKeys.toArray(String[]::new));
+            try (var rows = scopes.query(statement, "part.prefetch-ready")) {
+                while (rows.next()) {
+                    scopes.opened
+                            .get(rows.getString(1))
+                            .reads
+                            .put(rows.getString(2), rows.getString(3));
+                }
+            }
+        }
     }
 
     @Override

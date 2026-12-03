@@ -184,6 +184,18 @@ public interface RecordStore extends AutoCloseable {
         return claimed;
     }
 
+    /**
+     * Claim ready scopes and optionally prefetch the immutable parts needed by the callback.
+     * The selector only observes the locked root. Each callback must remain correct without a cache.
+     */
+    default <T> List<T> claimReady(
+            String queue,
+            int limit,
+            Function<JsonNode, List<String>> parts,
+            BiFunction<Work, Transaction, T> claim) {
+        return claimReady(queue, limit, claim);
+    }
+
     /** Apply independent scope mutations, acquiring scopes in the supplied order. */
     default <T> List<T> mutateScopes(
             List<String> scopes, String operation, BiFunction<String, Transaction, T> change) {

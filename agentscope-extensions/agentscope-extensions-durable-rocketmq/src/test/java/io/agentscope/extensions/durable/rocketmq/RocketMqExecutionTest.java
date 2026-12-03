@@ -219,6 +219,48 @@ class RocketMqExecutionTest {
     }
 
     @Test
+    void fullConfirmationBatchMakesProgressWhileAnEarlierIndependentCommitIsBlocked()
+            throws Exception {
+        var blocked = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var senders = Executors.newFixedThreadPool(3);
+        try (var commits =
+                new CommitBatcher<Integer, Integer>(
+                        "test-confirm",
+                        2,
+                        3,
+                        values -> {
+                            if (values.contains(1)) {
+                                blocked.countDown();
+                                try {
+                                    if (!release.await(10, TimeUnit.SECONDS))
+                                        throw new AssertionError("commit blocked");
+                                } catch (InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                    throw new AssertionError(e);
+                                }
+                            } else {
+                                assertEquals(List.of(2, 3), values.stream().sorted().toList());
+                            }
+                            return values;
+                        })) {
+            var first = senders.submit(() -> commits.submitCooperatively(1));
+            try {
+                assertTrue(blocked.await(5, TimeUnit.SECONDS));
+                var second = senders.submit(() -> commits.submitCooperatively(2));
+                var third = senders.submit(() -> commits.submitCooperatively(3));
+                assertEquals(2, second.get(5, TimeUnit.SECONDS));
+                assertEquals(3, third.get(5, TimeUnit.SECONDS));
+            } finally {
+                release.countDown();
+            }
+            assertEquals(1, first.get(5, TimeUnit.SECONDS));
+        } finally {
+            senders.shutdownNow();
+        }
+    }
+
+    @Test
     void appliesDefaultCapacitiesToTheResultAndCommandConsumers() throws Exception {
         var factory = mock(ClientServiceProvider.class);
         var results = mock(LitePushConsumerBuilder.class, RETURNS_SELF);

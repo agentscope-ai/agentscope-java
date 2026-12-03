@@ -86,6 +86,33 @@ class ScopedWorkStoreTest {
     }
 
     @Test
+    void readyBatchPrefetchUsesEachScopesOwnCursorAndKeepsMissingPartsAbsent() {
+        for (var key : List.of("alpha", "beta")) {
+            store.transaction(
+                    key,
+                    tx -> {
+                        var next = key.equals("alpha") ? "event:2" : "event:7";
+                        tx.put("", DurableJson.value(next));
+                        tx.put(next, DurableJson.value(key));
+                        tx.put("event:1", DurableJson.value("older"));
+                        tx.schedule("events", key, 0, DurableJson.value(key));
+                        return null;
+                    });
+        }
+        var rows =
+                store.claimReady(
+                        "events",
+                        2,
+                        root -> List.of(root.asText(), "absent"),
+                        (work, tx) -> {
+                            var next = tx.get("").asText();
+                            assertNull(tx.get("absent"));
+                            return tx.get(next).asText();
+                        });
+        assertEquals(List.of("alpha", "beta"), rows.stream().sorted().toList());
+    }
+
+    @Test
     void batchSeedsKeepExistingStateAndRollbackAllCursorUpdates() {
         var seed =
                 new RecordStore.ScopeSeed(

@@ -46,11 +46,26 @@ final class CommitBatcher<I, O> implements AutoCloseable {
     }
 
     O submit(I input) {
+        return submit(input, false);
+    }
+
+    /** A full queue of independent confirmations can be committed by an existing sender. */
+    O submitCooperatively(I input) {
+        return submit(input, true);
+    }
+
+    private O submit(I input, boolean help) {
+        List<Submission<I, O>> batch = null;
         var result = new CompletableFuture<O>();
         synchronized (pending) {
             if (closed || !pending.offer(new Submission<>(input, System.nanoTime(), result)))
                 throw unavailable("Durable commit queue is full or closed", null);
+            if (help && pending.size() >= limit) {
+                batch = new ArrayList<>(limit);
+                pending.drainTo(batch, limit);
+            }
         }
+        if (batch != null && !batch.isEmpty()) complete(batch);
         try {
             return result.get();
         } catch (InterruptedException interrupted) {
@@ -78,16 +93,7 @@ final class CommitBatcher<I, O> implements AutoCloseable {
                     if (next == null) break;
                     batch.add(next);
                 }
-                try {
-                    var results = commit.apply(batch.stream().map(Submission::input).toList());
-                    if (results.size() != batch.size())
-                        throw new IllegalStateException("Incomplete durable batch result");
-                    for (int i = 0; i < batch.size(); i++)
-                        batch.get(i).result().complete(results.get(i));
-                } catch (RuntimeException | Error failure) {
-                    for (var item : batch) item.result().completeExceptionally(failure);
-                    if (failure instanceof Error fatal) throw fatal;
-                }
+                complete(batch);
                 batch.clear();
             }
         } catch (InterruptedException interrupted) {
@@ -99,6 +105,18 @@ final class CommitBatcher<I, O> implements AutoCloseable {
                 pending.drainTo(batch);
             }
             batch.forEach(item -> item.result().completeExceptionally(failure));
+        }
+    }
+
+    private void complete(List<Submission<I, O>> batch) {
+        try {
+            var results = commit.apply(batch.stream().map(Submission::input).toList());
+            if (results.size() != batch.size())
+                throw new IllegalStateException("Incomplete durable batch result");
+            for (int i = 0; i < batch.size(); i++) batch.get(i).result().complete(results.get(i));
+        } catch (RuntimeException | Error failure) {
+            for (var item : batch) item.result().completeExceptionally(failure);
+            if (failure instanceof Error fatal) throw fatal;
         }
     }
 

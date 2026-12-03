@@ -731,7 +731,7 @@ Committed commands, Worker admissions, and outbox events trigger delivery by exe
 When a tool result and its final output are durable, RocketMQ Hands can reserve the next contiguous
 outbox page in that same transaction using an available publication slot. Sending starts after
 commit. If the slot is busy, an earlier page is in flight, or the sender exits, indexed repair
-delivers the remaining events. The cursor advances only on broker confirmation.
+delivers the remaining events. When a scan fills the available slots, the next scan has priority over new results. PostgreSQL reads outstanding events for the claimed executions together. After broker confirmation, senders can commit a full batch of independent cursors while another batch is in progress.
 Indexed repair defaults to two seconds. After a tool command send fails, Brain schedules a
 retry using `retryInterval` (two seconds by default). Once send confirmation is recorded,
 MQ handles delivery.
