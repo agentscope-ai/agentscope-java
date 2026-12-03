@@ -728,10 +728,15 @@ The Brain transport ledger and ObjectStore automatically reuse the SessionBacken
 Runtime binds, starts, and closes the remote Executor. Users do not repeat the store, backend, or
 route name. The Worker host supplies its execution ledger, tool Executor, and authorization policy.
 Committed commands, Worker admissions, and outbox events trigger delivery by execution.
-When a tool result and its final output are durable, RocketMQ Hands can reserve the next contiguous
-outbox page in that same transaction using an available publication slot. Sending starts after
-commit. If the slot is busy, an earlier page is in flight, or the sender exits, indexed repair
-delivers the remaining events. When a scan fills the available slots, the next scan has priority over new results. PostgreSQL reads outstanding events for the claimed executions together. After broker confirmation, senders can commit a full batch of independent cursors while another batch is in progress.
+RocketMQ Hands keeps a bounded FIFO on each worker. The first unpublished event and its publication
+lease commit together. The worker sends the page after commit. An acknowledgement advances the
+cursor and reserves any remaining events for the same worker. A healthy worker renews leases on
+pages with a long queue or send time. Shared indexed recovery picks up abandoned or failed sends.
+The receiver deduplicates redeliveries by execution and sequence.
+
+`publicationSlots` controls concurrent sends through cursor confirmation (default 32).
+`publicationQueueCapacity` adds waiting capacity (default 256 pages). Once this capacity and
+all slots are reserved, producers wait before opening an event-writing transaction.
 Indexed repair defaults to two seconds. After a tool command send fails, Brain schedules a
 retry using `retryInterval` (two seconds by default). Once send confirmation is recorded,
 MQ handles delivery.

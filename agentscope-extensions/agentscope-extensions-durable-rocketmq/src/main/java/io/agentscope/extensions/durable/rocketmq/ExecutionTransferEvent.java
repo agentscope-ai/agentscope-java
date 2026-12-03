@@ -40,11 +40,10 @@ final class ExecutionTransferEvent extends Event {
     String batchId;
     long bornMillis;
     long pendingSinceMillis;
-    int activePublications;
-    long deferredWakeups;
+    int queueDepth;
+    int requestedPages;
     String origin;
     int attempt;
-    long waitNanos;
     String outcome = "error";
     long sequence;
 

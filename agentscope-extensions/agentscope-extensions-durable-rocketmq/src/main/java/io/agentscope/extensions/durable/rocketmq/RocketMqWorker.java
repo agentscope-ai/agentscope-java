@@ -24,7 +24,6 @@ import io.agentscope.durable.ExecutionMessages;
 import io.agentscope.durable.ExecutionMessages.Command;
 import io.agentscope.durable.ExecutionMessages.ExecuteBatch;
 import io.agentscope.durable.ExecutionMessages.Kind;
-import io.agentscope.durable.ExecutionThreads;
 import io.agentscope.durable.Executor;
 import io.agentscope.durable.store.ObjectStore;
 import io.agentscope.durable.store.RecordStore;
@@ -40,14 +39,9 @@ import io.agentscope.durable.worker.WorkerRuntime;
 import io.agentscope.extensions.durable.rocketmq.RocketMqLoop.Subscription;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import org.apache.rocketmq.client.apis.ClientConfiguration;
@@ -70,14 +64,9 @@ public final class RocketMqWorker implements AutoCloseable {
     private static final Duration PUBLICATION_LEASE = Duration.ofSeconds(30);
     private static final int PUBLICATION_COMMIT_BATCH = 8;
     private static final int ADMISSION_BATCH_REQUESTS = 128;
-    private final int publicationSlots;
-    private volatile boolean readyBacklog;
-    private final ExecutorService publishers;
+    private final LocalPublicationQueue publications;
     private final CommitBatcher<List<ExecutionRequest>, List<Admission>> admissions;
-    private final CommitBatcher<PublicationOutcome, Boolean> confirmations;
-    private final Set<String> publishing = ConcurrentHashMap.newKeySet();
-
-    private final LongAdder deferredPublicationWakeups = new LongAdder();
+    private final CommitBatcher<PublicationOutcome, Optional<Publication>> confirmations;
 
     private RocketMqWorker(Builder builder) {
         name = builder.name;
@@ -153,17 +142,26 @@ public final class RocketMqWorker implements AutoCloseable {
                         builder.errors,
                         builder.objects,
                         builder.records);
+        publications =
+                new LocalPublicationQueue(
+                        builder.publicationSlots,
+                        builder.publicationQueueCapacity,
+                        PUBLICATION_LEASE,
+                        this::renewPublications,
+                        this::publish,
+                        loop::report);
         store =
                 new TransactionalExecutionStore(
                         builder.records,
                         name,
-                        key -> wakePublications(),
+                        key -> {},
                         new OutboxDispatch(
+                                publications.capacity(),
                                 ExecutionUpdates.LIMIT,
                                 PUBLICATION_LEASE,
-                                key -> !readyBacklog && tryAcquirePublication(key),
-                                this::submitPublication,
-                                publishing::remove));
+                                publications::acquire,
+                                publications::submit,
+                                publications::release));
         worker =
                 WorkerRuntime.builder()
                         .executionStore(store)
@@ -177,8 +175,6 @@ public final class RocketMqWorker implements AutoCloseable {
                         .retryMaximum(builder.retryMaximum)
                         .onError(loop::report)
                         .build();
-        publicationSlots = builder.publicationSlots;
-        publishers = ExecutionThreads.create(publicationSlots, "durable-hands-publish");
         admissions =
                 new CommitBatcher<>(
                         "durable-hands-admit",
@@ -189,8 +185,10 @@ public final class RocketMqWorker implements AutoCloseable {
                 new CommitBatcher<>(
                         "durable-hands-confirm",
                         PUBLICATION_COMMIT_BATCH,
-                        publicationSlots,
-                        store::finishPublications);
+                        builder.publicationSlots,
+                        batch ->
+                                store.finishAndContinue(
+                                        batch, ExecutionUpdates.LIMIT, PUBLICATION_LEASE));
     }
 
     public static Builder builder() {
@@ -200,10 +198,12 @@ public final class RocketMqWorker implements AutoCloseable {
     /** Starts the complete Hands host, including MQ delivery and the WorkerRuntime engine. */
     public void start() {
         loop.ensureOpen();
+        publications.start();
         worker.start();
         try {
             loop.start(this::receiveBatch, this::scanPublications, interval);
-            controls.start(this::receiveControl, null, interval);
+            controls.start(
+                    this::receiveControl, publications::renewOwned, PUBLICATION_LEASE.dividedBy(4));
         } catch (RuntimeException failure) {
             close();
             throw failure;
@@ -329,85 +329,32 @@ public final class RocketMqWorker implements AutoCloseable {
         if (received.runnable()) worker.offer(received.key(), received.recovery());
     }
 
-    private void wakePublications() {
-        if (publishing.size() >= publicationSlots
-                || !loop.wake("hands-outbox", this::publishPending))
-            deferredPublicationWakeups.increment();
+    private List<Boolean> renewPublications(List<ClaimedPublication> pages) {
+        return store.renewPublications(pages, PUBLICATION_LEASE);
     }
 
     private void scanPublications() {
-        var timing = ExecutionTransferEvent.start("publication-scan");
-        if (timing != null) {
-            timing.activePublications = publishing.size();
-            timing.deferredWakeups = deferredPublicationWakeups.sum();
-        }
+        int credits = publications.reserveRepair();
+        var timing = ExecutionTransferEvent.start("publication-claim");
         try {
-            publishPending();
-            if (timing != null) timing.outcome = "scanned";
+            var claimed =
+                    store.claimPublications(credits, ExecutionUpdates.LIMIT, PUBLICATION_LEASE);
+            if (timing != null) {
+                timing.origin = "expired-outbox";
+                timing.outcome = claimed.isEmpty() ? "empty" : "acquired";
+            }
+            for (var page : claimed) {
+                publications.submit(page);
+                credits--;
+            }
         } finally {
+            publications.release(credits);
             if (timing != null) timing.commit();
         }
     }
 
-    private void publishPending() {
-        int free = publicationSlots - publishing.size();
-        if (free <= 0) return;
-        fillPublications(free);
-    }
-
-    private void fillPublications(int slots) {
-        var claimTiming = ExecutionTransferEvent.start("publication-claim");
-        var reserved = new HashSet<String>();
-        try {
-            var claimed =
-                    store.claimPublications(
-                            slots,
-                            ExecutionUpdates.LIMIT,
-                            PUBLICATION_LEASE,
-                            key -> {
-                                if (reserved.contains(key)) return true;
-                                if (!tryAcquirePublication(key)) return false;
-                                reserved.add(key);
-                                return true;
-                            });
-            // A full scan found older work. Give it first access until a scan leaves capacity.
-            readyBacklog = claimed.size() == slots;
-            if (claimTiming != null) claimTiming.outcome = claimed.isEmpty() ? "empty" : "acquired";
-            for (var item : claimed) {
-                submitPublication(item);
-                reserved.remove(item.key());
-            }
-        } finally {
-            // Includes stale ready rows, rollback and rejected dispatch during shutdown.
-            reserved.forEach(publishing::remove);
-            if (claimTiming != null) {
-                claimTiming.origin = "ready-index";
-                claimTiming.commit();
-            }
-        }
-    }
-
-    private synchronized boolean tryAcquirePublication(String key) {
-        return publishing.size() < publicationSlots && publishing.add(key);
-    }
-
-    private void submitPublication(ClaimedPublication item) {
-        publishers.execute(
-                () -> {
-                    boolean confirmed = false;
-                    try {
-                        publish(item.publication());
-                        confirmed = true;
-                    } catch (RuntimeException failure) {
-                        loop.report(failure);
-                    } finally {
-                        publishing.remove(item.key());
-                        if (confirmed) wakePublications();
-                    }
-                });
-    }
-
-    private void publish(Publication publication) {
+    private Optional<Publication> publish(Publication publication) {
+        Optional<Publication> next;
         var batch = ExecutionUpdates.of(publication.events());
         var timings =
                 batch.events().stream()
@@ -441,7 +388,9 @@ public final class RocketMqWorker implements AutoCloseable {
             }
             var ackTiming = ExecutionTransferEvent.start("publication-ack");
             try {
-                confirmations.submitCooperatively(new PublicationOutcome(publication, confirmed));
+                next =
+                        confirmations.submitCooperatively(
+                                new PublicationOutcome(publication, confirmed));
                 if (ackTiming != null) ackTiming.outcome = "committed";
             } finally {
                 if (ackTiming != null) {
@@ -451,6 +400,7 @@ public final class RocketMqWorker implements AutoCloseable {
                 }
             }
         }
+        return next;
     }
 
     public WorkerRuntime.Status status() {
@@ -470,7 +420,7 @@ public final class RocketMqWorker implements AutoCloseable {
         if (!loop.drainAdmissions(remaining(deadline))
                 || !controls.drainAdmissions(remaining(deadline))) return false;
         if (!worker.drain(remaining(deadline))) return false;
-        while (!publishing.isEmpty() || !store.pendingPublications(1).isEmpty()) {
+        while (publications.outstanding() != 0 || !store.pendingPublications(1).isEmpty()) {
             if (System.nanoTime() >= deadline) return false;
             Thread.sleep(Math.min(25, Math.max(1, remaining(deadline).toMillis())));
         }
@@ -484,10 +434,10 @@ public final class RocketMqWorker implements AutoCloseable {
     /** Stops delivery/execution loops and clients created from clientConfiguration. */
     @Override
     public void close() {
+        publications.close();
         worker.close();
         controls.close();
         loop.close();
-        publishers.shutdownNow();
         admissions.close();
         confirmations.close();
         if (ownsClients) close(producer);
@@ -523,6 +473,7 @@ public final class RocketMqWorker implements AutoCloseable {
         private int controlCacheSize = 32;
         private int controlConsumptionThreads = 8;
         private int publicationSlots = 32;
+        private int publicationQueueCapacity = 256;
         private Duration discoveryInterval = Duration.ofSeconds(2);
         private Duration publicationRepairInterval = Duration.ofSeconds(2);
         private Duration providerPollInterval = Duration.ofSeconds(1);
@@ -629,6 +580,14 @@ public final class RocketMqWorker implements AutoCloseable {
             if (value < 1 || value > 64)
                 throw new IllegalArgumentException("Publication slots must be 1..64");
             publicationSlots = value;
+            return this;
+        }
+
+        /** Number of additional committed pages that can wait behind the publication slots. */
+        public Builder publicationQueueCapacity(int value) {
+            if (value < 1 || value > Integer.MAX_VALUE - 64)
+                throw new IllegalArgumentException("Invalid publication queue capacity");
+            publicationQueueCapacity = value;
             return this;
         }
 

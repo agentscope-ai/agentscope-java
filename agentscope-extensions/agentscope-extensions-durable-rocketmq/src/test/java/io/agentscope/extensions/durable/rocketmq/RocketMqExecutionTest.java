@@ -65,6 +65,8 @@ import io.agentscope.durable.Wakeups;
 import io.agentscope.durable.agentscope.AgentScopeAdapter;
 import io.agentscope.durable.store.RecordStore;
 import io.agentscope.durable.worker.TransactionalExecutionStore;
+import io.agentscope.durable.worker.TransactionalExecutionStore.OutboxDispatch;
+import io.agentscope.durable.worker.TransactionalExecutionStore.PublicationOutcome;
 import io.agentscope.extensions.durable.jdbc.FileObjectStore;
 import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
 import java.nio.charset.StandardCharsets;
@@ -87,6 +89,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -836,6 +839,206 @@ class RocketMqExecutionTest {
     }
 
     @Test
+    void fullPublicationQueueBackpressuresBeforeAdmissionAndKeepsHealthyPagesLocal()
+            throws Exception {
+        var lease = Duration.ofSeconds(1);
+        var ledger = new AtomicReference<TransactionalExecutionStore>();
+        var entered = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        var thirdAttempt = new CountDownLatch(1);
+        var sent = new CopyOnWriteArrayList<String>();
+        var errors = new CopyOnWriteArrayList<Throwable>();
+        var producer = Executors.newSingleThreadExecutor();
+        var second =
+                new ExecutionRequest("second", request.thread(), request.turnId(), request.call());
+        var third =
+                new ExecutionRequest("third", request.thread(), request.turnId(), request.call());
+        try (var db = open(directory.resolve("bounded-local-outbox.db"));
+                var queue =
+                        new LocalPublicationQueue(
+                                1,
+                                1,
+                                lease,
+                                pages -> ledger.get().renewPublications(pages, lease),
+                                page -> {
+                                    if (entered.getCount() > 0) {
+                                        entered.countDown();
+                                        try {
+                                            if (!resume.await(
+                                                    AWAIT_DEADLINE_SECONDS, TimeUnit.SECONDS))
+                                                throw new IllegalStateException(
+                                                        "Publisher timed out");
+                                        } catch (InterruptedException interrupted) {
+                                            Thread.currentThread().interrupt();
+                                            throw new IllegalStateException(interrupted);
+                                        }
+                                    }
+                                    sent.add(page.events().get(0).request().executionId());
+                                    return ledger.get()
+                                            .finishAndContinue(
+                                                    List.of(new PublicationOutcome(page, true)),
+                                                    16,
+                                                    lease)
+                                            .get(0);
+                                },
+                                errors::add)) {
+            var store =
+                    new TransactionalExecutionStore(
+                            db,
+                            "hands",
+                            key -> {
+                                throw new AssertionError("Unexpected shared publication hint");
+                            },
+                            new OutboxDispatch(
+                                    queue.capacity(),
+                                    16,
+                                    lease,
+                                    queue::acquire,
+                                    queue::submit,
+                                    queue::release));
+            ledger.set(store);
+            queue.start();
+            store.admit(request);
+            assertTrue(entered.await(AWAIT_DEADLINE_SECONDS, TimeUnit.SECONDS));
+            store.admit(second);
+            var admitted =
+                    producer.submit(
+                            () -> {
+                                thirdAttempt.countDown();
+                                return store.admit(third);
+                            });
+            try {
+                assertTrue(thirdAttempt.await(AWAIT_DEADLINE_SECONDS, TimeUnit.SECONDS));
+                assertThrows(TimeoutException.class, () -> admitted.get(50, TimeUnit.MILLISECONDS));
+                assertEquals(ExecutionResult.missing(), store.query(third));
+                long until = System.nanoTime() + lease.multipliedBy(2).toNanos();
+                do {
+                    queue.renewOwned();
+                    assertTrue(store.claimPublications(2, 16, lease).isEmpty());
+                    Thread.sleep(50);
+                } while (System.nanoTime() < until);
+                assertEquals(2, queue.outstanding());
+            } finally {
+                resume.countDown();
+            }
+            admitted.get(AWAIT_DEADLINE_SECONDS, TimeUnit.SECONDS);
+            await(() -> queue.outstanding() == 0);
+            assertEquals(
+                    List.of(request.executionId(), second.executionId(), third.executionId()),
+                    sent);
+            assertTrue(errors.isEmpty(), errors::toString);
+        } finally {
+            resume.countDown();
+            producer.shutdownNow();
+        }
+    }
+
+    @Test
+    void losingTheLocalQueueAfterCommitLeavesTheSamePageForSharedRecovery() throws Exception {
+        var lease = Duration.ofMillis(200);
+        var producer = Executors.newSingleThreadExecutor();
+        var waiting = new CountDownLatch(1);
+        try (var db = open(directory.resolve("lost-local-outbox.db"));
+                var queue =
+                        new LocalPublicationQueue(
+                                1,
+                                1,
+                                lease,
+                                pages -> {
+                                    throw new AssertionError("Stopped owner renewed");
+                                },
+                                page -> {
+                                    throw new AssertionError("Stopped owner sent a page");
+                                },
+                                error -> {
+                                    throw new AssertionError(error);
+                                })) {
+            // Model the process stopping after COMMIT and before a sender dequeues the page.
+            var store =
+                    new TransactionalExecutionStore(
+                            db,
+                            "hands",
+                            key -> {},
+                            new OutboxDispatch(
+                                    queue.capacity(),
+                                    16,
+                                    lease,
+                                    queue::acquire,
+                                    queue::submit,
+                                    queue::release));
+            var key = store.admitBatch(List.of(request)).get(0).received().key();
+            var expected = store.pendingEvents(key, 16);
+            assertEquals(1, expected.size());
+            queue.acquire(1);
+            var rejected =
+                    producer.submit(
+                            () -> {
+                                waiting.countDown();
+                                return assertThrows(DurableException.class, () -> queue.acquire(1))
+                                        .code();
+                            });
+            assertTrue(waiting.await(AWAIT_DEADLINE_SECONDS, TimeUnit.SECONDS));
+            queue.close();
+            assertEquals(
+                    DurableException.Code.UNAVAILABLE,
+                    rejected.get(AWAIT_DEADLINE_SECONDS, TimeUnit.SECONDS));
+            var successor = new TransactionalExecutionStore(db, "hands");
+            await(() -> !successor.pendingPublications(1).isEmpty());
+            var recovered = successor.claimPublications(1, 16, Duration.ofSeconds(5));
+            assertEquals(1, recovered.size());
+            assertEquals(expected, recovered.get(0).publication().events());
+            successor.finishPublication(recovered.get(0).publication(), true);
+            assertTrue(successor.pendingEvents(key, 16).isEmpty());
+        } finally {
+            producer.shutdownNow();
+        }
+    }
+
+    @Test
+    void pausedQueueDiscardsAPageAlreadyTakenOverAndReleasesItsCredit() throws Exception {
+        var lease = Duration.ofMillis(200);
+        try (var db = open(directory.resolve("paused-local-outbox.db"))) {
+            var successor = new TransactionalExecutionStore(db, "hands");
+            try (var queue =
+                    new LocalPublicationQueue(
+                            1,
+                            1,
+                            lease,
+                            pages -> successor.renewPublications(pages, lease),
+                            page -> {
+                                throw new AssertionError("Stale owner sent the page");
+                            },
+                            error -> {
+                                throw new AssertionError(error);
+                            })) {
+                var original =
+                        new TransactionalExecutionStore(
+                                db,
+                                "hands",
+                                key -> {},
+                                new OutboxDispatch(
+                                        queue.capacity(),
+                                        16,
+                                        lease,
+                                        queue::acquire,
+                                        queue::submit,
+                                        queue::release));
+                original.admit(request);
+                assertEquals(1, queue.outstanding());
+                await(() -> !successor.pendingPublications(1).isEmpty());
+                var reclaimed = successor.claimPublications(1, 16, Duration.ofSeconds(5)).get(0);
+                queue.renewOwned();
+                assertEquals(0, queue.outstanding());
+                assertEquals(
+                        reclaimed.publication().events(),
+                        successor.pendingEvents(reclaimed.key(), 16));
+                successor.finishPublication(reclaimed.publication(), true);
+                assertTrue(successor.pendingEvents(reclaimed.key(), 16).isEmpty());
+            }
+        }
+    }
+
+    @Test
     void blockedPublicationLeavesCapacityForAnotherExecution() throws Exception {
         var producer = mock(Producer.class);
         var blockedStarted = new CountDownLatch(1);
@@ -1102,7 +1305,8 @@ class RocketMqExecutionTest {
                                         broker.consumer(true),
                                         broker.consumer(TOPOLOGY.controls()))
                                 .authorize(command -> {})
-                                .pollInterval(POLL)
+                                .discoveryInterval(POLL)
+                                .publicationRepairInterval(Duration.ofHours(1))
                                 .build();
                 var second =
                         RocketMqWorker.builder()
@@ -1114,7 +1318,8 @@ class RocketMqExecutionTest {
                                         broker.consumer(true),
                                         broker.consumer(TOPOLOGY.controls()))
                                 .authorize(command -> {})
-                                .pollInterval(POLL)
+                                .discoveryInterval(POLL)
+                                .publicationRepairInterval(Duration.ofHours(1))
                                 .build()) {
             first.start();
             second.start();
@@ -1126,6 +1331,25 @@ class RocketMqExecutionTest {
             finish.countDown();
             var ledger = new TransactionalExecutionStore(secondStore, "hands");
             await(() -> ledger.query(request).state() == ExecutionState.SUCCEEDED);
+            String key = secondStore.keys("execution-pool:", null, 2).get(0);
+            await(() -> ledger.pendingEvents(key, 16).isEmpty());
+            assertTrue(
+                    broker.events.stream()
+                            .anyMatch(
+                                    message -> {
+                                        var batch =
+                                                DurableJson.parse(
+                                                        StandardCharsets.UTF_8
+                                                                .decode(message.getBody())
+                                                                .toString());
+                                        for (var event : batch.path("events"))
+                                            if ("SUCCEEDED"
+                                                    .equals(
+                                                            event.path("result")
+                                                                    .path("state")
+                                                                    .asText())) return true;
+                                        return false;
+                                    }));
             assertEquals(1, starts.get());
         } finally {
             finish.countDown();

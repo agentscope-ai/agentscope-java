@@ -60,6 +60,7 @@ import io.agentscope.durable.store.RecordStore;
 import io.agentscope.durable.worker.QueuedExecutor.Publication;
 import io.agentscope.durable.worker.TransactionalExecutionStore.ClaimedPublication;
 import io.agentscope.durable.worker.TransactionalExecutionStore.OutboxDispatch;
+import io.agentscope.durable.worker.TransactionalExecutionStore.PublicationOutcome;
 import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
 import java.nio.file.Path;
 import java.sql.DriverManager;
@@ -506,9 +507,10 @@ class QueuedExecutorTest {
             var observer = new TransactionalExecutionStore(records, "hands");
             var direct =
                     new OutboxDispatch(
+                            2,
                             16,
                             Duration.ofMillis(100),
-                            ignored -> true,
+                            count -> {},
                             claim -> {
                                 assertEquals(completed, observer.query(request));
                                 assertEquals(
@@ -518,7 +520,7 @@ class QueuedExecutorTest {
                             },
                             key -> fail("submitted slot released by writer"));
             var store = new TransactionalExecutionStore(records, "hands", key -> {}, direct);
-            var key = store.receive(ExecutionMessages.command(Kind.EXECUTE, request)).key();
+            var key = observer.receive(ExecutionMessages.command(Kind.EXECUTE, request)).key();
             var work = store.claim(key, "worker", Duration.ofSeconds(5)).orElseThrow();
             store.begin(work, false);
             assertTrue(store.update(work, completed));
@@ -538,33 +540,66 @@ class QueuedExecutorTest {
     }
 
     @Test
-    void terminalWriteKeepsReadyWorkWhenCapacityIsFullOrAHeadIsInFlight() {
-        for (boolean inFlight : List.of(false, true)) {
-            try (var records = open(directory.resolve("outbox-fallback-" + inFlight + ".db"))) {
-                var direct =
-                        new OutboxDispatch(
-                                16,
-                                Duration.ofSeconds(5),
-                                ignored -> inFlight,
-                                claim -> fail("unexpected dispatch"),
-                                key -> fail("no slot acquired"));
-                var store = new TransactionalExecutionStore(records, "hands", key -> {}, direct);
-                var key = store.receive(ExecutionMessages.command(Kind.EXECUTE, request)).key();
-                var head =
-                        inFlight
-                                ? store.claimPublication(key, 16, Duration.ofSeconds(10))
-                                        .orElseThrow()
-                                : null;
-                var work = store.claim(key, "worker", Duration.ofSeconds(5)).orElseThrow();
-                store.begin(work, false);
-                assertTrue(store.update(work, completed));
-                if (head != null) {
-                    assertTrue(store.claimPublication(key, 16, Duration.ofSeconds(1)).isEmpty());
-                    assertTrue(store.finishPublication(head, true));
-                }
-                var next = store.claimPublication(key, 16, Duration.ofSeconds(1)).orElseThrow();
-                assertEquals(completed, next.events().get(next.events().size() - 1).result());
-            }
+    void confirmationReservesTheTailFromAnotherWriterWithoutDiscovery() {
+        try (var records = open(directory.resolve("outbox-continuation.db"))) {
+            var received = new ArrayList<ClaimedPublication>();
+            var returned = new AtomicInteger();
+            var original =
+                    new TransactionalExecutionStore(
+                            records,
+                            "hands",
+                            key -> fail("discovery hint"),
+                            new OutboxDispatch(
+                                    2,
+                                    1,
+                                    Duration.ofSeconds(5),
+                                    count -> {},
+                                    received::add,
+                                    returned::addAndGet));
+            var other =
+                    new TransactionalExecutionStore(
+                            records,
+                            "hands",
+                            key -> fail("discovery hint"),
+                            new OutboxDispatch(
+                                    2,
+                                    1,
+                                    Duration.ofSeconds(5),
+                                    count -> {},
+                                    page -> fail("head already owned"),
+                                    returned::addAndGet));
+            var key = original.admitBatch(List.of(request, request)).get(0).received().key();
+            var work = other.claim(key, "worker", Duration.ofSeconds(5)).orElseThrow();
+            other.begin(work, false);
+            assertTrue(other.update(work, completed));
+            assertEquals(1, returned.get());
+            assertEquals(1, received.size());
+            assertTrue(original.pendingPublications(8).isEmpty());
+            var first = received.get(0).publication();
+            var next =
+                    original.finishAndContinue(
+                                    List.of(new PublicationOutcome(first, true)),
+                                    1,
+                                    Duration.ofSeconds(5))
+                            .get(0)
+                            .orElseThrow();
+            assertEquals(2L, next.events().get(0).sequence());
+            assertEquals(completed, next.events().get(0).result());
+            assertTrue(other.claimPublication(key, 1, Duration.ofSeconds(5)).isEmpty());
+            assertEquals(
+                    List.of(false, true),
+                    original.renewPublications(
+                            List.of(received.get(0), new ClaimedPublication(key, next)),
+                            Duration.ofSeconds(5)));
+            assertFalse(original.finishPublication(first, true));
+            assertTrue(
+                    original.finishAndContinue(
+                                    List.of(new PublicationOutcome(next, true)),
+                                    1,
+                                    Duration.ofSeconds(5))
+                            .get(0)
+                            .isEmpty());
+            assertTrue(other.pendingEvents(key, 8).isEmpty());
         }
     }
 
@@ -590,17 +625,18 @@ class QueuedExecutorTest {
                             })
                     .when(broken)
                     .transaction(any(), any());
-            var releases = new ArrayList<String>();
+            var releases = new ArrayList<Integer>();
             var direct =
                     new OutboxDispatch(
+                            2,
                             16,
                             Duration.ofSeconds(5),
-                            ignored -> true,
+                            count -> {},
                             item -> fail("uncommitted result dispatched"),
                             releases::add);
             var store = new TransactionalExecutionStore(broken, "hands", ignored -> {}, direct);
             assertThrows(IllegalStateException.class, () -> store.update(work, completed));
-            assertEquals(List.of(key), releases);
+            assertEquals(List.of(1), releases);
             assertEquals(ExecutionState.PENDING, ledger.query(request).state());
             assertTrue(ledger.update(work, completed));
             assertEquals(
@@ -641,17 +677,18 @@ class QueuedExecutorTest {
                             })
                     .when(retrying)
                     .transaction(any(), any());
-            var releases = new ArrayList<String>();
+            var releases = new ArrayList<Integer>();
             var direct =
                     new OutboxDispatch(
+                            2,
                             16,
                             Duration.ofSeconds(5),
-                            ignored -> true,
+                            count -> {},
                             claim -> fail("page from rolled back transaction"),
                             releases::add);
             var store = new TransactionalExecutionStore(retrying, "hands", ignored -> {}, direct);
             assertTrue(store.update(work, completed));
-            assertEquals(List.of(key), releases);
+            assertEquals(List.of(1), releases);
             assertEquals(completed, ledger.query(request));
             assertEquals(2, ledger.pendingEvents(key, 16).size());
         }

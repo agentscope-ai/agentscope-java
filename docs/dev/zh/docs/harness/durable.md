@@ -631,10 +631,14 @@ worker.start();
 Brain 的传输账本与 ObjectStore 自动复用 SessionBackend 的本地存储，Runtime 负责绑定、
 启动和关闭远程 Executor；用户不再重复传入 store、backend 或 route name。Worker 的执行
 账本、工具 Executor 和授权策略由宿主提供。命令入库、Worker 受理和 Outbox 事件提交后按
-execution 触发处理。工具结果和最终输出落盘时，RocketMQ Hands 可以用空闲发布槽在同一事务中预留下一批连续事件。
-事务提交后才开始发送。发布槽已满、前一批还在发送或发送进程退出时，由索引补漏继续投递。
-一次扫描填满可用槽位后，下一轮优先处理已排队的执行。PostgreSQL 一次读取本批执行缺少的事件。
-Broker 确认后才推进发布游标。确认积压成批时，已有发送线程可并行提交互相独立的游标。索引补漏默认每 2 秒运行。Brain 发送工具命令失败后按
+execution 触发处理。每个 RocketMQ Hands 用本地有界 FIFO 发布事件。第一批待发事件与发布租约一起落盘，
+事务提交后开始发送。Broker 确认后，Hands 在推进游标的事务中为同一执行预留下一批事件。
+排队或发送时间较长时，健康的 Hands 会续租。发布者退出或投递失败后，共享索引负责恢复，
+接收方按执行 ID 和事件序号去重。
+
+`publicationSlots` 控制发送至游标确认的并发数，默认 32。`publicationQueueCapacity` 提供额外的本地等候容量，
+默认 256 页。槽位和等候容量都用完时，生产者在开启事件写事务之前等待。
+索引补漏默认每 2 秒运行。Brain 发送工具命令失败后按
 `retryInterval` 安排重试，默认 2 秒。发送确认被记录后，后续投递由 MQ 负责。
 可分别配置 `RocketMqWorker` 的 `discoveryInterval`、`publicationRepairInterval`
 和 `providerPollInterval`，控制账本发现、Outbox 补漏及 provider 重试间隔。
