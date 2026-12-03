@@ -46,8 +46,8 @@ bash agentscope-examples/durable/integrated/tool-in-sandbox/run.sh
 | Scenario | Demonstrates | artifactId | Configuration prefix |
 | --- | --- | --- | --- |
 | [`sse-echo-tool`](brain-hands/sse-echo-tool/README.en.md) | Separate Brain and Hands with SSE commands and HTTP results | `agentscope-durable-example-sse-echo-tool` | `durable.sse-echo-tool` |
-| [`echo-tool`](brain-hands/echo-tool/README.en.md) | RocketMQ 5 separates Brain and echo Hands | `agentscope-durable-example-echo-tool` | `durable.echo-tool` |
-| [`tool-in-sandbox`](brain-hands/tool-in-sandbox/README.en.md) | RocketMQ 5 separates Brain and Sandbox Hands; Hands persists resource bindings and execution records | `agentscope-durable-example-brain-hands-tool-in-sandbox` | `durable.brain-hands-tool-in-sandbox` |
+| [`echo-tool`](brain-hands/echo-tool/README.en.md) | Brain and Hands exchange echo commands and results through RocketMQ 5 message queues | `agentscope-durable-example-echo-tool` | `durable.echo-tool` |
+| [`tool-in-sandbox`](brain-hands/tool-in-sandbox/README.en.md) | Sandbox tools over RocketMQ 5 message queues (default) or SSE/HTTP | `agentscope-durable-example-brain-hands-tool-in-sandbox` | `durable.brain-hands-tool-in-sandbox` |
 
 Each scenario remains one Maven module, but Brain and Hands have separate Java launchers and
 example files, packaged as `<artifactId>-brain.jar` and `<artifactId>-hands.jar`. There is no

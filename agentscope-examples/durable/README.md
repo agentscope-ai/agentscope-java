@@ -44,8 +44,8 @@ bash agentscope-examples/durable/integrated/tool-in-sandbox/run.sh
 | 场景 | 演示内容 | artifactId | 配置前缀 |
 | --- | --- | --- | --- |
 | [`sse-echo-tool`](brain-hands/sse-echo-tool/README.md) | 两个 JVM 通过 SSE 派发命令、通过 HTTP 回传结果 | `agentscope-durable-example-sse-echo-tool` | `durable.sse-echo-tool` |
-| [`echo-tool`](brain-hands/echo-tool/README.md) | RocketMQ 5 分离 Brain 与 echo Hands | `agentscope-durable-example-echo-tool` | `durable.echo-tool` |
-| [`tool-in-sandbox`](brain-hands/tool-in-sandbox/README.md) | RocketMQ 5 分离 Brain 与 Sandbox Hands；Hands 持久化资源绑定与执行账本 | `agentscope-durable-example-brain-hands-tool-in-sandbox` | `durable.brain-hands-tool-in-sandbox` |
+| [`echo-tool`](brain-hands/echo-tool/README.md) | Brain 与 Hands 通过 RocketMQ 5 消息队列交换 Echo 命令和结果 | `agentscope-durable-example-echo-tool` | `durable.echo-tool` |
+| [`tool-in-sandbox`](brain-hands/tool-in-sandbox/README.md) | 通过 RocketMQ 5 消息队列（默认）或 SSE/HTTP 调用 Hands 沙箱工具 | `agentscope-durable-example-brain-hands-tool-in-sandbox` | `durable.brain-hands-tool-in-sandbox` |
 
 每个场景保留一个 Maven 模块，但 Brain 与 Hands 有各自的 Java 启动类和示例文件，分别打包为
 `<artifactId>-brain.jar` 和 `<artifactId>-hands.jar`。不再通过 `role` 参数切换职责，也不在一个

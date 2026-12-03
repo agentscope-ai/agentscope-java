@@ -1,4 +1,4 @@
-# 无 MQ 的 Brain 与 Hands 双进程示例
+# Brain 与 Hands 通过 SSE 和 HTTP 执行 Echo 工具
 
 [English](README.en.md)
 

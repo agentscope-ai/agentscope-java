@@ -273,9 +273,9 @@ checks that its controlled file effect happens once:
 bash agentscope-examples/durable/integrated/tool-in-sandbox/run.sh
 ```
 
-For separate Brain and Hands processes, try the [brokerless SSE echo example](../agentscope-examples/durable/brain-hands/sse-echo-tool/README.en.md) or the
+For separate Brain and Hands processes, try the [SSE/HTTP echo example](../agentscope-examples/durable/brain-hands/sse-echo-tool/README.en.md) or the
 [RocketMQ echo example](../agentscope-examples/durable/brain-hands/echo-tool/README.en.md), then
-the [queued Sandbox example](../agentscope-examples/durable/brain-hands/tool-in-sandbox/README.en.md).
+the [RocketMQ or SSE Sandbox example](../agentscope-examples/durable/brain-hands/tool-in-sandbox/README.en.md).
 Brain–Hands separation is optional; it does not require every tool to become a
 remote service.
 

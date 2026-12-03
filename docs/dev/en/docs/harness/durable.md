@@ -639,7 +639,7 @@ Use `executionStore(customStore)` only for a custom Hands ledger. Brain continue
 | MQ Worker service | RocketMqRemoteExecutor → command queue → RocketMqWorker → execution updates |
 | Worker-initiated HTTP | SseHandsExecutor → persistent commands → SseHandsWorker → HTTP results |
 
-### Worker-initiated SSE without a broker
+### Worker-initiated SSE
 
 The HTTP extension provides `SseHandsExecutor` and `SseHandsWorker`. A Worker opens one
 outbound command stream and can execute tools for several Sessions concurrently. The Brain
@@ -818,7 +818,7 @@ next native reasoning boundary. Queued Model Worker progress uses a tagged model
 the call identity, generation, sequence and terminal flag. Consumers repair missing hints
 from the durable output ledger.
 
-`pollInterval` controls database discovery when the RocketMQ scheduler is absent. Session hints
+When Brain discovers runnable work in the database, `pollInterval` controls the polling interval. Session hints
 scope that discovery to the changed Session. `releaseDelay` controls how long unsettled work
 waits after its lease is released. The scheduler arms a local timer for deadlines returned by
 committed state changes and attempts to reserve the captured dispatch when the timer fires.
@@ -1381,7 +1381,7 @@ aggregator. Durable's `durable-standalone` profile also includes them for standa
 builds and checks. Each scenario has its own launcher at
 `agentscope-examples/durable/{integrated|brain-hands}/{scenario}/run.sh`.
 Integrated scenarios are quickstart, http-server and tool-in-sandbox; brain-hands scenarios are
-echo-tool, sse-echo-tool and tool-in-sandbox. Run from the repository root:
+`echo-tool` (RocketMQ message queues), `sse-echo-tool` (SSE/HTTP) and `tool-in-sandbox` (RocketMQ or SSE/HTTP). Run from the repository root:
 
 ```sh
 bash agentscope-examples/durable/integrated/quickstart/run.sh
@@ -1391,7 +1391,7 @@ bash agentscope-examples/durable/brain-hands/echo-tool/run.sh --compile-only
 bash agentscope-examples/durable/brain-hands/tool-in-sandbox/run.sh --compile-only
 ```
 
-For a brokerless two-process run, launch Brain in one terminal. When it prints its listening address, launch Hands in a second terminal. The offline model and SQLite stores run locally.
+To run the SSE echo example, launch Brain in one terminal. When it prints its listening address, launch Hands in a second terminal. The offline model and SQLite stores run locally.
 
 ```sh
 bash agentscope-examples/durable/brain-hands/sse-echo-tool/run.sh brain http://127.0.0.1:8088/hands/

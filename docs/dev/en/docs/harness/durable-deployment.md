@@ -10,7 +10,7 @@ The local quickstart runs the application, Brain, and an offline model in one JV
 | --- | --- | --- | --- |
 | Local quickstart | The embedded DurableRuntime schedules Turns from LocalBackend | The example uses an offline model and runs in one JVM | The application subscribes through the Java Session API |
 | Production with RocketMQ | The submitter publishes a readiness message. A Brain consumes it and claims the Turn in PostgreSQL | RocketMQ topics carry commands, controls, and execution updates | Agent API streams committed events from PostgreSQL and live previews from Redis |
-| Production without RocketMQ | Brain discovers due work in PostgreSQL and claims the Turn | Hands opens a command stream and posts receipts and results over HTTP | Agent API uses the same public SSE endpoint and event sources |
+| Production with SSE and HTTP | Brain discovers due work in PostgreSQL and claims the Turn | Hands opens a command stream and posts receipts and results over HTTP | Agent API uses the same public SSE endpoint and event sources |
 
 The production diagrams show separate services with cross-instance previews enabled. A Service is a reachable endpoint. Depending on your deployment, a Kubernetes Service, gateway, or internal load balancer can provide that endpoint.
 
@@ -36,7 +36,7 @@ The script starts Spring Boot twice with the same directory and request ID. Both
 
 **Broker configuration.** Deploy a LiteTopic-capable broker and Cluster Proxy. Point both Brain and Hands at the gRPC Proxy endpoint. In the same deployment namespace, create a NORMAL topic for ready Turns, LITE parent topics for Turn signals and owner notifications, and LITE parent topics for Hands commands, controls, and updates. Configure their consumer groups. Replicas in one Hands pool share its command consumer group and execution ledger. Clients receive Session events through the public API. [Topics, consumer groups, and scheduler configuration](/dev/en/docs/harness/durable#rocketmq-execution)
 
-## Production without RocketMQ
+## Production with SSE and HTTP
 
 ![Brain claims ready Turns in PostgreSQL. Hands opens an SSE connection to the private Brain endpoint and posts receipts and results. Users receive committed events and previews through Agent API.](/imgs/durable-deployment/production-no-mq-en.svg)
 
@@ -50,7 +50,7 @@ The script starts Spring Boot twice with the same directory and request ID. Both
 | `POST receipts` | Hands to Brain | Confirm durable acceptance. Hands deduplicates commands by execution ID |
 | `POST events` | Hands to Brain | Report execution updates and results. Hands can resend recorded updates until Brain confirms them |
 
-Authenticate the worker pool and authorize access to each Session. Disable proxy response buffering for SSE and reserve capacity for result POSTs alongside long-lived streams. Brain replicas share their ledger, and replicas in the same Hands pool share theirs. Both ledgers can use one PostgreSQL instance. The two-process repository example uses loopback HTTP and local storage to exercise this protocol. [Worker-initiated SSE configuration](/dev/en/docs/harness/durable#worker-initiated-sse-without-a-broker)
+Authenticate the worker pool and authorize access to each Session. Disable proxy response buffering for SSE and reserve capacity for result POSTs alongside long-lived streams. Brain replicas share their ledger, and replicas in the same Hands pool share theirs. Both ledgers can use one PostgreSQL instance. The two-process repository example uses loopback HTTP and local storage to exercise this protocol. [Worker-initiated SSE configuration](/dev/en/docs/harness/durable#worker-initiated-sse)
 
 ## User SSE and infrastructure in production
 
@@ -61,6 +61,6 @@ Users connect to Agent API. For example, API A may hold a user's connection whil
 | Model text deltas | Brain publishes through `RedisLiveEvents`. API subscribes to the deployment's Redis Pub/Sub channel, filters by Session, and forwards previews to connections that requested them | Delivery is best effort. Preview frames have no resume cursor. The committed message replaces the partial preview |
 | Complete messages, tool results, and status changes | Brain commits the event and its Session commit index. PostgreSQL sends the event and commit watermark through `NOTIFY`. API receives them on its `LISTEN` connection and fans out in memory by Session | A durable cursor lets clients catch up. A watermark can reveal a missing final event. When the database listener reconnects, the API checks the tail of each active Session |
 
-Give each API instance a dedicated PostgreSQL listener connection, either direct or through a session-mode pool. Configure every reader and writer with `sessionEventPush` and the same deployment-specific 32-byte key. Healthy connections consume notifications in memory. Initial cursor setup, reconnections, sequence gaps, and oversized notification payloads trigger reads from storage. Sessions created before push was enabled continue to use polling. The deployment without RocketMQ uses PostgreSQL for Turn discovery and HTTP for tool execution. It can still use Redis for live previews across processes. [Preview transport configuration](/dev/en/docs/harness/durable#preview-transport-for-separate-hosts) · [PostgreSQL event push](/dev/en/docs/harness/durable#push-committed-events-over-postgresql)
+Give each API instance a dedicated PostgreSQL listener connection, either direct or through a session-mode pool. Configure every reader and writer with `sessionEventPush` and the same deployment-specific 32-byte key. Healthy connections consume notifications in memory. Initial cursor setup, reconnections, sequence gaps, and oversized notification payloads trigger reads from storage. Sessions created before push was enabled continue to use polling. In both diagrams, Redis carries live previews across processes. [Preview transport configuration](/dev/en/docs/harness/durable#preview-transport-for-separate-hosts) · [PostgreSQL event push](/dev/en/docs/harness/durable#push-committed-events-over-postgresql)
 
 **Inference, sandboxes, and storage.** Brain calls a model gateway or inference provider. Hands resolves the sandbox binding for each Session and runs tools in its workspace, so a worker can serve multiple isolated sandboxes. The sandbox provider supplies the execution environment and workspace storage. To prewarm a sandbox when a Session is created, connect Session admission to the preparation task. The host can run the dispatcher in-process or separately. Workspace volume or snapshot recovery and idle reclamation depend on the platform and provider. External object storage is optional for large checkpoints and artifacts. The Hands SSE transport uses bounded inline payloads. [Persistent sandbox bindings](/dev/en/docs/harness/durable#persistent-sandbox-bindings)

@@ -1,4 +1,4 @@
-# Brokerless Brain and Hands over SSE
+# Brain and Hands echo over SSE and HTTP
 
 [简体中文](README.md)
 
