@@ -35,7 +35,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.stream.Stream;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -103,12 +106,7 @@ public class Toolkit {
         this.schemaProvider = new ToolSchemaProvider(toolRegistry, groupManager);
         this.metaToolFactory = new MetaToolFactory(groupManager, toolRegistry);
         this.mcpClientManager =
-                new McpClientManager(
-                        toolRegistry,
-                        groupManager,
-                        (tool, groupName, mcpClientName, presetParameters) ->
-                                registerAgentTool(
-                                        tool, groupName, null, mcpClientName, presetParameters));
+                new McpClientManager(toolRegistry, groupManager, this::registerMcpTool);
 
         // Create executor based on configuration
         if (config != null && config.hasCustomExecutor()) {
@@ -242,6 +240,27 @@ public class Toolkit {
         registerAgentTool(tool, groupName, extendedModel, mcpClientName, presetParameters, false);
     }
 
+    private void registerMcpTool(
+            AgentTool tool,
+            String groupName,
+            String mcpClientName,
+            Map<String, Object> presetParameters,
+            BooleanSupplier canPublish,
+            AtomicReference<McpClientManager.DisplacedBinding> displacedOut) {
+        AtomicReference<Set<String>> previousGroups = new AtomicReference<>(Set.of());
+        RegisteredToolFunction previous =
+                registerAgentTool(
+                        tool,
+                        groupName,
+                        null,
+                        mcpClientName,
+                        presetParameters,
+                        false,
+                        canPublish,
+                        previousGroups::set);
+        displacedOut.set(new McpClientManager.DisplacedBinding(previous, previousGroups.get()));
+    }
+
     /** Shared registration path for annotated tools, direct tools, schemas, MCP and subagents. */
     private void registerAgentTool(
             AgentTool tool,
@@ -250,6 +269,26 @@ public class Toolkit {
             String mcpClientName,
             Map<String, Object> presetParameters,
             boolean allowReplace) {
+        registerAgentTool(
+                tool,
+                groupName,
+                extendedModel,
+                mcpClientName,
+                presetParameters,
+                allowReplace,
+                null,
+                null);
+    }
+
+    private RegisteredToolFunction registerAgentTool(
+            AgentTool tool,
+            String groupName,
+            ExtendedModel extendedModel,
+            String mcpClientName,
+            Map<String, Object> presetParameters,
+            boolean allowReplace,
+            BooleanSupplier canPublish,
+            Consumer<Set<String>> beforeGroupTransition) {
         if (tool == null) {
             throw new IllegalArgumentException("AgentTool cannot be null");
         }
@@ -261,20 +300,36 @@ public class Toolkit {
             groupManager.validateGroupExists(groupName);
         }
 
-        // Create registered wrapper with preset parameters
+        // Create registered wrapper with preset parameters and registration group
         RegisteredToolFunction registered =
-                new RegisteredToolFunction(tool, extendedModel, mcpClientName, presetParameters);
+                new RegisteredToolFunction(
+                        tool, extendedModel, mcpClientName, presetParameters, groupName);
 
-        toolRegistry.registerTool(
-                toolName,
-                tool,
-                registered,
-                allowReplace,
-                () -> {
-                    if (groupName != null) {
-                        groupManager.addToolToGroup(groupName, toolName);
-                    }
-                });
+        RegisteredToolFunction displaced =
+                toolRegistry.registerTool(
+                        toolName,
+                        tool,
+                        registered,
+                        allowReplace,
+                        existing -> {
+                            if (canPublish != null && !canPublish.getAsBoolean()) {
+                                throw new IllegalStateException(
+                                        "MCP client '"
+                                                + mcpClientName
+                                                + "' was removed or cancelled while its"
+                                                + " registration was in flight");
+                            }
+                            Set<String> previousGroups =
+                                    groupManager.transitionRegistrationGroup(
+                                            toolName,
+                                            existing == null ? null : existing.getGroupName(),
+                                            groupName,
+                                            existing == null || allowReplace);
+                            if (beforeGroupTransition != null) {
+                                beforeGroupTransition.accept(
+                                        existing == null ? Set.of() : previousGroups);
+                            }
+                        });
 
         // system = exempt from trimming; INFO audit trail, framework and business tools alike.
         if (tool.isSystem()) {
@@ -287,6 +342,7 @@ public class Toolkit {
                 "Registered tool '{}' in group '{}'",
                 toolName,
                 groupName != null ? groupName : "ungrouped");
+        return displaced;
     }
 
     /** Returns current bindings backed by an annotated object of exactly the given class. */

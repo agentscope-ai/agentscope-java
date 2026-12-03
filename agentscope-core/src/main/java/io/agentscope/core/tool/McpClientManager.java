@@ -21,16 +21,19 @@ import io.modelcontextprotocol.spec.McpSchema;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 /**
@@ -44,9 +47,12 @@ class McpClientManager {
     /** Tracks attempts and rollback bindings for one wrapper. */
     private static final class ClientClaim {
         private final McpClientWrapper wrapper;
+        private final Object publicationLock = new Object();
         private final List<AgentTool> registeredTools = new ArrayList<>();
+        private List<AgentTool> committedTools = List.of();
         private boolean completed;
         private int inFlight;
+        private int activePublishers;
 
         private ClientClaim(McpClientWrapper wrapper) {
             this.wrapper = wrapper;
@@ -56,8 +62,31 @@ class McpClientManager {
             inFlight++;
         }
 
-        private synchronized void complete() {
+        private synchronized void enterPublish() {
+            activePublishers++;
+        }
+
+        private synchronized void exitPublish(ToolRegistry registry) {
+            activePublishers--;
+            discardSupersededTools(registry);
+        }
+
+        private synchronized boolean isCompleted() {
+            return completed;
+        }
+
+        private synchronized List<AgentTool> complete(List<AgentTool> activeTools) {
             completed = true;
+            Set<AgentTool> active = Collections.newSetFromMap(new IdentityHashMap<>());
+            active.addAll(activeTools);
+            List<AgentTool> retired = new ArrayList<>();
+            for (AgentTool tool : committedTools) {
+                if (!active.contains(tool)) {
+                    retired.add(tool);
+                }
+            }
+            committedTools = List.copyOf(activeTools);
+            return retired;
         }
 
         private synchronized boolean leave(ToolRegistry registry) {
@@ -71,17 +100,84 @@ class McpClientManager {
             discardSupersededTools(registry);
         }
 
+        private synchronized void recordRestored(AgentTool tool, ToolRegistry registry) {
+            for (AgentTool existing : registeredTools) {
+                if (existing == tool) {
+                    discardSupersededTools(registry);
+                    return;
+                }
+            }
+            registeredTools.add(tool);
+            discardSupersededTools(registry);
+        }
+
         private synchronized List<AgentTool> drainTools() {
             List<AgentTool> tools = new ArrayList<>(registeredTools);
+            tools.addAll(committedTools);
             registeredTools.clear();
+            committedTools = List.of();
             return tools;
         }
 
         private void discardSupersededTools(ToolRegistry registry) {
-            // Active attempts may still need older bindings for rollback.
-            if (inFlight == 0) {
+            // Active attempts or publishers may still need older bindings for rollback.
+            if (inFlight == 0 && activePublishers == 0) {
                 registeredTools.removeIf(tool -> registry.getTool(tool.getName()) != tool);
             }
+        }
+    }
+
+    record DisplacedBinding(RegisteredToolFunction registration, Set<String> groups) {}
+
+    private record PublishedBinding(AgentTool published, DisplacedBinding displaced) {}
+
+    private static final class RegistrationAttempt {
+        private final ClientClaim claim;
+        private final List<PublishedBinding> bindings = new ArrayList<>();
+        private boolean succeeded;
+        private volatile boolean aborted;
+
+        private RegistrationAttempt(ClientClaim claim) {
+            this.claim = claim;
+        }
+
+        private synchronized boolean canStartPublish() {
+            return !aborted && !succeeded;
+        }
+
+        private boolean isAborted() {
+            return aborted;
+        }
+
+        private synchronized void record(PublishedBinding binding) {
+            bindings.add(binding);
+        }
+
+        private synchronized List<AgentTool> markSucceeded() {
+            if (aborted) {
+                return null;
+            }
+            succeeded = true;
+            Map<String, AgentTool> liveByName = new LinkedHashMap<>();
+            for (PublishedBinding binding : bindings) {
+                liveByName.put(binding.published().getName(), binding.published());
+            }
+            return new ArrayList<>(liveByName.values());
+        }
+
+        private synchronized void abort() {
+            if (!succeeded) {
+                aborted = true;
+            }
+        }
+
+        private synchronized List<PublishedBinding> drainAbortedBindings() {
+            if (!aborted || succeeded) {
+                return null;
+            }
+            List<PublishedBinding> snapshot = new ArrayList<>(bindings);
+            bindings.clear();
+            return snapshot;
         }
     }
 
@@ -112,7 +208,7 @@ class McpClientManager {
     private final Map<String, ClientClaim> mcpClients = new ConcurrentHashMap<>();
     private final ToolRegistry toolRegistry;
     private final ToolGroupManager groupManager;
-    private final ToolRegistrationCallback registrationCallback;
+    private final McpToolRegistrar toolRegistrar;
 
     /**
      * Callback interface for tool registration.
@@ -126,13 +222,41 @@ class McpClientManager {
                 Map<String, Object> presetParameters);
     }
 
+    @FunctionalInterface
+    interface McpToolRegistrar {
+        void register(
+                AgentTool tool,
+                String groupName,
+                String mcpClientName,
+                Map<String, Object> presetParameters,
+                BooleanSupplier canPublish,
+                AtomicReference<DisplacedBinding> displacedOut);
+    }
+
     McpClientManager(
             ToolRegistry toolRegistry,
             ToolGroupManager groupManager,
             ToolRegistrationCallback registrationCallback) {
+        this(
+                toolRegistry,
+                groupManager,
+                (tool, groupName, mcpClientName, presetParameters, canPublish, displacedOut) -> {
+                    displacedOut.set(
+                            new DisplacedBinding(
+                                    toolRegistry.getRegisteredTool(tool.getName()),
+                                    groupManager.getGroupsOfTool(tool.getName())));
+                    registrationCallback.registerAgentToolWithMcpClient(
+                            tool, groupName, mcpClientName, presetParameters);
+                });
+    }
+
+    McpClientManager(
+            ToolRegistry toolRegistry,
+            ToolGroupManager groupManager,
+            McpToolRegistrar toolRegistrar) {
         this.toolRegistry = toolRegistry;
         this.groupManager = groupManager;
-        this.registrationCallback = registrationCallback;
+        this.toolRegistrar = toolRegistrar;
     }
 
     /**
@@ -323,35 +447,77 @@ class McpClientManager {
                         toolPropagateMetaOverrides);
         // Release failed claims before downstream recovery reuses the name.
         return Mono.using(
-                () -> admitClientName(mcpClientWrapper),
-                claim -> registerClient(claim, options),
+                () -> new RegistrationAttempt(admitClientName(mcpClientWrapper)),
+                attempt -> registerClient(attempt, options),
                 this::finishAttempt,
                 true);
     }
 
-    private Mono<Void> registerClient(ClientClaim claim, RegistrationOptions options) {
-        McpClientWrapper wrapper = claim.wrapper;
+    private Mono<Void> registerClient(RegistrationAttempt attempt, RegistrationOptions options) {
+        McpClientWrapper wrapper = attempt.claim.wrapper;
         logger.info("Registering MCP client: {}", wrapper.getName());
         return Mono.defer(wrapper::initialize)
                 .then(Mono.defer(wrapper::listTools))
-                .flatMapMany(
-                        tools -> {
-                            validateMetadataOverrides(tools, options, wrapper.getName());
-                            return Flux.fromIterable(tools);
-                        })
-                .filter(
-                        tool ->
-                                shouldRegisterTool(
-                                        tool.name(), options.enableTools(), options.disableTools()))
-                .doOnNext(tool -> registerTool(claim, tool, options))
+                .switchIfEmpty(
+                        Mono.error(
+                                () ->
+                                        new IllegalStateException(
+                                                "MCP client '"
+                                                        + wrapper.getName()
+                                                        + "' listTools() completed without a tool"
+                                                        + " list")))
+                .doOnNext(tools -> publishAndCommit(attempt, tools, options))
                 .then()
-                .doOnSuccess(unused -> completeRegistration(claim))
                 .doOnError(
                         error ->
                                 logger.error(
                                         "Failed to register MCP client: {}",
                                         wrapper.getName(),
                                         error));
+    }
+
+    private void publishAndCommit(
+            RegistrationAttempt attempt, List<McpSchema.Tool> tools, RegistrationOptions options) {
+        ClientClaim claim = attempt.claim;
+        String clientName = claim.wrapper.getName();
+        synchronized (claim.publicationLock) {
+            if (!attempt.canStartPublish()) {
+                return;
+            }
+            claim.enterPublish();
+            try {
+                validateMetadataOverrides(tools, options, clientName);
+                for (McpSchema.Tool remoteTool : tools) {
+                    if (attempt.isAborted()) {
+                        break;
+                    }
+                    if (shouldRegisterTool(
+                            remoteTool.name(), options.enableTools(), options.disableTools())) {
+                        registerTool(attempt, remoteTool, options);
+                    }
+                }
+                if (!attempt.isAborted()) {
+                    completeRegistration(attempt);
+                }
+            } catch (Throwable error) {
+                attempt.abort();
+                throw error;
+            } finally {
+                try {
+                    List<PublishedBinding> rollback = attempt.drainAbortedBindings();
+                    if (rollback != null) {
+                        for (int i = rollback.size() - 1; i >= 0; i--) {
+                            rollbackBinding(claim, rollback.get(i));
+                        }
+                    }
+                } finally {
+                    claim.exitPublish(toolRegistry);
+                    if (mcpClients.get(clientName) != claim) {
+                        claim.drainTools().forEach(this::removeToolBinding);
+                    }
+                }
+            }
+        }
     }
 
     private void validateMetadataOverrides(
@@ -382,9 +548,10 @@ class McpClientManager {
     }
 
     private void registerTool(
-            ClientClaim claim, McpSchema.Tool remoteTool, RegistrationOptions options) {
+            RegistrationAttempt attempt, McpSchema.Tool remoteTool, RegistrationOptions options) {
+        ClientClaim claim = attempt.claim;
         String clientName = claim.wrapper.getName();
-        if (mcpClients.get(clientName) != claim) {
+        if (attempt.isAborted() || mcpClients.get(clientName) != claim) {
             throw new IllegalStateException(
                     "MCP client '"
                             + clientName
@@ -392,17 +559,24 @@ class McpClientManager {
         }
         Map<String, Object> presetParameters = options.presetParameters(remoteTool.name());
         McpTool tool = createTool(claim.wrapper, remoteTool, options, presetParameters);
+        AtomicReference<DisplacedBinding> displacedRef = new AtomicReference<>();
         logger.debug(
                 "Registering MCP tool: {} from client {} into group {}",
                 remoteTool.name(),
                 clientName,
                 options.groupName());
         try {
-            registrationCallback.registerAgentToolWithMcpClient(
-                    tool, options.groupName(), clientName, presetParameters);
+            toolRegistrar.register(
+                    tool,
+                    options.groupName(),
+                    clientName,
+                    presetParameters,
+                    () -> !attempt.isAborted() && mcpClients.get(clientName) == claim,
+                    displacedRef);
         } finally {
             // A callback may publish before throwing or finish after cancellation cleanup.
             claim.record(tool, toolRegistry);
+            attempt.record(new PublishedBinding(tool, displacedRef.get()));
             if (mcpClients.get(clientName) != claim) {
                 removeToolBinding(tool);
             }
@@ -460,22 +634,33 @@ class McpClientManager {
                 });
     }
 
-    private void completeRegistration(ClientClaim claim) {
-        ClientClaim tracked =
-                mcpClients.computeIfPresent(
-                        claim.wrapper.getName(),
-                        (name, current) -> {
-                            if (current == claim) {
-                                claim.complete();
-                            }
-                            return current;
-                        });
-        if (tracked == claim) {
+    private void completeRegistration(RegistrationAttempt attempt) {
+        ClientClaim claim = attempt.claim;
+        List<AgentTool> retired = new ArrayList<>();
+        AtomicBoolean committed = new AtomicBoolean();
+        mcpClients.computeIfPresent(
+                claim.wrapper.getName(),
+                (name, current) -> {
+                    if (current == claim) {
+                        List<AgentTool> activeTools = attempt.markSucceeded();
+                        if (activeTools != null) {
+                            retired.addAll(claim.complete(activeTools));
+                            committed.set(true);
+                        }
+                    }
+                    return current;
+                });
+        if (committed.get()) {
+            retired.forEach(this::removeToolBinding);
             logger.info("MCP client '{}' registered successfully", claim.wrapper.getName());
+        } else {
+            attempt.abort();
         }
     }
 
-    private void finishAttempt(ClientClaim claim) {
+    private void finishAttempt(RegistrationAttempt attempt) {
+        ClientClaim claim = attempt.claim;
+        attempt.abort();
         AtomicBoolean released = new AtomicBoolean();
         ClientClaim tracked =
                 mcpClients.compute(
@@ -501,6 +686,41 @@ class McpClientManager {
                         cleanupError);
             }
         }
+    }
+
+    private void rollbackBinding(ClientClaim claim, PublishedBinding binding) {
+        String clientName = claim.wrapper.getName();
+        AgentTool tool = binding.published();
+        DisplacedBinding displaced = binding.displaced();
+        if (claim.isCompleted()
+                && mcpClients.get(clientName) == claim
+                && displaced != null
+                && displaced.registration() != null
+                && displaced.registration().getTool() instanceof McpTool previousMcp
+                && tool instanceof McpTool currentMcp
+                && previousMcp.isFromSameSource(currentMcp)) {
+            String toolName = tool.getName();
+            Set<String> targetGroups = displaced.groups();
+            if (toolRegistry.replaceToolIfSame(
+                    toolName,
+                    tool,
+                    displaced.registration(),
+                    () -> {
+                        if (mcpClients.get(clientName) != claim) {
+                            groupManager.removeToolFromAllGroups(toolName);
+                            return false;
+                        }
+                        return groupManager.restoreToolGroups(toolName, targetGroups);
+                    })) {
+                if (mcpClients.get(clientName) != claim) {
+                    removeToolBinding(displaced.registration().getTool());
+                } else {
+                    claim.recordRestored(displaced.registration().getTool(), toolRegistry);
+                }
+                return;
+            }
+        }
+        removeToolBinding(tool);
     }
 
     private void removeToolBinding(AgentTool tool) {
@@ -530,6 +750,7 @@ class McpClientManager {
         logger.info("Removing MCP client: {}", mcpClientName);
 
         removeToolsOfClient(mcpClientName);
+        claim.drainTools().forEach(this::removeToolBinding);
 
         return Mono.fromRunnable(wrapper::close)
                 .then()
