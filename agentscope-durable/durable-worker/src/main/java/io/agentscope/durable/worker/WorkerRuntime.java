@@ -23,12 +23,14 @@ import io.agentscope.durable.DurableTypes.ExecutionResult;
 import io.agentscope.durable.DurableTypes.ExecutionState;
 import io.agentscope.durable.DurableTypes.OutputPage;
 import io.agentscope.durable.ExecutionRecovery;
+import io.agentscope.durable.ExecutionThreads;
 import io.agentscope.durable.Executor;
 import io.agentscope.durable.store.RecordStore;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -52,8 +54,10 @@ import java.util.function.Function;
 public final class WorkerRuntime implements AutoCloseable {
     private final ExecutionStore store;
     private final Function<ExecutionRequest, Executor> resolver;
+    private final Function<ExecutionRequest, Optional<String>> authorizeStart;
     private final Duration lease;
     private final Duration poll;
+    private final Duration discovery;
     private final Duration retryMaximum;
     private final int parallelism;
     private final int recoveryParallelism;
@@ -62,6 +66,7 @@ public final class WorkerRuntime implements AutoCloseable {
     private final String owner = UUID.randomUUID().toString();
     private final Set<String> active = ConcurrentHashMap.newKeySet();
     private final Set<String> recovering = ConcurrentHashMap.newKeySet();
+    private final Map<String, ProviderCall> providerCalls = new ConcurrentHashMap<>();
     private final Object lifecycle = new Object();
     private final ExecutorService workers;
     private final ExecutorService recoveries;
@@ -135,33 +140,37 @@ public final class WorkerRuntime implements AutoCloseable {
     private WorkerRuntime(Builder builder) {
         store = Objects.requireNonNull(builder.store, "store");
         resolver = Objects.requireNonNull(builder.resolver, "resolver");
+        authorizeStart = builder.authorizeStart;
         lease = builder.lease;
         poll = builder.poll;
+        discovery = builder.discovery == null ? poll : builder.discovery;
         retryMaximum = builder.retryMaximum.compareTo(poll) < 0 ? poll : builder.retryMaximum;
         parallelism = builder.parallelism;
         recoveryParallelism = builder.recoveryParallelism;
         errors = builder.errors;
         localExecutor = new LocalWorkerExecutor(this);
-        workers = Executors.newFixedThreadPool(parallelism, r -> daemon(r, "durable-executor"));
+        workers = ExecutionThreads.create(parallelism, "durable-executor", this::trackThread);
         recoveries =
-                Executors.newFixedThreadPool(
-                        recoveryParallelism, r -> daemon(r, "durable-execution-recovery"));
+                ExecutionThreads.create(
+                        recoveryParallelism, "durable-execution-recovery", this::trackThread);
     }
 
     private Thread daemon(Runnable action, String name) {
-        var thread =
-                new Thread(
-                        () -> {
-                            ownedThreads.add(Thread.currentThread());
-                            try {
-                                action.run();
-                            } finally {
-                                ownedThreads.remove(Thread.currentThread());
-                            }
-                        },
-                        name);
+        var thread = new Thread(trackThread(action), name);
         thread.setDaemon(true);
         return thread;
+    }
+
+    private Runnable trackThread(Runnable action) {
+        return () -> {
+            var thread = Thread.currentThread();
+            ownedThreads.add(thread);
+            try {
+                action.run();
+            } finally {
+                ownedThreads.remove(thread);
+            }
+        };
     }
 
     /**
@@ -234,7 +243,7 @@ public final class WorkerRuntime implements AutoCloseable {
                             }
                         },
                         0,
-                        poll.toMillis(),
+                        discovery.toMillis(),
                         TimeUnit.MILLISECONDS);
         }
     }
@@ -249,20 +258,29 @@ public final class WorkerRuntime implements AutoCloseable {
 
     private void dispatch(boolean recovery) {
         int capacity = recovery ? recoveryParallelism : parallelism;
-        for (var key : store.ready(recovery, Math.max(100, capacity * 2))) {
-            synchronized (lifecycle) {
-                if (closed.get() || !accepting.get()) return;
-                int count = recovery ? recovering.size() : active.size() - recovering.size();
-                if (count >= capacity) return;
-                if (!active.add(key)) continue;
-                if (recovery) recovering.add(key);
-                try {
-                    (recovery ? recoveries : workers).execute(new Job(key));
-                } catch (RuntimeException error) {
-                    finished(key);
-                    throw error;
-                }
+        int page = capacity == 0 ? 1000 : (int) Math.max(100, Math.min(1000, 2L * capacity));
+        for (var key : store.ready(recovery, page)) {
+            if (!offer(key, recovery)) return;
+        }
+    }
+
+    /** Offers an execution after durable command admission. Discovery repairs a missed offer. */
+    public boolean offer(String key, boolean recovery) {
+        synchronized (lifecycle) {
+            if (closed.get() || !accepting.get()) return false;
+            if (active.contains(key)) return true;
+            int count = recovery ? recovering.size() : active.size() - recovering.size();
+            int limit = recovery ? recoveryParallelism : parallelism;
+            if (limit > 0 && count >= limit) return false;
+            active.add(key);
+            if (recovery) recovering.add(key);
+            try {
+                (recovery ? recoveries : workers).execute(new Job(key));
+            } catch (RejectedExecutionException stopped) {
+                finished(key);
+                return false;
             }
+            return true;
         }
     }
 
@@ -315,6 +333,8 @@ public final class WorkerRuntime implements AutoCloseable {
         if (claimed.isEmpty()) return;
         var work = claimed.get();
         Thread thread = Thread.currentThread();
+        var providerCall = new ProviderCall(thread);
+        providerCalls.put(key, providerCall);
         var stopped = new AtomicBoolean();
         ScheduledFuture<?> renewal;
         try {
@@ -322,7 +342,7 @@ public final class WorkerRuntime implements AutoCloseable {
                     scheduler.scheduleWithFixedDelay(
                             () -> {
                                 try {
-                                    store.renew(work, lease);
+                                    if (store.renew(work, lease)) providerCall.cancel();
                                 } catch (RuntimeException error) {
                                     leaseFailures.incrementAndGet();
                                     stopped.set(true);
@@ -335,38 +355,59 @@ public final class WorkerRuntime implements AutoCloseable {
                             TimeUnit.MILLISECONDS);
         } catch (RejectedExecutionException closing) {
             // Shutdown can race with a claim. No dispatch marker or external call exists yet.
+            providerCalls.remove(key, providerCall);
             store.release(work, Duration.ZERO);
             return;
         }
         boolean retry = false;
+        boolean released = false;
         try {
+            if (!work.attempted() && !work.cancellationRequested()) {
+                var denial = authorizeStart.apply(work.request());
+                if (denial.isPresent()) {
+                    store.denyStart(work, denial.get());
+                    return;
+                }
+            }
             Executor provider = resolver.apply(work.request());
             if (provider == null)
                 throw new DurableException(
                         DurableException.Code.INCOMPATIBLE, "Worker provider unavailable");
             if (!work.attempted() && !work.cancellationRequested())
-                provider.validateStart(work.request());
-            store.configureOutput(work, provider.capabilities().output());
-            var before = store.begin(work);
-            ExecutionResult result =
-                    ExecutionRecovery.resolve(
-                            provider,
-                            before.request(),
-                            before.result(),
-                            before.attempted(),
-                            before.cancellationRequested());
+                provider.prepareStart(work.request());
+            var before = store.begin(work, provider.capabilities().output());
+            ExecutionResult result;
+            providerCall.enter(before.cancellationRequested());
+            try {
+                result =
+                        ExecutionRecovery.resolve(
+                                provider,
+                                before.request(),
+                                before.result(),
+                                before.attempted(),
+                                before.cancellationRequested());
+            } finally {
+                providerCall.leave();
+            }
             retry = result.state() == ExecutionState.UNKNOWN;
             if (!stopped.get() && !closed.get()) {
                 if (before.cancellationRequested() && !before.attempted() && !before.outputSealed())
                     store.appendOutput(work, new OutputPage(0, 0, "", 0, true, null));
-                store.update(work, result);
+                released = store.update(work, result);
                 if (provider.capabilities().output()
                         && !before.outputSealed()
                         && !(before.cancellationRequested() && !before.attempted())) {
                     long offset = before.outputOffset();
                     for (int i = 0; i < 16 && !stopped.get() && !closed.get(); i++) {
-                        var page = provider.output(before.request(), offset);
-                        store.appendOutput(work, page);
+                        if (providerCall.requested() && !before.cancellationRequested()) break;
+                        OutputPage page;
+                        providerCall.enter(before.cancellationRequested());
+                        try {
+                            page = provider.output(before.request(), offset);
+                        } finally {
+                            providerCall.leave();
+                        }
+                        released = store.appendOutput(work, page);
                         if (page.terminal() || page.nextOffset() == offset) break;
                         offset = page.nextOffset();
                     }
@@ -377,15 +418,54 @@ public final class WorkerRuntime implements AutoCloseable {
             throw error;
         } finally {
             renewal.cancel(false);
+            providerCalls.remove(key, providerCall);
             try {
-                if (!stopped.get() && !closed.get()) {
-                    if (retry) store.defer(work, poll, retryMaximum);
-                    else store.release(work, poll);
+                if (!released && !stopped.get() && !closed.get()) {
+                    if (providerCall.requested() && !work.cancellationRequested())
+                        store.release(work, Duration.ZERO);
+                    else if (retry) store.defer(work, poll, retryMaximum);
+                    else store.release(work, accepting.get() ? poll : Duration.ZERO);
                 }
             } catch (DurableException error) {
                 if (error.code() != DurableException.Code.FENCED) throw error;
             }
             Thread.interrupted();
+        }
+    }
+
+    /** Signals a locally hosted provider after cancellation is durable. */
+    public void wakeCancellation(String key) {
+        var call = providerCalls.get(key);
+        if (call != null) call.cancel();
+    }
+
+    private static final class ProviderCall {
+        private final Thread thread;
+        private boolean interruptible;
+        private boolean cancelled;
+
+        ProviderCall(Thread thread) {
+            this.thread = thread;
+        }
+
+        synchronized void enter(boolean handlingCancellation) {
+            interruptible = !handlingCancellation;
+            if (interruptible && cancelled) thread.interrupt();
+        }
+
+        synchronized void leave() {
+            interruptible = false;
+            if (cancelled) Thread.interrupted();
+        }
+
+        synchronized void cancel() {
+            if (cancelled) return;
+            cancelled = true;
+            if (interruptible) thread.interrupt();
+        }
+
+        synchronized boolean requested() {
+            return cancelled;
         }
     }
 
@@ -464,8 +544,11 @@ public final class WorkerRuntime implements AutoCloseable {
     public static final class Builder {
         private ExecutionStore store;
         private Function<ExecutionRequest, Executor> resolver;
+        private Function<ExecutionRequest, Optional<String>> authorizeStart =
+                request -> Optional.empty();
         private Duration lease = Duration.ofSeconds(30);
         private Duration poll = Duration.ofMillis(100);
+        private Duration discovery;
         private Duration retryMaximum = Duration.ofSeconds(30);
         private int parallelism = 4;
         private int recoveryParallelism = 2;
@@ -503,6 +586,12 @@ public final class WorkerRuntime implements AutoCloseable {
             return this;
         }
 
+        /** Return a display-safe reason to deny a new start. Errors leave work retryable. */
+        public Builder authorizeStart(Function<ExecutionRequest, Optional<String>> value) {
+            authorizeStart = Objects.requireNonNull(value);
+            return this;
+        }
+
         public Builder providers(Map<String, Executor> values) {
             var frozen = Map.copyOf(values);
             return resolver(request -> frozen.get(request.call().executor()));
@@ -520,20 +609,27 @@ public final class WorkerRuntime implements AutoCloseable {
             return this;
         }
 
+        public Builder discoveryInterval(Duration value) {
+            discovery = positive(value);
+            return this;
+        }
+
         public Builder retryMaximum(Duration value) {
             retryMaximum = positive(value);
             return this;
         }
 
+        /** Concurrent starts. Zero removes the slot limit. */
         public Builder parallelism(int value) {
-            if (value < 1) throw new IllegalArgumentException("Positive start capacity required");
+            if (value < 0) throw new IllegalArgumentException("Start capacity cannot be negative");
             parallelism = value;
             return this;
         }
 
+        /** Concurrent recovery steps. Zero removes the slot limit. */
         public Builder recoveryParallelism(int value) {
-            if (value < 1)
-                throw new IllegalArgumentException("Positive recovery capacity required");
+            if (value < 0)
+                throw new IllegalArgumentException("Recovery capacity cannot be negative");
             recoveryParallelism = value;
             return this;
         }

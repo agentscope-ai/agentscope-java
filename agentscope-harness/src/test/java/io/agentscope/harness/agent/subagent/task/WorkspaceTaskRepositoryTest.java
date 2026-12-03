@@ -20,6 +20,13 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.coordination.PeriodicGate;
@@ -189,7 +196,7 @@ class WorkspaceTaskRepositoryTest {
         CompletableFuture<TaskDelivery> callback = new CompletableFuture<>();
         repo.setCompletionCallback(
                 (TaskRepository.TaskSettledCallback)
-                        (rc, taskId, subAgentId, sessionId, status, result, errorMessage) ->
+                        (rc, taskId, subAgentId, sessionId, status, result, errorMessage, wake) ->
                                 callback.complete(
                                         new TaskDelivery(
                                                 taskId,
@@ -221,7 +228,7 @@ class WorkspaceTaskRepositoryTest {
         CompletableFuture<TaskDelivery> callback = new CompletableFuture<>();
         repo.setCompletionCallback(
                 (TaskRepository.TaskSettledCallback)
-                        (rc, taskId, subAgentId, sessionId, status, result, errorMessage) ->
+                        (rc, taskId, subAgentId, sessionId, status, result, errorMessage, wake) ->
                                 callback.complete(
                                         new TaskDelivery(
                                                 taskId,
@@ -336,6 +343,7 @@ class WorkspaceTaskRepositoryTest {
                     "session",
                     TaskStatus.COMPLETED,
                     "new result",
+                    null,
                     null);
             assertEquals("new result", legacy.getField("result").get(null));
             callback.onSettled(
@@ -345,12 +353,14 @@ class WorkspaceTaskRepositoryTest {
                     "session",
                     TaskStatus.FAILED,
                     null,
-                    "new error");
+                    "new error",
+                    null);
             assertNull(legacy.getField("result").get(null));
 
             AtomicReference<TaskStatus> status = new AtomicReference<>();
             TaskRepository.TaskSettledCallback settled =
-                    (rc, taskId, agentId, sessionId, state, result, error) -> status.set(state);
+                    (rc, taskId, agentId, sessionId, state, result, error, wake) ->
+                            status.set(state);
             var invoke =
                     legacy.getMethod(
                             "invoke", TaskRepository.TaskCompletionCallback.class, String.class);
@@ -367,7 +377,14 @@ class WorkspaceTaskRepositoryTest {
             CompletableFuture<TaskDelivery> callback = new CompletableFuture<>();
             repo.setCompletionCallback(
                     (TaskRepository.TaskSettledCallback)
-                            (rc, taskId, subAgentId, sessionId, status, result, errorMessage) ->
+                            (rc,
+                                    taskId,
+                                    subAgentId,
+                                    sessionId,
+                                    status,
+                                    result,
+                                    errorMessage,
+                                    wake) ->
                                     callback.complete(
                                             new TaskDelivery(
                                                     taskId,
@@ -402,7 +419,7 @@ class WorkspaceTaskRepositoryTest {
         CompletableFuture<TaskDelivery> callback = new CompletableFuture<>();
         repo.setCompletionCallback(
                 (TaskRepository.TaskSettledCallback)
-                        (rc, taskId, subAgentId, sessionId, status, result, errorMessage) ->
+                        (rc, taskId, subAgentId, sessionId, status, result, errorMessage, wake) ->
                                 callback.complete(
                                         new TaskDelivery(
                                                 taskId,
@@ -440,7 +457,7 @@ class WorkspaceTaskRepositoryTest {
         CompletableFuture<TaskDelivery> callback = new CompletableFuture<>();
         repo.setCompletionCallback(
                 (TaskRepository.TaskSettledCallback)
-                        (rc, taskId, subAgentId, sessionId, status, result, errorMessage) ->
+                        (rc, taskId, subAgentId, sessionId, status, result, errorMessage, wake) ->
                                 callback.complete(
                                         new TaskDelivery(
                                                 taskId,
@@ -516,7 +533,7 @@ class WorkspaceTaskRepositoryTest {
         List<TaskDelivery> callbacks = new CopyOnWriteArrayList<>();
         repo.setCompletionCallback(
                 (TaskRepository.TaskSettledCallback)
-                        (rc, taskId, agentId, sessionId, status, result, error) ->
+                        (rc, taskId, agentId, sessionId, status, result, error, wake) ->
                                 callbacks.add(
                                         new TaskDelivery(
                                                 taskId, agentId, status, result, error, null)));
@@ -560,7 +577,7 @@ class WorkspaceTaskRepositoryTest {
         AtomicInteger callbacks = new AtomicInteger();
         repo.setCompletionCallback(
                 (TaskRepository.TaskSettledCallback)
-                        (rc, taskId, agentId, sessionId, status, result, error) ->
+                        (rc, taskId, agentId, sessionId, status, result, error, wake) ->
                                 callbacks.incrementAndGet());
         for (boolean adopted : List.of(false, true)) {
             String sessionId = "suppressed-failure-" + adopted;
@@ -1167,6 +1184,48 @@ class WorkspaceTaskRepositoryTest {
                 TaskStatus.RUNNING,
                 record.get().getStatus(),
                 "Remote agent-protocol tasks must not be swept (they have their own liveness)");
+    }
+
+    @Test
+    void taskLookupReattachesToAnAcceptedRemoteTaskAfterRepositoryRestart() throws Exception {
+        var context = RuntimeContext.empty();
+        String session = "remote-session";
+        String taskId = "accepted-task";
+        var record = new TaskRecord(taskId, "agent-r", "test-agent", session, null);
+        record.setStatus(TaskStatus.RUNNING);
+        record.setTransportType("agent-protocol");
+        record.setRemoteBaseUrl("http://remote-agent:8080");
+        record.setWakeOnCompletion(true);
+        workspaceManager.writeTaskRecord(context, "test-agent", session, record);
+
+        repo.shutdown();
+        repo = WorkspaceTaskRepository.forTests(new WorkspaceManager(tempDir), "test-agent");
+        var transport = mock(RemoteSubagentTransport.class);
+        when(transport.getStatus(any(), eq(taskId)))
+                .thenReturn(new RemoteTaskStatus("success", null));
+        when(transport.waitForResult(any(), eq(taskId), eq(120L))).thenReturn("remote result");
+        repo.setTransport(transport);
+        var delivered = new AtomicReference<String>();
+        repo.setCompletionCallback(
+                (TaskRepository.WakeupAwareTaskCompletionCallback)
+                        (rc, id, child, parent, result, wake) -> {
+                            assertEquals(taskId, id);
+                            assertEquals(session, parent);
+                            assertEquals(Boolean.TRUE, wake);
+                            delivered.set(result);
+                        });
+        verifyNoInteractions(transport);
+
+        assertNotNull(repo.getTask(context, session, taskId));
+        awaitCondition(() -> delivered.get() != null);
+        assertEquals("remote result", delivered.get());
+        assertEquals(
+                TaskStatus.COMPLETED,
+                workspaceManager
+                        .readTaskRecord(context, "test-agent", session, taskId)
+                        .orElseThrow()
+                        .getStatus());
+        verify(transport, never()).submit(any(), any(), any(), any(), any());
     }
 
     // ------------------------------------------------------------------

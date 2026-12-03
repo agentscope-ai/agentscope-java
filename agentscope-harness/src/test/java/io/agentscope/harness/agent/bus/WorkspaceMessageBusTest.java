@@ -70,6 +70,61 @@ class WorkspaceMessageBusTest {
     // ---- Mode A: drain queue ----
 
     @Test
+    void persistentCompletionsAreIsolatedAndAcknowledgementsSurviveReplacement() {
+        var replacement = new WorkspaceMessageBus(new LocalFilesystem(tempDir, true, 10), "/bus");
+        bus.backgroundCompletion(
+                        "alice", "session", "agent", "same-id", Map.of("hint", "alice"), true)
+                .block();
+        replacement
+                .backgroundCompletion(
+                        "bob", "session", "agent", "same-id", Map.of("hint", "bob"), false)
+                .block();
+        assertEquals(
+                List.of("alice"),
+                replacement.backgroundWakeups().block().stream()
+                        .map(MessageBus.BackgroundCompletion::userId)
+                        .toList());
+        assertEquals(
+                "alice",
+                replacement
+                        .backgroundCompletions("alice", "session", 5)
+                        .block()
+                        .get(0)
+                        .payload()
+                        .get("hint"));
+        assertEquals(
+                "bob",
+                bus.backgroundCompletions("bob", "session", 5)
+                        .block()
+                        .get(0)
+                        .payload()
+                        .get("hint"));
+        assertTrue(bus.backgroundCompletions(null, "session", 5).block().isEmpty());
+        replacement.acknowledgeBackgroundCompletion("alice", "session", "same-id").block();
+        bus.backgroundCompletion(
+                        "alice", "session", "agent", "same-id", Map.of("hint", "duplicate"), true)
+                .block();
+        assertTrue(replacement.backgroundCompletions("alice", "session", 5).block().isEmpty());
+        assertTrue(bus.backgroundWakeups().block().isEmpty());
+        assertEquals(1, bus.backgroundCompletions("bob", "session", 5).block().size());
+    }
+
+    @Test
+    void resultConsumedFromItsTaskRecordDoesNotWakeAfterLatePublication() {
+        bus.acknowledgeBackgroundCompletion("user", "session", "observed-before-notified").block();
+        bus.backgroundCompletion(
+                        "user",
+                        "session",
+                        "agent",
+                        "observed-before-notified",
+                        Map.of("hint", "already seen"),
+                        true)
+                .block();
+        assertTrue(bus.backgroundWakeups().block().isEmpty());
+        assertTrue(bus.backgroundCompletions("user", "session", 5).block().isEmpty());
+    }
+
+    @Test
     void pushAndDrainInOrder() {
         bus.queuePush("q1", Map.of("seq", 1)).block();
         bus.queuePush("q1", Map.of("seq", 2)).block();

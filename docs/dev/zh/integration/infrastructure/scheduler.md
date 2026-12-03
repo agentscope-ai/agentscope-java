@@ -72,6 +72,8 @@ scheduler.cancel("DailyReportAgent");
 scheduler.shutdown();
 ```
 
+Agent 定义（模型、system prompt、工具集）只保存在调用 `schedule(...)` 的进程内存里，Quartz 只持久化 job 和 trigger。如果 trigger 在没有注册对应调度器或任务的 JVM 中触发（例如使用持久化 JobStore 时进程刚重启），这次执行会以 `JobExecutionException` 失败并打印 error 日志，而不会被记为成功；Quartz 不会立即重试，也不会移除该调度。
+
 ## XXL-Job 模式（分布式）
 
 ### 添加依赖

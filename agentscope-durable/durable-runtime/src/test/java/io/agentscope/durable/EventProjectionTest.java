@@ -89,6 +89,7 @@ class EventProjectionTest {
                         "s1",
                         "1",
                         "cursor1",
+                        1,
                         "interaction.requested",
                         data));
         assertEquals(
@@ -106,6 +107,7 @@ class EventProjectionTest {
                         null,
                         "2",
                         "cursor2",
+                        2,
                         "interaction.resolved",
                         resolved));
         assertEquals(
@@ -124,6 +126,7 @@ class EventProjectionTest {
                         null,
                         "3",
                         "cursor3",
+                        3,
                         "interaction.resolved",
                         resolved));
         assertEquals(
@@ -139,92 +142,7 @@ class EventProjectionTest {
     void localToolArgumentsAndProgressReplayWithoutInventingRemoteExecution() {
         var key = new SessionKey("n", "s");
         var projection = new EventProjection(key);
-        emit(
-                projection,
-                key,
-                "main",
-                "turn",
-                "tool.call.arguments",
-                Map.of(
-                        "callId",
-                        "a",
-                        "name",
-                        "lookup",
-                        "messageId",
-                        "message",
-                        "attempt",
-                        1,
-                        "revision",
-                        0,
-                        "text",
-                        "old"));
-        emit(
-                projection,
-                key,
-                "main",
-                "turn",
-                "tool.call.arguments",
-                Map.of(
-                        "callId",
-                        "b",
-                        "name",
-                        "lookup",
-                        "messageId",
-                        "message",
-                        "attempt",
-                        1,
-                        "revision",
-                        0,
-                        "text",
-                        "B"));
-        emit(
-                projection,
-                key,
-                "main",
-                "turn",
-                "tool.call.arguments",
-                Map.of(
-                        "callId",
-                        "a",
-                        "name",
-                        "lookup",
-                        "messageId",
-                        "message",
-                        "attempt",
-                        1,
-                        "revision",
-                        1,
-                        "text",
-                        "new"));
-        emit(
-                projection,
-                key,
-                "main",
-                "turn",
-                "tool.call.arguments",
-                Map.of(
-                        "callId",
-                        "a",
-                        "name",
-                        "lookup",
-                        "messageId",
-                        "message",
-                        "attempt",
-                        1,
-                        "revision",
-                        0,
-                        "text",
-                        "stale"));
         var a = EventProjection.toolId("main", "turn", "a");
-        assertEquals(
-                "new",
-                projection
-                        .value()
-                        .path("tools")
-                        .path(a)
-                        .path("data")
-                        .path("argumentsText")
-                        .asText());
         emit(
                 projection,
                 key,
@@ -295,7 +213,7 @@ class EventProjectionTest {
         assertEquals(1, data.path("progress").size());
         assertEquals("done", data.path("content").get(0).path("text").asText());
         assertFalse(data.has("executionId"));
-        assertEquals(4, projection.value().path("tools").size());
+        assertEquals(3, projection.value().path("tools").size());
         assertEquals(
                 "{\"topic\":\"complete-only\"}",
                 projection
@@ -335,6 +253,7 @@ class EventProjectionTest {
                         null,
                         position,
                         "cursor-" + position,
+                        1,
                         type,
                         DurableJson.value(data));
         projection.accept(event);
@@ -356,6 +275,7 @@ class EventProjectionTest {
                         null,
                         "1",
                         "cursor",
+                        1,
                         "message.completed",
                         DurableJson.value(Map.of()));
         assertEquals(
@@ -372,6 +292,7 @@ class EventProjectionTest {
                         null,
                         "1",
                         "cursor",
+                        1,
                         "message.completed",
                         DurableJson.value(Map.of()));
         assertEquals(

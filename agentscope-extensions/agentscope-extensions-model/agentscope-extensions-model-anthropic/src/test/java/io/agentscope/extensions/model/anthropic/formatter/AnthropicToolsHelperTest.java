@@ -20,11 +20,22 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.anthropic.core.JsonNull;
+import com.anthropic.core.ObjectMappers;
+import com.anthropic.models.messages.CitationCharLocationParam;
+import com.anthropic.models.messages.CitationsConfigParam;
+import com.anthropic.models.messages.ContentBlockParam;
+import com.anthropic.models.messages.ContentBlockSourceContent;
+import com.anthropic.models.messages.DocumentBlockParam;
 import com.anthropic.models.messages.MessageCreateParams;
 import com.anthropic.models.messages.MessageParam;
+import com.anthropic.models.messages.SearchResultBlockParam;
+import com.anthropic.models.messages.TextBlockParam;
 import com.anthropic.models.messages.Tool;
+import com.anthropic.models.messages.ToolResultBlockParam;
 import com.anthropic.models.messages.ToolUnion;
 import com.anthropic.models.messages.WebSearchTool20250305;
+import com.fasterxml.jackson.databind.JsonNode;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
@@ -42,11 +53,133 @@ class AnthropicToolsHelperTest {
         return MessageCreateParams.builder()
                 .model("claude-sonnet-4-5-20250929")
                 .maxTokens(1024)
-                .addMessage(
-                        MessageParam.builder()
-                                .role(MessageParam.Role.USER)
-                                .content("test")
-                                .build());
+                .addMessage(MessageParam.ofUser("test"));
+    }
+
+    private static GenerateOptions.Builder legacyOptions() {
+        return GenerateOptions.builder().additionalHeader("anthropic-version", "2023-06-01");
+    }
+
+    private static JsonNode requestBody(MessageCreateParams params) {
+        return ObjectMappers.jsonMapper().valueToTree(params._body());
+    }
+
+    @Test
+    void additionalBodyKeepsExplicitJsonNullButOmitsNullMapEntries() {
+        var nested = new HashMap<String, Object>();
+        nested.put("omitted", null);
+        nested.put("kept", JsonNull.of());
+        var options =
+                GenerateOptions.builder()
+                        .additionalBodyParam("nested", Map.of("items", List.of(nested)))
+                        .additionalBodyParam("explicit", null)
+                        .build();
+        var builder = createBuilder();
+
+        AnthropicToolsHelper.applyOptions(builder, options, null);
+
+        var body = requestBody(builder.build());
+        assertTrue(body.at("/nested/items/0/omitted").isMissingNode());
+        assertTrue(body.at("/nested/items/0/kept").isNull());
+        assertTrue(body.path("explicit").isNull());
+    }
+
+    @Test
+    void rejectsCitationsOnUserTextAcrossContentShapes() {
+        var text =
+                TextBlockParam.builder()
+                        .text("reference")
+                        .addCitation(
+                                CitationCharLocationParam.builder()
+                                        .citedText("reference")
+                                        .documentIndex(0)
+                                        .documentTitle("guide")
+                                        .startCharIndex(0)
+                                        .endCharIndex(9)
+                                        .build())
+                        .build();
+        var search =
+                SearchResultBlockParam.builder()
+                        .title("Search result")
+                        .source("https://example.com")
+                        .addContent(text)
+                        .build();
+        var document =
+                DocumentBlockParam.builder()
+                        .contentSourceOfBlockSource(List.of(ContentBlockSourceContent.ofText(text)))
+                        .build();
+
+        for (var block :
+                List.of(
+                        ContentBlockParam.ofText(text),
+                        ContentBlockParam.ofSearchResult(search),
+                        ContentBlockParam.ofDocument(document),
+                        userToolResult(ToolResultBlockParam.Content.Block.ofText(text)),
+                        userToolResult(ToolResultBlockParam.Content.Block.ofSearchResult(search)),
+                        userToolResult(ToolResultBlockParam.Content.Block.ofDocument(document)))) {
+            var params =
+                    createBuilder()
+                            .addMessage(MessageParam.ofUserOfContentBlockParams(List.of(block)))
+                            .build();
+            var error =
+                    assertThrows(
+                            IllegalArgumentException.class,
+                            () -> AnthropicToolsHelper.validateMessageHistory(params));
+            assertTrue(error.getMessage().contains("citations on text in user message 1"));
+            AnthropicToolsHelper.validateMessageHistory(
+                    params.toBuilder()
+                            .putAdditionalHeader("anthropic-version", "2023-06-01")
+                            .build());
+        }
+    }
+
+    private static ContentBlockParam userToolResult(ToolResultBlockParam.Content.Block block) {
+        return ContentBlockParam.ofToolResult(
+                ToolResultBlockParam.builder()
+                        .toolUseId("toolu_123")
+                        .contentOfBlocks(List.of(block))
+                        .build());
+    }
+
+    @Test
+    void rejectsConflictingVersionsWithinTheSameOptions() {
+        var options = legacyOptions().additionalHeader("Anthropic-Version", "2026-10-21").build();
+
+        var error =
+                assertThrows(
+                        IllegalArgumentException.class,
+                        () -> AnthropicToolsHelper.applyOptions(createBuilder(), options, null));
+
+        assertEquals("Conflicting anthropic-version headers", error.getMessage());
+    }
+
+    @Test
+    void preservesUserDocumentsAndNestedToolResultDocuments() {
+        var document =
+                DocumentBlockParam.builder()
+                        .textSource("document")
+                        .citations(CitationsConfigParam.builder().enabled(true).build())
+                        .build();
+        var toolResult =
+                ToolResultBlockParam.builder()
+                        .toolUseId("toolu_123")
+                        .contentOfBlocks(
+                                List.of(ToolResultBlockParam.Content.Block.ofDocument(document)))
+                        .build();
+        var params =
+                createBuilder()
+                        .addMessage(
+                                MessageParam.ofUserOfContentBlockParams(
+                                        List.of(
+                                                ContentBlockParam.ofDocument(document),
+                                                ContentBlockParam.ofToolResult(toolResult))))
+                        .build();
+
+        AnthropicToolsHelper.validateMessageHistory(params);
+
+        var body = requestBody(params);
+        assertTrue(body.at("/messages/1/content/0/citations/enabled").asBoolean());
+        assertTrue(body.at("/messages/1/content/1/content/0/citations/enabled").asBoolean());
     }
 
     @Test
@@ -54,8 +187,12 @@ class AnthropicToolsHelperTest {
         MessageCreateParams.Builder builder = createBuilder();
 
         Map<String, Object> parameters = new HashMap<>();
+        var querySchema = new HashMap<String, Object>();
+        querySchema.put("type", "string");
+        querySchema.put("description", null);
+        querySchema.put("default", JsonNull.of());
         parameters.put("type", "object");
-        parameters.put("properties", Map.of("query", Map.of("type", "string")));
+        parameters.put("properties", Map.of("query", querySchema));
         parameters.put("required", List.of("query"));
 
         ToolSchema toolSchema =
@@ -77,6 +214,9 @@ class AnthropicToolsHelperTest {
         Tool tool = tools.get(0).asTool();
         assertEquals("search", tool.name());
         assertEquals("Search for information", tool.description().get());
+        var body = requestBody(params);
+        assertTrue(body.at("/tools/0/input_schema/properties/query/description").isMissingNode());
+        assertTrue(body.at("/tools/0/input_schema/properties/query/default").isNull());
         // Note: inputSchema validation is handled by Anthropic SDK during API calls
     }
 
@@ -489,26 +629,24 @@ class AnthropicToolsHelperTest {
     void testApplyOptionsWithTemperature() {
         MessageCreateParams.Builder builder = createBuilder();
 
-        GenerateOptions options = GenerateOptions.builder().temperature(0.7).build();
+        GenerateOptions options = legacyOptions().temperature(0.7).build();
 
         AnthropicToolsHelper.applyOptions(builder, options, null);
 
         MessageCreateParams params = builder.build();
-        assertTrue(params.temperature().isPresent());
-        assertEquals(0.7, params.temperature().get(), 0.001);
+        assertEquals(0.7, requestBody(params).path("temperature").asDouble(), 0.001);
     }
 
     @Test
     void testApplyOptionsWithTopP() {
         MessageCreateParams.Builder builder = createBuilder();
 
-        GenerateOptions options = GenerateOptions.builder().topP(0.9).build();
+        GenerateOptions options = legacyOptions().topP(0.9).build();
 
         AnthropicToolsHelper.applyOptions(builder, options, null);
 
         MessageCreateParams params = builder.build();
-        assertTrue(params.topP().isPresent());
-        assertEquals(0.9, params.topP().get(), 0.001);
+        assertEquals(0.9, requestBody(params).path("top_p").asDouble(), 0.001);
     }
 
     @Test
@@ -528,15 +666,13 @@ class AnthropicToolsHelperTest {
         MessageCreateParams.Builder builder = createBuilder();
 
         GenerateOptions options =
-                GenerateOptions.builder().temperature(0.8).topP(0.95).maxTokens(3000).build();
+                legacyOptions().temperature(0.8).topP(0.95).maxTokens(3000).build();
 
         AnthropicToolsHelper.applyOptions(builder, options, null);
 
         MessageCreateParams params = builder.build();
-        assertTrue(params.temperature().isPresent());
-        assertEquals(0.8, params.temperature().get(), 0.001);
-        assertTrue(params.topP().isPresent());
-        assertEquals(0.95, params.topP().get(), 0.001);
+        assertEquals(0.8, requestBody(params).path("temperature").asDouble(), 0.001);
+        assertEquals(0.95, requestBody(params).path("top_p").asDouble(), 0.001);
         assertEquals(3000, params.maxTokens());
     }
 
@@ -544,32 +680,28 @@ class AnthropicToolsHelperTest {
     void testApplyOptionsWithDefaultFallback() {
         MessageCreateParams.Builder builder = createBuilder();
 
-        GenerateOptions defaultOptions =
-                GenerateOptions.builder().temperature(0.5).topP(0.9).build();
+        GenerateOptions defaultOptions = legacyOptions().temperature(0.5).topP(0.9).build();
 
         // No options provided, should use default
         AnthropicToolsHelper.applyOptions(builder, null, defaultOptions);
 
         MessageCreateParams params = builder.build();
-        assertTrue(params.temperature().isPresent());
-        assertEquals(0.5, params.temperature().get(), 0.001);
-        assertTrue(params.topP().isPresent());
-        assertEquals(0.9, params.topP().get(), 0.001);
+        assertEquals(0.5, requestBody(params).path("temperature").asDouble(), 0.001);
+        assertEquals(0.9, requestBody(params).path("top_p").asDouble(), 0.001);
     }
 
     @Test
     void testApplyOptionsOverridesDefault() {
         MessageCreateParams.Builder builder = createBuilder();
 
-        GenerateOptions options = GenerateOptions.builder().temperature(0.7).build();
-        GenerateOptions defaultOptions = GenerateOptions.builder().temperature(0.5).build();
+        GenerateOptions options = legacyOptions().temperature(0.7).build();
+        GenerateOptions defaultOptions = legacyOptions().temperature(0.5).build();
 
         // Options should override default
         AnthropicToolsHelper.applyOptions(builder, options, defaultOptions);
 
         MessageCreateParams params = builder.build();
-        assertTrue(params.temperature().isPresent());
-        assertEquals(0.7, params.temperature().get(), 0.001);
+        assertEquals(0.7, requestBody(params).path("temperature").asDouble(), 0.001);
     }
 
     @Test
@@ -610,13 +742,12 @@ class AnthropicToolsHelperTest {
     void testApplyOptionsWithTopK() {
         MessageCreateParams.Builder builder = createBuilder();
 
-        GenerateOptions options = GenerateOptions.builder().topK(40).build();
+        GenerateOptions options = legacyOptions().topK(40).build();
 
         AnthropicToolsHelper.applyOptions(builder, options, null);
 
         MessageCreateParams params = builder.build();
-        assertTrue(params.topK().isPresent());
-        assertEquals(40L, params.topK().get());
+        assertEquals(40L, requestBody(params).path("top_k").asLong());
     }
 
     @Test
@@ -675,7 +806,7 @@ class AnthropicToolsHelperTest {
         MessageCreateParams.Builder builder = createBuilder();
 
         GenerateOptions options =
-                GenerateOptions.builder()
+                legacyOptions()
                         .temperature(0.8)
                         .topK(50)
                         .additionalHeader("X-Api-Key", "secret")
@@ -686,40 +817,35 @@ class AnthropicToolsHelperTest {
         AnthropicToolsHelper.applyOptions(builder, options, null);
 
         MessageCreateParams params = builder.build();
-        assertTrue(params.temperature().isPresent());
-        assertEquals(0.8, params.temperature().get(), 0.001);
-        assertTrue(params.topK().isPresent());
-        assertEquals(50L, params.topK().get());
+        assertEquals(0.8, requestBody(params).path("temperature").asDouble(), 0.001);
+        assertEquals(50L, requestBody(params).path("top_k").asLong());
     }
 
     @Test
     void testApplyOptionsTopKFromDefaultOptions() {
         MessageCreateParams.Builder builder = createBuilder();
 
-        GenerateOptions options = GenerateOptions.builder().temperature(0.5).build();
-        GenerateOptions defaultOptions = GenerateOptions.builder().topK(30).build();
+        GenerateOptions options = legacyOptions().temperature(0.5).build();
+        GenerateOptions defaultOptions = legacyOptions().topK(30).build();
 
         AnthropicToolsHelper.applyOptions(builder, options, defaultOptions);
 
         MessageCreateParams params = builder.build();
-        assertTrue(params.temperature().isPresent());
-        assertEquals(0.5, params.temperature().get(), 0.001);
-        assertTrue(params.topK().isPresent());
-        assertEquals(30L, params.topK().get());
+        assertEquals(0.5, requestBody(params).path("temperature").asDouble(), 0.001);
+        assertEquals(30L, requestBody(params).path("top_k").asLong());
     }
 
     @Test
     void testApplyOptionsWithEmptyAdditionalParams() {
         MessageCreateParams.Builder builder = createBuilder();
 
-        GenerateOptions options = GenerateOptions.builder().temperature(0.5).build();
+        GenerateOptions options = legacyOptions().temperature(0.5).build();
 
         // Should handle empty additional params gracefully
         AnthropicToolsHelper.applyOptions(builder, options, null);
 
         MessageCreateParams params = builder.build();
-        assertTrue(params.temperature().isPresent());
-        assertEquals(0.5, params.temperature().get(), 0.001);
+        assertEquals(0.5, requestBody(params).path("temperature").asDouble(), 0.001);
     }
 
     @Test

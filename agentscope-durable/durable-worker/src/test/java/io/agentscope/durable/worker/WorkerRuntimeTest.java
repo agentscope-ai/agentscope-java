@@ -22,7 +22,9 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -76,6 +78,42 @@ class WorkerRuntimeTest {
     }
 
     @Test
+    void queueDiagnosticsDistinguishCapacityWaitsFromProviderWaits() {
+        try (var records = JdbcRecordStore.sqlite(directory.resolve("queue-health.db"))) {
+            var store = new TransactionalExecutionStore(records);
+            var leased =
+                    new ExecutionRequest(
+                            "leased", request.thread(), request.turnId(), request.call());
+            var provider =
+                    new ExecutionRequest(
+                            "provider", request.thread(), request.turnId(), request.call());
+            var deferred =
+                    new ExecutionRequest(
+                            "deferred", request.thread(), request.turnId(), request.call());
+            for (var item : List.of(request, leased, provider, deferred)) store.admit(item);
+            var lease = Duration.ofMinutes(1);
+            store.claim(leased, "worker", lease).orElseThrow();
+            var awaiting = store.claim(provider, "worker", lease).orElseThrow();
+            store.begin(awaiting, false);
+            store.update(
+                    awaiting,
+                    new ExecutionResult(ExecutionState.RUNNING, "provider-id", null, null));
+            store.release(awaiting, lease);
+            store.defer(store.claim(deferred, "worker", lease).orElseThrow(), lease, lease);
+
+            var statistics = store.statistics(10);
+            assertEquals(4, statistics.pending());
+            assertEquals(1, statistics.readyToStart());
+            assertEquals(1, statistics.leased());
+            assertEquals(1, statistics.awaitingProvider());
+            assertEquals(1, statistics.deferred());
+            assertTrue(statistics.oldestPendingAgeMillis() >= statistics.oldestReadyAgeMillis());
+            assertFalse(statistics.truncated());
+            assertTrue(store.statistics(1).truncated());
+        }
+    }
+
+    @Test
     void forcedCloseReleasesQueuedCapacityWithoutDispatchAndReplacementContinues()
             throws Exception {
         var held = new CountDownLatch(2);
@@ -103,7 +141,7 @@ class WorkerRuntimeTest {
             // expires between claim and release on loaded runners (#4219) and the fenced
             // begin/update/release sequence then fails before the behavior under test.
             var previous = store.claim(recovered, "old", Duration.ofSeconds(30)).orElseThrow();
-            store.begin(previous);
+            store.begin(previous, false);
             store.update(
                     previous, new ExecutionResult(ExecutionState.RUNNING, "original", null, null));
             store.release(previous, Duration.ZERO);
@@ -205,7 +243,7 @@ class WorkerRuntimeTest {
                     .renew(any(ExecutionStore.Work.class), any(Duration.class));
             store.admit(recovered);
             var previous = store.claim(recovered, "previous", Duration.ofSeconds(30)).orElseThrow();
-            store.begin(previous);
+            store.begin(previous, false);
             store.update(
                     previous, new ExecutionResult(ExecutionState.RUNNING, "original", null, null));
             store.release(previous, Duration.ZERO);
@@ -262,14 +300,13 @@ class WorkerRuntimeTest {
             var store = new TransactionalExecutionStore(records);
             store.admit(request);
             var work = store.claim(request, "writer", Duration.ofSeconds(5)).orElseThrow();
-            store.configureOutput(work, true);
-            store.begin(work);
+            store.begin(work, true);
             store.update(
                     work,
                     new ExecutionResult(
                             ExecutionState.SUCCEEDED, "effect", DurableJson.value("ok"), null));
-            store.appendOutput(work, new OutputPage(0, 3, "YWJj", 3, true, null));
-            store.release(work, Duration.ZERO);
+            assertTrue(store.appendOutput(work, new OutputPage(0, 3, "YWJj", 3, true, null)));
+            assertTrue(store.claim(request, "replacement", Duration.ofSeconds(10)).isEmpty());
             var other =
                     new ExecutionRequest(
                             "other", request.thread(), request.turnId(), request.call());
@@ -291,7 +328,7 @@ class WorkerRuntimeTest {
             var store = new TransactionalExecutionStore(records);
             store.admit(request);
             var work = store.claim(request, "first", Duration.ofSeconds(5)).orElseThrow();
-            store.begin(work);
+            store.begin(work, false);
             store.update(work, ExecutionResult.unknown("lost reply"));
             store.defer(work, Duration.ofSeconds(5), Duration.ofMinutes(1));
             var replacement = new TransactionalExecutionStore(records);
@@ -309,6 +346,26 @@ class WorkerRuntimeTest {
                         assertTrue(tx.get("").path("nextAttemptAt").asLong() - tx.now() > 8000);
                         return null;
                     });
+        }
+    }
+
+    @Test
+    void pendingPreparationLeavesTheStartUnattempted() {
+        var provider = mock(Executor.class);
+        doThrow(new DurableException(DurableException.Code.UNAVAILABLE, "Preparing"))
+                .when(provider)
+                .prepareStart(request);
+        try (var records = JdbcRecordStore.sqlite(directory.resolve("prepare.db"))) {
+            var store = spy(new TransactionalExecutionStore(records));
+            try (var worker = new WorkerRuntime(store, Map.of("remote", provider))) {
+                worker.localExecutor().startExecution(request);
+                assertEquals(
+                        DurableException.Code.UNAVAILABLE,
+                        assertThrows(DurableException.class, worker::tick).code());
+                verify(store, never()).begin(any(), anyBoolean());
+                verify(provider, never()).startExecution(request);
+                assertEquals(ExecutionState.PENDING, store.query(request).state());
+            }
         }
     }
 
@@ -446,10 +503,10 @@ class WorkerRuntimeTest {
                 assertEquals(1, starts.get());
                 var key = store.keys(null, 1).get(0);
                 var events = new ArrayList<ExecutionMessages.Event>();
-                while (store.pendingEvent(key).isPresent()) {
-                    var event = store.pendingEvent(key).orElseThrow();
+                while (!store.pendingEvents(key, 1).isEmpty()) {
+                    var event = store.pendingEvents(key, 1).get(0);
                     events.add(event);
-                    store.published(event);
+                    store.published(List.of(event));
                 }
                 assertEquals(3, events.get(events.size() - 2).output().nextOffset());
                 assertEquals(
@@ -560,7 +617,7 @@ class WorkerRuntimeTest {
         // lease lost" after 2.4s); the staleness under test comes from release(ZERO) plus the
         // re-claim below, so the initial lease only needs to outlive setup.
         var old = store.claim(key, "old", Duration.ofSeconds(30)).orElseThrow();
-        store.begin(old);
+        store.begin(old, false);
         store.release(old, Duration.ZERO);
         var current = store.claim(key, "new", Duration.ofSeconds(30)).orElseThrow();
         assertThrows(
