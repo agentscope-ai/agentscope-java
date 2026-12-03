@@ -115,8 +115,6 @@ No spec file needed; always available. Its role is "generic fallback" — it mir
 - **ISOLATED** (default): the subagent has its own workspace (if `workspace.path` is omitted, the framework auto-creates a subdirectory). Subagent runtime state is bucketed per "parent sessionId × user" — so spawning the same subagent across different conversations of the same user doesn't cross-contaminate.
 - **SHARED**: the subagent uses the parent's workspace directly. Good for cases where the subagent's output is read by the parent immediately (e.g. `general-purpose`).
 
-**Sandbox mode**: when the parent runs in a sandbox, an ISOLATED declared subagent installs its own sandbox context and workspace projection — it does not inherit the parent's (caller-managed sharing through `externalSandbox` / `externalSandboxState` is still honored), so what you see is your own projection, not the parent's. `general-purpose` is the exception — it shares the parent's sandbox. With `USER` isolation the execution guard is keyed by `{agentId}/{userId}`, so parent and child no longer block each other. `GLOBAL` isolation cannot be combined with subagents — the build fails with an explicit error, since a child spawned inside a call would otherwise block on the lease the parent already holds.
-
 ## Sync or background?
 
 The parent creates a subagent with `agent_spawn`; the key knob is `timeout_seconds`:
