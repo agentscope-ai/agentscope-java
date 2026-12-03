@@ -108,7 +108,7 @@
         <spring.version>7.0.7</spring.version>
         <spring-boot.version>4.0.4</spring-boot.version>
         <nacos-client.version>3.3.0</nacos-client.version>
-        <json-schema-validator.version>3.0.0</json-schema-validator.version>
+        <json-schema-validator.version>3.0.1</json-schema-validator.version>
         <jsonschema-generator.version>5.0.0</jsonschema-generator.version>
         <jackson3.version>3.0.4</jackson3.version>
         <snakeyaml.version>2.6</snakeyaml.version>
