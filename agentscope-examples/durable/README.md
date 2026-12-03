@@ -13,6 +13,7 @@ profile 也显式纳入本目录，使启动脚本及 `make -C agentscope-durabl
 agentscope-examples/durable/
 ├── integrated/                 # 不通过队列拆分 Brain 与 Hands
 │   ├── quickstart/             # 最小进程内集成
+│   ├── super-agent/            # 四个异步 Worker 协作修复订单导出
 │   ├── http-server/            # HTTP API 与 SSE 宿主
 │   └── tool-in-sandbox/        # 同 JVM Brain + Sandbox 工具，跨重启恢复
 └── brain-hands/                # 队列解耦，Brain 与 Hands 独立进程
@@ -29,11 +30,13 @@ agentscope-examples/durable/
 | 场景 | 演示内容 | artifactId | 配置前缀 |
 | --- | --- | --- | --- |
 | [`quickstart`](integrated/quickstart/README.md) | 进程内 Brain；同一请求跨重启只调用模型一次 | `agentscope-durable-example-quickstart` | `durable.quickstart` |
+| [`super-agent`](integrated/super-agent/README.md) | 两个进程接力处理工单，复现、兼容性、修复与评审各有独立 Thread | `agentscope-durable-example-super-agent` | `durable.super-agent` |
 | [`http-server`](integrated/http-server/README.md) | Spring Boot HTTP API、取消、历史查询与 SSE | `agentscope-durable-example-http-server` | `durable.http-server` |
 | [`tool-in-sandbox`](integrated/tool-in-sandbox/README.md) | 同 JVM Brain → Sandbox 工具 → Brain，恢复原执行并安全清理 | `agentscope-durable-example-tool-in-sandbox` | `durable.tool-in-sandbox` |
 
 ```sh
 bash agentscope-examples/durable/integrated/quickstart/run.sh
+bash agentscope-examples/durable/integrated/super-agent/run.sh
 bash agentscope-examples/durable/integrated/http-server/run.sh
 bash agentscope-examples/durable/integrated/tool-in-sandbox/run.sh
 ```
@@ -87,8 +90,8 @@ java -jar agentscope-examples/durable/integrated/quickstart/target/agentscope-du
 以下命令仅选择示例包下的测试，不要求上游模块的完整集成验收环境：
 
 ```sh
-mvn -B -ntp -T1 -f agentscope-durable/pom.xml -Pdurable-standalone \
-  -pl :agentscope-durable-example-quickstart,:agentscope-durable-example-http-server,:agentscope-durable-example-tool-in-sandbox,:agentscope-durable-example-echo-tool,:agentscope-durable-example-brain-hands-tool-in-sandbox \
+mvn -B -ntp -T1 \
+  -pl :agentscope-durable-example-quickstart,:agentscope-durable-example-super-agent,:agentscope-durable-example-http-server,:agentscope-durable-example-tool-in-sandbox,:agentscope-durable-example-echo-tool,:agentscope-durable-example-brain-hands-tool-in-sandbox \
   -am -Djacoco.skip=true \
   '-Dtest=%regex[io/agentscope/durable/examples/.*Test.class]' \
   -Dsurefire.failIfNoSpecifiedTests=false test

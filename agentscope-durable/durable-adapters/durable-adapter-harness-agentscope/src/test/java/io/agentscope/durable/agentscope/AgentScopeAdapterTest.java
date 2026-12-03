@@ -50,6 +50,7 @@ import io.agentscope.core.message.AssistantMessage;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolExecutionDetails;
@@ -130,6 +131,7 @@ import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
 import io.agentscope.extensions.durable.jdbc.LocalBackend;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
+import io.agentscope.harness.agent.subagent.SubagentDeclaration;
 import java.math.BigInteger;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -2780,6 +2782,166 @@ class AgentScopeAdapterTest {
                             .filter(e -> e.type().equals("tool.result.applied"))
                             .count());
         }
+    }
+
+    @Test
+    void mixedRegistrationOrderSelectsTheDefaultForNewSessions() {
+        var router = HarnessAgent.definition("orders", "v1", HarnessAgent::builder);
+        var module = AgentScopeAdapter.forHarness(router);
+        var adapter = AgentScopeAdapter.forHarness(ignored -> HarnessAgent.builder(), List.of());
+        try (var backend = LocalBackend.open(directory.resolve("registry"));
+                var newer =
+                        DurableRuntime.builder()
+                                .backend(backend)
+                                .harness(module)
+                                .harness("orders", "v2", adapter)
+                                .build();
+                var older =
+                        DurableRuntime.builder()
+                                .backend(backend)
+                                .harness("orders", "v2", adapter)
+                                .harness(module)
+                                .build()) {
+            assertEquals(
+                    "v2",
+                    newer.createSession(new SessionKey("orders", "newer"), "orders")
+                            .mainThread()
+                            .view()
+                            .definition()
+                            .definitionVersion());
+            assertEquals(
+                    "v1",
+                    older.createSession(new SessionKey("orders", "older"), "orders")
+                            .mainThread()
+                            .view()
+                            .definition()
+                            .definitionVersion());
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () ->
+                            DurableRuntime.builder()
+                                    .backend(backend)
+                                    .harness(module)
+                                    .harness("orders", "v1", adapter)
+                                    .build());
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () ->
+                            DurableRuntime.builder()
+                                    .backend(backend)
+                                    .harness("orders", "v1", adapter)
+                                    .harness(module)
+                                    .build());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,true,true", "false,true,false", "true,false,false"})
+    void declaredWorkerRecoversWithItsRootVersion(
+            boolean wake, boolean hostAllows, boolean expectTurn) {
+        var calls = new AtomicInteger();
+        var builds = new AtomicInteger();
+        var model =
+                new Model() {
+                    public String getModelName() {
+                        return "router";
+                    }
+
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        if (calls.getAndIncrement() == 0)
+                            return jobCall(
+                                    "dispatch",
+                                    DelegatedJobExecutor.START,
+                                    Map.of("agent", "fix", "task", "repair"));
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .content(List.of(TextBlock.builder().text("ok").build()))
+                                        .build());
+                    }
+                };
+        var worker = new ScriptedModel(false);
+        var fix =
+                SubagentDeclaration.async(
+                        "fix",
+                        "Repair the CSV",
+                        () -> {
+                            builds.incrementAndGet();
+                            return declaredHarness("fix", worker);
+                        });
+        var configured = wake ? fix : fix.wakeOnCompletion(false);
+        var router =
+                HarnessAgent.definition("orders", "v1", () -> declaredHarness("orders", model))
+                        .subagents(List.of(configured.includeParentContext(wake)));
+        var v2 =
+                HarnessAgent.definition(
+                                "orders",
+                                "v2",
+                                () -> {
+                                    throw new AssertionError("v2 parent");
+                                })
+                        .subagents(
+                                List.of(
+                                        SubagentDeclaration.async(
+                                                "fix",
+                                                "v2 repair",
+                                                () -> {
+                                                    throw new AssertionError("v2 worker");
+                                                })));
+        try (var backend = LocalBackend.open(directory.resolve("declarative"))) {
+            var builder =
+                    DurableRuntime.builder()
+                            .harness(AgentScopeAdapter.forHarness(router))
+                            .allowCompletionWakeups(hostAllows)
+                            .backend(backend);
+            var main = new ThreadKey(key, "main");
+            try (var original = builder.build()) {
+                var turn =
+                        original.createSession(key, "orders")
+                                .submit("request", "context-marker-317");
+                original.tick(main);
+                original.tick(main);
+                assertEquals(TurnStatus.SUCCEEDED, turn.status().status());
+                assertEquals(
+                        0, builds.get(), "registration and dispatch must not construct a worker");
+            }
+            try (var replacement = builder.harness(AgentScopeAdapter.forHarness(v2)).build()) {
+                var session = replacement.getSession(key);
+                var job = session.mainThread().listJobs(null, null, 10).items().get(0);
+                var child = job.child().thread();
+                assertEquals(
+                        "v1",
+                        session.getThread(child.threadId())
+                                .view()
+                                .definition()
+                                .definitionVersion());
+                replacement.tick(child);
+                assertNull(replacement.lastFailure(child));
+                replacement.tick(main);
+                assertEquals(
+                        TurnStatus.SUCCEEDED,
+                        session.mainThread().getJob(job.jobId(), null).status());
+                assertEquals(expectTurn ? 2 : 1, session.listTurns(null, 10).items().size());
+                assertEquals(
+                        wake,
+                        worker.inputs.get(0).stream()
+                                .anyMatch(
+                                        m ->
+                                                m.getRole() == MsgRole.USER
+                                                        && m.getTextContent()
+                                                                .contains("context-marker-317")));
+            }
+        }
+    }
+
+    private HarnessAgent.Builder declaredHarness(String name, Model model) {
+        return HarnessAgent.builder()
+                .name(name)
+                .model(model)
+                .stateStore(new InMemoryAgentStateStore())
+                .workspace(directory.resolve(name))
+                .permissionContext(
+                        PermissionContextState.builder().mode(PermissionMode.BYPASS).build());
     }
 
     @Test

@@ -15,6 +15,7 @@
  */
 package io.agentscope.extensions.durable.http;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.JsonNode;
 import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
@@ -55,6 +56,7 @@ import java.util.stream.Stream;
 /** Runs a Durable child Turn through another deployment's public user API. */
 public final class RemoteSubagentAdapter implements HarnessAdapter {
     public static final String STATE_VERSION = "remote-subagent.v1";
+    private static final String REMOTE_DEFINITION = "x.remote-subagent.definition";
     private static final String POLL = "remote-subagent";
     private static final Set<String> OPERATIONS =
             Set.of(
@@ -87,7 +89,36 @@ public final class RemoteSubagentAdapter implements HarnessAdapter {
             String definition,
             ThreadBinding binding,
             Duration pollInterval) {
-        this(remote, endpointId, namespace, definition, binding, pollInterval, null, false);
+        this(
+                remote,
+                endpointId,
+                namespace,
+                definition,
+                Objects.requireNonNull(binding),
+                pollInterval,
+                null,
+                false);
+    }
+
+    /** Use the remote server's immutable primary Thread binding at admission. The host owns the client. */
+    public RemoteSubagentAdapter(
+            DurableRuntime remote,
+            String endpointId,
+            String namespace,
+            String definition,
+            Duration pollInterval) {
+        this(remote, endpointId, namespace, definition, pollInterval, null);
+    }
+
+    /** Register wakeup routes in the host's shared store when a signed webhook receiver is enabled. */
+    public RemoteSubagentAdapter(
+            DurableRuntime remote,
+            String endpointId,
+            String namespace,
+            String definition,
+            Duration pollInterval,
+            RecordStore webhookRoutes) {
+        this(remote, endpointId, namespace, definition, null, pollInterval, webhookRoutes, false);
     }
 
     private RemoteSubagentAdapter(
@@ -103,7 +134,7 @@ public final class RemoteSubagentAdapter implements HarnessAdapter {
         this.endpointId = DurableJson.text(endpointId, "endpointId");
         this.namespace = DurableJson.text(namespace, "namespace");
         this.definition = DurableJson.text(definition, "definition");
-        this.binding = Objects.requireNonNull(binding);
+        this.binding = binding;
         this.pollMillis = pollInterval.toMillis();
         this.webhookRoutes = webhookRoutes;
         this.ownsRemote = ownsRemote;
@@ -175,6 +206,7 @@ public final class RemoteSubagentAdapter implements HarnessAdapter {
 
     private record State(
             String target,
+            @JsonInclude(JsonInclude.Include.NON_NULL) ThreadBinding admittedBinding,
             SessionKey session,
             String localTurnId,
             String remoteThreadId,
@@ -183,14 +215,24 @@ public final class RemoteSubagentAdapter implements HarnessAdapter {
             Map<String, JsonNode> interactions,
             List<RemoteControl> controls,
             RemoteJobProgress progress) {
-        State dispatch(String threadId) {
+        State dispatch(String threadId, ThreadBinding resolved) {
             return new State(
-                    target, session, localTurnId, threadId, null, null, Map.of(), List.of(), null);
+                    target,
+                    resolved,
+                    session,
+                    localTurnId,
+                    threadId,
+                    null,
+                    null,
+                    Map.of(),
+                    List.of(),
+                    null);
         }
 
         State admitted(String remoteId) {
             return new State(
                     target,
+                    admittedBinding,
                     session,
                     localTurnId,
                     remoteThreadId,
@@ -204,6 +246,7 @@ public final class RemoteSubagentAdapter implements HarnessAdapter {
         State observed(String nextCursor, Map<String, JsonNode> pending, TurnStatus status) {
             return new State(
                     target,
+                    admittedBinding,
                     session,
                     localTurnId,
                     remoteThreadId,
@@ -225,6 +268,7 @@ public final class RemoteSubagentAdapter implements HarnessAdapter {
         State withProgress(RemoteJobProgress latest) {
             return new State(
                     target,
+                    admittedBinding,
                     session,
                     localTurnId,
                     remoteThreadId,
@@ -238,6 +282,7 @@ public final class RemoteSubagentAdapter implements HarnessAdapter {
         State withControls(List<RemoteControl> signals) {
             return new State(
                     target,
+                    admittedBinding,
                     session,
                     localTurnId,
                     remoteThreadId,
@@ -268,7 +313,7 @@ public final class RemoteSubagentAdapter implements HarnessAdapter {
     @Override
     public Capabilities capabilities() {
         return new Capabilities(
-                STATE_VERSION,
+                binding == null ? "remote-subagent.resolved.v1" : STATE_VERSION,
                 RecoveryBoundary.CHECKPOINT,
                 EventDelivery.COMPLETED,
                 false,
@@ -288,6 +333,7 @@ public final class RemoteSubagentAdapter implements HarnessAdapter {
             var intent =
                     new State(
                             target(),
+                            state == null ? null : state.admittedBinding(),
                             session(frame),
                             frame.turn().turnId(),
                             null,
@@ -316,7 +362,14 @@ public final class RemoteSubagentAdapter implements HarnessAdapter {
             DurableThread thread;
             if (state.remoteThreadId() == null) {
                 thread = createRemoteThread(state.session(), frame.delegationPolicy());
-                var dispatch = state.dispatch(thread.key().threadId());
+                var resolved = thread.view().definition().binding();
+                var expected = binding != null ? binding : state.admittedBinding();
+                if (expected != null && !expected.equals(resolved))
+                    throw new DurableException(
+                            DurableException.Code.INCOMPATIBLE,
+                            "Remote subagent definition binding changed");
+                var dispatch =
+                        state.dispatch(thread.key().threadId(), binding == null ? resolved : null);
                 if (!commit(
                         context,
                         frame,
@@ -477,7 +530,9 @@ public final class RemoteSubagentAdapter implements HarnessAdapter {
     }
 
     private String target() {
-        return DurableJson.hash(List.of(endpointId, namespace, definition, binding));
+        return binding == null
+                ? DurableJson.hash(List.of(endpointId, namespace, definition))
+                : DurableJson.hash(List.of(endpointId, namespace, definition, binding));
     }
 
     private SessionKey session(Frame frame) {
@@ -488,7 +543,7 @@ public final class RemoteSubagentAdapter implements HarnessAdapter {
 
     private DurableThread createRemoteThread(SessionKey key, DelegationPolicy policy) {
         try {
-            return verifyBinding(remote.getSession(key), policy);
+            return primaryThread(remote.getSession(key), policy);
         } catch (DurableException error) {
             if (error.code() != DurableException.Code.NOT_FOUND) throw error;
         }
@@ -500,27 +555,28 @@ public final class RemoteSubagentAdapter implements HarnessAdapter {
             throw new DurableException(
                     DurableException.Code.INCOMPATIBLE,
                     "Remote subagent service lacks the required public operations");
-        var metadata =
-                DurableJson.value(
-                        policy == null
-                                ? null
-                                : Map.of(DelegationPolicy.SESSION_METADATA_KEY, policy));
-        return verifyBinding(remote.createSession(key, definition, metadata), policy);
+        var metadata = new TreeMap<String, Object>();
+        if (binding == null) metadata.put(REMOTE_DEFINITION, definition);
+        if (policy != null) metadata.put(DelegationPolicy.SESSION_METADATA_KEY, policy);
+        return primaryThread(
+                remote.createSession(
+                        key, definition, DurableJson.value(metadata.isEmpty() ? null : metadata)),
+                policy);
     }
 
-    private DurableThread verifyBinding(DurableSession session, DelegationPolicy policy) {
+    private DurableThread primaryThread(DurableSession session, DelegationPolicy policy) {
         var view = session.view();
-        var encoded = DurableJson.copy(view.metadata()).get(DelegationPolicy.SESSION_METADATA_KEY);
+        var metadata = DurableJson.copy(view.metadata());
+        if (binding == null && !definition.equals(metadata.path(REMOTE_DEFINITION).asText()))
+            throw new DurableException(
+                    DurableException.Code.INCOMPATIBLE,
+                    "Remote Session belongs to a different subagent definition");
+        var encoded = metadata.get(DelegationPolicy.SESSION_METADATA_KEY);
         if (!Objects.equals(encoded, policy == null ? null : DurableJson.value(policy)))
             throw new DurableException(
                     DurableException.Code.INCOMPATIBLE,
                     "Remote Session does not carry the effective delegation policy");
-        var thread = session.getThread(view.primaryThreadId());
-        if (!binding.equals(thread.view().definition().binding()))
-            throw new DurableException(
-                    DurableException.Code.INCOMPATIBLE,
-                    "Remote subagent definition binding changed");
-        return thread;
+        return session.getThread(view.primaryThreadId());
     }
 
     private static DurableTurn remoteTurn(DurableThread thread, Frame frame, State state) {
