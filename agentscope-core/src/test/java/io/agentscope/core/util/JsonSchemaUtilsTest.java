@@ -280,6 +280,10 @@ class JsonSchemaUtilsTest {
         List<String> values = (List<String>) levelProperty.get("enum");
         assertNotNull(values);
         assertEquals(List.of("低", "中", "高"), values);
+        for (Level level : Level.values()) {
+            String advertised = values.get(level.ordinal());
+            assertEquals(level, JsonUtils.getJsonCodec().convertValue(advertised, Level.class));
+        }
     }
 
     static class EnumJsonPropertyModel {

@@ -73,16 +73,12 @@ public class JsonSchemaUtils {
     private static final Object SCHEMA_LOCK = new Object();
 
     static {
-        // JacksonModule to support @JsonProperty, @JsonPropertyDescription annotations.
-        // FLATTENED_ENUMS_FROM_JSONPROPERTY / _FROM_JSONVALUE make enum constants that are
-        // renamed via @JsonProperty (or serialized through @JsonValue) appear in the schema
-        // under their serialized names, matching what Jackson-based argument conversion
-        // accepts when the tool is invoked (see ToolMethodInvoker).
+        // Report @JsonProperty enum names accepted by ToolMethodInvoker. Keep
+        // @JsonValue handling unchanged for other users of this shared generator.
         JacksonModule jacksonModule =
                 new JacksonModule(
                         JacksonOption.RESPECT_JSONPROPERTY_REQUIRED,
-                        JacksonOption.FLATTENED_ENUMS_FROM_JSONPROPERTY,
-                        JacksonOption.FLATTENED_ENUMS_FROM_JSONVALUE);
+                        JacksonOption.FLATTENED_ENUMS_FROM_JSONPROPERTY);
 
         ToolSchemaModule toolSchemaModule =
                 PROPERTY_REQUIRED_BY_DEFAULT
