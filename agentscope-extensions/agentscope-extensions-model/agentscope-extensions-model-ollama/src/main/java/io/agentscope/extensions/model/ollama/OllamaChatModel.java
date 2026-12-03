@@ -21,14 +21,15 @@ import io.agentscope.core.model.ChatModelBase;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.ExecutionConfig;
 import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.ModelSchedulers;
 import io.agentscope.core.model.ModelUtils;
 import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.model.transport.HttpTransport;
 import io.agentscope.core.model.transport.HttpTransportConfig;
 import io.agentscope.core.model.transport.HttpTransportFactory;
-import io.agentscope.core.model.transport.OkHttpTransport;
 import io.agentscope.core.model.transport.ProxyConfig;
+import io.agentscope.core.model.transport.ReactorNettyHttpTransport;
 import io.agentscope.extensions.model.ollama.dto.OllamaMessage;
 import io.agentscope.extensions.model.ollama.dto.OllamaRequest;
 import io.agentscope.extensions.model.ollama.dto.OllamaResponse;
@@ -40,7 +41,6 @@ import java.util.List;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
-import reactor.core.scheduler.Schedulers;
 
 /**
  * AgentScope ChatModel implementation for Ollama.
@@ -102,6 +102,8 @@ public class OllamaChatModel extends ChatModelBase {
                 defaultOptions != null ? defaultOptions : OllamaOptions.builder().build();
         this.formatter = formatter != null ? formatter : new OllamaChatFormatter();
         this.stream = stream;
+        setNativeStructuredOutput(true);
+        setNativeStructuredOutputWithTools(false);
 
         HttpTransport transport =
                 httpTransport != null ? httpTransport : HttpTransportFactory.getDefault();
@@ -129,8 +131,18 @@ public class OllamaChatModel extends ChatModelBase {
     }
 
     @Override
+    public boolean observesProviderAttempts() {
+        return true;
+    }
+
+    @Override
     public String getModelName() {
         return this.modelName;
+    }
+
+    @Override
+    public boolean supportsToolChoiceSpecific() {
+        return true;
     }
 
     public boolean isStreaming() {
@@ -250,7 +262,7 @@ public class OllamaChatModel extends ChatModelBase {
                                             return Flux.error(e);
                                         }
                                     })
-                            .subscribeOn(Schedulers.boundedElastic());
+                            .subscribeOn(ModelSchedulers.requests());
         }
 
         return responseFlux.transform(
@@ -272,6 +284,8 @@ public class OllamaChatModel extends ChatModelBase {
         private ProxyConfig proxyConfig;
         private int contextWindowSize = -1;
         private boolean stream = true;
+        private boolean nativeStructuredOutput = true;
+        private boolean nativeStructuredOutputWithTools = false;
 
         public Builder modelName(String modelName) {
             this.modelName = modelName;
@@ -338,7 +352,7 @@ public class OllamaChatModel extends ChatModelBase {
          * determined as follows:
          *
          * <ul>
-         *   <li>If only {@code proxy()} is called: the default {@link OkHttpTransport}
+         *   <li>If only {@code proxy()} is called: the default {@link ReactorNettyHttpTransport}
          *       is used with the specified proxy configuration applied.
          *   <li>If only {@code httpTransport()} is called: the provided transport is
          *       used as-is (proxy must be configured within the transport's own
@@ -364,6 +378,37 @@ public class OllamaChatModel extends ChatModelBase {
             return this;
         }
 
+        /**
+         * Sets whether this model supports native structured output via Ollama's
+         * {@code format} field.
+         *
+         * <p>Defaults to {@code true}. Set to {@code false} for endpoints that do not
+         * support JSON Schema-constrained output; the agent will use the synthetic
+         * {@code generate_response} tool instead.
+         *
+         * @param nativeStructuredOutput false to disable native structured output
+         * @return this builder instance
+         */
+        public Builder nativeStructuredOutput(boolean nativeStructuredOutput) {
+            this.nativeStructuredOutput = nativeStructuredOutput;
+            return this;
+        }
+
+        /**
+         * Sets whether this model handles native structured output alongside tool calling.
+         *
+         * <p>Defaults to {@code false} because Ollama does not document guaranteed behavior
+         * for combining {@code format} and {@code tools}. Set to {@code true} for models and
+         * endpoints where that combination has been verified.
+         *
+         * @param nativeStructuredOutputWithTools true to use native output with tools
+         * @return this builder instance
+         */
+        public Builder nativeStructuredOutputWithTools(boolean nativeStructuredOutputWithTools) {
+            this.nativeStructuredOutputWithTools = nativeStructuredOutputWithTools;
+            return this;
+        }
+
         public OllamaChatModel build() {
             OllamaOptions finalOptions =
                     defaultOptions != null
@@ -381,6 +426,8 @@ public class OllamaChatModel extends ChatModelBase {
             OllamaChatModel model =
                     new OllamaChatModel(
                             modelName, baseUrl, finalOptions, formatter, transport, stream);
+            model.setNativeStructuredOutput(nativeStructuredOutput);
+            model.setNativeStructuredOutputWithTools(nativeStructuredOutputWithTools);
             if (contextWindowSize >= 0) {
                 model.setContextWindowSize(contextWindowSize);
             }
@@ -413,9 +460,11 @@ public class OllamaChatModel extends ChatModelBase {
 
             if (proxyConfig != null) {
                 // Only proxy() called → use default transport with proxy
-                return OkHttpTransport.builder()
-                        .config(HttpTransportConfig.builder().proxy(proxyConfig).build())
-                        .build();
+                var transport =
+                        new ReactorNettyHttpTransport(
+                                HttpTransportConfig.builder().proxy(proxyConfig).build());
+                HttpTransportFactory.register(transport);
+                return transport;
             }
 
             // Neither called → use factory default

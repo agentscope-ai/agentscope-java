@@ -29,8 +29,16 @@ import java.util.function.Supplier;
  */
 public sealed interface TaskRunSpec {
 
+    /** Whether to request a completion wakeup; null inherits the host's behavior. */
+    Boolean wakeOnCompletion();
+
     /** In-process execution via {@link Supplier}. */
-    record LocalTaskRunSpec(Supplier<String> execution) implements TaskRunSpec {}
+    record LocalTaskRunSpec(Supplier<String> execution, Boolean wakeOnCompletion)
+            implements TaskRunSpec {
+        public LocalTaskRunSpec(Supplier<String> execution) {
+            this(execution, null);
+        }
+    }
 
     /**
      * Remote HTTP task execution. The {@code taskId} is chosen by the client and used as the
@@ -43,12 +51,22 @@ public sealed interface TaskRunSpec {
             Map<String, String> headers,
             String agentId,
             String input,
-            RemoteSubmitContext context)
+            RemoteSubmitContext context,
+            Boolean wakeOnCompletion)
             implements TaskRunSpec {
 
         public RemoteTaskRunSpec(
                 String baseUrl, Map<String, String> headers, String agentId, String input) {
             this(baseUrl, headers, agentId, input, RemoteSubmitContext.empty());
+        }
+
+        public RemoteTaskRunSpec(
+                String baseUrl,
+                Map<String, String> headers,
+                String agentId,
+                String input,
+                RemoteSubmitContext context) {
+            this(baseUrl, headers, agentId, input, context, null);
         }
     }
 
@@ -57,5 +75,10 @@ public sealed interface TaskRunSpec {
      * a sync execution exceeds its timeout and is promoted to async: the future is still in
      * progress and only needs status-tracking callbacks, not a new executor submission.
      */
-    record AdoptedTaskRunSpec(CompletableFuture<String> future) implements TaskRunSpec {}
+    record AdoptedTaskRunSpec(CompletableFuture<String> future, Boolean wakeOnCompletion)
+            implements TaskRunSpec {
+        public AdoptedTaskRunSpec(CompletableFuture<String> future) {
+            this(future, null);
+        }
+    }
 }
