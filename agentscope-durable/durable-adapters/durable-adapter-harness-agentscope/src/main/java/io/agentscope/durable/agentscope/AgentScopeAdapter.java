@@ -92,12 +92,19 @@ public final class AgentScopeAdapter implements HarnessAdapter {
     private record InvocationBinding(Binding binding, ThreadJournalStore journalStore) {}
 
     private interface NativeAgent extends AutoCloseable {
+        Toolkit toolkit();
+
         ThreadJournal log(RuntimeContext context);
 
         Flux<AgentEvent> stream(List<Msg> input, RuntimeContext context);
 
         @Override
         void close();
+    }
+
+    @Override
+    public boolean supportsDelegationPolicy() {
+        return true;
     }
 
     /** Visibility of middleware-produced thinking previews and completed public messages. */
@@ -235,6 +242,10 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                         throw error;
                     }
                     return new NativeAgent() {
+                        public Toolkit toolkit() {
+                            return agent.getToolkit();
+                        }
+
                         public ThreadJournal log(RuntimeContext context) {
                             return agent.threadJournal(context);
                         }
@@ -286,6 +297,10 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                         throw error;
                     }
                     return new NativeAgent() {
+                        public Toolkit toolkit() {
+                            return agent.getToolkit();
+                        }
+
                         public ThreadJournal log(RuntimeContext context) {
                             return agent.threadJournal(context);
                         }
@@ -512,6 +527,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 throw new DurableException(
                         DurableException.Code.INCOMPATIBLE,
                         "Adapter did not install the invocation journal");
+            host.toolkit(agent.toolkit());
             // A view fixed by the claim can recover without a separate native start commit.
             host.deferInvocationStart(workspace.pinInvocationWorkspace());
             agent.stream(List.copyOf(input), runtimeContext).blockLast();

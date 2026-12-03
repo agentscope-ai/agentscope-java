@@ -49,6 +49,8 @@ public final class PostgresBackend {
 
     public static final class Builder {
         private DataSource dataSource;
+        private DataSource eventListeners;
+        private byte[] eventKey;
         private ObjectStore objects;
         private Wakeups notifications;
         private boolean initializeSchema;
@@ -89,13 +91,26 @@ public final class PostgresBackend {
             return this;
         }
 
+        /**
+         * Enables committed Session event push. All writers use the same deployment key and
+         * direct or session-pooled PostgreSQL listener connections.
+         */
+        public Builder sessionEventPush(DataSource listeners, byte[] key) {
+            eventListeners = Objects.requireNonNull(listeners);
+            eventKey = Objects.requireNonNull(key).clone();
+            return this;
+        }
+
         public SessionBackend build() {
             Objects.requireNonNull(dataSource, "dataSource");
             var records =
                     new JdbcRecordStore(
                             dataSource::getConnection,
                             JdbcRecordStore.Dialect.POSTGRESQL,
-                            initializeSchema);
+                            initializeSchema,
+                            eventListeners == null
+                                    ? null
+                                    : new PostgresSessionEventPush(eventListeners, eventKey));
             var backend =
                     objects == null
                             ? new TransactionalSessionBackend(records)

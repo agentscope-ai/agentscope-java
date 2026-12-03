@@ -3,15 +3,14 @@
 [English](README.en.md) | [示例总览](../../README.md)
 
 一个 Maven 模块打包**两个完全独立的 Spring Boot 应用与 runner**，不通过角色参数切换应用。
-离线模型无需 API Key，但**运行任一应用需要真实 RocketMQ 5 Broker 与 gRPC Proxy**。
-脚本不创建基础设施或 Topic。
+离线模型无需 API Key。示例支持本机 SSE 及 RocketMQ 两种传输。脚本不创建基础设施或 Topic。
 
 ## 进程边界
 
 - **Brain**：`LocalBackend`（SQLite）、`DurableRuntime`、AgentScope ReAct adapter、
-  `RocketMqRemoteExecutor`；不构造 worker、Sandbox client 或本地工具 executor。
+  `RocketMqRemoteExecutor` 或 `SseHandsExecutor`；不构造 worker、Sandbox client 或本地工具 executor。
 - **Hands**：独立 `hands.db`、持久化 `SandboxBindings`、`LocalSandboxClient`、
-  `RocketMqWorker`（内部管理 `WorkerRuntime`）；不构造 Brain backend、agent 或 model。
+  `RocketMqWorker` 或 `SseHandsWorker`（内部管理 `WorkerRuntime`）；不构造 Brain backend、agent 或 model。
 - `SandboxTool` 仅共享冻结工具契约、常量与参数：`sandbox.exec`，版本 `v1`，路由 `hands`，
   target 为 `{"operation":"sandbox.exec"}`。Hands 接纳**每条**命令（含控制命令）前验证业务
   namespace、session、工具摘要及固定 command/timeout。
@@ -24,7 +23,28 @@
 失败、取消、未完成或无效结果不能伪装成功。Brain 再校验终态与最终答案，成功、失败、取消
 的终态观察均会唤醒等待。
 
-## 构建与启动双进程
+## 不使用 Broker 的双进程示例
+
+两侧都设置 `DURABLE_TOOL_IN_SANDBOX_TRANSPORT=sse`，并使用同一回环 HTTP 地址。Hands 只建立出站连接，
+Brain 使用 SQLite 发现 Turn 和待交付命令。Brain 将用两个 Session 验证结果，
+同一个 Hands 进程分别为它们创建独立工作区。
+
+```sh
+# 先构建两个可执行 JAR。
+bash agentscope-examples/durable/brain-hands/tool-in-sandbox/run.sh --compile-only
+
+# 两个终端分别启动，第二个命令完成后 Brain 进程退出。
+DURABLE_TOOL_IN_SANDBOX_TRANSPORT=sse bash agentscope-examples/durable/brain-hands/tool-in-sandbox/run.sh \
+  hands http://127.0.0.1:8097/hands/ durable-sse-data/hands
+DURABLE_TOOL_IN_SANDBOX_TRANSPORT=sse bash agentscope-examples/durable/brain-hands/tool-in-sandbox/run.sh \
+  brain http://127.0.0.1:8097/hands/ durable-sse-data/brain
+```
+
+Hands 在 Brain 启动后自动连入。Brain 输出两条 `tool-in-sandbox brain verified`。
+保留目录重复运行同一请求，每个工作区的 `count` 仍只有一个 `once`。
+本机示例使用回环地址及宿主权限，生产部署应使用 TLS、Worker 池认证和隔离的沙箱供应商。
+
+## 使用 RocketMQ 构建与启动双进程
 
 前提：Java 17+、Maven、POSIX `sh`、Python 3，以及已运行的 RocketMQ 5 **gRPC Proxy**
 （默认 `localhost:8081`，不是 NameServer 地址）。从仓库根目录执行，按部署环境配置
@@ -93,7 +113,7 @@ java -jar agentscope-examples/durable/brain-hands/tool-in-sandbox/target/agentsc
 endpoint `localhost:8081`、namespace `demo`、session ID `conversation`、request ID `request-1`、
 Brain 等待超时 `60s`、MQ namespace `durable-sandbox`。未指定 `data-directory` 时 Brain 使用
 `durable-brain-hands-tool-in-sandbox-data/brain`，Hands 使用同级 `/hands` 目录。
-其他属性通过直接 JAR Spring 参数、环境变量或外部 YAML 配置；更换 MQ namespace 时
+直接运行 JAR 时，设置 `--durable.brain-hands-tool-in-sandbox.transport=sse` 启用 SSE。其他属性通过 Spring 参数、环境变量或外部 YAML 配置；更换 MQ namespace 时
 两侧同时配置并预建派生 Topic。
 
 ```sh

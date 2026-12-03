@@ -19,11 +19,12 @@ import io.agentscope.core.util.JsonSchemaUtils;
 import java.lang.reflect.Method;
 import java.lang.reflect.Parameter;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 
 /**
  * Generates JSON Schema for tool parameters.
@@ -120,12 +121,12 @@ class ToolSchemaGenerator {
      */
     @SuppressWarnings("unchecked")
     Map<String, Object> generateParameterSchema(Method method, Set<String> excludeParams) {
-        Map<String, Object> schema = new HashMap<>();
+        Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
 
-        Map<String, Object> properties = new HashMap<>();
+        Map<String, Object> properties = new LinkedHashMap<>();
         List<String> required = new ArrayList<>();
-        Map<String, Object> allDefs = new HashMap<>();
+        Map<String, Object> allDefs = new TreeMap<>();
 
         Parameter[] parameters = method.getParameters();
         for (Parameter param : parameters) {

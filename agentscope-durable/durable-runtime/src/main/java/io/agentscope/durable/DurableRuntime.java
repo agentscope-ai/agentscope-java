@@ -129,6 +129,8 @@ public final class DurableRuntime implements AutoCloseable {
     private final ScheduledThreadPoolExecutor heartbeats;
     private final ExecutorService workers;
     private final ScheduledThreadPoolExecutor observers;
+    private final ScheduledThreadPoolExecutor awaitDeadlines;
+    private final ExecutorService awaitCompletions;
     private final Set<SessionEventSubscription> subscriptions = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean started = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
@@ -318,6 +320,11 @@ public final class DurableRuntime implements AutoCloseable {
                         b.observerParallelism, r -> daemon(r, "durable-observer"));
         observers.setRemoveOnCancelPolicy(true);
         observers.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+        awaitDeadlines =
+                new ScheduledThreadPoolExecutor(1, r -> daemon(r, "durable-await-deadline"));
+        awaitDeadlines.setRemoveOnCancelPolicy(true);
+        awaitCompletions =
+                ExecutionThreads.create(0, "durable-await-completion", this::trackThread);
     }
 
     public static Builder builder() {
@@ -485,6 +492,10 @@ public final class DurableRuntime implements AutoCloseable {
         return backend == null ? Wakeups.none() : backend.wakeups();
     }
 
+    SessionEventPush sessionEventPush(SessionKey session) {
+        return backend == null ? null : backend.sessionEventPush(session);
+    }
+
     LiveEvents liveEvents() {
         return liveEvents;
     }
@@ -497,6 +508,14 @@ public final class DurableRuntime implements AutoCloseable {
         var result = new CompletableFuture<TurnView>();
         waits.add(result);
         var enqueued = new AtomicBoolean();
+        Runnable expire =
+                () ->
+                        result.completeExceptionally(
+                                new TimeoutException(
+                                        "Timed out observing Turn "
+                                                + session.key()
+                                                + "/"
+                                                + turnId));
         Runnable check =
                 () -> {
                     if (result.isDone()) return;
@@ -515,13 +534,6 @@ public final class DurableRuntime implements AutoCloseable {
                             return;
                         }
                     }
-                    if (System.nanoTime() - deadline >= 0)
-                        result.completeExceptionally(
-                                new TimeoutException(
-                                        "Timed out observing Turn "
-                                                + session.key()
-                                                + "/"
-                                                + turnId));
                 };
         AutoCloseable notification = observeWait(session.key().session(), result, enqueued, check);
         result.whenComplete(
@@ -538,9 +550,12 @@ public final class DurableRuntime implements AutoCloseable {
                     observers.scheduleWithFixedDelay(
                             check, 0, observationInterval.toMillis(), TimeUnit.MILLISECONDS);
             result.whenComplete((view, error) -> scheduled.cancel(false));
+            // Status reads and inline future callbacks can both block.
             var expiration =
-                    observers.schedule(
-                            check, Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+                    awaitDeadlines.schedule(
+                            () -> awaitCompletions.execute(expire),
+                            Math.max(0, deadline - System.nanoTime()),
+                            TimeUnit.NANOSECONDS);
             result.whenComplete((view, error) -> expiration.cancel(false));
         } catch (RejectedExecutionException error) {
             result.completeExceptionally(error);
@@ -948,6 +963,11 @@ public final class DurableRuntime implements AutoCloseable {
             long frameStartedAt = System.nanoTime();
             Frame frame = recoverFrame(claimed);
             if (activeCall.stopped.get() || frame.turn().status() == TurnStatus.PAUSING) return;
+            if (frame.delegationPolicy() != null
+                    && !adapter(frame.definition()).supportsDelegationPolicy())
+                throw new DurableException(
+                        DurableException.Code.INVALID,
+                        "Harness cannot enforce the delegated tool restrictions");
             if (!resolveTools(lease, frame, activeCall)) return;
             var pending =
                     frame.tools().stream()
@@ -996,8 +1016,8 @@ public final class DurableRuntime implements AutoCloseable {
             WaitCondition wait = frame.turn().waiting();
             if (wait != null
                     && (wait.deadline() == 0 || wait.deadline() > frame.now())
-                    && frame.signals().stream()
-                            .noneMatch(signal -> signal.key().equals(wait.key()))) return;
+                    && frame.signals().stream().noneMatch(signal -> wait.matches(signal.key())))
+                return;
             activeCall.invoking = true;
             adapter(frame.definition()).execute(context);
             activeCall.invoking = false;
@@ -1165,7 +1185,7 @@ public final class DurableRuntime implements AutoCloseable {
         if (!accepting.get() || activeCall.stopped.get()) return;
         var requests = new ArrayList<ExecutionRequest>();
         for (var tool : tools) {
-            if (!tool.dispatchAttempted()) executor.validateStart(tool.request());
+            if (!tool.dispatchAttempted()) executor.prepareStart(tool.request());
             requests.add(tool.request());
         }
         try {
@@ -1180,7 +1200,7 @@ public final class DurableRuntime implements AutoCloseable {
     }
 
     private ToolExecution prepareDispatch(Lease lease, ToolExecution tool, Executor executor) {
-        if (!tool.dispatchAttempted()) executor.validateStart(tool.request());
+        if (!tool.dispatchAttempted()) executor.prepareStart(tool.request());
         try {
             return backend.beginDispatch(
                     lease,
@@ -1262,6 +1282,8 @@ public final class DurableRuntime implements AutoCloseable {
         waits.forEach(
                 wait -> wait.completeExceptionally(new IllegalStateException("Runtime closed")));
         observers.shutdownNow();
+        awaitDeadlines.shutdownNow();
+        awaitCompletions.shutdownNow();
         active.values()
                 .forEach(
                         a -> {
@@ -1283,7 +1305,14 @@ public final class DurableRuntime implements AutoCloseable {
         if (!ownedThreads.contains(Thread.currentThread())) {
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
             try {
-                for (var executor : List.of(observers, timer, heartbeats, workers))
+                for (var executor :
+                        List.of(
+                                observers,
+                                awaitDeadlines,
+                                awaitCompletions,
+                                timer,
+                                heartbeats,
+                                workers))
                     executor.awaitTermination(
                             Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
             } catch (InterruptedException interrupted) {

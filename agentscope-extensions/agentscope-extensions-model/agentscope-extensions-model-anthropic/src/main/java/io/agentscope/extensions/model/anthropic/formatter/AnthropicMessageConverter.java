@@ -315,24 +315,32 @@ public class AnthropicMessageConverter {
      * Extract system message content if present in the first message.
      */
     public String extractSystemMessage(List<Msg> messages) {
-        if (messages.isEmpty()) {
+        List<String> textBlocks = extractSystemTextBlocks(messages);
+        if (textBlocks.isEmpty()) {
             return null;
         }
+        String joined = String.join("\n", textBlocks);
+        return joined.isEmpty() ? null : joined;
+    }
 
-        Msg first = messages.get(0);
-        if (first.getRole() == MsgRole.SYSTEM) {
-            StringBuilder sb = new StringBuilder();
-            for (ContentBlock block : first.getContent()) {
-                if (block instanceof TextBlock tb) {
-                    if (sb.length() > 0) {
-                        sb.append("\n");
-                    }
-                    sb.append(tb.getText());
-                }
-            }
-            return sb.length() > 0 ? sb.toString() : null;
+    /**
+     * Extract leading system message text blocks in order, or an empty list if the first message is
+     * not a {@link MsgRole#SYSTEM} message.
+     */
+    List<String> extractSystemTextBlocks(List<Msg> messages) {
+        if (messages == null || messages.isEmpty()) {
+            return List.of();
         }
-
-        return null;
+        Msg first = messages.get(0);
+        if (first.getRole() != MsgRole.SYSTEM) {
+            return List.of();
+        }
+        List<String> blocks = new ArrayList<>();
+        for (ContentBlock block : first.getContent()) {
+            if (block instanceof TextBlock tb) {
+                blocks.add(tb.getText());
+            }
+        }
+        return blocks;
     }
 }

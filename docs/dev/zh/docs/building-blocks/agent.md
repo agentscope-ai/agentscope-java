@@ -595,6 +595,8 @@ System.out.println(weather.temperature());   // "18°C"
 
 结构化输出与工具可以同时使用——智能体会先调用工具完成任务，最后以指定 schema 输出最终结果。
 
+当[外部执行工具](#外部工具执行)需要调用方提供结果时，结构化输出调用也会以 `GenerateReason.TOOL_SUSPENDED` 暂停。此时返回的消息包含待完成的工具调用，尚无结构化数据。请在下一次 `call` 或 `streamEvents` 中提交匹配的 `ToolResultBlock`，并沿用同一会话和输出类或 schema。智能体生成最终答案后，再通过 `getStructuredData` 读取结果；暂停本身不会触发降级或重复请求模型。
+
 ### 工作原理
 
 框架根据模型能力自动选择实现路径：

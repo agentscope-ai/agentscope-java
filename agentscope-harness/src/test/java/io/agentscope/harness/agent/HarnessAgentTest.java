@@ -753,7 +753,8 @@ class HarnessAgentTest {
         assertEquals(secondTurn.getId(), second.get(4).getId());
         assertTrue(first.get(3).getTextContent().contains("Build 1"));
         assertTrue(second.get(5).getTextContent().contains("Build 2"));
-        assertTrue(second.get(5).getTextContent().contains("harness:session-state"));
+        assertTrue(second.get(0).getTextContent().contains("harness:session-state"));
+        assertFalse(second.get(5).getTextContent().contains("harness:session-state"));
         assertEquals(first.get(0).getTextContent(), second.get(0).getTextContent());
         assertEquals(first.get(1).getTextContent(), second.get(1).getTextContent());
         assertEquals(first.get(0).getTextContent(), third.get(0).getTextContent());
