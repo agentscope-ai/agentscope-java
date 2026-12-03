@@ -57,6 +57,47 @@ class DurableAguiEventAdapterTest {
     }
 
     @Test
+    void committedThinkingReplaysAsReasoningMessage() {
+        var events = adapter.committed(completedWithThinking("message-3", "让我思考一下", "答案"));
+        assertEquals(6, events.size());
+        assertInstanceOf(AguiEvent.ReasoningMessageStart.class, events.get(0));
+        assertEquals("让我思考一下", ((AguiEvent.ReasoningMessageContent) events.get(1)).delta());
+        assertInstanceOf(AguiEvent.ReasoningMessageEnd.class, events.get(2));
+        assertInstanceOf(AguiEvent.TextMessageStart.class, events.get(3));
+        assertEquals("答案", ((AguiEvent.TextMessageContent) events.get(4)).delta());
+        assertInstanceOf(AguiEvent.TextMessageEnd.class, events.get(5));
+    }
+
+    @Test
+    void committedThinkingArrayReplaysAsReasoningMessage() {
+        var events = adapter.committed(completedWithThinkingArray("message-4", "让我思考一下", "答案"));
+        assertEquals(6, events.size());
+        assertInstanceOf(AguiEvent.ReasoningMessageStart.class, events.get(0));
+        assertEquals("让我思考一下", ((AguiEvent.ReasoningMessageContent) events.get(1)).delta());
+        assertInstanceOf(AguiEvent.ReasoningMessageEnd.class, events.get(2));
+        assertInstanceOf(AguiEvent.TextMessageStart.class, events.get(3));
+        assertEquals("答案", ((AguiEvent.TextMessageContent) events.get(4)).delta());
+        assertInstanceOf(AguiEvent.TextMessageEnd.class, events.get(5));
+    }
+
+    @Test
+    void liveThinkingDeltaOpensReasoningBubble() {
+        var delta =
+                new SessionStreamEvent.EventDelta(
+                        "thinking-1",
+                        EventDeltaType.THINKING,
+                        null,
+                        "main",
+                        "turn",
+                        "run",
+                        "step",
+                        DurableJson.value(Map.of("text", "思考中", "blockId", "block-1")));
+        var events = adapter.map(delta);
+        assertInstanceOf(AguiEvent.ReasoningMessageStart.class, events.get(0));
+        assertEquals("思考中", ((AguiEvent.ReasoningMessageContent) events.get(1)).delta());
+    }
+
+    @Test
     void committedResultApplicationDoesNotRepeatTheToolResult() {
         var applied =
                 new PublicEvent(
@@ -102,6 +143,105 @@ class DurableAguiEventAdapterTest {
     }
 
     @Test
+    void committedToolArgumentsDoNotDuplicateLiveDeltas() {
+        var delta =
+                new SessionStreamEvent.EventDelta(
+                        "arg-1",
+                        EventDeltaType.TOOL_ARGUMENTS,
+                        null,
+                        "main",
+                        "turn",
+                        "run",
+                        "step",
+                        DurableJson.value(
+                                Map.of(
+                                        "toolCallId",
+                                        "call-1",
+                                        "name",
+                                        "read_file",
+                                        "text",
+                                        "{\"path\":\"/a\"}")));
+        var live = adapter.map(delta);
+        assertInstanceOf(AguiEvent.ToolCallStart.class, live.get(0));
+        assertEquals("{\"path\":\"/a\"}", ((AguiEvent.ToolCallArgs) live.get(1)).delta());
+
+        var requested =
+                new PublicEvent(
+                        "1",
+                        "event",
+                        session,
+                        "main",
+                        "turn",
+                        "run",
+                        "step",
+                        "2",
+                        "cursor",
+                        2,
+                        "tool.call.updated",
+                        DurableJson.value(
+                                Map.of(
+                                        "callId", "call-1",
+                                        "status", "REQUESTED",
+                                        "name", "read_file",
+                                        "arguments", Map.of("path", "/a"))));
+        var committed = adapter.committed(requested);
+        // Live already delivered the complete value; committed must not append a second copy.
+        assertEquals(1, committed.size());
+        assertInstanceOf(AguiEvent.ToolCallEnd.class, committed.get(0));
+    }
+
+    @Test
+    void committedToolArgumentsFillMissingSuffix() {
+        var delta =
+                new SessionStreamEvent.EventDelta(
+                        "arg-1",
+                        EventDeltaType.TOOL_ARGUMENTS,
+                        null,
+                        "main",
+                        "turn",
+                        "run",
+                        "step",
+                        DurableJson.value(
+                                Map.of(
+                                        "toolCallId",
+                                        "call-1",
+                                        "name",
+                                        "read_file",
+                                        "text",
+                                        "{\"path\":\"/a\"")));
+        adapter.map(delta);
+
+        var requested =
+                new PublicEvent(
+                        "1",
+                        "event",
+                        session,
+                        "main",
+                        "turn",
+                        "run",
+                        "step",
+                        "2",
+                        "cursor",
+                        2,
+                        "tool.call.updated",
+                        DurableJson.value(
+                                Map.of(
+                                        "callId",
+                                        "call-1",
+                                        "status",
+                                        "REQUESTED",
+                                        "name",
+                                        "read_file",
+                                        "arguments",
+                                        DurableJson.parse("{\"path\":\"/a\",\"mode\":\"r\"}"))));
+        var committed = adapter.committed(requested);
+        assertEquals(2, committed.size());
+        assertInstanceOf(AguiEvent.ToolCallArgs.class, committed.get(0));
+        assertEquals(",\"mode\":\"r\"}", ((AguiEvent.ToolCallArgs) committed.get(0)).delta());
+        assertInstanceOf(AguiEvent.ToolCallEnd.class, committed.get(1));
+    }
+
+    @Test
     void toolOutputPreviewDoesNotBecomeAnAguiToolResult() {
         var data = new ToolOutputDelta("call", "execution", 1, 0, 0, 3, "YWJj");
         var delta =
@@ -140,6 +280,118 @@ class DurableAguiEventAdapterTest {
                 "run",
                 "step",
                 DurableJson.value(Map.of("messageId", id, "text", text)));
+    }
+
+    private PublicEvent completedWithThinking(String id, String thinking, String text) {
+        return new PublicEvent(
+                "1",
+                "event",
+                session,
+                "main",
+                "turn",
+                "run",
+                "step",
+                "1",
+                "cursor",
+                1,
+                "message.completed",
+                DurableJson.value(
+                        Map.of(
+                                "messageId",
+                                id,
+                                "attempt",
+                                1,
+                                "revision",
+                                0,
+                                "text",
+                                text,
+                                "message",
+                                Map.of(
+                                        "schemaVersion",
+                                        "1",
+                                        "messageId",
+                                        id,
+                                        "role",
+                                        "assistant",
+                                        "content",
+                                        List.of(
+                                                Map.of("type", "thinking", "thinking", thinking),
+                                                Map.of("type", "text", "text", text))))));
+    }
+
+    private PublicEvent completedWithThinkingArray(String id, String thinking, String text) {
+        return new PublicEvent(
+                "1",
+                "event",
+                session,
+                "main",
+                "turn",
+                "run",
+                "step",
+                "1",
+                "cursor",
+                1,
+                "message.completed",
+                DurableJson.value(
+                        Map.of(
+                                "messageId",
+                                id,
+                                "attempt",
+                                1,
+                                "revision",
+                                0,
+                                "text",
+                                text,
+                                "message",
+                                Map.of(
+                                        "schemaVersion",
+                                        "1",
+                                        "messageId",
+                                        id,
+                                        "role",
+                                        "assistant",
+                                        "content",
+                                        List.of(Map.of("type", "text", "text", text)),
+                                        "thinking",
+                                        List.of(thinking)))));
+    }
+
+    @Test
+    void extensionAfterTerminalFrameIsNotReplayedAsCustom() {
+        // run.ended emits the terminal frame and marks the run finished.
+        var ended =
+                new PublicEvent(
+                        "1",
+                        "event",
+                        session,
+                        "main",
+                        "turn",
+                        "run",
+                        null,
+                        "1",
+                        "cursor",
+                        1,
+                        "run.ended",
+                        DurableJson.value(Map.of("status", "STOPPED")));
+        assertInstanceOf(AguiEvent.RunFinished.class, adapter.committed(ended).get(0));
+
+        // Result metadata is flushed after the recorder's final commit; its x.* event replays
+        // after run.ended. A CUSTOM there makes AG-UI clients reject the stream.
+        var metadata =
+                new PublicEvent(
+                        "2",
+                        "event",
+                        session,
+                        "main",
+                        "turn",
+                        "run",
+                        null,
+                        "2",
+                        "cursor",
+                        2,
+                        "x.result_metadata",
+                        DurableJson.value(Map.of("references", List.of("r1"))));
+        assertEquals(List.of(), adapter.committed(metadata));
     }
 
     private PublicEvent completed(String id, String text) {
