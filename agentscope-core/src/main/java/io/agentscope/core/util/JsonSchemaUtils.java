@@ -73,9 +73,12 @@ public class JsonSchemaUtils {
     private static final Object SCHEMA_LOCK = new Object();
 
     static {
-        // JacksonModule to support @JsonProperty, @JsonPropertyDescription annotations
+        // Report @JsonProperty enum names accepted by ToolMethodInvoker. Keep
+        // @JsonValue handling unchanged for other users of this shared generator.
         JacksonModule jacksonModule =
-                new JacksonModule(JacksonOption.RESPECT_JSONPROPERTY_REQUIRED);
+                new JacksonModule(
+                        JacksonOption.RESPECT_JSONPROPERTY_REQUIRED,
+                        JacksonOption.FLATTENED_ENUMS_FROM_JSONPROPERTY);
 
         ToolSchemaModule toolSchemaModule =
                 PROPERTY_REQUIRED_BY_DEFAULT
