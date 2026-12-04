@@ -22,6 +22,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.Duration;
 import java.util.Objects;
 import javax.sql.DataSource;
@@ -29,15 +30,27 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * JDBC-backed {@link SandboxExecutionGuard} using MySQL {@code GET_LOCK()} / {@code RELEASE_LOCK()}.
+ * JDBC-backed {@link SandboxExecutionGuard} using MySQL {@code GET_LOCK()} / {@code RELEASE_LOCK()},
+ * falling back to a portable table-based lock when the native call fails (issue #111:
+ * OceanBase MySQL mode does not provide {@code GET_LOCK()}).
  *
  * <p>Each lock is identified by a string key derived from the {@link SandboxIsolationKey}'s scope
  * and value. {@code GET_LOCK()} blocks until the lock is available or the timeout expires.
  * The lock is tied to the database connection — when the connection closes, the lock is
  * automatically released.
  *
- * <p>The returned {@link SandboxLease#close()} calls {@code RELEASE_LOCK()} and closes the
- * underlying connection, ensuring the lock is freed even if the caller forgets to release it.
+ * <p><b>Fallback (issue #111):</b> when {@code GET_LOCK()} fails with a {@link SQLException}
+ * (e.g. "function does not exist" on OceanBase), acquisition retries against a lock table
+ * ({@code agentscope_distributed_locks}): purge of expired rows + {@code INSERT} with
+ * primary-key contention and exponential backoff. Waiting for the lock until timeout does
+ * <em>not</em> fall back — a table lock would contend with the same holder anyway. Fallback
+ * lock rows carry an {@code expires_at} TTL (builder-configurable, default 10 minutes) so a
+ * crashed holder's orphaned row cannot deadlock the key forever; the next acquirer purges
+ * expired rows first.
+ *
+ * <p>The returned {@link SandboxLease#close()} releases the lock (table row delete, or
+ * {@code RELEASE_LOCK()} plus connection close for the native path), ensuring the lock is
+ * freed even if the caller forgets to release it.
  *
  * <p><b>Important:</b> MySQL named locks are server-scoped, not database-scoped. Use a unique
  * {@code keyPrefix} to avoid collisions with other applications sharing the same MySQL server.
@@ -48,14 +61,28 @@ public final class JdbcSandboxExecutionGuard implements SandboxExecutionGuard {
 
     private static final String DEFAULT_KEY_PREFIX = "agentscope:sandbox:lock:";
 
+    /** Lock table backing the GET_LOCK-unavailable fallback (issue #111). */
+    private static final String LOCK_TABLE = "agentscope_distributed_locks";
+
+    /** Default TTL of a fallback table-lock row; bounds a crashed holder's orphaned row. */
+    private static final Duration DEFAULT_TABLE_LOCK_TTL = Duration.ofMinutes(10);
+
+    private static final int INITIAL_BACKOFF_MS = 50;
+    private static final int MAX_BACKOFF_MS = 1000;
+
     private final DataSource dataSource;
     private final String keyPrefix;
     private final int lockTimeoutSeconds;
+    private final Duration tableLockTtl;
+
+    /** Whether the fallback lock table has been created; DDL runs once per instance. */
+    private volatile boolean lockTableEnsured;
 
     private JdbcSandboxExecutionGuard(Builder builder) {
         this.dataSource = builder.dataSource;
         this.keyPrefix = builder.keyPrefix;
         this.lockTimeoutSeconds = builder.lockTimeoutSeconds;
+        this.tableLockTtl = builder.tableLockTtl;
     }
 
     public static Builder builder(DataSource dataSource) {
@@ -92,8 +119,96 @@ public final class JdbcSandboxExecutionGuard implements SandboxExecutionGuard {
         } catch (InterruptedException e) {
             throw e;
         } catch (SQLException e) {
-            throw new RuntimeException("Failed to acquire MySQL lock: " + lockName, e);
+            // Issue #111: GET_LOCK() unavailable (e.g. OceanBase MySQL mode rejects the
+            // function) — fall back to the portable table lock instead of failing the
+            // sandbox acquisition. A lock-wait timeout above is an InterruptedException
+            // and never reaches here.
+            log.warn(
+                    "[sandbox-guard] GET_LOCK unavailable for {}, falling back to table lock"
+                            + " ({})",
+                    lockName,
+                    e.getMessage());
+            return acquireTableLock(lockName);
         }
+    }
+
+    // ------------------------------------------------------------------
+    //  Table-based fallback (issue #111)
+    // ------------------------------------------------------------------
+
+    /**
+     * Acquires the named lock via the fallback lock table: purge this key's expired row,
+     * then {@code INSERT} — primary-key contention means only one holder wins; losers back
+     * off exponentially and retry until the lock timeout expires.
+     */
+    private SandboxLease acquireTableLock(String lockName) throws InterruptedException {
+        ensureLockTable();
+        String purgeSql = "DELETE FROM " + LOCK_TABLE + " WHERE lock_name = ? AND expires_at < ?";
+        String insertSql = "INSERT INTO " + LOCK_TABLE + " (lock_name, expires_at) VALUES (?, ?)";
+        long deadline = System.currentTimeMillis() + lockTimeoutSeconds * 1000L;
+        int backoff = INITIAL_BACKOFF_MS;
+
+        while (true) {
+            try (Connection conn = dataSource.getConnection()) {
+                try (PreparedStatement purge = conn.prepareStatement(purgeSql)) {
+                    purge.setString(1, lockName);
+                    purge.setTimestamp(2, java.sql.Timestamp.from(java.time.Instant.now()));
+                    purge.executeUpdate();
+                }
+                try (PreparedStatement insert = conn.prepareStatement(insertSql)) {
+                    insert.setString(1, lockName);
+                    insert.setTimestamp(
+                            2, java.sql.Timestamp.from(java.time.Instant.now().plus(tableLockTtl)));
+                    insert.executeUpdate();
+                    log.debug("[sandbox-guard] Acquired table lock: {}", lockName);
+                    return new TableLease(dataSource, lockName);
+                }
+            } catch (SQLException e) {
+                if (!isDuplicateKey(e)) {
+                    throw new RuntimeException("Failed to acquire table lock: " + lockName, e);
+                }
+                if (System.currentTimeMillis() >= deadline) {
+                    throw new InterruptedException(
+                            "Timed out waiting for table lock: "
+                                    + lockName
+                                    + " (timeout="
+                                    + lockTimeoutSeconds
+                                    + "s)");
+                }
+                Thread.sleep(backoff);
+                backoff = Math.min(backoff * 2, MAX_BACKOFF_MS);
+            }
+        }
+    }
+
+    private void ensureLockTable() {
+        if (lockTableEnsured) {
+            return;
+        }
+        String ddl =
+                "CREATE TABLE IF NOT EXISTS "
+                        + LOCK_TABLE
+                        + " (lock_name VARCHAR(255) NOT NULL PRIMARY KEY,"
+                        + " expires_at TIMESTAMP NULL)";
+        try (Connection conn = dataSource.getConnection();
+                Statement stmt = conn.createStatement()) {
+            stmt.execute(ddl);
+            lockTableEnsured = true;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to initialize lock table: " + LOCK_TABLE, e);
+        }
+    }
+
+    /**
+     * Primary-key violation detection for the INSERT-contention loop: SQLSTATE 23xxx covers
+     * MySQL ({@code 23000}, error 1062) and H2 alike.
+     */
+    private static boolean isDuplicateKey(SQLException e) {
+        if (e instanceof java.sql.SQLIntegrityConstraintViolationException) {
+            return true;
+        }
+        String state = e.getSQLState();
+        return state != null && state.startsWith("23");
     }
 
     private String composeLockName(SandboxIsolationKey key) {
@@ -140,6 +255,34 @@ public final class JdbcSandboxExecutionGuard implements SandboxExecutionGuard {
         }
     }
 
+    /** Lease backed by a DELETE of the fallback lock-table row. */
+    private static final class TableLease implements SandboxLease {
+
+        private final DataSource dataSource;
+        private final String lockName;
+
+        TableLease(DataSource dataSource, String lockName) {
+            this.dataSource = dataSource;
+            this.lockName = lockName;
+        }
+
+        @Override
+        public void close() {
+            String deleteSql = "DELETE FROM " + LOCK_TABLE + " WHERE lock_name = ?";
+            try (Connection conn = dataSource.getConnection();
+                    PreparedStatement ps = conn.prepareStatement(deleteSql)) {
+                ps.setString(1, lockName);
+                ps.executeUpdate();
+                log.debug("[sandbox-guard] Released table lock: {}", lockName);
+            } catch (SQLException e) {
+                log.warn(
+                        "[sandbox-guard] Failed to release table lock {}: {}",
+                        lockName,
+                        e.getMessage());
+            }
+        }
+    }
+
     public static final class Builder {
 
         private static final int DEFAULT_LOCK_TIMEOUT_SECONDS = 1800; // 30 minutes
@@ -147,6 +290,7 @@ public final class JdbcSandboxExecutionGuard implements SandboxExecutionGuard {
         private final DataSource dataSource;
         private String keyPrefix = DEFAULT_KEY_PREFIX;
         private int lockTimeoutSeconds = DEFAULT_LOCK_TIMEOUT_SECONDS;
+        private Duration tableLockTtl = DEFAULT_TABLE_LOCK_TTL;
 
         private Builder(DataSource dataSource) {
             this.dataSource = Objects.requireNonNull(dataSource, "dataSource");
@@ -166,6 +310,19 @@ public final class JdbcSandboxExecutionGuard implements SandboxExecutionGuard {
                 throw new IllegalArgumentException("timeout must be positive");
             }
             this.lockTimeoutSeconds = (int) timeout.toSeconds();
+            return this;
+        }
+
+        /**
+         * TTL of a fallback table-lock row (issue #111). Bounds how long a crashed holder's
+         * orphaned row can block re-acquisition; default 10 minutes.
+         */
+        public Builder tableLockTtl(Duration ttl) {
+            Objects.requireNonNull(ttl, "ttl");
+            if (ttl.isNegative() || ttl.isZero()) {
+                throw new IllegalArgumentException("ttl must be positive");
+            }
+            this.tableLockTtl = ttl;
             return this;
         }
 

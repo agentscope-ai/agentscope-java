@@ -39,7 +39,8 @@ import org.slf4j.LoggerFactory;
  * <p>Overrides DDL ({@code LONGTEXT}, {@code ENGINE=InnoDB}, {@code utf8mb4}), UPSERT
  * syntax ({@code ON DUPLICATE KEY UPDATE}), table-existence check ({@code DATABASE()}),
  * and lock acquisition ({@code GET_LOCK} / {@code RELEASE_LOCK}). All other business SQL
- * inherits ANSI defaults.
+ * inherits ANSI defaults. When {@code GET_LOCK()} fails outright (e.g. OceanBase MySQL
+ * mode, issue #111), lock acquisition falls back to the base class's portable table lock.
  *
  * @author shanhongyu
  */
@@ -272,7 +273,16 @@ public class MysqlDialect extends AbstractJdbcDialect {
         } catch (InterruptedException e) {
             throw e;
         } catch (SQLException e) {
-            throw new RuntimeException("Failed to acquire MySQL lock: " + normalized, e);
+            // Issue #111: GET_LOCK() unavailable (e.g. OceanBase MySQL mode rejects the
+            // function) — fall back to the portable table-based lock of the base class,
+            // which runs on plain ANSI SQL. A lock-wait timeout above is an
+            // InterruptedException and never reaches here: falling back would contend
+            // with the same holder anyway.
+            log.warn(
+                    "[mysql-lock] GET_LOCK unavailable for {}, falling back to table lock ({})",
+                    normalized,
+                    e.getMessage());
+            return super.tryEnter(normalized, timeoutSeconds);
         }
     }
 
