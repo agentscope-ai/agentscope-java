@@ -321,15 +321,21 @@ class SkillToolFactory {
             return buildResourceResponse(skillId, path, resources.get(path));
         }
 
-        // 2. Disk fallback via skill.originDir (lazy FS repos, or any FS-backed skill whose
-        //    in-memory map didn't preload the requested path). Same sanitisation rules as the
-        //    advertised path schema: no '..', no absolute path, no directories.
+        // 2. Disk fallback via skill.originDir (head-only/lazy FS repos, or any FS-backed
+        //    skill whose in-memory map didn't preload the requested path). Goes through the
+        //    shared read-through channel with the inline-size guard: oversized resources stay
+        //    out of the context and the model is handed the file path to use shell/read_file.
         if (skill.getOriginDir().isPresent()) {
-            Optional<String> diskContent =
-                    SkillFileSystemHelper.readResource(skill.getOriginDir().get(), path);
-            if (diskContent.isPresent()) {
+            try {
+                Optional<String> diskContent =
+                        SkillFileSystemHelper.readResourceFromDir(skill.getOriginDir().get(), path);
+                if (diskContent.isPresent()) {
+                    activateSkill(skillId, tcs);
+                    return buildResourceResponse(skillId, path, diskContent.get());
+                }
+            } catch (SkillFileSystemHelper.ResourceTooLargeException e) {
                 activateSkill(skillId, tcs);
-                return buildResourceResponse(skillId, path, diskContent.get());
+                return buildResourceTooLargeMessage(skillId, e);
             }
         }
 
@@ -357,9 +363,35 @@ class SkillToolFactory {
         result.append("\n");
         result.append("Content:\n");
         result.append("---\n");
-        result.append(skill.getSkillContent());
+        // Head-only skills do not keep the body resident: read the original from disk
+        // via originDir.
+        String content = skill.getSkillContent();
+        if (content == null && skill.getOriginDir().isPresent()) {
+            content = SkillFileSystemHelper.readFullMarkdownFromDir(skill.getOriginDir().get());
+        }
+        result.append(content != null ? content : "");
         result.append("\n---\n");
         return result.toString();
+    }
+
+    /**
+     * Hint returned when a resource exceeds the inline limit: hands the model the file's
+     * absolute path and steers it to shell/read_file — large files are consumed by path,
+     * not by content.
+     */
+    private String buildResourceTooLargeMessage(
+            String skillId, SkillFileSystemHelper.ResourceTooLargeException e) {
+        return "Resource '"
+                + e.relPath
+                + "' in skill '"
+                + skillId
+                + "' is too large to inline ("
+                + (e.sizeBytes / 1024)
+                + "KB, limit "
+                + (SkillFileSystemHelper.MAX_INLINE_RESOURCE_BYTES / 1024)
+                + "KB).\nFile path: "
+                + e.file
+                + "\nUse shell or read_file with this path instead of loading its content.";
     }
 
     /**
