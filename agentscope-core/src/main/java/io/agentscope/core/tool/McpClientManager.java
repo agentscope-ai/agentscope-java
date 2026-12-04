@@ -20,6 +20,7 @@ import io.agentscope.core.tool.mcp.McpTool;
 import io.modelcontextprotocol.spec.McpSchema;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -27,6 +28,7 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -40,6 +42,10 @@ import reactor.core.publisher.Mono;
 class McpClientManager {
 
     private static final Logger logger = LoggerFactory.getLogger(McpClientManager.class);
+
+    // OpenAI-compatible endpoints reject function names outside this character set, while MCP
+    // servers commonly namespace tool names with dots (e.g. "sheet.insert_dimension").
+    private static final Pattern MODEL_UNSAFE_NAME_CHARS = Pattern.compile("[^a-zA-Z0-9_-]");
 
     /** Tracks attempts and rollback bindings for one wrapper. */
     private static final class ClientClaim {
@@ -343,7 +349,20 @@ class McpClientManager {
                         tool ->
                                 shouldRegisterTool(
                                         tool.name(), options.enableTools(), options.disableTools()))
-                .doOnNext(tool -> registerTool(claim, tool, options))
+                .collectList()
+                .flatMapMany(
+                        selected -> {
+                            Map<String, String> modelNames =
+                                    modelSafeToolNames(selected, options, wrapper);
+                            return Flux.fromIterable(selected)
+                                    .doOnNext(
+                                            tool ->
+                                                    registerTool(
+                                                            claim,
+                                                            tool,
+                                                            options,
+                                                            modelNames.get(tool.name())));
+                        })
                 .then()
                 .doOnSuccess(unused -> completeRegistration(claim))
                 .doOnError(
@@ -382,7 +401,10 @@ class McpClientManager {
     }
 
     private void registerTool(
-            ClientClaim claim, McpSchema.Tool remoteTool, RegistrationOptions options) {
+            ClientClaim claim,
+            McpSchema.Tool remoteTool,
+            RegistrationOptions options,
+            String modelName) {
         String clientName = claim.wrapper.getName();
         if (mcpClients.get(clientName) != claim) {
             throw new IllegalStateException(
@@ -391,7 +413,7 @@ class McpClientManager {
                             + "' was removed or replaced while its registration was in flight");
         }
         Map<String, Object> presetParameters = options.presetParameters(remoteTool.name());
-        McpTool tool = createTool(claim.wrapper, remoteTool, options, presetParameters);
+        McpTool tool = createTool(claim.wrapper, remoteTool, options, presetParameters, modelName);
         logger.debug(
                 "Registering MCP tool: {} from client {} into group {}",
                 remoteTool.name(),
@@ -400,6 +422,13 @@ class McpClientManager {
         try {
             registrationCallback.registerAgentToolWithMcpClient(
                     tool, options.groupName(), clientName, presetParameters);
+            if (!modelName.equals(options.toolNamePrefix() + remoteTool.name())) {
+                logger.info(
+                        "MCP tool '{}' from client '{}' registered as '{}' for model compatibility",
+                        remoteTool.name(),
+                        clientName,
+                        modelName);
+            }
         } finally {
             // A callback may publish before throwing or finish after cancellation cleanup.
             claim.record(tool, toolRegistry);
@@ -413,13 +442,14 @@ class McpClientManager {
             McpClientWrapper wrapper,
             McpSchema.Tool remoteTool,
             RegistrationOptions options,
-            Map<String, Object> presetParameters) {
+            Map<String, Object> presetParameters,
+            String modelName) {
         boolean readOnly =
                 remoteTool.annotations() != null
                         && Boolean.TRUE.equals(remoteTool.annotations().readOnlyHint());
         McpTool tool =
                 new McpTool(
-                        options.toolNamePrefix() + remoteTool.name(),
+                        modelName,
                         remoteTool.name(),
                         remoteTool.description() == null ? "" : remoteTool.description(),
                         McpTool.convertMcpSchemaToParameters(
@@ -438,6 +468,78 @@ class McpClientManager {
         // The wrapper's connection-wide switch remains effective on every invocation.
         tool.setPropagateMeta(options.propagateMeta(remoteTool.name()));
         return tool;
+    }
+
+    /**
+     * Computes model-facing names for the selected tools, keyed by remote name. Already-valid
+     * names pass through unchanged and claim their exact spelling first, so a sanitized alias
+     * never shadows them regardless of {@code tools/list} order. Sanitized aliases that collide
+     * with another name in this batch or an existing binding from a different source get a
+     * deterministic {@code _2}, {@code _3}, ... suffix; re-registering the same remote tool keeps
+     * its previous alias.
+     */
+    private Map<String, String> modelSafeToolNames(
+            List<McpSchema.Tool> selected, RegistrationOptions options, McpClientWrapper wrapper) {
+        Map<String, String> names = new HashMap<>();
+        Set<String> used = new HashSet<>();
+        for (McpSchema.Tool tool : selected) {
+            String raw = options.toolNamePrefix() + tool.name();
+            // Blank remote names pass through untouched so ToolRegistry keeps rejecting them.
+            if (tool.name() == null
+                    || tool.name().isBlank()
+                    || !MODEL_UNSAFE_NAME_CHARS.matcher(raw).find()) {
+                names.put(tool.name(), raw);
+                used.add(raw);
+            }
+        }
+        Map<String, String> previousAliases = previousAliasesOf(wrapper);
+        for (McpSchema.Tool tool : selected) {
+            if (names.containsKey(tool.name())) {
+                continue;
+            }
+            String raw = options.toolNamePrefix() + tool.name();
+            String base = MODEL_UNSAFE_NAME_CHARS.matcher(raw).replaceAll("_");
+            String previous = previousAliases.get(tool.name());
+            String candidate;
+            if (previous != null
+                    && !used.contains(previous)
+                    && !occupiedByOtherSource(previous, wrapper, tool.name())) {
+                // A refresh keeps the alias this source already holds instead of migrating it.
+                candidate = previous;
+            } else {
+                candidate = base;
+                for (int suffix = 2;
+                        used.contains(candidate)
+                                || occupiedByOtherSource(candidate, wrapper, tool.name());
+                        suffix++) {
+                    candidate = base + "_" + suffix;
+                }
+            }
+            names.put(tool.name(), candidate);
+            used.add(candidate);
+        }
+        return names;
+    }
+
+    private Map<String, String> previousAliasesOf(McpClientWrapper wrapper) {
+        Map<String, String> aliases = new HashMap<>();
+        for (RegisteredToolFunction registration : toolRegistry.getAllRegisteredTools().values()) {
+            if (registration.getTool() instanceof McpTool mcp
+                    && wrapper.getName().equals(mcp.getClientName())) {
+                aliases.put(mcp.getRemoteToolName(), mcp.getName());
+            }
+        }
+        return aliases;
+    }
+
+    private boolean occupiedByOtherSource(
+            String name, McpClientWrapper wrapper, String remoteToolName) {
+        AgentTool existing = toolRegistry.getTool(name);
+        if (!(existing instanceof McpTool mcp)) {
+            return existing != null;
+        }
+        return !mcp.getClientName().equals(wrapper.getName())
+                || !mcp.getRemoteToolName().equals(remoteToolName);
     }
 
     private ClientClaim admitClientName(McpClientWrapper wrapper) {
