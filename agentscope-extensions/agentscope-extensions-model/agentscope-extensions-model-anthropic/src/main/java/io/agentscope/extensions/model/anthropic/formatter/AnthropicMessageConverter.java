@@ -15,6 +15,7 @@
  */
 package io.agentscope.extensions.model.anthropic.formatter;
 
+import com.anthropic.models.messages.CacheControlEphemeral;
 import com.anthropic.models.messages.ContentBlockParam;
 import com.anthropic.models.messages.ImageBlockParam;
 import com.anthropic.models.messages.MessageParam;
@@ -37,6 +38,7 @@ import io.agentscope.core.tool.search.ToolSearchTool;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -77,12 +79,39 @@ public class AnthropicMessageConverter {
      * @return List of MessageParam for Anthropic API
      */
     public List<MessageParam> convert(List<Msg> messages) {
+        return convert(messages, AnthropicBaseFormatter.EPHEMERAL_CACHE_CONTROL);
+    }
+
+    /**
+     * Convert messages while preserving assistant tool batches, grouping consecutive client tool
+     * results, and applying manual cache breakpoints ({@code CACHE_BREAKPOINT_BLOCKS} / {@code
+     * CACHE_CONTROL}) with the specified cache control marker.
+     *
+     * @param messages The messages to convert
+     * @param cacheControl Cache control marker for manual breakpoints (null defaults to ephemeral)
+     * @return List of MessageParam for Anthropic API
+     */
+    public List<MessageParam> convert(List<Msg> messages, CacheControlEphemeral cacheControl) {
+        CacheControlEphemeral effectiveCache =
+                cacheControl != null
+                        ? cacheControl
+                        : AnthropicBaseFormatter.EPHEMERAL_CACHE_CONTROL;
         List<MessageParam> result = new ArrayList<>();
 
         for (int i = 0; i < messages.size(); ) {
             Msg msg = messages.get(i);
+            Set<Integer> breakpointBlocks = AnthropicBaseFormatter.resolveBreakpointBlocks(msg);
+            boolean markEnd =
+                    Boolean.TRUE.equals(AnthropicBaseFormatter.cacheControlDirective(msg));
             if (!hasClientToolResults(msg)) {
-                MessageParam param = convertMessageContent(msg, msg.getContent());
+                MessageParam param =
+                        convertMessageContent(
+                                msg,
+                                msg.getContent(),
+                                null,
+                                effectiveCache,
+                                breakpointBlocks,
+                                markEnd);
                 if (param != null) {
                     result.add(param);
                 }
@@ -95,20 +124,49 @@ public class AnthropicMessageConverter {
             int end = i;
             do {
                 msg = messages.get(end);
+                Set<Integer> msgBreakpoints = AnthropicBaseFormatter.resolveBreakpointBlocks(msg);
+                boolean msgMarkEnd =
+                        Boolean.TRUE.equals(AnthropicBaseFormatter.cacheControlDirective(msg));
+                List<ContentBlock> rawBlocks = msg.getContent();
                 List<ContentBlock> nonToolBlocks = new ArrayList<>();
-                for (ContentBlock block : msg.getContent()) {
+                List<Integer> nonToolIndices = new ArrayList<>();
+                int lastToolResultIdx = -1;
+                for (int bIdx = 0; bIdx < rawBlocks.size(); bIdx++) {
+                    ContentBlock block = rawBlocks.get(bIdx);
                     if (block instanceof ToolResultBlock tr && !tr.isServerTool()) {
-                        toolResults.add(convertToolResult(tr));
+                        ContentBlockParam trParam = convertToolResult(tr);
+                        if (msgBreakpoints.contains(bIdx)) {
+                            trParam =
+                                    AnthropicBaseFormatter.withCacheControl(
+                                            trParam, effectiveCache);
+                        }
+                        toolResults.add(trParam);
+                        lastToolResultIdx = toolResults.size() - 1;
                     } else {
                         nonToolBlocks.add(block);
+                        nonToolIndices.add(bIdx);
                     }
                 }
-                MessageParam regular = convertMessageContent(msg, nonToolBlocks);
+                MessageParam regular =
+                        convertMessageContent(
+                                msg,
+                                nonToolBlocks,
+                                nonToolIndices,
+                                effectiveCache,
+                                msgBreakpoints,
+                                msgMarkEnd);
                 if (regular != null) {
                     if (msg.getRole() == MsgRole.ASSISTANT) {
                         result.add(regular);
                     } else {
                         trailingContent.addAll(regular.content().asContentBlockParams());
+                    }
+                } else if (msgMarkEnd && lastToolResultIdx >= 0) {
+                    ContentBlockParam marked =
+                            AnthropicBaseFormatter.withCacheControl(
+                                    toolResults.get(lastToolResultIdx), effectiveCache);
+                    if (marked != null) {
+                        toolResults.set(lastToolResultIdx, marked);
                     }
                 }
                 end++;
@@ -129,58 +187,65 @@ public class AnthropicMessageConverter {
     }
 
     /**
-     * Convert message content to MessageParam.
+     * Convert message content to MessageParam, optionally attaching manual cache_control markers.
      */
-    private MessageParam convertMessageContent(Msg msg, List<ContentBlock> blocks) {
+    private MessageParam convertMessageContent(
+            Msg msg,
+            List<ContentBlock> blocks,
+            List<Integer> originalIndices,
+            CacheControlEphemeral cacheControl,
+            Set<Integer> breakpointBlocks,
+            boolean markEnd) {
         List<ContentBlockParam> contentBlocks = new ArrayList<>();
 
-        for (ContentBlock block : blocks) {
+        for (int idx = 0; idx < blocks.size(); idx++) {
+            ContentBlock block = blocks.get(idx);
+            int origIdx = originalIndices != null ? originalIndices.get(idx) : idx;
+            ContentBlockParam converted = null;
             if (block instanceof TextBlock tb) {
-                contentBlocks.add(ContentBlockParam.ofText(convertTextBlock(tb)));
+                converted = ContentBlockParam.ofText(convertTextBlock(tb));
             } else if (block instanceof HintBlock hb) {
-                contentBlocks.add(
+                converted =
                         ContentBlockParam.ofText(
-                                TextBlockParam.builder().text(hb.getHint()).build()));
+                                TextBlockParam.builder().text(hb.getHint()).build());
             } else if (block instanceof ThinkingBlock thinkingBlock) {
-                contentBlocks.add(
+                converted =
                         ContentBlockParam.ofText(
-                                TextBlockParam.builder()
-                                        .text(thinkingBlock.getThinking())
-                                        .build()));
+                                TextBlockParam.builder().text(thinkingBlock.getThinking()).build());
             } else if (block instanceof ImageBlock ib) {
                 try {
                     ImageBlockParam imageParam = mediaConverter.convertImageBlock(ib);
-                    contentBlocks.add(ContentBlockParam.ofImage(imageParam));
+                    converted = ContentBlockParam.ofImage(imageParam);
                 } catch (Exception e) {
                     log.warn("Failed to process ImageBlock: {}", e.getMessage());
-                    contentBlocks.add(
+                    converted =
                             ContentBlockParam.ofText(
                                     TextBlockParam.builder()
                                             .text(
                                                     "[Image - processing failed: "
                                                             + e.getMessage()
                                                             + "]")
-                                            .build()));
+                                            .build());
                 }
             } else if (block instanceof DataBlock db) {
                 try {
                     ImageBlockParam imageParam = mediaConverter.convertDataBlock(db);
-                    contentBlocks.add(ContentBlockParam.ofImage(imageParam));
+                    converted = ContentBlockParam.ofImage(imageParam);
                 } catch (Exception e) {
                     log.warn("Failed to process DataBlock: {}", e.getMessage());
-                    contentBlocks.add(
+                    converted =
                             ContentBlockParam.ofText(
                                     TextBlockParam.builder()
                                             .text(
                                                     "[Media - processing failed: "
                                                             + e.getMessage()
                                                             + "]")
-                                            .build()));
+                                            .build());
                 }
             } else if (block instanceof DocumentBlock db) {
                 try {
-                    contentBlocks.add(
-                            ContentBlockParam.ofDocument(mediaConverter.convertDocumentBlock(db)));
+                    converted =
+                            ContentBlockParam.ofDocument(mediaConverter.convertDocumentBlock(db));
                 } catch (Exception e) {
                     throw new IllegalArgumentException(
                             "Failed to process DocumentBlock: " + db.getId(), e);
@@ -188,10 +253,10 @@ public class AnthropicMessageConverter {
             } else if (block instanceof ToolUseBlock tub) {
                 if (tub.isServerTool()) {
                     // Server tool calls are echoed back as server_tool_use blocks
-                    contentBlocks.add(
-                            ContentBlockParam.ofServerToolUse(SERVER_TOOL_HELPER.encodeUse(tub)));
+                    converted =
+                            ContentBlockParam.ofServerToolUse(SERVER_TOOL_HELPER.encodeUse(tub));
                 } else {
-                    contentBlocks.add(
+                    converted =
                             ContentBlockParam.ofToolUse(
                                     ToolUseBlockParam.builder()
                                             .id(tub.getId())
@@ -201,20 +266,40 @@ public class AnthropicMessageConverter {
                                                             tub.getInput() != null
                                                                     ? tub.getInput()
                                                                     : Map.of()))
-                                            .build()));
+                                            .build());
                 }
             } else if (block instanceof ToolResultBlock trb && trb.isServerTool()) {
                 // Server tool results stay inline in the assistant message, echoed verbatim
                 ContentBlockParam param = SERVER_TOOL_HELPER.encodeResult(trb);
                 if (param != null) {
-                    contentBlocks.add(param);
+                    converted = param;
                 }
             }
             // Client ToolResultBlock is handled separately in convert() method
+
+            if (converted != null) {
+                if (breakpointBlocks != null && breakpointBlocks.contains(origIdx)) {
+                    ContentBlockParam marked =
+                            AnthropicBaseFormatter.withCacheControl(converted, cacheControl);
+                    converted = marked != null ? marked : converted;
+                }
+                contentBlocks.add(converted);
+            }
         }
 
         if (contentBlocks.isEmpty()) {
             return null;
+        }
+
+        if (markEnd) {
+            for (int k = contentBlocks.size() - 1; k >= 0; k--) {
+                ContentBlockParam marked =
+                        AnthropicBaseFormatter.withCacheControl(contentBlocks.get(k), cacheControl);
+                if (marked != null) {
+                    contentBlocks.set(k, marked);
+                    break;
+                }
+            }
         }
 
         return msg.getRole() == MsgRole.ASSISTANT

@@ -100,7 +100,9 @@ public class OpenAIResponseParser {
      * Safely get cache-creation token count from usage, returning 0 if not reported.
      *
      * <p>Cache creation tokens are a subset of the prompt tokens ({@code
-     * prompt_tokens_details.cache_write_tokens}).
+     * prompt_tokens_details.cache_write_tokens}, or {@code
+     * prompt_tokens_details.cache_creation_input_tokens} when {@code cache_write_tokens} is absent).
+     * Both fields carry the same quantity on Qwen4 responses and are never summed together.
      *
      * @param usage the OpenAI usage object (may be null)
      * @return the cache-creation token count or 0
@@ -109,8 +111,47 @@ public class OpenAIResponseParser {
         if (usage == null || usage.getPromptTokensDetails() == null) {
             return 0;
         }
-        Integer cacheWriteTokens = usage.getPromptTokensDetails().getCacheWriteTokens();
-        return cacheWriteTokens != null ? cacheWriteTokens : 0;
+        OpenAIUsage.PromptTokensDetails details = usage.getPromptTokensDetails();
+        if (details.getCacheWriteTokens() != null) {
+            return details.getCacheWriteTokens();
+        }
+        if (details.getCacheCreationInputTokens() != null) {
+            return details.getCacheCreationInputTokens();
+        }
+        if (details.getCacheCreation() != null) {
+            long ttl5m =
+                    details.getCacheCreation().getEphemeral5mInputTokens() != null
+                            ? details.getCacheCreation().getEphemeral5mInputTokens()
+                            : 0;
+            long ttl1h =
+                    details.getCacheCreation().getEphemeral1hInputTokens() != null
+                            ? details.getCacheCreation().getEphemeral1hInputTokens()
+                            : 0;
+            return ttl5m + ttl1h;
+        }
+        return 0;
+    }
+
+    private long getSafeCacheCreation5mTokens(OpenAIUsage usage) {
+        if (usage == null
+                || usage.getPromptTokensDetails() == null
+                || usage.getPromptTokensDetails().getCacheCreation() == null
+                || usage.getPromptTokensDetails().getCacheCreation().getEphemeral5mInputTokens()
+                        == null) {
+            return 0;
+        }
+        return usage.getPromptTokensDetails().getCacheCreation().getEphemeral5mInputTokens();
+    }
+
+    private long getSafeCacheCreation1hTokens(OpenAIUsage usage) {
+        if (usage == null
+                || usage.getPromptTokensDetails() == null
+                || usage.getPromptTokensDetails().getCacheCreation() == null
+                || usage.getPromptTokensDetails().getCacheCreation().getEphemeral1hInputTokens()
+                        == null) {
+            return 0;
+        }
+        return usage.getPromptTokensDetails().getCacheCreation().getEphemeral1hInputTokens();
     }
 
     /**
@@ -147,6 +188,8 @@ public class OpenAIResponseParser {
                 .outputTokens((int) getSafeCompletionTokens(usage))
                 .cachedTokens((int) getSafeCachedTokens(usage))
                 .cacheCreationTokens((int) getSafeCacheCreationTokens(usage))
+                .cacheCreation5mTokens((int) getSafeCacheCreation5mTokens(usage))
+                .cacheCreation1hTokens((int) getSafeCacheCreation1hTokens(usage))
                 .reasoningTokens((int) getSafeReasoningTokens(usage))
                 .time(Duration.between(startTime, Instant.now()).toMillis() / 1000.0)
                 .build();

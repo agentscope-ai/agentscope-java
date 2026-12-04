@@ -17,6 +17,7 @@ package io.agentscope.extensions.model.anthropic.formatter;
 
 import com.anthropic.core.JsonValue;
 import com.anthropic.core.ObjectMappers;
+import com.anthropic.models.messages.CacheCreation;
 import com.anthropic.models.messages.Message;
 import com.anthropic.models.messages.RawMessageStreamEvent;
 import com.anthropic.models.messages.StopReason;
@@ -34,6 +35,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
@@ -122,7 +124,10 @@ public class AnthropicResponseParser {
         // Parse usage
         long baseInput = message.usage().inputTokens();
         long cacheRead = message.usage().cacheReadInputTokens().orElse(0L);
-        long cacheCreate = message.usage().cacheCreationInputTokens().orElse(0L);
+        long cacheCreate5m = extractCacheCreation5m(message.usage().cacheCreation());
+        long cacheCreate1h = extractCacheCreation1h(message.usage().cacheCreation());
+        long cacheCreate =
+                message.usage().cacheCreationInputTokens().orElse(cacheCreate5m + cacheCreate1h);
         long reasoning =
                 message.usage()
                         .outputTokensDetails()
@@ -134,6 +139,8 @@ public class AnthropicResponseParser {
                         .outputTokens((int) message.usage().outputTokens())
                         .cachedTokens((int) cacheRead)
                         .cacheCreationTokens((int) cacheCreate)
+                        .cacheCreation5mTokens((int) cacheCreate5m)
+                        .cacheCreation1hTokens((int) cacheCreate1h)
                         .reasoningTokens((int) reasoning)
                         .time(Duration.between(startTime, Instant.now()).toMillis() / 1000.0)
                         .build();
@@ -156,9 +163,11 @@ public class AnthropicResponseParser {
      * usage emitted on message_delta can include input and cached token counts.
      */
     private static class StreamUsageState {
-        int inputTokens;
-        int cachedTokens;
-        int cacheCreationTokens;
+        long baseInputTokens;
+        long cachedTokens;
+        long cacheCreationTokens;
+        long cacheCreation5mTokens;
+        long cacheCreation1hTokens;
         final List<Map<String, Object>> citations = new ArrayList<>();
     }
 
@@ -209,14 +218,16 @@ public class AnthropicResponseParser {
             messageId = resolveMessageId(startMessage);
 
             var startUsage = startMessage.usage();
-            long cacheReadTokens = startUsage.cacheReadInputTokens().orElse(0L);
-            long cacheCreationTokens = startUsage.cacheCreationInputTokens().orElse(0L);
-            // Anthropic reports input_tokens excluding cached tokens; add them back so
-            // cachedTokens stays a subset of inputTokens (ChatUsage invariant).
-            usageState.inputTokens =
-                    (int) (startUsage.inputTokens() + cacheReadTokens + cacheCreationTokens);
-            usageState.cachedTokens = (int) cacheReadTokens;
-            usageState.cacheCreationTokens = (int) cacheCreationTokens;
+            usageState.baseInputTokens = startUsage.inputTokens();
+            usageState.cachedTokens = startUsage.cacheReadInputTokens().orElse(0L);
+            usageState.cacheCreation5mTokens = extractCacheCreation5m(startUsage.cacheCreation());
+            usageState.cacheCreation1hTokens = extractCacheCreation1h(startUsage.cacheCreation());
+            usageState.cacheCreationTokens =
+                    startUsage
+                            .cacheCreationInputTokens()
+                            .orElse(
+                                    usageState.cacheCreation5mTokens
+                                            + usageState.cacheCreation1hTokens);
         }
 
         // Content block delta - text
@@ -332,16 +343,33 @@ public class AnthropicResponseParser {
                             .map(StopReason::asString)
                             .orElse(null);
             var deltaUsage = event.asMessageDelta().usage();
-            long cacheReadTokens =
-                    deltaUsage.cacheReadInputTokens().orElse((long) usageState.cachedTokens);
-            long cacheCreationTokens =
-                    deltaUsage
-                            .cacheCreationInputTokens()
-                            .orElse((long) usageState.cacheCreationTokens);
+            usageState.baseInputTokens =
+                    deltaUsage.inputTokens().orElse(usageState.baseInputTokens);
+            usageState.cachedTokens =
+                    deltaUsage.cacheReadInputTokens().orElse(usageState.cachedTokens);
+            Optional<Long> reportedCreation = deltaUsage.cacheCreationInputTokens();
+            Map<?, ?> creationDetails =
+                    deltaCacheCreationDetails(deltaUsage._additionalProperties());
+            if (creationDetails != null) {
+                // 分档对象是本次用量快照，缺失的档位不能继承上一条事件的值。
+                usageState.cacheCreation5mTokens =
+                        readCacheCreationTokens(creationDetails.get("ephemeral_5m_input_tokens"));
+                usageState.cacheCreation1hTokens =
+                        readCacheCreationTokens(creationDetails.get("ephemeral_1h_input_tokens"));
+                usageState.cacheCreationTokens =
+                        reportedCreation.orElse(
+                                usageState.cacheCreation5mTokens
+                                        + usageState.cacheCreation1hTokens);
+            } else if (reportedCreation.isPresent()
+                    && reportedCreation.get() != usageState.cacheCreationTokens) {
+                usageState.cacheCreationTokens = reportedCreation.get();
+                usageState.cacheCreation5mTokens = 0;
+                usageState.cacheCreation1hTokens = 0;
+            }
             long inputTokens =
-                    deltaUsage.inputTokens().isPresent()
-                            ? deltaUsage.inputTokens().get() + cacheReadTokens + cacheCreationTokens
-                            : usageState.inputTokens;
+                    usageState.baseInputTokens
+                            + usageState.cachedTokens
+                            + usageState.cacheCreationTokens;
             long reasoningTokens =
                     deltaUsage
                             .outputTokensDetails()
@@ -350,8 +378,10 @@ public class AnthropicResponseParser {
             usage =
                     ChatUsage.builder()
                             .inputTokens((int) inputTokens)
-                            .cachedTokens((int) cacheReadTokens)
-                            .cacheCreationTokens((int) cacheCreationTokens)
+                            .cachedTokens((int) usageState.cachedTokens)
+                            .cacheCreationTokens((int) usageState.cacheCreationTokens)
+                            .cacheCreation5mTokens((int) usageState.cacheCreation5mTokens)
+                            .cacheCreation1hTokens((int) usageState.cacheCreation1hTokens)
                             .outputTokens((int) deltaUsage.outputTokens())
                             .reasoningTokens((int) reasoningTokens)
                             .time(Duration.between(startTime, Instant.now()).toMillis() / 1000.0)
@@ -416,5 +446,40 @@ public class AnthropicResponseParser {
             log.warn("Failed to parse tool input JSON for tool {}: {}", toolName, e.getMessage());
             return Map.of();
         }
+    }
+
+    private static long extractCacheCreation5m(Optional<CacheCreation> cacheCreationOpt) {
+        if (cacheCreationOpt == null || cacheCreationOpt.isEmpty()) {
+            return 0L;
+        }
+        CacheCreation cc = cacheCreationOpt.get();
+        var field = cc._ephemeral5mInputTokens();
+        return field != null ? field.asKnown().orElse(0L) : cc.ephemeral5mInputTokens();
+    }
+
+    private static long extractCacheCreation1h(Optional<CacheCreation> cacheCreationOpt) {
+        if (cacheCreationOpt == null || cacheCreationOpt.isEmpty()) {
+            return 0L;
+        }
+        CacheCreation cc = cacheCreationOpt.get();
+        var field = cc._ephemeral1hInputTokens();
+        return field != null ? field.asKnown().orElse(0L) : cc.ephemeral1hInputTokens();
+    }
+
+    private static Map<?, ?> deltaCacheCreationDetails(Map<String, JsonValue> additional) {
+        JsonValue raw = additional == null ? null : additional.get("cache_creation");
+        if (raw == null || raw.isMissing() || raw.isNull()) {
+            return null;
+        }
+        Optional<?> value = raw.asObject();
+        return value != null && value.orElse(null) instanceof Map<?, ?> details ? details : null;
+    }
+
+    private static long readCacheCreationTokens(Object val) {
+        if (val instanceof JsonValue raw) {
+            Optional<?> number = raw.asNumber();
+            val = number != null ? number.orElse(null) : null;
+        }
+        return val instanceof Number number ? number.longValue() : 0;
     }
 }
