@@ -21,10 +21,12 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.util.JsonUtils;
 import io.agentscope.extensions.model.openai.dto.OpenAIMessage;
 import io.agentscope.extensions.model.openai.dto.OpenAIRequest;
 import io.agentscope.extensions.model.openai.dto.OpenAIResponse;
 import io.agentscope.extensions.model.openai.exception.OpenAIException;
+import io.agentscope.extensions.model.openai.formatter.OpenAIChatFormatter;
 import java.io.EOFException;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -43,6 +45,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 
 /**
@@ -889,9 +893,10 @@ class OpenAIClientTest {
                 "Stream path should contain custom endpoint path: " + recordedRequest.getPath());
     }
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     @DisplayName("Should reject EOF when a requested choice has not arrived")
-    void testStreamEofBeforeAllRequestedChoices() {
+    void testStreamEofBeforeAllRequestedChoices(boolean useAdditionalBodyParam) throws Exception {
         String response =
                 """
                 data: {"id":"chatcmpl-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
@@ -904,7 +909,6 @@ class OpenAIClientTest {
         OpenAIRequest request =
                 OpenAIRequest.builder()
                         .model("gpt-4")
-                        .n(2)
                         .messages(
                                 List.of(
                                         OpenAIMessage.builder()
@@ -912,6 +916,16 @@ class OpenAIClientTest {
                                                 .content("Hello")
                                                 .build()))
                         .build();
+
+        if (useAdditionalBodyParam) {
+            new OpenAIChatFormatter()
+                    .applyOptions(
+                            request,
+                            GenerateOptions.builder().additionalBodyParam("n", 2).build(),
+                            null);
+        } else {
+            request.setN(2);
+        }
 
         var error =
                 assertThrows(
@@ -921,6 +935,11 @@ class OpenAIClientTest {
                                         .collectList()
                                         .block());
         assertTrue(error.getCause() instanceof EOFException);
+        RecordedRequest sent = mockServer.takeRequest(1, TimeUnit.SECONDS);
+        assertNotNull(sent);
+        OpenAIRequest sentBody =
+                JsonUtils.getJsonCodec().fromJson(sent.getBody().readUtf8(), OpenAIRequest.class);
+        assertEquals(2, sentBody.getN());
     }
 
     @Test
