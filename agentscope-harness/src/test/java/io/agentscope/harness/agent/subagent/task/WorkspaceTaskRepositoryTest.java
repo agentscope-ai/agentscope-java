@@ -16,14 +16,24 @@
 package io.agentscope.harness.agent.subagent.task;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.coordination.PeriodicGate;
 import io.agentscope.harness.agent.filesystem.CompositeFilesystem;
+import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
+import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
 import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.nio.file.Files;
@@ -37,6 +47,7 @@ import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -440,6 +451,40 @@ class WorkspaceTaskRepositoryTest {
     // ------------------------------------------------------------------
 
     @Test
+    @DisplayName("Task record read stays in the caller's namespace and ignores a root leftover")
+    void taskRecordRead_ignoresAnUnnamespacedRootCopy() throws Exception {
+        Path ws = tempDir.resolve("namespaced-ws");
+        Files.createDirectories(ws);
+        NamespaceFactory namespace = rc -> List.of(rc.getUserId());
+        LocalFilesystem filesystem = new LocalFilesystem(ws, false, 10, namespace);
+        try (WorkspaceManager namespaced = new WorkspaceManager(ws, filesystem, null, namespace)) {
+            RuntimeContext alice =
+                    RuntimeContext.builder().userId("alice").sessionId("s-1").build();
+            RuntimeContext bob = RuntimeContext.builder().userId("bob").sessionId("s-2").build();
+            TaskRecord record = new TaskRecord("t1", "agent-a", "parent", "s-1", null);
+            record.setStatus(TaskStatus.RUNNING);
+            namespaced.writeTaskRecord(alice, "agent-a", "s-1", record);
+
+            Path namespacedFile = ws.resolve("alice/agents/agent-a/tasks/s-1.json");
+            assertTrue(
+                    Files.isRegularFile(namespacedFile),
+                    "the record should land in the caller's namespace");
+
+            // Pre-namespace layout: the same file sitting at the workspace root.
+            Path rootCopy = ws.resolve("agents/agent-a/tasks/s-1.json");
+            Files.createDirectories(rootCopy.getParent());
+            Files.copy(namespacedFile, rootCopy);
+
+            assertTrue(
+                    namespaced.readTaskRecord(alice, "agent-a", "s-1", "t1").isPresent(),
+                    "the owner still reads its own record");
+            assertFalse(
+                    namespaced.readTaskRecord(bob, "agent-a", "s-1", "t1").isPresent(),
+                    "a root-level leftover must not be served to another identity");
+        }
+    }
+
+    @Test
     @DisplayName("WorkspaceManager writeTaskRecord / readTaskRecord / listTaskRecords round-trip")
     void workspaceManager_taskRecordRoundTrip() throws Exception {
         TaskRecord r1 = new TaskRecord("t1", "agent-a", "parent", "sess-rt", null);
@@ -705,6 +750,48 @@ class WorkspaceTaskRepositoryTest {
                 TaskStatus.RUNNING,
                 record.get().getStatus(),
                 "Remote agent-protocol tasks must not be swept (they have their own liveness)");
+    }
+
+    @Test
+    void taskLookupReattachesToAnAcceptedRemoteTaskAfterRepositoryRestart() throws Exception {
+        var context = RuntimeContext.empty();
+        String session = "remote-session";
+        String taskId = "accepted-task";
+        var record = new TaskRecord(taskId, "agent-r", "test-agent", session, null);
+        record.setStatus(TaskStatus.RUNNING);
+        record.setTransportType("agent-protocol");
+        record.setRemoteBaseUrl("http://remote-agent:8080");
+        record.setWakeOnCompletion(true);
+        workspaceManager.writeTaskRecord(context, "test-agent", session, record);
+
+        repo.shutdown();
+        repo = WorkspaceTaskRepository.forTests(new WorkspaceManager(tempDir), "test-agent");
+        var transport = mock(RemoteSubagentTransport.class);
+        when(transport.getStatus(any(), eq(taskId)))
+                .thenReturn(new RemoteTaskStatus("success", null));
+        when(transport.waitForResult(any(), eq(taskId), eq(120L))).thenReturn("remote result");
+        repo.setTransport(transport);
+        var delivered = new AtomicReference<String>();
+        repo.setCompletionCallback(
+                (TaskRepository.WakeupAwareTaskCompletionCallback)
+                        (rc, id, child, parent, result, wake) -> {
+                            assertEquals(taskId, id);
+                            assertEquals(session, parent);
+                            assertEquals(Boolean.TRUE, wake);
+                            delivered.set(result);
+                        });
+        verifyNoInteractions(transport);
+
+        assertNotNull(repo.getTask(context, session, taskId));
+        awaitCondition(() -> delivered.get() != null);
+        assertEquals("remote result", delivered.get());
+        assertEquals(
+                TaskStatus.COMPLETED,
+                workspaceManager
+                        .readTaskRecord(context, "test-agent", session, taskId)
+                        .orElseThrow()
+                        .getStatus());
+        verify(transport, never()).submit(any(), any(), any(), any(), any());
     }
 
     // ------------------------------------------------------------------

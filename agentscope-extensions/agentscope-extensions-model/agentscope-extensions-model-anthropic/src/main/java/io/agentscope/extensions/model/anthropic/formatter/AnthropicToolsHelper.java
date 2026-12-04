@@ -21,20 +21,28 @@ import static com.anthropic.models.messages.ToolChoice.ofNone;
 import static com.anthropic.models.messages.ToolChoice.ofTool;
 
 import com.anthropic.core.JsonValue;
-import com.anthropic.core.ObjectMappers;
+import com.anthropic.models.messages.ContentBlockParam;
+import com.anthropic.models.messages.ContentBlockSourceContent;
+import com.anthropic.models.messages.DocumentBlockParam;
 import com.anthropic.models.messages.MessageCreateParams;
+import com.anthropic.models.messages.MessageParam;
+import com.anthropic.models.messages.SearchResultBlockParam;
+import com.anthropic.models.messages.TextBlockParam;
 import com.anthropic.models.messages.Tool;
 import com.anthropic.models.messages.ToolChoiceAny;
 import com.anthropic.models.messages.ToolChoiceAuto;
 import com.anthropic.models.messages.ToolChoiceNone;
 import com.anthropic.models.messages.ToolChoiceTool;
+import com.anthropic.models.messages.ToolResultBlockParam;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.extensions.model.anthropic.tool.AnthropicServerTool;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 import org.slf4j.Logger;
@@ -46,6 +54,9 @@ import org.slf4j.LoggerFactory;
 public class AnthropicToolsHelper {
 
     private static final Logger log = LoggerFactory.getLogger(AnthropicToolsHelper.class);
+    private static final String API_VERSION_HEADER = "anthropic-version";
+    private static final String DEFAULT_API_VERSION = "2026-10-21";
+    private static final Set<String> SAMPLING_FIELDS = Set.of("temperature", "top_p", "top_k");
 
     /**
      * Apply tools to the message create params builder.
@@ -110,8 +121,14 @@ public class AnthropicToolsHelper {
             builder.addTool(serverTool.toToolUnion());
         }
 
-        // Convert and add client tools. When prompt caching is enabled, mark the last client
-        // tool definition with cache_control so the complete tool prefix is cached.
+        int lastEagerToolIndex = -1;
+        if (cacheControlEnabled) {
+            for (int i = 0; i < clientTools.size(); i++) {
+                if (!Boolean.TRUE.equals(clientTools.get(i).getDeferLoading()))
+                    lastEagerToolIndex = i;
+            }
+        }
+        // Deferred tool definitions cannot carry cache_control.
         if (!clientTools.isEmpty()) {
             for (int i = 0; i < clientTools.size(); i++) {
                 ToolSchema schema = clientTools.get(i);
@@ -121,7 +138,10 @@ public class AnthropicToolsHelper {
                                 .description(schema.getDescription())
                                 .inputSchema(convertToJsonValue(schema.getParameters()));
 
-                if (cacheControlEnabled && i == clientTools.size() - 1) {
+                if (schema.getDeferLoading() != null) {
+                    toolBuilder.deferLoading(schema.getDeferLoading());
+                }
+                if (cacheControlEnabled && i == lastEagerToolIndex) {
                     toolBuilder.cacheControl(AnthropicBaseFormatter.buildCacheControl(cacheTtl));
                 }
 
@@ -173,7 +193,7 @@ public class AnthropicToolsHelper {
      */
     private static JsonValue convertToJsonValue(Object parameters) {
         try {
-            return JsonValue.from(ObjectMappers.jsonMapper().valueToTree(parameters));
+            return AnthropicJson.fromToolSchema(parameters);
         } catch (Exception e) {
             log.error("Failed to convert tool parameters to JsonValue", e);
             return JsonValue.from(null);
@@ -242,66 +262,174 @@ public class AnthropicToolsHelper {
             MessageCreateParams.Builder builder,
             GenerateOptions options,
             GenerateOptions defaultOptions) {
-        // Temperature
-        Double temperature = getOption(options, defaultOptions, GenerateOptions::getTemperature);
-        if (temperature != null) {
-            builder.temperature(temperature);
-        }
-
-        // Top P
-        Double topP = getOption(options, defaultOptions, GenerateOptions::getTopP);
-        if (topP != null) {
-            builder.topP(topP);
-        }
-
-        // Top K
-        Integer topK = getOption(options, defaultOptions, GenerateOptions::getTopK);
-        if (topK != null) {
-            builder.topK(topK.longValue());
-        }
-
-        // Max tokens
         Integer maxTokens = getOption(options, defaultOptions, GenerateOptions::getMaxTokens);
         if (maxTokens != null) {
             builder.maxTokens(maxTokens);
         }
 
-        // Apply additional parameters (merge defaultOptions first, then options to override)
-        // Apply additional headers
-        applyAdditionalHeaders(builder, defaultOptions);
-        applyAdditionalHeaders(builder, options);
+        String defaultVersion = applyAdditionalHeaders(builder, defaultOptions);
+        String requestVersion = applyAdditionalHeaders(builder, options);
+        String apiVersion = requestVersion != null ? requestVersion : defaultVersion;
+        if (apiVersion != null) {
+            builder.replaceAdditionalHeaders(API_VERSION_HEADER, apiVersion);
+        }
 
-        // Apply additional body params
-        applyAdditionalBodyParams(builder, defaultOptions);
-        applyAdditionalBodyParams(builder, options);
+        Map<String, Object> sampling = new LinkedHashMap<>();
+        applyBodyOptions(builder, defaultOptions, sampling);
+        applyBodyOptions(builder, options, sampling);
+        if (!sampling.isEmpty() && isDefaultProtocol(apiVersion)) {
+            throw new IllegalArgumentException(
+                    "Anthropic API "
+                            + DEFAULT_API_VERSION
+                            + " does not accept "
+                            + String.join(", ", sampling.keySet())
+                            + ". Remove these fields or set anthropic-version to 2023-06-01.");
+        }
+        sampling.forEach(
+                (key, value) -> builder.putAdditionalBodyProperty(key, AnthropicJson.from(value)));
 
-        // Apply additional query params
         applyAdditionalQueryParams(builder, defaultOptions);
         applyAdditionalQueryParams(builder, options);
     }
 
-    private static void applyAdditionalHeaders(
+    private static String applyAdditionalHeaders(
             MessageCreateParams.Builder builder, GenerateOptions opts) {
-        if (opts == null) return;
+        if (opts == null) return null;
+        String apiVersion = null;
         Map<String, String> headers = opts.getAdditionalHeaders();
-        if (headers != null && !headers.isEmpty()) {
+        if (headers != null) {
             for (Map.Entry<String, String> entry : headers.entrySet()) {
-                builder.putAdditionalHeader(entry.getKey(), entry.getValue());
+                if (API_VERSION_HEADER.equalsIgnoreCase(entry.getKey())) {
+                    String version = normalizeApiVersion(entry.getValue());
+                    if (apiVersion != null && !apiVersion.equals(version)) {
+                        throw new IllegalArgumentException("Conflicting anthropic-version headers");
+                    }
+                    apiVersion = version;
+                } else {
+                    builder.putAdditionalHeader(entry.getKey(), entry.getValue());
+                }
             }
-            log.debug("Applied {} additional headers to Anthropic request", headers.size());
+        }
+        return apiVersion;
+    }
+
+    private static void applyBodyOptions(
+            MessageCreateParams.Builder builder,
+            GenerateOptions opts,
+            Map<String, Object> sampling) {
+        if (opts == null) return;
+        putSamplingOption(sampling, "temperature", opts.getTemperature());
+        putSamplingOption(sampling, "top_p", opts.getTopP());
+        putSamplingOption(sampling, "top_k", opts.getTopK());
+        Map<String, Object> params = opts.getAdditionalBodyParams();
+        if (params != null) {
+            for (Map.Entry<String, Object> entry : params.entrySet()) {
+                if (SAMPLING_FIELDS.contains(entry.getKey())) {
+                    sampling.put(entry.getKey(), entry.getValue());
+                } else {
+                    builder.putAdditionalBodyProperty(
+                            entry.getKey(), AnthropicJson.from(entry.getValue()));
+                }
+            }
         }
     }
 
-    private static void applyAdditionalBodyParams(
-            MessageCreateParams.Builder builder, GenerateOptions opts) {
-        if (opts == null) return;
-        Map<String, Object> params = opts.getAdditionalBodyParams();
-        if (params != null && !params.isEmpty()) {
-            for (Map.Entry<String, Object> entry : params.entrySet()) {
-                builder.putAdditionalBodyProperty(entry.getKey(), JsonValue.from(entry.getValue()));
-            }
-            log.debug("Applied {} additional body params to Anthropic request", params.size());
+    private static void putSamplingOption(Map<String, Object> sampling, String name, Number value) {
+        if (value != null) {
+            sampling.put(name, value);
         }
+    }
+
+    private static boolean isDefaultProtocol(String apiVersion) {
+        return apiVersion == null || DEFAULT_API_VERSION.equals(apiVersion);
+    }
+
+    private static String normalizeApiVersion(String value) {
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException("anthropic-version must not be blank");
+        }
+        if (value.indexOf('\r') >= 0 || value.indexOf('\n') >= 0) {
+            throw new IllegalArgumentException("anthropic-version must not contain line breaks");
+        }
+        return value.strip();
+    }
+
+    /** Validate message content restrictions for the current Messages API before sending. */
+    public static void validateMessageHistory(MessageCreateParams params) {
+        List<String> versions = params._additionalHeaders().values(API_VERSION_HEADER);
+        if (!isDefaultProtocol(versions.isEmpty() ? null : normalizeApiVersion(versions.get(0)))) {
+            return;
+        }
+
+        List<MessageParam> messages = params.messages();
+        for (int index = 0; index < messages.size(); index++) {
+            MessageParam message = messages.get(index);
+            if ((!message.isUser() && !message.isAssistant())
+                    || !message.content().isContentBlockParams()) {
+                continue;
+            }
+            for (ContentBlockParam block : message.content().asContentBlockParams()) {
+                if (message.isAssistant() && block.isDocument()) {
+                    throw new IllegalArgumentException(
+                            "Anthropic API "
+                                    + DEFAULT_API_VERSION
+                                    + " does not allow a document directly in assistant message "
+                                    + index
+                                    + ". Send the document in a user message.");
+                }
+                if (message.isUser() && hasUserCitations(block)) {
+                    throw new IllegalArgumentException(
+                            "Anthropic API "
+                                    + DEFAULT_API_VERSION
+                                    + " does not allow non-empty citations on text in user message "
+                                    + index
+                                    + ". Remove the text citations.");
+                }
+            }
+        }
+    }
+
+    private static boolean hasUserCitations(ContentBlockParam block) {
+        if (block.isText()) {
+            return hasCitations(block.asText());
+        }
+        if (block.isSearchResult()) {
+            return hasCitations(block.asSearchResult());
+        }
+        if (block.isDocument()) {
+            return hasCitations(block.asDocument());
+        }
+        return block
+                .toolResult()
+                .flatMap(ToolResultBlockParam::content)
+                .flatMap(ToolResultBlockParam.Content::blocks)
+                .stream()
+                .flatMap(List::stream)
+                .anyMatch(
+                        nested ->
+                                nested.text().map(AnthropicToolsHelper::hasCitations).orElse(false)
+                                        || nested.searchResult()
+                                                .map(AnthropicToolsHelper::hasCitations)
+                                                .orElse(false)
+                                        || nested.document()
+                                                .map(AnthropicToolsHelper::hasCitations)
+                                                .orElse(false));
+    }
+
+    private static boolean hasCitations(DocumentBlockParam block) {
+        return block.source().content().flatMap(source -> source.content().blockSource()).stream()
+                .flatMap(List::stream)
+                .map(ContentBlockSourceContent::text)
+                .flatMap(Optional::stream)
+                .anyMatch(AnthropicToolsHelper::hasCitations);
+    }
+
+    private static boolean hasCitations(SearchResultBlockParam block) {
+        return block.content().stream().anyMatch(AnthropicToolsHelper::hasCitations);
+    }
+
+    private static boolean hasCitations(TextBlockParam block) {
+        return block.citations().filter(citations -> !citations.isEmpty()).isPresent();
     }
 
     private static void applyAdditionalQueryParams(
