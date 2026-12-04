@@ -16,6 +16,7 @@
 package io.agentscope.extensions.scheduler.quartz;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -137,25 +138,41 @@ class AgentQuartzJobTest {
     }
 
     @Test
-    void testExecuteSchedulerNotFound() throws JobExecutionException {
-        // Unregister scheduler to simulate not found
+    void testExecuteSchedulerNotFound() {
+        // A persisted trigger fires in a JVM where its scheduler is not registered (e.g. restart)
         QuartzAgentSchedulerRegistry.unregister(schedulerId);
+        when(mockJobDetail.getKey()).thenReturn(new JobKey(taskName, "agentscope-quartz"));
 
-        agentQuartzJob.execute(mockContext);
+        JobExecutionException exception =
+                assertThrows(
+                        JobExecutionException.class, () -> agentQuartzJob.execute(mockContext));
 
-        // Verify no interaction with scheduler (since it's null) or task
+        assertUnresolvedTaskFailure(exception);
         verify(mockScheduler, never()).getScheduledAgent(any());
     }
 
     @Test
-    void testExecuteTaskNotFound() throws JobExecutionException {
-        // Scheduler found, but task not found
+    void testExecuteTaskNotFound() {
         when(mockScheduler.getScheduledAgent(taskName)).thenReturn(null);
+        when(mockJobDetail.getKey()).thenReturn(new JobKey(taskName, "agentscope-quartz"));
 
-        agentQuartzJob.execute(mockContext);
+        JobExecutionException exception =
+                assertThrows(
+                        JobExecutionException.class, () -> agentQuartzJob.execute(mockContext));
 
-        // Verify
+        assertUnresolvedTaskFailure(exception);
         verify(mockTask, never()).run();
+    }
+
+    /** An unresolved task must fail the job without refiring it or removing its schedule. */
+    private void assertUnresolvedTaskFailure(JobExecutionException exception) {
+        String message = exception.getMessage();
+        assertTrue(message.contains("schedulerId=" + schedulerId), message);
+        assertTrue(message.contains("taskName=" + taskName), message);
+        assertTrue(message.contains("jobKey=agentscope-quartz." + taskName), message);
+        assertFalse(exception.refireImmediately());
+        assertFalse(exception.unscheduleFiringTrigger());
+        assertFalse(exception.unscheduleAllTriggers());
     }
 
     @Test

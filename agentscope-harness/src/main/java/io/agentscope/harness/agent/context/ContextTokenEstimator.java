@@ -105,8 +105,7 @@ public interface ContextTokenEstimator {
             return 12
                     + text(use.getId())
                     + text(use.getName())
-                    + text(JsonUtils.getJsonCodec().toJson(use.getInput()))
-                    + text(use.getContent());
+                    + text(JsonUtils.resolveToolCallArgsJson(use));
         }
         if (block instanceof ToolResultBlock result) {
             long tokens = 12 + text(result.getId()) + text(result.getName());

@@ -183,6 +183,9 @@ public class ExternalApiReader extends AbstractChunkingReader {
         Exception lastException = null;
 
         for (int attempt = 0; attempt <= maxRetries; attempt++) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new ReaderException("External API call interrupted", lastException);
+            }
             try {
                 // Use custom requestBuilder to build request
                 Request request = requestBuilder.buildRequest(filePath, httpClient);
@@ -206,6 +209,9 @@ public class ExternalApiReader extends AbstractChunkingReader {
                     }
                 }
 
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new ReaderException("External API call interrupted", e);
             } catch (Exception e) {
                 lastException = e;
                 if (attempt < maxRetries) {
