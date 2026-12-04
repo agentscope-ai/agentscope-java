@@ -52,13 +52,14 @@ import org.springframework.boot.builder.SpringApplicationBuilder;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
-/** A support issue, a finance follow-up and four independently scheduled coding workers. */
+/** A customer service ticket, a finance follow-up and four independently scheduled coding workers. */
 @SpringBootApplication
 public class SuperAgentExample {
-    static final SessionKey ISSUE = new SessionKey("orders", "issue-317");
+    static final String TICKET_NO = "CS-0317";
+    private static final SessionKey TICKET = new SessionKey("customer-service", TICKET_NO);
     static final String FINANCE =
             "Keep the CSV column names and order. Month-end reads columns by position.";
-    static final String READY = "Issue #317 ready for maintainer review: ";
+    static final String READY = "Customer service ticket " + TICKET_NO + ": candidate verified. ";
     private static final Duration TIMEOUT = Duration.ofSeconds(60);
 
     public static void main(String[] args) throws Exception {
@@ -93,15 +94,17 @@ public class SuperAgentExample {
     }
 
     static HarnessAgent.Definition definition(Path directory) {
-        var repo = new OrderExport(directory.resolve("issue-317"));
+        var repo = new OrderExport(directory.resolve(TICKET_NO));
         return HarnessAgent.definition(
                         "orders-router",
                         "v1",
                         () ->
                                 harness(directory, "router", "start_job", "get_job")
                                         .sysPrompt(
-                                                "Coordinate issue #317 and return evidence to the"
-                                                        + " maintainer."))
+                                                "Investigate the merchant's order export and report"
+                                                        + " the reviewed candidate on ticket "
+                                                        + TICKET_NO
+                                                        + "."))
                 .subagents(
                         List.of(
                                 worker(
@@ -178,10 +181,10 @@ public class SuperAgentExample {
         var permissions = PermissionContextState.builder().mode(PermissionMode.DONT_ASK);
         for (var tool : allowedTools)
             permissions.addAllowRule(
-                    tool, new PermissionRule(tool, null, PermissionBehavior.ALLOW, "issue-317"));
+                    tool, new PermissionRule(tool, null, PermissionBehavior.ALLOW, TICKET_NO));
         return HarnessAgent.builder()
                 .name(name)
-                .model(new IssueModel(name))
+                .model(new TicketModel(name))
                 .stateStore(new InMemoryAgentStateStore())
                 .workspace(workspace)
                 .disableFilesystemTools()
@@ -192,16 +195,19 @@ public class SuperAgentExample {
     }
 
     private static String dispatch(DurableRuntime runtime) throws Exception {
-        var issue = runtime.createSession(ISSUE, "orders-router");
+        var ticket = runtime.createSession(TICKET, "orders-router");
         var opened =
-                issue.submit(
-                        "issue-317-opened",
-                        "1001 orders were reported but only 1000 exported. Investigate.");
+                ticket.submit(
+                        "support:ticket-created:" + TICKET_NO,
+                        "A merchant exported 1001 orders but the CSV contains only 1000."
+                                + " Investigate.");
         finishRouterTurn(runtime, opened);
-        var finance = issue.submit("issue-317-finance", FINANCE);
+        var finance = ticket.submit("finance:msg-1755", FINANCE);
         finishRouterTurn(runtime, finance);
-        return "Issue #317 dispatched. "
-                + issue.mainThread().listJobs(null, null, 10).items().size()
+        return "Customer service ticket "
+                + TICKET_NO
+                + ": "
+                + ticket.mainThread().listJobs(null, null, 10).items().size()
                 + " jobs recorded. Router answered finance: "
                 + finance.result().output().path("content").path(0).path("text").asText();
     }
@@ -222,11 +228,11 @@ public class SuperAgentExample {
     }
 
     private static String resume(DurableRuntime runtime) throws Exception {
-        var issue = runtime.getSession(ISSUE);
+        var ticket = runtime.getSession(TICKET);
         var result = new CompletableFuture<String>();
         // The CLI subscribes to durable facts. The completion delivery itself wakes the Router.
         try (var observer =
-                issue.subscribeEvents(
+                ticket.subscribeEvents(
                         EventStreamOptions.defaults(),
                         event -> {
                             if (event instanceof SessionStreamEvent.SnapshotReset reset) {
@@ -236,7 +242,7 @@ public class SuperAgentExample {
                                 if (change.type().equals("turn.succeeded")
                                         || change.type().equals("turn.failed"))
                                     observe(
-                                            issue.getThread(change.threadId())
+                                            ticket.getThread(change.threadId())
                                                     .getTurn(change.turnId())
                                                     .status(),
                                             result);
@@ -257,7 +263,8 @@ public class SuperAgentExample {
         if (turn.parent() != null) {
             var report = DurableJson.parse(text);
             System.out.printf(
-                    "Worker %s [%s] returned %s%n",
+                    "[%s] Worker %s [%s] returned %s%n",
+                    turn.thread().session().sessionId(),
                     report.required("worker").asText(),
                     turn.thread().threadId(),
                     report.required("value").asText());

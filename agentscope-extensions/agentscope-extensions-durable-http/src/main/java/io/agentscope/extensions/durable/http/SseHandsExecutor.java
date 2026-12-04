@@ -22,8 +22,6 @@ import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionResult;
 import io.agentscope.durable.DurableTypes.Lease;
-import io.agentscope.durable.DurableTypes.OutputPage;
-import io.agentscope.durable.LiveEvents;
 import io.agentscope.durable.ManagedExecutor;
 import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.worker.QueuedExecutor;
@@ -72,7 +70,7 @@ public final class SseHandsExecutor implements ManagedExecutor, BatchDispatchExe
     }
 
     @Override
-    public synchronized void bind(String route, SessionBackend backend, LiveEvents liveEvents) {
+    public synchronized void bind(String route, SessionBackend backend) {
         if (executor != null)
             throw new IllegalStateException("SSE Hands executor is already bound");
         var storage =
@@ -88,11 +86,17 @@ public final class SseHandsExecutor implements ManagedExecutor, BatchDispatchExe
                         route,
                         storage.records(),
                         backend,
-                        batch -> mailbox.publish(new Message(batch, null)),
-                        control -> mailbox.publish(new Message(null, control)),
+                        publication -> {
+                            var batch = publication.batch();
+                            mailbox.publish(new Message(batch, null));
+                            executor.acknowledge(batch);
+                        },
+                        control -> {
+                            mailbox.publish(new Message(null, control));
+                            executor.acknowledgeCancellation(control);
+                        },
                         retryInterval,
-                        responseTimeout,
-                        liveEvents);
+                        responseTimeout);
     }
 
     /**
@@ -124,7 +128,7 @@ public final class SseHandsExecutor implements ManagedExecutor, BatchDispatchExe
 
     @Override
     public Capabilities capabilities() {
-        return new Capabilities(true, true, true, true);
+        return new Capabilities(true, true, true, false);
     }
 
     @Override
@@ -157,11 +161,6 @@ public final class SseHandsExecutor implements ManagedExecutor, BatchDispatchExe
     @Override
     public ExecutionResult cancel(ExecutionRequest request, String handle) {
         return bound().cancel(request, handle);
-    }
-
-    @Override
-    public OutputPage output(ExecutionRequest request, long offset) {
-        return bound().output(request, offset);
     }
 
     private QueuedExecutor bound() {

@@ -29,7 +29,6 @@
     <name>AgentScope Durable - Integrated Examples</name>
     <modules>
         <module>quickstart</module>
-        <module>super-agent</module>
         <module>tool-in-sandbox</module>
         <module>http-server</module>
     </modules>

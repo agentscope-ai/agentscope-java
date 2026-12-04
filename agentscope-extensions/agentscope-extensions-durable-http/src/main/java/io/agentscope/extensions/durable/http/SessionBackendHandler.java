@@ -252,13 +252,6 @@ public final class SessionBackendHandler implements HttpHandler {
                                     backend.receipt(thread, text(p, "turnId"), text(p, "commitId"))
                                             .orElse(null);
                     case "execution" -> result = backend.execution(thread, text(p, "executionId"));
-                    case "toolOutput" ->
-                            result =
-                                    backend.toolOutput(
-                                            thread,
-                                            text(p, "turnId"),
-                                            text(p, "executionId"),
-                                            p.path("offset").asLong());
                     case "delegate", "delegation", "cancelDelegation" -> {
                         var parent = get(p, "request", ExecutionRequest.class);
                         if (!thread.equals(parent.thread()))

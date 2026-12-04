@@ -157,7 +157,8 @@ class SandboxBindingsTest {
             executor.prepareStart(request);
             dispatcher.requestPreparation(binding);
             dispatcher.tickPreparation();
-            assertEquals(ExecutionState.NOT_FOUND, executor.query(request, null).state());
+            assertEquals(ExecutionState.PENDING, executor.query(request, null).state());
+            assertFalse(Files.exists(fixture.last.root().resolve("effects")));
             executor.startExecution(request);
             assertEquals(ExecutionState.SUCCEEDED, terminal(executor, request).state());
             assertEquals("once", Files.readString(fixture.last.root().resolve("effects")));

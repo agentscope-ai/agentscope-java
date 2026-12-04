@@ -62,6 +62,7 @@
                 <module>../agentscope-extensions/agentscope-extensions-durable-objects</module>
                 <module>../agentscope-extensions/agentscope-extensions-durable-mcp</module>
                 <module>../agentscope-examples/durable</module>
+                <module>../agentscope-examples/super-agent</module>
             </modules>
         </profile>
     </profiles>

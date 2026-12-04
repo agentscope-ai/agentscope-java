@@ -45,7 +45,6 @@ final class DurableOperations {
                     "history",
                     "submit",
                     "getToolExecution",
-                    "toolOutput",
                     "editQueuedInput",
                     "convertQueuedToSteer",
                     "getTurn",
@@ -112,12 +111,6 @@ final class DurableOperations {
                             backend.turns(thread, text(p, "cursor"), p.path("limit").asInt());
                     case "history" ->
                             backend.history(thread, text(p, "cursor"), p.path("limit").asInt());
-                    case "toolOutput" ->
-                            backend.toolOutput(
-                                    thread,
-                                    text(p, "turnId"),
-                                    text(p, "executionId"),
-                                    p.path("offset").asLong());
                     case "getToolExecution" ->
                             backend.toolExecution(
                                     thread,
