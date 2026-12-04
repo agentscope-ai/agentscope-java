@@ -33,6 +33,7 @@ import io.agentscope.extensions.model.ollama.dto.OllamaEmbeddingRequest;
 import io.agentscope.extensions.model.ollama.dto.OllamaEmbeddingResponse;
 import io.agentscope.extensions.model.ollama.dto.OllamaRequest;
 import io.agentscope.extensions.model.ollama.dto.OllamaResponse;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
 import org.junit.jupiter.api.BeforeEach;
@@ -40,6 +41,8 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
+import reactor.core.publisher.Flux;
+import reactor.test.StepVerifier;
 
 /**
  * Unit tests for OllamaHttpClient.
@@ -104,6 +107,39 @@ class OllamaHttpClientTest {
         // Assert
         assertNotNull(actualResponse);
         verify(mockTransport).execute(any(HttpRequest.class));
+    }
+
+    @Test
+    void streamFailsIfResponseEndsBeforeDone() {
+        when(mockTransport.stream(any(HttpRequest.class)))
+                .thenReturn(
+                        Flux.just("{\"message\":{\"content\":\"partial answer\"},\"done\":false}"));
+
+        StepVerifier.create(httpClient.stream(new OllamaRequest()))
+                .expectNextMatches(response -> Boolean.FALSE.equals(response.getDone()))
+                .expectErrorMatches(
+                        error ->
+                                error instanceof OllamaHttpClient.OllamaHttpException
+                                        && error.getMessage().contains("done=true"))
+                .verify(Duration.ofSeconds(5));
+    }
+
+    @Test
+    void streamDeliversTerminalChunkBeforeCompleting() {
+        when(mockTransport.stream(any(HttpRequest.class)))
+                .thenReturn(
+                        Flux.just(
+                                "{\"message\":{\"content\":\"answer\"},\"done\":false}",
+                                "{\"done\":true,\"eval_count\":3}"));
+
+        StepVerifier.create(httpClient.stream(new OllamaRequest()))
+                .expectNextMatches(response -> Boolean.FALSE.equals(response.getDone()))
+                .expectNextMatches(
+                        response ->
+                                Boolean.TRUE.equals(response.getDone())
+                                        && Integer.valueOf(3).equals(response.getEvalCount()))
+                .expectComplete()
+                .verify(Duration.ofSeconds(5));
     }
 
     @Test
