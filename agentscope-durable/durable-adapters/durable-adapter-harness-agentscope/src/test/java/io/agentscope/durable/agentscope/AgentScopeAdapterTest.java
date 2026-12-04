@@ -4337,4 +4337,52 @@ class AgentScopeAdapterTest {
             assertEquals(TurnStatus.SUCCEEDED, turn.status().status());
         }
     }
+
+    @Test
+    void committedAssistantPreviewIsDroppedFromLiveReplayWindow() throws Exception {
+        // A committed assistant message already carries its text. If the commit leaves the
+        // preview in the live window, a later subscriber replays an orphaned TEXT_MESSAGE_START
+        // whose END was committed under another id and is skipped by the new cursor.
+        Model model =
+                new Model() {
+                    public String getModelName() {
+                        return "replay-window-fixture";
+                    }
+
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .content(
+                                                List.of(
+                                                        TextBlock.builder()
+                                                                .text("committed ")
+                                                                .build()))
+                                        .build(),
+                                ChatResponse.builder()
+                                        .content(
+                                                List.of(TextBlock.builder().text("answer").build()))
+                                        .build());
+                    }
+                };
+        var liveEvents = LiveEvents.local();
+        try (var backend = LocalBackend.open(directory.resolve("replay-window"));
+                var runtime =
+                        runtime(
+                                backend,
+                                adapter(model, PermissionMode.BYPASS, Map.of()),
+                                null,
+                                liveEvents)) {
+            var turn = runtime.createSession(key, "agent").submit("replay-window", "hello");
+            runtime.tick(new ThreadKey(key, "main"));
+            assertEquals(TurnStatus.SUCCEEDED, turn.status().status());
+
+            var replayed = new ArrayList<LiveEvent>();
+            try (var ignored = liveEvents.subscribe(key, "main", replayed::add)) {
+                assertTrue(
+                        replayed.stream().noneMatch(event -> "message.delta".equals(event.type())),
+                        () -> "committed assistant preview must not be replayed: " + replayed);
+            }
+        }
+    }
 }

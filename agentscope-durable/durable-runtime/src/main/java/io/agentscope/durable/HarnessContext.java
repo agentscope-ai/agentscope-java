@@ -190,6 +190,12 @@ public final class HarnessContext {
         return frame;
     }
 
+    /** Forget committed Steps' text/thinking previews; tool output previews stay. */
+    public void clearLiveMessages() {
+        check();
+        liveEvents.clearMessages(lease.thread().session(), lease.thread().threadId());
+    }
+
     /** The committed starting state of this attempt, captured after ownership was proven. */
     public Frame initialFrame() {
         invocationLock.lock();

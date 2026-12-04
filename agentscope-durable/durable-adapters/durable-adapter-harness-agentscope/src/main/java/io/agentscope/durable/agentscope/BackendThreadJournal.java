@@ -426,6 +426,11 @@ final class BackendThreadJournal implements ThreadJournal {
         synchronized (presentation) {
             nextMessages = new AgentScopeMessageEvents(previews);
         }
+        // A committed assistant message supersedes the Step's streamed preview. Replaying that
+        // preview after a reconnect would deliver the same content a second time under the
+        // stream id, while the committed message (and the history row built from it) uses
+        // another id, so the client shows a duplicate bubble.
+        boolean committedAssistant = false;
         var nextToolEvents = new AgentScopeToolEvents(toolEvents);
         RunChange runChange = null;
         var stepChanges = new ArrayList<StepChange>();
@@ -573,7 +578,14 @@ final class BackendThreadJournal implements ThreadJournal {
                 }
             }
             var message = nextMessages.accept(event);
-            if (message.durable() != null) publicEvents.add(message.durable());
+            if (message.durable() != null) {
+                publicEvents.add(message.durable());
+                // Only a Step-scoped committed assistant message supersedes a live preview.
+                // An empty assistant yields Output.none(); a run/output is run-scoped and can
+                // share its batch with other Steps' still-uncommitted previews. Clearing the
+                // thread-wide live buffer for either would drop those previews on reconnect.
+                if ("message/assistant".equals(event.type())) committedAssistant = true;
+            }
             liveEvents.addAll(message.live());
             // Resolve the Step message id against the machine that just accepted this event:
             // a stopped partial must reconcile with the Step's live preview, and its request
@@ -673,6 +685,7 @@ final class BackendThreadJournal implements ThreadJournal {
         if (hasCheckpoint) signalsToApply.clear();
         queuedResultMetadata.clear();
         context.publish(liveEvents);
+        if (committedAssistant) context.clearLiveMessages();
         return result;
     }
 
