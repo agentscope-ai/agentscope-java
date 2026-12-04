@@ -140,7 +140,7 @@ To customize lock parameters, set the guard explicitly on the `SandboxFilesystem
         .leaseTtl(Duration.ofMinutes(30)).build()))
 ```
 
-Built-in implementations: `RedisSandboxExecutionGuard` (Redis `SET NX PX`), `JdbcSandboxExecutionGuard` (MySQL `GET_LOCK()`). You can also implement `SandboxExecutionGuard` to plug in Zookeeper, etcd, or other lock stores.
+Built-in implementations: `RedisSandboxExecutionGuard` (Redis `SET NX PX`), `JdbcSandboxExecutionGuard` (MySQL `GET_LOCK()`, falling back to a TTL'd table lock on databases that lack the function, e.g. OceanBase MySQL mode). You can also implement `SandboxExecutionGuard` to plug in Zookeeper, etcd, or other lock stores.
 
 ## Self-managed sandbox instances (advanced)
 
