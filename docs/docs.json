@@ -599,6 +599,7 @@
                     "pages": [
                       "dev/en/integration/overview",
                       "dev/en/integration/judge/openai-decisions",
+                      "dev/en/integration/judge/bailian-decision",
                       {
                         "group": "Model Providers",
                         "pages": [
@@ -1452,6 +1453,7 @@
                     "pages": [
                       "dev/zh/integration/overview",
                       "dev/zh/integration/judge/openai-decisions",
+                      "dev/zh/integration/judge/bailian-decision",
                       {
                         "group": "模型提供商",
                         "pages": [
