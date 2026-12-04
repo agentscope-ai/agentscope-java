@@ -1,4 +1,4 @@
-# Brain + Hands: echo tool
+# Brain and Hands echo with RocketMQ message queues
 
 [简体中文](README.md) · [Back to overview](../../README.en.md)
 

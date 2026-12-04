@@ -54,6 +54,7 @@ fi
 
 durable_jar="$durable_root/agentscope-examples/durable/brain-hands/tool-in-sandbox/target/agentscope-durable-example-brain-hands-tool-in-sandbox-$durable_process.jar"
 exec java -jar "$durable_jar" \
+  --durable.brain-hands-tool-in-sandbox.transport="${DURABLE_TOOL_IN_SANDBOX_TRANSPORT:-rocketmq}" \
   --durable.brain-hands-tool-in-sandbox.endpoint="$durable_endpoint" \
   --durable.brain-hands-tool-in-sandbox.data-directory="$durable_data" \
   --durable.brain-hands-tool-in-sandbox.timeout=60s

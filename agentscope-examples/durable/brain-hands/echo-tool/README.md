@@ -1,4 +1,4 @@
-# Brain + Hands：echo 工具
+# Brain 与 Hands 通过 RocketMQ 消息队列执行 Echo 工具
 
 [English](README.en.md) · [返回总览](../../README.md)
 
