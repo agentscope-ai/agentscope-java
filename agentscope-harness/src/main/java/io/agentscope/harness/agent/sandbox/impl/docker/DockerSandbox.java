@@ -16,6 +16,7 @@
 package io.agentscope.harness.agent.sandbox.impl.docker;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
 import io.agentscope.harness.agent.sandbox.AbstractBaseSandbox;
 import io.agentscope.harness.agent.sandbox.ExecResult;
 import io.agentscope.harness.agent.sandbox.SandboxErrorCode;
@@ -26,6 +27,7 @@ import io.agentscope.harness.agent.sandbox.layout.BindMountEntry;
 import io.agentscope.harness.agent.sandbox.layout.WorkspaceEntry;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -36,10 +38,15 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
+import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -64,11 +71,12 @@ import org.slf4j.LoggerFactory;
  *   <li>Exec: {@code docker exec -w <root> <containerId> sh -c <command>}</li>
  *   <li>PersistWorkspace: {@code docker exec <containerId> tar -cf - -C <root> .}</li>
  *   <li>HydrateWorkspace: {@code docker exec -i <containerId> tar -xpf - -C <root>}</li>
- *   <li>UploadFile / DownloadFile ({@link SandboxFileTransfer}): a host temp file round-tripped
- *       through {@code docker cp}, so file bytes never pass through exec argv or the stdout
- *       capture cap. Scoped to the workspace subtree by lexical validation; uploads land with
- *       mode 0644, matching the archive-hydrate fallback. Symlinks inside the sandbox are not
- *       resolved — the isolation boundary is the container, not the subtree.</li>
+ *   <li>Byte-array file transfer ({@link SandboxFileTransfer}): a host temporary file is
+ *       round-tripped through {@code docker cp}.</li>
+ *   <li>Stream file transfer: a single-file tar archive is piped through {@code docker cp}
+ *       without buffering the full file. Both transfer forms use lexical workspace path
+ *       validation and upload with mode 0644. Symlinks inside the sandbox are not resolved.
+ *       The container is the isolation boundary.</li>
  * </ul>
  */
 public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTransfer {
@@ -401,6 +409,38 @@ public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTra
     }
 
     @Override
+    public void uploadFile(String path, InputStream content, long contentLength) throws Exception {
+        FilesystemUtils.validateUpload(content, contentLength);
+        String containerPath = requireTransferPath(path);
+        int slash = containerPath.lastIndexOf('/');
+        String parent = slash > 0 ? containerPath.substring(0, slash) : "/";
+        String filename = containerPath.substring(slash + 1);
+        runDockerCliBlocking(
+                30, "docker", "exec", dockerState.getContainerId(), "mkdir", "-p", parent);
+        runFileTransfer(
+                process -> {
+                    try (TarArchiveOutputStream tar =
+                            new TarArchiveOutputStream(
+                                    process.getOutputStream(), StandardCharsets.UTF_8.name())) {
+                        tar.setLongFileMode(TarArchiveOutputStream.LONGFILE_POSIX);
+                        tar.setBigNumberMode(TarArchiveOutputStream.BIGNUMBER_POSIX);
+                        TarArchiveEntry entry = new TarArchiveEntry(filename);
+                        entry.setSize(contentLength);
+                        entry.setMode(0644);
+                        tar.putArchiveEntry(entry);
+                        FilesystemUtils.copyExactly(content, tar, contentLength);
+                        tar.closeArchiveEntry();
+                        tar.finish();
+                    }
+                },
+                true,
+                "docker",
+                "cp",
+                "-",
+                dockerState.getContainerId() + ":" + parent);
+    }
+
+    @Override
     public byte[] downloadFile(String path) throws Exception {
         String containerPath = requireTransferPath(path);
         Path temp = Files.createTempFile("agentscope-docker-download-", ".bin");
@@ -415,6 +455,155 @@ public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTra
         } finally {
             Files.deleteIfExists(temp);
         }
+    }
+
+    @Override
+    public void downloadFile(String path, OutputStream sink) throws Exception {
+        if (sink == null) {
+            throw new IllegalArgumentException("File output stream must not be null");
+        }
+        String containerPath = requireTransferPath(path);
+        runFileTransfer(
+                process -> {
+                    InputStream stdout = process.getInputStream();
+                    try (TarArchiveInputStream tar =
+                            new TarArchiveInputStream(stdout, StandardCharsets.UTF_8.name())) {
+                        TarArchiveEntry entry = tar.getNextEntry();
+                        if (entry == null || !entry.isFile()) {
+                            throw new IOException("Docker file transfer did not contain a file");
+                        }
+                        tar.transferTo(sink);
+                        if (tar.getNextEntry() != null) {
+                            throw new IOException("Docker file transfer contained multiple files");
+                        }
+                        // Consume Docker's archive padding before waiting for its process to exit.
+                        stdout.transferTo(OutputStream.nullOutputStream());
+                    }
+                },
+                false,
+                "docker",
+                "cp",
+                dockerState.getContainerId() + ":" + containerPath,
+                "-");
+    }
+
+    @FunctionalInterface
+    private interface FileTransfer {
+        void run(Process process) throws Exception;
+    }
+
+    private void runFileTransfer(FileTransfer transfer, boolean drainStdout, String... command)
+            throws Exception {
+        Process process = startFileTransferProcess(command);
+        ExecutorService ioExecutor =
+                Executors.newFixedThreadPool(
+                        drainStdout ? 3 : 2,
+                        task -> {
+                            Thread thread = new Thread(task, "sandbox-docker-file-transfer");
+                            thread.setDaemon(true);
+                            return thread;
+                        });
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(fileTransferTimeoutSeconds());
+        Future<String> stderrFuture =
+                ioExecutor.submit(() -> readStream(process.getErrorStream(), 64 * 1024));
+        Future<?> stdoutFuture =
+                drainStdout
+                        ? ioExecutor.submit(() -> readStream(process.getInputStream(), 64 * 1024))
+                        : null;
+        Future<?> transferFuture =
+                ioExecutor.submit(
+                        () -> {
+                            transfer.run(process);
+                            return null;
+                        });
+        try {
+            // Notice a failed pipe while Docker is still waiting for its other endpoint.
+            while (!transferFuture.isDone() && process.isAlive()) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) {
+                    throw new TimeoutException();
+                }
+                process.waitFor(
+                        Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(100)),
+                        TimeUnit.NANOSECONDS);
+            }
+            if (transferFuture.isDone()) {
+                awaitFileTransferTask(transferFuture, deadline);
+            }
+            if (!process.waitFor(
+                    Math.max(0L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)) {
+                throw new TimeoutException();
+            }
+            if (process.exitValue() != 0) {
+                throw new SandboxException.SandboxRuntimeException(
+                        SandboxErrorCode.WORKSPACE_START_ERROR,
+                        "Docker file transfer failed (exit="
+                                + process.exitValue()
+                                + "): "
+                                + awaitFileTransferTask(stderrFuture, deadline));
+            }
+            awaitFileTransferTask(transferFuture, deadline);
+            awaitFileTransferTask(stderrFuture, deadline);
+            if (stdoutFuture != null) {
+                awaitFileTransferTask(stdoutFuture, deadline);
+            }
+        } catch (TimeoutException e) {
+            throw new SandboxException.SandboxRuntimeException(
+                    SandboxErrorCode.WORKSPACE_START_ERROR, "Docker file transfer timed out", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw e;
+        } finally {
+            transferFuture.cancel(true);
+            stderrFuture.cancel(true);
+            if (stdoutFuture != null) {
+                stdoutFuture.cancel(true);
+            }
+            if (process.isAlive()) {
+                process.destroyForcibly();
+            }
+            closeTransferPipe(process.getOutputStream());
+            closeTransferPipe(process.getInputStream());
+            closeTransferPipe(process.getErrorStream());
+            ioExecutor.shutdownNow();
+            try {
+                process.waitFor(1, TimeUnit.SECONDS);
+                ioExecutor.awaitTermination(1, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private static <T> T awaitFileTransferTask(Future<T> future, long deadline) throws Exception {
+        try {
+            return future.get(Math.max(0L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof Exception exception) {
+                throw exception;
+            }
+            if (e.getCause() instanceof Error error) {
+                throw error;
+            }
+            throw new IllegalStateException(e.getCause());
+        }
+    }
+
+    private static void closeTransferPipe(Closeable pipe) {
+        try {
+            pipe.close();
+        } catch (IOException e) {
+            log.debug("[sandbox-docker] Failed to close file-transfer pipe", e);
+        }
+    }
+
+    // Package-private process and deadline seams keep streaming tests independent of Docker.
+    Process startFileTransferProcess(String... command) throws IOException {
+        return new ProcessBuilder(command).start();
+    }
+
+    int fileTransferTimeoutSeconds() {
+        return TAR_TIMEOUT_SECONDS;
     }
 
     private String requireTransferPath(String path) {

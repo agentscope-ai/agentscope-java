@@ -20,6 +20,7 @@ import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.model.ExecuteResponse;
 import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
 import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
+import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
 import io.agentscope.harness.agent.sandbox.ExecResult;
 import io.agentscope.harness.agent.sandbox.Sandbox;
 import io.agentscope.harness.agent.sandbox.SandboxAcquireResult;
@@ -32,11 +33,13 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream;
@@ -178,6 +181,71 @@ public class SandboxBackedFilesystem extends BaseSandboxFilesystem implements Sa
     }
 
     @Override
+    public FileUploadResponse uploadFile(
+            RuntimeContext runtimeContext, String path, InputStream content, long contentLength) {
+        AbstractFilesystem.validatePath(path);
+        FilesystemUtils.validateUpload(content, contentLength);
+        Sandbox active = requireSandbox(runtimeContext);
+        if (active instanceof SandboxFileTransfer transfer) {
+            String transferPath = null;
+            try {
+                transferPath = resolveTransferPath(active, path);
+            } catch (IllegalArgumentException e) {
+                return FileUploadResponse.fail(path, FilesystemUtils.transferErrorMessage(e));
+            } catch (IOException e) {
+                log.debug(
+                        "[sandbox-fs] Workspace root unavailable, keeping archive fallback: {}",
+                        path);
+            }
+            if (transferPath != null && transfer.supportsFileTransfer(transferPath)) {
+                try {
+                    transfer.uploadFile(transferPath, content, contentLength);
+                    return FileUploadResponse.success(path);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return FileUploadResponse.fail(path, "Sandbox upload interrupted");
+                } catch (Exception e) {
+                    log.warn("[sandbox-fs] native upload failed for path: {}", path, e);
+                    return FileUploadResponse.fail(path, FilesystemUtils.transferErrorMessage(e));
+                }
+            }
+        }
+        return super.uploadFile(runtimeContext, path, content, contentLength);
+    }
+
+    @Override
+    public FileDownloadResponse downloadFile(
+            RuntimeContext runtimeContext, String path, OutputStream sink) {
+        AbstractFilesystem.validatePath(path);
+        Objects.requireNonNull(sink, "sink");
+        Sandbox active = requireSandbox(runtimeContext);
+        if (active instanceof SandboxFileTransfer transfer) {
+            String transferPath = null;
+            try {
+                transferPath = resolveTransferPath(active, path);
+            } catch (IllegalArgumentException e) {
+                return FileDownloadResponse.fail(path, FilesystemUtils.transferErrorMessage(e));
+            } catch (IOException e) {
+                log.debug(
+                        "[sandbox-fs] Workspace root unavailable, keeping exec fallback: {}", path);
+            }
+            if (transferPath != null && transfer.supportsFileTransfer(transferPath)) {
+                try {
+                    transfer.downloadFile(transferPath, sink);
+                    return FileDownloadResponse.success(path);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return FileDownloadResponse.fail(path, "Sandbox download interrupted");
+                } catch (Exception e) {
+                    log.warn("[sandbox-fs] native download failed for path: {}", path, e);
+                    return FileDownloadResponse.fail(path, FilesystemUtils.transferErrorMessage(e));
+                }
+            }
+        }
+        return super.downloadFile(runtimeContext, path, sink);
+    }
+
+    @Override
     public List<FileDownloadResponse> downloadFiles(
             RuntimeContext runtimeContext, List<String> paths) {
         Sandbox active = requireSandbox(runtimeContext);
@@ -311,9 +379,9 @@ public class SandboxBackedFilesystem extends BaseSandboxFilesystem implements Sa
     }
 
     /**
-     * Normalizes an upload path and resolves it to its sandbox-absolute form so
+     * Normalizes a transfer path and resolves it to its sandbox-absolute form so
      * workspace-relative paths can ride the native single-file transfer
-     * ({@link SandboxFileTransfer#uploadFile}) instead of the archive-hydrate fallback. Throws
+     * ({@link SandboxFileTransfer}) instead of the buffered fallback. Throws
      * {@link IllegalArgumentException} for invalid paths — the caller fails just that file,
      * matching the archive fallback's validation contract.
      */
@@ -323,7 +391,8 @@ public class SandboxBackedFilesystem extends BaseSandboxFilesystem implements Sa
         if (normalized.startsWith("/")) {
             return normalized;
         }
-        return resolveWorkspaceRoot(active) + "/" + normalized;
+        String root = resolveWorkspaceRoot(active);
+        return ("/".equals(root) ? root : root + "/") + normalized;
     }
 
     /** Normalizes separators and strips leading {@code ./} segments. */
