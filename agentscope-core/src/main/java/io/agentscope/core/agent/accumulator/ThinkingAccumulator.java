@@ -69,7 +69,13 @@ public class ThinkingAccumulator implements ContentAccumulator<ThinkingBlock> {
         }
         ThinkingBlock.Builder builder = ThinkingBlock.builder().thinking(accumulated.toString());
         if (!metadata.isEmpty()) {
-            builder.metadata(new HashMap<>(metadata));
+            Map<String, Object> snapshot = new HashMap<>(metadata);
+            snapshot.replaceAll(
+                    (key, value) ->
+                            value instanceof AccumulatedList list
+                                    ? new ArrayList<>(list.values())
+                                    : value);
+            builder.metadata(snapshot);
         }
         return builder.build();
     }
@@ -87,27 +93,28 @@ public class ThinkingAccumulator implements ContentAccumulator<ThinkingBlock> {
      * Merges incoming metadata into the accumulator's metadata map.
      *
      * <p>List values are accumulated in stream order (entries appended, not replaced). Scalar
-     * values use last-write-wins. List values are always copied to prevent caller mutation.
+     * values use last-write-wins. Lists are owned by the accumulator and copied into snapshots.
      */
     private void mergeMetadata(Map<String, Object> incoming) {
         for (Map.Entry<String, Object> entry : incoming.entrySet()) {
             String key = entry.getKey();
             Object newValue = entry.getValue();
             Object existing = metadata.get(key);
-            if (existing instanceof List<?> existingList && newValue instanceof List<?> newList) {
-                // Both are lists: concatenate in stream order
-                List<Object> combined = new ArrayList<>(existingList);
-                combined.addAll(newList);
-                metadata.put(key, combined);
-            } else if (newValue instanceof List<?> newList) {
-                // First list for this key: copy to prevent caller mutation
-                metadata.put(key, new ArrayList<>(newList));
+            if (newValue instanceof List<?> newList) {
+                if (existing instanceof AccumulatedList list) {
+                    list.values().addAll(newList);
+                } else {
+                    metadata.put(key, new AccumulatedList(new ArrayList<>(newList)));
+                }
             } else {
                 // Scalar value: last-write-wins
                 metadata.put(key, newValue);
             }
         }
     }
+
+    // These lists belong to the accumulator. Only copies leave it.
+    private record AccumulatedList(List<Object> values) {}
 
     /**
      * Get the accumulated thinking content.
