@@ -8,8 +8,12 @@ Durable adds persistent task admission and recovery around an existing Agent.
 Your Agent keeps its native reasoning loop, permissions, ThreadJournal and workspace.
 A host can restart and continue the original Turn from a compatible native checkpoint.
 
+For what resumes each stage in production and when you need to retry, see [How a Turn recovers from failures during tool use](/dev/en/docs/harness/durable-recovery).
+
 This is a development API in the source tree. Artifacts have not been published;
 build the matching checkout before using the coordinates below.
+
+For the local quickstart and production service topologies, see [Durable deployment architecture](/dev/en/docs/harness/durable-deployment).
 
 ## Choose the right task boundary
 
@@ -567,7 +571,41 @@ drops previews when its buffers fill or a payload exceeds 64 KiB. Close the Runt
 transport before closing the application-owned connections.
 
 
-## Hands Workers and RocketMQ execution
+### Push committed events over PostgreSQL
+
+For deployments without an event broker, enable a PostgreSQL push feed on the backends
+used by the API and Brain. Use the same 32-byte deployment key on every writer and reader
+for these Sessions. The key authenticates and encrypts notification payloads. Use a
+separate key per database deployment, including deployments sharing one database.
+
+```java
+var backend = PostgresBackend.builder()
+        .dataSource(records)
+        .sessionEventPush(listenerDataSource, deploymentKey)
+        .build();
+```
+
+Give each API instance a direct or session-pooled PostgreSQL listener connection. Keep
+the existing `SessionEventHandler` or Claude event handler. The handler subscribes before
+reading the initial cursor and fans out committed events by Session in memory. The
+committed Session index fixes the order of writes from different Threads. A Thread
+filter keeps its original Thread cursor. Writes persist the events and their commit
+watermark together, and PostgreSQL sends the notifications after commit.
+
+While the feed is healthy, SSE connections receive committed payloads without querying
+event history. Initial history, a reconnect, or a gap uses the persisted cursor for
+repair. Every commit sends a separate watermark. If the last event frame is missing,
+that watermark triggers repair without waiting for the next event. Reconnecting the
+PostgreSQL listener repairs the tail for active Sessions. Frames through 256 KiB are
+split into bounded encrypted notifications. Larger frames use the same watermark-driven
+repair. The dedicated listener also checks database connection liveness.
+
+This mode applies to Sessions created with push enabled. Existing Sessions keep their
+original polling stream. Configure all writer replicas before creating push Sessions.
+Live deltas continue through the configured `LiveEvents` transport. They are previews
+and do not advance the committed cursor.
+
+## Hands Workers and distributed execution
 
 Hands requests retain the original tool-generating Run/Step in `call.origin` across redelivery,
 host replacement and result delivery. `ToolExecution.appliedAt` and the public tool view's
@@ -601,11 +639,47 @@ Use `executionStore(customStore)` only for a custom Hands ledger. Brain continue
 | Embedded Worker | Register `worker.localExecutor()`; SQLite can hold WorkerRuntime's ledger |
 | HTTP sidecar / service | HttpExecutor → ExecutorHandler → `worker.localExecutor()` → WorkerRuntime |
 | MQ Worker service | RocketMqRemoteExecutor → command queue → RocketMqWorker → execution updates |
+| Worker-initiated HTTP | SseHandsExecutor → persistent commands → SseHandsWorker → HTTP results |
+
+### Worker-initiated SSE
+
+The HTTP extension provides `SseHandsExecutor` and `SseHandsWorker`. A Worker opens one
+outbound command stream and can execute tools for several Sessions concurrently. The Brain
+and the Hands pool each keep their own durable ledger. Replicas on either side share that
+side's PostgreSQL records. Start the Brain without `RocketMqTurnScheduler` to use database
+Turn discovery.
+
+Register `new SseHandsExecutor()` as the Brain's `hands` Executor, then mount
+`remote.handler(authorizer)` on a private prefix such as `/internal/hands/` on the Brain
+or a server that shares its SessionBackend. Start the Brain Runtime to dispatch persisted
+work. Use a server executor with capacity for streaming connections and ordinary POST
+requests. Configure TLS, turn off proxy response buffering, and authorize the Worker pool
+on every request. The authorizer receives a null Session to check the pool identity first.
+For receipts and results, the handler also calls it with the target Session.
+
+On the Hands host, build `SseHandsWorker.builder(baseUri, "hands", handsRecords, resolver)`
+and call `start()`. Include the trailing slash in `baseUri`. Use `transport(client, headers)`
+to send credentials and `authorize` to verify each command before admission. Set
+`parallelism(start, recovery)` to bound tool starts and recovery independently. The Worker
+runs the resolver for each execution. Resolve sandbox tools by their Session binding so
+each Session retains its own sandbox and workspace.
+
+Under the prefix, the Worker opens `GET commands/stream` and sends `POST receipts` after
+durable admission. Execution events use `POST events`. If a connection drops, commands
+without receipts become eligible when their delivery leases expire. The original
+execution IDs let Hands deduplicate redelivery. Hands retries events from its ledger until
+Brain confirms them. This private stream is separate from the public Session event stream.
+The HTTP transport supports inline commands and events up to 16 MiB each. Brain splits
+a batch across deliveries when the encoded commands would exceed that limit. A single
+command must fit in one delivery. If an event POST fails, Hands keeps the event in its
+ledger and schedules a retry while other Sessions continue publishing.
+
+### RocketMQ execution
 
 Brain sends one RocketMQ dispatch message for all approved tools from the same
 model action going to the same Hands route. Hands records each tool under its
 original `executionId` before acknowledging the message. Redelivery fills any
-missing records and reuses admitted work. Cancellation, queries, output and
+missing records and reuses admitted work. Cancellation, output and
 results use individual execution IDs. Brain delivers the completed results to the
 model in its original call order.
 
@@ -654,13 +728,41 @@ The Brain transport ledger and ObjectStore automatically reuse the SessionBacken
 Runtime binds, starts, and closes the remote Executor. Users do not repeat the store, backend, or
 route name. The Worker host supplies its execution ledger, tool Executor, and authorization policy.
 Committed commands, Worker admissions, and outbox events trigger delivery by execution.
-Indexed repair defaults to two seconds. Brain retries unconfirmed commands after
-`retryInterval` (five seconds by default). It requests replay immediately for a known
-sequence gap or after `responseTimeout` without new progress (30 seconds by default).
+RocketMQ Hands keeps a bounded FIFO on each worker. The first unpublished event and its publication
+lease commit together. The worker sends the page after commit. An acknowledgement advances the
+cursor and reserves any remaining events for the same worker. A healthy worker renews leases on
+pages with a long queue or send time. Shared indexed recovery picks up abandoned or failed sends.
+The receiver deduplicates redeliveries by execution and sequence.
+
+`publicationSlots` controls concurrent sends through cursor confirmation (default 32).
+`publicationQueueCapacity` adds waiting capacity (default 256 pages). Once this capacity and
+all slots are reserved, producers wait before opening an event-writing transaction.
+Indexed repair defaults to two seconds. After a tool command send fails, Brain schedules a
+retry using `retryInterval` (two seconds by default). Once send confirmation is recorded,
+MQ handles delivery.
 On `RocketMqWorker`, configure ledger discovery with `discoveryInterval`, event outbox
 repair with `publicationRepairInterval`, and provider retry delay with `providerPollInterval`.
 Runtime and Worker close MQ clients created from ClientConfiguration. Stores, SessionBackend, and
 tool providers remain host-owned.
+
+On the Brain, `RocketMqRemoteExecutor.Builder.publicationLimit` bounds outstanding sends
+through receipt persistence (default 2,048 each for EXECUTE and CANCEL). A caller obtains
+capacity before staging its command. Receipt writes run independently of discovery. Hands
+keeps up to 256 admitted tool IDs waiting locally for each of its start and recovery pools.
+When a slot returns, the next queued tool can claim its execution immediately.
+
+Turn dispatches keep their publication reservation while queued locally. A full publisher
+queue backpressures the caller. A runner at capacity holds the original MQ delivery until
+it can claim the Thread. RocketMQ renews visibility during the wait, and acknowledgement
+follows the durable claim. Owner control signals and child result notifications have
+separate send capacity from Turn dispatches and optional change notifications.
+
+On the Brain, `RocketMqRemoteExecutor.Builder.receiveBatchSize` limits the number of cached
+Hands result envelopes (default 128). Use `receiveCacheBytes` for the independent byte budget
+(default 32 MiB) and `consumptionThreads` for concurrent result callbacks (default 32).
+The consumer can run at most one callback per cached envelope.
+Each Hands worker defaults to 32 command callbacks, a command cache of 256 messages or
+16 MiB (whichever limit is reached first), and 32 concurrent result publications.
 
 Provision a NORMAL Topic for Turn dispatch and LITE parents for signals and tool traffic.
 Use a LiteTopic-capable Broker and Cluster Proxy. The default MQ namespace is `durable`.
@@ -686,9 +788,20 @@ attributes="+lite.bind.topic=$PARENT,+lite.sub.model=Shared"
 if [ "$SUBSCRIPTION_MODE" = WILDCARD ]; then
   attributes="$attributes,+lite.sub.wildcard=true"
 fi
+if [ "$SUBSCRIPTION_MODE" = WILDCARD ] && [ -n "${LITE_CLIENT_EVENT_LIMIT:-}" ]; then
+  attributes="$attributes,+lite.sub.client.max.event.cnt=$LITE_CLIENT_EVENT_LIMIT"
+fi
 mqadmin updateSubGroup -n "$NAMESRV" -c "$CLUSTER" -g "$GROUP" -o true -m true \
   --attributes "$attributes"
 ```
+
+On Apache RocketMQ 5.5.1, a wildcard group's Broker keeps a bounded set of ready
+LiteTopics for each consumer. When these sets fill, the Broker schedules another
+dispatch pass. For a Hands command group with many simultaneously ready Sessions,
+set `LITE_CLIENT_EVENT_LIMIT` when provisioning the group (for example, `4096`).
+Size it against the observed burst per consumer and Broker. The Broker log entry
+`client event set is full` and the delay from send confirmation to first POP help
+verify the setting.
 
 Configure ACLs, authentication, TLS, and retention for those resources. Replicas of a
 tool pool share its execution ledger. Brain replicas share its delivery and Session
@@ -698,24 +811,27 @@ Keep `enableProxyAutoRenew` enabled on the Cluster Proxy. The Lite push consumer
 the Proxy's invisibility settings when receiving messages.
 
 With [RocketMQ LiteTopic](https://rocketmq.apache.org/docs/domainModel/03litetopic/),
-Hands acknowledges after durable admission. Brain acknowledges after inbox persistence and SessionBackend
-acceptance. Broker ACK is not tool completion. Cancellation before execution leaves
-a tombstone. Queries replay original state without creating tool effects.
-Republishing saved results never reruns tools. Scans repair failed publication and
-inbox-to-session commits.
+Hands acknowledges commands after durable admission. Brain retries unconfirmed sends from its
+outbox. After the broker confirms a send, RocketMQ handles delivery and redelivery. Handle exhausted
+retries through the consumer group's dead-letter queue. Cancellation before execution leaves a
+tombstone. Cancellation commands and Hands result events likewise stay in their
+outboxes until the broker confirms publication. Brain acknowledges results after
+inbox persistence and SessionBackend acceptance.
 
 ExecutionMessages and the Runtime-packaged schema define versions, request digests,
 command/event IDs and source sequences. The inbox accepts a continuous prefix;
-duplicates are idempotent and missing events are replayed before newer events apply.
-Output pages carry byte offsets and explicit gaps, and are sealed before terminal
-publication. Read accepted Hands bytes with `turn.toolOutput(executionId, offset)`,
-beginning at zero and following each page's next offset. Provider capabilities determine
-which bytes are available. The committed event stream records sealed ranges and gaps.
-Select `EventDeltaType.TOOL_OUTPUT` for best-effort previews of local tool text and
-Hands output. Each preview carries a Base64 byte range and has no event cursor. In
-the AG-UI adapter, run-scoped output previews use the `agentscope.tool_output_delta` custom event.
-Native SSE enables selected previews with a comma-separated `deltas` query parameter,
-such as `deltas=MESSAGE,TOOL_OUTPUT`.
+duplicate events are idempotent and out-of-order events wait for missing events from the broker.
+Hands sends terminal outcomes and unresolved decisions to the owning Thread. To stream tool
+output and progress, configure the Hands builder (`RocketMqWorker`, `SseHandsWorker` or
+`WorkerRuntime`) with `.liveEvents(publisher)` and connect the API Runtime to the same preview
+transport. Separate hosts can share `RedisLiveEvents` on the same channel. Subscribe with
+`deltas=TOOL_OUTPUT,TOOL_PROGRESS` on the native SSE endpoint. Output previews carry Base64 byte
+ranges. Both preview types have no SSE resume ID. A slow or disconnected client may miss previews.
+Reconnecting with the last committed cursor recovers decisions and terminal results.
+A provider can publish during its start call through `Executor.Preview`, or provide display
+progress in a nonterminal result. For a complete log, store an artifact and return its reference
+in the terminal result. Hands keeps the provider handle for recovery and keeps preview bytes out of
+the execution ledger. A lost preview never delays application of the result.
 Arbitrary external effects are not exactly-once; unqueryable outcomes remain UNKNOWN.
 
 Wire envelopes are limited to 1 MiB. Configure the same accessible ObjectStore via
@@ -746,7 +862,7 @@ next native reasoning boundary. Queued Model Worker progress uses a tagged model
 the call identity, generation, sequence and terminal flag. Consumers repair missing hints
 from the durable output ledger.
 
-`pollInterval` controls database discovery when the RocketMQ scheduler is absent. Session hints
+When Brain discovers runnable work in the database, `pollInterval` controls the polling interval. Session hints
 scope that discovery to the changed Session. `releaseDelay` controls how long unsettled work
 waits after its lease is released. The scheduler arms a local timer for deadlines returned by
 committed state changes and attempts to reserve the captured dispatch when the timer fires.
@@ -757,13 +873,14 @@ consumer groups, and subscription modes used by the runtime. Provision those res
 with your deployment tooling.
 
 Pass `RocketMqTurnScheduler.Options` to `create` to configure the Outbox repair interval,
-the wait before republishing an unclaimed dispatch, dispatch capacity, and the signal cache.
-The defaults are 2 seconds, 5 seconds, and 32 slots or messages per consumer. The fifth
+the retry delay for unconfirmed dispatch publication, dispatch capacity, and the signal cache.
+The defaults are 2 seconds, 5 seconds, and 64 slots or messages per consumer. The fifth
 argument, `receiveWait`, defaults to 1 second and must fit the Proxy's long-poll limits.
 The `SimpleConsumer` reserves available capacity before each bounded batch. It confirms
 deliveries after ownership commits or the backend reports a conclusive outcome. The runner
-loads the pinned recovery state after the claim commits. The indexed dispatch outbox
-republishes missed deliveries and expired leases in bounded batches. Hands can set
+loads the pinned recovery state after the claim commits. Broker confirmation clears
+that dispatch from the publication backlog. Lease expiry schedules a separate dispatch,
+and the indexed outbox retries unconfirmed publications in bounded batches. Hands can set
 `RocketMqWorker.Builder.controlCacheSize` independently of its command consumer cache.
 
 During a rolling restart, take the host out of service, then call `runtime.drain(timeout)`
@@ -870,15 +987,14 @@ call receives the results in the original tool-call order, including denials and
 
 Use `turn.getToolCall(callId)` for native calls and `turn.getToolExecution(executionId)`
 for routed executions. A routed call can be looked up by either ID. The view reports
-the last committed status, progress and result application. `DISPATCHED` records a handoff
+the last committed status and result application. `DISPATCHED` records a handoff
 attempt. `RUNNING` reflects a running observation. The original Run/Step and application
 Run/Step can differ after a takeover.
 
 The view includes the registered executor's capabilities once dispatch begins. For queued
 executors, these describe the transport's controls. An outcome can stay `UNKNOWN` when the
-provider cannot confirm it. When the view reports retained output, use
-`turn.toolOutput(executionId, offset)` starting at zero. Continue from each page's
-`nextOffset`. A gap identifies output that is unavailable.
+provider cannot confirm it. Hands streams display output and progress via the live subscription.
+For retained output, the tool can return an artifact reference in its final result.
 
 `agentscope-extensions-durable-sandbox` supplies `DirectSandboxExecutor` for an existing,
 pinned `HarnessSandbox` connection. Its POSIX/Python operation journal keeps detached
@@ -1141,7 +1257,7 @@ model and tool intents, and for terminal commits. Keep the callback local to sto
 
 Completed model outcomes persist before state application and replay during recovery. Auxiliary model calls, Finalization and its workspace IO have stable receipts. Tool intents and result application still use native ThreadJournal boundaries. Arbitrary callbacks and unqueryable external effects are not promised exactly-once execution.
 
-Hands separates commands, controls and execution events. Events have per-execution sequences; receivers advance only contiguous prefixes, deduplicate delivery and query missing events for replay. Output uses byte cursors and seals before a terminal result; explicit `gap` pages report truncation. SSE notifications remain hints to read persisted public events, separate from tool execution.
+Hands numbers durable decisions for each execution. Brain deduplicates these decisions and applies them in order. Live tool output and progress use an independent channel.
 
 `BatchExecutor` persists child manifests and identities, queries original operations during recovery and stops admitting children after cancellation. The `McpExecutor` in `agentscope-extensions-durable-mcp` preserves MCP content and structured results. Ordinary MCP has no reliable operation lookup or cancellation confirmation, so uncertain effects remain UNKNOWN; the Worker ledger prevents blind retries.
 
@@ -1159,7 +1275,7 @@ ExecutionStore provides a controlled host operations entry point. First check
 `claim(request, owner, lease)`, then submit an
 `ExecutionReconciliation(requestId, verifiedTerminalResult, evidenceRef)` through
 `reconcile(work, command)`. Only UNKNOWN can be resolved this way. The audit receipt and
-ordinary result outbox commit atomically; missing output is sealed with an explicit gap.
+ordinary result outbox commit atomically.
 Brain still receives and applies the result through the original path. Hosts must authorize
 the operator and independently verify the fact. No HTTP/MQ command or model tool is exposed
 automatically; requesting cancellation does not prove the operation stopped.
@@ -1208,8 +1324,7 @@ behavior is unchanged. Arbitrary Java methods cannot survive their Worker proces
 not gain operation lookup, confirmed cancellation or a durable progress stream.
 
 `BatchExecutor` supports ORDERED and bounded PARALLEL modes. Its admitted mode, limit and
-child identities survive replacement. Replayable output identifies the child call and
-execution. Hosts authorize each child in the frozen manifest.
+child identities survive replacement. The final result identifies each child call and execution in manifest order. Hosts authorize each child in the frozen manifest.
 
 ## MCP connections and explicit recovery
 
@@ -1280,6 +1395,14 @@ destruction under a lease. The default barrier refuses deletion. Query/cancel re
 while executions settle. `close()` stops maintenance and drops cached handles without destroying
 resources. Persistent keepalive discovery survives cache eviction and host replacement.
 
+For an environment that needs early Sandbox preparation, call
+`requestPreparation(binding)` during Session admission or replay the request from the
+host's admission outbox. The request persists across restart. `start()` processes the
+queue, and a host-managed dispatcher can instead call `tickPreparation()`. An execution
+using this binding waits in the Worker retry path while preparation is pending. The Worker
+records its first tool dispatch only after the sandbox is ready. An
+unconfirmed creation retains its original identity for reconciliation.
+
 LocalSandboxClient is an explicit development option requiring POSIX shell and Python 3.
 Commands run with host permissions. Inline FileEntry/DirEntry and environment variables are
 staged once; replica processes must share the original filesystem. Snapshot restoration,
@@ -1301,7 +1424,7 @@ aggregator. Durable's `durable-standalone` profile also includes them for standa
 builds and checks. Each scenario has its own launcher at
 `agentscope-examples/durable/{integrated|brain-hands}/{scenario}/run.sh`.
 Integrated scenarios are quickstart, http-server and tool-in-sandbox; brain-hands scenarios are
-echo-tool and tool-in-sandbox. Run from the repository root:
+`echo-tool` (RocketMQ message queues), `sse-echo-tool` (SSE/HTTP) and `tool-in-sandbox` (RocketMQ or SSE/HTTP). Run from the repository root:
 
 ```sh
 bash agentscope-examples/durable/integrated/quickstart/run.sh
@@ -1311,11 +1434,18 @@ bash agentscope-examples/durable/brain-hands/echo-tool/run.sh --compile-only
 bash agentscope-examples/durable/brain-hands/tool-in-sandbox/run.sh --compile-only
 ```
 
+To run the SSE echo example, launch Brain in one terminal. When it prints its listening address, launch Hands in a second terminal. The offline model and SQLite stores run locally.
+
+```sh
+bash agentscope-examples/durable/brain-hands/sse-echo-tool/run.sh brain http://127.0.0.1:8088/hands/
+bash agentscope-examples/durable/brain-hands/sse-echo-tool/run.sh hands http://127.0.0.1:8088/hands/
+```
+
 The integrated tool-in-sandbox launcher runs sequential `start` and `resume` JVMs, each
 colocating Brain and Hands. Each brain-hands module packages `${artifact}-brain.jar` and
 `${artifact}-hands.jar` with separate Java main classes and runners, without a Java role
 argument or enum. Its launcher accepts `<brain|hands> <endpoint> [data-directory]` to
-select the JAR; `worker` is not an alias. Start Hands first, then Brain in another terminal.
+select the JAR; `worker` is not an alias. For RocketMQ, start Hands first, then Brain in another terminal.
 
 Java 17+ and Maven are required. Use `make -C agentscope-durable check` for normal checks
 and `make -C agentscope-durable independent` for isolated dependency checking, which also
@@ -1383,33 +1513,64 @@ tasks in a reused Thread. Cancellation before admission stores a tombstone; a la
 The transaction rejects cross-Session targets, the parent Thread itself and Thread dependency cycles formed
 by unfinished delegations. `turn.delegated`, `tool.delegated` and `tool.delegation.cancel_requested` are common
 public events. The child commits a terminal outcome and its outbox record together. A later parent-only
-transaction deduplicates the result by execution ID and persists it in the parent's inbox. The child
+transaction deduplicates the result by child Turn ID and persists it in the parent's inbox. The child
 outbox is acknowledged after the parent transaction commits. RocketMQ sends a notification to the parent
 Thread's LiteTopic. Repair reads the durable outbox if the notification was lost. The embedded backend
 uses local notifications and repairs the same outbox after a restart.
 
 ### Detached jobs
 
-Use `DelegatedJobExecutor` when the parent model should continue after admission. Register it on
-the Brain with the Session backend, register the child Harness, and route the three tool schemas to
-this executor. The start target uses `DelegationExecutor.childThread(request)` as its Thread key.
+The Super Agent example uses two JVMs to handle customer service ticket CS-0317 in succession. Four workers reproduce a CSV export bug, check the finance header, repair the query and review the exact revision. Run it from the repository root.
+
+```sh
+bash agentscope-examples/super-agent/run.sh
+```
+
+Declare the workers on a static root definition and register the root once. The factories below return a fresh Harness builder for each execution. Configure the model, tools and workspace on that builder.
+
+```java
+Supplier<HarnessAgent.Builder> fixFactory = () -> HarnessAgent.builder()
+        .name("csv-fix").model(codingModel);
+var fix = SubagentDeclaration.async("csv-fix", "Repair CSV exports and report the PR", fixFactory);
+Supplier<HarnessAgent.Builder> routerFactory = () -> HarnessAgent.builder()
+        .name("orders-router").model(routerModel);
+var router = HarnessAgent.definition("orders-router", "v1", routerFactory)
+        .subagents(List.of(fix));
+var runtime = DurableRuntime.builder().backend(backend)
+        .harness(AgentScopeAdapter.forHarness(router)).build();
+runtime.start();
+var ticketNo = "CS-0317";
+var ticket = runtime.createSession(new SessionKey("customer-service", ticketNo), "orders-router");
+ticket.submit("support:ticket-created:" + ticketNo, "Fix the missing order in the CSV export.");
+```
+
+Each worker inherits the root definition version. The runtime installs the six Job tools and their executor, then pins the selected worker and state format when admitting a Job. A replacement host needs the same definition version to resume it. Keep the old root version available for outstanding Jobs when deploying a new version.
+
+A worker receives its task and the applicable permission restrictions. Set `.includeParentContext(true)` on its declaration to include a bounded excerpt of the parent conversation. Declarative workers default to requesting an idle-parent wakeup. Use `.wakeOnCompletion(false)` to change the default for one worker. An explicit `wake_on_completion` on the tool call overrides that default. The host can disable automatic parent Turns for new Jobs with `DurableRuntime.builder().allowCompletionWakeups(false)`. Each Job saves its effective policy at admission. Completion notices still reach the parent inbox.
+
+Hosts that supply their own schemas and child input can register `DelegatedJobExecutor` directly.
+The start target uses `DelegationExecutor.childThread(request)` as its Thread key.
 
 | Tool | Input and result |
 | --- | --- |
-| `start_job` | Application-defined child input. Returns a committed receipt with `jobId`, `child` and `status: ACCEPTED`. |
-| `get_job` | `jobId`. Returns the current child status and its available output or error. |
-| `await_job` | `jobId` and a positive `timeoutMillis`. Waits for the child's terminal outcome or reports that the wait expired. |
+| `start_job` | `agent`, `task`, and optional `wake_on_completion`. Returns a committed receipt with `jobId`, `child` and `status: ACCEPTED`. |
+| `get_job` | `jobId` and optional `turnId`. Reads the latest admitted Turn by default. Includes available output, error, wait condition and interaction IDs. Submit a confirmation through the child's Turn. |
+| `list_jobs` | Optional `status`, `cursor` and `limit`. Lists summaries owned by the parent Thread. A filtered page can be empty while its cursor still leads to more entries. |
+| `cancel_job` | `jobId` and optional `turnId`. Defaults to the Job Turn at the head of the child queue, or its latest Turn if there is no such head. The receipt confirms admission of the command. |
+| `update_job` | `jobId`, `message` and `mode`. `STEER` guides the active child Turn. `INTERRUPT` atomically requests cancellation and admits a replacement. Both require `turnId`. `ENQUEUE` appends a follow-up. |
+| `await_job` | `jobId` and a positive `timeoutMillis`. Waits for the child Turn selected when the wait is registered or reports expiry. |
 
-The job ID remains valid for later Turns on the originating Thread. A replacement Brain uses the
-original wait deadline. Child completion commits the fact that makes the awaiting Turn ready.
+The Job ID remains valid for later Turns on the originating Thread, including after a follow-up
+is enqueued. Each child Turn sends a separate completion notice. A replacement Brain uses the
+original child Turn and wait deadline. Child completion commits the fact that makes the awaiting
+Turn ready.
+After an interrupt, the old Turn settles and its pending approvals close before the child Thread
+advances its FIFO queue. Read separate results using the old and replacement Turn IDs.
 The waiting tool's progress includes the Job ID and deadline in epoch milliseconds.
-After admission, cancelling the caller or its wait leaves the Job running. To stop the Job,
-cancel its child Turn using the reference returned in the receipt.
+After admission, cancelling the caller or its wait leaves the Job running. Use `cancel_job` or
+cancel the desired child Turn directly to stop its work.
 
-Declare optional boolean `wake_on_completion` in the `start_job` tool schema to let the caller
-choose whether to wake the parent. Omission uses the target resolver's value, which defaults to
-`false` when the resolver does not specify it. Pass `true` as the third constructor argument to
-`DelegatedJobExecutor` to let the host admit automatic parent Turns.
+When installing `DelegatedJobExecutor` directly, pass the host wakeup policy in its constructor and set the default on the delegation target.
 
 The parent Thread receives an automated notice with the Job ID, child Thread and Turn, terminal
 status, and a bounded preview. Read the full output with `get_job`. If an `await_job` call applies
@@ -1421,3 +1582,69 @@ background Turn when its queue becomes empty. A queued user Turn has priority. C
 user Turn preserves the wakeup. A background Turn has no user input and its `turn.queued` event
 reports `data.source = "background"`. Cancelling the background Turn leaves any unconsumed results
 available at the next user Turn.
+A failed background reporting Turn can trigger one more wakeup for each unconsumed result.
+
+At admission, the child inherits the parent's DENY rules and Plan Mode restrictions. The
+child's own permission checks still apply. The inherited Plan Mode permits read-only tools.
+Set `Child.includeParentContext` to include the most recent 12 user and assistant text messages,
+up to 1,000 Unicode characters each. The host authorizes workspace, Sandbox and shared resources
+through the child definition. A restricted delegated Thread retains its frozen policy.
+Public checkpoint restore and fork return a conflict for those Threads.
+
+Clients use `listJobs`, `getJob` and `commandJob` on the originating `DurableThread`.
+Use the child Turn and interaction ID from `getJob` to respond to an approval. The AG-UI adapter
+emits delegation, interaction, Turn status and remote command events as `agentscope.*` custom
+events with their Durable Turn identities and cursors. The HTTP Server example serves
+`/jobs.html` for viewing Jobs, selecting a child Turn and responding to approval. It reads Jobs
+created by an Agent using the same Durable Backend.
+
+#### Remote subagent jobs
+
+For a child hosted by a separate Durable deployment, mount `DurableRuntimeHandler` on the
+remote server and start its execution Runtime. Assign each calling deployment its own delegated
+Session namespace and configure access in the authorizer. Mount `SessionEventHandler` if clients
+also need SSE.
+Register and run `code-review` on the remote deployment. On the parent side, the host configures
+the engineering team's connection using `agentscope-extensions-durable-http`. The router can then
+reference the remote worker by name alongside the local `fix` worker.
+
+```java
+var remote = DurableRuntime.builder()
+        .transport(new DurableHttp(remoteApiUri, httpClient, Duration.ofSeconds(5),
+                request -> request.header("Authorization", serviceAuthorization)))
+        .build();
+var engineering = new AgentScopeAdapter.Deployment(name ->
+        new RemoteSubagentAdapter(remote, "engineering", "orders-delegation", name, Duration.ofSeconds(1)));
+var review = SubagentDeclaration.async("review", "Review a specific commit",
+        engineering.agent("code-review"));
+var router = HarnessAgent.definition("orders-router", "v1", routerFactory)
+        .subagents(List.of(fix, review));
+var runtime = DurableRuntime.builder().backend(backend)
+        .harness(AgentScopeAdapter.forHarness(router)).build();
+runtime.start();
+```
+
+The remote server resolves the published definition when it creates the Job Session. The proxy records the admitted Thread binding in its checkpoint. Use the same endpoint ID and namespace on replacement hosts and close the remote client after the parent stops. `start_job` acknowledges local admission. The child creates a dedicated remote Session for the
+Job, and each follow-up reuses its primary Thread. Lost HTTP replies are retried with the original
+request identity. The child pages committed events from its saved cursor and loads a snapshot
+on expiry. Durable schedules each read, so a replacement parent worker can finish reconciliation
+and deliver the result even while the parent Thread is idle.
+
+Submit manual approvals through the local child Turn's mirrored interaction. A local control
+receipt acknowledges admission to the parent deployment. Watch `x.remote-subagent.control`
+for remote acceptance or rejection of a relayed instruction or response, and
+`x.remote-subagent.admitted` for the remote IDs. Cancellation waits for an observed remote
+terminal state. If remote completion beats cancellation, `x.remote-subagent.outcome` retains the
+remote status separately from the local cancellation.
+
+Hosts using explicit registration can load `RemoteSubagentAdapter.Config` and call
+`config.register(builder, httpClient, authenticate, recordStore)`. Use the returned
+`ThreadBinding` in `DurableSubagentTools.Child`. The host supplies service credentials through
+`authenticate`. The Job view's `remote.confirmed` indicates whether the latest remote status
+has been confirmed.
+
+To enable webhooks, pass the shared `RecordStore` as the last argument to the `RemoteSubagentAdapter` constructor above. Mount `RemoteSubagentWebhookHandler` on the parent and configure
+the adapter and receiver with the same endpoint ID and store. The remote deployment uses
+`CommittedEventOutbox` and `DurableWebhookPublisher` to deliver signed event references.
+The receiver verifies the signature and idempotently signals reconciliation. The remote public
+API confirms the results, approvals and states. Durable polling repairs missed notifications.

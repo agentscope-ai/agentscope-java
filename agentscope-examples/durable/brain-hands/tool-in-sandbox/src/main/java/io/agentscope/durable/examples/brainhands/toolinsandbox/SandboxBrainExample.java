@@ -15,6 +15,7 @@
  */
 package io.agentscope.durable.examples.brainhands.toolinsandbox;
 
+import com.sun.net.httpserver.HttpServer;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.TextBlock;
@@ -37,14 +38,17 @@ import io.agentscope.durable.Executor;
 import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.SessionStreamEvent;
 import io.agentscope.durable.agentscope.AgentScopeAdapter;
+import io.agentscope.extensions.durable.http.SseHandsExecutor;
 import io.agentscope.extensions.durable.jdbc.LocalBackend;
 import io.agentscope.extensions.durable.rocketmq.RocketMqRemoteExecutor;
 import io.agentscope.extensions.durable.rocketmq.RocketMqTurnScheduler;
+import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import org.apache.rocketmq.client.apis.ClientConfiguration;
 import org.springframework.boot.ApplicationArguments;
@@ -70,6 +74,10 @@ public final class SandboxBrainExample implements ApplicationRunner {
     public void run(ApplicationArguments args) throws Exception {
         properties.validate();
         var directory = Files.createDirectories(dataDirectory().toAbsolutePath());
+        if (properties.usesSse()) {
+            runSse(directory);
+            return;
+        }
         var config =
                 ClientConfiguration.newBuilder().setEndpoints(properties.getEndpoint()).build();
         var remote =
@@ -89,42 +97,75 @@ public final class SandboxBrainExample implements ApplicationRunner {
                                 config, properties.getMqNamespace(), schedulingOptions);
                 var backend = LocalBackend.open(directory).withWakeups(scheduling);
                 var runtime = runtime(backend, remote)) {
-            var key = new SessionKey(properties.getNamespace(), properties.getSessionId());
-            var session = runtime.createSession(key, HARNESS);
-            var turn = session.submit(properties.getRequestId(), "Run the sandbox command");
-            var completed = new CountDownLatch(1);
-            try (var subscription =
-                    turn.subscribeEvents(
-                            EventStreamOptions.defaults(),
-                            event -> {
-                                if (event instanceof SessionStreamEvent.SnapshotReset reset
-                                        && reset.snapshot().turns().stream()
-                                                .anyMatch(
-                                                        value ->
-                                                                turn.turnId().equals(value.turnId())
-                                                                        && value.status()
-                                                                                .terminal())) {
-                                    completed.countDown();
-                                } else if (event instanceof SessionStreamEvent.Committed committed
-                                        && terminalEvent(committed.event().type())) {
-                                    completed.countDown();
-                                }
-                            })) {
-                runtime.start();
-                if (!completed.await(properties.getTimeout().toMillis(), TimeUnit.MILLISECONDS))
-                    throw new IllegalStateException(
-                            "Sandbox Turn did not settle",
-                            runtime.lastFailure(new ThreadKey(key, "main")));
-                var result = turn.result();
-                if (result.status() != TurnStatus.SUCCEEDED)
-                    throw new IllegalStateException("Sandbox Turn failed: " + result);
-                String answer = result.output().path("content").path(0).path("text").asText();
-                if (!SandboxTool.FINAL_ANSWER.equals(answer))
-                    throw new IllegalStateException("Sandbox Turn failed verification: " + result);
-                System.out.printf(
-                        "tool-in-sandbox brain verified turn=%s status=%s cursor=%s answer=%s%n",
-                        turn.turnId(), result.status(), subscription.cursor(), answer);
-            }
+            runTurn(runtime, properties.getSessionId());
+        }
+    }
+
+    private void runSse(Path directory) throws Exception {
+        var remote = new SseHandsExecutor();
+        var endpoint = properties.sseEndpoint();
+        var server =
+                HttpServer.create(new InetSocketAddress(endpoint.getHost(), endpoint.getPort()), 0);
+        var threads = Executors.newCachedThreadPool();
+        server.setExecutor(threads);
+        try (var backend = LocalBackend.open(directory);
+                var runtime = runtime(backend, remote)) {
+            server.createContext(
+                    endpoint.getPath(),
+                    remote.handler(
+                            (exchange, operation, session) -> {
+                                if (!exchange.getRemoteAddress().getAddress().isLoopbackAddress()
+                                        || (session != null
+                                                && !properties
+                                                        .getNamespace()
+                                                        .equals(session.namespace())))
+                                    throw new SecurityException(
+                                            "Example permits only its local namespace");
+                            }));
+            server.start();
+            runTurn(runtime, properties.getSessionId());
+            runTurn(runtime, properties.getSessionId() + "-second");
+        } finally {
+            server.stop(0);
+            threads.shutdownNow();
+        }
+    }
+
+    private void runTurn(DurableRuntime runtime, String sessionId) throws InterruptedException {
+        var key = new SessionKey(properties.getNamespace(), sessionId);
+        var session = runtime.createSession(key, HARNESS);
+        var turn = session.submit(properties.getRequestId(), "Run the sandbox command");
+        var completed = new CountDownLatch(1);
+        try (var subscription =
+                turn.subscribeEvents(
+                        EventStreamOptions.defaults(),
+                        event -> {
+                            if (event instanceof SessionStreamEvent.SnapshotReset reset
+                                    && reset.snapshot().turns().stream()
+                                            .anyMatch(
+                                                    value ->
+                                                            turn.turnId().equals(value.turnId())
+                                                                    && value.status().terminal())) {
+                                completed.countDown();
+                            } else if (event instanceof SessionStreamEvent.Committed committed
+                                    && terminalEvent(committed.event().type())) {
+                                completed.countDown();
+                            }
+                        })) {
+            runtime.start();
+            if (!completed.await(properties.getTimeout().toMillis(), TimeUnit.MILLISECONDS))
+                throw new IllegalStateException(
+                        "Sandbox Turn did not settle",
+                        runtime.lastFailure(new ThreadKey(key, "main")));
+            var result = turn.result();
+            if (result.status() != TurnStatus.SUCCEEDED)
+                throw new IllegalStateException("Sandbox Turn failed: " + result);
+            String answer = result.output().path("content").path(0).path("text").asText();
+            if (!SandboxTool.FINAL_ANSWER.equals(answer))
+                throw new IllegalStateException("Sandbox Turn failed verification: " + result);
+            System.out.printf(
+                    "tool-in-sandbox brain verified turn=%s status=%s cursor=%s answer=%s%n",
+                    turn.turnId(), result.status(), subscription.cursor(), answer);
         }
     }
 

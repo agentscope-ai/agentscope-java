@@ -50,6 +50,7 @@ import io.agentscope.core.message.AssistantMessage;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolExecutionDetails;
@@ -130,6 +131,7 @@ import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
 import io.agentscope.extensions.durable.jdbc.LocalBackend;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
+import io.agentscope.harness.agent.subagent.SubagentDeclaration;
 import java.math.BigInteger;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -2783,6 +2785,166 @@ class AgentScopeAdapterTest {
     }
 
     @Test
+    void mixedRegistrationOrderSelectsTheDefaultForNewSessions() {
+        var router = HarnessAgent.definition("orders", "v1", HarnessAgent::builder);
+        var module = AgentScopeAdapter.forHarness(router);
+        var adapter = AgentScopeAdapter.forHarness(ignored -> HarnessAgent.builder(), List.of());
+        try (var backend = LocalBackend.open(directory.resolve("registry"));
+                var newer =
+                        DurableRuntime.builder()
+                                .backend(backend)
+                                .harness(module)
+                                .harness("orders", "v2", adapter)
+                                .build();
+                var older =
+                        DurableRuntime.builder()
+                                .backend(backend)
+                                .harness("orders", "v2", adapter)
+                                .harness(module)
+                                .build()) {
+            assertEquals(
+                    "v2",
+                    newer.createSession(new SessionKey("orders", "newer"), "orders")
+                            .mainThread()
+                            .view()
+                            .definition()
+                            .definitionVersion());
+            assertEquals(
+                    "v1",
+                    older.createSession(new SessionKey("orders", "older"), "orders")
+                            .mainThread()
+                            .view()
+                            .definition()
+                            .definitionVersion());
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () ->
+                            DurableRuntime.builder()
+                                    .backend(backend)
+                                    .harness(module)
+                                    .harness("orders", "v1", adapter)
+                                    .build());
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () ->
+                            DurableRuntime.builder()
+                                    .backend(backend)
+                                    .harness("orders", "v1", adapter)
+                                    .harness(module)
+                                    .build());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,true,true", "false,true,false", "true,false,false"})
+    void declaredWorkerRecoversWithItsRootVersion(
+            boolean wake, boolean hostAllows, boolean expectTurn) {
+        var calls = new AtomicInteger();
+        var builds = new AtomicInteger();
+        var model =
+                new Model() {
+                    public String getModelName() {
+                        return "router";
+                    }
+
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        if (calls.getAndIncrement() == 0)
+                            return jobCall(
+                                    "dispatch",
+                                    DelegatedJobExecutor.START,
+                                    Map.of("agent", "fix", "task", "repair"));
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .content(List.of(TextBlock.builder().text("ok").build()))
+                                        .build());
+                    }
+                };
+        var worker = new ScriptedModel(false);
+        var fix =
+                SubagentDeclaration.async(
+                        "fix",
+                        "Repair the CSV",
+                        () -> {
+                            builds.incrementAndGet();
+                            return declaredHarness("fix", worker);
+                        });
+        var configured = wake ? fix : fix.wakeOnCompletion(false);
+        var router =
+                HarnessAgent.definition("orders", "v1", () -> declaredHarness("orders", model))
+                        .subagents(List.of(configured.includeParentContext(wake)));
+        var v2 =
+                HarnessAgent.definition(
+                                "orders",
+                                "v2",
+                                () -> {
+                                    throw new AssertionError("v2 parent");
+                                })
+                        .subagents(
+                                List.of(
+                                        SubagentDeclaration.async(
+                                                "fix",
+                                                "v2 repair",
+                                                () -> {
+                                                    throw new AssertionError("v2 worker");
+                                                })));
+        try (var backend = LocalBackend.open(directory.resolve("declarative"))) {
+            var builder =
+                    DurableRuntime.builder()
+                            .harness(AgentScopeAdapter.forHarness(router))
+                            .allowCompletionWakeups(hostAllows)
+                            .backend(backend);
+            var main = new ThreadKey(key, "main");
+            try (var original = builder.build()) {
+                var turn =
+                        original.createSession(key, "orders")
+                                .submit("request", "context-marker-317");
+                original.tick(main);
+                original.tick(main);
+                assertEquals(TurnStatus.SUCCEEDED, turn.status().status());
+                assertEquals(
+                        0, builds.get(), "registration and dispatch must not construct a worker");
+            }
+            try (var replacement = builder.harness(AgentScopeAdapter.forHarness(v2)).build()) {
+                var session = replacement.getSession(key);
+                var job = session.mainThread().listJobs(null, null, 10).items().get(0);
+                var child = job.child().thread();
+                assertEquals(
+                        "v1",
+                        session.getThread(child.threadId())
+                                .view()
+                                .definition()
+                                .definitionVersion());
+                replacement.tick(child);
+                assertNull(replacement.lastFailure(child));
+                replacement.tick(main);
+                assertEquals(
+                        TurnStatus.SUCCEEDED,
+                        session.mainThread().getJob(job.jobId(), null).status());
+                assertEquals(expectTurn ? 2 : 1, session.listTurns(null, 10).items().size());
+                assertEquals(
+                        wake,
+                        worker.inputs.get(0).stream()
+                                .anyMatch(
+                                        m ->
+                                                m.getRole() == MsgRole.USER
+                                                        && m.getTextContent()
+                                                                .contains("context-marker-317")));
+            }
+        }
+    }
+
+    private HarnessAgent.Builder declaredHarness(String name, Model model) {
+        return HarnessAgent.builder()
+                .name(name)
+                .model(model)
+                .stateStore(new InMemoryAgentStateStore())
+                .workspace(directory.resolve(name))
+                .permissionContext(
+                        PermissionContextState.builder().mode(PermissionMode.BYPASS).build());
+    }
+
+    @Test
     void detachedJobReturnsAReceiptBeforeWorkAndWakesTheAwaitingReplacement() {
         var calls = new AtomicInteger();
         var jobId = new AtomicReference<String>();
@@ -2799,13 +2961,23 @@ class AgentScopeAdapterTest {
                         assertTrue(
                                 tools.stream()
                                         .noneMatch(t -> t.getName().equals("wait_async_results")));
+                        assertTrue(
+                                tools.stream()
+                                        .anyMatch(
+                                                t ->
+                                                        t.getName()
+                                                                .equals(
+                                                                        DelegatedJobExecutor
+                                                                                .UPDATE)));
                         return switch (calls.getAndIncrement()) {
                             case 0 ->
                                     jobCall(
                                             "start",
                                             DelegatedJobExecutor.START,
                                             Map.of(
-                                                    "prompt",
+                                                    "agent",
+                                                    "researcher",
+                                                    "task",
                                                     "child work",
                                                     "wake_on_completion",
                                                     true));
@@ -2859,70 +3031,48 @@ class AgentScopeAdapterTest {
                         };
                     }
                 };
-        var parent =
-                AgentScopeAdapter.forHarness(
-                        binding -> {
-                            var toolkit = new Toolkit();
-                            for (var name :
-                                    List.of(
-                                            DelegatedJobExecutor.START,
-                                            DelegatedJobExecutor.GET,
-                                            DelegatedJobExecutor.AWAIT))
-                                toolkit.registerSchema(
-                                        ToolSchema.builder()
-                                                .name(name)
-                                                .description(name)
-                                                .parameters(Map.of("type", "object"))
-                                                .build());
-                            return HarnessAgent.builder()
-                                    .name("job-parent")
-                                    .stateStore(new InMemoryAgentStateStore())
-                                    .workspace(directory.resolve("job-workspace"))
-                                    .abstractFilesystem(
-                                            new RemoteFilesystem(
-                                                    binding.workspace(), List.of("workspace")))
-                                    .model(model)
-                                    .toolkit(toolkit)
-                                    .permissionContext(
-                                            PermissionContextState.builder()
-                                                    .mode(PermissionMode.BYPASS)
-                                                    .build());
-                        },
-                        Map.of(
-                                DelegatedJobExecutor.START,
-                                "jobs",
-                                DelegatedJobExecutor.GET,
-                                "jobs",
-                                DelegatedJobExecutor.AWAIT,
-                                "jobs"));
         var childModel = new ScriptedModel(false);
         var child = adapter(childModel, PermissionMode.BYPASS, Map.of());
         var thread = new ThreadKey(key, "main");
         var scheduler = mock(TurnScheduler.class);
         try (var backend =
                 LocalBackend.open(directory.resolve("job-recovery")).withWakeups(scheduler)) {
-            var admissions = new AtomicInteger();
             var jobs =
-                    new DelegatedJobExecutor(
+                    new DurableSubagentTools(
                             backend,
-                            request -> {
-                                admissions.incrementAndGet();
-                                return new DelegationTarget(
-                                        new ThreadSpec(
-                                                DelegationExecutor.childThread(request),
-                                                new ThreadBinding(
-                                                        "child",
-                                                        "v1",
-                                                        AgentScopeCheckpointCodec.STATE_VERSION)),
-                                        request.call().arguments().path("prompt"));
-                            },
-                            true);
+                            "jobs",
+                            true,
+                            List.of(
+                                    new DurableSubagentTools.Child(
+                                            "researcher",
+                                            "Research the delegated task",
+                                            new ThreadBinding(
+                                                    "child",
+                                                    "v1",
+                                                    AgentScopeCheckpointCodec.STATE_VERSION))));
+            var parent =
+                    AgentScopeAdapter.forHarness(
+                            binding ->
+                                    HarnessAgent.builder()
+                                            .name("job-parent")
+                                            .stateStore(new InMemoryAgentStateStore())
+                                            .workspace(directory.resolve("job-workspace"))
+                                            .abstractFilesystem(
+                                                    new RemoteFilesystem(
+                                                            binding.workspace(),
+                                                            List.of("workspace")))
+                                            .model(model)
+                                            .permissionContext(
+                                                    PermissionContextState.builder()
+                                                            .mode(PermissionMode.BYPASS)
+                                                            .build()),
+                            jobs.bindings());
             var runtime =
                     DurableRuntime.builder()
                             .backend(backend)
                             .harness("parent", "v1", parent)
                             .harness("child", "v1", child)
-                            .executor("jobs", jobs)
+                            .executor("jobs", jobs.executor())
                             .releaseDelay(Duration.ZERO);
             String turnId;
             try (var first = runtime.build()) {
@@ -2935,8 +3085,12 @@ class AgentScopeAdapterTest {
                 assertEquals(TurnStatus.WAITING, turn.status().status());
                 var pending = turn.getToolCall("await");
                 assertEquals(ToolExecutionStatus.RUNNING, pending.status());
-                assertEquals(jobId.get(), pending.progress().path("jobId").asText());
-                assertTrue(pending.progress().path("deadline").asLong() > pending.updatedAt());
+                var wait =
+                        turn.progress().blockers().stream()
+                                .filter(blocker -> jobId.get().equals(blocker.targetId()))
+                                .findFirst()
+                                .orElseThrow();
+                assertTrue(wait.readyAt() > pending.updatedAt());
                 assertEquals(3, calls.get());
                 assertTrue(childModel.inputs.isEmpty());
                 assertTrue(backend.pendingDispatch(thread).isEmpty());
@@ -2958,7 +3112,7 @@ class AgentScopeAdapterTest {
                 assertTrue(turn.getToolCall("await").applied());
                 assertTrue(backend.pendingDispatch(thread).isEmpty());
             }
-            assertEquals(1, admissions.get());
+            assertEquals(1, backend.jobs(thread, null, null, 10).items().size());
             assertEquals(1, childModel.inputs.size());
             assertEquals(4, calls.get());
         }
