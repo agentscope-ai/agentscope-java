@@ -25,6 +25,10 @@ toolkit.registerTool(new MyCustomTools());
 
 When you only call `registerTool(Object)`, every `@Tool` method on the registered object joins the reserved `"basic"` group — always active. Add MCP clients, tool groups, or skills to extend the agent further — see the sections below.
 
+## Keyword tool search
+
+The default keyword search strategy matches tool names and descriptions without regard to case. Canonically equivalent Unicode spellings of a keyword match the same text, and results retain the original registered tool names.
+
 ## Java tools
 
 A Java tool is any object satisfying the `AgentTool` contract. AgentScope ships an abstract base class `ToolBase` for declaring tools with explicit parameter schemas, plus a reflective adapter that wraps plain methods into tools.
