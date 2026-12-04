@@ -1373,7 +1373,15 @@ public class LocalFilesystem implements AbstractFilesystem {
     }
 
     private String toCwdRelativePath(Path path) {
-        return cwd.relativize(path.toAbsolutePath().normalize()).toString().replace('\\', '/');
+        Path absolute = path.toAbsolutePath().normalize();
+        Path cwdAbsolute = cwd.toAbsolutePath().normalize();
+        if (!absolute.startsWith(cwdAbsolute)) {
+            // An entry reached through an absolute request such as "/" must keep an absolute
+            // spelling. Relativizing it to "../../bin" hands the agent a path that no longer
+            // addresses the same file when it is passed back to a tool.
+            return absolute.toString().replace('\\', '/');
+        }
+        return cwdAbsolute.relativize(absolute).toString().replace('\\', '/');
     }
 
     private String stripNamespacePrefix(RuntimeContext rc, Path absolutePath) {
