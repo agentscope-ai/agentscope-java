@@ -1,0 +1,985 @@
+{
+  "canonical": {
+    "value": {
+      "tiny": 1e-07,
+      "large": 100000000000000000000,
+      "zero": 0,
+      "fraction": 1.25
+    },
+    "sha256": "780a4cd409876bbdaddddeef6a8eb54380a0ef5f216555bc5776b3dd731b1a9c"
+  },
+  "executionCommand": {
+    "version": "durable.v1",
+    "commandId": "38b1fcafb5b94d4be54e0a94206a8da0d8497a21efa494ca18b99c75329a5f14",
+    "requestDigest": "3443a6cc808aae6c1279275aab3d9e5e38a5f26f09e511420dcf1b0155b411b5",
+    "kind": "CANCEL",
+    "request": {
+      "executionId": "exec_849bf630a5ce46376717717d141ed2bc80c05ad250ca0a6a158726c7a8fd7d83",
+      "turnId": "turn-1",
+      "call": {
+        "callId": "call-1",
+        "executor": "hands",
+        "name": "job",
+        "arguments": {
+          "amount": "9223372036854775807",
+          "parts": [
+            1.25,
+            null,
+            "text"
+          ]
+        },
+        "binding": null,
+        "origin": {
+          "runId": "run-original",
+          "stepId": "step-original"
+        }
+      },
+      "thread": {
+        "session": {
+          "namespace": "tenant",
+          "sessionId": "session"
+        },
+        "threadId": "main"
+      }
+    }
+  },
+  "executionBatch": {
+    "version": "durable.v1",
+    "batchId": "14b0158db3cad9eff7f5cdcdaaa7776e24c428cb14b863be30db129c52a53697",
+    "requests": [
+      {
+        "executionId": "exec_849bf630a5ce46376717717d141ed2bc80c05ad250ca0a6a158726c7a8fd7d83",
+        "turnId": "turn-1",
+        "call": {
+          "callId": "call-1",
+          "executor": "hands",
+          "name": "job",
+          "arguments": {
+            "amount": "9223372036854775807",
+            "parts": [
+              1.25,
+              null,
+              "text"
+            ]
+          },
+          "binding": null,
+          "origin": {
+            "runId": "run-original",
+            "stepId": "step-original"
+          }
+        },
+        "thread": {
+          "session": {
+            "namespace": "tenant",
+            "sessionId": "session"
+          },
+          "threadId": "main"
+        }
+      },
+      {
+        "executionId": "exec_60d753357be80281c7e9291ab8f1f25d97447f786932dc8b763de472e6f52aa0",
+        "turnId": "turn-1",
+        "call": {
+          "callId": "call-2",
+          "executor": "hands",
+          "name": "job",
+          "arguments": {
+            "amount": "7"
+          },
+          "binding": null,
+          "origin": {
+            "runId": "run-original",
+            "stepId": "step-original"
+          }
+        },
+        "thread": {
+          "session": {
+            "namespace": "tenant",
+            "sessionId": "session"
+          },
+          "threadId": "main"
+        }
+      }
+    ]
+  },
+  "invalidJson": [
+    "{\"id\":1,\"id\":2}",
+    "{} {}",
+    ""
+  ],
+  "lossyNumbers": [
+    "9007199254740993",
+    "9223372036854775807",
+    "0.100000000000000001"
+  ],
+  "queuedInput": [
+    {
+      "request": {
+        "version": "durable.v1",
+        "operation": "editQueuedInput",
+        "payload": {
+          "session": { "namespace": "tenant", "sessionId": "session" },
+          "threadId": "main",
+          "turnId": "turn-2",
+          "requestId": "edit-1",
+          "expectedInputRevision": 0,
+          "input": { "schemaVersion": "1", "content": [{ "type": "text", "text": "Revised input" }] }
+        }
+      },
+      "response": {
+        "version": "durable.v1",
+        "result": {
+          "requestId": "edit-1",
+          "turnId": "turn-2",
+          "operation": "EDIT_QUEUED",
+          "status": "accepted",
+          "acceptedAt": 1794484800000,
+          "cursor": "session-cursor-after-edit",
+          "messageId": "input-2",
+          "inputRevision": 1
+        }
+      }
+    },
+    {
+      "request": {
+        "version": "durable.v1",
+        "operation": "convertQueuedToSteer",
+        "payload": {
+          "session": { "namespace": "tenant", "sessionId": "session" },
+          "threadId": "main",
+          "sourceTurnId": "turn-2",
+          "targetTurnId": "turn-1",
+          "requestId": "move-1",
+          "expectedInputRevision": 1
+        }
+      },
+      "response": {
+        "version": "durable.v1",
+        "result": {
+          "requestId": "move-1",
+          "turnId": "turn-1",
+          "sourceTurnId": "turn-2",
+          "operation": "STEER_QUEUED",
+          "status": "accepted",
+          "acceptedAt": 1794484800001,
+          "cursor": "session-cursor-after-move",
+          "messageId": "input-2",
+          "inputRevision": 1
+        }
+      }
+    }
+  ],
+  "recovery": {
+    "request": {
+      "version": "durable.v1",
+      "operation": "recordFailure",
+      "payload": {
+        "lease": {
+          "thread": {
+            "session": {
+              "namespace": "tenant",
+              "sessionId": "session"
+            },
+            "threadId": "main"
+          },
+          "turnId": "turn-1",
+          "owner": "brain-1",
+          "epoch": 1,
+          "expiresAt": 5000
+        },
+        "failure": {
+          "retryable": true,
+          "message": "provider unavailable",
+          "policy": {
+            "maxRetries": 2,
+            "initialDelayMillis": 200,
+            "maxDelayMillis": 400
+          }
+        }
+      }
+    },
+    "response": {
+      "version": "durable.v1",
+      "result": {
+        "failures": 1,
+        "policy": {
+          "maxRetries": 2,
+          "initialDelayMillis": 200,
+          "maxDelayMillis": 400
+        },
+        "retryable": true,
+        "retryAt": 1200,
+        "message": "provider unavailable"
+      }
+    }
+  },
+  "eventFilters": {
+    "valid": [
+      {
+        "threadId": null,
+        "turnId": null,
+        "runId": null
+      },
+      {
+        "threadId": "main",
+        "turnId": null,
+        "runId": null
+      },
+      {
+        "threadId": "main",
+        "turnId": "turn-1",
+        "runId": null
+      },
+      {
+        "threadId": "main",
+        "turnId": "turn-1",
+        "runId": "run-1"
+      }
+    ],
+    "invalid": [
+      {
+        "threadId": null,
+        "turnId": "turn-1",
+        "runId": null
+      },
+      {
+        "threadId": "main",
+        "turnId": null,
+        "runId": "run-1"
+      },
+      {
+        "threadId": "",
+        "turnId": null,
+        "runId": null
+      },
+      {
+        "threadId": "main",
+        "turnId": null,
+        "runId": null,
+        "stepId": "step-1"
+      }
+    ]
+  },
+  "resourceEvents": {
+    "valid": [
+      {
+        "schemaVersion": "1",
+        "eventId": "session.created",
+        "session": {
+          "namespace": "tenant",
+          "sessionId": "session"
+        },
+        "threadId": null,
+        "turnId": null,
+        "runId": null,
+        "stepId": null,
+        "sequence": "1",
+        "cursor": "cursor-1",
+        "occurredAt": 1794484800001,
+        "type": "session.created",
+        "data": {
+          "key": {
+            "namespace": "tenant",
+            "sessionId": "session"
+          },
+          "primaryThreadId": "main",
+          "status": "OPEN",
+          "metadata": null
+        }
+      },
+      {
+        "schemaVersion": "1",
+        "eventId": "session.closed",
+        "session": {
+          "namespace": "tenant",
+          "sessionId": "session"
+        },
+        "threadId": null,
+        "turnId": null,
+        "runId": null,
+        "stepId": null,
+        "sequence": "2",
+        "cursor": "cursor-2",
+        "occurredAt": 1794484800002,
+        "type": "session.closed",
+        "data": {
+          "key": {
+            "namespace": "tenant",
+            "sessionId": "session"
+          },
+          "primaryThreadId": "main",
+          "status": "CLOSED",
+          "metadata": null
+        }
+      },
+      {
+        "schemaVersion": "1",
+        "eventId": "thread.created",
+        "session": {
+          "namespace": "tenant",
+          "sessionId": "session"
+        },
+        "threadId": "main",
+        "turnId": null,
+        "runId": null,
+        "stepId": null,
+        "sequence": "3",
+        "cursor": "cursor-3",
+        "occurredAt": 1794484800003,
+        "type": "thread.created",
+        "data": {
+          "definition": {
+            "key": {
+              "session": {
+                "namespace": "tenant",
+                "sessionId": "session"
+              },
+              "threadId": "main"
+            },
+            "binding": {
+              "harness": "test",
+              "definitionVersion": "v1",
+              "stateVersion": "1"
+            }
+          },
+          "status": "OPEN"
+        }
+      },
+      {
+        "schemaVersion": "1",
+        "eventId": "thread.closed",
+        "session": {
+          "namespace": "tenant",
+          "sessionId": "session"
+        },
+        "threadId": "main",
+        "turnId": null,
+        "runId": null,
+        "stepId": null,
+        "sequence": "4",
+        "cursor": "cursor-4",
+        "occurredAt": 1794484800004,
+        "type": "thread.closed",
+        "data": {
+          "definition": {
+            "key": {
+              "session": {
+                "namespace": "tenant",
+                "sessionId": "session"
+              },
+              "threadId": "main"
+            },
+            "binding": {
+              "harness": "test",
+              "definitionVersion": "v1",
+              "stateVersion": "1"
+            }
+          },
+          "status": "CLOSED"
+        }
+      }
+    ],
+    "invalid": [
+      {
+        "schemaVersion": "1",
+        "eventId": "session.created",
+        "session": {
+          "namespace": "tenant",
+          "sessionId": "session"
+        },
+        "threadId": "main",
+        "turnId": null,
+        "runId": null,
+        "stepId": null,
+        "sequence": "1",
+        "cursor": "cursor-1",
+        "occurredAt": 1794484800001,
+        "type": "session.created",
+        "data": {
+          "key": {
+            "namespace": "tenant",
+            "sessionId": "session"
+          },
+          "primaryThreadId": "main",
+          "status": "OPEN",
+          "metadata": null
+        }
+      },
+      {
+        "schemaVersion": "1",
+        "eventId": "session.created",
+        "session": {
+          "namespace": "tenant",
+          "sessionId": "session"
+        },
+        "threadId": null,
+        "turnId": "task",
+        "runId": null,
+        "stepId": null,
+        "sequence": "1",
+        "cursor": "cursor-1",
+        "occurredAt": 1794484800001,
+        "type": "session.created",
+        "data": {
+          "key": {
+            "namespace": "tenant",
+            "sessionId": "session"
+          },
+          "primaryThreadId": "main",
+          "status": "OPEN",
+          "metadata": null
+        }
+      },
+      {
+        "schemaVersion": "1",
+        "eventId": "thread.created",
+        "session": {
+          "namespace": "tenant",
+          "sessionId": "session"
+        },
+        "threadId": null,
+        "turnId": null,
+        "runId": null,
+        "stepId": null,
+        "sequence": "3",
+        "cursor": "cursor-3",
+        "occurredAt": 1794484800003,
+        "type": "thread.created",
+        "data": {
+          "definition": {
+            "key": {
+              "session": {
+                "namespace": "tenant",
+                "sessionId": "session"
+              },
+              "threadId": "main"
+            },
+            "binding": {
+              "harness": "test",
+              "definitionVersion": "v1",
+              "stateVersion": "1"
+            }
+          },
+          "status": "OPEN"
+        }
+      },
+      {
+        "schemaVersion": "1",
+        "eventId": "thread.created",
+        "session": {
+          "namespace": "tenant",
+          "sessionId": "session"
+        },
+        "threadId": "main",
+        "turnId": null,
+        "runId": "run",
+        "stepId": null,
+        "sequence": "3",
+        "cursor": "cursor-3",
+        "occurredAt": 1794484800003,
+        "type": "thread.created",
+        "data": {
+          "definition": {
+            "key": {
+              "session": {
+                "namespace": "tenant",
+                "sessionId": "session"
+              },
+              "threadId": "main"
+            },
+            "binding": {
+              "harness": "test",
+              "definitionVersion": "v1",
+              "stateVersion": "1"
+            }
+          },
+          "status": "OPEN"
+        }
+      },
+      {
+        "schemaVersion": "1",
+        "eventId": "session.created",
+        "session": {
+          "namespace": "tenant",
+          "sessionId": "session"
+        },
+        "threadId": null,
+        "turnId": null,
+        "runId": null,
+        "stepId": null,
+        "sequence": "1",
+        "cursor": "cursor-1",
+        "occurredAt": 1794484800001,
+        "type": "session.created",
+        "data": {
+          "key": {
+            "namespace": "tenant",
+            "sessionId": "session"
+          },
+          "primaryThreadId": "main",
+          "status": "CLOSED",
+          "metadata": null
+        }
+      },
+      {
+        "schemaVersion": "1",
+        "eventId": "thread.created",
+        "session": {
+          "namespace": "tenant",
+          "sessionId": "session"
+        },
+        "threadId": "main",
+        "turnId": null,
+        "runId": null,
+        "stepId": null,
+        "sequence": "3",
+        "cursor": "cursor-3",
+        "occurredAt": 1794484800003,
+        "type": "thread.created",
+        "data": {
+          "status": "OPEN"
+        }
+      }
+    ]
+  },
+  "modelFacts": {
+    "valid": [
+      {
+        "eventId": "model.call.started",
+        "type": "model.call.started",
+        "runId": "run",
+        "stepId": "step",
+        "data": {
+          "modelCallId": "call",
+          "model": "fixture",
+          "purpose": "REASONING",
+          "iteration": 0,
+          "startedAt": 100
+        }
+      },
+      {
+        "eventId": "model.call.ended",
+        "type": "model.call.ended",
+        "runId": "run",
+        "stepId": "step",
+        "data": {
+          "modelCallId": "call",
+          "status": "COMPLETED",
+          "endedAt": 120,
+          "usage": null
+        }
+      },
+      {
+        "eventId": "model.request.started",
+        "type": "model.request.started",
+        "runId": "run",
+        "stepId": "step",
+        "data": {
+          "modelCallId": "call",
+          "requestId": "request",
+          "attempt": 1,
+          "provider": "fixture",
+          "startedAt": 100
+        }
+      },
+      {
+        "eventId": "model.request.usage",
+        "type": "model.request.usage",
+        "runId": "run",
+        "stepId": "step",
+        "data": {
+          "modelCallId": "call",
+          "requestId": "request",
+          "usage": {
+            "inputTokens": 4,
+            "outputTokens": null,
+            "details": {}
+          }
+        }
+      },
+      {
+        "eventId": "model.request.ended",
+        "type": "model.request.ended",
+        "runId": "run",
+        "stepId": "step",
+        "data": {
+          "modelCallId": "call",
+          "requestId": "request",
+          "status": "COMPLETED",
+          "endedAt": 120,
+          "durationMillis": 20,
+          "usage": {
+            "inputTokens": 4,
+            "outputTokens": 2,
+            "details": {}
+          },
+          "usageComplete": true,
+          "errorType": null
+        }
+      }
+    ],
+    "invalid": [
+      {
+        "eventId": "model.request.ended",
+        "type": "model.request.ended",
+        "runId": null,
+        "stepId": "step",
+        "data": {
+          "modelCallId": "call",
+          "requestId": "request",
+          "status": "COMPLETED",
+          "endedAt": 120,
+          "durationMillis": 20,
+          "usage": {
+            "inputTokens": 4,
+            "outputTokens": 2,
+            "details": {}
+          },
+          "usageComplete": true,
+          "errorType": null
+        }
+      },
+      {
+        "eventId": "model.request.started",
+        "type": "model.request.started",
+        "runId": "run",
+        "stepId": "step",
+        "data": {
+          "modelCallId": "call",
+          "requestId": "request",
+          "attempt": 0,
+          "provider": "fixture",
+          "startedAt": 100
+        }
+      },
+      {
+        "eventId": "model.request.ended",
+        "type": "model.request.ended",
+        "runId": "run",
+        "stepId": "step",
+        "data": {
+          "modelCallId": "call",
+          "requestId": "request",
+          "status": "COMPLETED",
+          "endedAt": 120,
+          "durationMillis": 20,
+          "usage": {
+            "inputTokens": -1,
+            "outputTokens": 2,
+            "details": {}
+          },
+          "usageComplete": true,
+          "errorType": null
+        }
+      },
+      {
+        "eventId": "model.request.ended",
+        "type": "model.request.ended",
+        "runId": "run",
+        "stepId": "step",
+        "data": {
+          "modelCallId": "call",
+          "requestId": "request",
+          "status": "SUCCESS",
+          "endedAt": 120,
+          "durationMillis": 20,
+          "usage": {
+            "inputTokens": 4,
+            "outputTokens": 2,
+            "details": {}
+          },
+          "usageComplete": true,
+          "errorType": null
+        }
+      },
+      {
+        "eventId": "model.request.ended",
+        "type": "model.request.ended",
+        "runId": "run",
+        "stepId": "step",
+        "data": {
+          "modelCallId": "call",
+          "requestId": "request",
+          "status": "COMPLETED",
+          "endedAt": 120,
+          "durationMillis": 20,
+          "usage": {
+            "inputTokens": 4,
+            "outputTokens": 2,
+            "details": {}
+          },
+          "usageComplete": true,
+          "errorType": null,
+          "legacy": true
+        }
+      }
+    ]
+  },
+  "handsOrigins": {
+    "request": {
+      "executionId": "exec_849bf630a5ce46376717717d141ed2bc80c05ad250ca0a6a158726c7a8fd7d83",
+      "turnId": "turn-1",
+      "call": {
+        "callId": "call-1",
+        "executor": "hands",
+        "name": "job",
+        "arguments": {
+          "amount": "9223372036854775807",
+          "parts": [
+            1.25,
+            null,
+            "text"
+          ]
+        },
+        "binding": null,
+        "origin": {
+          "runId": "run-original",
+          "stepId": "step-original"
+        }
+      },
+      "thread": {
+        "session": {
+          "namespace": "tenant",
+          "sessionId": "session"
+        },
+        "threadId": "main"
+      }
+    },
+    "application": {
+      "executionId": "exec_849bf630a5ce46376717717d141ed2bc80c05ad250ca0a6a158726c7a8fd7d83",
+      "appliedAt": {
+        "runId": "run-next",
+        "stepId": "step-resumed"
+      }
+    },
+    "invalidRequests": [
+      {
+        "executionId": "exec_849bf630a5ce46376717717d141ed2bc80c05ad250ca0a6a158726c7a8fd7d83",
+        "turnId": "turn-1",
+        "call": {
+          "callId": "call-1",
+          "executor": "hands",
+          "name": "job",
+          "arguments": {
+            "amount": "9223372036854775807",
+            "parts": [
+              1.25,
+              null,
+              "text"
+            ]
+          },
+          "binding": null
+        },
+        "thread": {
+          "session": {
+            "namespace": "tenant",
+            "sessionId": "session"
+          },
+          "threadId": "main"
+        }
+      },
+      {
+        "executionId": "exec_849bf630a5ce46376717717d141ed2bc80c05ad250ca0a6a158726c7a8fd7d83",
+        "turnId": "turn-1",
+        "call": {
+          "callId": "call-1",
+          "executor": "hands",
+          "name": "job",
+          "arguments": {
+            "amount": "9223372036854775807",
+            "parts": [
+              1.25,
+              null,
+              "text"
+            ]
+          },
+          "binding": null,
+          "origin": {
+            "runId": null,
+            "stepId": "step"
+          }
+        },
+        "thread": {
+          "session": {
+            "namespace": "tenant",
+            "sessionId": "session"
+          },
+          "threadId": "main"
+        }
+      }
+    ]
+  },
+  "delegation": {
+    "request": {
+      "version": "durable.v1",
+      "operation": "delegate",
+      "payload": {
+        "thread": {
+          "session": {
+            "namespace": "tenant",
+            "sessionId": "session"
+          },
+          "threadId": "main"
+        },
+        "request": {
+          "executionId": "exec_849bf630a5ce46376717717d141ed2bc80c05ad250ca0a6a158726c7a8fd7d83",
+          "turnId": "turn-1",
+          "call": {
+            "callId": "call-1",
+            "executor": "hands",
+            "name": "job",
+            "arguments": {
+              "amount": "9223372036854775807",
+              "parts": [
+                1.25,
+                null,
+                "text"
+              ]
+            },
+            "binding": null,
+            "origin": {
+              "runId": "run-original",
+              "stepId": "step-original"
+            }
+          },
+          "thread": {
+            "session": {
+              "namespace": "tenant",
+              "sessionId": "session"
+            },
+            "threadId": "main"
+          }
+        },
+        "target": {
+          "child": {
+            "key": {
+              "session": {
+                "namespace": "tenant",
+                "sessionId": "session"
+              },
+              "threadId": "child"
+            },
+            "binding": {
+              "harness": "child",
+              "definitionVersion": "v1",
+              "stateVersion": "v1"
+            }
+          },
+          "input": {
+            "prompt": "work"
+          },
+          "detached": false,
+          "wakeOnCompletion": false
+        }
+      }
+    },
+    "view": {
+      "parent": {
+        "executionId": "exec_849bf630a5ce46376717717d141ed2bc80c05ad250ca0a6a158726c7a8fd7d83",
+        "turnId": "turn-1",
+        "call": {
+          "callId": "call-1",
+          "executor": "hands",
+          "name": "job",
+          "arguments": {
+            "amount": "9223372036854775807",
+            "parts": [
+              1.25,
+              null,
+              "text"
+            ]
+          },
+          "binding": null,
+          "origin": {
+            "runId": "run-original",
+            "stepId": "step-original"
+          }
+        },
+        "thread": {
+          "session": {
+            "namespace": "tenant",
+            "sessionId": "session"
+          },
+          "threadId": "main"
+        }
+      },
+      "child": {
+        "thread": {
+          "session": {
+            "namespace": "tenant",
+            "sessionId": "session"
+          },
+          "threadId": "child"
+        },
+        "turnId": "child-turn"
+      },
+      "cancelRequested": false
+    },
+    "cancelled": {
+      "parent": {
+        "executionId": "exec_849bf630a5ce46376717717d141ed2bc80c05ad250ca0a6a158726c7a8fd7d83",
+        "turnId": "turn-1",
+        "call": {
+          "callId": "call-1",
+          "executor": "hands",
+          "name": "job",
+          "arguments": {
+            "amount": "9223372036854775807",
+            "parts": [
+              1.25,
+              null,
+              "text"
+            ]
+          },
+          "binding": null,
+          "origin": {
+            "runId": "run-original",
+            "stepId": "step-original"
+          }
+        },
+        "thread": {
+          "session": {
+            "namespace": "tenant",
+            "sessionId": "session"
+          },
+          "threadId": "main"
+        }
+      },
+      "child": null,
+      "cancelRequested": true
+    },
+    "invalid": {
+      "parent": {
+        "executionId": "exec_849bf630a5ce46376717717d141ed2bc80c05ad250ca0a6a158726c7a8fd7d83",
+        "turnId": "turn-1",
+        "call": {
+          "callId": "call-1",
+          "executor": "hands",
+          "name": "job",
+          "arguments": {
+            "amount": "9223372036854775807",
+            "parts": [
+              1.25,
+              null,
+              "text"
+            ]
+          },
+          "binding": null,
+          "origin": {
+            "runId": "run-original",
+            "stepId": "step-original"
+          }
+        },
+        "thread": {
+          "session": {
+            "namespace": "tenant",
+            "sessionId": "session"
+          },
+          "threadId": "main"
+        }
+      },
+      "child": null,
+      "cancelRequested": false
+    }
+  }
+}

@@ -27,6 +27,7 @@ import io.agentscope.harness.agent.subagent.task.TaskStatus;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
@@ -148,6 +149,7 @@ public class WaitAsyncResultsTool {
 
     @Tool(
             name = "wait_async_results",
+            timeoutManaged = true,
             description =
                     "Wait for background async tool, subagent, or teammate results. "
                             + "Prefer barrier mode: task_ids waits until those specific tasks are "
@@ -219,7 +221,8 @@ public class WaitAsyncResultsTool {
         }
 
         if (emptyWaits.get() >= MAX_CONSECUTIVE_EMPTY_WAITS) {
-            Boolean hasMessages = messageBus.inboxHasMessages(sessionId).block();
+            Boolean hasMessages =
+                    messageBus.inboxHasMessages(runtimeContext.getUserId(), sessionId).block();
             if (Boolean.TRUE.equals(hasMessages)) {
                 log.info(
                         "wait_async_results: budget was exhausted but inbox now has messages,"
@@ -252,7 +255,8 @@ public class WaitAsyncResultsTool {
                     tasks.stream().anyMatch(task -> !task.getTaskStatus().isTerminal())
                             || hasExternalWork();
             if (!hasNonTerminal) {
-                Boolean hasMessages = messageBus.inboxHasMessages(sessionId).block();
+                Boolean hasMessages =
+                        messageBus.inboxHasMessages(runtimeContext.getUserId(), sessionId).block();
                 if (!Boolean.TRUE.equals(hasMessages)) {
                     log.info(
                             "wait_async_results: all tasks terminal and inbox empty,"
@@ -290,7 +294,8 @@ public class WaitAsyncResultsTool {
             if (remainingMs <= 0) {
                 break;
             }
-            Boolean hasMessages = messageBus.inboxHasMessages(sessionId).block();
+            Boolean hasMessages =
+                    messageBus.inboxHasMessages(runtimeContext.getUserId(), sessionId).block();
             if (Boolean.TRUE.equals(hasMessages)) {
                 log.info("wait_async_results: inbox has messages, session={}", sessionId);
                 emptyWaits.set(0);
@@ -380,7 +385,8 @@ public class WaitAsyncResultsTool {
             return completed;
         }
 
-        ToolResultBlock rejected = rejectIfWaitBudgetExhausted(sessionId, emptyWaits);
+        ToolResultBlock rejected =
+                rejectIfWaitBudgetExhausted(runtimeContext, sessionId, emptyWaits);
         if (rejected != null) {
             return rejected;
         }
@@ -479,16 +485,20 @@ public class WaitAsyncResultsTool {
                 sb.append("agent_id: ").append(task.getAgentId()).append('\n');
             }
             sb.append("status: ").append(task.getStatus()).append('\n');
+            Exception error = task.getError();
             if (task.getResult() != null) {
                 sb.append("Result:\n").append(task.getResult()).append('\n');
-            } else if (task.getError() != null) {
-                Exception err = task.getError();
-                sb.append("Error:\n").append(err.getMessage()).append('\n');
-                if (err.getCause() != null) {
-                    sb.append("Cause: ").append(err.getCause().getMessage()).append('\n');
+            } else if (error != null && task.getTaskStatus() != TaskStatus.CANCELLED) {
+                sb.append("Error:\n")
+                        .append(
+                                Objects.toString(
+                                        error.getMessage(), error.getClass().getSimpleName()))
+                        .append('\n');
+                if (error.getCause() != null) {
+                    sb.append("Cause: ").append(error.getCause().getMessage()).append('\n');
                 }
             } else {
-                sb.append("Task completed with no result.").append('\n');
+                sb.append("No result.").append('\n');
             }
         }
         return ToolResultBlock.text(sb.toString().trim()).withState(barrierState(tasks));
@@ -508,11 +518,12 @@ public class WaitAsyncResultsTool {
     }
 
     private ToolResultBlock rejectIfWaitBudgetExhausted(
-            String sessionId, AtomicInteger emptyWaits) {
+            RuntimeContext runtimeContext, String sessionId, AtomicInteger emptyWaits) {
         if (emptyWaits.get() < MAX_CONSECUTIVE_EMPTY_WAITS) {
             return null;
         }
-        Boolean hasMessages = messageBus.inboxHasMessages(sessionId).block();
+        Boolean hasMessages =
+                messageBus.inboxHasMessages(runtimeContext.getUserId(), sessionId).block();
         if (Boolean.TRUE.equals(hasMessages)) {
             log.info(
                     "wait_async_results: budget was exhausted but inbox now has messages,"
