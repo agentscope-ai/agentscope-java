@@ -383,9 +383,7 @@ public class LocalFilesystem implements AbstractFilesystem {
                 try {
                     BasicFileAttributes attrs =
                             Files.readAttributes(entry, BasicFileAttributes.class);
-                    // Like `ls`: an entry is named relative to the listed directory, not to the
-                    // workspace root and never with a "../" escape.
-                    String entryPath = dirPath.relativize(entry).toString().replace('\\', '/');
+                    String entryPath = resolveEntryPath(runtimeContext, entry);
                     String modifiedAt =
                             Instant.ofEpochMilli(attrs.lastModifiedTime().toMillis()).toString();
 

@@ -494,9 +494,20 @@ public class FilesystemTool {
                         infos.stream()
                                 .map(
                                         f -> {
+                                            // Like `ls`, report the entry name relative to the
+                                            // listed directory. Backends differ: local returns
+                                            // workspace-relative paths, sandbox returns absolute
+                                            // paths. Taking the last segment makes both consistent.
                                             String name = f.path();
                                             while (name.endsWith("/")) {
                                                 name = name.substring(0, name.length() - 1);
+                                            }
+                                            int slash =
+                                                    Math.max(
+                                                            name.lastIndexOf('/'),
+                                                            name.lastIndexOf('\\'));
+                                            if (slash >= 0) {
+                                                name = name.substring(slash + 1);
                                             }
                                             if (name.isEmpty()) {
                                                 // A root entry ("/", "///") must keep a usable

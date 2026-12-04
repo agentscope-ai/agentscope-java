@@ -245,6 +245,19 @@ class FilesystemToolTest {
     }
 
     @Test
+    void listFiles_absoluteBackendPaths_areReportedAsEntryNames() {
+        when(filesystem.ls(RT, "/root/workspace"))
+                .thenReturn(
+                        LsResult.success(
+                                List.of(FileInfo.ofFile("/root/workspace/analysis.md", 2314, ""))));
+
+        ToolResultBlock result = tool.listFiles(RT, "/root/workspace");
+        assertEquals(ToolResultState.SUCCESS, result.getState());
+        assertTrue(textOf(result).contains("[FILE] analysis.md"), textOf(result));
+        assertFalse(textOf(result).contains("/root/workspace/"), textOf(result));
+    }
+
+    @Test
     void listFiles_rootEntry_keepsSlashAsName() {
         when(filesystem.ls(RT, "/")).thenReturn(LsResult.success(List.of(FileInfo.ofDir("/", ""))));
 
