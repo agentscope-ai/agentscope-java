@@ -29,7 +29,9 @@ import java.util.Map;
  * AgentScope and other MCP-aware tools with minimal edits. Field semantics map directly onto
  * {@link io.agentscope.core.tool.mcp.McpClientBuilder}.
  *
- * <p>{@code transport} is the discriminator:
+ * <p>The optional {@code protocol} field selects {@code legacy} (the default, 2025-11-25 and
+ * earlier) or {@code modern} (stateless 2026-07-28). The {@code transport} field selects the
+ * connection type:
  *
  * <ul>
  *   <li>{@code stdio} — uses {@link #command} + {@link #args} + {@link #env}.
@@ -49,6 +51,10 @@ public class McpServerConfig {
     /** Transport type: {@code stdio}, {@code sse}, or {@code http}. */
     @JsonProperty("transport")
     private String transport;
+
+    /** Protocol era: {@code legacy} (default) or {@code modern} (2026-07-28). */
+    @JsonProperty("protocol")
+    private String protocol;
 
     /** stdio: executable command. */
     @JsonProperty("command")
@@ -85,7 +91,10 @@ public class McpServerConfig {
     @JsonProperty("timeout")
     private Duration timeout;
 
-    /** ISO-8601 duration for client initialization timeout. {@code null} keeps the default. */
+    /**
+     * ISO-8601 duration for legacy client initialization timeout. {@code null} keeps the default.
+     * Modern protocol has no initialization handshake, so this setting has no effect there.
+     */
     @JsonProperty("initializationTimeout")
     private Duration initializationTimeout;
 
@@ -179,6 +188,14 @@ public class McpServerConfig {
 
     public void setTransport(String transport) {
         this.transport = transport;
+    }
+
+    public String getProtocol() {
+        return protocol;
+    }
+
+    public void setProtocol(String protocol) {
+        this.protocol = protocol;
     }
 
     public String getCommand() {

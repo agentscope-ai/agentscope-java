@@ -380,6 +380,27 @@ toolkit.registerMcpClient(weather).block();
 </Tab>
 
 
+<Tab title="Streamable HTTP (2026-07-28)">
+
+```java
+import io.agentscope.core.tool.mcp.McpClientBuilder;
+import io.agentscope.core.tool.mcp.McpClientWrapper;
+
+McpClientWrapper weather =
+        McpClientBuilder.create("weather-modern")
+                .modernProtocol()
+                .streamableHttpTransport("https://api.weather.com/mcp")
+                .header("Authorization", "Bearer xxx")
+                .buildAsync()
+                .block();
+
+Toolkit toolkit = new Toolkit();
+toolkit.registerMcpClient(weather).block();
+```
+
+</Tab>
+
+
 <Tab title="SSE">
 
 ```java
@@ -401,6 +422,12 @@ toolkit.registerMcpClient(search).block();
 
 </Tabs>
 
+
+The builder uses legacy MCP revisions (2025-11-25 and earlier) by default, so existing configurations are unchanged. Call `modernProtocol()` only for servers that implement the stateless 2026-07-28 revision; AgentScope does not automatically probe or fall back between protocol eras. Modern connections support STDIO and Streamable HTTP, but not SSE. `protocolVersions()` is legacy-only because the modern client negotiates its revision directly. `initializationTimeout()` has no effect for modern connections because the protocol removes the initialization handshake.
+
+The existing `Toolkit` registration API works with either protocol. For a modern wrapper, `initialize()` only performs AgentScope's initial tool discovery; it does not send the removed MCP `initialize` request. Static headers and query parameters work with both HTTP clients. For dynamic modern HTTP requests, use `modernHttpRequestCustomizer()` instead of the legacy `httpRequestCustomizer()`.
+
+A wrapper represents one configured client identity. Building a modern wrapper captures its static headers and form elicitation handler. A `modernHttpRequestCustomizer()` still runs for each request. Create separate wrappers when different users require different credentials. To reconnect after `close()`, build a new modern wrapper.
 
 Runnable examples: `agentscope-examples/documentation/.../mcp/McpStdioExample.java`, `mcp/McpSseExample.java`, `mcp/McpStreamableHttpExample.java`.
 
