@@ -28,10 +28,13 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import javax.sql.DataSource;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.BeforeEach;
@@ -51,7 +54,7 @@ import org.junit.jupiter.api.Test;
 @DisplayName("JdbcSandboxExecutionGuard GET_LOCK failure falls back to table lock")
 class JdbcSandboxExecutionGuardFallbackTest {
 
-    private static final String LOCK_TABLE = "agentscope_distributed_locks";
+    private static final String LOCK_TABLE = "agentscope_sandbox_locks";
 
     private DataSource h2;
     private JdbcSandboxExecutionGuard guard;
@@ -128,7 +131,7 @@ class JdbcSandboxExecutionGuardFallbackTest {
     void expiredRowIsPurgedAndAcquirable() throws Exception {
         // Take the lock, then backdate its expiry — the state a crashed holder leaves behind.
         guard.tryEnter(key("expired-agent"));
-        setSoleRowExpiryTo(Timestamp.from(Instant.now().minusSeconds(60)));
+        setSoleRowExpiryTo(Instant.now().minusSeconds(60).toEpochMilli());
         // Simulate the crash: the lease is never closed, the row stays.
 
         SandboxLease lease = guard.tryEnter(key("expired-agent"));
@@ -142,7 +145,7 @@ class JdbcSandboxExecutionGuardFallbackTest {
     void unexpiredRowKeepsExcluding() throws Exception {
         guard.tryEnter(key("live-agent"));
         // Extend the row well within TTL; the holder is abandoned (crash simulation).
-        setSoleRowExpiryTo(Timestamp.from(Instant.now().plusSeconds(600)));
+        setSoleRowExpiryTo(Instant.now().plusSeconds(600).toEpochMilli());
 
         var contenderGuard =
                 JdbcSandboxExecutionGuard.builder(new ObLikeDataSource(h2))
@@ -154,11 +157,56 @@ class JdbcSandboxExecutionGuardFallbackTest {
                 "unexpired row must keep excluding contenders");
     }
 
-    private void setSoleRowExpiryTo(Timestamp expiry) throws Exception {
+    @Test
+    @DisplayName("late close of a TTL-overrun holder does not delete the successor's row")
+    void lateCloseDoesNotDeleteSuccessorsRow() throws Exception {
+        SandboxLease overrunHolder = guard.tryEnter(key("ttl-overrun-agent"));
+        // The holder overran its TTL; its row expired and a successor purged + re-acquired.
+        setSoleRowExpiryTo(Instant.now().minusSeconds(1).toEpochMilli());
+        SandboxLease successor = guard.tryEnter(key("ttl-overrun-agent"));
+
+        // The stale holder finally closes — it must leave the successor's row alone.
+        overrunHolder.close();
+        assertEquals(1, lockRowCount(), "successor's lock row must survive the stale close");
+
+        successor.close();
+        assertEquals(0, lockRowCount(), "successor's own close must delete its row");
+    }
+
+    @Test
+    @DisplayName("contender polling eventually acquires after the holder releases")
+    void contenderPollingEventuallyAcquires() throws Exception {
+        var contenderGuard =
+                JdbcSandboxExecutionGuard.builder(new ObLikeDataSource(h2))
+                        .lockTimeout(Duration.ofSeconds(5))
+                        .build();
+        SandboxIsolationKey k = key("poll-agent");
+
+        SandboxLease held = guard.tryEnter(k);
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            Future<SandboxLease> contender =
+                    pool.submit(
+                            () -> {
+                                SandboxLease lease = contenderGuard.tryEnter(k);
+                                lease.close();
+                                return lease;
+                            });
+            // Let the contender hit the duplicate-key branch and start backing off, then
+            // free the lock — the retry loop must pick the row up and acquire.
+            Thread.sleep(300);
+            held.close();
+            assertNotNull(contender.get(10, TimeUnit.SECONDS), "contender must eventually acquire");
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private void setSoleRowExpiryTo(long epochMillis) throws Exception {
         try (Connection conn = h2.getConnection();
                 PreparedStatement ps =
                         conn.prepareStatement("UPDATE " + LOCK_TABLE + " SET expires_at = ?")) {
-            ps.setTimestamp(1, expiry);
+            ps.setLong(1, epochMillis);
             assertEquals(1, ps.executeUpdate(), "exactly one lock row must exist");
         }
     }

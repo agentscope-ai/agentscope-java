@@ -40,15 +40,21 @@ import org.slf4j.LoggerFactory;
  * automatically released.
  *
  * <p><b>Fallback (issue #111):</b> when {@code GET_LOCK()} fails with a {@link SQLException}
- * (e.g. "function does not exist" on OceanBase), acquisition retries against a lock table
- * ({@code agentscope_distributed_locks}): purge of expired rows + {@code INSERT} with
- * primary-key contention and exponential backoff. Waiting for the lock until timeout does
- * <em>not</em> fall back — a table lock would contend with the same holder anyway. Fallback
- * lock rows carry an {@code expires_at} TTL (builder-configurable, default 10 minutes) so a
- * crashed holder's orphaned row cannot deadlock the key forever; the next acquirer purges
- * expired rows first.
+ * (e.g. "function does not exist" on OceanBase), acquisition retries against a dedicated
+ * lock table: purge of expired rows + {@code INSERT} with primary-key contention and
+ * exponential backoff. Waiting for the lock until timeout does <em>not</em> fall back — a
+ * table lock would contend with the same holder anyway. Fallback lock rows carry an
+ * {@code expires_at} TTL (builder-configurable, default 10 minutes) so a crashed holder's
+ * orphaned row cannot deadlock the key forever; the next acquirer purges expired rows
+ * first. Rows also carry a per-acquisition owner token: {@code close()} deletes only its
+ * own row, so a holder that overran its TTL cannot delete a successor's row.
  *
- * <p>The returned {@link SandboxLease#close()} releases the lock (table row delete, or
+ * <p>The fallback table is named {@code agentscope_sandbox_locks} — deliberately distinct
+ * from {@code AbstractJdbcDialect}'s {@code agentscope_distributed_locks}, whose schema
+ * (no {@code owner} column) would break this guard's inserts if both modules ever shared
+ * one database.
+ *
+ * <p>The returned {@link SandboxLease#close()} releases the lock (own table row delete, or
  * {@code RELEASE_LOCK()} plus connection close for the native path), ensuring the lock is
  * freed even if the caller forgets to release it.
  *
@@ -61,8 +67,12 @@ public final class JdbcSandboxExecutionGuard implements SandboxExecutionGuard {
 
     private static final String DEFAULT_KEY_PREFIX = "agentscope:sandbox:lock:";
 
-    /** Lock table backing the GET_LOCK-unavailable fallback (issue #111). */
-    private static final String LOCK_TABLE = "agentscope_distributed_locks";
+    /**
+     * Lock table backing the GET_LOCK-unavailable fallback (issue #111). Named distinctly
+     * from {@code AbstractJdbcDialect}'s {@code agentscope_distributed_locks}: that table
+     * has no {@code owner} column, and both modules could plausibly share one database.
+     */
+    private static final String LOCK_TABLE = "agentscope_sandbox_locks";
 
     /** Default TTL of a fallback table-lock row; bounds a crashed holder's orphaned row. */
     private static final Duration DEFAULT_TABLE_LOCK_TTL = Duration.ofMinutes(10);
@@ -139,29 +149,33 @@ public final class JdbcSandboxExecutionGuard implements SandboxExecutionGuard {
     /**
      * Acquires the named lock via the fallback lock table: purge this key's expired row,
      * then {@code INSERT} — primary-key contention means only one holder wins; losers back
-     * off exponentially and retry until the lock timeout expires.
+     * off exponentially and retry until the lock timeout expires. Each acquisition stamps a
+     * fresh owner token so its {@link TableLease} can never delete a successor's row.
      */
     private SandboxLease acquireTableLock(String lockName) throws InterruptedException {
         ensureLockTable();
+        String owner = java.util.UUID.randomUUID().toString();
         String purgeSql = "DELETE FROM " + LOCK_TABLE + " WHERE lock_name = ? AND expires_at < ?";
-        String insertSql = "INSERT INTO " + LOCK_TABLE + " (lock_name, expires_at) VALUES (?, ?)";
+        String insertSql =
+                "INSERT INTO " + LOCK_TABLE + " (lock_name, expires_at, owner) VALUES (?, ?, ?)";
         long deadline = System.currentTimeMillis() + lockTimeoutSeconds * 1000L;
         int backoff = INITIAL_BACKOFF_MS;
 
         while (true) {
             try (Connection conn = dataSource.getConnection()) {
+                long now = System.currentTimeMillis();
                 try (PreparedStatement purge = conn.prepareStatement(purgeSql)) {
                     purge.setString(1, lockName);
-                    purge.setTimestamp(2, java.sql.Timestamp.from(java.time.Instant.now()));
+                    purge.setLong(2, now);
                     purge.executeUpdate();
                 }
                 try (PreparedStatement insert = conn.prepareStatement(insertSql)) {
                     insert.setString(1, lockName);
-                    insert.setTimestamp(
-                            2, java.sql.Timestamp.from(java.time.Instant.now().plus(tableLockTtl)));
+                    insert.setLong(2, now + tableLockTtl.toMillis());
+                    insert.setString(3, owner);
                     insert.executeUpdate();
                     log.debug("[sandbox-guard] Acquired table lock: {}", lockName);
-                    return new TableLease(dataSource, lockName);
+                    return new TableLease(dataSource, lockName, owner);
                 }
             } catch (SQLException e) {
                 if (!isDuplicateKey(e)) {
@@ -185,11 +199,14 @@ public final class JdbcSandboxExecutionGuard implements SandboxExecutionGuard {
         if (lockTableEnsured) {
             return;
         }
+        // Expiry is epoch millis: portable across MySQL/OceanBase/H2, no timezone
+        // round-tripping, no TIMESTAMP 2038 ceiling.
         String ddl =
                 "CREATE TABLE IF NOT EXISTS "
                         + LOCK_TABLE
                         + " (lock_name VARCHAR(255) NOT NULL PRIMARY KEY,"
-                        + " expires_at TIMESTAMP NULL)";
+                        + " expires_at BIGINT NOT NULL,"
+                        + " owner VARCHAR(64) NOT NULL)";
         try (Connection conn = dataSource.getConnection();
                 Statement stmt = conn.createStatement()) {
             stmt.execute(ddl);
@@ -255,23 +272,31 @@ public final class JdbcSandboxExecutionGuard implements SandboxExecutionGuard {
         }
     }
 
-    /** Lease backed by a DELETE of the fallback lock-table row. */
+    /**
+     * Lease backed by a DELETE of this acquisition's own fallback lock-table row. The owner
+     * token in the WHERE clause matters: if this holder overran its TTL, its row was purged
+     * and re-inserted by a successor — a bare {@code DELETE ... WHERE lock_name = ?} would
+     * delete the successor's row and let a third acquirer in.
+     */
     private static final class TableLease implements SandboxLease {
 
         private final DataSource dataSource;
         private final String lockName;
+        private final String owner;
 
-        TableLease(DataSource dataSource, String lockName) {
+        TableLease(DataSource dataSource, String lockName, String owner) {
             this.dataSource = dataSource;
             this.lockName = lockName;
+            this.owner = owner;
         }
 
         @Override
         public void close() {
-            String deleteSql = "DELETE FROM " + LOCK_TABLE + " WHERE lock_name = ?";
+            String deleteSql = "DELETE FROM " + LOCK_TABLE + " WHERE lock_name = ? AND owner = ?";
             try (Connection conn = dataSource.getConnection();
                     PreparedStatement ps = conn.prepareStatement(deleteSql)) {
                 ps.setString(1, lockName);
+                ps.setString(2, owner);
                 ps.executeUpdate();
                 log.debug("[sandbox-guard] Released table lock: {}", lockName);
             } catch (SQLException e) {

@@ -21,9 +21,9 @@ import io.agentscope.harness.agent.sandbox.SandboxIsolationKey;
 import io.agentscope.harness.agent.sandbox.SandboxLease;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.sql.Timestamp;
 import java.time.Instant;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterAll;
@@ -35,10 +35,11 @@ import org.junit.jupiter.api.Test;
  * NOT picked up by surefire's default includes — run explicitly with {@code -Dtest}.
  *
  * <p>Issue #111 manual verification against a real MySQL 8 server (the local SIT container
- * on 127.0.0.1:13306): the GET_LOCK happy path must keep working unchanged, and the
- * fallback table-lock SQL (DDL, TIMESTAMP column, Timestamp parameter binding, primary-key
- * contention, expiry purge) must be accepted by genuine MySQL syntax. Everything runs in a
- * throwaway database that is dropped afterwards.
+ * on 127.0.0.1:13306): the GET_LOCK happy path must keep working unchanged (and must not
+ * fall back), and the fallback table-lock SQL (DDL with BIGINT-expiry/owner columns, Timestamp
+ * parameter binding, primary-key contention, expiry purge, owner-scoped release) must be
+ * accepted by genuine MySQL syntax. Everything runs against a throwaway table that is
+ * dropped afterwards.
  *
  * <p>Credentials come from {@code -Dwinai.it.mysql.url/user/password}.
  */
@@ -84,6 +85,18 @@ class LocalMysqlRealGuardManualIT {
         SandboxLease lease = guard.tryEnter(key("real-mysql-happy"));
         assertNotNull(lease);
         lease.close();
+        // No fallback may have fired on the happy path: the fallback table must not exist.
+        try (Connection conn = dataSource().getConnection();
+                Statement stmt = conn.createStatement();
+                ResultSet rs =
+                        stmt.executeQuery(
+                                "SELECT COUNT(*) FROM information_schema.tables"
+                                        + " WHERE table_schema = DATABASE()"
+                                        + " AND table_name = 'agentscope_sandbox_locks'")) {
+            rs.next();
+            org.junit.jupiter.api.Assertions.assertEquals(
+                    0, rs.getInt(1), "fallback table must stay absent on the native path");
+        }
     }
 
     @Test
@@ -94,14 +107,17 @@ class LocalMysqlRealGuardManualIT {
         // GET_LOCK works on this server, so the fallback SQL is driven directly with the
         // exact statements the guard uses, against a throwaway table.
         String lockName = "agentscope:sandbox:lock:global:real-fallback";
+        String owner = java.util.UUID.randomUUID().toString();
         String ddl =
                 "CREATE TABLE IF NOT EXISTS "
                         + TMP_TABLE
                         + " (lock_name VARCHAR(255) NOT NULL PRIMARY KEY,"
-                        + " expires_at TIMESTAMP NULL)";
+                        + " expires_at BIGINT NOT NULL,"
+                        + " owner VARCHAR(64) NOT NULL)";
         String purgeSql = "DELETE FROM " + TMP_TABLE + " WHERE lock_name = ? AND expires_at < ?";
-        String insertSql = "INSERT INTO " + TMP_TABLE + " (lock_name, expires_at) VALUES (?, ?)";
-        String deleteSql = "DELETE FROM " + TMP_TABLE + " WHERE lock_name = ?";
+        String insertSql =
+                "INSERT INTO " + TMP_TABLE + " (lock_name, expires_at, owner) VALUES (?, ?, ?)";
+        String deleteSql = "DELETE FROM " + TMP_TABLE + " WHERE lock_name = ? AND owner = ?";
 
         try (Connection conn = dataSource().getConnection()) {
             try (Statement stmt = conn.createStatement()) {
@@ -110,13 +126,15 @@ class LocalMysqlRealGuardManualIT {
             // First insert wins.
             try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
                 ps.setString(1, lockName);
-                ps.setTimestamp(2, Timestamp.from(Instant.now().plusSeconds(600)));
+                ps.setLong(2, Instant.now().plusSeconds(600).toEpochMilli());
+                ps.setString(3, owner);
                 ps.executeUpdate();
             }
             // Duplicate insert (a contender) must be a duplicate-key violation.
             try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
                 ps.setString(1, lockName);
-                ps.setTimestamp(2, Timestamp.from(Instant.now().plusSeconds(600)));
+                ps.setLong(2, Instant.now().plusSeconds(600).toEpochMilli());
+                ps.setString(3, java.util.UUID.randomUUID().toString());
                 try {
                     ps.executeUpdate();
                     org.junit.jupiter.api.Assertions.fail("expected duplicate-key violation");
@@ -130,12 +148,19 @@ class LocalMysqlRealGuardManualIT {
             // Expiry purge passes real MySQL syntax.
             try (PreparedStatement ps = conn.prepareStatement(purgeSql)) {
                 ps.setString(1, lockName);
-                ps.setTimestamp(2, Timestamp.from(Instant.now().minusSeconds(1)));
+                ps.setLong(2, Instant.now().minusSeconds(1).toEpochMilli());
                 ps.executeUpdate();
             }
-            // Release.
+            // Release only deletes the owner's own row.
             try (PreparedStatement ps = conn.prepareStatement(deleteSql)) {
                 ps.setString(1, lockName);
+                ps.setString(2, "not-the-owner");
+                org.junit.jupiter.api.Assertions.assertEquals(
+                        0, ps.executeUpdate(), "foreign owner must delete nothing");
+            }
+            try (PreparedStatement ps = conn.prepareStatement(deleteSql)) {
+                ps.setString(1, lockName);
+                ps.setString(2, owner);
                 ps.executeUpdate();
             }
         }
