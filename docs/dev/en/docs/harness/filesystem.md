@@ -27,6 +27,20 @@ Pick one with `filesystem(...)` on `HarnessAgent.Builder` (no call = mode 3 by d
 
 > `filesystem(...)` is mutually exclusive with `abstractFilesystem(...)`; the latter is an escape hatch for fully self-managed filesystems and rarely needed.
 
+## Two agent-facing filesystem profiles
+
+`HarnessAgent` derives one of two profiles from the configured backend (`AgentFilesystemProfile.AUTO`; override with `agentFilesystemProfile(...)`):
+
+| Profile | Agent-facing `workspaceFs` | Internal `platformFs` | Metadata in agent path space? |
+|---------|----------------------------|-----------------------|-------------------------------|
+| Shell workspace (modes 2 and 3) | The single real workspace/sandbox backend, shared by file tools and shell | Routed filesystem used only by framework services | No |
+| Virtual routed (mode 1) | The routed `CompositeFilesystem` | Same as `workspaceFs` | Yes, as virtual paths |
+
+- **Shell workspace.** A shell command is an arbitrary program: paths appear in arguments, scripts, config files, environment variables and binaries, so no wrapper can reliably rewrite metadata routes for it. File tools, artifact delivery and shell therefore use the same real filesystem and the same spellings. Metadata such as `memory/`, `skills/`, `plans/`, `AGENTS.md` and `MEMORY.md` is **not** reachable through file tools or shell. It is exposed through `memory_search` / `memory_get` / `memory_save`, skill loading, plan tools and context injection; `AGENTS.md` content is injected as project rules. `CompositeFilesystem` remains a framework-internal metadata namespace router for `WorkspaceManager`, memory, skill, plan and thread services. No workspace-prefix-to-`.` rewriting is applied: file tools pass the exact path to the real filesystem, just as the shell does. Listing the workspace root resolves to the workspace, never the container root.
+- **Virtual routed.** With no shell backend there is no split-brain risk. The routed `CompositeFilesystem` is the one filesystem the agent sees, so metadata paths are ordinary virtual paths. `.` addresses the workspace root; `/` remains the backend's explicit virtual/container root.
+
+Local overlay namespace and `PathPolicy` behaviour is unchanged: workspace-relative keys stay scoped by user/session and absolute paths are still checked against `LocalFsMode`.
+
 ---
 
 ### Mode 1: shared store (`RemoteFilesystemSpec`)

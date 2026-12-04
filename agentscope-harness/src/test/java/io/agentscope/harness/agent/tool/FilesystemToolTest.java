@@ -245,6 +245,15 @@ class FilesystemToolTest {
     }
 
     @Test
+    void listFiles_rootEntry_keepsSlashAsName() {
+        when(filesystem.ls(RT, "/")).thenReturn(LsResult.success(List.of(FileInfo.ofDir("/", ""))));
+
+        ToolResultBlock result = tool.listFiles(RT, "/");
+        assertEquals(ToolResultState.SUCCESS, result.getState());
+        assertTrue(textOf(result).contains("[DIR]  /"), textOf(result));
+    }
+
+    @Test
     void readFile_omittedOffsetAndLimit_defaultToZero() {
         when(filesystem.read(eq(RT), eq("f.txt"), eq(0), eq(0)))
                 .thenReturn(ReadResult.success(new FileData("hello", "utf-8")));

@@ -71,6 +71,7 @@ import io.agentscope.harness.agent.coordination.LocalPeriodicGate;
 import io.agentscope.harness.agent.coordination.PeriodicGate;
 import io.agentscope.harness.agent.coordination.StoreBackedPeriodicGate;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
+import io.agentscope.harness.agent.filesystem.AgentFilesystemProfile;
 import io.agentscope.harness.agent.filesystem.CompositeFilesystem;
 import io.agentscope.harness.agent.filesystem.OverlayFilesystem;
 import io.agentscope.harness.agent.filesystem.RoutedSandboxFilesystem;
@@ -213,6 +214,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
     private final ReActAgent delegate;
     private final String namespaceAgentId;
     private final WorkspaceManager workspaceManager;
+    private final AbstractFilesystem workspaceFilesystem;
     private final BiFunction<String, String, WorkspaceManager> workspaceFactory;
     private final WorkspaceIndex ownedWorkspaceIndex;
     private final SandboxContext defaultSandboxContext;
@@ -250,6 +252,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
             ReActAgent delegate,
             String namespaceAgentId,
             WorkspaceManager workspaceManager,
+            AbstractFilesystem workspaceFilesystem,
             BiFunction<String, String, WorkspaceManager> workspaceFactory,
             WorkspaceIndex ownedWorkspaceIndex,
             SandboxContext defaultSandboxContext,
@@ -270,6 +273,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
         this.namespaceAgentId = namespaceAgentId;
         this.ownedMcpToolkit = ownedMcpToolkit;
         this.workspaceManager = workspaceManager;
+        this.workspaceFilesystem = workspaceFilesystem;
         this.workspaceFactory = workspaceFactory;
         this.ownedWorkspaceIndex = ownedWorkspaceIndex;
         this.defaultSandboxContext = defaultSandboxContext;
@@ -312,6 +316,20 @@ public class HarnessAgent implements Agent, AutoCloseable {
     /** Returns the workspace manager bound to this agent, or {@code null} if not configured. */
     public WorkspaceManager getWorkspaceManager() {
         return workspaceManager;
+    }
+
+    /**
+     * Filesystem exposed to file tools, artifact delivery and shell. In the shell workspace profile
+     * this is the primary real filesystem, while {@link #getWorkspaceManager()} keeps the internal
+     * metadata-routed platform filesystem.
+     */
+    AbstractFilesystem workspaceFilesystem() {
+        return workspaceFilesystem;
+    }
+
+    /** Path normalizer used by the agent-facing file tools. */
+    WorkspacePathNormalizer pathNormalizer() {
+        return pathNormalizer;
     }
 
     /**
@@ -1622,6 +1640,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
         RemoteFilesystemSpec remoteFilesystemSpec;
         LocalFilesystemSpec localFilesystemSpec;
         final Map<String, AbstractFilesystem> filesystemRoutes = new LinkedHashMap<>();
+        AgentFilesystemProfile agentFilesystemProfile = AgentFilesystemProfile.AUTO;
 
         // Legacy state persistence and sandbox infrastructure slots. Native conversation
         // recovery always uses ThreadJournalStore, independently of this optional backend.
@@ -2276,11 +2295,27 @@ public class HarnessAgent implements Agent, AutoCloseable {
          * RoutedSandboxFilesystem} so {@code shell_execute} still targets the sandbox. Otherwise
          * the route is applied via {@link CompositeFilesystem}.
          *
+         * <p>Routes are part of the framework's internal metadata namespace. In {@link
+         * AgentFilesystemProfile#SHELL_WORKSPACE} mode they are not exposed to agent-facing file
+         * tools or shell: those use the primary real filesystem instead. In {@link
+         * AgentFilesystemProfile#VIRTUAL_ROUTED} mode the routes remain part of the virtual
+         * filesystem the agent sees.
+         *
          * @param prefix path prefix for the route (e.g. {@code "memory-stores/notes/"})
          * @param filesystem backend serving paths under {@code prefix}
          */
         public Builder filesystemRoute(String prefix, AbstractFilesystem filesystem) {
             this.filesystemRoutes.put(prefix, filesystem);
+            return this;
+        }
+
+        /**
+         * Selects how agent-facing tools relate to the internal metadata namespace. Defaults to
+         * {@link AgentFilesystemProfile#AUTO}: shell-capable backends use a single real workspace
+         * for file tools and shell, while shell-less backends keep the routed virtual filesystem.
+         */
+        public Builder agentFilesystemProfile(AgentFilesystemProfile profile) {
+            this.agentFilesystemProfile = profile != null ? profile : AgentFilesystemProfile.AUTO;
             return this;
         }
 
@@ -3056,6 +3091,11 @@ public class HarnessAgent implements Agent, AutoCloseable {
             } else if (!filesystemRoutes.isEmpty()) {
                 filesystem = withFilesystemRoutes(filesystem, filesystemRoutes);
             }
+            // platformFs keeps the metadata routes for framework services; workspaceFs is the
+            // single real filesystem shared by file tools, artifact delivery and shell when the
+            // primary backend can execute commands.
+            AgentFilesystemProfile.Layout fsLayout = agentFilesystemProfile.resolve(filesystem);
+            AbstractFilesystem workspaceFs = fsLayout.workspaceFs();
             WorkspaceManager wsManager =
                     new WorkspaceManager(resolvedWorkspace, filesystem, workspaceIndex, nsFactory);
             wsManager.validate();
@@ -3117,10 +3157,11 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                 effectiveDisableMemoryHooks);
                 markdownMw.setAdditionalContextFiles(additionalContextFiles);
                 markdownMw.setArtifactDeliveryEnabled(artifactDeliveryEnabled);
+                markdownMw.setShellWorkspace(fsLayout.shellWorkspace());
                 inner.middleware(markdownMw);
             }
             if (!disableAtPathExpansion) {
-                inner.middleware(new AtPathExpansionMiddleware(wsManager));
+                inner.middleware(new AtPathExpansionMiddleware(wsManager, workspaceFs));
             }
             if (journalEnabled) {
                 inner.journalAgentId(resolvedAgentId);
@@ -3189,7 +3230,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
             }
             ToolResultEvictionMiddleware contextEviction =
                     !disableToolResultEviction && toolResultEvictionConfig != null
-                            ? new ToolResultEvictionMiddleware(filesystem, toolResultEvictionConfig)
+                            ? new ToolResultEvictionMiddleware(
+                                    workspaceFs, toolResultEvictionConfig)
                             : null;
             if (!disableRepeatedFailureGuard) {
                 inner.middleware(new io.agentscope.harness.agent.middleware.RepeatedFailureGuard());
@@ -3302,7 +3344,12 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                         : new WorkspaceThreadJournalStore(wsManager)));
             }
             WorkspacePathNormalizer pathNormalizer;
-            if (filesystem instanceof OverlayFilesystem ov
+            if (fsLayout.shellWorkspace() && !runsOnHostShell(workspaceFs)) {
+                // Real sandbox workspace: file tools and shell must resolve the same spelling.
+                // Do not rewrite an absolute workspace root to "." — the routed composite that
+                // used to turn that into a container-root listing is gone from this path.
+                pathNormalizer = WorkspacePathNormalizer.passthrough();
+            } else if (workspaceFs instanceof OverlayFilesystem ov
                     && ov.getUpper() instanceof LocalFilesystemWithShell) {
                 // Local overlay mode. ShellAwareOverlay is instanceof AbstractSandboxFilesystem,
                 // so this branch must come before the sandbox check below to avoid using the
@@ -3314,7 +3361,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 pathNormalizer =
                         WorkspacePathNormalizer.of(
                                 resolvedWorkspace.toAbsolutePath().toString(), nsFactory);
-            } else if (filesystem instanceof AbstractSandboxFilesystem) {
+            } else if (workspaceFs instanceof AbstractSandboxFilesystem) {
                 pathNormalizer =
                         WorkspacePathNormalizer.forSandbox(
                                 defaultSandboxContext != null
@@ -3326,16 +3373,16 @@ public class HarnessAgent implements Agent, AutoCloseable {
             }
             if (!disableFilesystemTools) {
                 agentToolkit.registerTool(
-                        new FilesystemTool(filesystem, pathNormalizer, readFileMaxChars));
+                        new FilesystemTool(workspaceFs, pathNormalizer, readFileMaxChars));
             }
             if (artifactDeliveryEnabled) {
                 agentToolkit.registerTool(
                         new ArtifactDeliveryTool(
-                                filesystem, pathNormalizer, artifactDeliveryTarget));
+                                workspaceFs, pathNormalizer, artifactDeliveryTarget));
             }
             if (!disableShellTool
-                    && FilesystemUtils.primaryBackend(filesystem)
-                            instanceof AbstractSandboxFilesystem sandbox) {
+                    && fsLayout.shellEnabled()
+                    && workspaceFs instanceof AbstractSandboxFilesystem sandbox) {
                 agentToolkit.registerTool(new ShellExecuteTool(sandbox));
             }
             if (!disableWebTools) {
@@ -3565,6 +3612,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
                     delegate,
                     resolvedAgentId,
                     wsManager,
+                    workspaceFs,
                     workspaceFactoryFn,
                     workspaceIndex,
                     defaultSandboxContext,
