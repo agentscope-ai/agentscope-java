@@ -31,6 +31,7 @@ import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.nio.file.Path;
 import java.util.List;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -38,6 +39,15 @@ import org.junit.jupiter.api.io.TempDir;
 class WorkspaceContextMiddlewareShellProfilePromptTest {
 
     @TempDir Path workspace;
+    private WorkspaceManager workspaceManager;
+
+    @AfterEach
+    void closeWorkspaceManager() {
+        if (workspaceManager != null) {
+            workspaceManager.close();
+            workspaceManager = null;
+        }
+    }
 
     @Test
     void shellProfileUsesToolsAndContextInsteadOfMetadataPaths() {
@@ -85,11 +95,13 @@ class WorkspaceContextMiddlewareShellProfilePromptTest {
         when(fs.read(any(), anyString(), anyInt(), anyInt()))
                 .thenReturn(ReadResult.success(new FileData("", "utf-8")));
         when(fs.glob(any(), anyString(), anyString())).thenReturn(GlobResult.success(List.of()));
-        return new WorkspaceManager(workspace, fs) {
-            @Override
-            public String readAgentsMd(RuntimeContext rc) {
-                return agentsContent;
-            }
-        };
+        workspaceManager =
+                new WorkspaceManager(workspace, fs) {
+                    @Override
+                    public String readAgentsMd(RuntimeContext rc) {
+                        return agentsContent;
+                    }
+                };
+        return workspaceManager;
     }
 }

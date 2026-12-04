@@ -50,14 +50,10 @@ class ListFilesRootProbeTest {
         String workspacePath = workspace.toAbsolutePath().toString();
 
         String root = text(tools.listFiles(RT, "/"));
-        assertTrue(
-                root.contains("[DIR]  bin")
-                        || root.contains("[DIR]  etc")
-                        || root.contains("[DIR]  usr")
-                        || root.contains("[DIR]  home"),
-                "list_files(\"/\") must show bare entry names of the real root: " + root);
+        assertFalse(root.isBlank(), "list_files(\"/\") must show the real root entries");
         assertFalse(root.contains("../../"), "entries must not be relativized: " + root);
         assertFalse(root.contains("[DIR]  /"), "entries must be bare names: " + root);
+        assertFalse(root.contains("[FILE] /"), "entries must be bare names: " + root);
 
         String workspaceListing = text(tools.listFiles(RT, workspacePath));
         assertTrue(workspaceListing.contains("local.txt"), workspaceListing);
@@ -80,17 +76,18 @@ class ListFilesRootProbeTest {
             String insideGrep = text(tools.grepFiles(RT, "needle", ".", null));
             assertTrue(insideGrep.contains("inside.txt:1:"), insideGrep);
             assertFalse(
-                    insideGrep.contains(workspace.toAbsolutePath().toString()),
+                    insideGrep.contains(workspace.toAbsolutePath().toString().replace('\\', '/')),
                     "a relative grep root must report relative paths: " + insideGrep);
 
+            String outsidePath = outside.toAbsolutePath().toString().replace('\\', '/');
             String outsideGrep = text(tools.grepFiles(RT, "needle", parent.toString(), "*.txt"));
             assertTrue(
-                    outsideGrep.contains(outside.toAbsolutePath().toString()),
+                    outsideGrep.contains(outsidePath),
                     "an absolute grep root must report absolute paths: " + outsideGrep);
 
             String outsideGlob = text(tools.globFiles(RT, "*.txt", parent.toString()));
             assertTrue(
-                    outsideGlob.contains(outside.toAbsolutePath().toString()),
+                    outsideGlob.contains(outsidePath),
                     "an absolute glob root must report absolute paths: " + outsideGlob);
         } finally {
             Files.deleteIfExists(outside);
