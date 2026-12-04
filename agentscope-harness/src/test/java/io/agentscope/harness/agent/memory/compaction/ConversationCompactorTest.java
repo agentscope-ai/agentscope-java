@@ -244,6 +244,12 @@ class ConversationCompactorTest {
         assertTrue(coveredIds.contains(earlierUser.getId()));
         assertTrue(coveredIds.contains(turnAssistant.getId()));
         assertTrue(coveredIds.contains(turnTool.getId()));
+        assertEquals(
+                latestUser.getId(),
+                compacted
+                        .get(0)
+                        .getMetadata()
+                        .get(ConversationCompactor.CARRIED_LATEST_USER_ID_METADATA_KEY));
     }
 
     /**
@@ -270,6 +276,11 @@ class ConversationCompactorTest {
         assertTrue(
                 text(compacted.get(0)).contains("The summary was written without seeing them"),
                 "adjacent boundary shift should keep the standard unseen-tail footer");
+        assertFalse(
+                compacted
+                        .get(0)
+                        .getMetadata()
+                        .containsKey(ConversationCompactor.CARRIED_LATEST_USER_ID_METADATA_KEY));
     }
 
     /**
@@ -329,11 +340,235 @@ class ConversationCompactorTest {
         assertTrue(userPos >= 0, "second compaction must still include the carried Human turn");
         assertTrue(stepPos > userPos, "carried Human turn must precede retained steps in prompt");
         assertEquals(latestUser.getId(), second.get(1).getId());
+        assertEquals(
+                latestUser.getId(),
+                first.get(0)
+                        .getMetadata()
+                        .get(ConversationCompactor.CARRIED_LATEST_USER_ID_METADATA_KEY));
+        assertEquals(
+                latestUser.getId(),
+                second.get(0)
+                        .getMetadata()
+                        .get(ConversationCompactor.CARRIED_LATEST_USER_ID_METADATA_KEY));
         assertFalse(
                 fixture.flushInputs.get(1).stream()
                         .map(Msg::getId)
                         .toList()
                         .contains(latestUser.getId()));
+    }
+
+    /**
+     * Verifies that after a carried compaction, re-triggering compaction when no new non-summary
+     * messages fall before the cutoff (both {@code latestUser == cutoff - 1} via tool-pair
+     * adjustment and {@code latestUser == cutoff}) skips summarization instead of re-summarizing
+     * only the prior summary with a degraded footer.
+     */
+    @Test
+    void compactIfNeeded_skipsNoOpReCompactionWhenPriorSummaryAlreadyCarriedLatestUser() {
+        Fixture fixture = new Fixture();
+        Msg latestUser = message("LONG_TASK_REQUEST");
+        Msg tailCall =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(
+                                ToolUseBlock.builder()
+                                        .id("call-tail")
+                                        .name("inspect")
+                                        .input(Map.of())
+                                        .build())
+                        .build();
+        Msg tailResult =
+                Msg.builder()
+                        .role(MsgRole.TOOL)
+                        .content(
+                                ToolResultBlock.builder()
+                                        .id("call-tail")
+                                        .name("inspect")
+                                        .output(TextBlock.builder().text("large result").build())
+                                        .build())
+                        .build();
+
+        List<Msg> first =
+                fixture.compact(
+                        List.of(
+                                padded("OLDER"),
+                                latestUser,
+                                assistant("STEP_1" + PAD),
+                                tailCall,
+                                tailResult));
+        assertEquals(4, first.size());
+        assertEquals(1, fixture.model.inputs.size());
+        assertEquals(1, fixture.flushInputs.size());
+
+        // keepMessages=1 => rawCutoff=3 (TOOL) -> findSafeCutoffPoint adjusts cutoff to 2
+        // (latestUser == cutoff - 1), leaving only the prior summary in replacedPrefix.
+        CompactionConfig adjacentConfig =
+                CompactionConfig.builder()
+                        .triggerMessages(3)
+                        .triggerTokens(0)
+                        .keepMessages(1)
+                        .keepTokens(0)
+                        .summaryPrompt("SUMMARY_INPUT:\n{messages}")
+                        .flushBeforeCompact(true)
+                        .truncateArgs(null)
+                        .prune(null)
+                        .build();
+        Optional<List<Msg>> adjacentRetry =
+                fixture.compactor
+                        .compactIfNeeded(
+                                fixture.runtimeContext, first, adjacentConfig, "agent-id", "s")
+                        .block();
+        assertTrue(adjacentRetry.isEmpty());
+        assertEquals(1, fixture.model.inputs.size());
+        assertEquals(1, fixture.flushInputs.size());
+
+        // keepMessages=3 => cutoff=1 (latestUser == cutoff), also leaving only the prior summary.
+        CompactionConfig atCutoffConfig =
+                CompactionConfig.builder()
+                        .triggerMessages(3)
+                        .triggerTokens(0)
+                        .keepMessages(3)
+                        .keepTokens(0)
+                        .summaryPrompt("SUMMARY_INPUT:\n{messages}")
+                        .flushBeforeCompact(true)
+                        .truncateArgs(null)
+                        .prune(null)
+                        .build();
+        Optional<List<Msg>> atCutoffRetry =
+                fixture.compactor
+                        .compactIfNeeded(
+                                fixture.runtimeContext, first, atCutoffConfig, "agent-id", "s")
+                        .block();
+        assertTrue(atCutoffRetry.isEmpty());
+        assertEquals(1, fixture.model.inputs.size());
+        assertEquals(1, fixture.flushInputs.size());
+    }
+
+    /**
+     * Verifies that once a new genuine user turn arrives after a carried compaction, the previous
+     * carried user message is retired into memory flush and covered_messages and the new summary
+     * clears the carried marker when the new user shifts cleanly into the tail.
+     */
+    @Test
+    void compactIfNeeded_clearsCarriedMarkerAndRetiresOldUserOnNewUserTurn() {
+        Fixture fixture = new Fixture();
+        Msg firstUser = message("FIRST_TASK");
+        List<Msg> first =
+                fixture.compact(
+                        List.of(
+                                padded("OLDER"),
+                                firstUser,
+                                assistant("STEP_1" + PAD),
+                                assistant("STEP_2"),
+                                assistant("STEP_3")));
+
+        Msg secondUser = message("BRAND_NEW_TASK");
+        List<Msg> secondInput = new ArrayList<>(first);
+        secondInput.add(assistant("STEP_4" + PAD));
+        secondInput.add(secondUser);
+        secondInput.add(assistant("NEXT_1"));
+        secondInput.add(assistant("NEXT_2"));
+
+        List<Msg> second = fixture.compact(secondInput);
+
+        String secondPrompt = fixture.model.prompt(1);
+        assertTrue(secondPrompt.contains("Human: FIRST_TASK"));
+        assertFalse(secondPrompt.contains("BRAND_NEW_TASK"));
+        assertEquals(secondUser.getId(), second.get(1).getId());
+        assertTrue(
+                text(second.get(0)).contains("The summary was written without seeing them"),
+                "new adjacent user turn should restore the standard unseen-tail footer");
+        assertFalse(
+                second.get(0)
+                        .getMetadata()
+                        .containsKey(ConversationCompactor.CARRIED_LATEST_USER_ID_METADATA_KEY));
+
+        List<String> secondFlushedIds =
+                fixture.flushInputs.get(1).stream().map(Msg::getId).toList();
+        assertTrue(secondFlushedIds.contains(firstUser.getId()));
+        assertFalse(secondFlushedIds.contains(secondUser.getId()));
+
+        List<?> secondCoveredIds =
+                (List<?>) second.get(0).getMetadata().get("context.covered_messages");
+        assertTrue(secondCoveredIds.contains(firstUser.getId()));
+        assertFalse(secondCoveredIds.contains(secondUser.getId()));
+    }
+
+    /**
+     * Verifies that a pure single-turn session (with {@code latestUser == 0} and no earlier
+     * conversation prefix) keeps the user message in both the summarization input and tail.
+     */
+    @Test
+    void compactIfNeeded_singleTurnWithoutEarlierHistoryKeepsLatestUserInSummaryAndTail() {
+        Fixture fixture = new Fixture();
+        Msg onlyUser = message("SINGLE_TURN_GOAL");
+        Msg step1 = assistant("STEP_1" + PAD);
+
+        List<Msg> compacted =
+                fixture.compact(List.of(onlyUser, step1, assistant("STEP_2"), assistant("STEP_3")));
+
+        String prompt = fixture.model.prompt(0);
+        int userPos = prompt.indexOf("Human: SINGLE_TURN_GOAL");
+        int stepPos = prompt.indexOf("AI: STEP_1");
+        assertTrue(userPos >= 0);
+        assertTrue(stepPos > userPos);
+        assertEquals(onlyUser.getId(), compacted.get(1).getId());
+        assertEquals(
+                onlyUser.getId(),
+                compacted
+                        .get(0)
+                        .getMetadata()
+                        .get(ConversationCompactor.CARRIED_LATEST_USER_ID_METADATA_KEY));
+        assertEquals(
+                List.of(step1.getId()),
+                fixture.flushInputs.get(0).stream().map(Msg::getId).toList());
+        assertEquals(
+                List.of(step1.getId()),
+                compacted.get(0).getMetadata().get("context.covered_messages"));
+    }
+
+    /**
+     * Verifies that when {@code findSafeCutoffPoint} advances past trailing orphaned TOOL messages
+     * to {@code messages.size()}, carrying the latest user message produces the carried-only footer
+     * without claiming unseen post-cutoff messages follow.
+     */
+    @Test
+    void compactIfNeeded_usesCarriedOnlyFooterWhenCutoffReachesEndOfMessages() {
+        Fixture fixture = new Fixture();
+        Msg latestUser = message("CURRENT_REQUEST");
+        CompactionConfig singleTailConfig =
+                CompactionConfig.builder()
+                        .triggerMessages(3)
+                        .triggerTokens(0)
+                        .keepMessages(1)
+                        .keepTokens(0)
+                        .summaryPrompt("SUMMARY_INPUT:\n{messages}")
+                        .flushBeforeCompact(true)
+                        .truncateArgs(null)
+                        .prune(null)
+                        .build();
+
+        List<Msg> compacted =
+                fixture.compactor
+                        .compactIfNeeded(
+                                fixture.runtimeContext,
+                                List.of(
+                                        padded("OLDER"),
+                                        latestUser,
+                                        assistant("WORK" + PAD),
+                                        toolResult("orphan_tool", "output")),
+                                singleTailConfig,
+                                "agent-id",
+                                "session-id")
+                        .block()
+                        .orElseThrow();
+
+        assertEquals(2, compacted.size());
+        assertEquals(latestUser.getId(), compacted.get(1).getId());
+        String summaryText = text(compacted.get(0));
+        assertTrue(summaryText.contains("The user message that follows this summary"));
+        assertTrue(summaryText.contains("already included in the summary above"));
+        assertFalse(summaryText.contains("remaining messages that follow it"));
     }
 
     /**

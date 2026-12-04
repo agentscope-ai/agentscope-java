@@ -39,6 +39,7 @@ import io.agentscope.harness.agent.middleware.CompactionMiddleware;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -76,6 +77,12 @@ public class ConversationCompactor {
     /** Metadata marker preventing an existing preview from being pruned again. */
     static final String TOOL_RESULT_PRUNED_METADATA_KEY =
             "agentscope.compaction.tool_result_pruned";
+
+    /**
+     * Metadata key recording the ID of the latest genuine user message when it was kept in the
+     * summarization input for provenance while simultaneously carried verbatim into the tail.
+     */
+    static final String CARRIED_LATEST_USER_ID_METADATA_KEY = "context.carried_latest_user_id";
 
     private final Model model;
     private final MemoryFlushManager flushManager;
@@ -289,25 +296,15 @@ public class ConversationCompactor {
 
         // Keep prior summaries in the summarization input so each compaction builds on the
         // previous one, but exclude them from memory flushing to avoid duplicate extraction.
-        List<Msg> summaryInput = new ArrayList<>(messages.subList(0, cutoff));
-        List<Msg> tail = new ArrayList<>(messages.subList(cutoff, messages.size()));
-        int latestUser = findLatestUserInput(messages);
-        boolean carriedLatestUser = latestUser >= 0 && latestUser < cutoff - 1;
-        List<Msg> replacedPrefix = new ArrayList<>(summaryInput);
-        if (latestUser >= 0 && latestUser == cutoff - 1) {
-            // Adjacent to tail: shifting the split boundary avoids both a hole and overlap.
-            Msg latest = summaryInput.remove(latestUser);
-            replacedPrefix.remove(latestUser);
-            tail.add(0, latest);
-        } else if (carriedLatestUser) {
-            // Keep the latest user input in summaryInput so subsequent AI/Tool turns retain
-            // their Human provenance, while still carrying it verbatim in the preserved tail.
-            tail.add(0, replacedPrefix.remove(latestUser));
-        }
-        if (replacedPrefix.isEmpty()) {
+        CompactionPartition partition = partitionMessages(messages, cutoff);
+        if (partition.skipSummarization()) {
             return Mono.just(lightweightResult(messages, conversationMessages));
         }
-        boolean hasUnseenTail = carriedLatestUser ? cutoff < messages.size() : !tail.isEmpty();
+        List<Msg> summaryInput = partition.summaryInput();
+        List<Msg> replacedPrefix = partition.replacedPrefix();
+        List<Msg> tail = partition.tail();
+        Msg carriedLatestUser = partition.carriedLatestUser();
+        boolean hasUnseenTail = partition.hasUnseenTail();
         List<Msg> flushInput = filterSummaryMessages(replacedPrefix);
 
         log.info(
@@ -361,21 +358,24 @@ public class ConversationCompactor {
                                         "Compaction kept lightweight reductions without a summary");
                                 return lightweightResult(messages, conversationMessages);
                             }
+                            Map<String, Object> summaryMetadata = new LinkedHashMap<>();
+                            summaryMetadata.put("context.summary_version", 1);
+                            summaryMetadata.put(
+                                    "context.covered_messages",
+                                    replacedPrefix.stream().map(Msg::getId).toList());
+                            summaryMetadata.put("context.summary_model", model.getModelName());
+                            if (carriedLatestUser != null && carriedLatestUser.getId() != null) {
+                                summaryMetadata.put(
+                                        CARRIED_LATEST_USER_ID_METADATA_KEY,
+                                        carriedLatestUser.getId());
+                            }
                             Msg summaryMsg =
                                     buildSummaryMessage(
                                                     summary.get(),
                                                     historyReference,
                                                     hasUnseenTail,
-                                                    carriedLatestUser)
-                                            .withMetadata(
-                                                    Map.of(
-                                                            "context.summary_version", 1,
-                                                            "context.covered_messages",
-                                                                    replacedPrefix.stream()
-                                                                            .map(Msg::getId)
-                                                                            .toList(),
-                                                            "context.summary_model",
-                                                                    model.getModelName()));
+                                                    carriedLatestUser != null)
+                                            .withMetadata(Map.copyOf(summaryMetadata));
                             List<Msg> compacted = new ArrayList<>();
                             compacted.add(summaryMsg);
                             compacted.addAll(tail);
@@ -477,6 +477,78 @@ public class ConversationCompactor {
             return 0;
         }
         return messages.size() - keepMessages;
+    }
+
+    private record CompactionPartition(
+            List<Msg> summaryInput,
+            List<Msg> replacedPrefix,
+            List<Msg> tail,
+            Msg carriedLatestUser,
+            boolean hasUnseenTail,
+            boolean skipSummarization) {}
+
+    private static CompactionPartition partitionMessages(List<Msg> messages, int cutoff) {
+        List<Msg> summaryInput = new ArrayList<>(messages.subList(0, cutoff));
+        List<Msg> replacedPrefix = new ArrayList<>(summaryInput);
+        List<Msg> tail = new ArrayList<>(messages.subList(cutoff, messages.size()));
+
+        int latestUser = findLatestUserInput(messages);
+        Msg latestUserMsg = latestUser >= 0 ? messages.get(latestUser) : null;
+        boolean alreadyCarriedInPrefix =
+                latestUserMsg != null
+                        && latestUser <= cutoff
+                        && hasCarriedLatestUser(
+                                messages.subList(0, Math.min(latestUser, cutoff)), latestUserMsg);
+
+        Msg carriedLatestUser = null;
+        if (latestUser >= 0 && latestUser == cutoff - 1 && !alreadyCarriedInPrefix) {
+            // Adjacent to tail and not yet seen by a prior summary: shifting the split boundary
+            // avoids both a hole and overlap.
+            Msg latest = summaryInput.remove(latestUser);
+            replacedPrefix.remove(latestUser);
+            tail.add(0, latest);
+        } else if (latestUser >= 0 && latestUser < cutoff) {
+            // Keep the latest user input in summaryInput so subsequent AI/Tool turns (or a prior
+            // summary that already carried it) retain their Human provenance, while still
+            // carrying it verbatim in the preserved tail.
+            carriedLatestUser = replacedPrefix.remove(latestUser);
+            tail.add(0, carriedLatestUser);
+        } else if (latestUser == cutoff && alreadyCarriedInPrefix) {
+            // The latest user message is already at tail[0] and was included in a prior summary
+            // in the prefix; include it in summaryInput if summarization proceeds.
+            carriedLatestUser = latestUserMsg;
+            summaryInput.add(carriedLatestUser);
+        }
+
+        boolean skipSummarization =
+                replacedPrefix.isEmpty()
+                        || (alreadyCarriedInPrefix
+                                && filterSummaryMessages(replacedPrefix).isEmpty());
+        boolean hasUnseenTail = carriedLatestUser != null ? tail.size() > 1 : !tail.isEmpty();
+
+        return new CompactionPartition(
+                summaryInput,
+                replacedPrefix,
+                tail,
+                carriedLatestUser,
+                hasUnseenTail,
+                skipSummarization);
+    }
+
+    private static boolean hasCarriedLatestUser(List<Msg> prefix, Msg latestUserMsg) {
+        String latestUserId = latestUserMsg.getId();
+        if (latestUserId == null) {
+            return false;
+        }
+        for (Msg msg : prefix) {
+            if (SUMMARY_MSG_NAME.equals(msg.getName())
+                    && msg.getMetadata() != null
+                    && latestUserId.equals(
+                            msg.getMetadata().get(CARRIED_LATEST_USER_ID_METADATA_KEY))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static int findLatestUserInput(List<Msg> messages) {
@@ -748,9 +820,11 @@ public class ConversationCompactor {
      *
      * <p>Both variants carry the same continuation preamble: the summary is established
      * background, and the model continues from it directly — no recap, no fresh greeting, no
-     * mention of the summarization step itself. When a preserved tail follows ({@code
-     * preservedTail}), a closing note states that those messages are newer than the summary,
-     * which was written without seeing them.
+     * mention of the summarization step itself. When unseen post-cutoff messages follow ({@code
+     * hasUnseenTail}), a closing note states that those messages are newer than the summary, which
+     * was written without seeing them. When {@code carriedLatestUser} is {@code true}, the note
+     * clarifies that the first following user message was carried forward verbatim and was already
+     * included in the summary above.
      *
      * <p>The message name is set to {@link #SUMMARY_MSG_NAME} so hooks can identify generated
      * summaries, and the stable content-based ID keeps repeated summaries identifiable.
@@ -759,10 +833,20 @@ public class ConversationCompactor {
         return buildSummaryMessage(summary, historyReference, preservedTail, false);
     }
 
+    /**
+     * Builds a USER summary message, distinguishing a carried-forward latest user message (already
+     * included in the summary) from unseen post-cutoff tail messages.
+     *
+     * @param summary condensed summary text produced by the summarization model
+     * @param historyReference optional logical history lookup hint, or {@code null}
+     * @param hasUnseenTail whether any post-cutoff messages not seen by the summary follow
+     * @param carriedLatestUser whether {@code tail[0]} is the latest genuine user message carried
+     *     forward verbatim after also being included in the summarization input
+     */
     static Msg buildSummaryMessage(
             String summary,
             String historyReference,
-            boolean preservedTail,
+            boolean hasUnseenTail,
             boolean carriedLatestUser) {
         String historyHint =
                 historyReference == null
@@ -779,7 +863,7 @@ public class ConversationCompactor {
                         + "summarization.\n\n<summary>\n"
                         + summary
                         + "\n</summary>";
-        if (carriedLatestUser && preservedTail) {
+        if (carriedLatestUser && hasUnseenTail) {
             content +=
                     "\n\nThe first user message following this summary is the latest user input "
                             + "carried forward verbatim so its exact wording and constraints "
@@ -793,7 +877,7 @@ public class ConversationCompactor {
                     "\n\nThe user message that follows this summary is the latest user input "
                             + "carried forward verbatim so its exact wording and constraints "
                             + "remain intact (it was already included in the summary above).";
-        } else if (preservedTail) {
+        } else if (hasUnseenTail) {
             content +=
                     "\n\nThe messages that follow this summary are the most recent messages "
                             + "from before compaction, kept verbatim. The summary was written "
