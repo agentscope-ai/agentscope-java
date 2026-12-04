@@ -166,6 +166,7 @@ import io.agentscope.core.util.JsonSchemaUtils;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.core.util.MessageUtils;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -181,6 +182,7 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -194,6 +196,7 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.FluxSink;
 import reactor.core.publisher.Mono;
 import reactor.util.context.Context;
+import reactor.util.retry.Retry;
 
 /**
  * ReAct (Reasoning and Acting) Agent implementation.
@@ -279,6 +282,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
     private final String modelIdentity;
 
     private final int maxIters;
+    private final boolean truncatedStreamRecovery;
     private final ExecutionConfig modelExecutionConfig;
     private final ExecutionConfig toolExecutionConfig;
     private final GenerateOptions generateOptions;
@@ -442,6 +446,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         this.model = builder.model;
         this.modelIdentity = builder.modelIdentity;
         this.maxIters = builder.maxIters;
+        this.truncatedStreamRecovery = builder.truncatedStreamRecovery;
         this.modelExecutionConfig = builder.modelExecutionConfig;
         this.toolExecutionConfig = builder.toolExecutionConfig;
         this.generateOptions = builder.generateOptions;
@@ -3630,36 +3635,87 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * @param options   generation options
          * @return event stream from a single model call
          */
+        /**
+         * Whether the error's cause chain carries an {@link java.io.EOFException} — the
+         * convention the OpenAI completion contract uses to surface a stream that ended
+         * before the declared terminator. Provider-agnostic: any model implementation
+         * wrapping a premature stream end in an EOF cause is recognized.
+         */
+        private static boolean hasEofCause(Throwable error) {
+            Throwable t = error;
+            while (t != null) {
+                if (t instanceof java.io.EOFException) {
+                    return true;
+                }
+                t = t.getCause();
+            }
+            return false;
+        }
+
         Flux<AgentEvent> reasoningStream(
                 ReasoningContext context,
                 List<Msg> messages,
                 List<ToolSchema> tools,
                 GenerateOptions options) {
 
+            // One counter per reasoning step, hoisted above the retry: the retryWhen below
+            // re-subscribes the middleware chain, which re-enters modelCallStream — the
+            // counter must survive that re-entry so the retried attempt reports attempt > 1.
+            AtomicInteger modelCallAttempt = new AtomicInteger(0);
             Function<ModelCallInput, Flux<AgentEvent>> modelCallCore =
                     mci ->
                             hostBoundary(rc, state, AgentExecutionHost.Boundary.MODEL)
                                     .thenMany(
-                                            Flux.defer(() -> modelCallStream(context, mci, true)));
+                                            Flux.defer(
+                                                    () ->
+                                                            modelCallStream(
+                                                                    context,
+                                                                    mci,
+                                                                    true,
+                                                                    modelCallAttempt)));
 
             StringBuilder transformedText = new StringBuilder();
             AtomicBoolean sawTransformedTextDelta = new AtomicBoolean(false);
-            return MiddlewareChain.build(
-                            middlewaresAt(MiddlewareBase.ExtensionPoint.ON_MODEL_CALL),
-                            ReActAgent.this,
-                            rc,
-                            MiddlewareBase::onModelCall,
-                            modelCallCore)
-                    .apply(
-                            new ModelCallInput(
-                                    messages,
-                                    tools,
-                                    options,
-                                    modelForCall(
-                                            rc,
-                                            ModelRequestPreparer.Purpose.REASONING,
-                                            this::publishEvent)))
-                    .doOnNext(
+            Model model =
+                    modelForCall(rc, ModelRequestPreparer.Purpose.REASONING, this::publishEvent);
+            Flux<AgentEvent> guarded =
+                    MiddlewareChain.build(
+                                    middlewaresAt(MiddlewareBase.ExtensionPoint.ON_MODEL_CALL),
+                                    ReActAgent.this,
+                                    rc,
+                                    MiddlewareBase::onModelCall,
+                                    modelCallCore)
+                            .apply(new ModelCallInput(messages, tools, options, model));
+            if (truncatedStreamRecovery) {
+                guarded =
+                        guarded
+                                // Opt-in recovery for a stream that died after partial
+                                // content reached downstream (an EOF-cause error the
+                                // model-layer emission guard refused to retry): reset the
+                                // reasoning accumulators and re-subscribe once, so the
+                                // retried attempt replaces the aborted attempt's content
+                                // and re-emits ModelCallStartEvent with attempt > 1.
+                                .retryWhen(
+                                Retry.fixedDelay(1, Duration.ofSeconds(1))
+                                        .filter(CallExecution::hasEofCause)
+                                        .doBeforeRetry(
+                                                signal -> {
+                                                    log.warn(
+                                                            "Model stream ended"
+                                                                    + " abnormally"
+                                                                    + " (model={}),"
+                                                                    + " retrying once"
+                                                                    + " with reset"
+                                                                    + " accumulators:"
+                                                                    + " {}",
+                                                            model.getModelName(),
+                                                            signal.failure().getMessage());
+                                                    context.resetStreamState();
+                                                    transformedText.setLength(0);
+                                                    sawTransformedTextDelta.set(false);
+                                                }));
+            }
+            return guarded.doOnNext(
                             event -> {
                                 if (event instanceof TextBlockDeltaEvent textDelta) {
                                     sawTransformedTextDelta.set(true);
@@ -3678,8 +3734,16 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         }
 
         private Flux<AgentEvent> modelCallStream(
-                ReasoningContext context, ModelCallInput mci, boolean withToolEvents) {
+                ReasoningContext context,
+                ModelCallInput mci,
+                boolean withToolEvents,
+                AtomicInteger attempt) {
 
+            // Attempt counter is owned by the reasoning step (hoisted above the retry) and
+            // incremented on every (re-)subscription here: each attempt gets a fresh
+            // replyId + block lifecycle (regenerated inside the deferred stream) plus an
+            // attempt number on ModelCallStartEvent, so consumers can distinguish and
+            // discard state from an aborted attempt.
             return Flux.defer(
                     () -> {
                         String callId = UUID.randomUUID().toString().replace("-", "");
@@ -3690,7 +3754,11 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 .flatMapMany(
                                         prepared ->
                                                 preparedModelCallStream(
-                                                        context, prepared, withToolEvents, callId));
+                                                        context,
+                                                        prepared,
+                                                        withToolEvents,
+                                                        callId,
+                                                        attempt.incrementAndGet()));
                     });
         }
 
@@ -3713,12 +3781,12 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                     "Model request preparer returned no request")));
         }
 
-        private AgentEvent modelCallStart(String replyId) {
-            if (rc == null) return new ModelCallStartEvent(replyId);
+        private AgentEvent modelCallStart(String replyId, int attempt) {
+            if (rc == null) return new ModelCallStartEvent(replyId, attempt);
             String key = ModelRequestPreparer.MANIFEST_ATTRIBUTE_PREFIX + replyId;
             Object manifest = rc.get(key);
             rc.put(key, null);
-            ModelCallStartEvent event = new ModelCallStartEvent(replyId);
+            ModelCallStartEvent event = new ModelCallStartEvent(replyId, attempt);
             return manifest == null ? event : event.withMetadataEntry("contextManifest", manifest);
         }
 
@@ -3791,7 +3859,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 ReasoningContext context,
                 ModelCallInput mci,
                 boolean withToolEvents,
-                String replyId) {
+                String replyId,
+                int attempt) {
 
             ModelCallBlockLifecycle blockLifecycle = new ModelCallBlockLifecycle(replyId);
 
@@ -3846,11 +3915,15 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                             () -> {
                                 List<AgentEvent> events = new ArrayList<>();
                                 blockLifecycle.flushAll(events);
-                                events.add(new ModelCallEndEvent(replyId, context.getChatUsage()));
+                                events.add(
+                                        new ModelCallEndEvent(
+                                                replyId,
+                                                context.getChatUsage(),
+                                                context.getFinishReason()));
                                 return Flux.fromIterable(events);
                             });
 
-            return Flux.concat(Flux.just(modelCallStart(replyId)), modelEvents, endEvents);
+            return Flux.concat(Flux.just(modelCallStart(replyId, attempt)), modelEvents, endEvents);
         }
 
         private void emitBlockEvents(
@@ -5635,11 +5708,15 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                             () -> {
                                 List<AgentEvent> events = new ArrayList<>();
                                 blockLifecycle.flushAll(events);
-                                events.add(new ModelCallEndEvent(replyId, context.getChatUsage()));
+                                events.add(
+                                        new ModelCallEndEvent(
+                                                replyId,
+                                                context.getChatUsage(),
+                                                context.getFinishReason()));
                                 return Flux.fromIterable(events);
                             });
 
-            return Flux.concat(Flux.just(modelCallStart(replyId)), modelEvents, endEvents);
+            return Flux.concat(Flux.just(modelCallStart(replyId, 1)), modelEvents, endEvents);
         }
 
         private List<Msg> prepareSummaryMessages() {
@@ -6740,6 +6817,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         Toolkit toolkit = new Toolkit();
 
         int maxIters = 10;
+        boolean truncatedStreamRecovery;
         ExecutionConfig modelExecutionConfig;
         ExecutionConfig toolExecutionConfig;
         GenerateOptions generateOptions;
@@ -6860,6 +6938,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             copy.modelIdentity = this.modelIdentity;
             copy.toolkit = this.toolkit;
             copy.maxIters = this.maxIters;
+            copy.truncatedStreamRecovery = this.truncatedStreamRecovery;
             copy.modelExecutionConfig = this.modelExecutionConfig;
             copy.toolExecutionConfig = this.toolExecutionConfig;
             copy.generateOptions = this.generateOptions;
@@ -7010,6 +7089,28 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          */
         public Builder maxIters(int maxIters) {
             this.maxIters = maxIters;
+            return this;
+        }
+
+        /**
+         * Enables one recovery retry for a model call whose stream was truncated
+         * <em>after</em> partial content reached downstream (an error carrying an
+         * {@link java.io.EOFException} in its cause chain — the convention used by the
+         * OpenAI completion-contract checks). Before re-subscribing, the reasoning
+         * accumulators are reset so the retried attempt replaces the aborted attempt's
+         * partial content, and the retry re-emits {@code ModelCallStartEvent} with
+         * {@code attempt > 1} and a fresh {@code replyId}.
+         *
+         * <p><b>Off by default.</b> Consumers that aggregate events by {@code replyId}
+         * are unaffected by a retry; consumers that keep a single running transcript per
+         * reply (e.g. AG-UI text converters) will observe the aborted attempt's prefix
+         * followed by the retried message unless they interpret {@code attempt > 1} —
+         * enable this only if your downstream understands the attempt semantics.
+         *
+         * @return this builder
+         */
+        public Builder truncatedStreamRecovery() {
+            this.truncatedStreamRecovery = true;
             return this;
         }
 
