@@ -90,6 +90,49 @@ class SchemaOnlyToolTest {
     }
 
     @Test
+    @DisplayName("Should preserve outputSchema when creating from ToolSchema")
+    void testOutputSchemaPreservedFromToolSchema() {
+        Map<String, Object> outputSchema =
+                Map.of("type", "object", "properties", Map.of("answer", Map.of("type", "string")));
+        ToolSchema schemaWithOutput =
+                ToolSchema.builder()
+                        .name("external_lookup")
+                        .description("Look something up externally")
+                        .parameters(Map.of("type", "object", "properties", Map.of()))
+                        .outputSchema(outputSchema)
+                        .build();
+
+        SchemaOnlyTool tool = new SchemaOnlyTool(schemaWithOutput);
+
+        assertEquals(outputSchema, tool.getOutputSchema());
+    }
+
+    @Test
+    @DisplayName("Should keep the declared outputSchema through Toolkit.getToolSchemas")
+    void testOutputSchemaSurvivesToolkitRegistration() {
+        Map<String, Object> outputSchema =
+                Map.of("type", "object", "properties", Map.of("answer", Map.of("type", "string")));
+        ToolSchema schema =
+                ToolSchema.builder()
+                        .name("external_lookup")
+                        .description("Look something up externally")
+                        .parameters(Map.of("type", "object", "properties", Map.of()))
+                        .outputSchema(outputSchema)
+                        .build();
+        Toolkit toolkit = new Toolkit();
+
+        toolkit.registerSchema(schema);
+
+        assertEquals(
+                outputSchema,
+                toolkit.getToolSchemas().stream()
+                        .filter(exposed -> "external_lookup".equals(exposed.getName()))
+                        .findFirst()
+                        .orElseThrow()
+                        .getOutputSchema());
+    }
+
+    @Test
     @DisplayName("Should create SchemaOnlyTool with name, description, parameters")
     void testCreateWithParameters() {
         Map<String, Object> params =
