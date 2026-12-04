@@ -26,6 +26,7 @@ import io.agentscope.harness.agent.filesystem.CompositeFilesystem;
 import io.agentscope.harness.agent.filesystem.OverlayFilesystem;
 import io.agentscope.harness.agent.filesystem.ProjectAwareOverlay;
 import io.agentscope.harness.agent.filesystem.RoutedSandboxFilesystem;
+import io.agentscope.harness.agent.filesystem.ShellSyntax;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystemWithShell;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
 import io.agentscope.harness.agent.sandbox.SandboxAcquireResult;
@@ -496,11 +497,11 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
             sb.append("Use workspace-relative paths for file operations.\n");
         }
         if (localUpper != null || fs instanceof LocalFilesystemWithShell) {
+            // Ask the layer that runs the command: a bare overlay has no syntax of its own and
+            // would answer POSIX for any upper.
+            AbstractFilesystem shellOwner = localUpper != null ? localUpper : fs;
             sb.append("Local shell: ")
-                    .append(
-                            System.getProperty("os.name").toLowerCase().contains("win")
-                                    ? "cmd.exe /c"
-                                    : "sh -c")
+                    .append(describeShell(ShellSyntax.of(shellOwner)))
                     .append(" on the host.\n");
         }
         if (artifactDeliveryEnabled && isPureSandbox(fs)) {
@@ -529,6 +530,15 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
             return lfs;
         }
         return null;
+    }
+
+    /** Names the shell family, so the model writes syntax that shell parses. */
+    private static String describeShell(ShellSyntax syntax) {
+        return switch (syntax) {
+            case CMD -> "cmd.exe /c";
+            case POWERSHELL -> "powershell -Command";
+            case POSIX -> "sh -c";
+        };
     }
 
     /**
