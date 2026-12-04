@@ -34,13 +34,14 @@ import io.agentscope.harness.agent.bus.MessageBus;
 import io.agentscope.harness.agent.subagent.task.TaskRepository;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
@@ -50,6 +51,7 @@ import org.slf4j.LoggerFactory;
 import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.FluxSink;
+import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
 /**
@@ -84,6 +86,7 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
     private final MessageBus messageBus;
     private final Duration offloadTimeout;
     private final AsyncToolRegistry asyncToolRegistry;
+    private final ToolResultEvictionMiddleware resultEviction;
 
     public AsyncToolMiddleware(MessageBus messageBus, Duration offloadTimeout) {
         this(messageBus, offloadTimeout, null);
@@ -91,9 +94,27 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
 
     public AsyncToolMiddleware(
             MessageBus messageBus, Duration offloadTimeout, AsyncToolRegistry asyncToolRegistry) {
+        this(messageBus, offloadTimeout, asyncToolRegistry, null);
+    }
+
+    /**
+     * Uses the configured result eviction policy before publishing background completion hints.
+     * A null policy preserves inline delivery, including when eviction is disabled on Harness.
+     *
+     * @param messageBus session notification bus
+     * @param offloadTimeout time before tool execution moves to the background
+     * @param asyncToolRegistry optional execution status registry
+     * @param resultEviction optional shared tool-result offloading policy
+     */
+    public AsyncToolMiddleware(
+            MessageBus messageBus,
+            Duration offloadTimeout,
+            AsyncToolRegistry asyncToolRegistry,
+            ToolResultEvictionMiddleware resultEviction) {
         this.messageBus = messageBus;
         this.offloadTimeout = offloadTimeout;
         this.asyncToolRegistry = asyncToolRegistry;
+        this.resultEviction = resultEviction;
     }
 
     /** Narrow declaration: subclasses overriding more hooks must extend this set. */
@@ -113,16 +134,19 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
                 sink -> {
                     AtomicBoolean completed = new AtomicBoolean(false);
                     AtomicBoolean timedOut = new AtomicBoolean(false);
-                    List<AgentEvent> backgroundBuffer = new CopyOnWriteArrayList<>();
+                    // Reactive onNext/onComplete signals are serialized. Retain text from before
+                    // the timeout too, so an archived result includes its streamed prefix.
+                    List<AgentEvent> backgroundBuffer = new ArrayList<>();
 
                     Disposable sub =
                             next.apply(input)
                                     .subscribe(
                                             event -> {
+                                                if (event instanceof ToolResultTextDeltaEvent) {
+                                                    backgroundBuffer.add(event);
+                                                }
                                                 if (!timedOut.get()) {
                                                     sink.next(event);
-                                                } else {
-                                                    backgroundBuffer.add(event);
                                                 }
                                             },
                                             error -> {
@@ -152,9 +176,10 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
                                                     if (!timedOut.get()) {
                                                         sink.complete();
                                                     } else {
-                                                        deliverBackgroundResult(
+                                                        deliverBackgroundResultAsync(
                                                                 backgroundBuffer,
                                                                 input.toolCalls(),
+                                                                agent,
                                                                 ctx);
                                                     }
                                                 }
@@ -247,8 +272,25 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
         sink.complete();
     }
 
-    private void deliverBackgroundResult(
-            List<AgentEvent> backgroundBuffer, List<ToolUseBlock> toolCalls, RuntimeContext ctx) {
+    private void deliverBackgroundResultAsync(
+            List<AgentEvent> events, List<ToolUseBlock> calls, Agent agent, RuntimeContext ctx) {
+        if (resultEviction == null) {
+            deliverBackgroundResult(events, calls, agent, ctx);
+            return;
+        }
+        // Filesystem backends may block; the tool's completion can arrive on an event loop.
+        Mono.fromRunnable(() -> deliverBackgroundResult(events, calls, agent, ctx))
+                .subscribeOn(Schedulers.boundedElastic())
+                .subscribe(
+                        unused -> {},
+                        error -> log.warn("Failed to deliver background tool result", error));
+    }
+
+    void deliverBackgroundResult(
+            List<AgentEvent> backgroundBuffer,
+            List<ToolUseBlock> toolCalls,
+            Agent agent,
+            RuntimeContext ctx) {
         String sessionId = ctx != null ? ctx.getSessionId() : null;
         if (sessionId == null) {
             log.warn("Cannot deliver background tool result: no sessionId in RuntimeContext");
@@ -261,7 +303,8 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
             if (event instanceof ToolResultTextDeltaEvent delta) {
                 resultText.append(delta.getDelta());
                 resultsByCall
-                        .computeIfAbsent(delta.getToolCallId(), ignored -> new StringBuilder())
+                        .computeIfAbsent(
+                                resultCallId(delta, toolCalls), ignored -> new StringBuilder())
                         .append(delta.getDelta());
             }
         }
@@ -271,16 +314,6 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
                         .map(ToolUseBlock::getName)
                         .reduce((a, b) -> a + ", " + b)
                         .orElse("unknown");
-
-        String hintContent =
-                String.format(
-                        "<system-reminder>Tool '%s' running in background has completed.\n\n"
-                                + "Result:\n\n%s</system-reminder>",
-                        toolNames, resultText.length() > 0 ? resultText.toString() : "(no output)");
-
-        String hintId = UUID.randomUUID().toString().replace("-", "");
-        Map<String, Object> hintPayload =
-                Map.of("type", "hint", "id", hintId, "hint", hintContent, "source", "tool_output");
 
         if (asyncToolRegistry != null) {
             String resultStr = resultText.length() > 0 ? resultText.toString() : "(no output)";
@@ -296,6 +329,15 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
                 && Boolean.TRUE.equals(ctx.get(TaskRepository.SUPPRESS_COMPLETION_CALLBACK))) {
             return;
         }
+        String hintContent =
+                String.format(
+                        "<system-reminder>Tool '%s' running in background has completed.\n\n"
+                                + "Result:\n\n%s</system-reminder>",
+                        toolNames,
+                        completionText(backgroundBuffer, toolCalls, resultsByCall, agent, ctx));
+        String hintId = UUID.randomUUID().toString().replace("-", "");
+        Map<String, Object> hintPayload =
+                Map.of("type", "hint", "id", hintId, "hint", hintContent, "source", "tool_output");
         messageBus.inboxPush(sessionId, hintPayload).subscribe();
         if (subagentsOnly
                 && toolCalls.stream()
@@ -328,6 +370,44 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
                 "Background tool '{}' completed, pushed result to inbox: session={}",
                 toolNames,
                 sessionId);
+    }
+
+    private String completionText(
+            List<AgentEvent> events,
+            List<ToolUseBlock> calls,
+            Map<String, StringBuilder> resultsByCall,
+            Agent agent,
+            RuntimeContext ctx) {
+        Map<String, String> previews = new HashMap<>();
+        if (resultEviction != null) {
+            for (ToolUseBlock call : calls) {
+                StringBuilder own = resultsByCall.get(call.getId());
+                if (own == null || own.isEmpty()) continue;
+                String original = own.toString();
+                String preview = resultEviction.prepareBackgroundResult(agent, ctx, call, original);
+                if (!preview.equals(original)) {
+                    previews.put(
+                            call.getId(),
+                            "Tool '" + call.getName() + "' (id=" + call.getId() + "):\n" + preview);
+                }
+            }
+        }
+        StringBuilder text = new StringBuilder();
+        Set<String> emitted = new HashSet<>();
+        for (AgentEvent event : events) {
+            if (event instanceof ToolResultTextDeltaEvent delta) {
+                String callId = resultCallId(delta, calls);
+                String preview = previews.get(callId);
+                if (preview == null) text.append(delta.getDelta());
+                else if (emitted.add(callId)) text.append(preview).append('\n');
+            }
+        }
+        return text.isEmpty() ? "(no output)" : text.toString();
+    }
+
+    private static String resultCallId(ToolResultTextDeltaEvent delta, List<ToolUseBlock> calls) {
+        String id = delta.getToolCallId();
+        return (id == null || id.isBlank()) && calls.size() == 1 ? calls.get(0).getId() : id;
     }
 
     private static boolean isSubagentCall(ToolUseBlock call) {
