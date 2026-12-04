@@ -45,6 +45,7 @@ import io.agentscope.extensions.model.openaiofficial.tool.ResponsesToolHelper;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -120,6 +121,9 @@ final class ResponsesStreamingAssembler {
         private final Instant startTime;
         private final Map<String, ToolCallInfo> itemRegistry = new HashMap<>();
         private final StringBuilder reasoningTextAccumulator = new StringBuilder();
+        private final StringBuilder replayText = new StringBuilder();
+        private final StringBuilder replaySummary = new StringBuilder();
+        private final LinkedHashSet<String> replayToolOrder = new LinkedHashSet<>();
         private final ResponsesServerToolHelper.HostedToolSearchPairing toolSearchPairing =
                 new ResponsesServerToolHelper.HostedToolSearchPairing();
 
@@ -206,13 +210,17 @@ final class ResponsesStreamingAssembler {
         private List<ChatResponse> handleOutputItemDone(ResponseOutputItemDoneEvent event) {
             ResponseOutputItem item = event.item();
             if (ResponsesToolHelper.isClientToolSearch(item)) {
-                return List.of(
-                        ChatResponse.builder()
-                                .content(List.of(ResponsesToolHelper.decodeClientToolSearch(item)))
-                                .build());
+                ToolUseBlock call = ResponsesToolHelper.decodeClientToolSearch(item);
+                replayToolOrder.add(call.getId());
+                return List.of(ChatResponse.builder().content(List.of(call)).build());
             }
             String companionCallId = toolSearchPairing.companionCallId(item);
             return ResponsesServerToolHelper.decodeBlocks(item, companionCallId).stream()
+                    .peek(
+                            block -> {
+                                if (block instanceof ToolUseBlock tool)
+                                    replayToolOrder.add(tool.getId());
+                            })
                     .map(block -> ChatResponse.builder().content(List.of(block)).build())
                     .toList();
         }
@@ -224,6 +232,7 @@ final class ResponsesStreamingAssembler {
         }
 
         private ChatResponse handleTextDelta(ResponseTextDeltaEvent event) {
+            replayText.append(event.delta());
             List<ContentBlock> content = new ArrayList<>();
             content.add(TextBlock.builder().text(event.delta()).build());
             return ChatResponse.builder().content(content).build();
@@ -231,6 +240,7 @@ final class ResponsesStreamingAssembler {
 
         private ChatResponse handleReasoningSummaryDelta(
                 ResponseReasoningSummaryTextDeltaEvent event) {
+            replaySummary.append(event.delta());
             List<ContentBlock> content = new ArrayList<>();
             content.add(ThinkingBlock.builder().thinking(event.delta()).build());
             return ChatResponse.builder().content(content).build();
@@ -247,6 +257,7 @@ final class ResponsesStreamingAssembler {
                 ResponseFunctionCallArgumentsDeltaEvent event) {
             ToolCallInfo info = itemRegistry.get(event.itemId());
             String callId = info != null ? info.callId() : "";
+            if (!callId.isEmpty()) replayToolOrder.add(callId);
             String name = info != null ? info.name() : FRAGMENT_PLACEHOLDER;
             Map<String, Object> metadata = new HashMap<>();
             if (info != null && info.namespace() != null) {
@@ -290,6 +301,14 @@ final class ResponsesStreamingAssembler {
             // Build metadata
             String responseId = response.id();
             Map<String, Object> metadata = ResponsesHelper.extractResponseMetadata(response);
+            ResponsesReplay.captureStream(
+                    response,
+                    modelName,
+                    replayText.toString(),
+                    replaySummary.toString(),
+                    reasoningText,
+                    List.copyOf(replayToolOrder),
+                    metadata);
             String finishReason = (String) metadata.get(OpenAIOfficialConstants.MD_RESPONSE_STATUS);
             ChatUsage usage = ResponsesHelper.extractUsage(response, startTime);
 
