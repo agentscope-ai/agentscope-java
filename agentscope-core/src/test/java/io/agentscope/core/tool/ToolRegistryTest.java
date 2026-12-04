@@ -511,4 +511,63 @@ class ToolRegistryTest {
     void testGetBlankNameTool() {
         assertNull(registry.getTool("  "));
     }
+
+    @Test
+    @DisplayName(
+            "replaceToolIfSame restores matching bindings and removes when group restore fails")
+    void testReplaceToolIfSameAndGroupFailureRemoval() {
+        AgentTool initial = createMockTool("swap", "v1");
+        AgentTool updated = createMockTool("swap", "v2");
+        RegisteredToolFunction initialReg = new RegisteredToolFunction(initial, null, "mcp");
+        RegisteredToolFunction updatedReg = new RegisteredToolFunction(updated, null, "mcp");
+        registry.registerTool("swap", updated, updatedReg);
+
+        assertThrows(
+                NullPointerException.class,
+                () -> registry.replaceToolIfSame("swap", updated, null, () -> true));
+        assertThrows(
+                NullPointerException.class,
+                () ->
+                        registry.replaceToolIfSame(
+                                "swap",
+                                updated,
+                                new RegisteredToolFunction(null, null, "mcp"),
+                                () -> true));
+
+        // Non-matching or absent bindings return false without running restoreGroups.
+        boolean[] callbackRan = {false};
+        assertFalse(
+                registry.replaceToolIfSame(
+                        "swap",
+                        initial,
+                        initialReg,
+                        () -> {
+                            callbackRan[0] = true;
+                            return true;
+                        }),
+                "mismatched expected instance must return false without invoking restoreGroups");
+        assertFalse(callbackRan[0]);
+
+        // Successful restore keeps binding and metadata aligned.
+        assertTrue(registry.replaceToolIfSame("swap", updated, initialReg, () -> true));
+        assertSame(initial, registry.getTool("swap"));
+        assertSame(initialReg, registry.getRegisteredTool("swap"));
+
+        // When no prior groups survive, the binding must be removed rather than left ungrouped.
+        assertTrue(registry.replaceToolIfSame("swap", initial, updatedReg, () -> false));
+        assertNull(registry.getTool("swap"));
+        assertNull(registry.getRegisteredTool("swap"));
+
+        assertFalse(
+                registry.replaceToolIfSame(
+                        "swap",
+                        initial,
+                        updatedReg,
+                        () -> {
+                            callbackRan[0] = true;
+                            return true;
+                        }),
+                "absent key must return false without invoking restoreGroups");
+        assertFalse(callbackRan[0]);
+    }
 }

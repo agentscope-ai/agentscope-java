@@ -22,6 +22,9 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 /**
  * Stores each tool and its metadata in one registration. Per-name atomic updates prevent
@@ -51,6 +54,16 @@ class ToolRegistry {
             RegisteredToolFunction registered,
             boolean allowReplaceExisting,
             Runnable updateGroups) {
+        registerTool(
+                toolName, tool, registered, allowReplaceExisting, existing -> updateGroups.run());
+    }
+
+    RegisteredToolFunction registerTool(
+            String toolName,
+            AgentTool tool,
+            RegisteredToolFunction registered,
+            boolean allowReplaceExisting,
+            Consumer<RegisteredToolFunction> updateGroups) {
         if (toolName == null || toolName.isBlank()) {
             throw new IllegalArgumentException("Tool name cannot be null or blank");
         }
@@ -61,6 +74,7 @@ class ToolRegistry {
             throw new IllegalArgumentException(
                     "Registration metadata must wrap the tool being registered");
         }
+        AtomicReference<RegisteredToolFunction> displaced = new AtomicReference<>();
         registeredTools.compute(
                 toolName,
                 (name, existingRegistration) -> {
@@ -74,9 +88,11 @@ class ToolRegistry {
                         throw new IllegalStateException(
                                 duplicateRegistrationMessage(toolName, existing, tool, registered));
                     }
-                    updateGroups.run();
+                    updateGroups.accept(existingRegistration);
+                    displaced.set(existingRegistration);
                     return registered;
                 });
+        return displaced.get();
     }
 
     /**
@@ -255,6 +271,30 @@ class ToolRegistry {
     }
 
     /**
+     * Atomically restores {@code replacement} when {@code expected} is still bound, or removes the
+     * binding when {@code restoreGroups} reports that none of the prior groups survive.
+     */
+    boolean replaceToolIfSame(
+            String toolName,
+            AgentTool expected,
+            RegisteredToolFunction replacement,
+            BooleanSupplier restoreGroups) {
+        Objects.requireNonNull(replacement, "replacement cannot be null");
+        Objects.requireNonNull(replacement.getTool(), "replacement tool cannot be null");
+        AtomicBoolean handled = new AtomicBoolean(false);
+        registeredTools.computeIfPresent(
+                toolName,
+                (name, registration) -> {
+                    if (registration.getTool() != expected) {
+                        return registration;
+                    }
+                    handled.set(true);
+                    return restoreGroups.getAsBoolean() ? replacement : null;
+                });
+        return handled.get();
+    }
+
+    /**
      * Remove multiple tools by names.
      *
      * @param toolNames Set of tool names to remove
@@ -282,6 +322,7 @@ class ToolRegistry {
                                         registration.getTool(),
                                         registration.getExtendedModel(),
                                         registration.getMcpClientName(),
-                                        registration.getPresetParameters())));
+                                        registration.getPresetParameters(),
+                                        registration.getGroupName())));
     }
 }
