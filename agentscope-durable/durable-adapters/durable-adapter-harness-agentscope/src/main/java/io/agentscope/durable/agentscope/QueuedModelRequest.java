@@ -50,7 +50,7 @@ public record QueuedModelRequest(
             List<Msg> messages,
             List<ToolSchema> tools,
             GenerateOptions options) {
-        var generation = DurableJson.value(options);
+        var generation = nativeOptions(options);
         if (generation instanceof ObjectNode fields) {
             fields.remove(
                     List.of(
@@ -72,6 +72,14 @@ public record QueuedModelRequest(
                 DurableJson.value(tools),
                 generation,
                 null);
+    }
+
+    /**
+     * Encode generation options with the AgentScope codec, which understands the {@code
+     * java.time} values carried by {@code ExecutionConfig}; the plain durable mapper does not.
+     */
+    static JsonNode nativeOptions(GenerateOptions options) {
+        return DurableJson.parse(JsonUtils.getJsonCodec().toJson(options));
     }
 
     QueuedModelRequest withPreview(PreviewTarget target) {
