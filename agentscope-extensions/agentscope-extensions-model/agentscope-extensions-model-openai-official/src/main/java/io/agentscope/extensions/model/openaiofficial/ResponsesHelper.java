@@ -101,8 +101,9 @@ final class ResponsesHelper {
                 if (!content.isOutputText()) {
                     continue;
                 }
+                // Compatible endpoints may omit annotations; absence means there are no citations.
                 for (ResponseOutputText.Annotation annotation :
-                        content.asOutputText().annotations()) {
+                        content.asOutputText()._annotations().asKnown().orElse(List.of())) {
                     if (annotation.isUrlCitation()) {
                         ResponseOutputText.Annotation.UrlCitation citation =
                                 annotation.asUrlCitation();
