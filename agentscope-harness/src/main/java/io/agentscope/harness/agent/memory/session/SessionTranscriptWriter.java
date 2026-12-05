@@ -25,6 +25,7 @@ import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.util.JsonUtils;
+import io.agentscope.harness.agent.memory.session.SessionEntry.TranscriptContentBlock;
 import io.agentscope.harness.agent.transcript.ObjectStoreTranscriptStore;
 import io.agentscope.harness.agent.transcript.TranscriptRef;
 import io.agentscope.harness.agent.transcript.TranscriptStore;
@@ -223,7 +224,8 @@ public class SessionTranscriptWriter {
      * Derives zero or more session entries from a single {@link Msg}.
      *
      * <ul>
-     *   <li>Text / thinking → one {@link SessionEntry.MessageEntry}</li>
+     *   <li>Text / thinking → one {@link SessionEntry.MessageEntry}, with ordered content blocks
+     *       when thinking is present</li>
      *   <li>Each {@link ToolUseBlock} → one {@link SessionEntry.ToolUseEntry}</li>
      *   <li>Each {@link ToolResultBlock} → one {@link SessionEntry.ToolResultEntry}</li>
      *   <li>Only non-text/non-tool blocks → one placeholder {@link SessionEntry.MessageEntry}
@@ -239,22 +241,25 @@ public class SessionTranscriptWriter {
             blocks = List.of();
         }
 
-        List<String> textParts = new ArrayList<>();
+        List<TranscriptContentBlock> contentBlocks = new ArrayList<>();
         List<String> allBlockTypes = new ArrayList<>();
         List<ToolUseBlock> toolUses = new ArrayList<>();
         List<ToolResultBlock> toolResults = new ArrayList<>();
+        boolean hasThinking = false;
 
         for (ContentBlock block : blocks) {
-            allBlockTypes.add(blockTypeName(block));
+            String blockType = blockTypeName(block);
+            allBlockTypes.add(blockType);
             if (block instanceof TextBlock tb) {
                 String text = tb.getText();
                 if (text != null && !text.isBlank()) {
-                    textParts.add(text);
+                    contentBlocks.add(new TranscriptContentBlock(blockType, text));
                 }
             } else if (block instanceof ThinkingBlock th) {
                 String thinking = th.getThinking();
                 if (thinking != null && !thinking.isBlank()) {
-                    textParts.add(thinking);
+                    contentBlocks.add(new TranscriptContentBlock(blockType, thinking));
+                    hasThinking = true;
                 }
             } else if (block instanceof ToolUseBlock tu) {
                 toolUses.add(tu);
@@ -264,17 +269,26 @@ public class SessionTranscriptWriter {
         }
 
         String lastParent = parentId;
-        boolean hasText = !textParts.isEmpty();
+        boolean hasText = !contentBlocks.isEmpty();
         boolean hasTools = !toolUses.isEmpty() || !toolResults.isEmpty();
 
         if (hasText || (!hasTools && !allBlockTypes.isEmpty())) {
             // Text message, or A7 placeholder when only non-renderable blocks exist.
-            String entryId = msgId != null ? msgId : null;
-            String content = hasText ? String.join("\n", textParts) : "";
+            String content =
+                    contentBlocks.stream()
+                            .map(TranscriptContentBlock::text)
+                            .collect(Collectors.joining("\n"));
             List<String> blockTypes = hasText ? null : List.copyOf(allBlockTypes);
             SessionEntry.MessageEntry message =
                     new SessionEntry.MessageEntry(
-                            entryId, lastParent, null, role, content, null, blockTypes);
+                            msgId,
+                            lastParent,
+                            null,
+                            role,
+                            content,
+                            null,
+                            blockTypes,
+                            hasThinking ? contentBlocks : null);
             out.add(message);
             lastParent = message.getId();
         } else if (!hasTools && allBlockTypes.isEmpty()) {

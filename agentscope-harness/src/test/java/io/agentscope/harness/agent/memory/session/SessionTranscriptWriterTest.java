@@ -25,9 +25,11 @@ import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.URLSource;
+import io.agentscope.core.util.JsonUtils;
 import io.agentscope.harness.agent.transcript.FilesystemTranscriptStore;
 import io.agentscope.harness.agent.transcript.TranscriptRef;
 import io.agentscope.harness.agent.transcript.TranscriptStore;
@@ -70,6 +72,75 @@ class SessionTranscriptWriterTest {
         SessionTree tree = new SessionTree(context, workspace, null);
         tree.load();
         assertEquals(3, tree.getMessageEntries().size());
+    }
+
+    @Test
+    void appendMessages_preservesThinkingAndTextInTranscript() throws Exception {
+        String sessionId = "thinking";
+        RuntimeContext rc = RuntimeContext.builder().sessionId(sessionId).build();
+        Msg assistant =
+                Msg.builder()
+                        .id("a1")
+                        .role(MsgRole.ASSISTANT)
+                        .content(
+                                TextBlock.builder().text("Let me check.").build(),
+                                ThinkingBlock.builder().thinking("check the weather").build(),
+                                TextBlock.builder()
+                                        .text("Rain tomorrow.\nBring an umbrella.")
+                                        .build())
+                        .build();
+        try (WorkspaceManager wm = new WorkspaceManager(workspace)) {
+            new SessionTranscriptWriter(wm)
+                    .appendMessages(
+                            rc,
+                            List.of(
+                                    text("u1", MsgRole.USER, "weather?"),
+                                    assistant,
+                                    Msg.builder()
+                                            .id("a2")
+                                            .role(MsgRole.ASSISTANT)
+                                            .content(
+                                                    ThinkingBlock.builder()
+                                                            .thinking("verify")
+                                                            .build())
+                                            .build()),
+                            "agent-a",
+                            sessionId);
+        }
+
+        Path context = workspace.resolve("agents/agent-a/sessions/thinking.jsonl");
+        List<String> lines =
+                Files.readAllLines(workspace.resolve("agents/agent-a/sessions/thinking.log.jsonl"));
+        assertEquals(3, lines.size());
+        assertFalse(lines.get(0).contains("\"contentBlocks\""));
+
+        Map<?, ?> mixed = JsonUtils.getJsonCodec().fromJson(lines.get(1), Map.class);
+        assertEquals(
+                "Let me check.\ncheck the weather\nRain tomorrow.\nBring an umbrella.",
+                mixed.get("content"));
+        assertEquals(
+                List.of(
+                        Map.of("type", "text", "text", "Let me check."),
+                        Map.of("type", "thinking", "text", "check the weather"),
+                        Map.of("type", "text", "text", "Rain tomorrow.\nBring an umbrella.")),
+                mixed.get("contentBlocks"));
+
+        Map<?, ?> thinkingOnly = JsonUtils.getJsonCodec().fromJson(lines.get(2), Map.class);
+        assertEquals(
+                List.of(Map.of("type", "thinking", "text", "verify")),
+                thinkingOnly.get("contentBlocks"));
+
+        SessionTree tree = new SessionTree(context, workspace, null);
+        tree.load();
+        List<SessionEntry.MessageEntry> messages = tree.getMessageEntries();
+        assertEquals(
+                List.of("u1", "a1", "a2"), messages.stream().map(SessionEntry::getId).toList());
+        assertEquals("u1", messages.get(1).getParentId());
+        assertEquals("a1", messages.get(2).getParentId());
+        assertEquals(
+                mixed,
+                JsonUtils.getJsonCodec()
+                        .fromJson(JsonUtils.getJsonCodec().toJson(messages.get(1)), Map.class));
     }
 
     @Test
