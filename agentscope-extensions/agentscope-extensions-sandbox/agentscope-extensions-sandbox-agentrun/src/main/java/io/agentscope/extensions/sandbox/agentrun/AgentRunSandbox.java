@@ -105,7 +105,7 @@ public class AgentRunSandbox extends AbstractBaseSandbox {
     }
 
     @Override
-    protected boolean probeWorkspaceRootForPreservedResume() {
+    protected boolean probeWorkspaceRootForPreservedResume() throws Exception {
         if (arState.isWorkspaceOnNas()) {
             // Files live on a persistent mount — the directory is durable across sandbox
             // recreations, so we treat it as preserved without probing.

@@ -7,7 +7,11 @@ en_link: /dev/en/docs/harness/durable
 Durable 为已有 Agent 增加持久任务受理与恢复。Agent 保留自己的推理循环、
 权限检查、ThreadJournal 和工作区。宿主重启后，可以从兼容的原生恢复点继续原 Turn。
 
+生产部署中各环节由谁接管、用户何时需要重试，可查阅[带工具调用的 Turn 如何从故障中恢复](/dev/zh/docs/harness/durable-recovery)。
+
 当前接口处于源码开发阶段，尚未发布制品。使用以下坐标前，请构建同一版本的源码。
+
+从单 JVM 示例到多副本服务的组件和通信方式见[部署架构](/dev/zh/docs/harness/durable-deployment)。
 
 ## 选择任务边界
 
@@ -323,6 +327,7 @@ Run/Step 更换而改变；重新调用模型时增加 attempt，重放已提交
 `session.call(requestId, input, timeout)` 是 submit + await，返回 CompletionStage。消费事件时应先
 订阅或打开事件流，再调用 `submit`，以便接收快速完成的 Agent 的实时预览。
 同一 requestId 可安全重试；重复观察原 Turn 不重复提交。超时错误包含 Thread/Turn 身份。
+即使状态读取或上一次等待的超时回调仍在进行，另一次等待也可以按截止时间结束。
 关闭订阅、取消 Future 或关闭 Runtime 都不会取消持久任务，只有显式 cancel 才会发起取消。
 这些短操作可能访问数据库/网络，Web 宿主须在非事件循环线程调用。
 
@@ -491,7 +496,35 @@ Durable 执行、历史和最终结果仍保持正确。
 限制在受信任的应用角色。缓冲区满或单条消息超过 64 KiB 时丢弃预览。关闭时先停止 Runtime
 和传输，再关闭应用持有的连接。
 
-## Hands Worker 与 RocketMQ 执行
+### 通过 PostgreSQL 推送已提交事件
+
+无事件 Broker 的部署可以为 API 和 Brain 的 PostgreSQL backend 启用推送。同一部署
+的所有写入和读取副本使用同一个 32 字节密钥，对通知载荷进行认证和加密。同数据库
+里的不同部署也使用各自的密钥。
+
+```java
+var backend = PostgresBackend.builder()
+        .dataSource(records)
+        .sessionEventPush(listenerDataSource, deploymentKey)
+        .build();
+```
+
+每个 API 实例使用一条直连或 Session 池化的 PostgreSQL 监听连接，继续使用现有
+`SessionEventHandler` 或 Claude 事件 handler。处理器先订阅，再读初始游标，之后
+在内存中按 Session 扇出已提交事件。Session 提交索引固定不同 Thread 写入的顺序，
+按 Thread 过滤的连接继续使用原 Thread 游标。事件和提交水位在同一事务保存，
+PostgreSQL 在提交后发送通知。
+
+推送正常时，SSE 连接直接收到完整事件，无需查询事件历史。初始化历史、重连或出现
+缺口才按持久游标补齐。每次提交都会单独发出水位，最后一条事件帧丢失时可立即触发
+补齐。PostgreSQL 监听连接重连后会修复活跃 Session 的尾部。256 KiB 以内的消息拆成
+有界的加密通知，更大的消息通过水位触发补读。专用监听连接还会检查数据库连接存活。
+
+此模式适用于启用推送后创建的 Session。既有 Session 继续使用原轮询流。创建推送
+Session 前应将所有写入副本接入相同配置。实时 delta 继续使用已配置的 `LiveEvents`
+传输，仅用于预览。
+
+## Hands Worker 与分布式执行
 
 Hands 请求的 `call.origin` 保留最初产生工具调用的 Run/Step，重投、换实例和结果回传不会改变它。
 `ToolExecution.appliedAt` 与公共工具视图的 `data.appliedAt` 则记录结果进入 Agent 状态的位置，
@@ -523,10 +556,39 @@ var worker = WorkerRuntime.builder()
 | 同 JVM Worker | 注册 `worker.localExecutor()`，WorkerRuntime 的执行账本可使用 SQLite |
 | HTTP Sidecar / 独立服务 | HttpExecutor → ExecutorHandler → `worker.localExecutor()` → WorkerRuntime |
 | 独立 MQ Worker | RocketMqRemoteExecutor → 命令队列 → RocketMqWorker → 执行更新队列 |
+| Worker 主动连接 HTTP | SseHandsExecutor → 持久命令 → SseHandsWorker → HTTP 结果 |
+
+### Worker 主动连接的 SSE
+
+HTTP 扩展提供 `SseHandsExecutor` 和 `SseHandsWorker`。Worker 建立一条出站命令流，
+可以并发执行多个 Session 的工具。Brain 与 Hands 池各自持久化账本，同一侧的多个副本
+共享该侧 PostgreSQL 记录。Brain 直接使用数据库发现 Turn，装配时省略
+`RocketMqTurnScheduler`。
+
+将 `new SseHandsExecutor()` 注册为 Brain 的 `hands` Executor。在 Brain 或共享其
+SessionBackend 的服务中，将 `remote.handler(authorizer)` 挂载到 `/internal/hands/`
+等私有路径。启动 Brain Runtime 派发已持久化的工作。HTTP 服务须给长连接和普通 POST
+预留并发容量。配置 TLS，关闭代理响应缓冲，并给每个请求校验 Worker 池身份。
+授权回调收到空 Session 时先检查池身份。受理回执和结果还会带目标 Session 调用该回调。
+
+在 Hands 侧用 `SseHandsWorker.builder(baseUri, "hands", handsRecords, resolver)` 构建并
+调用 `start()`。在 `baseUri` 末尾保留斜杠。通过 `transport(client, headers)` 传递凭据，
+通过 `authorize` 验证每条命令，再受理到本地账本。`parallelism(start, recovery)`
+分别限制工具启动和恢复并发。Worker 对每项执行调用 resolver，沙箱工具按 Session 解析
+绑定，使每个 Session 有独立的沙箱和工作区。
+
+Worker 在该路径下打开 `GET commands/stream`，持久受理后用 `POST receipts` 确认，
+执行事件通过 `POST events` 回传。断线后，未获回执的命令可在投递租约到期后重投，
+Hands 根据原执行 ID 去重。Hands 从持久账本补发事件，直到 Brain 确认。该私有流与
+用户 Session 事件流独立。单条内联命令或执行事件的上限为 16 MiB。批次编码后超限时，
+Brain 会将其拆成多条投递，单个工具命令必须能放进一条投递。事件回传失败后，Hands
+会在账本中保留事件并安排重试，其他 Session 可以继续回传。
+
+### RocketMQ 执行
 
 Brain 将同一轮模型行动中获准派发、发往同一 Hands 路由的工具放在一条
 RocketMQ 消息里。Hands 按各自的 `executionId` 登记全部子调用后才确认消息。
-重投会补登记缺失项，复用已有的执行记录。取消、查询、输出和结果继续按调用交付。
+重投会补登记缺失项，复用已有的执行记录。取消、输出和结果继续按调用交付。
 Brain 汇齐终态结果后，按模型原有的调用顺序交回结果。
 
 MQ Worker 的 `authorize` 用于校验命令身份和作用域。宿主通过 RocketMqWorker 或
@@ -569,9 +631,20 @@ worker.start();
 Brain 的传输账本与 ObjectStore 自动复用 SessionBackend 的本地存储，Runtime 负责绑定、
 启动和关闭远程 Executor；用户不再重复传入 store、backend 或 route name。Worker 的执行
 账本、工具 Executor 和授权策略由宿主提供。命令入库、Worker 受理和 Outbox 事件提交后按
-execution 触发处理。索引补漏默认每 2 秒运行。Brain 按 `retryInterval` 重试未确认命令，
-默认 5 秒。发现序列缺口时立即请求重放，连续 `responseTimeout` 未收到新进度时请求补查，
-默认 30 秒。可分别配置 `RocketMqWorker` 的 `discoveryInterval`、`publicationRepairInterval`
+execution 触发处理。每个 RocketMQ Hands 用本地有界 FIFO 发布事件。第一批待发事件与发布租约一起落盘，
+事务提交后开始发送。Broker 确认后，Hands 在推进游标的事务中为同一执行预留下一批事件。
+排队或发送时间较长时，健康的 Hands 会续租。发布者退出或投递失败后，共享索引负责恢复，
+接收方按执行 ID 和事件序号去重。
+
+`publicationSlots` 控制发送至游标确认的并发数，默认 32。`publicationQueueCapacity` 提供额外的本地等候容量，
+默认 256 页。槽位和等候容量都用完时，生产者在开启事件写事务之前等待。
+索引补漏默认每 2 秒运行。Brain 发送工具命令失败后按
+`retryInterval` 安排重试，默认 2 秒。发送确认被记录后，后续投递由 MQ 负责。
+Brain 的 `RocketMqRemoteExecutor.Builder.publicationLimit` 分别限制 EXECUTE 和 CANCEL 从发送到确认落盘的在途数，默认各 2,048。调用方先取得额度，再提交派发意图。确认回写独立于恢复扫描。Hands 的首次执行和恢复各有本地 FIFO，分别可等待 256 个已受理工具。槽位归还时，下一个工具立即尝试认领自己的执行记录。
+
+Turn 派发在本地排队期间按需续订发布预留，发送队列满时向调用方施加背压。Brain 执行槽满时保留原 MQ 投递，等待期间续延消息不可见时间，持久认领后才确认。定向控制和子 Thread 结果通知各有发送额度，普通变更提示使用独立通道。
+
+可分别配置 `RocketMqWorker` 的 `discoveryInterval`、`publicationRepairInterval`
 和 `providerPollInterval`，控制账本发现、Outbox 补漏及 provider 重试间隔。
 用户只需要装配两侧适配；命令待发送记录、结果去重、补发与消费回调由内部管理。
 Runtime 和 Worker 会关闭根据 ClientConfiguration 创建的 MQ 客户端；存储、SessionBackend
@@ -600,9 +673,17 @@ attributes="+lite.bind.topic=$PARENT,+lite.sub.model=Shared"
 if [ "$SUBSCRIPTION_MODE" = WILDCARD ]; then
   attributes="$attributes,+lite.sub.wildcard=true"
 fi
+if [ "$SUBSCRIPTION_MODE" = WILDCARD ] && [ -n "${LITE_CLIENT_EVENT_LIMIT:-}" ]; then
+  attributes="$attributes,+lite.sub.client.max.event.cnt=$LITE_CLIENT_EVENT_LIMIT"
+fi
 mqadmin updateSubGroup -n "$NAMESRV" -c "$CLUSTER" -g "$GROUP" -o true -m true \
   --attributes "$attributes"
 ```
+
+在 Apache RocketMQ 5.5.1 中，Broker 为通配订阅组的每个消费者维护一个有界的就绪 LiteTopic 集合。
+集合填满后，Broker 会安排新一轮分发。若大量 Session 的工具命令会同时就绪，可在创建 Hands 命令消费组时设置
+`LITE_CLIENT_EVENT_LIMIT`，例如 `4096`。根据每个 Broker 上单个消费者遇到的突发量选值，并用
+`client event set is full` 日志和从发送确认到首次 POP 的耗时验证效果。
 
 每个 Worker 池使用独立命令路由及消费组；同池副本共用该组与执行账本。
 Brain 结果消费者使用另一个组，同组副本必须共享 Brain 交付记录和 SessionBackend。
@@ -613,20 +694,22 @@ Cluster Proxy 保持 `enableProxyAutoRenew` 开启。Lite PushConsumer 接收消
 Proxy 配置的消息不可见时长。
 
 接入使用 [RocketMQ LiteTopic](https://rocketmq.apache.org/docs/domainModel/03litetopic/)。
-Worker 持久受理后才确认命令；Brain 持久去重并向 SessionBackend 提交后才确认事件。
-Broker ACK 不代表工具完成。控制命令乱序、重复消息和发布响应丢失不改变执行身份。
-取消先于执行到达会留下墓碑；查询只重发原状态，不创建工具副作用。
-已保存结果的补发不会重跑工具，后台扫描修复交付中断和会话提交失败。
+Worker 持久受理后才确认命令。Brain 从 outbox 重试未确认的发送。Broker 确认发送后，
+由 RocketMQ 投递和重投。重试耗尽时，从消费组的死信队列排查并按需补投。
+取消先于执行到达会留下墓碑。
+取消命令和 Hands 结果事件也会保留在各自的待发送索引，直至 Broker 确认。
+Brain 持久去重并向 SessionBackend 提交后才确认结果事件。
 
 执行消息使用 ExecutionMessages 和随 Runtime 打包的 JSON Schema，包含版本、请求摘要、
-命令/事件 ID 和源序号。收件箱只应用连续前缀，重复消息幂等，缺失事件补发后再推进。
-输出页携带字节偏移和明确缺口，终态发布前先封闭输出。通过
-`turn.toolOutput(executionId, offset)` 查询已受理的 Hands 输出，从零开始并使用每页返回
-的下一偏移。实际可用字节取决于 Provider 能力。持久事件记录封闭范围与缺口。
-订阅 `EventDeltaType.TOOL_OUTPUT` 可预览本地工具文本和 Hands 输出。预览携带 Base64
-字节范围，无事件游标。AG-UI 适配器将关联到 Run 的输出预览映射为
-`agentscope.tool_output_delta` 自定义事件。原生 SSE 通过逗号分隔的 `deltas` 查询参数
-启用所需预览，例如 `deltas=MESSAGE,TOOL_OUTPUT`。
+命令/事件 ID 和源序号。收件箱只应用连续前缀，重复消息幂等，乱序事件等待 Broker 送达缺失事件后再应用。
+Hands 将终态结果和需要裁决的事件可靠地交给所属 Thread。工具输出和进度直接发给观察端。
+在 `RocketMqWorker`、`SseHandsWorker` 或 `WorkerRuntime` 的 builder 上配置
+`.liveEvents(publisher)`，并让 API Runtime 订阅同一通道。独立部署可使用同一频道的
+`RedisLiveEvents`。原生 SSE 使用 `deltas=TOOL_OUTPUT,TOOL_PROGRESS` 订阅。
+输出预览包含 Base64 字节范围，两种预览都没有 SSE 恢复 ID。慢客户端或断线期间可能错过预览。
+使用最后提交的游标重连可以恢复决策和终态结果。Provider 可在启动调用期间通过 `Executor.Preview`
+推送，或在非终态结果中携带展示用进度。需要交付完整日志的工具应保存产物，并在终态中返回引用。
+Hands 保留接管所需的外部操作句柄，预览字节不写执行账本。预览缺失不会阻塞结果应用。
 不承诺任意外部副作用 exactly-once，不可查询的未知结果保持 UNKNOWN。
 
 信封上限为 1 MiB。Brain 自动使用 SessionBackend 的 ObjectStore，Worker 可通过
@@ -649,7 +732,7 @@ Brain 忽略过期提示，续租时可以追回遗漏的控制变化。活动�
 Steer 在下一原生推理边界应用。排队 Model Worker 使用带 Tag 的消息传递调用身份、代次、
 输出水位和终态标记，消费者通过持久模型输出记录追补遗漏。
 
-无 MQ 时，`pollInterval` 配置数据库发现间隔。收到 Session 提示时，只查询该 Session
+使用数据库发现待运行任务时，`pollInterval` 配置查询间隔。收到 Session 提示时，只查询该 Session
 的待运行工作。`releaseDelay` 控制未完成工作释放租约后的重新调度间隔。调度器为已知
 期限设置本地定时器，到期时直接校验并预留该派发。持久索引记录到期租约和遗漏派发。
 使用 `RocketMqTopology.turns(namespace).subscriptions()` 和
@@ -657,12 +740,19 @@ Steer 在下一原生推理边界应用。排队 Model Worker 使用带 Tag 的�
 Topic 类型、消费组和订阅模式，再由部署工具创建资源。
 
 创建调度器时传入 `RocketMqTurnScheduler.Options`，可以配置 Outbox 补漏间隔、
-未领取 dispatch 的重发间隔、dispatch 容量和 signal 缓存。默认值分别为 2 秒、
-5 秒和每个消费者 32 个槽位或 32 条消息。第五个参数 `receiveWait` 默认 1 秒，
+未确认发布的 dispatch 重试间隔、dispatch 容量和 signal 缓存。默认值分别为 2 秒、
+5 秒和每个消费者 64 个槽位或 64 条消息。第五个参数 `receiveWait` 默认 1 秒，
 需符合 Proxy 的长轮询限制。dispatch 的 `SimpleConsumer` 先预留可用容量，再按批拉取。在所有权
 提交或存储确认认领结果之后确认消息。执行者在认领提交后加载认领时固定的恢复状态。
-Outbox 按索引有界补发漏投消息和到期租约的派发。Hands 可用
+Broker 确认后，相应派发退出待发送索引。租约到期会有独立的恢复派发，
+Outbox 按索引有界重试未确认的派发。Hands 可用
 `RocketMqWorker.Builder.controlCacheSize` 独立设置控制通道缓存。
+
+Brain 通过 `RocketMqRemoteExecutor.Builder.receiveBatchSize` 设置 Hands 结果消息缓存条数，
+默认 128 条。`receiveCacheBytes` 单独控制缓存字节数，默认 32 MiB。
+`consumptionThreads` 控制结果消费回调线程数，默认 32 个。并发回调数也受缓存条数约束。
+每个 Hands Worker 默认允许 32 个命令回调同时执行，缓存上限为 256 条或 16 MiB，以先达到的为准，
+并允许同时发布 32 批结果。
 
 滚动发布时先将宿主摘流，Brain 调用 `runtime.drain(timeout)`，Hands 调用
 `worker.drain(timeout)`，再关闭适配器和存储。排空会停止新受理。AgentScope adapter 在
@@ -752,14 +842,12 @@ Backend 关闭自己拥有的记录存储访问；PostgreSQL 不关闭传入的 
 整组结果结清后，下一次推理按模型发起调用的原始顺序接收结果，其中包括拒绝和失败。
 
 用 `turn.getToolCall(callId)` 查询原生工具，用 `turn.getToolExecution(executionId)`
-查询外部执行。已路由的工具支持两种 ID。查询返回已提交的状态、最近进度和结果应用状态。
+查询外部执行。已路由的工具支持两种 ID。查询返回已提交的状态和结果应用状态。
 `DISPATCHED` 表示已记录派发尝试，`RUNNING` 表示已收到运行观察。接管后，原工具调用和
 结果应用可以属于不同的 Run/Step。
 
 派发开始后，查询还会返回已登记的 Executor 能力。对于消息驱动执行器，这些能力描述传输层
-提供的控制。执行者无法核实结果时，状态仍可为 `UNKNOWN`。如果查询返回输出摘要，
-从零偏移调用 `turn.toolOutput(executionId, offset)`，再用每页的 `nextOffset` 续读。
-输出缺口标明无法读取的范围。
+提供的控制。执行者无法核实结果时，状态仍可为 `UNKNOWN`。Hands 通过实时订阅发送展示用输出和进度。需要保留输出时，工具可在最终结果中返回制品引用。
 
 `agentscope-extensions-durable-sandbox` 提供 `DirectSandboxExecutor`，
 使用已存在且固定身份的 `HarnessSandbox` 连接。POSIX/Python 操作日志让 Agent
@@ -982,7 +1070,7 @@ Agent 工厂返回全新的 `ReActAgent.Builder` 或 `HarnessAgent.Builder`；ad
 
 模型完成结果在状态应用前持久化。恢复时可重放已完成结果；辅助模型调用、Finalization 阶段和该阶段的工作区 IO 都有稳定回执。工具意图/结果应用继续沿原生 ThreadJournal 边界恢复，不保证任意自定义回调或不可查询外部副作用恰好一次。
 
-Hands 使用命令、控制、执行事件三条独立通道。每个执行事件有递增序号；接收方只推进连续前缀，重复不重复应用，缺口通过查询重放。输出按字节游标提交，先封闭输出再发布终态；裁剪用显式 `gap` 表示。SSE 通知仍只是读取持久事件的提示，与工具执行链路分离。
+每次 Hands 执行的持久决策按序编号，Brain 去重并按序应用。实时输出和进度使用独立的观察通道。
 
 `BatchExecutor` 持久化子调用清单与稳定身份，恢复时查询原操作，取消后不接纳新子调用。`agentscope-extensions-durable-mcp` 的 `McpExecutor` 保留 MCP 内容块和结构化结果；普通 MCP 协议没有可靠的操作查询/取消确认，因此故障时返回 UNKNOWN，由 Worker 账本防止盲目重放。
 
@@ -994,7 +1082,7 @@ Hands 使用命令、控制、执行事件三条独立通道。每个执行事�
 无回执时通过 `claim(request, owner, lease)` 认领原执行，再提交
 `ExecutionReconciliation(requestId, verifiedTerminalResult, evidenceRef)`。
 `reconcile(work, command)` 仅接受 UNKNOWN，原子保存审计回执并写入原 outbox；
-缺失输出以显式 gap 封口，Brain 仍通过原结果链路继续。核实失败或取消请求不等于已经停止。
+Brain 通过原结果链路继续。核实失败或取消请求不等于已经停止。
 宿主负责授权和外部证据核实；此入口没有自动开放为 HTTP/MQ 命令或模型工具。
 
 原生 Harness 工具已派发但结果未知时，当前 Turn 会等待证据。即使收到取消请求，
@@ -1032,7 +1120,7 @@ Brain 工厂可使用空 Toolkit，由 Adapter 注册 schema。Hands 保留 Tool
 也不会自动获得原操作查询、确认取消或持久进度流。
 
 `BatchExecutor` 支持 ORDERED 与有界 PARALLEL，受理时固定模式、并发上限及子调用身份；
-替换实例继续原批次，可回放输出关联原子调用及执行。宿主逐项授权冻结清单。
+替换实例继续原批次，最终结果按清单顺序标识各子调用和执行。宿主逐项授权冻结清单。
 
 ## MCP 连接与显式恢复
 
@@ -1092,6 +1180,12 @@ destroy 必须幂等并确认资源已不存在。
 默认屏障拒绝删除；等待收尾期间仍可查询与取消原操作。`close()` 仅停止维护并清空连接缓存，
 不会销毁资源。保活待办持久化，因此缓存淘汰或宿主替换不会遗弃已有环境。
 
+需要提前准备 Sandbox 时，可在 Session 准入阶段调用 `requestPreparation(binding)`，
+也可通过宿主准入 Outbox 补提交。准备请求可在重启后恢复。`start()` 会处理该队列，
+宿主管理的 Dispatcher 也可直接调用 `tickPreparation()`。准备期间，使用该绑定的执行
+进入 Worker 的重试路径。Worker 在沙箱就绪后才记录工具的首次派发。创建结果未获确认时，
+保留原身份供后续核实。
+
 LocalSandboxClient 是显式选择的开发适配，需要 POSIX shell 和 Python 3，命令具有宿主权限。
 内联 FileEntry/DirEntry 和环境变量只初始化一次，副本进程必须共享原文件系统。
 它拒绝快照恢复、不支持的条目以及重建已丢失目录。生产隔离与独立资源生命周期应使用云 Sandbox。
@@ -1107,7 +1201,7 @@ RocketMqWorker 还会等待已受理的 MQ 回调和待发布事件。宿主应�
 Java 示例位于 `agentscope-examples/durable`，归属 Examples Maven 聚合模块。
 Durable 的 `durable-standalone` profile 也显式纳入这些示例，用于独立构建和检查。
 每个场景的启动器位于 `agentscope-examples/durable/{integrated|brain-hands}/{scenario}/run.sh`。
-integrated 包含 quickstart、http-server 和 tool-in-sandbox；brain-hands 包含 echo-tool 与 tool-in-sandbox。
+integrated 包含 quickstart、http-server 和 tool-in-sandbox；brain-hands 包含 `echo-tool`（RocketMQ 消息队列）、`sse-echo-tool`（SSE/HTTP）和 `tool-in-sandbox`（RocketMQ 或 SSE/HTTP）。
 从仓库根目录运行：
 
 ```sh
@@ -1118,10 +1212,17 @@ bash agentscope-examples/durable/brain-hands/echo-tool/run.sh --compile-only
 bash agentscope-examples/durable/brain-hands/tool-in-sandbox/run.sh --compile-only
 ```
 
+运行 SSE Echo 示例时，在终端一启动 Brain。看到监听地址后，在终端二启动 Hands。示例使用离线模型和两个独立的 SQLite 存储。
+
+```sh
+bash agentscope-examples/durable/brain-hands/sse-echo-tool/run.sh brain http://127.0.0.1:8088/hands/
+bash agentscope-examples/durable/brain-hands/sse-echo-tool/run.sh hands http://127.0.0.1:8088/hands/
+```
+
 一体式 tool-in-sandbox 启动器依次运行 `start`、`resume` 两个 JVM，每个 JVM 内同时装配 Brain 和 Hands。
 每个 brain-hands 模块打包 `${artifact}-brain.jar` 与 `${artifact}-hands.jar`，分别使用独立 Java main 和 runner，
 Java 入口不接受 role 参数，也不使用角色枚举。启动器接受 `<brain|hands> <endpoint> [data-directory]` 来选择 JAR，
-不支持 `worker` 别名；先启动 Hands，再在另一终端启动 Brain。
+不支持 `worker` 别名；RocketMQ 场景先启动 Hands，再在另一终端启动 Brain。
 
 需要 Java 17+ 与 Maven。正常检查使用 `make -C agentscope-durable check`；隔离依赖检查使用
 `make -C agentscope-durable independent`，另需 Python 3。真实队列执行需要 RocketMQ 5 服务及
@@ -1180,23 +1281,121 @@ var children = new DelegationExecutor(backend, request ->
 取消先于受理时只保存取消记录，后续迟到的 start 不会创建子任务。事务内拒绝跨 Session、父 Thread
 自身及未完成委派形成的 Thread 依赖环。`turn.delegated`、`tool.delegated` 和
 `tool.delegation.cancel_requested` 是统一公开事件。子 Thread 在提交终态时一并保存待投递的结果。
-父 Thread 以 executionId 幂等写入收件箱，提交成功后才确认子 Thread 的待投递记录。
+父 Thread 以子 Turn ID 幂等写入收件箱，提交成功后才确认子 Thread 的待投递记录。
 RocketMQ 向父 Thread 的 LiteTopic 发通知，漏投后从持久待投递索引补偿。
 嵌入式后端使用本地通知，重启后通过同一索引补投。
 
 ### 独立运行的 Job
 
-模型需要在子任务受理后继续推理时，使用 `DelegatedJobExecutor`。在 Brain 上注册该执行器和
-Session 后端，注册子 Harness，再将以下三个工具的 Schema 路由到该执行器。启动目标使用
+Super Agent 示例用两个 JVM 接力处理客服工单 CS-0317，四个 Worker 分别复现 CSV 漏行、确认旧表头、修复查询、评审指定版本。从仓库根目录运行即可。
+
+```sh
+bash agentscope-examples/super-agent/run.sh
+```
+
+在 Router 的静态定义上列出允许委派的 Worker，然后向 Durable 注册一次根定义。下面的工厂在每次执行时返回新的 Harness builder，模型、工具和工作区都在工厂中配置。
+
+```java
+Supplier<HarnessAgent.Builder> fixFactory = () -> HarnessAgent.builder()
+        .name("csv-fix").model(codingModel);
+var fix = SubagentDeclaration.async("csv-fix", "Repair CSV exports and report the PR", fixFactory);
+Supplier<HarnessAgent.Builder> routerFactory = () -> HarnessAgent.builder()
+        .name("orders-router").model(routerModel);
+var router = HarnessAgent.definition("orders-router", "v1", routerFactory)
+        .subagents(List.of(fix));
+var runtime = DurableRuntime.builder().backend(backend)
+        .harness(AgentScopeAdapter.forHarness(router)).build();
+runtime.start();
+var ticketNo = "CS-0317";
+var ticket = runtime.createSession(new SessionKey("customer-service", ticketNo), "orders-router");
+ticket.submit("support:ticket-created:" + ticketNo, "Fix the missing order in the CSV export.");
+```
+
+Worker 沿用根定义的版本。运行时安装六个 Job 工具和对应执行器，受理 Job 时固定 Worker 定义和状态格式。部署新版本时，为尚未完成的 Job 保留旧版根定义，兼容副本即可接手。
+
+Worker 默认收到委派任务和适用的权限限制。声明上设置 `.includeParentContext(true)` 会附带有长度限制的父会话摘录。声明式 Worker 默认请求唤醒空闲父 Thread，`.wakeOnCompletion(false)` 可改变单个 Worker 的默认值。工具调用显式传入的 `wake_on_completion` 优先。宿主可用 `DurableRuntime.builder().allowCompletionWakeups(false)` 关闭新受理 Job 的自动唤醒。Job 在受理时保存最终策略，完成通知仍会进入父 Thread 收件箱。
+
+宿主也可以直接注册 `DelegatedJobExecutor`，自行提供 Schema 和子任务输入。启动目标使用
 `DelegationExecutor.childThread(request)` 作为固定 Thread。
 
 | 工具 | 输入和结果 |
 | --- | --- |
-| `start_job` | 应用定义的子任务输入。返回已提交的受理回执，包含 `jobId`、`child` 和 `status: ACCEPTED`。 |
-| `get_job` | `jobId`。返回子任务状态以及已有的输出或错误。 |
-| `await_job` | `jobId` 和正整数 `timeoutMillis`。等待子任务结清，或返回等待超时。 |
+| `start_job` | `agent`、`task` 和可选的 `wake_on_completion`。返回已提交的回执，包含 `jobId`、`child` 和 `status: ACCEPTED`。 |
+| `get_job` | `jobId` 和可选的 `turnId`。默认读取最近受理的子 Turn，包含已有结果、错误、等待条件及交互 ID。通过对应子 Turn 提交确认。 |
+| `list_jobs` | 可选的 `status`、`cursor` 和 `limit`。列出归属当前父 Thread 的任务摘要。过滤后即使当前页为空，也可继续使用返回的游标。 |
+| `cancel_job` | `jobId` 和可选的 `turnId`。默认选取子队列中属于该 Job 的队首 Turn，否则选取最近受理的 Turn。回执确认已受理取消命令。 |
+| `update_job` | `jobId`、`message` 和 `mode`。`STEER` 指导活动子 Turn，`INTERRUPT` 原子提交对活动子 Turn 的取消和替代 Turn，两者都要求 `turnId`。`ENQUEUE` 按 FIFO 添加续办。 |
+| `await_job` | `jobId` 和正整数 `timeoutMillis`。等待登记时选定的子 Turn 结清，或返回等待超时。 |
 
-发起 Thread 的后续 Turn 可以继续使用同一个 Job ID。Brain 接管后沿用原等待期限。
+发起 Thread 的后续 Turn 可以继续使用同一个 Job ID，子 Thread 排入续办时也沿用 Job ID。
+中断后，旧 Turn 结清并关闭未完成的审批，再继续处理子 Thread 的队列。
+续办回执携带新 Turn ID，可以分别读取各轮结果。
+每个子 Turn 分别交付完成通知。Brain 接管后沿用原先选定的子 Turn 和等待期限。
 结果交付在发起 Thread 的事务中更新等待结果和调度记录。等待工具的进度包含 Job ID 和毫秒时间戳格式的期限。
-受理后的 Job 独立运行，取消调用方 Turn 或等待只结束
-调用方的工作。停止 Job 时，以回执中的子 Turn 为取消目标。
+受理后的 Job 独立运行，取消调用方 Turn 或等待只结束调用方的工作。使用 `cancel_job` 或直接取消目标子 Turn 来停止子任务。
+
+高级接入若自行安装 `DelegatedJobExecutor`，可在其构造器里指定宿主唤醒策略，在委派目标上设置默认值。
+
+父 Thread 的自动通知包含 Job ID、子 Thread 和 Turn、终态和限长预览。通过 `get_job` 读取完整
+输出。若 `await_job` 已应用同一终态结果，该提交同时确认通知。等待超时后仍可收到通知。
+其他等待和审批沿用各自的条件。
+
+开启唤醒后，父 Thread 在下一次推理读取通知，或在队列空闲时启动后台 Turn。已排队的用户 Turn
+优先。取消该用户 Turn 后仍可触发唤醒。后台 Turn 无用户输入，其 `turn.queued` 事件使用
+`data.source = "background"`。取消后台 Turn 后，下一次用户 Turn 仍可读取尚未消费的结果。
+后台汇报 Turn 最终失败时，未消费的通知可以再次触发一次唤醒。
+
+默认冻结父 Agent 在派发时的 DENY 规则和 Plan Mode 限制。子 Agent 仍需通过自己的权限规则，
+Plan Mode 继承时只授予只读工具。将 `Child` 的 `includeParentContext` 设为 `true` 可附带
+最近 12 条用户和助手文本，每条最多 1000 个 Unicode 字符。子 Agent 在自己的 Thread
+执行，workspace、Sandbox 和共享资源按子定义在宿主上授权。带委派策略的 Thread 保留冻结
+策略，公共 checkpoint 恢复和 fork 对这类 Thread 返回冲突。
+
+客户端通过父 `DurableThread` 的 `listJobs`、`getJob` 和 `commandJob` 读取或控制 Job。
+`getJob` 返回子 Turn 的交互 ID，用户在相应子 Turn 上调用 `respond`。AG-UI 适配器将委派、
+审批、Turn 状态和远端回执输出为 `agentscope.*` 自定义事件，事件数据携带原始 Turn ID 和游标。
+可在 HTTP Server 示例的 `/jobs.html` 查看 Job、切换子 Turn 和提交审批。该页面读取同一
+Durable Backend 上运行的 Agent 创建的 Job。
+
+#### 远端子 Agent Job
+
+子 Agent 运行在独立的 Durable 部署时，在远端挂载 `DurableRuntimeHandler`，启动远端执行
+Runtime，为每个调用方部署分配独立的委派 Session namespace，并通过 authorizer 授权。需要 SSE
+的客户端可以访问 `SessionEventHandler`。由远端注册并运行 `code-review`。父端宿主用
+`agentscope-extensions-durable-http` 配好工程团队的连接后，Router 即可按名称引用远端 Worker，和本地的 `fix` 一起声明。
+
+```java
+var remote = DurableRuntime.builder()
+        .transport(new DurableHttp(remoteApiUri, httpClient, Duration.ofSeconds(5),
+                request -> request.header("Authorization", serviceAuthorization)))
+        .build();
+var engineering = new AgentScopeAdapter.Deployment(name ->
+        new RemoteSubagentAdapter(remote, "engineering", "orders-delegation", name, Duration.ofSeconds(1)));
+var review = SubagentDeclaration.async("review", "Review a specific commit",
+        engineering.agent("code-review"));
+var router = HarnessAgent.definition("orders-router", "v1", routerFactory)
+        .subagents(List.of(fix, review));
+var runtime = DurableRuntime.builder().backend(backend)
+        .harness(AgentScopeAdapter.forHarness(router)).build();
+runtime.start();
+```
+
+远端创建 Job Session 时解析已发布的定义，父端代理将实际受理的 Thread 绑定写入检查点。接管节点使用相同的端点 ID 和 namespace，父端停止后再关闭远端客户端。`start_job` 确认本地受理。子任务为该 Job 建立独立的远端
+Session，续办沿用其主 Thread。HTTP 响应丢失时以原请求身份重试。子任务按持久游标分页读取
+已提交事件，游标过期时加载快照。Durable 调度后续读取，因此父端节点更换后仍可完成对账，并向
+空闲父 Thread 交付结果。
+
+用户通过本地子 Turn 的映射交互提交审批。本地控制回执确认父端已受理。通过
+`x.remote-subagent.control` 查询远端是否受理转发的指导或审批，通过 `x.remote-subagent.admitted`
+查询远端身份。取消会等待确认远端终态。远端若先于取消完成，`x.remote-subagent.outcome`
+会保留远端实际终态，本地取消状态依旧可查。
+
+已有显式注册的宿主也可从配置加载 `RemoteSubagentAdapter.Config`，再调用 `config.register(builder, httpClient,
+authenticate, recordStore)`。返回的 `ThreadBinding` 用于 `DurableSubagentTools.Child`。
+服务端凭据由宿主通过 `authenticate` 提供。远端 Job 的 `remote.confirmed` 标记最近状态是否
+完成对账。
+
+要启用 Webhook，将共享的 `RecordStore` 作为上例 `RemoteSubagentAdapter` 构造器的最后一个参数，再在父端挂载 `RemoteSubagentWebhookHandler`。用相同的端点 ID
+和记录存储配置 Adapter 与接收端。远端用 `CommittedEventOutbox` 和 `DurableWebhookPublisher`
+投递签名事件，父端验签并按事件 ID 幂等触发对账。结果、审批与状态仍从远端公共 API
+确认，漏投时由持久轮询补偿。

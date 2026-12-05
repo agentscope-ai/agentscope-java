@@ -32,7 +32,9 @@ import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.Model;
 import io.agentscope.harness.agent.HarnessAgent;
+import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.middleware.SubagentEntry;
+import io.agentscope.harness.agent.sandbox.SandboxContext;
 import io.agentscope.harness.agent.tool.AgentSpawnTool;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.util.HashMap;
@@ -251,8 +253,7 @@ public final class DefaultAgentManager {
         return childFlux.map(event -> event.withSource(source));
     }
 
-    private static RuntimeContext childContext(
-            String sessionId, String userId, RuntimeContext parent) {
+    static RuntimeContext childContext(String sessionId, String userId, RuntimeContext parent) {
         RuntimeContext child =
                 parent == null
                         ? RuntimeContext.builder().sessionId(sessionId).userId(userId).build()
@@ -279,6 +280,15 @@ public final class DefaultAgentManager {
         child.put(ToolUseBlock.class, null);
         child.put(SubagentExecution.Invocation.class, null);
         child.setAgentState(null);
+        // A child agent must install its own filesystem and sandbox defaults. Keep only
+        // caller-managed sandbox sharing, which is explicitly provided through external state.
+        child.put(AbstractFilesystem.class, null);
+        SandboxContext parentSandbox = parent == null ? null : parent.get(SandboxContext.class);
+        if (parentSandbox != null
+                && parentSandbox.getExternalSandbox() == null
+                && parentSandbox.getExternalSandboxState() == null) {
+            child.put(SandboxContext.class, null);
+        }
         if (parent != null
                 && parent.get(ExecutionIdentity.CONTEXT_KEY)
                         instanceof ExecutionIdentity identity) {

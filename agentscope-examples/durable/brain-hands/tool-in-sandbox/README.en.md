@@ -3,15 +3,15 @@
 [中文](README.md) | [Examples](../../README.en.md)
 
 One Maven module packages **two independent Spring Boot applications and runners**, rather than a
-role-switching application. The offline model needs no API key, but **running either application
-requires a real RocketMQ 5 Broker and gRPC proxy**. The script provisions neither infrastructure nor topics.
+role-switching application. The offline model needs no API key. By default, Brain and Hands exchange commands and results through RocketMQ message queues.
+Select the SSE transport to run both processes over loopback HTTP. The script provisions neither infrastructure nor topics.
 
 ## Process boundary
 
 - **Brain**: `LocalBackend` (SQLite), `DurableRuntime`, the AgentScope ReAct adapter and
-  `RocketMqRemoteExecutor`. It does not construct a worker, Sandbox client or local tool executor.
+  `RocketMqRemoteExecutor` or `SseHandsExecutor`. It does not construct a worker, Sandbox client or local tool executor.
 - **Hands**: its own `hands.db`, persistent `SandboxBindings`, `LocalSandboxClient` and
-  `RocketMqWorker` (which owns its built-in `WorkerRuntime`). It does not construct a Brain backend, agent or model.
+  `RocketMqWorker` or `SseHandsWorker` (which owns its built-in `WorkerRuntime`). It does not construct a Brain backend, agent or model.
 - `SandboxTool` shares only the frozen tool contract/constants/arguments: `sandbox.exec`, version
   `v1`, route `hands`, target `{"operation":"sandbox.exec"}`. Hands verifies the business namespace,
   session, tool digest and exact command/timeout before admitting **every** command, including controls.
@@ -26,7 +26,31 @@ is `sandbox-<turnId>`, stable across recovery of the same Turn and independent b
 masquerade as success. Brain verifies the terminal status and final answer;
 success/failure/cancellation observations all wake its waiter.
 
-## Build and run two processes
+## Run both processes over SSE and HTTP
+
+Set `DURABLE_TOOL_IN_SANDBOX_TRANSPORT=sse` on both sides and use the same loopback HTTP URL.
+Hands opens an outbound command stream. Brain uses SQLite to discover Turns and pending
+commands. Brain verifies a result for each of two Sessions, and the same Hands process
+uses an independent workspace for each one.
+
+```sh
+bash agentscope-examples/durable/brain-hands/tool-in-sandbox/run.sh --compile-only
+
+# Run these commands in separate terminals. Brain exits after verifying both results.
+DURABLE_TOOL_IN_SANDBOX_TRANSPORT=sse bash \
+  agentscope-examples/durable/brain-hands/tool-in-sandbox/run.sh \
+  hands http://127.0.0.1:8097/hands/ durable-sse-data/hands
+DURABLE_TOOL_IN_SANDBOX_TRANSPORT=sse bash \
+  agentscope-examples/durable/brain-hands/tool-in-sandbox/run.sh \
+  brain http://127.0.0.1:8097/hands/ durable-sse-data/brain
+```
+
+Hands connects when Brain starts. Brain prints two `tool-in-sandbox brain verified` lines.
+Keep both directories and repeat the same request to verify each workspace's `count`
+still contains one `once`. The example uses loopback and host permissions. For production,
+use TLS, Worker pool authentication, and an isolated Sandbox provider.
+
+## Build and run two processes with RocketMQ
 
 Requirements: Java 17+, Maven, POSIX `sh`, Python 3, and an already running RocketMQ 5 **gRPC proxy**
 (default `localhost:8081`, not the NameServer address). Run from the repository root. Configure
@@ -131,3 +155,5 @@ is not permission to retry in a new workspace.
 Production should use a real `SandboxClient`, stable resource identity and durable records, and an
 authoritative cleanup barrier covering every admitted operation, cancellation and UNKNOWN outcome
 before deletion. Never enable unconditional cleanup or erase evidence while outcomes are unresolved.
+
+For standalone JAR invocations, use `--durable.brain-hands-tool-in-sandbox.transport=sse` to select SSE.

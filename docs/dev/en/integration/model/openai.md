@@ -46,6 +46,19 @@ AgentScope Core includes Reactor Netty as its default HTTP transport. OpenAI use
 
 Use `OpenAIChatModel.httpTransportDefaults()` as a starting point for `.httpTransportConfig(...)`. A zero PING interval disables PING. For `.proxy(...)`, HTTP proxies must support CONNECT tunnels. An explicitly supplied `.httpTransport(...)` takes precedence, and application-wide factory overrides apply when the builder uses the default.
 
+## Refusal responses
+
+When a Chat Completions response includes `message.refusal` or streaming `delta.refusal`, the refusal text is preserved as assistant text. Streaming fragments are concatenated in order. If ordinary `content` and `refusal` appear together, both are kept, with `content` first within that response or chunk.
+
+A response containing non-empty refusal text has `openai.refusal=true` in its `ChatResponse` metadata. The marker also reaches the final `Msg` returned by `call()` or `streamEvents()`:
+
+```java
+boolean refused = Boolean.TRUE.equals(reply.getMetadata().get("openai.refusal"));
+String text = reply.getTextContent();
+```
+
+The provider's finish reason is preserved. This handling does not change structured-output validation or retry policies.
+
 ## Spring Boot
 
 Spring Boot applications can use the OpenAI starter:

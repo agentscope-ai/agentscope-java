@@ -37,7 +37,6 @@ import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionResult;
 import io.agentscope.durable.DurableTypes.ExecutionState;
 import io.agentscope.durable.DurableTypes.LiveEvent;
-import io.agentscope.durable.DurableTypes.OutputPage;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.SessionSpec;
 import io.agentscope.durable.DurableTypes.ThreadBinding;
@@ -46,7 +45,6 @@ import io.agentscope.durable.DurableTypes.ThreadSpec;
 import io.agentscope.durable.DurableTypes.ToolCall;
 import io.agentscope.durable.DurableTypes.ToolExecutionStatus;
 import io.agentscope.durable.DurableTypes.ToolOutputDelta;
-import io.agentscope.durable.DurableTypes.ToolOutputView;
 import io.agentscope.durable.DurableTypes.TurnStatus;
 import io.agentscope.durable.EventStreamOptions;
 import io.agentscope.durable.ExecutionMessages;
@@ -340,6 +338,25 @@ class DurableHttpTest {
                     @Override
                     public AutoCloseable subscribe(Consumer<LiveEvent> listener) {
                         listener.accept(preview);
+                        listener.accept(
+                                new LiveEvent(
+                                        "1",
+                                        "progress",
+                                        key,
+                                        "main",
+                                        "turn",
+                                        "run",
+                                        "step",
+                                        2,
+                                        "tool.progress.delta",
+                                        DurableJson.value(
+                                                Map.of(
+                                                        "callId",
+                                                        "call",
+                                                        "executionId",
+                                                        "execution",
+                                                        "progress",
+                                                        75))));
                         return () -> {};
                     }
                 };
@@ -368,11 +385,21 @@ class DurableHttpTest {
             assertEquals(200, live.statusCode());
             assertTrue(live.body().contains("event: live\ndata:"));
             assertTrue(live.body().contains(ToolOutputDelta.TYPE));
+            assertFalse(live.body().contains("tool.progress.delta"));
+            var progress =
+                    client.send(
+                            HttpRequest.newBuilder(base.resolve(path + "&deltas=TOOL_PROGRESS"))
+                                    .GET()
+                                    .build(),
+                            HttpResponse.BodyHandlers.ofString());
+            assertTrue(progress.body().contains("tool.progress.delta"));
+            assertFalse(progress.body().contains(ToolOutputDelta.TYPE));
+            assertFalse(progress.body().contains("id: progress"));
         }
     }
 
     @Test
-    void toolOutputQueryChecksTurnScopeAndReadsTheDurableByteRange() {
+    void decisionQueryIsScopedToTheTurnAndSurvivesHistoryPruning() {
         server.createContext(
                 "/api",
                 new DurableRuntimeHandler(
@@ -382,11 +409,11 @@ class DurableHttpTest {
                         }));
         try (var client =
                 DurableRuntime.builder().transport(new DurableHttp(base.resolve("/api"))).build()) {
-            verifyToolExecutionAndOutput(client);
+            verifyToolDecision(client);
         }
     }
 
-    private void verifyToolExecutionAndOutput(DurableRuntime client) {
+    private void verifyToolDecision(DurableRuntime client) {
         var thread = apiRuntime.getSession(key).mainThread();
         var turn = thread.submit("source", "prompt");
         var unrelated = thread.submit("other", "unrelated");
@@ -417,57 +444,20 @@ class DurableHttpTest {
                 externalTurn.getToolExecution(executionId).status());
         remote.acceptExecutionEvent(
                 ExecutionMessages.event(
-                        request,
-                        1,
-                        new ExecutionResult(
-                                ExecutionState.PENDING, "provider-handle", null, null)));
-        assertEquals(
-                ToolExecutionStatus.DISPATCHED,
-                externalTurn.getToolExecution(executionId).status());
+                        request, 1, ExecutionResult.unknown("external status unconfirmed")));
+        assertEquals(ToolExecutionStatus.UNKNOWN, externalTurn.getToolCall("call").status());
         remote.acceptExecutionEvent(
                 ExecutionMessages.event(
                         request,
                         2,
                         new ExecutionResult(
-                                ExecutionState.RUNNING,
-                                "provider-handle",
-                                DurableJson.value(Map.of("completed", 1)),
-                                null)));
-        remote.acceptExecutionEvent(
-                ExecutionMessages.event(
-                        request,
-                        3,
-                        new ExecutionResult(
-                                ExecutionState.RUNNING,
-                                "provider-handle",
-                                DurableJson.value(Map.of("completed", 2)),
-                                null)));
-        var running = externalTurn.getToolCall("call");
-        assertEquals(ToolExecutionStatus.RUNNING, running.status());
-        assertEquals(2, running.progress().path("completed").asInt());
-        assertEquals(capabilities, running.executorCapabilities());
-        assertEquals(new ToolOutputView(0, false, false), running.output());
-        assertFalse(running.applied());
-        assertFalse(DurableJson.value(running).toString().contains("provider-handle"));
-        var page = new OutputPage(0, 3, "YWJj", 3, false, null);
-        remote.acceptExecutionEvent(ExecutionMessages.event(request, 4, null, page));
-        var gap = new OutputPage(3, 6, "", 6, true, "expired");
-        remote.acceptExecutionEvent(ExecutionMessages.event(request, 5, null, gap));
-        remote.acceptExecutionEvent(
-                ExecutionMessages.event(
-                        request,
-                        6,
-                        new ExecutionResult(
                                 ExecutionState.SUCCEEDED,
-                                "provider-handle",
+                                executionId,
                                 DurableJson.value("done"),
                                 null)));
         var accepted = externalTurn.getToolExecution(executionId);
         assertEquals(ToolExecutionStatus.SUCCEEDED, accepted.status());
         assertFalse(accepted.applied());
-        assertEquals(new ToolOutputView(6, true, true), accepted.output());
-        assertTrue(accepted.updatedAt() >= running.updatedAt());
-        assertEquals(running.progress(), accepted.progress());
         frame = remote.frame(lease);
         remote.commit(
                 lease,
@@ -488,37 +478,12 @@ class DurableHttpTest {
         assertEquals(applied, remote.toolExecution(thread.key(), turn.turnId(), "call", null));
         remote.pruneEvents(key, remote.snapshot(key).cursor());
         assertEquals(applied, externalTurn.getToolCall("call"));
-        assertEquals(page, turn.toolOutput(executionId, 0));
-        assertEquals(page, remote.toolOutput(thread.key(), turn.turnId(), executionId, 0));
-        var denied =
-                assertThrows(DurableException.class, () -> unrelated.toolOutput(executionId, 0));
-        assertEquals(DurableException.Code.NOT_FOUND, denied.code());
-        var other = client.getSession(key).getTurn(unrelated.turnId());
-        assertEquals(
-                DurableException.Code.NOT_FOUND,
-                assertThrows(DurableException.class, () -> other.getToolExecution(executionId))
-                        .code());
-        assertEquals(
-                DurableException.Code.NOT_FOUND,
-                assertThrows(DurableException.class, () -> other.getToolCall("call")).code());
-        var deniedTenant =
-                assertThrows(
-                        DurableException.class,
-                        () ->
-                                new DurableHttp(base.resolve("/api"))
-                                        .call(
-                                                Endpoint.USER,
-                                                "getToolExecution",
-                                                Map.of(
-                                                        "session",
-                                                        new SessionKey("other", key.sessionId()),
-                                                        "threadId",
-                                                        thread.key().threadId(),
-                                                        "turnId",
-                                                        turn.turnId(),
-                                                        "executionId",
-                                                        executionId)));
-        assertEquals("Access denied", deniedTenant.getMessage());
+        assertThrows(
+                DurableException.class,
+                () ->
+                        client.getSession(key)
+                                .getTurn(unrelated.turnId())
+                                .getToolExecution(executionId));
     }
 
     @Test

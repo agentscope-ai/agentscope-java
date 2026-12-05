@@ -115,12 +115,14 @@ public final class DurableWebhookPublisher implements Consumer<PublicEvent> {
     }
 
     private String signature(String data) {
+        return "v1," + Base64.getEncoder().encodeToString(sign(secret, data));
+    }
+
+    static byte[] sign(SecretKeySpec secret, String data) {
         try {
             var mac = Mac.getInstance(HMAC);
             mac.init(secret);
-            return "v1,"
-                    + Base64.getEncoder()
-                            .encodeToString(mac.doFinal(data.getBytes(StandardCharsets.UTF_8)));
+            return mac.doFinal(data.getBytes(StandardCharsets.UTF_8));
         } catch (GeneralSecurityException failure) {
             throw new IllegalStateException("Cannot sign webhook delivery", failure);
         }
