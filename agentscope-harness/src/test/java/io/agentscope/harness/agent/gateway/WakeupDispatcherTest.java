@@ -16,12 +16,35 @@
 package io.agentscope.harness.agent.gateway;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.agentscope.core.ReActAgent;
+import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.agent.test.MockModel;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.state.AgentState;
+import io.agentscope.core.tool.ToolCallParam;
+import io.agentscope.core.tool.Toolkit;
+import io.agentscope.harness.agent.bus.MessageBus;
 import io.agentscope.harness.agent.bus.WorkspaceMessageBus;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.middleware.SubagentEntry;
+import io.agentscope.harness.agent.middleware.SubagentsMiddleware;
+import io.agentscope.harness.agent.subagent.DefaultAgentManager;
+import io.agentscope.harness.agent.subagent.task.TaskRepository;
+import io.agentscope.harness.agent.subagent.task.WorkspaceTaskRepository;
+import io.agentscope.harness.agent.tool.AgentSpawnTool;
+import io.agentscope.harness.agent.tool.TaskTool;
+import io.agentscope.harness.agent.workspace.WorkspaceManager;
+import java.time.Duration;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -32,6 +55,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import reactor.core.publisher.Mono;
 
 class WakeupDispatcherTest {
@@ -44,7 +69,10 @@ class WakeupDispatcherTest {
 
     @BeforeEach
     void setUp() {
-        messageBus = new WorkspaceMessageBus(new LocalFilesystem(tmpDir, true, 10), "/bus");
+        // 50ms heartbeat: signal-driven assertions no longer wait out the 3s production tick.
+        messageBus =
+                new WorkspaceMessageBus(
+                        new LocalFilesystem(tmpDir, true, 10), "/bus", Duration.ofMillis(50));
         target = new StubTarget();
         dispatcher = new WakeupDispatcher(messageBus, target);
     }
@@ -78,7 +106,10 @@ class WakeupDispatcherTest {
 
         messageBus.enqueueWakeup("user-1", "sess-running", "agent-main").block();
 
-        Thread.sleep(500);
+        // The wakeup entry is consumed by the first 50ms tick after this point (drain deletes
+        // it), so a wrong dispatch can only surface within ~1-2 ticks; 300ms covers that with
+        // headroom for CI contention.
+        Thread.sleep(300);
         assertTrue(target.wokenSessions.isEmpty(), "Running session should not be woken");
     }
 
@@ -89,7 +120,8 @@ class WakeupDispatcherTest {
 
         messageBus.enqueueWakeup("user-1", "sess-unknown", "agent-main").block();
 
-        Thread.sleep(500);
+        // Same grounded window as above: first tick after enqueue decides, 300ms observes it.
+        Thread.sleep(300);
         assertTrue(target.wokenSessions.isEmpty(), "Unknown session should not be woken");
     }
 
@@ -133,6 +165,253 @@ class WakeupDispatcherTest {
                 "Dispatcher must forward the userId carried by the wakeup entry");
     }
 
+    @Test
+    @DisplayName("Wakeup dispatch propagates the owning agent id to the target")
+    void wakeupDispatch_propagatesAgentId() throws Exception {
+        target.addKnown("sess-support");
+        dispatcher.start();
+
+        messageBus.enqueueWakeup("user-42", "sess-support", "agent-support").block();
+
+        assertTrue(
+                target.awaitWakeup(1, 6, TimeUnit.SECONDS),
+                "Expected runWakeup to be called within 6s");
+        assertEquals(List.of("agent-support"), target.wokenAgents);
+    }
+
+    @Test
+    void backgroundWakeupDispatchPropagatesAgentId() throws Exception {
+        target.addKnown("sess-background");
+        messageBus
+                .backgroundCompletion(
+                        "user-42", "sess-background", "agent-support", "task-42", Map.of(), true)
+                .block();
+
+        dispatcher.start();
+
+        assertTrue(target.awaitWakeup(1, 6, TimeUnit.SECONDS));
+        assertEquals("user-42", target.wokenUsers.get(0));
+        assertEquals("agent-support", target.wokenAgents.get(0));
+    }
+
+    @Test
+    void agentAwareBackgroundWakeupSupportsExistingBackgroundTargets() {
+        var reply = Msg.builder().role(MsgRole.ASSISTANT).textContent("woken").build();
+        WakeupDispatcher.WakeupTarget legacyTarget =
+                new WakeupDispatcher.WakeupTarget() {
+                    @Override
+                    public boolean isSessionRunning(String sessionId) {
+                        return false;
+                    }
+
+                    @Override
+                    public Mono<Msg> runWakeup(String sessionId) {
+                        throw new AssertionError("The background overload must be called");
+                    }
+
+                    @Override
+                    public Mono<Msg> runBackgroundWakeup(
+                            String userId, String sessionId, MessageBus source) {
+                        assertEquals("user-42", userId);
+                        assertEquals("sess-legacy", sessionId);
+                        assertSame(messageBus, source);
+                        return Mono.just(reply);
+                    }
+                };
+        assertSame(
+                reply,
+                legacyTarget
+                        .runBackgroundWakeup("user-42", "sess-legacy", "agent-support", messageBus)
+                        .block());
+    }
+
+    @Test
+    void agentAwareWakeupSupportsUserAwareTargets() {
+        var reply = Msg.builder().role(MsgRole.ASSISTANT).textContent("woken").build();
+        WakeupDispatcher.WakeupTarget legacyTarget =
+                new WakeupDispatcher.WakeupTarget() {
+                    @Override
+                    public boolean isSessionRunning(String sessionId) {
+                        return false;
+                    }
+
+                    @Override
+                    public Mono<Msg> runWakeup(String sessionId) {
+                        throw new AssertionError("The user-aware overload must be called");
+                    }
+
+                    @Override
+                    public Mono<Msg> runWakeup(String userId, String sessionId) {
+                        assertEquals("user-42", userId);
+                        assertEquals("sess-legacy", sessionId);
+                        return Mono.just(reply);
+                    }
+                };
+
+        assertSame(
+                reply, legacyTarget.runWakeup("user-42", "sess-legacy", "agent-support").block());
+        messageBus
+                .backgroundCompletion(
+                        "user-42", "sess-legacy", "agent-support", "task-legacy", Map.of(), true)
+                .block();
+        assertSame(
+                reply,
+                legacyTarget
+                        .runBackgroundWakeup("user-42", "sess-legacy", "agent-support", messageBus)
+                        .block());
+    }
+
+    @Test
+    void agentAwareWakeupSupportsSessionOnlyTargets() {
+        var reply = Msg.builder().role(MsgRole.ASSISTANT).textContent("woken").build();
+        WakeupDispatcher.WakeupTarget legacyTarget =
+                new WakeupDispatcher.WakeupTarget() {
+                    @Override
+                    public boolean isSessionRunning(String sessionId) {
+                        return false;
+                    }
+
+                    @Override
+                    public Mono<Msg> runWakeup(String sessionId) {
+                        assertEquals("sess-legacy", sessionId);
+                        return Mono.just(reply);
+                    }
+                };
+
+        assertSame(
+                reply, legacyTarget.runWakeup("user-42", "sess-legacy", "agent-support").block());
+        messageBus
+                .backgroundCompletion(
+                        "user-42", "sess-legacy", "agent-support", "task-legacy", Map.of(), true)
+                .block();
+        assertSame(
+                reply,
+                legacyTarget
+                        .runBackgroundWakeup("user-42", "sess-legacy", "agent-support", messageBus)
+                        .block());
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "inherit, false, false, 1",
+        "true, false, false, 1",
+        "false, false, false, 0",
+        "true, true, false, 0",
+        "true, false, true, 0"
+    })
+    void completionPolicyAppliesToSpawnAndSend(
+            String policy, boolean suppressed, boolean running, int expectedWakeups)
+            throws Exception {
+        String sessionId = "parent";
+        target.addKnown(sessionId);
+        if (running) target.markRunning(sessionId);
+        RuntimeContext ctx =
+                RuntimeContext.builder()
+                        .sessionId(sessionId)
+                        .userId("owner")
+                        .agentState(
+                                AgentState.builder().userId("owner").sessionId(sessionId).build())
+                        .put(TaskRepository.SUPPRESS_COMPLETION_CALLBACK, suppressed)
+                        .build();
+        Boolean requested = policy.equals("inherit") ? null : Boolean.valueOf(policy);
+        var workspace = new WorkspaceManager(tmpDir.resolve("workspace"));
+        var repository = WorkspaceTaskRepository.forTests(workspace, "parent-agent");
+        try {
+            SubagentsMiddleware.wireMessageBus(repository, messageBus, "parent-agent");
+            var manager =
+                    new DefaultAgentManager(
+                            List.of(
+                                    new SubagentEntry(
+                                            "worker",
+                                            "Worker",
+                                            rc ->
+                                                    ReActAgent.builder()
+                                                            .name("worker")
+                                                            .model(new MockModel("child reply"))
+                                                            .build())),
+                            null);
+            var toolkit = new Toolkit();
+            toolkit.registerTool(new AgentSpawnTool(manager, repository, 0));
+            Map<String, Object> background = new HashMap<>();
+            background.put("timeout_seconds", 0);
+            if (requested != null) background.put("wake_on_completion", requested);
+            var spawn = new HashMap<>(background);
+            spawn.put("agent_id", "worker");
+            spawn.put("task", "first task");
+            spawn.put("reusable", true);
+            String first = callTool(toolkit, ctx, "agent_spawn", spawn);
+            String firstTask = field(first, "task_id");
+            var firstBackground = repository.getTask(ctx, sessionId, firstTask);
+            assertNotNull(firstBackground);
+            assertTrue(firstBackground.waitForCompletion(5000));
+
+            var send = new HashMap<>(background);
+            send.put("agent_key", field(first, "agent_key"));
+            send.put("message", "follow-up task");
+            String secondTask = field(callTool(toolkit, ctx, "agent_send", send), "task_id");
+            var secondBackground = repository.getTask(ctx, sessionId, secondTask);
+            assertNotNull(secondBackground);
+            assertTrue(secondBackground.waitForCompletion(5000));
+
+            assertEquals(2, repository.findPendingDeliveries(ctx, sessionId).size());
+            var output = new TaskTool(repository);
+            for (String taskId : List.of(firstTask, secondTask)) {
+                var task =
+                        workspace
+                                .readTaskRecord(ctx, "parent-agent", sessionId, taskId)
+                                .orElseThrow();
+                assertEquals(requested, task.getWakeOnCompletion());
+                assertTrue(
+                        text(output.taskOutput(ctx, taskId, false, null)).contains("child reply"));
+            }
+            assertEquals(
+                    suppressed ? 0 : 2,
+                    messageBus.backgroundCompletions("owner", sessionId, 10).block().size());
+
+            // Startup drains the queued completions synchronously.
+            dispatcher.start();
+            assertEquals(expectedWakeups, target.wokenSessions.size());
+            if (running) {
+                assertTrue(messageBus.hasBackgroundWakeup("owner", sessionId).block());
+                target.runningSessions.remove(sessionId);
+                assertTrue(target.awaitWakeup(1, 5, TimeUnit.SECONDS));
+            }
+        } finally {
+            repository.shutdown();
+        }
+    }
+
+    private static String callTool(
+            Toolkit toolkit, RuntimeContext ctx, String name, Map<String, Object> input) {
+        var call = ToolUseBlock.builder().id(name).name(name).input(input).build();
+        ToolResultBlock result =
+                toolkit.callTool(
+                                ToolCallParam.builder()
+                                        .toolUseBlock(call)
+                                        .runtimeContext(ctx)
+                                        .build())
+                        .block(Duration.ofSeconds(5));
+        assertNotNull(result);
+        return text(result);
+    }
+
+    private static String text(ToolResultBlock result) {
+        return result.getOutput().stream()
+                .filter(TextBlock.class::isInstance)
+                .map(TextBlock.class::cast)
+                .findFirst()
+                .orElseThrow()
+                .getText();
+    }
+
+    private static String field(String response, String name) {
+        return response.lines()
+                .filter(line -> line.startsWith(name + ": "))
+                .map(line -> line.substring(name.length() + 2))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("Missing " + name + " in " + response));
+    }
+
     // ------------------------------------------------------------------
     //  Test double
     // ------------------------------------------------------------------
@@ -141,6 +420,7 @@ class WakeupDispatcherTest {
 
         final CopyOnWriteArrayList<String> wokenSessions = new CopyOnWriteArrayList<>();
         final CopyOnWriteArrayList<String> wokenUsers = new CopyOnWriteArrayList<>();
+        final CopyOnWriteArrayList<String> wokenAgents = new CopyOnWriteArrayList<>();
         private final Set<String> runningSessions = ConcurrentHashMap.newKeySet();
         private final Set<String> knownSessions = ConcurrentHashMap.newKeySet();
         private volatile CountDownLatch wakeupLatch = new CountDownLatch(1);
@@ -172,6 +452,20 @@ class WakeupDispatcherTest {
             wokenUsers.add(userId);
             wakeupLatch.countDown();
             return Mono.just(Msg.builder().role(MsgRole.ASSISTANT).textContent("woken").build());
+        }
+
+        @Override
+        public Mono<Msg> runBackgroundWakeup(
+                String userId, String sessionId, String agentId, MessageBus source) {
+            wokenAgents.add(agentId);
+            return WakeupDispatcher.WakeupTarget.super.runBackgroundWakeup(
+                    userId, sessionId, agentId, source);
+        }
+
+        @Override
+        public Mono<Msg> runWakeup(String userId, String sessionId, String agentId) {
+            wokenAgents.add(agentId);
+            return runWakeup(userId, sessionId);
         }
 
         boolean awaitWakeup(int expected, long timeout, TimeUnit unit) throws InterruptedException {

@@ -30,7 +30,7 @@ import reactor.core.publisher.Mono;
  *
  * <p>Subscribes to the shared wakeup signal channel on {@link MessageBus#subscribeWakeup()} and
  * drains the durable wakeup queue on each signal. For each queued entry whose target session is
- * idle, triggers a new reasoning round via {@link WakeupTarget#runWakeup(String)}.
+ * idle, triggers a new reasoning round via {@link WakeupTarget#runWakeup(String, String, String)}.
  *
  * It serves as the universal activator for all cross-session communication:
  *
@@ -66,8 +66,8 @@ public class WakeupDispatcher implements AutoCloseable {
          *
          * @param sessionId the session to wake up
          * @return the agent's response, or {@link Mono#empty()} if the session is unknown
-         * @deprecated implementers should override {@link #runWakeup(String, String)} instead, so
-         *     the dispatcher can propagate the owning user id. Required for runtimes that isolate
+         * @deprecated implementers should override {@link #runWakeup(String, String, String)} so
+         *     the dispatcher can propagate the owning user and agent ids. Required for runtimes that isolate
          *     agent state by {@code (userId, sessionId)}: without it, a wakeup-driven round loads
          *     state from an anonymous slot and the original conversation is lost. This overload is
          *     retained for backward compatibility and defaults to ignoring the user id.
@@ -90,6 +90,47 @@ public class WakeupDispatcher implements AutoCloseable {
          */
         default Mono<Msg> runWakeup(String userId, String sessionId) {
             return runWakeup(sessionId);
+        }
+
+        /**
+         * Triggers a wakeup run for the owning agent and user of an idle session.
+         *
+         * <p>Implementations supporting multiple agents should override this method to honor the
+         * owning agent id. The default delegates to the two-argument overload for compatibility
+         * with existing targets.
+         *
+         * @param userId the owning user id, when present
+         * @param sessionId the session to wake up
+         * @param agentId the owning agent id carried by the wakeup entry, when present
+         * @return the agent's response, or {@link Mono#empty()} if the session is unknown
+         */
+        default Mono<Msg> runWakeup(String userId, String sessionId, String agentId) {
+            return runWakeup(userId, sessionId);
+        }
+
+        /** Runs only while a durable completion still needs attention. */
+        default Mono<Msg> runBackgroundWakeup(
+                String userId, String sessionId, MessageBus messageBus) {
+            return messageBus
+                    .hasBackgroundWakeup(userId, sessionId)
+                    .flatMap(pending -> pending ? runWakeup(userId, sessionId) : Mono.empty());
+        }
+
+        /**
+         * Runs a pending background completion on its owning agent.
+         *
+         * <p>The default delegates to the existing background-wakeup overload for compatibility.
+         * Targets supporting multiple agents should override this method to honor the owner id.
+         *
+         * @param userId the owning user id, when present
+         * @param sessionId the session to wake up
+         * @param agentId the owning agent id; null or blank preserves default routing
+         * @param messageBus the source of pending background completions
+         * @return the agent response, or an empty publisher if no completion needs attention
+         */
+        default Mono<Msg> runBackgroundWakeup(
+                String userId, String sessionId, String agentId, MessageBus messageBus) {
+            return runBackgroundWakeup(userId, sessionId, messageBus);
         }
     }
 
@@ -131,13 +172,22 @@ public class WakeupDispatcher implements AutoCloseable {
         try {
             List<BusEntry> entries =
                     messageBus.queueDrain("agentscope:wakeups", MAX_DRAIN_COUNT).block();
-            if (entries == null || entries.isEmpty()) {
-                return;
+            if (entries != null) {
+                for (BusEntry entry : entries) {
+                    dispatch(entry.payload());
+                }
             }
-
-            for (BusEntry entry : entries) {
-                dispatch(entry.payload());
-            }
+            var completions = messageBus.backgroundWakeups().block();
+            if (completions != null)
+                for (var completion : completions)
+                    if (!target.isSessionRunning(completion.sessionId()))
+                        launch(
+                                completion.sessionId(),
+                                target.runBackgroundWakeup(
+                                        completion.userId(),
+                                        completion.sessionId(),
+                                        completion.agentId(),
+                                        messageBus));
         } catch (Exception e) {
             log.warn("WakeupDispatcher: drainAndDispatch failed", e);
         }
@@ -166,17 +216,19 @@ public class WakeupDispatcher implements AutoCloseable {
                 sessionId,
                 userId,
                 agentId);
-        target.runWakeup(userId, sessionId)
-                .subscribe(
-                        msg ->
-                                log.debug(
-                                        "WakeupDispatcher: wakeup run completed for session {}",
-                                        sessionId),
-                        err ->
-                                log.warn(
-                                        "WakeupDispatcher: wakeup run failed for session {}",
-                                        sessionId,
-                                        err));
+        launch(sessionId, target.runWakeup(userId, sessionId, agentId));
+    }
+
+    private void launch(String sessionId, Mono<Msg> wakeup) {
+        wakeup.subscribe(
+                msg ->
+                        log.debug(
+                                "WakeupDispatcher: wakeup run completed for session {}", sessionId),
+                err ->
+                        log.warn(
+                                "WakeupDispatcher: wakeup run failed for session {}",
+                                sessionId,
+                                err));
     }
 
     private static String getString(Map<String, Object> map, String key) {

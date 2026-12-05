@@ -15,23 +15,30 @@
  */
 package io.agentscope.harness.agent.gateway;
 
+import com.fasterxml.jackson.core.type.TypeReference;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentResultEvent;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.util.JsonUtils;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.bus.MessageBus;
+import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
+import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
+import io.agentscope.harness.agent.gateway.channel.ChannelRuntimeContextRequest;
+import io.agentscope.harness.agent.gateway.channel.ChannelRuntimeContextResolver;
+import io.agentscope.harness.agent.gateway.channel.InboundMessage;
 import io.agentscope.harness.agent.gateway.channel.OutboundAddress;
 import java.time.Instant;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
@@ -58,16 +65,16 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
 
     private static final Logger log = LoggerFactory.getLogger(HarnessGateway.class);
 
+    private static final List<String> SESSION_NAMESPACE = List.of("gateway", "sessions");
+    private static final List<String> ROUTE_NAMESPACE = List.of("gateway", "routes");
+
     private final ChannelManager channelManager;
     private final MessageBus messageBus;
-    private final SessionTurnGate sessionTurnGate = new SessionTurnGate();
+    private volatile SessionTurnGate sessionTurnGate = new LocalSessionTurnGate();
 
     private final AtomicReference<HarnessAgent> mainAgent = new AtomicReference<>();
     private final ConcurrentHashMap<String, HarnessAgent> agentRegistry = new ConcurrentHashMap<>();
     private volatile String defaultAgentId = null;
-
-    /** canonicalKey → stable session id */
-    private final ConcurrentHashMap<String, String> sessionMap = new ConcurrentHashMap<>();
 
     /** Reverse mapping: session id → canonicalKey (for wakeup-driven runs). */
     private final ConcurrentHashMap<String, String> sessionToGateKey = new ConcurrentHashMap<>();
@@ -93,6 +100,18 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
     /** session id → last outbound address (for proactive push delivery) */
     private final ConcurrentHashMap<String, OutboundAddress> lastRouteBySession =
             new ConcurrentHashMap<>();
+
+    /**
+     * Optional durable store for session→gateKey and session→route mappings. When set, local
+     * caches are written through on update and consulted on cache miss (cross-node recovery).
+     */
+    private volatile BaseStore baseStore;
+
+    /**
+     * Optional resolver that supplies / replaces the caller {@link RuntimeContext} before gateway
+     * identity fields are applied.
+     */
+    private volatile ChannelRuntimeContextResolver runtimeContextResolver;
 
     private HarnessGateway(ChannelManager channelManager, MessageBus messageBus) {
         this.channelManager = channelManager;
@@ -125,6 +144,19 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
         return channelManager;
     }
 
+    /**
+     * Sets an optional {@link ChannelRuntimeContextResolver} used when building the per-turn {@link
+     * RuntimeContext}. Passing {@code null} clears any previously configured resolver.
+     */
+    public void setRuntimeContextResolver(ChannelRuntimeContextResolver runtimeContextResolver) {
+        this.runtimeContextResolver = runtimeContextResolver;
+    }
+
+    /** Returns the configured {@link ChannelRuntimeContextResolver}, or {@code null}. */
+    public ChannelRuntimeContextResolver getRuntimeContextResolver() {
+        return runtimeContextResolver;
+    }
+
     @Override
     public void bindMainAgent(HarnessAgent agent) {
         Objects.requireNonNull(agent, "agent");
@@ -152,11 +184,30 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
 
     @Override
     public Mono<Msg> run(MsgContext context, List<Msg> messages) {
-        return run(context, messages, null);
+        return run(context, messages, null, null);
     }
 
     @Override
     public Mono<Msg> run(MsgContext context, List<Msg> messages, OutboundAddress outboundAddress) {
+        return run(context, messages, outboundAddress, null);
+    }
+
+    @Override
+    public Mono<Msg> run(
+            MsgContext context,
+            List<Msg> messages,
+            OutboundAddress outboundAddress,
+            RuntimeContext callerContext) {
+        return run(context, messages, outboundAddress, callerContext, null);
+    }
+
+    @Override
+    public Mono<Msg> run(
+            MsgContext context,
+            List<Msg> messages,
+            OutboundAddress outboundAddress,
+            RuntimeContext callerContext,
+            InboundMessage inboundMessage) {
         MsgContext ctx = context != null ? context : MsgContext.defaultContext();
         String gateKey = ctx.canonicalKey();
 
@@ -171,19 +222,12 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
         String sessionId = resolveSessionId(gateKey);
 
         if (outboundAddress != null) {
-            lastRouteBySession.put(sessionId, outboundAddress);
+            persistRoute(sessionId, outboundAddress);
         }
 
-        RuntimeContext.Builder rtcBuilder =
-                RuntimeContext.builder()
-                        .sessionId(sessionId)
-                        .put("msgContext", ctx)
-                        .put("gateKey", gateKey)
-                        .put("outboundAddress", outboundAddress);
-        if (ctx.userId() != null && !ctx.userId().isBlank()) {
-            rtcBuilder.userId(ctx.userId());
-        }
-        RuntimeContext runtimeContext = rtcBuilder.build();
+        RuntimeContext runtimeContext =
+                buildRuntimeContext(
+                        ctx, outboundAddress, callerContext, inboundMessage, sessionId, gateKey);
 
         return withGatedTurn(gateKey, () -> ha.call(messages, runtimeContext));
     }
@@ -191,6 +235,25 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
     @Override
     public Flux<AgentEvent> runStream(
             MsgContext context, List<Msg> messages, OutboundAddress outboundAddress) {
+        return runStream(context, messages, outboundAddress, null, null);
+    }
+
+    @Override
+    public Flux<AgentEvent> runStream(
+            MsgContext context,
+            List<Msg> messages,
+            OutboundAddress outboundAddress,
+            RuntimeContext callerContext) {
+        return runStream(context, messages, outboundAddress, callerContext, null);
+    }
+
+    @Override
+    public Flux<AgentEvent> runStream(
+            MsgContext context,
+            List<Msg> messages,
+            OutboundAddress outboundAddress,
+            RuntimeContext callerContext,
+            InboundMessage inboundMessage) {
         MsgContext ctx = context != null ? context : MsgContext.defaultContext();
         String gateKey = ctx.canonicalKey();
 
@@ -205,21 +268,66 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
         String sessionId = resolveSessionId(gateKey);
 
         if (outboundAddress != null) {
-            lastRouteBySession.put(sessionId, outboundAddress);
+            persistRoute(sessionId, outboundAddress);
         }
 
-        RuntimeContext.Builder rtcBuilder =
-                RuntimeContext.builder()
-                        .sessionId(sessionId)
-                        .put("msgContext", ctx)
-                        .put("gateKey", gateKey)
-                        .put("outboundAddress", outboundAddress);
-        if (ctx.userId() != null && !ctx.userId().isBlank()) {
-            rtcBuilder.userId(ctx.userId());
-        }
-        RuntimeContext runtimeContext = rtcBuilder.build();
+        RuntimeContext runtimeContext =
+                buildRuntimeContext(
+                        ctx, outboundAddress, callerContext, inboundMessage, sessionId, gateKey);
 
         return withGatedStream(gateKey, () -> ha.streamEvents(messages, runtimeContext));
+    }
+
+    /**
+     * Builds the effective {@link RuntimeContext} for a Gateway turn.
+     *
+     * <ol>
+     *   <li>Start from {@code callerContext} (may be null)
+     *   <li>If a {@link ChannelRuntimeContextResolver} is configured and returns non-null, that
+     *       value replaces the caller base
+     *   <li>Gateway identity fields ({@code sessionId}, {@code userId}, {@code msgContext}, {@code
+     *       gateKey}, {@code outboundAddress}) are applied and win on conflict
+     * </ol>
+     *
+     * @param inboundMessage optional inbound envelope (for resolver); may be null
+     */
+    RuntimeContext buildRuntimeContext(
+            MsgContext ctx,
+            OutboundAddress outboundAddress,
+            RuntimeContext callerContext,
+            InboundMessage inboundMessage,
+            String sessionId,
+            String gateKey) {
+        RuntimeContext base = callerContext;
+        ChannelRuntimeContextResolver resolver = this.runtimeContextResolver;
+        if (resolver != null) {
+            ChannelRuntimeContextRequest request =
+                    new ChannelRuntimeContextRequest(
+                            ctx != null ? ctx.channel() : null,
+                            inboundMessage,
+                            ctx,
+                            outboundAddress,
+                            callerContext);
+            RuntimeContext resolved = resolver.resolve(request);
+            if (resolved != null) {
+                base = resolved;
+            }
+        }
+
+        RuntimeContext.Builder rtcBuilder = RuntimeContext.builder(base).sessionId(sessionId);
+        if (ctx != null) {
+            rtcBuilder.put("msgContext", ctx);
+        }
+        if (gateKey != null) {
+            rtcBuilder.put("gateKey", gateKey);
+        }
+        if (outboundAddress != null) {
+            rtcBuilder.put("outboundAddress", outboundAddress);
+        }
+        if (ctx != null && ctx.userId() != null && !ctx.userId().isBlank()) {
+            rtcBuilder.userId(ctx.userId());
+        }
+        return rtcBuilder.build();
     }
 
     /**
@@ -230,7 +338,7 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
         if (channelManager == null || sessionId == null || messages == null || messages.isEmpty()) {
             return false;
         }
-        OutboundAddress target = lastRouteBySession.get(sessionId);
+        OutboundAddress target = resolveRoute(sessionId);
         if (target == null) {
             log.debug("Cannot deliver to session {}: no outbound address recorded", sessionId);
             return false;
@@ -247,6 +355,7 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
             String subagentId,
             String agentId,
             String sessionId,
+            String userId,
             Agent agent,
             OutboundAddress replyTo) {}
 
@@ -262,14 +371,25 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
      */
     public String exposeSubagent(
             String agentId, String sessionId, Agent agent, OutboundAddress replyTo) {
+        return exposeSubagent(agentId, sessionId, agent, replyTo, null);
+    }
+
+    /**
+     * Exposes a subagent with the trusted caller identity used for cold materialization.
+     *
+     * @param userId the parent invocation's user identity; null preserves anonymous exposure
+     */
+    public String exposeSubagent(
+            String agentId, String sessionId, Agent agent, OutboundAddress replyTo, String userId) {
         Objects.requireNonNull(agent, "agent");
         String subagentId = "sub-" + UUID.randomUUID().toString().substring(0, 8);
         exposedSessions.put(
-                subagentId, new ExposedSession(subagentId, agentId, sessionId, agent, replyTo));
+                subagentId,
+                new ExposedSession(subagentId, agentId, sessionId, userId, agent, replyTo));
         try {
             subagentRegistry.register(
                     new SubagentRecord(
-                            subagentId, agentId, sessionId, null, null, Instant.now(), null));
+                            subagentId, agentId, sessionId, userId, null, Instant.now(), null));
         } catch (RuntimeException e) {
             log.warn(
                     "Failed to persist exposed-subagent record {}: {}", subagentId, e.getMessage());
@@ -295,6 +415,29 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
     }
 
     /**
+     * Revokes every public handle routed to the given child session.
+     *
+     * @param sessionId the child session whose exposed handles should be revoked
+     * @return whether a live handle or durable exposure record was revoked
+     */
+    public boolean revokeSubagentsBySession(String sessionId) {
+        if (sessionId == null) {
+            return false;
+        }
+        boolean revokedLive =
+                exposedSessions.values().removeIf(s -> sessionId.equals(s.sessionId()));
+        try {
+            return subagentRegistry.revokeBySessionId(sessionId) || revokedLive;
+        } catch (RuntimeException e) {
+            log.warn(
+                    "Failed to revoke durable exposed subagents for session {}: {}",
+                    sessionId,
+                    e.getMessage());
+            return revokedLive;
+        }
+    }
+
+    /**
      * Installs the durable {@link SubagentRegistry}. Called during gateway wiring; defaults to an
      * in-memory registry when not set.
      */
@@ -310,6 +453,26 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
      */
     public void setSubagentMaterializer(SubagentMaterializer materializer) {
         this.subagentMaterializer = materializer;
+    }
+
+    /**
+     * Installs the {@link BaseStore} used to persist session routing metadata across nodes.
+     * Called during gateway wiring when a distributed store is configured.
+     */
+    public void setBaseStore(BaseStore store) {
+        this.baseStore = store;
+    }
+
+    /**
+     * Installs the {@link SessionTurnGate} used to serialize concurrent turns per session. Defaults
+     * to {@link LocalSessionTurnGate} when not set.
+     *
+     * @param gate turn gate implementation; ignored when {@code null}
+     */
+    public void setSessionTurnGate(SessionTurnGate gate) {
+        if (gate != null) {
+            this.sessionTurnGate = gate;
+        }
     }
 
     /**
@@ -349,6 +512,7 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
                         record.subagentId(),
                         record.agentId(),
                         record.sessionId(),
+                        record.userId(),
                         agentOpt.get(),
                         null);
         exposedSessions.putIfAbsent(subagentId, rebuilt);
@@ -362,7 +526,7 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
             return Mono.error(new IllegalArgumentException("Unknown subagentId: " + subagentId));
         }
 
-        RuntimeContext rtc = RuntimeContext.builder().sessionId(session.sessionId()).build();
+        RuntimeContext rtc = exposedRuntimeContext(session);
         String gateKey = "subagent:" + subagentId;
 
         return withGatedTurn(gateKey, () -> invokeExposedAgent(session.agent(), messages, rtc))
@@ -386,6 +550,21 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
         return agent.call(messages);
     }
 
+    /**
+     * Builds the {@link RuntimeContext} for a turn addressed to an exposed subagent. Carries the
+     * subagent's session id together with the owning user id captured at exposure time, so the
+     * turn loads and stores state from the same {@code (userId, sessionId)} slot as the original
+     * run — mirroring the {@link #runWakeup(String, String)} contract. A blank user id preserves
+     * the legacy anonymous behavior.
+     */
+    private static RuntimeContext exposedRuntimeContext(ExposedSession session) {
+        RuntimeContext.Builder rtcBuilder = RuntimeContext.builder().sessionId(session.sessionId());
+        if (session.userId() != null && !session.userId().isBlank()) {
+            rtcBuilder.userId(session.userId());
+        }
+        return rtcBuilder.build();
+    }
+
     // -----------------------------------------------------------------
     //  Internal
     // -----------------------------------------------------------------
@@ -399,6 +578,19 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
             return def;
         }
         return defaultAgentId != null ? agentRegistry.get(defaultAgentId) : null;
+    }
+
+    private HarnessAgent resolveWakeupAgent(String agentId) {
+        if (agentId == null || agentId.isBlank()) {
+            return resolveAgent(null);
+        }
+        // Persisted wakeup owners identify Harness namespaces, not gateway aliases.
+        for (HarnessAgent agent : agentRegistry.values()) {
+            if (agentId.equals(agent.getNamespaceAgentId())) {
+                return agent;
+            }
+        }
+        return null;
     }
 
     private static String resolveAgentId(HarnessAgent ha) {
@@ -417,7 +609,7 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
             return Flux.error(new IllegalArgumentException("Unknown subagentId: " + subagentId));
         }
 
-        RuntimeContext rtc = RuntimeContext.builder().sessionId(session.sessionId()).build();
+        RuntimeContext rtc = exposedRuntimeContext(session);
         String gateKey = "subagent:" + subagentId;
 
         return withGatedStream(gateKey, () -> streamExposedAgent(session.agent(), messages, rtc));
@@ -443,9 +635,30 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
     // ------------------------------------------------------------------
 
     private String resolveSessionId(String gateKey) {
-        String sessionId = sessionMap.computeIfAbsent(gateKey, HarnessGateway::generateSessionId);
-        sessionToGateKey.put(sessionId, gateKey);
+        String sessionId = generateSessionId(gateKey);
+        String previous = sessionToGateKey.put(sessionId, gateKey);
+        if (previous == null || !previous.equals(gateKey)) {
+            persistSessionGateKey(sessionId, gateKey);
+        }
         return sessionId;
+    }
+
+    /**
+     * Adopts an externally allocated session id so {@link #runWakeup(String, String)} can resolve
+     * it.
+     *
+     * @param sessionId external session id assigned by the host application
+     * @param gateKey stable gate key (e.g. {@code team:{teamName}:{role}})
+     */
+    public void registerExternalSession(String sessionId, String gateKey) {
+        if (sessionId == null || sessionId.isBlank()) {
+            throw new IllegalArgumentException("sessionId required");
+        }
+        if (gateKey == null || gateKey.isBlank()) {
+            throw new IllegalArgumentException("gateKey required");
+        }
+        sessionToGateKey.put(sessionId, gateKey);
+        persistSessionGateKey(sessionId, gateKey);
     }
 
     /**
@@ -454,7 +667,7 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
      * inbox on the current reasoning step.
      */
     public boolean isSessionRunning(String sessionId) {
-        String gateKey = sessionToGateKey.get(sessionId);
+        String gateKey = resolveSessionGateKey(sessionId);
         return gateKey != null && sessionTurnGate.isRunning(gateKey);
     }
 
@@ -480,6 +693,9 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
      * io.agentscope.harness.agent.middleware.InboxMiddleware} drains the inbox and injects the
      * pending results as context.
      *
+     * <p>This overload uses the default agent. Use {@link #runWakeup(String, String, String)} to
+     * resume a specific owning agent.
+     *
      * <p>When {@code userId} is non-blank it is set on the {@link RuntimeContext}, so the agent
      * loads state from the same {@code (userId, sessionId)} slot as the original user-driven run
      * — matching {@code runStream}. A blank or null user id preserves the legacy anonymous
@@ -491,12 +707,58 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
      */
     @Override
     public Mono<Msg> runWakeup(String userId, String sessionId) {
-        String gateKey = sessionToGateKey.get(sessionId);
+        return runWakeup(userId, sessionId, null);
+    }
+
+    /**
+     * Triggers a wakeup-driven run on the owning agent, preserving the user's session and route.
+     *
+     * <p>The owning Harness namespace id (the configured agent id, or the name when unset) is
+     * resolved even when the agent was registered under a different gateway alias. Nonblank owner
+     * ids must match a registered Harness namespace; gateway aliases are not used as wakeup owner
+     * identities. Missing or blank ids use the default agent. Unknown nonblank owners produce an
+     * error without running any agent.
+     *
+     * @param userId the owning user id carried by the wakeup entry; may be null or blank
+     * @param sessionId the session to wake up
+     * @param agentId the owning agent id; null or blank selects the default agent
+     * @return the agent's response, or {@link Mono#empty()} if the session is unknown or no default
+     *     agent is available for a missing owner
+     * @throws IllegalArgumentException emitted through the returned Mono when a nonblank owning
+     *     agent id cannot be resolved
+     */
+    @Override
+    public Mono<Msg> runWakeup(String userId, String sessionId, String agentId) {
+        return runWakeup(userId, sessionId, agentId, null);
+    }
+
+    @Override
+    public Mono<Msg> runBackgroundWakeup(String userId, String sessionId, MessageBus source) {
+        return runBackgroundWakeup(userId, sessionId, null, source);
+    }
+
+    @Override
+    public Mono<Msg> runBackgroundWakeup(
+            String userId, String sessionId, String agentId, MessageBus source) {
+        return runWakeup(userId, sessionId, agentId, source);
+    }
+
+    private Mono<Msg> runWakeup(
+            String userId, String sessionId, String agentId, MessageBus source) {
+        String gateKey = resolveSessionGateKey(sessionId);
         if (gateKey == null) {
             log.debug("runWakeup: unknown sessionId={}, skipping", sessionId);
             return Mono.empty();
         }
-        HarnessAgent ha = resolveAgent(null);
+        HarnessAgent ha = resolveWakeupAgent(agentId);
+        if (ha == null && agentId != null && !agentId.isBlank()) {
+            return Mono.error(
+                    new IllegalArgumentException(
+                            "Unknown wakeup owner agentId: "
+                                    + agentId
+                                    + ", sessionId="
+                                    + sessionId));
+        }
         if (ha == null) {
             return Mono.empty();
         }
@@ -504,39 +766,48 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
                 RuntimeContext.builder()
                         .sessionId(sessionId)
                         .put("gateKey", gateKey)
-                        .put("outboundAddress", lastRouteBySession.get(sessionId));
+                        .put("outboundAddress", resolveRoute(sessionId));
         if (userId != null && !userId.isBlank()) {
             rtcBuilder.userId(userId);
         }
         RuntimeContext rtc = rtcBuilder.build();
 
-        if (messageBus == null) {
-            return withGatedTurn(gateKey, () -> ha.call(List.of(), rtc));
-        }
-
+        Supplier<Mono<Msg>> run =
+                messageBus == null
+                        ? () -> ha.call(List.of(), rtc)
+                        : () ->
+                                ha.streamEvents(List.of(), rtc)
+                                        .doOnNext(event -> publishEventToSession(sessionId, event))
+                                        .filter(e -> e instanceof AgentResultEvent)
+                                        .cast(AgentResultEvent.class)
+                                        .map(AgentResultEvent::getResult)
+                                        .last();
         return withGatedTurn(
                 gateKey,
                 () ->
-                        ha.streamEvents(List.of(), rtc)
-                                .doOnNext(event -> publishEventToSession(sessionId, event))
-                                .filter(e -> e instanceof AgentResultEvent)
-                                .cast(AgentResultEvent.class)
-                                .map(AgentResultEvent::getResult)
-                                .last());
+                        source == null
+                                ? run.get()
+                                : source.hasBackgroundWakeup(userId, sessionId)
+                                        .flatMap(pending -> pending ? run.get() : Mono.empty()));
     }
 
     private void publishEventToSession(String sessionId, AgentEvent event) {
-        try {
-            Map<String, Object> payload =
-                    io.agentscope.core.util.JsonUtils.getJsonCodec()
-                            .convertValue(
-                                    event,
-                                    new com.fasterxml.jackson.core.type.TypeReference<
-                                            Map<String, Object>>() {});
-            messageBus.sessionPublishEvent(sessionId, payload).subscribe();
-        } catch (Exception e) {
-            log.debug("Failed to publish event to session {}: {}", sessionId, e.getMessage());
-        }
+        Mono.defer(
+                        () -> {
+                            Map<String, Object> payload =
+                                    JsonUtils.getJsonCodec()
+                                            .convertValue(event, new TypeReference<>() {});
+                            return messageBus.sessionPublishEvent(sessionId, payload);
+                        })
+                .subscribe(
+                        null,
+                        // Backend and serialization errors can echo the event payload.
+                        error ->
+                                log.warn(
+                                        "Failed to publish event {} to session {} ({})",
+                                        event.getId(),
+                                        sessionId,
+                                        error.getClass().getName()));
     }
 
     // ------------------------------------------------------------------
@@ -544,46 +815,143 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
     // ------------------------------------------------------------------
 
     private Mono<Msg> withGatedTurn(String gateKey, Supplier<Mono<Msg>> turn) {
-        AtomicBoolean acquired = new AtomicBoolean(false);
-        return Mono.defer(turn::get)
-                .doOnSubscribe(
-                        s -> {
+        return Mono.defer(
+                        () -> {
+                            TurnLease lease;
                             try {
-                                sessionTurnGate.acquire(gateKey);
-                                acquired.set(true);
+                                lease = sessionTurnGate.acquire(gateKey);
+                            } catch (TurnBusyException e) {
+                                log.debug(
+                                        "Skipping turn for {}: gate busy ({})",
+                                        gateKey,
+                                        e.getMessage());
+                                return Mono.empty();
                             } catch (InterruptedException e) {
                                 Thread.currentThread().interrupt();
-                                throw new IllegalStateException(e);
+                                return Mono.error(new IllegalStateException(e));
                             }
-                        })
-                .doFinally(
-                        sig -> {
-                            if (acquired.get()) {
-                                sessionTurnGate.release(gateKey);
-                            }
+                            // Lease ownership belongs to this subscription, including cancellation.
+                            return Mono.defer(turn).doFinally(sig -> lease.close());
                         })
                 .subscribeOn(Schedulers.boundedElastic());
     }
 
     private Flux<AgentEvent> withGatedStream(String gateKey, Supplier<Flux<AgentEvent>> stream) {
-        AtomicBoolean acquired = new AtomicBoolean(false);
-        return Flux.defer(stream::get)
-                .doOnSubscribe(
-                        s -> {
+        return Flux.defer(
+                        () -> {
+                            TurnLease lease;
                             try {
-                                sessionTurnGate.acquire(gateKey);
-                                acquired.set(true);
+                                lease = sessionTurnGate.acquire(gateKey);
+                            } catch (TurnBusyException e) {
+                                log.debug(
+                                        "Skipping stream for {}: gate busy ({})",
+                                        gateKey,
+                                        e.getMessage());
+                                return Flux.empty();
                             } catch (InterruptedException e) {
                                 Thread.currentThread().interrupt();
-                                throw new IllegalStateException(e);
+                                return Flux.error(new IllegalStateException(e));
                             }
-                        })
-                .doFinally(
-                        sig -> {
-                            if (acquired.get()) {
-                                sessionTurnGate.release(gateKey);
-                            }
+                            return Flux.defer(stream).doFinally(sig -> lease.close());
                         })
                 .subscribeOn(Schedulers.boundedElastic());
+    }
+
+    // ------------------------------------------------------------------
+    //  Route persistence (local cache + optional BaseStore)
+    // ------------------------------------------------------------------
+
+    private String resolveSessionGateKey(String sessionId) {
+        if (sessionId == null) {
+            return null;
+        }
+        String gateKey = sessionToGateKey.get(sessionId);
+        if (gateKey != null) {
+            return gateKey;
+        }
+        BaseStore store = this.baseStore;
+        if (store == null) {
+            return null;
+        }
+        try {
+            StoreItem item = store.get(SESSION_NAMESPACE, sessionId);
+            if (item == null || item.value() == null) {
+                return null;
+            }
+            Object value = item.value().get("gateKey");
+            if (value == null) {
+                return null;
+            }
+            gateKey = String.valueOf(value);
+            sessionToGateKey.put(sessionId, gateKey);
+            return gateKey;
+        } catch (RuntimeException e) {
+            log.debug(
+                    "Failed to load session gate key for {} from store: {}",
+                    sessionId,
+                    e.getMessage());
+            return null;
+        }
+    }
+
+    private OutboundAddress resolveRoute(String sessionId) {
+        if (sessionId == null) {
+            return null;
+        }
+        OutboundAddress route = lastRouteBySession.get(sessionId);
+        if (route != null) {
+            return route;
+        }
+        BaseStore store = this.baseStore;
+        if (store == null) {
+            return null;
+        }
+        try {
+            StoreItem item = store.get(ROUTE_NAMESPACE, sessionId);
+            if (item == null || item.value() == null) {
+                return null;
+            }
+            route = OutboundAddress.fromMap(item.value());
+            if (route != null) {
+                lastRouteBySession.put(sessionId, route);
+            }
+            return route;
+        } catch (RuntimeException e) {
+            log.debug(
+                    "Failed to load outbound route for {} from store: {}",
+                    sessionId,
+                    e.getMessage());
+            return null;
+        }
+    }
+
+    private void persistSessionGateKey(String sessionId, String gateKey) {
+        if (sessionId == null || gateKey == null) {
+            return;
+        }
+        BaseStore store = this.baseStore;
+        if (store == null) {
+            return;
+        }
+        try {
+            Map<String, Object> value = new HashMap<>();
+            value.put("gateKey", gateKey);
+            store.put(SESSION_NAMESPACE, sessionId, value);
+        } catch (RuntimeException e) {
+            log.warn("Failed to persist session gate key for {}: {}", sessionId, e.getMessage());
+        }
+    }
+
+    private void persistRoute(String sessionId, OutboundAddress outboundAddress) {
+        lastRouteBySession.put(sessionId, outboundAddress);
+        BaseStore store = this.baseStore;
+        if (store == null || outboundAddress == null) {
+            return;
+        }
+        try {
+            store.put(ROUTE_NAMESPACE, sessionId, outboundAddress.toMap());
+        } catch (RuntimeException e) {
+            log.warn("Failed to persist outbound route for {}: {}", sessionId, e.getMessage());
+        }
     }
 }

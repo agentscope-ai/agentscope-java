@@ -29,21 +29,56 @@ import java.util.function.Supplier;
  */
 public sealed interface TaskRunSpec {
 
+    /** Whether to request a completion wakeup; null inherits the host's behavior. */
+    Boolean wakeOnCompletion();
+
     /** In-process execution via {@link Supplier}. */
-    record LocalTaskRunSpec(Supplier<String> execution) implements TaskRunSpec {}
+    record LocalTaskRunSpec(Supplier<String> execution, Boolean wakeOnCompletion)
+            implements TaskRunSpec {
+        public LocalTaskRunSpec(Supplier<String> execution) {
+            this(execution, null);
+        }
+    }
 
     /**
      * Remote HTTP task execution. The {@code taskId} is chosen by the client and used as the
-     * remote task key end-to-end.
+     * remote task key end-to-end. {@code context} carries submission-time metadata (streaming
+     * preference, propagated deny rules, parent identity); defaults to
+     * {@link RemoteSubmitContext#empty()} for callers that predate this field.
      */
     record RemoteTaskRunSpec(
-            String baseUrl, Map<String, String> headers, String agentId, String input)
-            implements TaskRunSpec {}
+            String baseUrl,
+            Map<String, String> headers,
+            String agentId,
+            String input,
+            RemoteSubmitContext context,
+            Boolean wakeOnCompletion)
+            implements TaskRunSpec {
+
+        public RemoteTaskRunSpec(
+                String baseUrl, Map<String, String> headers, String agentId, String input) {
+            this(baseUrl, headers, agentId, input, RemoteSubmitContext.empty());
+        }
+
+        public RemoteTaskRunSpec(
+                String baseUrl,
+                Map<String, String> headers,
+                String agentId,
+                String input,
+                RemoteSubmitContext context) {
+            this(baseUrl, headers, agentId, input, context, null);
+        }
+    }
 
     /**
      * Adopts an already-running {@link CompletableFuture} as a tracked background task. Used when
      * a sync execution exceeds its timeout and is promoted to async: the future is still in
      * progress and only needs status-tracking callbacks, not a new executor submission.
      */
-    record AdoptedTaskRunSpec(CompletableFuture<String> future) implements TaskRunSpec {}
+    record AdoptedTaskRunSpec(CompletableFuture<String> future, Boolean wakeOnCompletion)
+            implements TaskRunSpec {
+        public AdoptedTaskRunSpec(CompletableFuture<String> future) {
+            this(future, null);
+        }
+    }
 }
