@@ -33,8 +33,10 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
@@ -66,6 +68,7 @@ import org.slf4j.LoggerFactory;
  *       persisted terminal state without hanging.
  *   <li>Cancellation sets a {@link TaskRecord#isCancelRequested()} flag in workspace storage;
  *       the originating node checks this flag before invoking the subagent for best-effort cancel.
+ *       Cancelling on the originating node also interrupts a running local execution.
  *   <li>Remote {@link TaskRunSpec.RemoteTaskRunSpec} tasks use a {@link RemoteSubagentTransport}
  *       (Agent Protocol by default) and persist {@link TaskRecord#getRemoteBaseUrl()} for
  *       cross-node resume.
@@ -342,12 +345,27 @@ public class WorkspaceTaskRepository implements TaskRepository {
                         }
                     });
         } else if (spec instanceof TaskRunSpec.LocalTaskRunSpec local) {
-            future =
+            FutureTask<String> execution = new FutureTask<>(() -> local.execution().get());
+            CompletableFuture<String> localFuture =
                     CompletableFuture.supplyAsync(
                             () ->
                                     runLocalSupplier(
-                                            capturedRc, sessionId, taskId, subAgentId, local),
+                                            capturedRc,
+                                            sessionId,
+                                            taskId,
+                                            subAgentId,
+                                            local,
+                                            execution),
                             executor);
+            // CompletableFuture.cancel never interrupts the thread computing it, so cancel the
+            // execution too: cancelTask() must stop a running subagent, not only record CANCELLED.
+            localFuture.whenComplete(
+                    (ignored, error) -> {
+                        if (localFuture.isCancelled()) {
+                            execution.cancel(true);
+                        }
+                    });
+            future = localFuture;
         } else if (spec instanceof TaskRunSpec.RemoteTaskRunSpec remote) {
             future =
                     CompletableFuture.supplyAsync(
@@ -387,7 +405,8 @@ public class WorkspaceTaskRepository implements TaskRepository {
             String sessionId,
             String taskId,
             String subAgentId,
-            TaskRunSpec.LocalTaskRunSpec local) {
+            TaskRunSpec.LocalTaskRunSpec local,
+            FutureTask<String> execution) {
         Optional<TaskRecord> latest =
                 workspaceManager.readTaskRecord(rc, parentAgentId, sessionId, taskId);
         if (latest.isPresent() && latest.get().isCancelRequested()) {
@@ -397,7 +416,18 @@ public class WorkspaceTaskRepository implements TaskRepository {
 
         updateStatus(rc, sessionId, taskId, TaskStatus.RUNNING, null, null);
         try {
-            String result = local.execution().get();
+            // Cancelling the task interrupts this thread only while the execution itself runs,
+            // never during the record updates around it.
+            execution.run();
+            if (execution.isCancelled()) {
+                // Consume the interrupt that stopped the execution so it does not leak into the
+                // record update below. As with a cancellation seen after the run, the task
+                // neither fails nor wakes its parent.
+                Thread.interrupted();
+                markCancelled(rc, sessionId, taskId);
+                return null;
+            }
+            String result = resultOf(execution);
             Optional<TaskRecord> afterRun =
                     workspaceManager.readTaskRecord(rc, parentAgentId, sessionId, taskId);
             if (afterRun.isPresent() && afterRun.get().isCancelRequested()) {
@@ -416,6 +446,17 @@ public class WorkspaceTaskRepository implements TaskRepository {
             fireCompletionCallback(
                     rc, taskId, subAgentId, sessionId, null, local.wakeOnCompletion());
             throw failure;
+        }
+    }
+
+    /** Returns the result of a finished execution, rethrowing what its supplier threw. */
+    private static String resultOf(FutureTask<String> execution) throws Exception {
+        try {
+            return execution.get();
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof Exception failure) throw failure;
+            if (e.getCause() instanceof Error error) throw error;
+            throw e;
         }
     }
 
