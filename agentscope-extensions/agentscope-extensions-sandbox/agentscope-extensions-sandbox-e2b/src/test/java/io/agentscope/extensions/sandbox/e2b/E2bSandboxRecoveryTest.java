@@ -61,7 +61,7 @@ class E2bSandboxRecoveryTest {
 
     @Test
     void recreateClearsStaleWorkspaceProjectionState() throws Exception {
-        server.enqueue(new MockResponse().setResponseCode(500).setBody("connect failed"));
+        server.enqueue(new MockResponse().setResponseCode(404).setBody("sandbox expired"));
         server.enqueue(
                 new MockResponse()
                         .setResponseCode(200)
@@ -102,7 +102,7 @@ class E2bSandboxRecoveryTest {
 
     @Test
     void startFallsBackToTemplateWhenNativeSnapshotIsMissing() throws Exception {
-        server.enqueue(new MockResponse().setResponseCode(500).setBody("connect failed"));
+        server.enqueue(new MockResponse().setResponseCode(404).setBody("sandbox expired"));
         server.enqueue(new MockResponse().setResponseCode(404).setBody("snapshot not found"));
         server.enqueue(sandboxResponse("fresh-sandbox"));
         server.enqueue(envdStartResponse());
@@ -127,7 +127,7 @@ class E2bSandboxRecoveryTest {
 
     @Test
     void startFailsOnSnapshotCreateServerErrorWithoutTemplateFallback() throws Exception {
-        server.enqueue(new MockResponse().setResponseCode(500).setBody("connect failed"));
+        server.enqueue(new MockResponse().setResponseCode(404).setBody("sandbox expired"));
         server.enqueue(new MockResponse().setResponseCode(500).setBody("snapshot unavailable"));
         E2bSandboxState state = stateForResumeWithNativeSnapshot("snap-123");
 
@@ -143,13 +143,13 @@ class E2bSandboxRecoveryTest {
         assertEquals("/sandboxes/old-sandbox/connect", server.takeRequest().getPath());
         assertEquals("/sandboxes", server.takeRequest().getPath());
         assertEquals("old-sandbox", state.getSandboxId());
-        assertTrue(state.isWorkspaceRootReady());
-        assertEquals("old-projection", state.getWorkspaceProjectionHash());
+        assertFalse(state.isWorkspaceRootReady());
+        assertNull(state.getWorkspaceProjectionHash());
     }
 
     @Test
     void startFailsWhenSnapshotArchiveCannotBeRestoredWithoutTemplateFallback() throws Exception {
-        server.enqueue(new MockResponse().setResponseCode(500).setBody("connect failed"));
+        server.enqueue(new MockResponse().setResponseCode(404).setBody("sandbox expired"));
         E2bSandboxState state = stateForResumeWithNativeSnapshot("snap-123");
         state.setSnapshot(
                 new FakeSnapshot(nativeArchive("snap-123"), true) {
@@ -169,13 +169,13 @@ class E2bSandboxRecoveryTest {
         assertEquals(1, server.getRequestCount());
         assertEquals("/sandboxes/old-sandbox/connect", server.takeRequest().getPath());
         assertEquals("old-sandbox", state.getSandboxId());
-        assertTrue(state.isWorkspaceRootReady());
-        assertEquals("old-projection", state.getWorkspaceProjectionHash());
+        assertFalse(state.isWorkspaceRootReady());
+        assertNull(state.getWorkspaceProjectionHash());
     }
 
     @Test
     void startFailsWhenSnapshotRestorabilityCheckFailsWithoutTemplateFallback() throws Exception {
-        server.enqueue(new MockResponse().setResponseCode(500).setBody("connect failed"));
+        server.enqueue(new MockResponse().setResponseCode(404).setBody("sandbox expired"));
         E2bSandboxState state = stateForResumeWithNativeSnapshot("snap-123");
         state.setSnapshot(
                 new FakeSnapshot(nativeArchive("snap-123"), true) {
@@ -195,13 +195,13 @@ class E2bSandboxRecoveryTest {
         assertEquals(1, server.getRequestCount());
         assertEquals("/sandboxes/old-sandbox/connect", server.takeRequest().getPath());
         assertEquals("old-sandbox", state.getSandboxId());
-        assertTrue(state.isWorkspaceRootReady());
-        assertEquals("old-projection", state.getWorkspaceProjectionHash());
+        assertFalse(state.isWorkspaceRootReady());
+        assertNull(state.getWorkspaceProjectionHash());
     }
 
     @Test
     void startFailsWhenNativeSnapshotReferenceIsCorruptWithoutTemplateFallback() throws Exception {
-        server.enqueue(new MockResponse().setResponseCode(500).setBody("connect failed"));
+        server.enqueue(new MockResponse().setResponseCode(404).setBody("sandbox expired"));
         E2bSandboxState state = stateForResumeWithNativeSnapshot("snap-123");
         byte[] corruptArchive =
                 (new String(E2bSnapshotRefs.MAGIC_PREFIX, StandardCharsets.UTF_8)
@@ -219,13 +219,13 @@ class E2bSandboxRecoveryTest {
         assertEquals(1, server.getRequestCount());
         assertEquals("/sandboxes/old-sandbox/connect", server.takeRequest().getPath());
         assertEquals("old-sandbox", state.getSandboxId());
-        assertTrue(state.isWorkspaceRootReady());
-        assertEquals("old-projection", state.getWorkspaceProjectionHash());
+        assertFalse(state.isWorkspaceRootReady());
+        assertNull(state.getWorkspaceProjectionHash());
     }
 
     @Test
     void startFallsBackToTemplateWhenSnapshotIsConfirmedNotRestorable() throws Exception {
-        server.enqueue(new MockResponse().setResponseCode(500).setBody("connect failed"));
+        server.enqueue(new MockResponse().setResponseCode(404).setBody("sandbox expired"));
         server.enqueue(sandboxResponse("fresh-sandbox"));
         server.enqueue(envdStartResponse());
         E2bSandboxState state = stateForResumeWithNativeSnapshot("snap-123");
@@ -346,7 +346,7 @@ class E2bSandboxRecoveryTest {
 
     @Test
     void startRestoresSnapshotAfterConnectFailureWithoutReopeningSnapshotStore() throws Exception {
-        server.enqueue(new MockResponse().setResponseCode(500).setBody("connect failed"));
+        server.enqueue(new MockResponse().setResponseCode(404).setBody("sandbox expired"));
         server.enqueue(sandboxResponse("restored-sandbox"));
         server.enqueue(envdStartResponse());
         E2bSandboxState state = stateForResumeWithNativeSnapshot("snap-123");
