@@ -17,12 +17,15 @@ package io.agentscope.core.middleware;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultState;
+import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.TaskContextState;
 import io.agentscope.core.state.TaskRequirement;
@@ -31,6 +34,7 @@ import io.agentscope.core.tool.builtin.TodoTools;
 import io.agentscope.core.tool.builtin.TodoTools.TodoItem;
 import io.agentscope.core.util.JsonUtils;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 class TaskContextProjectionTest {
@@ -88,21 +92,22 @@ class TaskContextProjectionTest {
                 TaskRequirement.Status.CONFIRMED,
                 new TaskRequirement.Decision(TaskRequirement.Authority.USER, "message:2"),
                 1);
-        var receipt =
-                new TodoTools()
-                        .write(List.of(new TodoItem("specific-todo", "completed", null)), state)
-                        .withIdAndName("tool", "todo_write");
-        var input = List.of(Msg.builder().role(MsgRole.TOOL).content(receipt).build());
+        var items = List.of(new TodoItem("specific-todo", "completed", null));
+        var receipt = new TodoTools().write(items, state).withIdAndName("tool", "todo_write");
+        var input =
+                List.of(
+                        todoCall("tool", items),
+                        Msg.builder().role(MsgRole.TOOL).content(receipt).build());
         var result = TaskContextProjection.project(input, context);
-        assertEquals(2, result.size());
-        var text = result.get(1).getTextContent();
+        assertEquals(3, result.size());
+        var text = result.get(2).getTextContent();
         assertTrue(text.contains("CONFIRMED"));
         assertTrue(text.contains("not verified satisfaction"));
         assertTrue(text.contains("&lt;/TASK_STATE&gt;"));
         assertTrue(!text.contains("specific-todo"));
         var repeated = TaskContextProjection.project(result, context);
-        assertEquals(2, repeated.size());
-        assertEquals(text, repeated.get(1).getTextContent());
+        assertEquals(3, repeated.size());
+        assertEquals(text, repeated.get(2).getTextContent());
         assertTrue(state.contextMutable().isEmpty());
     }
 
@@ -116,56 +121,315 @@ class TaskContextProjectionTest {
     }
 
     @Test
-    void oldReceiptIsReducedWithoutChangingHistory() {
+    void priorReceiptsAndLegacyFullReceiptsAreNeverRewritten() {
         var state = AgentState.builder().build();
         var tools = new TodoTools();
-        var first =
-                tools.write(List.of(new TodoItem("old task", "pending", null)), state)
-                        .withIdAndName("a", "todo_write");
-        var second =
-                tools.write(List.of(new TodoItem("new task", "pending", null)), state)
-                        .withIdAndName("b", "todo_write");
-        Msg old = Msg.builder().role(MsgRole.TOOL).content(first).build();
-        Msg latest = Msg.builder().role(MsgRole.TOOL).content(second).build();
-        var view = TaskContextProjection.project(List.of(old, latest), state.getTasksContext());
-        assertEquals(2, view.size());
-        var receipt = (ToolResultBlock) view.get(0).getContent().get(0);
-        assertEquals("receipt", receipt.getMetadata().get("context.representation"));
-        assertEquals("full", first.getMetadata().get("context.representation"));
-        assertEquals(latest, view.get(1));
+        var firstItems = List.of(new TodoItem("old task", "pending", null));
+        var first = tools.write(firstItems, state).withIdAndName("a", "todo_write");
+        var secondItems = List.of(new TodoItem("new task", "in_progress", null));
+        var second = tools.write(secondItems, state).withIdAndName("b", "todo_write");
+
+        Msg oldCall = todoCall("a", firstItems);
+        Msg oldResult = Msg.builder().role(MsgRole.TOOL).content(first).build();
+        Msg latestCall = todoCall("b", secondItems);
+        Msg latestResult = Msg.builder().role(MsgRole.TOOL).content(second).build();
+
+        var view =
+                TaskContextProjection.project(
+                        List.of(oldCall, oldResult, latestCall, latestResult),
+                        state.getTasksContext());
+        assertEquals(4, view.size());
+        assertSame(oldCall, view.get(0));
+        assertSame(oldResult, view.get(1));
+        assertSame(latestCall, view.get(2));
+        assertSame(latestResult, view.get(3));
+
+        // Legacy persisted "full" receipt from an older version is also preserved verbatim.
+        var legacyFull =
+                ToolResultBlock.of(
+                        "legacy-1",
+                        "todo_write",
+                        TextBlock.builder().text("1 open todo(s):\n- [ ] old task").build(),
+                        Map.of(
+                                "context.state_key",
+                                "tasksContext",
+                                "context.state_revision",
+                                1L,
+                                "context.representation",
+                                "full"));
+        Msg legacyMsg = Msg.builder().role(MsgRole.TOOL).content(legacyFull).build();
+        var mixedView =
+                TaskContextProjection.project(
+                        List.of(legacyMsg, latestCall, latestResult), state.getTasksContext());
+        assertEquals(3, mixedView.size());
+        assertSame(legacyMsg, mixedView.get(0));
+        assertEquals(
+                "full",
+                ((ToolResultBlock) mixedView.get(0).getContent().get(0))
+                        .getMetadata()
+                        .get("context.representation"));
     }
 
     @Test
-    void latestFullReceiptIsNotDuplicatedAndMissingReceiptIsRebuilt() {
+    void latestReceiptWithIntactCallIsNotDuplicatedAndMissingReceiptIsRebuilt() {
         AgentState state = AgentState.builder().build();
-        var result =
-                new TodoTools()
-                        .write(List.of(new TodoItem("verify", "in_progress", null)), state)
-                        .withIdAndName("call-1", "todo_write");
+        var items = List.of(new TodoItem("verify", " IN_PROGRESS ", " HIGH "));
+        var result = new TodoTools().write(items, state).withIdAndName("call-1", "todo_write");
+        Msg call = todoCall("call-1", items);
         Msg receipt = Msg.builder().role(MsgRole.TOOL).content(result).build();
         assertEquals(
-                List.of(receipt),
-                TaskContextProjection.project(List.of(receipt), state.getTasksContext()));
+                List.of(call, receipt),
+                TaskContextProjection.project(List.of(call, receipt), state.getTasksContext()));
         var projected = TaskContextProjection.project(List.of(), state.getTasksContext());
         assertEquals(1, projected.size());
+        assertTrue(projected.get(0).getTextContent().contains("- [~] verify"));
         assertEquals(1, TaskContextProjection.project(projected, state.getTasksContext()).size());
         assertTrue(state.contextMutable().isEmpty());
     }
 
     @Test
+    void missingOrCorruptedPairedToolUseRebuildsCurrentState() {
+        AgentState state = AgentState.builder().build();
+        var items = List.of(new TodoItem("verify", "in_progress", null));
+        var result = new TodoTools().write(items, state).withIdAndName("call-1", "todo_write");
+        Msg receipt = Msg.builder().role(MsgRole.TOOL).content(result).build();
+
+        // Missing paired assistant ToolUseBlock triggers <TASK_STATE> fallback.
+        var withoutCall = TaskContextProjection.project(List.of(receipt), state.getTasksContext());
+        assertEquals(2, withoutCall.size());
+        assertTrue(withoutCall.get(1).getTextContent().contains("<TASK_STATE"));
+        assertTrue(withoutCall.get(1).getTextContent().contains("- [~] verify"));
+
+        // Corrupted/truncated todos argument on assistant ToolUseBlock also triggers fallback.
+        Msg corruptedCall =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(
+                                ToolUseBlock.builder()
+                                        .id("call-1")
+                                        .name("todo_write")
+                                        .input(Map.of("todos", "...(argument truncated)"))
+                                        .build())
+                        .build();
+        var withCorruptedCall =
+                TaskContextProjection.project(
+                        List.of(corruptedCall, receipt), state.getTasksContext());
+        assertEquals(3, withCorruptedCall.size());
+        assertTrue(withCorruptedCall.get(2).getTextContent().contains("- [~] verify"));
+    }
+
+    @Test
+    void changedTodoFieldsWithTheSameListSizeRebuildCurrentState() {
+        var state = AgentState.builder().build();
+        var items = List.of(new TodoItem("verify", "in_progress", "high"));
+        var result = new TodoTools().write(items, state).withIdAndName("call-1", "todo_write");
+        var receipt = Msg.builder().role(MsgRole.TOOL).content(result).build();
+
+        for (var changed :
+                List.of(
+                        new TodoItem("ver...", "in_progress", "high"),
+                        new TodoItem("verify", "pending", "high"),
+                        new TodoItem("verify", "in_progress", "low"),
+                        new TodoItem("verify", "in_progress", null))) {
+            assertTodoFallback(
+                    state,
+                    List.of(todoCall("call-1", List.of(changed)), receipt),
+                    "- [~] verify (priority: high)");
+        }
+    }
+
+    @Test
+    void changedRawTodoArgumentsRebuildCurrentStateEvenWhenParsedInputMatches() {
+        var state = AgentState.builder().build();
+        var items = List.of(new TodoItem("verify", null, null));
+        var result = new TodoTools().write(items, state).withIdAndName("call-1", "todo_write");
+        var receipt = Msg.builder().role(MsgRole.TOOL).content(result).build();
+        var parsedInput = Map.<String, Object>of("todos", items);
+        var call = ToolUseBlock.builder().id("call-1").name("todo_write").input(parsedInput);
+        var intact =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(call.content("{\"todos\":[{\"content\":\"verify\"}]}").build())
+                        .build();
+        var history = List.of(intact, receipt);
+        assertEquals(history, TaskContextProjection.project(history, state.getTasksContext()));
+
+        var shortened =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(call.content("{\"todos\":[{\"content\":\"ver...\"}]}").build())
+                        .build();
+        assertTodoFallback(state, List.of(shortened, receipt), "- [ ] verify");
+    }
+
+    @Test
+    void todoCallInToolMessageDoesNotSuppressCurrentState() {
+        var state = AgentState.builder().build();
+        var items = List.of(new TodoItem("verify", "in_progress", null));
+        var result = new TodoTools().write(items, state).withIdAndName("call-1", "todo_write");
+        var receipt = Msg.builder().role(MsgRole.TOOL).content(result).build();
+        var use = todoCall("call-1", items).getFirstContentBlock(ToolUseBlock.class);
+        var wrongRole = Msg.builder().role(MsgRole.TOOL).content(use).build();
+
+        assertTodoFallback(state, List.of(wrongRole, receipt), "- [~] verify");
+    }
+
+    @Test
+    void todoReceiptInAssistantMessageDoesNotSuppressCurrentState() {
+        var state = AgentState.builder().build();
+        var items = List.of(new TodoItem("verify", "in_progress", null));
+        var result = new TodoTools().write(items, state).withIdAndName("call-1", "todo_write");
+        var wrongRole = Msg.builder().role(MsgRole.ASSISTANT).content(result).build();
+
+        assertTodoFallback(state, List.of(todoCall("call-1", items), wrongRole), "- [~] verify");
+    }
+
+    @Test
+    void unrelatedToolResultDoesNotConsumePendingTodoCall() {
+        var state = AgentState.builder().build();
+        var items = List.of(new TodoItem("verify", "in_progress", null));
+        var result = new TodoTools().write(items, state).withIdAndName("call-1", "todo_write");
+        var receipt = Msg.builder().role(MsgRole.TOOL).content(result).build();
+        var unrelated =
+                Msg.builder()
+                        .role(MsgRole.TOOL)
+                        .content(
+                                ToolResultBlock.text("other result")
+                                        .withIdAndName("call-1", "other_tool"))
+                        .build();
+        var history = List.of(todoCall("call-1", items), unrelated, receipt);
+
+        assertEquals(history, TaskContextProjection.project(history, state.getTasksContext()));
+    }
+
+    @Test
+    void clearedListRequiresPairedEmptyTodoCall() {
+        var state = AgentState.builder().build();
+        var result = new TodoTools().write(List.of(), state).withIdAndName("call-1", "todo_write");
+        var receipt = Msg.builder().role(MsgRole.TOOL).content(result).build();
+        var intactHistory = List.of(todoCall("call-1", List.of()), receipt);
+
+        assertEquals(
+                intactHistory,
+                TaskContextProjection.project(intactHistory, state.getTasksContext()));
+        assertTodoFallback(state, List.of(receipt), "Todo list cleared (0 items).");
+    }
+
+    @Test
     void truncatedReceiptDoesNotSuppressCurrentState() {
         AgentState state = AgentState.builder().build();
-        var original =
-                new TodoTools().write(List.of(new TodoItem("verify", "pending", null)), state);
+        var items = List.of(new TodoItem("verify", "pending", null));
+        var original = new TodoTools().write(items, state).withIdAndName("c", "todo_write");
         var truncated =
                 ToolResultBlock.of(
                         "c",
                         "todo_write",
                         TextBlock.builder().text("offloaded").build(),
                         original.getMetadata());
+        Msg call = todoCall("c", items);
         Msg receipt = Msg.builder().role(MsgRole.TOOL).content(truncated).build();
+        var view = TaskContextProjection.project(List.of(call, receipt), state.getTasksContext());
+        assertEquals(3, view.size());
+        assertTrue(view.get(2).getTextContent().contains("- [ ] verify"));
+    }
+
+    @Test
+    void legacyFullReceiptAtCurrentRevisionRemainsVisibleWithoutDuplication() {
+        AgentState state = AgentState.builder().build();
+        new TodoTools().write(List.of(new TodoItem("legacy item", "in_progress", null)), state);
+        String rendered = TodoTools.render(state.getTasksContext().getTasks());
+        var legacyFull =
+                ToolResultBlock.of(
+                        "legacy-current",
+                        "todo_write",
+                        TextBlock.builder().text(rendered).build(),
+                        Map.of(
+                                "context.state_key",
+                                "tasksContext",
+                                "context.state_revision",
+                                state.getTasksContext().getRevision(),
+                                "context.representation",
+                                "full"));
+        Msg msg = Msg.builder().role(MsgRole.TOOL).content(legacyFull).build();
         assertEquals(
-                2, TaskContextProjection.project(List.of(receipt), state.getTasksContext()).size());
+                List.of(msg), TaskContextProjection.project(List.of(msg), state.getTasksContext()));
+    }
+
+    @Test
+    void externalStateRevisionAdvanceRebuildsCurrentState() {
+        AgentState state = AgentState.builder().build();
+        var items = List.of(new TodoItem("initial", "pending", null));
+        var result = new TodoTools().write(items, state).withIdAndName("call-1", "todo_write");
+        Msg call = todoCall("call-1", items);
+        Msg receipt = Msg.builder().role(MsgRole.TOOL).content(result).build();
+
+        // Advance revision directly on state (out-of-band update).
+        new TodoTools()
+                .write(List.of(new TodoItem("updated externally", "in_progress", null)), state);
+        var view = TaskContextProjection.project(List.of(call, receipt), state.getTasksContext());
+        assertEquals(3, view.size());
+        assertSame(call, view.get(0));
+        assertSame(receipt, view.get(1));
+        assertTrue(view.get(2).getTextContent().contains("<TASK_STATE revision=\"2\">"));
+        assertTrue(view.get(2).getTextContent().contains("- [~] updated externally"));
+    }
+
+    @Test
+    void errorReceiptDoesNotSuppressCurrentState() {
+        AgentState state = AgentState.builder().build();
+        var items = List.of(new TodoItem("kept", "pending", null));
+        new TodoTools().write(items, state);
+        var errorResult =
+                new ToolResultBlock(
+                        "call-err",
+                        "todo_write",
+                        List.of(
+                                TextBlock.builder()
+                                        .text(
+                                                TodoTools.receipt(
+                                                        state.getTasksContext().getRevision(),
+                                                        state.getTasksContext().getTasks()))
+                                        .build()),
+                        Map.of(
+                                "context.state_key",
+                                "tasksContext",
+                                "context.state_revision",
+                                state.getTasksContext().getRevision(),
+                                "context.representation",
+                                "receipt"),
+                        ToolResultState.ERROR,
+                        null);
+        Msg call = todoCall("call-err", items);
+        Msg msg = Msg.builder().role(MsgRole.TOOL).content(errorResult).build();
+        var view = TaskContextProjection.project(List.of(call, msg), state.getTasksContext());
+        assertEquals(3, view.size());
+        assertTrue(view.get(2).getTextContent().contains("- [ ] kept"));
+    }
+
+    private static Msg todoCall(String id, List<TodoItem> items) {
+        var payload =
+                items.stream()
+                        .map(item -> JsonUtils.getJsonCodec().convertValue(item, Map.class))
+                        .toList();
+        return Msg.builder()
+                .role(MsgRole.ASSISTANT)
+                .content(
+                        ToolUseBlock.builder()
+                                .id(id)
+                                .name("todo_write")
+                                .input(Map.of("todos", payload))
+                                .build())
+                .build();
+    }
+
+    private static void assertTodoFallback(
+            AgentState state, List<Msg> history, String expectedTodo) {
+        var view = TaskContextProjection.project(history, state.getTasksContext());
+        assertEquals(history.size() + 1, view.size());
+        assertEquals(history, view.subList(0, history.size()));
+        var text = view.get(history.size()).getTextContent();
+        assertTrue(text.contains("<TASK_STATE revision=\"1\">"));
+        assertTrue(text.contains(expectedTodo), text);
     }
 
     @Test

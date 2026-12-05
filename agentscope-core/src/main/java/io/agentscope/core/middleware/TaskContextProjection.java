@@ -15,14 +15,18 @@
  */
 package io.agentscope.core.middleware;
 
-import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultState;
+import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.state.Task;
 import io.agentscope.core.state.TaskContextState;
 import io.agentscope.core.state.TaskRequirement;
 import io.agentscope.core.tool.builtin.TodoTools;
+import io.agentscope.core.util.JsonException;
+import io.agentscope.core.util.JsonUtils;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -37,15 +41,66 @@ public final class TaskContextProjection {
                 && "tasksContext".equals(result.getMetadata().get("context.state_key"));
     }
 
+    private static boolean hasVisibleTodoState(List<Msg> input, long revision, List<Task> tasks) {
+        Map<String, ToolUseBlock> pendingCalls = new HashMap<>();
+        for (Msg message : input) {
+            for (var block : message.getContent()) {
+                if (message.getRole() == MsgRole.ASSISTANT
+                        && block instanceof ToolUseBlock use
+                        && "todo_write".equals(use.getName())
+                        && use.getId() != null) {
+                    pendingCalls.put(use.getId(), use);
+                } else if (message.getRole() == MsgRole.TOOL
+                        && block instanceof ToolResultBlock result
+                        && tracked(result)
+                        && current(result, revision, tasks, pendingCalls.remove(result.getId()))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private static boolean current(
-            ToolResultBlock result, TaskContextState state, String rendered) {
-        return tracked(result)
-                && result.getMetadata().get("context.state_revision") instanceof Number revision
-                && revision.longValue() == state.getRevision()
-                && "full".equals(result.getMetadata().get("context.representation"))
-                && result.getOutput().size() == 1
-                && result.getOutput().get(0) instanceof TextBlock text
-                && rendered.equals(text.getText());
+            ToolResultBlock result, long revision, List<Task> tasks, ToolUseBlock call) {
+        if (result.getState() == ToolResultState.ERROR
+                || !(result.getMetadata().get("context.state_revision")
+                        instanceof Number resultRevision)
+                || resultRevision.longValue() != revision
+                || result.getOutput().size() != 1
+                || !(result.getOutput().get(0) instanceof TextBlock text)) {
+            return false;
+        }
+        Object representation = result.getMetadata().get("context.representation");
+        if ("receipt".equals(representation)) {
+            return TodoTools.receipt(revision, tasks).equals(text.getText())
+                    && intactTodoCall(call, tasks);
+        }
+        // Preserve visibility for legacy "full" receipts restored from older sessions.
+        if ("full".equals(representation)) {
+            return TodoTools.render(tasks).equals(text.getText());
+        }
+        return false;
+    }
+
+    private static boolean intactTodoCall(ToolUseBlock call, List<Task> tasks) {
+        if (call == null
+                || call.hasMalformedArguments()
+                || !TodoTools.matchesTasks(call.getInput().get("todos"), tasks)) {
+            return false;
+        }
+        if (call.getContent() == null || call.getContent().isEmpty()) {
+            return true;
+        }
+        // Some model formatters replay raw JSON while others replay the parsed input.
+        try {
+            Map<?, ?> args =
+                    JsonUtils.getJsonCodec()
+                            .fromJson(JsonUtils.resolveToolCallArgsJson(call), Map.class);
+            return args != null && TodoTools.matchesTasks(args.get("todos"), tasks);
+        } catch (JsonException e) {
+            return false;
+        }
     }
 
     public static List<Msg> project(List<Msg> input, TaskContextState state) {
@@ -64,61 +119,19 @@ public final class TaskContextProjection {
             boolean requirements,
             boolean verificationResults) {
         state = state.snapshot();
+        List<Task> tasks = state.getTasks();
+        long revision = state.getRevision();
         List<Msg> messages = new ArrayList<>();
-        String rendered = TodoTools.render(state.getTasks());
-        int lastFull = -1;
-        int position = 0;
-        for (Msg message : input) {
-            for (var block : message.getContent()) {
-                if (block instanceof ToolResultBlock result && current(result, state, rendered)) {
-                    lastFull = position;
-                }
-                position++;
-            }
-        }
-        boolean visible = lastFull >= 0;
-        position = 0;
         for (Msg message : input) {
             if (message.getMetadata() != null
                     && Boolean.TRUE.equals(message.getMetadata().get(Msg.METADATA_SYNTHETIC))
                     && "todo_state".equals(message.getMetadata().get(Msg.METADATA_REMINDER_KIND))) {
-                position += message.getContent().size();
                 continue;
             }
-            List<ContentBlock> blocks = new ArrayList<>();
-            boolean changed = false;
-            for (var block : message.getContent()) {
-                if (block instanceof ToolResultBlock result
-                        && tracked(result)
-                        && "full".equals(result.getMetadata().get("context.representation"))
-                        && position != lastFull) {
-                    var metadata = new HashMap<>(result.getMetadata());
-                    metadata.put("context.representation", "receipt");
-                    blocks.add(
-                            new ToolResultBlock(
-                                    result.getId(),
-                                    result.getName(),
-                                    List.of(
-                                            TextBlock.builder()
-                                                    .text(
-                                                            "Todo update recorded at revision "
-                                                                    + result.getMetadata()
-                                                                            .get(
-                                                                                    "context.state_revision")
-                                                                    + "; use the current task"
-                                                                    + " state, not this historical"
-                                                                    + " status.")
-                                                    .build()),
-                                    metadata,
-                                    result.getState(),
-                                    result.getExecutionDetails()));
-                    changed = true;
-                } else blocks.add(block);
-                position++;
-            }
-            messages.add(changed ? message.withContent(blocks) : message);
+            messages.add(message);
         }
-        if ((!visible && (!state.getTasks().isEmpty() || state.getRevision() > 0))
+        boolean visible = hasVisibleTodoState(messages, revision, tasks);
+        if ((!visible && (!tasks.isEmpty() || revision > 0))
                 || (requirements && !state.getRequirements().isEmpty())
                 || ((requirements || verificationResults) && state.getScope() != null)
                 || (verificationResults && !state.getVerifications().isEmpty())) {
@@ -129,17 +142,17 @@ public final class TaskContextProjection {
                             .name("system")
                             .textContent(
                                     "<TASK_STATE revision=\""
-                                            + state.getRevision()
+                                            + revision
                                             + "\">\n"
                                             + ((requirements || verificationResults)
                                                     ? renderScope(state.getScope())
                                                     : "")
                                             + (visible
-                                                    ? "Todo progress: use the current full tool"
-                                                            + " receipt.\n"
+                                                    ? "Todo progress: use the latest todo_write"
+                                                            + " call and receipt.\n"
                                                     : "Current todo status (agent-maintained, not"
                                                             + " independent verification):\n"
-                                                            + escape(rendered))
+                                                            + escape(TodoTools.render(tasks)))
                                             + (requirements
                                                     ? renderRequirements(state.getRequirements())
                                                     : "")

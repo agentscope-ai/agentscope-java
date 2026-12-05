@@ -30,6 +30,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * Built-in task-list tool that lets the agent maintain a structured todo list for the current
@@ -106,6 +107,15 @@ public class TodoTools {
                                             + " entirely.")
                     List<TodoItem> todos,
             AgentState state) {
+        return writeTodos(todos, state, false);
+    }
+
+    /** Compatibility entry point that renders the full structured checklist. */
+    public String todoWrite(List<TodoItem> todos, AgentState state) {
+        return ((TextBlock) writeTodos(todos, state, true).getOutput().get(0)).getText();
+    }
+
+    private ToolResultBlock writeTodos(List<TodoItem> todos, AgentState state, boolean checklist) {
         if (state == null) {
             return ToolResultBlock.error("agent state unavailable; cannot persist todo list.");
         }
@@ -172,23 +182,60 @@ public class TodoTools {
             rebuilt.add(b.build());
         }
 
-        ctx.replaceTasks(rebuilt, snapshot.getRevision());
-
+        long previousRevision = snapshot.getRevision();
+        ctx.replaceTasks(rebuilt, previousRevision);
+        long revision = previousRevision + 1;
+        String text = checklist ? render(rebuilt) : receipt(revision, rebuilt);
         return ToolResultBlock.of(
-                        TextBlock.builder().text(render(rebuilt)).build(),
+                        TextBlock.builder().text(text).build(),
                         Map.of(
                                 "context.state_key",
                                 "tasksContext",
                                 "context.state_revision",
-                                ctx.getRevision(),
+                                revision,
                                 "context.representation",
-                                "full"))
+                                checklist ? "full" : "receipt"))
                 .withState(ToolResultState.SUCCESS);
     }
 
-    /** Compatibility entry point that renders the structured update receipt. */
-    public String todoWrite(List<TodoItem> todos, AgentState state) {
-        return ((TextBlock) write(todos, state).getOutput().get(0)).getText();
+    /** Checks whether replayed TODO arguments describe the current checklist in order. */
+    public static boolean matchesTasks(Object todos, List<Task> tasks) {
+        if (tasks == null || !(todos instanceof List<?> items) || items.size() != tasks.size()) {
+            return false;
+        }
+        var expected = tasks.iterator();
+        for (Object item : items) {
+            if (!matchesTask(expected.next(), item)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean matchesTask(Task task, Object item) {
+        if (item instanceof Map<?, ?> args) {
+            return matchesTask(task, args.get("content"), args.get("status"), args.get("priority"));
+        }
+        return item instanceof TodoItem todo
+                && matchesTask(task, todo.getContent(), todo.getStatus(), todo.getPriority());
+    }
+
+    private static boolean matchesTask(Task task, Object content, Object status, Object priority) {
+        return task.getSubject().equals(content)
+                && (status == null || status instanceof String)
+                && parseState((String) status) == task.getState()
+                && (priority == null || priority instanceof String)
+                && Objects.equals(
+                        normalizePriority((String) priority), task.getMetadata().get("priority"));
+    }
+
+    /** Formats the immutable tool receipt for a given task revision and list. */
+    public static String receipt(long revision, List<Task> tasks) {
+        if (tasks == null || tasks.isEmpty()) {
+            return "Todo list cleared (revision " + revision + ").";
+        }
+        long open = tasks.stream().filter(t -> t.getState() != Task.State.COMPLETED).count();
+        return "Todo list updated (revision " + revision + "; " + open + " open).";
     }
 
     public static String render(List<Task> tasks) {
