@@ -399,15 +399,21 @@ public class McpTool extends ToolBase {
     /**
      * Builds the request metadata for a tool call.
      *
-     * <p>Extracts MCP meta from the runtime context by the {@link McpMeta} type namespace and
-     * attaches the framework tool-call id. Transport metadata is not model input and must not
-     * alter the tool schema.
+     * <p>Starts from the metadata bound to the client connection, overlays the MCP meta found in
+     * the runtime context under the {@link McpMeta} type namespace (per-request entries win on
+     * key conflicts), and attaches the framework tool-call id. Transport metadata is not model
+     * input and must not alter the tool schema.
      *
      * @param param the tool call parameters
      * @return the request metadata map, possibly empty but never null
      */
     private Map<String, Object> buildMetaMap(ToolCallParam param) {
-        Map<String, Object> meta = new HashMap<>(extractMcpMeta(param));
+        Map<String, Object> meta = new HashMap<>();
+        McpMeta clientMeta = clientWrapper.getClientMeta();
+        if (clientMeta != null) {
+            meta.putAll(clientMeta.entries());
+        }
+        meta.putAll(extractMcpMeta(param));
         if (param.getToolUseBlock() != null && param.getToolUseBlock().getId() != null) {
             meta.put("io.agentscope/toolCallId", param.getToolUseBlock().getId());
         }
