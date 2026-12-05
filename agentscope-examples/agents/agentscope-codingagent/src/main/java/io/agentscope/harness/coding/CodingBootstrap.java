@@ -18,6 +18,7 @@ package io.agentscope.harness.coding;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.model.Model;
+import io.agentscope.core.tool.Toolkit;
 import io.agentscope.extensions.channel.dingtalk.DingTalkChannel;
 import io.agentscope.extensions.channel.feishu.FeishuChannel;
 import io.agentscope.harness.agent.HarnessAgent;
@@ -51,6 +52,9 @@ import io.agentscope.harness.coding.session.SessionAgentManager;
 import io.agentscope.harness.coding.session.SessionStore;
 import io.agentscope.harness.coding.session.SubagentRunRegistry;
 import io.agentscope.harness.coding.session.tool.SessionsTool;
+import io.agentscope.harness.coding.tools.FetchUrlTool;
+import io.agentscope.harness.coding.tools.GitHubApiTool;
+import io.agentscope.harness.coding.tools.HttpRequestTool;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
@@ -146,6 +150,14 @@ public final class CodingBootstrap {
     // -----------------------------------------------------------------
     //  Static factory / utilities
     // -----------------------------------------------------------------
+
+    static Toolkit createCodingToolkit() {
+        Toolkit toolkit = new Toolkit();
+        toolkit.registerTool(new HttpRequestTool());
+        toolkit.registerTool(new FetchUrlTool());
+        toolkit.registerTool(new GitHubApiTool());
+        return toolkit;
+    }
 
     public static Builder builder() {
         return new Builder();

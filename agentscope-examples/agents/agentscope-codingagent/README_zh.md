@@ -145,7 +145,7 @@ export DASHSCOPE_API_KEY=sk-...      # 或者 CODING_MODEL_ID=anthropic:... + AN
 export GITHUB_TOKEN=ghp_...          # 或者 GITHUB_APP_ID + GITHUB_APP_PRIVATE_KEY
 
 # 可选
-export TAVILY_API_KEY=tvly-...       # 启用 web_search 工具
+export TAVILY_API_KEY=tvly-...       # 启用 Harness 内置的 web_search 工具
 export SANDBOX_TYPE=docker           # 每个 session 跑 Docker sandbox（默认 none）
 
 # 构建并启动

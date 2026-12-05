@@ -129,7 +129,7 @@ RunDispatcher
 HarnessGateway → CodingAgent / ReviewerAgent (HarnessAgent)
       │              │
       │              ├─ DockerSandbox (per-session isolation)
-      │              ├─ GitHubApiTool · HttpRequestTool · FetchUrlTool · WebSearchTool
+      │              ├─ GitHubApiTool · HttpRequestTool · FetchUrlTool · web_search (Harness)
       │              └─ ReviewerTools: add_finding · publish_review
       ▼
 GitHub API (comments, PR reviews)
@@ -210,7 +210,7 @@ export DASHSCOPE_API_KEY=sk-...      # or set CODING_MODEL_ID=anthropic:... + AN
 export GITHUB_TOKEN=ghp_...          # or use GITHUB_APP_ID + GITHUB_APP_PRIVATE_KEY
 
 # Optional
-export TAVILY_API_KEY=tvly-...       # enables web_search tool
+export TAVILY_API_KEY=tvly-...       # enables the Harness web_search tool
 export SANDBOX_TYPE=docker           # run each session in a Docker sandbox (default: none)
 
 # Build and run
