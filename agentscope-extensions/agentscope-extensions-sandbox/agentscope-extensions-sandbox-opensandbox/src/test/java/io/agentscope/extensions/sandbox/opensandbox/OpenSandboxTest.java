@@ -339,6 +339,40 @@ class OpenSandboxTest {
                 "/", sdk.handle.workingDirectories.get(sdk.handle.workingDirectories.size() - 1));
     }
 
+    @Test
+    void workspaceSetupRunsMkdirFromRootDirectory() throws Exception {
+        Fixture fixture = fixture();
+
+        fixture.sandbox.start();
+
+        int mkdirIndex = indexOfCommandStartingWith(fixture.sdk.handle.commands, "mkdir -p");
+        assertTrue(mkdirIndex >= 0);
+        assertEquals("/", fixture.sdk.handle.workingDirectories.get(mkdirIndex));
+    }
+
+    @Test
+    void hydrationRunsWorkspaceMkdirFromRootDirectory() throws Exception {
+        Fixture fixture = fixture();
+        fixture.sandbox.start();
+        fixture.sdk.handle.commands.clear();
+        fixture.sdk.handle.workingDirectories.clear();
+
+        fixture.sandbox.hydrateWorkspace(new ByteArrayInputStream(new byte[] {1}));
+
+        int mkdirIndex = indexOfCommandStartingWith(fixture.sdk.handle.commands, "mkdir -p");
+        assertTrue(mkdirIndex >= 0);
+        assertEquals("/", fixture.sdk.handle.workingDirectories.get(mkdirIndex));
+    }
+
+    private static int indexOfCommandStartingWith(List<String> commands, String prefix) {
+        for (int i = 0; i < commands.size(); i++) {
+            if (commands.get(i).startsWith(prefix)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
     private static Fixture fixture() {
         OpenSandboxState state = state();
         RecordingSdk sdk = new RecordingSdk();

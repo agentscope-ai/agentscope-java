@@ -124,7 +124,8 @@ public class OpenSandbox extends AbstractBaseSandbox implements SandboxFileTrans
         String temp = tempArchive("hydrate");
         handle().write(temp, archive.readAllBytes());
         try {
-            checkedExec("mkdir -p " + shellQuote(getWorkspaceRoot()), getWorkspaceRoot(), 30);
+            // The workspace root may not exist yet, so it cannot be the working directory.
+            checkedExec("mkdir -p " + shellQuote(getWorkspaceRoot()), "/", 30);
             checkedExec(
                     "tar -xf " + shellQuote(temp) + " -C " + shellQuote(getWorkspaceRoot()),
                     getWorkspaceRoot(),
@@ -136,7 +137,8 @@ public class OpenSandbox extends AbstractBaseSandbox implements SandboxFileTrans
 
     @Override
     protected void doSetupWorkspace() throws Exception {
-        checkedExec("mkdir -p " + shellQuote(getWorkspaceRoot()), getWorkspaceRoot(), 30);
+        // The workspace root may not exist yet, so it cannot be the working directory.
+        checkedExec("mkdir -p " + shellQuote(getWorkspaceRoot()), "/", 30);
     }
 
     /**

@@ -22,6 +22,8 @@ import io.agentscope.harness.agent.sandbox.SandboxException;
 import io.agentscope.harness.agent.sandbox.SandboxState;
 import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
 import io.agentscope.harness.agent.sandbox.json.HarnessSandboxJacksonModule;
+import io.agentscope.harness.agent.sandbox.snapshot.RemoteSandboxSnapshot;
+import io.agentscope.harness.agent.sandbox.snapshot.RemoteSnapshotSpec;
 import io.agentscope.harness.agent.sandbox.snapshot.SandboxSnapshotSpec;
 import java.util.UUID;
 
@@ -119,6 +121,22 @@ public class OpenSandboxClient implements SandboxClient<OpenSandboxClientOptions
             throw new SandboxException.SandboxConfigurationException(
                     "Failed to deserialize OpenSandbox state", e);
         }
+    }
+
+    /**
+     * {@link RemoteSandboxSnapshot} serializes only its id, so a restored snapshot has no
+     * storage client; re-inject it from the live spec before the snapshot is used.
+     */
+    @Override
+    public SandboxState deserializeState(String json, SandboxSnapshotSpec snapshotSpec) {
+        SandboxState state = deserializeState(json);
+        if (state != null
+                && snapshotSpec instanceof RemoteSnapshotSpec remote
+                && state.getSnapshot() instanceof RemoteSandboxSnapshot snapshot
+                && snapshot.getId() != null) {
+            state.setSnapshot(new RemoteSandboxSnapshot(remote.getClient(), snapshot.getId()));
+        }
+        return state;
     }
 
     private OpenSandboxClientOptions merge(OpenSandboxClientOptions call) {

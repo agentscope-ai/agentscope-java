@@ -15,6 +15,7 @@
  */
 package io.agentscope.extensions.sandbox.opensandbox;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -35,6 +36,10 @@ import io.agentscope.harness.agent.sandbox.Sandbox;
 import io.agentscope.harness.agent.sandbox.SandboxException;
 import io.agentscope.harness.agent.sandbox.SandboxState;
 import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
+import io.agentscope.harness.agent.sandbox.snapshot.NoopSnapshotSpec;
+import io.agentscope.harness.agent.sandbox.snapshot.RemoteSandboxSnapshot;
+import io.agentscope.harness.agent.sandbox.snapshot.RemoteSnapshotClient;
+import io.agentscope.harness.agent.sandbox.snapshot.RemoteSnapshotSpec;
 import io.agentscope.harness.agent.sandbox.snapshot.SandboxSnapshot;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -221,6 +226,42 @@ class OpenSandboxClientTest {
         assertThrows(
                 SandboxException.SandboxConfigurationException.class,
                 () -> client.deserializeState("{}"));
+    }
+
+    @Test
+    void deserializeStateRebindsRemoteSnapshotClientFromSpec() throws Exception {
+        OpenSandboxClient client = new OpenSandboxClient();
+        RemoteSnapshotClient snapshotClient = mock(RemoteSnapshotClient.class);
+        when(snapshotClient.download("snapshot-1"))
+                .thenReturn(new ByteArrayInputStream(new byte[] {7}));
+        OpenSandboxState state = new OpenSandboxState();
+        state.setSessionId("session-remote");
+        state.setSnapshot(new RemoteSandboxSnapshot("snapshot-1"));
+        String json = client.serializeState(state);
+
+        SandboxState restored =
+                client.deserializeState(json, new RemoteSnapshotSpec(snapshotClient));
+
+        SandboxSnapshot snapshot =
+                assertInstanceOf(RemoteSandboxSnapshot.class, restored.getSnapshot());
+        assertEquals("snapshot-1", snapshot.getId());
+        try (InputStream archive = snapshot.restore()) {
+            assertArrayEquals(new byte[] {7}, archive.readAllBytes());
+        }
+        verify(snapshotClient).download("snapshot-1");
+    }
+
+    @Test
+    void deserializeStateWithoutRemoteSpecSkipsRebinding() {
+        OpenSandboxClient client = new OpenSandboxClient();
+        OpenSandboxState state = new OpenSandboxState();
+        state.setSessionId("session-local");
+        state.setSnapshot(new RemoteSandboxSnapshot("snapshot-1"));
+        String json = client.serializeState(state);
+
+        SandboxState restored = client.deserializeState(json, new NoopSnapshotSpec());
+
+        assertEquals("snapshot-1", restored.getSnapshot().getId());
     }
 
     private static WorkspaceSpec workspace(String root) {
