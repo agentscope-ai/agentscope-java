@@ -61,6 +61,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
@@ -436,7 +437,7 @@ public class WorkspaceManager implements AutoCloseable {
 
     /** Lists all files under the knowledge directory tree (union of filesystem + local disk). */
     public List<Path> listKnowledgeFiles(RuntimeContext rc) {
-        Set<String> relativePaths = new LinkedHashSet<>();
+        Set<String> relativePaths = new TreeSet<>();
 
         if (filesystem != null) {
             GlobResult glob = filesystem.glob(rc, "*", KNOWLEDGE_DIR);
