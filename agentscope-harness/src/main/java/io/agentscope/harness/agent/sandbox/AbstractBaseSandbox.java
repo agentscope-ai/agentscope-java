@@ -65,6 +65,7 @@ public abstract class AbstractBaseSandbox implements Sandbox {
     private final SandboxState state;
     private final WorkspaceSpecApplier workspaceSpecApplier;
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private boolean workspaceProbeFailed;
 
     protected AbstractBaseSandbox(SandboxState state) {
         this.state = state;
@@ -81,6 +82,9 @@ public abstract class AbstractBaseSandbox implements Sandbox {
         WorkspaceSpec spec = state.getWorkspaceSpec();
         SandboxSnapshot snapshot = state.getSnapshot();
         boolean restoredFromSnapshot = false;
+        boolean workspaceReadyBeforeStart = state.isWorkspaceRootReady();
+        String projectionHashBeforeStart = state.getWorkspaceProjectionHash();
+        workspaceProbeFailed = false;
 
         try {
             if (state.isWorkspaceRootReady()) {
@@ -136,7 +140,17 @@ public abstract class AbstractBaseSandbox implements Sandbox {
             state.setWorkspaceRootReady(true);
             running.set(true);
         } catch (Exception e) {
-            state.setWorkspaceRootReady(false);
+            if (workspaceProbeFailed && !isSandboxAllocationCreatedDuringStart()) {
+                // A failed read-only probe proves only that the backend is unreachable. The
+                // workspace may still exist, so restoring over it would destroy live data.
+                state.setWorkspaceRootReady(workspaceReadyBeforeStart);
+                state.setWorkspaceProjectionHash(projectionHashBeforeStart);
+            } else {
+                // Once the probe succeeds, setup, restore, entries, or projection may have
+                // partially changed the workspace. Invalidate both metadata flags for retry.
+                state.setWorkspaceRootReady(false);
+                state.setWorkspaceProjectionHash(null);
+            }
             throw new SandboxException.WorkspaceStartException(
                     java.nio.file.Path.of(state.getWorkspaceSpec().getRoot()), e);
         }
@@ -221,23 +235,53 @@ public abstract class AbstractBaseSandbox implements Sandbox {
      * Probes whether the workspace root directory still exists, using a backend exec.
      *
      * <p>Uses {@code test -d {workspaceRoot}} with a {@value #PROBE_TIMEOUT_SECONDS}-second
-     * timeout. Returns {@code true} if the command exits with code 0.
+     * timeout. Exit code 0 means the root exists and exit code 1 means it is missing. Any other
+     * result is unknown and fails the start instead of being interpreted as a missing workspace.
      *
      * @return true if the workspace root exists
      */
-    protected boolean probeWorkspaceRootForPreservedResume() {
+    protected boolean probeWorkspaceRootForPreservedResume() throws Exception {
         try {
             ExecResult result =
                     doExec(
                             null,
                             "test -d " + shellQuote(getWorkspaceRoot()),
                             PROBE_TIMEOUT_SECONDS);
-            return result.ok();
+            if (result.exitCode() == 0) {
+                return true;
+            }
+            if (result.exitCode() == 1) {
+                return false;
+            }
+            throw new SandboxException.ExecException(
+                    result.exitCode(), result.stdout(), result.stderr());
+        } catch (SandboxException.ExecException e) {
+            if (e.getExitCode() == 1 && !e.isTimedOut()) {
+                return false;
+            }
+            workspaceProbeFailed = true;
+            throw probeFailure(e);
         } catch (Exception e) {
-            log.warn(
-                    "[sandbox] Probe for workspace root failed, assuming lost: {}", e.getMessage());
-            return false;
+            workspaceProbeFailed = true;
+            throw probeFailure(e);
         }
+    }
+
+    private SandboxException.SandboxRuntimeException probeFailure(Exception cause) {
+        return new SandboxException.SandboxRuntimeException(
+                SandboxErrorCode.WORKSPACE_START_ERROR,
+                "Cannot probe sandbox workspace: " + cause.getMessage(),
+                cause);
+    }
+
+    /**
+     * Whether the backend allocated the backing resource during this {@link #start()} call. The
+     * workspace logic uses this only when the read-only workspace probe fails: metadata carried by
+     * a newly allocated resource is stale, while metadata for a pre-existing retained resource may
+     * still describe live files and must not be invalidated.
+     */
+    protected boolean isSandboxAllocationCreatedDuringStart() {
+        return false;
     }
 
     /**

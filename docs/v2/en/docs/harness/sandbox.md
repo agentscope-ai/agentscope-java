@@ -57,14 +57,35 @@ Distinct `SESSION` keys use separate slots, but concurrent calls with the same k
 
 **USER-scope fallback:** when `IsolationScope.USER` is active (either explicitly or by default) but `RuntimeContext.userId` is absent, the framework automatically falls back to `SESSION` scope using `sessionId`. This means you don't need to guard against missing userId — the sandbox degrades gracefully.
 
-E2B supports an opt-in `releasePolicy(SandboxReleasePolicy.RETAIN)` to keep the live sandbox between calls. The default remains `DELETE`. See [E2B retention and cleanup](/v2/en/docs/harness/filesystem#retaining-an-e2b-sandbox-between-calls) for configuration, concurrency, expiry, and explicit deletion.
+## Retaining a sandbox between calls (E2B example)
 
-Retained E2B instances need durable state records and a finite provider timeout. If a worker dies
-before saving an instance ID, the state record is evicted, or the isolation key changes, the SDK
-cannot discover that instance automatically; it can remain running and billed until provider
-expiry. Delete abandoned instances before removing their state records. With explicit state and
-no isolation key, the caller must persist the updated state and coordinate access itself.
+`SandboxReleasePolicy.DELETE` is the default: each framework-managed call saves its configured
+snapshot and destroys the sandbox. Backends that support retention can explicitly select `RETAIN`
+to reuse a live instance across calls. Using E2B as an example:
 
+```java
+E2bFilesystemSpec spec = new E2bFilesystemSpec()
+    .apiKey(System.getenv("E2B_API_KEY"))
+    .sandboxTimeoutSeconds(300)
+    .releasePolicy(SandboxReleasePolicy.RETAIN)
+    .snapshotSpec(new LocalSnapshotSpec("./sandbox-snapshots"));
+spec.isolationScope(IsolationScope.SESSION);
+```
+
+`RETAIN` still runs `stop()` and saves the configured snapshot; it only skips per-call destruction.
+The next call reconnects with the persisted sandbox ID. Explicit `sandbox.close()`,
+`sandbox.shutdown()`, or `client.delete(sandbox)` remains destructive.
+
+- Allow one writer per isolation key, including the same `SESSION`; configure `executionGuard(...)`
+  or serialize calls externally.
+- Use durable state storage and a finite backend instance timeout. If a state record is lost or the
+  isolation key changes, the SDK does not discover or reconcile the instance; explicitly delete
+  abandoned sandboxes before removing their records.
+- Recovery after instance expiry still depends on snapshots; `NoopSnapshotSpec` cannot restore files.
+- A failed start cleans up only resources allocated by that start. Existing retained instances remain
+  retryable, and the framework persists invalidated workspace metadata.
+- With explicit `externalSandboxState` and no isolation key, the caller serializes calls, saves the
+  updated state, and performs deletion.
 
 ## Cross-call recovery = snapshots
 

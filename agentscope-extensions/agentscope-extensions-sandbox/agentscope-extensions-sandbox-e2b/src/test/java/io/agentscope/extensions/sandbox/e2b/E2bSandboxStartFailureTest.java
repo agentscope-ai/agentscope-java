@@ -23,7 +23,6 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -63,6 +62,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 
 class E2bSandboxStartFailureTest {
     @TempDir Path temp;
@@ -104,6 +104,7 @@ class E2bSandboxStartFailureTest {
         state.setWorkspaceRootReady(true);
         state.setSnapshotIds(List.of("old", "latest"));
         store = mock(SessionSandboxStateStore.class);
+        when(store.getAgentId()).thenReturn("agent");
         lease = mock(SandboxLease.class);
         middleware =
                 new SandboxLifecycleMiddleware(
@@ -172,7 +173,7 @@ class E2bSandboxStartFailureTest {
     private void failedCallPreservesStoredState() throws Exception {
         assertThrows(RuntimeException.class, () -> middleware.acquireForCall(context));
         verify(lease).close();
-        verify(store, never()).save(any(), any());
+        verify(store).save(any(), any());
         assertNull(context.get(SandboxAcquireResult.class));
     }
 
@@ -180,7 +181,15 @@ class E2bSandboxStartFailureTest {
     @ValueSource(strings = {"restore", "entries", "projection"})
     void retryAfterWorkspaceMutationFailureRestoresInsteadOfTrustingPartialTree(String stage)
             throws Exception {
-        state.getWorkspaceSpec().setRoot(temp.resolve("workspace").toString());
+        failProbe = false;
+        missingWorkspace = false;
+        probeExitCode = 0;
+        nativeRestore = false;
+        failSetup = false;
+        failRestore = false;
+        String workspaceRoot = temp.resolve("workspace").toString();
+        state.setWorkspaceRoot(workspaceRoot);
+        state.getWorkspaceSpec().setRoot(workspaceRoot);
         state.setWorkspaceProjectionHash("previous-projection");
         state.setSnapshot(new LocalSnapshotSpec(temp).build("saved-archive"));
         state.getSnapshot().persist(new ByteArrayInputStream(new byte[] {1}));
@@ -222,7 +231,7 @@ class E2bSandboxStartFailureTest {
         assertNull(state.getWorkspaceProjectionHash(), "retry must reapply the projection");
         assertEquals("retained-live", state.getSandboxId());
         assertEquals(1, server.getRequestCount(), "do not destroy the pre-existing instance");
-        verify(store, never()).save(any(), any());
+        verify(store).save(any(), any());
         int restoresBeforeRetry = restores;
         failRestore = false;
         missingWorkspace = false;
@@ -236,9 +245,48 @@ class E2bSandboxStartFailureTest {
     }
 
     @Test
+    void failedStartInvalidationSurvivesStateStoreReload() throws Exception {
+        String workspaceRoot = temp.resolve("workspace").toString();
+        state.setWorkspaceRoot(workspaceRoot);
+        state.getWorkspaceSpec().setRoot(workspaceRoot);
+        state.setWorkspaceProjectionHash("previous-projection");
+        state.setSnapshot(new LocalSnapshotSpec(temp).build("saved-archive"));
+        state.getSnapshot().persist(new ByteArrayInputStream(new byte[] {1}));
+        FileEntry first = new FileEntry("partially initialized");
+        first.setEphemeral(true);
+        LocalFileEntry second = new LocalFileEntry();
+        second.setSourcePath(temp.resolve("missing-source").toString());
+        second.setEphemeral(true);
+        state.getWorkspaceSpec().setEntries(new LinkedHashMap<>());
+        state.getWorkspaceSpec().getEntries().put("first.txt", first);
+        state.getWorkspaceSpec().getEntries().put("second.txt", second);
+        saved();
+        connected("retained-live");
+
+        assertThrows(RuntimeException.class, () -> middleware.acquireForCall(context));
+        ArgumentCaptor<String> savedState = ArgumentCaptor.forClass(String.class);
+        verify(store).save(any(), savedState.capture());
+        assertFalse(state.isWorkspaceRootReady());
+        assertNull(state.getWorkspaceProjectionHash());
+
+        when(store.load(any())).thenReturn(Optional.of(savedState.getValue()));
+        Files.writeString(temp.resolve("missing-source"), "complete");
+        connected("retained-live");
+        middleware.acquireForCall(context);
+
+        assertEquals(1, restores);
+        assertTrue(context.get(SandboxAcquireResult.class).getSandbox().isRunning());
+        assertEquals(2, server.getRequestCount());
+    }
+
+    @Test
     void failedProbeOfNewAllocationDoesNotRestoreStaleReadyMetadata() throws Exception {
         state.setSandboxId(null);
         state.setWorkspaceProjectionHash("old-instance-projection");
+        state.setPersistenceMode(E2bPersistenceMode.NATIVE_SNAPSHOT);
+        state.setSnapshot(new LocalSnapshotSpec(temp).build("archive"));
+        state.getSnapshot()
+                .persist(new ByteArrayInputStream(E2bSnapshotRefs.encodeSnapshotId("latest")));
         failProbe = true;
         connected("new-allocation");
         Sandbox sandbox = sandbox();
@@ -297,6 +345,30 @@ class E2bSandboxStartFailureTest {
     }
 
     @Test
+    void failedOldSandboxDeleteKeepsOldStateAndDiscardsReplacement() throws Exception {
+        state.setWorkspaceRootReady(false);
+        state.setSnapshot(new LocalSnapshotSpec(temp).build("archive"));
+        state.getSnapshot()
+                .persist(new ByteArrayInputStream(E2bSnapshotRefs.encodeSnapshotId("latest")));
+        nativeRestore = true;
+        saved();
+        connected("retained-live");
+        server.enqueue(new MockResponse().setBody("{\"sandboxID\":\"native-replacement\"}"));
+        server.enqueue(new MockResponse().setResponseCode(500));
+        server.enqueue(new MockResponse().setResponseCode(200));
+
+        assertThrows(RuntimeException.class, () -> middleware.acquireForCall(context));
+
+        request("POST", "/sandboxes/retained-live/connect");
+        request("POST", "/sandboxes");
+        request("DELETE", "/sandboxes/retained-live");
+        request("DELETE", "/sandboxes/native-replacement");
+        assertEquals("retained-live", state.getSandboxId());
+        assertFalse(state.isWorkspaceRootReady());
+        assertNull(state.getWorkspaceProjectionHash());
+    }
+
+    @Test
     void failedStartNeverDeletesCallerOwnedSandbox() throws Exception {
         state.setSandboxOwned(false);
         failProbe = true;
@@ -307,6 +379,57 @@ class E2bSandboxStartFailureTest {
         assertEquals("retained-live", state.getSandboxId());
         assertEquals(List.of("old", "latest"), state.getSnapshotIds());
         assertEquals(1, server.getRequestCount());
+    }
+
+    @Test
+    void failedNonOwnedNativeReplacementIsDiscarded() throws Exception {
+        state.setSandboxOwned(false);
+        state.setWorkspaceRootReady(false);
+        state.setSnapshot(new LocalSnapshotSpec(temp).build("archive"));
+        state.getSnapshot()
+                .persist(new ByteArrayInputStream(E2bSnapshotRefs.encodeSnapshotId("latest")));
+        nativeRestore = true;
+        failRestore = true;
+        saved();
+        server.enqueue(new MockResponse().setBody("{\"sandboxID\":\"retained-live\"}"));
+        server.enqueue(new MockResponse().setBody("{\"sandboxID\":\"native-replacement\"}"));
+        server.enqueue(new MockResponse().setResponseCode(200));
+
+        assertThrows(RuntimeException.class, () -> middleware.acquireForCall(context));
+
+        request("GET", "/sandboxes/retained-live");
+        request("POST", "/sandboxes");
+        request("DELETE", "/sandboxes/native-replacement");
+        assertNull(state.getSandboxId());
+        assertTrue(state.isSandboxOwned());
+        assertFalse(state.isWorkspaceRootReady());
+    }
+
+    @Test
+    void successfulNonOwnedNativeReplacementCanBeDeleted() throws Exception {
+        state.setSandboxOwned(false);
+        state.setWorkspaceRootReady(false);
+        state.setSnapshot(new LocalSnapshotSpec(temp).build("archive"));
+        state.getSnapshot()
+                .persist(new ByteArrayInputStream(E2bSnapshotRefs.encodeSnapshotId("latest")));
+        nativeRestore = true;
+        saved();
+        server.enqueue(new MockResponse().setBody("{\"sandboxID\":\"retained-live\"}"));
+        server.enqueue(new MockResponse().setBody("{\"sandboxID\":\"native-replacement\"}"));
+        server.enqueue(new MockResponse().setResponseCode(200));
+
+        middleware.acquireForCall(context);
+        Sandbox replacement = context.get(SandboxAcquireResult.class).getSandbox();
+        assertEquals("native-replacement", state.getSandboxId());
+        assertTrue(state.isSandboxOwned());
+        server.enqueue(new MockResponse().setResponseCode(404));
+        client.delete(replacement);
+
+        request("GET", "/sandboxes/retained-live");
+        request("POST", "/sandboxes");
+        request("DELETE", "/sandboxes/native-replacement");
+        request("DELETE", "/templates/old");
+        assertNull(state.getSandboxId());
     }
 
     @Test
@@ -410,7 +533,7 @@ class E2bSandboxStartFailureTest {
         assertEquals(0, restores, "a transient failure must not cause stale snapshot restoration");
         assertEquals(2, server.getRequestCount());
         assertTrue(context.get(SandboxAcquireResult.class).getSandbox().isRunning());
-        verify(store, never()).save(any(), any());
+        verify(store).save(any(), any());
     }
 
     @ParameterizedTest

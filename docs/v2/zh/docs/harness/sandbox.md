@@ -57,12 +57,29 @@ agent.call(msg, RuntimeContext.builder()
 
 **USER 降级逻辑：** 当 `IsolationScope.USER` 生效（不管是默认还是显式设置），但 `RuntimeContext.userId` 缺失时，框架自动降级为按 `sessionId` 隔离。不需要额外处理 userId 为空的情况——沙箱会优雅降级。
 
-E2B 支持显式配置 `releasePolicy(SandboxReleasePolicy.RETAIN)` 跨调用保留运行中的沙箱，默认仍为 `DELETE`。同一隔离键的并发调用（包括同一 `SESSION`）需要串行化；保留策略不提供隐式加锁。配置、过期恢复和显式删除见 [E2B 保留与清理](/v2/zh/docs/harness/filesystem#跨调用保留-e2b-沙箱)。
+## 跨调用保留沙箱（以 E2B 为例）
 
-保留 E2B 实例时，需要持久化状态记录并设置有限的提供方超时。若工作进程在保存实例 ID 前崩溃、
-状态记录被淘汰或隔离键改变，SDK 无法自动发现该实例，它可能持续运行并计费直到提供方超时。
-请在移除状态记录前删除不再使用的实例。显式传入状态且没有隔离键时，调用方必须自行保存更新后的状态并协调访问。
+默认策略为 `SandboxReleasePolicy.DELETE`：每次框架管理的调用保存已配置的快照后销毁沙箱。
+支持保留的后端可以显式选择 `RETAIN`，跨调用复用仍在运行的实例。以 E2B 为例：
 
+```java
+E2bFilesystemSpec spec = new E2bFilesystemSpec()
+    .apiKey(System.getenv("E2B_API_KEY"))
+    .sandboxTimeoutSeconds(300)
+    .releasePolicy(SandboxReleasePolicy.RETAIN)
+    .snapshotSpec(new LocalSnapshotSpec("./sandbox-snapshots"));
+spec.isolationScope(IsolationScope.SESSION);
+```
+
+`RETAIN` 仍执行 `stop()` 并保存已配置的快照，只跳过每次调用后的销毁。下一次调用使用持久化的
+沙箱 ID 重新连接；显式 `sandbox.close()`、`sandbox.shutdown()` 或 `client.delete(sandbox)` 仍会销毁资源。
+
+- 同一隔离键只允许一个写入者，包括同一 `SESSION`；请配置 `executionGuard(...)` 或在外部串行化。
+- 使用持久化状态存储，并为后端配置有限的实例超时。状态记录丢失或隔离键改变时，SDK 不会自动发现
+  或回收实例；请在移除记录前显式删除不再使用的沙箱。
+- 实例过期后仍依赖快照恢复，`NoopSnapshotSpec` 无法恢复文件。
+- 启动失败只清理本轮新分配的资源；已保留实例留待重试，框架会持久化失效后的工作区元数据。
+- 显式传入 `externalSandboxState` 且没有隔离键时，调用方必须自行串行化调用、保存更新后的状态并负责删除。
 
 ## 跨调用恢复 = 快照
 

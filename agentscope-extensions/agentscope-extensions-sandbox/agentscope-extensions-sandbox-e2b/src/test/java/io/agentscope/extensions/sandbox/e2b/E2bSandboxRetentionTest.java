@@ -27,7 +27,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.RuntimeContext;
@@ -106,6 +107,12 @@ class E2bSandboxRetentionTest {
         server.enqueue(new MockResponse().setResponseCode(status));
     }
 
+    private SessionSandboxStateStore mockStore() {
+        SessionSandboxStateStore store = mock(SessionSandboxStateStore.class);
+        when(store.getAgentId()).thenReturn("agent");
+        return store;
+    }
+
     private void sandboxResponse(String id) {
         server.enqueue(
                 new MockResponse()
@@ -126,7 +133,7 @@ class E2bSandboxRetentionTest {
         WorkspaceClient localClient = new WorkspaceClient();
         SandboxSnapshotSpec snapshots = new LocalSnapshotSpec(temp);
         SandboxState initial = localClient.create(new WorkspaceSpec(), snapshots, null).getState();
-        SessionSandboxStateStore store = mock(SessionSandboxStateStore.class);
+        SessionSandboxStateStore store = mockStore();
         SandboxLifecycleMiddleware lifecycle =
                 new SandboxLifecycleMiddleware(
                         new SandboxManager(localClient, store, "agent"),
@@ -177,7 +184,8 @@ class E2bSandboxRetentionTest {
         request("POST", "/sandboxes/caller-owned-record/connect");
         request("DELETE", "/sandboxes/caller-owned-record");
         assertEquals(3, server.getRequestCount());
-        verifyNoInteractions(store);
+        verify(store, never()).load(any());
+        verify(store, never()).save(any(), any());
     }
 
     @Test
@@ -317,8 +325,7 @@ class E2bSandboxRetentionTest {
         server.enqueue(
                 new MockResponse().setResponseCode(200).setBody("{\"snapshotID\":\"failed-new\"}"));
         E2bSandbox sandbox = new E2bSandbox(state, options);
-        SandboxManager manager =
-                new SandboxManager(client, mock(SessionSandboxStateStore.class), "agent");
+        SandboxManager manager = new SandboxManager(client, mockStore(), "agent");
         manager.release(
                 SandboxAcquireResult.selfManaged(sandbox, null, SandboxReleasePolicy.RETAIN));
         request("POST", "/sandboxes/live/snapshots");
@@ -349,7 +356,7 @@ class E2bSandboxRetentionTest {
                 new MockResponse().setResponseCode(200).setBody("{\"snapshotID\":\"latest\"}"));
         respond(200);
         E2bSandbox sandbox = new E2bSandbox(state, options);
-        new SandboxManager(client, mock(SessionSandboxStateStore.class), "agent")
+        new SandboxManager(client, mockStore(), "agent")
                 .release(
                         SandboxAcquireResult.selfManaged(
                                 sandbox, null, SandboxReleasePolicy.RETAIN));

@@ -61,7 +61,9 @@ public interface Sandbox extends AutoCloseable {
     /**
      * Releases resources allocated by a failed start without persisting a partial workspace.
      * Backends supporting retention must preserve resources that existed before this start.
-     * The default suits backends whose resources are always disposable between calls.
+     * Retention-capable backends must override it to destroy only the allocation made by this
+     * start; a resumed retained instance must survive. The default suits backends whose resources
+     * are always disposable between calls.
      */
     default void cleanupAfterStartFailure() throws Exception {
         shutdown();

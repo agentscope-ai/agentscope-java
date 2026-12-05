@@ -74,7 +74,6 @@ public class E2bSandbox extends AbstractBaseSandbox implements SandboxFileTransf
 
     // Only this start's allocation may be destroyed if initialization fails.
     private String sandboxCreatedDuringStart;
-    private boolean workspaceProbeFailed;
 
     public E2bSandbox(E2bSandboxState state, E2bSandboxClientOptions opt) {
         super(alignWorkspaceRoot(state));
@@ -98,33 +97,14 @@ public class E2bSandbox extends AbstractBaseSandbox implements SandboxFileTransf
     @Override
     public void start() throws Exception {
         sandboxCreatedDuringStart = null;
-        workspaceProbeFailed = false;
         if (WorkspaceMountSupport.hasBindMounts(e2bState.getWorkspaceSpec())) {
             log.warn(
                     "[sandbox-e2b] WorkspaceSpec contains bind_mount entries; "
                             + "E2B does not apply host bind mounts — paths are not mounted.");
         }
         nativeSnapshotPlan = NativeSnapshotPlan.DEFAULT;
-        boolean workspaceReadyBeforeStart = e2bState.isWorkspaceRootReady();
-        String projectionBeforeStart = e2bState.getWorkspaceProjectionHash();
-        // Connection failures have not touched workspace metadata. Keep them outside the
-        // workspace-start recovery path; a confirmed expiry may already have invalidated it.
         ensureSandbox();
-        try {
-            super.start();
-        } catch (Exception e) {
-            if (workspaceProbeFailed && sandboxCreatedDuringStart == null) {
-                // Only a failed read-only probe proves initialization never began. Once the probe
-                // succeeds, setup, restore, entries or projection may have partially changed files.
-                e2bState.setWorkspaceRootReady(workspaceReadyBeforeStart);
-                e2bState.setWorkspaceProjectionHash(projectionBeforeStart);
-            } else {
-                // AbstractBaseSandbox has already marked the workspace unready. Also invalidate
-                // its projection so retry cannot skip reapplying it over a restored snapshot.
-                e2bState.setWorkspaceProjectionHash(null);
-            }
-            throw e;
-        }
+        super.start();
     }
 
     /**
@@ -348,34 +328,13 @@ public class E2bSandbox extends AbstractBaseSandbox implements SandboxFileTransf
     }
 
     @Override
-    protected boolean probeWorkspaceRootForPreservedResume() {
+    protected boolean probeWorkspaceRootForPreservedResume() throws Exception {
         if (e2bState.isWorkspaceOnVolume()) {
             // Files live on a persistent volume — the directory is durable across sandbox
             // recreations, so treat it as preserved without probing.
             return true;
         }
-        try {
-            ExecResult result =
-                    doExec(
-                            null,
-                            "test -d " + shellSingleQuote(getWorkspaceRoot()),
-                            PROBE_TIMEOUT_SECONDS);
-            if (result.exitCode() == 0) {
-                return true;
-            }
-            if (result.exitCode() == 1) {
-                return false;
-            }
-            throw new SandboxException.ExecException(
-                    result.exitCode(), result.stdout(), result.stderr());
-        } catch (Exception e) {
-            workspaceProbeFailed = true;
-            // A failed probe does not prove files are missing. Restoring here could overwrite them.
-            throw new SandboxException.SandboxRuntimeException(
-                    SandboxErrorCode.WORKSPACE_START_ERROR,
-                    "Cannot probe retained E2B workspace",
-                    e);
-        }
+        return super.probeWorkspaceRootForPreservedResume();
     }
 
     private void ensureSandbox() throws Exception {
@@ -508,6 +467,11 @@ public class E2bSandbox extends AbstractBaseSandbox implements SandboxFileTransf
                 cause);
     }
 
+    @Override
+    protected boolean isSandboxAllocationCreatedDuringStart() {
+        return sandboxCreatedDuringStart != null;
+    }
+
     private void markWorkspaceUnready() {
         e2bState.setWorkspaceRootReady(false);
         e2bState.setWorkspaceProjectionHash(null);
@@ -561,21 +525,28 @@ public class E2bSandbox extends AbstractBaseSandbox implements SandboxFileTransf
             return;
         }
         String oldId = e2bState.getSandboxId();
+        boolean oldSandboxOwned = e2bState.isSandboxOwned();
         JsonNode created = createFromSnapshot(snapshotTemplateId, archive);
-        platform.applySandboxFields(e2bState, created);
-        sandboxCreatedDuringStart = e2bState.getSandboxId();
-        applyDefaultDomain();
-        if (e2bState.isSandboxOwned()
-                && oldId != null
-                && !oldId.isBlank()
-                && !oldId.equals(e2bState.getSandboxId())) {
+        String replacementId = created.path("sandboxID").asText(null);
+        if (oldSandboxOwned && oldId != null && !oldId.isBlank() && !oldId.equals(replacementId)) {
             try {
                 platform.killSandbox(oldId);
             } catch (Exception e) {
-                log.debug(
-                        "[sandbox-e2b] failed to delete old sandbox {}: {}", oldId, e.getMessage());
+                // Keep the old state reachable for retry. The middleware discards the new
+                // allocation recorded here instead of silently losing both instance ids.
+                sandboxCreatedDuringStart = replacementId;
+                throw new SandboxException.SandboxRuntimeException(
+                        SandboxErrorCode.WORKSPACE_START_ERROR,
+                        "Failed to delete previous E2B sandbox " + oldId,
+                        e);
             }
         }
+        platform.applySandboxFields(e2bState, created);
+        // The replacement was allocated by this SDK even when the previous instance was
+        // caller-owned; explicit cleanup and deletion must be able to destroy it.
+        e2bState.setSandboxOwned(true);
+        sandboxCreatedDuringStart = e2bState.getSandboxId();
+        applyDefaultDomain();
     }
 
     private void cleanupSnapshots() {

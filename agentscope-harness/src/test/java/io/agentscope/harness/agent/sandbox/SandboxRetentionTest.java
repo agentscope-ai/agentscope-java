@@ -50,8 +50,14 @@ class SandboxRetentionTest {
     private final SandboxClient<SandboxClientOptions> client = mock(SandboxClient.class);
 
     private final SessionSandboxStateStore store = mock(SessionSandboxStateStore.class);
+    private final SandboxManager manager = createManager();
+
     private final Sandbox sandbox = mock(Sandbox.class);
-    private final SandboxManager manager = new SandboxManager(client, store, "agent");
+
+    private SandboxManager createManager() {
+        when(store.getAgentId()).thenReturn("agent");
+        return new SandboxManager(client, store, "agent");
+    }
 
     private SandboxContext context(SandboxReleasePolicy policy) {
         return SandboxContext.builder()
@@ -125,7 +131,8 @@ class SandboxRetentionTest {
                 SandboxException.SandboxConfigurationException.class,
                 () -> manager.acquire(context(SandboxReleasePolicy.RETAIN), runtime()));
         verify(client, never()).create(any(), any(), any());
-        verifyNoInteractions(store);
+        verify(store, never()).load(any());
+        verify(store, never()).save(any(), any());
     }
 
     @Test
@@ -137,7 +144,8 @@ class SandboxRetentionTest {
                         manager.acquire(
                                 context(SandboxReleasePolicy.RETAIN), RuntimeContext.empty()));
         verify(client, never()).create(any(), any(), any());
-        verifyNoInteractions(store);
+        verify(store, never()).load(any());
+        verify(store, never()).save(any(), any());
     }
 
     @Test
@@ -153,7 +161,9 @@ class SandboxRetentionTest {
         verify(sandbox, never()).stop();
         verify(sandbox, never()).shutdown();
         verify(sandbox, never()).onRetained();
-        verifyNoInteractions(client, store);
+        verifyNoInteractions(client);
+        verify(store, never()).load(any());
+        verify(store, never()).save(any(), any());
     }
 
     @Test
@@ -170,7 +180,8 @@ class SandboxRetentionTest {
         verify(sandbox).stop();
         verify(sandbox).onRetained();
         verify(sandbox, never()).shutdown();
-        verifyNoInteractions(store);
+        verify(store, never()).load(any());
+        verify(store, never()).save(any(), any());
     }
 
     @Test
@@ -203,6 +214,9 @@ class SandboxRetentionTest {
         when(client.supportsRetention()).thenReturn(true);
         when(store.load(any())).thenReturn(Optional.empty());
         when(client.create(any(), any(), any())).thenReturn(sandbox);
+        SandboxState state = mock(SandboxState.class);
+        when(sandbox.getState()).thenReturn(state);
+        when(client.serializeState(state)).thenReturn("saved");
         doThrow(new IOException("start failed")).when(sandbox).start();
         SandboxLease lease = mock(SandboxLease.class);
         SandboxManager guarded = new SandboxManager(client, store, "agent", key -> lease);
@@ -214,7 +228,7 @@ class SandboxRetentionTest {
         verify(sandbox).cleanupAfterStartFailure();
         verify(sandbox, never()).shutdown();
         verify(sandbox, never()).stop();
-        verify(store, never()).save(any(), any());
+        verify(store).save(any(), any());
         verify(lease).close();
         assertNull(ctx.get(SandboxAcquireResult.class));
     }
@@ -303,10 +317,12 @@ class SandboxRetentionTest {
     }
 
     @Test
-    void discardWithoutAnAcquiredSandboxIsSafe() {
+    void discardWithoutAnAcquiredSandboxIsSafe() throws Exception {
         assertDoesNotThrow(() -> manager.discard(null));
         assertDoesNotThrow(() -> manager.discard(SandboxAcquireResult.selfManaged(null)));
-        verifyNoInteractions(sandbox, client, store);
+        verifyNoInteractions(sandbox, client);
+        verify(store, never()).load(any());
+        verify(store, never()).save(any(), any());
     }
 
     @Test

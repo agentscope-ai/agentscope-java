@@ -65,9 +65,10 @@ public abstract class SandboxFilesystemSpec {
     protected abstract WorkspaceSpec workspaceSpec();
 
     /**
-     * Sets the per-call release policy. RETAIN currently requires E2B and a stable isolation key.
-     * Callers must serialize writes to that key, using an execution guard where appropriate.
-     * Explicit sandbox close/delete still destroys resources regardless of this setting.
+     * Sets the per-call release policy. RETAIN requires a retention-capable backend and a stable
+     * isolation key. Callers must serialize writes to that key, using an execution guard where
+     * appropriate. Explicit sandbox close/delete still destroys resources regardless of this
+     * setting.
      */
     public SandboxFilesystemSpec releasePolicy(SandboxReleasePolicy policy) {
         this.releasePolicy = Objects.requireNonNull(policy, "releasePolicy must not be null");
@@ -101,10 +102,13 @@ public abstract class SandboxFilesystemSpec {
      * Sets a {@link SandboxExecutionGuard} that serialises concurrent executions on the same
      * isolation slot.
      *
-     * <p>Only relevant for {@link io.agentscope.harness.agent.IsolationScope#AGENT} and
-     * {@link io.agentscope.harness.agent.IsolationScope#GLOBAL} scopes, where multiple callers
-     * could otherwise race on the same persistent state. When {@code null} (default), no guard is
-     * applied and the existing no-lock behaviour is preserved.
+     * <p>This is relevant whenever callers can share an isolation slot, including concurrent
+     * calls for the same {@link io.agentscope.harness.agent.IsolationScope#SESSION} key. It is
+     * required for {@link SandboxReleasePolicy#RETAIN}, which reuses one live sandbox. {@link
+     * io.agentscope.harness.agent.IsolationScope#AGENT} and {@link
+     * io.agentscope.harness.agent.IsolationScope#GLOBAL} scopes need it for shared persistent
+     * state even without retention. When {@code null} (default), no guard is applied and the
+     * existing no-lock behaviour is preserved.
      *
      * @param executionGuard the guard to apply, or {@code null} for no guard
      * @return this spec

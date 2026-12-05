@@ -239,6 +239,9 @@ public class SandboxLifecycleMiddleware implements HarnessRuntimeMiddleware {
                     markMirrorSandboxReleased(result);
                     if (result.getReleasePolicy() == SandboxReleasePolicy.RETAIN) {
                         sandboxManager.discard(result);
+                        // Persist invalidation flags before another acquire reloads stale
+                        // ready/projection metadata from the state store.
+                        sandboxManager.persistState(result, sandboxContext, ctx);
                     } else {
                         sandboxManager.release(result);
                     }
