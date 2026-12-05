@@ -46,11 +46,16 @@ class RunOutcomeTest {
     static Stream<Arguments> results() {
         return Stream.of(
                 Arguments.of(GenerateReason.MODEL_STOP, RunOutcome.Status.COMPLETED),
+                Arguments.of(GenerateReason.TOOL_RETURN_DIRECT, RunOutcome.Status.COMPLETED),
                 Arguments.of(GenerateReason.TOOL_SUSPENDED, RunOutcome.Status.SUSPENDED),
                 Arguments.of(GenerateReason.HOST_PAUSED, RunOutcome.Status.SUSPENDED),
                 Arguments.of(GenerateReason.PERMISSION_ASKING, RunOutcome.Status.SUSPENDED),
+                Arguments.of(GenerateReason.REASONING_STOP_REQUESTED, RunOutcome.Status.SUSPENDED),
+                Arguments.of(GenerateReason.ACTING_STOP_REQUESTED, RunOutcome.Status.SUSPENDED),
+                Arguments.of(GenerateReason.MIDDLEWARE_STOP_REQUESTED, RunOutcome.Status.SUSPENDED),
                 Arguments.of(GenerateReason.INTERRUPTED, RunOutcome.Status.INTERRUPTED),
-                Arguments.of(GenerateReason.MAX_ITERATIONS, RunOutcome.Status.FAILED));
+                Arguments.of(GenerateReason.MAX_ITERATIONS, RunOutcome.Status.FAILED),
+                Arguments.of(GenerateReason.ALL_TOOLS_DENIED, RunOutcome.Status.FAILED));
     }
 
     @ParameterizedTest
