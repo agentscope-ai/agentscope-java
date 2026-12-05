@@ -78,6 +78,9 @@ public abstract sealed class SessionEntry
         return timestamp;
     }
 
+    /** A text or thinking block preserved in transcript order. */
+    public record TranscriptContentBlock(String type, String text) {}
+
     /**
      * A message entry wrapping a conversation turn (user/assistant/system), or a placeholder
      * when the message had no renderable text/tool blocks (e.g. image-only).
@@ -91,6 +94,9 @@ public abstract sealed class SessionEntry
         /** Present for placeholder / non-text messages so "happened" is still recorded. */
         private final List<String> blockTypes;
 
+        /** Ordered text and thinking blocks for messages with reasoning content. */
+        private final List<TranscriptContentBlock> contentBlocks;
+
         @JsonCreator
         public MessageEntry(
                 @JsonProperty("id") String id,
@@ -99,12 +105,25 @@ public abstract sealed class SessionEntry
                 @JsonProperty("role") String role,
                 @JsonProperty("content") String content,
                 @JsonProperty("toolCallId") String toolCallId,
-                @JsonProperty("blockTypes") List<String> blockTypes) {
+                @JsonProperty("blockTypes") List<String> blockTypes,
+                @JsonProperty("contentBlocks") List<TranscriptContentBlock> contentBlocks) {
             super(id, parentId, timestamp);
             this.role = role;
             this.content = content;
             this.toolCallId = toolCallId;
             this.blockTypes = blockTypes;
+            this.contentBlocks = contentBlocks == null ? null : List.copyOf(contentBlocks);
+        }
+
+        public MessageEntry(
+                String id,
+                String parentId,
+                Instant timestamp,
+                String role,
+                String content,
+                String toolCallId,
+                List<String> blockTypes) {
+            this(id, parentId, timestamp, role, content, toolCallId, blockTypes, null);
         }
 
         public MessageEntry(
@@ -135,6 +154,10 @@ public abstract sealed class SessionEntry
 
         public List<String> getBlockTypes() {
             return blockTypes;
+        }
+
+        public List<TranscriptContentBlock> getContentBlocks() {
+            return contentBlocks;
         }
     }
 
