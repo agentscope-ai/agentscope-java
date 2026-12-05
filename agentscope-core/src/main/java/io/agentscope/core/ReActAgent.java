@@ -174,6 +174,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -194,6 +195,7 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.FluxSink;
 import reactor.core.publisher.Mono;
 import reactor.util.context.Context;
+import reactor.util.context.ContextView;
 
 /**
  * ReAct (Reasoning and Acting) Agent implementation.
@@ -2012,22 +2014,59 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                             getAgentId(),
                             getName());
                     if (useNative) {
-                        return doNativeStructuredCall(msgs, jsonSchema)
-                                .onErrorResume(
-                                        e -> {
-                                            if (e instanceof AgentExecutionHost.Paused)
-                                                return Mono.error(e);
-                                            log.warn(
-                                                    "Native structured output failed ({}) — falling"
-                                                            + " back to synthetic tool path",
-                                                    e.getMessage() != null
-                                                            ? e.getMessage()
-                                                            : e.getClass().getSimpleName());
-                                            return doFallbackStructuredCall(msgs, jsonSchema);
-                                        });
+                        return doNativeStructuredCall(msgs, jsonSchema);
                     }
                     return doFallbackStructuredCall(msgs, jsonSchema);
                 });
+    }
+
+    private static boolean shouldSkipStructuredFallback(Throwable error) {
+        return error instanceof AgentExecutionHost.Paused
+                || error instanceof ConcurrentSessionModificationException
+                || ExceptionUtils.containsInterruptedException(error)
+                || JournalException.causedBy(error)
+                || ActionObservationException.causedBy(error);
+    }
+
+    private static boolean shouldPreserveRawStructuredResult(Msg result) {
+        GenerateReason reason = result.getGenerateReason();
+        return reason == GenerateReason.TOOL_RETURN_DIRECT
+                || RunOutcome.fromReason(reason).status() != RunOutcome.Status.COMPLETED;
+    }
+
+    private static void bindStructuredEventEmitters(CallExecution scope, ContextView cv) {
+        boolean hasForwardingEmitter = cv.hasKey(AgentEventEmitter.FORWARDING_CONTEXT_KEY);
+        if (!hasForwardingEmitter) {
+            Object sink = cv.getOrDefault(EVENT_SINK_KEY, null);
+            if (sink instanceof FluxSink) {
+                @SuppressWarnings("unchecked")
+                FluxSink<AgentEvent> eventSink = (FluxSink<AgentEvent>) sink;
+                scope.eventSink = eventSink;
+            }
+        }
+        if (scope.eventSink == null) {
+            AgentEventEmitter.fromForwardingContext(cv)
+                    .ifPresent(ae -> scope.externalEventEmitter = ae);
+        }
+    }
+
+    private static boolean hasToolMessagesSince(List<Msg> ctx, int startIndex) {
+        for (int i = startIndex; i < ctx.size(); i++) {
+            if (ctx.get(i).getRole() == MsgRole.TOOL) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void trimTrailingAssistantWithoutToolUse(List<Msg> ctx, int minSize) {
+        if (ctx.size() <= minSize) {
+            return;
+        }
+        Msg last = ctx.get(ctx.size() - 1);
+        if (last.getRole() == MsgRole.ASSISTANT && !last.hasContentBlocks(ToolUseBlock.class)) {
+            ctx.remove(ctx.size() - 1);
+        }
     }
 
     /**
@@ -2039,20 +2078,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         return Mono.deferContextual(
                 cv -> {
                     CallExecution scope = scopeFrom(cv);
-                    boolean hasForwardingEmitter =
-                            cv.hasKey(AgentEventEmitter.FORWARDING_CONTEXT_KEY);
-                    if (!hasForwardingEmitter) {
-                        Object sink = cv.getOrDefault(EVENT_SINK_KEY, null);
-                        if (sink instanceof FluxSink) {
-                            @SuppressWarnings("unchecked")
-                            FluxSink<AgentEvent> eventSink = (FluxSink<AgentEvent>) sink;
-                            scope.eventSink = eventSink;
-                        }
-                    }
-                    if (scope.eventSink == null) {
-                        AgentEventEmitter.fromForwardingContext(cv)
-                                .ifPresent(ae -> scope.externalEventEmitter = ae);
-                    }
+                    bindStructuredEventEmitters(scope, cv);
 
                     scope.nativeResponseFormat =
                             ResponseFormat.jsonSchema(
@@ -2061,34 +2087,51 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                             .schema(jsonSchema)
                                             .build());
 
+                    boolean hadPendingBefore =
+                            !MessageUtils.pendingToolUseIds(scope.state.contextMutable()).isEmpty();
                     int contextSizeBefore = scope.state.contextMutable().size();
 
                     return scope.doCallInner(msgs)
-                            .flatMap(
-                                    result -> {
-                                        Msg out =
-                                                result.getGenerateReason()
-                                                                == GenerateReason.TOOL_SUSPENDED
-                                                        ? result
-                                                        : wrapNativeStructuredResult(
-                                                                result,
-                                                                scope.nativeResponseFormat
-                                                                        .getJsonSchema());
-                                        return saveStateToSession(scope).thenReturn(out);
-                                    })
-                            .switchIfEmpty(
-                                    Mono.defer(
-                                            () ->
-                                                    saveStateToSession(scope)
-                                                            .then(Mono.<Msg>empty())))
-                            .doOnError(
-                                    e -> {
+                            .map(
+                                    result ->
+                                            shouldPreserveRawStructuredResult(result)
+                                                    ? result
+                                                    : wrapNativeStructuredResult(
+                                                            result,
+                                                            scope.nativeResponseFormat
+                                                                    .getJsonSchema()))
+                            .map(Optional::of)
+                            .defaultIfEmpty(Optional.empty())
+                            .doOnNext(ignored -> scope.nativeResponseFormat = null)
+                            .onErrorResume(
+                                    error -> {
+                                        scope.nativeResponseFormat = null;
                                         List<Msg> ctx = scope.state.contextMutable();
+                                        boolean toolsCompleted =
+                                                hasToolMessagesSince(ctx, contextSizeBefore);
+                                        if (shouldSkipStructuredFallback(error)
+                                                || (hadPendingBefore && !toolsCompleted)) {
+                                            return saveStateAfterCallFailure(scope, error);
+                                        }
+                                        log.warn(
+                                                "Native structured output failed ({}) — falling"
+                                                        + " back to synthetic tool path",
+                                                error.getMessage() != null
+                                                        ? error.getMessage()
+                                                        : error.getClass().getSimpleName());
+                                        if (toolsCompleted) {
+                                            trimTrailingAssistantWithoutToolUse(
+                                                    ctx, contextSizeBefore);
+                                            return runFallbackStructuredAttempt(
+                                                    scope, List.of(), jsonSchema);
+                                        }
                                         while (ctx.size() > contextSizeBefore) {
                                             ctx.remove(ctx.size() - 1);
                                         }
-                                        scope.nativeResponseFormat = null;
-                                    });
+                                        return runFallbackStructuredAttempt(
+                                                scope, msgs, jsonSchema);
+                                    })
+                            .flatMap(out -> saveStateToSession(scope).then(Mono.justOrEmpty(out)));
                 });
     }
 
@@ -2101,53 +2144,36 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         return Mono.deferContextual(
                 cv -> {
                     CallExecution scope = scopeFrom(cv);
-                    boolean hasForwardingEmitter =
-                            cv.hasKey(AgentEventEmitter.FORWARDING_CONTEXT_KEY);
-                    if (!hasForwardingEmitter) {
-                        Object sink = cv.getOrDefault(EVENT_SINK_KEY, null);
-                        if (sink instanceof FluxSink) {
-                            @SuppressWarnings("unchecked")
-                            FluxSink<AgentEvent> eventSink = (FluxSink<AgentEvent>) sink;
-                            scope.eventSink = eventSink;
-                        }
-                    }
-                    if (scope.eventSink == null) {
-                        AgentEventEmitter.fromForwardingContext(cv)
-                                .ifPresent(ae -> scope.externalEventEmitter = ae);
-                    }
-
-                    scope.soTool = createStructuredOutputTool(jsonSchema);
-
-                    return scope.doCallInner(msgs)
-                            .onErrorResume(error -> saveStateAfterCallFailure(scope, error))
-                            .flatMap(
-                                    result -> {
-                                        Msg out = result;
-                                        if (scope.soCompleted && scope.soResultMsg != null) {
-                                            ChatUsage aggregatedUsage =
-                                                    collectAggregatedUsage(scope.state);
-                                            ThinkingBlock aggregatedThinking =
-                                                    collectLastThinking(scope.state);
-                                            compressStructuredOutputContext(scope.state);
-                                            Msg extracted =
-                                                    extractStructuredResult(scope.soResultMsg);
-                                            if (extracted != null) {
-                                                out =
-                                                        mergeCollectedMetadata(
-                                                                extracted,
-                                                                aggregatedUsage,
-                                                                aggregatedThinking);
-                                            }
-                                            scope.state.contextMutable().add(out);
-                                        }
-                                        return saveStateToSession(scope).thenReturn(out);
-                                    })
-                            .switchIfEmpty(
-                                    Mono.defer(
-                                            () ->
-                                                    saveStateToSession(scope)
-                                                            .then(Mono.<Msg>empty())));
+                    bindStructuredEventEmitters(scope, cv);
+                    return runFallbackStructuredAttempt(scope, msgs, jsonSchema)
+                            .flatMap(out -> saveStateToSession(scope).then(Mono.justOrEmpty(out)));
                 });
+    }
+
+    private Mono<Optional<Msg>> runFallbackStructuredAttempt(
+            CallExecution scope, List<Msg> msgs, Map<String, Object> jsonSchema) {
+        scope.soTool = createStructuredOutputTool(jsonSchema);
+
+        return scope.doCallInner(msgs)
+                .onErrorResume(error -> saveStateAfterCallFailure(scope, error))
+                .map(
+                        result -> {
+                            Msg out = result;
+                            if (scope.soCompleted && scope.soResultMsg != null) {
+                                ChatUsage aggregatedUsage = collectAggregatedUsage(scope.state);
+                                ThinkingBlock aggregatedThinking = collectLastThinking(scope.state);
+                                compressStructuredOutputContext(scope.state);
+                                Msg extracted = extractStructuredResult(scope.soResultMsg);
+                                if (extracted != null) {
+                                    out =
+                                            mergeCollectedMetadata(
+                                                    extracted, aggregatedUsage, aggregatedThinking);
+                                }
+                                scope.state.contextMutable().add(out);
+                            }
+                            return Optional.of(out);
+                        })
+                .defaultIfEmpty(Optional.empty());
     }
 
     private Msg wrapNativeStructuredResult(Msg result, JsonSchema schema) {
@@ -5669,7 +5695,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         }
 
         private Mono<Msg> handleSummaryError(Throwable error) {
-            if (error instanceof InterruptedException) {
+            if (shouldSkipStructuredFallback(error)) {
                 return Mono.error(error);
             }
             log.error("Error generating summary", error);
