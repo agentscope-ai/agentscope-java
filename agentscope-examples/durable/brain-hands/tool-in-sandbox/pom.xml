@@ -55,12 +55,16 @@
         </dependency>
         <dependency>
             <groupId>io.agentscope</groupId>
-            <artifactId>agentscope-extensions-durable-http</artifactId>
+            <artifactId>agentscope-durable-runtime</artifactId>
             <version>${revision}</version>
         </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.projectreactor.netty</groupId>
+            <artifactId>reactor-netty-http</artifactId>
         </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
@@ -98,6 +102,12 @@
                         </goals>
                         <configuration>
                             <classifier>hands</classifier>
+                            <excludes>
+                                <exclude>
+                                    <groupId>org.springframework</groupId>
+                                    <artifactId>spring-webflux</artifactId>
+                                </exclude>
+                            </excludes>
                             <mainClass>io.agentscope.durable.examples.brainhands.toolinsandbox.SandboxHandsApplication</mainClass>
                         </configuration>
                     </execution>

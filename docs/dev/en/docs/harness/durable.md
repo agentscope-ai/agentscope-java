@@ -42,7 +42,9 @@ the libraries; dependencies do not start services.
 The AgentScope adapter depends on runtime, Core and Harness; worker depends only on
 runtime (excluding test dependencies). There is no separate codec artifact.
 
-- Brain uses `AgentScopeAdapter` to invoke the native Agent and `DurableRuntime`
+- The `agentscope-durable-runtime` JAR includes WebFlux routes and an embedded Reactor Netty
+  server for the public Agent API and the private Hands endpoint. Brain uses
+  `AgentScopeAdapter` to invoke the native Agent and `DurableRuntime`
   to schedule and recover Turns.
 - Backend-only checkpoint operations use
   `io.agentscope.durable.codec.agentscope.AgentScopeCheckpoints` and
@@ -51,16 +53,14 @@ runtime (excluding test dependencies). There is no separate codec artifact.
   in Harness dependencies. The codec prepares and validates native baselines;
   `SessionBackend` installs them transactionally and checks the target's idle state
   and expected position.
-- `agentscope-durable-worker` contains both caller-side reliable delivery and Hands
-  execution management. `QueuedExecutor` runs in Brain or a backend service,
+- `QueuedExecutor` from `agentscope-durable-runtime` runs in Brain or a backend service,
   persisting commands and delivering received results to the Backend.
   `WorkerRuntime` and `ExecutionStore` run on Hands, managing execution, recovery,
   cancellation and output. `BatchExecutor` composes child tool executions.
   Depending on the worker JAR does not start Hands.
-- A local host can embed these objects in one JVM. Separate hosts connect through
-  HTTP/RocketMQ extensions. Both sides of the RocketMQ extension depend on worker,
-  wiring `RocketMqRemoteExecutor` and `RocketMqWorker` respectively. Deployment roles do
-  not require additional library modules.
+- A local host can embed these objects in one JVM. Separate hosts can use the built-in HTTP
+  transport or choose the optional RocketMQ extension, wiring `RocketMqRemoteExecutor` and
+  `RocketMqWorker` on the corresponding sides.
 
 ## Embed a host
 
@@ -409,13 +409,32 @@ namespace with the source's pinned definition; its target Session must already e
 Restoration appears in the target Session timeline. Inherited native conversation history
 is private recovery state, not fabricated past public events.
 
-Mount `DurableRuntimeHandler(api, authorizer)` and `SessionEventHandler(api, authorizer)`
-for HTTP. The authorizer checks trusted identity, namespace and Session, including both
-fork source and target. The public handler rejects claim/commit/native-state operations.
-Other Web frameworks can call Runtime directly; HTTP is optional.
+Use `io.agentscope:agentscope-durable-runtime` for the public Runtime routes and
+`spring-boot-starter-webflux` for the Spring Boot host. The host checks
+trusted identity, namespace and Session in the authorizer, including both fork scopes.
+The public routes accept user operations and reject internal operations such as claim, commit
+and access to native state.
 
 ```java
-import io.agentscope.extensions.durable.http.DurableHttp;
+import io.agentscope.durable.DurableRuntime;
+import io.agentscope.durable.http.DurableWebFlux;
+import org.springframework.context.annotation.Bean;
+import org.springframework.web.reactive.function.server.RouterFunction;
+import org.springframework.web.reactive.function.server.ServerResponse;
+
+@Bean
+RouterFunction<ServerResponse> durableRoutes(
+        DurableRuntime api, DurableWebFlux.Authorizer authorizer) {
+    return new DurableWebFlux().publicApi("/api", "/events", api, authorizer);
+}
+```
+
+Spring Boot manages the listening address, port and server lifecycle. Idle SSE streams wait
+without occupying a thread, and blocking Backend calls run on a bounded I/O scheduler.
+Embedded Java applications can call the Runtime directly.
+
+```java
+import io.agentscope.durable.http.DurableHttp;
 import java.net.URI;
 
 var web = DurableRuntime.builder()
@@ -585,8 +604,8 @@ var backend = PostgresBackend.builder()
         .build();
 ```
 
-Give each API instance a direct or session-pooled PostgreSQL listener connection. Keep
-the existing `SessionEventHandler` or Claude event handler. The handler subscribes before
+Give each API instance a direct or session-pooled PostgreSQL listener connection. The
+Durable WebFlux and Claude event endpoints subscribe before
 reading the initial cursor and fans out committed events by Session in memory. The
 committed Session index fixes the order of writes from different Threads. A Thread
 filter keeps its original Thread cursor. Writes persist the events and their commit
@@ -637,25 +656,29 @@ Use `executionStore(customStore)` only for a custom Hands ledger. Brain continue
 | --- | --- |
 | Minimal local | Register an Executor directly, without Worker or MQ |
 | Embedded Worker | Register `worker.localExecutor()`; SQLite can hold WorkerRuntime's ledger |
-| HTTP sidecar / service | HttpExecutor → ExecutorHandler → `worker.localExecutor()` → WorkerRuntime |
+| HTTP sidecar / service | HttpExecutor → `DurableWebFlux.executor(...)` → `worker.localExecutor()` |
 | MQ Worker service | RocketMqRemoteExecutor → command queue → RocketMqWorker → execution updates |
 | Worker-initiated HTTP | SseHandsExecutor → persistent commands → SseHandsWorker → HTTP results |
 
 ### Worker-initiated SSE
 
-The HTTP extension provides `SseHandsExecutor` and `SseHandsWorker`. A Worker opens one
+`agentscope-durable-runtime` provides `SseHandsExecutor`, and `agentscope-durable-worker` includes
+`SseHandsWorker`. A Worker opens one
 outbound command stream and can execute tools for several Sessions concurrently. The Brain
 and the Hands pool each keep their own durable ledger. Replicas on either side share that
 side's PostgreSQL records. Start the Brain without `RocketMqTurnScheduler` to use database
 Turn discovery.
 
-Register `new SseHandsExecutor()` as the Brain's `hands` Executor, then mount
-`remote.handler(authorizer)` on a private prefix such as `/internal/hands/` on the Brain
-or a server that shares its SessionBackend. Start the Brain Runtime to dispatch persisted
-work. Use a server executor with capacity for streaming connections and ordinary POST
-requests. Configure TLS, turn off proxy response buffering, and authorize the Worker pool
-on every request. The authorizer receives a null Session to check the pool identity first.
-For receipts and results, the handler also calls it with the target Session.
+Register `new SseHandsExecutor()` as the Brain's `hands` Executor. Mount
+`new DurableWebFlux().hands("/internal/hands/", remote, authorizer)` on Brain or on a private
+host that shares its SessionBackend. Start the Brain Runtime to dispatch persisted work. Configure
+TLS, turn off proxy response buffering, and authorize the Worker pool on every request.
+The authorizer receives a null Session to check pool identity first. For receipts and results,
+the route also calls it with the target Session.
+
+Reactor Netty writes the command stream asynchronously. A bounded I/O scheduler runs mailbox
+reads and receipt and result transactions. Register the public API and private Hands routes
+independently. The Hands process only needs the outbound client in the Worker module.
 
 On the Hands host, build `SseHandsWorker.builder(baseUri, "hands", handsRecords, resolver)`
 and call `start()`. Include the trailing slash in `baseUri`. Use `transport(client, headers)`
@@ -1036,7 +1059,7 @@ event page and its cursor atomically. Call `deliver(receiver)` on an application
 schedules a retry with the original event ID. Use that ID for receiver deduplication and keep the
 delivery timeout within its configured lease. If the uncaptured history has expired, capture
 reports cursor expiry so the application can choose its resynchronization policy.
-To send HTTP webhooks, pass a `DurableWebhookPublisher` from the Durable HTTP extension to
+To send HTTP webhooks, pass a `DurableWebhookPublisher` from the Runtime module to
 `deliver`. It sends the event ID, type, resource IDs, sequence, cursor and commit time
 with Standard Webhooks headers and an HMAC-SHA256 signature. Fetch the current
 resource through the authorized API, or read event history after the receiver's
@@ -1178,8 +1201,9 @@ Rehydrate the Session with `runtime.getSession(session)`, then use
 `mainThread().getTurn(turnId)` to access a task in the primary Thread. Queries/history/events never claim or execute
 work. Snapshots contain Turn views and public projections; native checkpoints remain private.
 
-The HTTP extension provides Backend/Executor clients and mountable handlers.
-`SessionEventHandler` uses the same replay/acknowledgement client.
+The Runtime module includes the Backend and Executor HTTP clients. Mount their corresponding
+internal endpoints with `DurableWebFlux.backend(...)` and `DurableWebFlux.executor(...)`.
+The WebFlux Session stream uses the same Durable replay and cursor logic.
 `SseEventWriter(OutputStream)` supports other Java HTTP servers. Failed writes/flushes
 leave the event unacknowledged. Initial cursor expiry returns HTTP 410; expiry during
 streaming emits `resync`, requiring a new snapshot with the same filter before reconnecting.
@@ -1304,17 +1328,25 @@ The Java Session storage layout is format 27. The backend rejects records with a
 
 ## Frozen tools on Brain and Hands
 
-Use one `ToolBinding` catalog for the AgentScope adapter and Worker. A binding freezes the
-schema, definition version, route and private target; the call carries its digest. Targets
-hold credential references. Hosts resolve secrets and authorize the Worker boundary.
+Configure tool contracts at deployment. Brain registers the subset an Agent may call. Hands installs the matching contracts and their executors. The call carries the arguments and a digest covering the tool name, version, schema, route and private target. Independent applications can read the same versioned contract as data.
 
-For native tools, create bindings with
-`AgentScopeToolExecutor.binding(tool, version, route, target)`. Pass them to
-`AgentScopeAdapter.forReAct(factory, bindings)` or `forHarness`, and register
-`new AgentScopeToolExecutor(toolkit, bindings, timeout)` behind WorkerRuntime. The Brain
-factory may use an empty Toolkit; the adapter registers schemas. Hands retains Toolkit
-validation, preset parameters and default context. Keep registrations immutable while
-the executor is in use. Brain permissions and host Worker authorization both apply.
+```java
+var agent = AgentScopeAdapter.forReAct(ctx -> agentBuilder(ctx), List.of(runTests, getDiff));
+```
+
+On Hands, install each binding once and pass the resolver to the SSE or RocketMQ worker. Here `runTests` is a `SandboxOperation.EXEC` binding. `getDiff` is an MCP binding frozen from the Git server's tool descriptor with `McpExecutor.binding(...)`. The host supplies a Session workspace and borrows an authorized Git server connection from `McpConnections`.
+
+```java
+var mcp = McpExecutor.pooled(getDiff, request -> gitConnectionFor(request.session()),
+        Duration.ofSeconds(30));
+var resolver = new HandsToolResolver(Map.of(
+        runTests, request -> sandboxes.executor(sandboxFor(request.session()), runTests),
+        getDiff, request -> mcp));
+```
+
+The resolver checks the name, route and digest before selecting a resource. Authorize the namespace and permitted operations on admission. Hands forwards the bound MCP tool name and arguments to the selected server and checks its live descriptor. Only sandbox calls select a workspace. Exposing an already authorized binding to another Agent changes Brain configuration. Operators install new bindings, permissions and provider connections on Hands before enabling them on Brain.
+
+For a custom Java tool, deploy the implementation on Hands. Register it in the Hands `Toolkit`, use `AgentScopeToolExecutor.onHands(toolkit, name, version, route)` to produce its contract, and bind it with `new AgentScopeToolExecutor(toolkit, List.of(binding), timeout)`. Distribute the frozen contract to Brain and include it in the Agent's bindings. Hands checks the deployed implementation's schema at startup. Ordinary tools registered only on the Brain Toolkit execute locally.
 
 Native content, metadata and explicit result states survive the handoff. Normal completed
 returns use AgentScope's terminal-state interpretation. Invocation exceptions and empty or
@@ -1424,21 +1456,21 @@ aggregator. Durable's `durable-standalone` profile also includes them for standa
 builds and checks. Each scenario has its own launcher at
 `agentscope-examples/durable/{integrated|brain-hands}/{scenario}/run.sh`.
 Integrated scenarios are quickstart, http-server and tool-in-sandbox; brain-hands scenarios are
-`echo-tool` (RocketMQ message queues), `sse-echo-tool` (SSE/HTTP) and `tool-in-sandbox` (RocketMQ or SSE/HTTP). Run from the repository root:
+`sse-sandbox-tests` (sandbox execution over SSE), `tool-in-sandbox` (sandbox recovery over RocketMQ or SSE) and `mcp-tool` (a remote MCP service through RocketMQ Hands). Run from the repository root:
 
 ```sh
 bash agentscope-examples/durable/integrated/quickstart/run.sh
 bash agentscope-examples/durable/integrated/http-server/run.sh
 bash agentscope-examples/durable/integrated/tool-in-sandbox/run.sh
-bash agentscope-examples/durable/brain-hands/echo-tool/run.sh --compile-only
+bash agentscope-examples/durable/brain-hands/mcp-tool/run.sh --compile-only
 bash agentscope-examples/durable/brain-hands/tool-in-sandbox/run.sh --compile-only
 ```
 
-To run the SSE echo example, launch Brain in one terminal. When it prints its listening address, launch Hands in a second terminal. The offline model and SQLite stores run locally.
+To run the SSE sandbox tests example, launch Brain in one terminal. When it prints its listening address, launch Hands in a second terminal. The model runs offline. Hands runs the workspace doctests with Python 3 and a POSIX shell.
 
 ```sh
-bash agentscope-examples/durable/brain-hands/sse-echo-tool/run.sh brain http://127.0.0.1:8088/hands/
-bash agentscope-examples/durable/brain-hands/sse-echo-tool/run.sh hands http://127.0.0.1:8088/hands/
+bash agentscope-examples/durable/brain-hands/sse-sandbox-tests/run.sh brain http://127.0.0.1:8088/hands/
+bash agentscope-examples/durable/brain-hands/sse-sandbox-tests/run.sh hands http://127.0.0.1:8088/hands/
 ```
 
 The integrated tool-in-sandbox launcher runs sequential `start` and `resume` JVMs, each
@@ -1600,13 +1632,13 @@ created by an Agent using the same Durable Backend.
 
 #### Remote subagent jobs
 
-For a child hosted by a separate Durable deployment, mount `DurableRuntimeHandler` on the
-remote server and start its execution Runtime. Assign each calling deployment its own delegated
-Session namespace and configure access in the authorizer. Mount `SessionEventHandler` if clients
-also need SSE.
-Register and run `code-review` on the remote deployment. On the parent side, the host configures
-the engineering team's connection using `agentscope-extensions-durable-http`. The router can then
-reference the remote worker by name alongside the local `fix` worker.
+For a child hosted by a separate Durable deployment, mount `DurableWebFlux.operations(...)` on
+the remote server and start its execution Runtime. Assign each calling deployment its own delegated
+Session namespace and configure access in the authorizer. Mount `DurableWebFlux.events(...)` if
+clients also need SSE. Register and run `code-review` on the remote deployment. On the parent
+side, configure the remote connection with `RemoteSubagentAdapter` from
+`agentscope-durable-runtime`. The router can then reference the remote worker by name alongside
+the local `fix` worker.
 
 ```java
 var remote = DurableRuntime.builder()
@@ -1643,7 +1675,7 @@ Hosts using explicit registration can load `RemoteSubagentAdapter.Config` and ca
 `authenticate`. The Job view's `remote.confirmed` indicates whether the latest remote status
 has been confirmed.
 
-To enable webhooks, pass the shared `RecordStore` as the last argument to the `RemoteSubagentAdapter` constructor above. Mount `RemoteSubagentWebhookHandler` on the parent and configure
+To enable webhooks, pass the shared `RecordStore` as the last argument to the `RemoteSubagentAdapter` constructor above. Mount a `RemoteSubagentWebhookHandler` with `DurableWebFlux.webhook(...)` on the parent and configure
 the adapter and receiver with the same endpoint ID and store. The remote deployment uses
 `CommittedEventOutbox` and `DurableWebhookPublisher` to deliver signed event references.
 The receiver verifies the signature and idempotently signals reconciliation. The remote public

@@ -15,7 +15,6 @@
  */
 package io.agentscope.durable.examples.brainhands.toolinsandbox;
 
-import com.sun.net.httpserver.HttpServer;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.TextBlock;
@@ -38,22 +37,24 @@ import io.agentscope.durable.Executor;
 import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.SessionStreamEvent;
 import io.agentscope.durable.agentscope.AgentScopeAdapter;
-import io.agentscope.extensions.durable.http.SseHandsExecutor;
+import io.agentscope.durable.http.DurableWebFlux;
+import io.agentscope.durable.http.SseHandsExecutor;
 import io.agentscope.extensions.durable.jdbc.LocalBackend;
 import io.agentscope.extensions.durable.rocketmq.RocketMqRemoteExecutor;
 import io.agentscope.extensions.durable.rocketmq.RocketMqTurnScheduler;
-import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import org.apache.rocketmq.client.apis.ClientConfiguration;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
+import org.springframework.http.server.reactive.ReactorHttpHandlerAdapter;
+import org.springframework.web.reactive.function.server.RouterFunctions;
 import reactor.core.publisher.Flux;
+import reactor.netty.http.server.HttpServer;
 
 /** Brain assembles the agent; only remote Hands can reach the Sandbox. */
 public final class SandboxBrainExample implements ApplicationRunner {
@@ -104,30 +105,40 @@ public final class SandboxBrainExample implements ApplicationRunner {
     private void runSse(Path directory) throws Exception {
         var remote = new SseHandsExecutor();
         var endpoint = properties.sseEndpoint();
-        var server =
-                HttpServer.create(new InetSocketAddress(endpoint.getHost(), endpoint.getPort()), 0);
-        var threads = Executors.newCachedThreadPool();
-        server.setExecutor(threads);
         try (var backend = LocalBackend.open(directory);
                 var runtime = runtime(backend, remote)) {
-            server.createContext(
-                    endpoint.getPath(),
-                    remote.handler(
-                            (exchange, operation, session) -> {
-                                if (!exchange.getRemoteAddress().getAddress().isLoopbackAddress()
-                                        || (session != null
-                                                && !properties
-                                                        .getNamespace()
-                                                        .equals(session.namespace())))
-                                    throw new SecurityException(
-                                            "Example permits only its local namespace");
-                            }));
-            server.start();
-            runTurn(runtime, properties.getSessionId());
-            runTurn(runtime, properties.getSessionId() + "-second");
-        } finally {
-            server.stop(0);
-            threads.shutdownNow();
+            var routes =
+                    new DurableWebFlux()
+                            .hands(
+                                    endpoint.getPath(),
+                                    remote,
+                                    (request, operation, session) -> {
+                                        var address =
+                                                request.remoteAddress()
+                                                        .orElseThrow(SecurityException::new)
+                                                        .getAddress();
+                                        if (address == null
+                                                || !address.isLoopbackAddress()
+                                                || session != null
+                                                        && !properties
+                                                                .getNamespace()
+                                                                .equals(session.namespace()))
+                                            throw new SecurityException(
+                                                    "Example permits only its local namespace");
+                                    });
+            var handler = new ReactorHttpHandlerAdapter(RouterFunctions.toHttpHandler(routes));
+            var server =
+                    HttpServer.create()
+                            .host(endpoint.getHost())
+                            .port(endpoint.getPort())
+                            .handle(handler)
+                            .bindNow();
+            try {
+                runTurn(runtime, properties.getSessionId());
+                runTurn(runtime, properties.getSessionId() + "-second");
+            } finally {
+                server.disposeNow();
+            }
         }
     }
 

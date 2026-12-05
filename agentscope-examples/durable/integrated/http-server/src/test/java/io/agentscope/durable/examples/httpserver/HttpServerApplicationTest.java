@@ -20,7 +20,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import io.agentscope.durable.DurableRuntime;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.TurnStatus;
-import io.agentscope.extensions.durable.http.DurableHttp;
+import io.agentscope.durable.http.DurableHttp;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.net.URI;
@@ -81,7 +81,9 @@ class HttpServerApplicationTest {
             assertThat(turn.result().status()).isEqualTo(TurnStatus.CANCELLED);
         }
 
-        assertThat(readFirstSseCursor(base, key, turnId)).isNotBlank();
+        String cursor = readFirstSseCursor(base, key, turnId, null);
+        assertThat(cursor).isNotBlank();
+        assertThat(readFirstSseCursor(base, key, turnId, cursor)).isNotBlank().isNotEqualTo(cursor);
         assertThat(forbiddenNamespaceStatus(base, key, turnId)).isEqualTo(403);
     }
 
@@ -103,16 +105,15 @@ class HttpServerApplicationTest {
         assertThat(script.body()).contains("listJobs", "RESPOND");
     }
 
-    private static String readFirstSseCursor(URI base, SessionKey key, String turnId)
+    private static String readFirstSseCursor(URI base, SessionKey key, String turnId, String lastId)
             throws Exception {
+        var request =
+                HttpRequest.newBuilder(eventsUri(base, key, turnId))
+                        .timeout(Duration.ofSeconds(10));
+        if (lastId != null) request.header("Last-Event-ID", lastId);
         var response =
                 HttpClient.newHttpClient()
-                        .send(
-                                HttpRequest.newBuilder(eventsUri(base, key, turnId))
-                                        .timeout(Duration.ofSeconds(10))
-                                        .GET()
-                                        .build(),
-                                HttpResponse.BodyHandlers.ofInputStream());
+                        .send(request.GET().build(), HttpResponse.BodyHandlers.ofInputStream());
         assertThat(response.statusCode()).isEqualTo(200);
         try (var reader =
                 new BufferedReader(

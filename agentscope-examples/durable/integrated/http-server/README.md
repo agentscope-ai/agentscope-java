@@ -1,24 +1,21 @@
-# HTTP Server Spring Boot Web 示例
+# HTTP Server Spring WebFlux 示例
 
 [English](README.en.md) · [返回总览](../../README.md)
 
-该模块是一个独立、标准的 Spring Boot Web 应用。`HttpServerApplication` 直接启动一个
-Servlet 应用上下文；`HttpServerConfiguration` 通过普通 `@Bean` 创建 `SessionBackend` 和
-`DurableRuntime`，Controller 使用构造器注入。应用中没有 `SpringApplicationBuilder`、子上下文、
-动态 Bean 注册或场景 Runner。
-
-Controller 只负责参数、授权和 Spring `SseEmitter` 生命周期。事件分页、wakeup、cursor 推进和
-过期重同步由 Durable Core 的 `SessionEventStream` 统一处理，应用通过
-`session.streamEvents(...)` 打开事件流，无需直接操作 `SessionEventClient`。
+该模块是一个运行在 Reactor Netty 上的 Spring Boot WebFlux 应用。`HttpServerConfiguration`
+创建 `SessionBackend`、`DurableRuntime`，并用 `agentscope-durable-runtime` 提供的
+`DurableWebFlux.publicApi(...)` 注册路由和授权。
+WebFlux 按需写出 SSE，空闲时等待事件通知或定时器。事件分页、cursor 推进和过期重同步由
+`SessionEventStream` 处理。SQLite 等阻塞式后端操作在有界 I/O 调度器上执行。
 
 ```mermaid
 flowchart LR
     B[Spring Boot] --> C[HttpServerConfiguration]
     C --> DB[SessionBackend Bean]
     DB --> R[DurableRuntime Bean]
-    R --> MVC[HttpServerController]
-    MVC --> API[POST /api]
-    MVC --> SSE[GET /events]
+    R --> W[DurableWebFlux]
+    W --> API[POST /api]
+    W --> SSE[GET /events]
 ```
 
 该宿主刻意不启动 Brain：它负责持久化 Session、Thread、Turn 和公共事件，执行宿主可在其他
@@ -41,7 +38,7 @@ bash agentscope-examples/durable/integrated/http-server/run.sh
 也可以直接构建并启动：
 
 ```sh
-mvn -B -ntp -T1 -f agentscope-durable/pom.xml -Pdurable-standalone \
+mvn -B -ntp -T1C \
   -pl :agentscope-durable-example-http-server -am package
 
 java -jar agentscope-examples/durable/integrated/http-server/target/agentscope-durable-example-http-server.jar
@@ -67,13 +64,13 @@ java -jar agentscope-examples/durable/integrated/http-server/target/agentscope-d
 ## 验证场景
 
 ```sh
-mvn -T1 -f agentscope-durable/pom.xml -Pdurable-standalone \
+mvn -T1C \
   -pl :agentscope-durable-example-http-server -am \
   -Dtest=HttpServerApplicationTest -Dsurefire.failIfNoSpecifiedTests=false \
   -Djacoco.skip=true test
 ```
 
-集成测试在随机端口启动真实 Tomcat。客户端 A 创建 Session 并提交；客户端 B 使用同一个
+集成测试在随机端口启动真实 Reactor Netty。客户端 A 创建 Session 并提交；客户端 B 使用同一个
 `SessionKey` 重新获取 `QUEUED` Turn、读取历史并取消；独立 HTTP 客户端订阅 `/events`，
 确认 SSE 包含可重放 cursor，并验证错误 namespace 返回 403。
 

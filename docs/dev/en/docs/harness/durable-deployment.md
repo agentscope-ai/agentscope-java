@@ -42,7 +42,11 @@ The script starts Spring Boot twice with the same directory and request ID. Both
 
 **Turn scheduling.** Agent API commits the request and Turn to PostgreSQL. Brain replicas share a SessionBackend, discover due work in its ready index, and compete for leases. If a Brain fails, another replica can resume from durable state.
 
-**Tool execution.** Register `SseHandsExecutor` on Brain. Mount the private Hands handler on Brain or on a host that shares its SessionBackend. Give the worker pool a stable address for that endpoint. Each `SseHandsWorker` opens one outbound command stream and can serve several Sessions concurrently. The following paths are relative to the private endpoint.
+**Tool execution.** Register `SseHandsExecutor` from `agentscope-durable-runtime` and mount
+`DurableWebFlux.hands(...)` on Brain or on a private host that shares its SessionBackend.
+Give the worker pool a stable address for that endpoint. Each `SseHandsWorker` from
+`agentscope-durable-worker` opens one outbound command stream and can serve several Sessions
+concurrently. The following paths are relative to the private endpoint.
 
 | Request | Direction | Purpose |
 | --- | --- | --- |
@@ -63,4 +67,4 @@ Users connect to Agent API. For example, API A may hold a user's connection whil
 
 Give each API instance a dedicated PostgreSQL listener connection, either direct or through a session-mode pool. Configure every reader and writer with `sessionEventPush` and the same deployment-specific 32-byte key. Healthy connections consume notifications in memory. Initial cursor setup, reconnections, sequence gaps, and oversized notification payloads trigger reads from storage. Sessions created before push was enabled continue to use polling. In both diagrams, Redis carries live previews across processes. [Preview transport configuration](/dev/en/docs/harness/durable#preview-transport-for-separate-hosts) · [PostgreSQL event push](/dev/en/docs/harness/durable#push-committed-events-over-postgresql)
 
-**Inference, sandboxes, and storage.** Brain calls a model gateway or inference provider. Hands resolves the sandbox binding for each Session and runs tools in its workspace, so a worker can serve multiple isolated sandboxes. The sandbox provider supplies the execution environment and workspace storage. To prewarm a sandbox when a Session is created, connect Session admission to the preparation task. The host can run the dispatcher in-process or separately. Workspace volume or snapshot recovery and idle reclamation depend on the platform and provider. External object storage is optional for large checkpoints and artifacts. The Hands SSE transport uses bounded inline payloads. [Persistent sandbox bindings](/dev/en/docs/harness/durable#persistent-sandbox-bindings)
+**Inference, sandboxes, and storage.** Brain calls a model gateway or inference provider. Hands resolves a Session workspace for sandbox operations. MCP tools use the configured server connection. Custom Java tools use an implementation deployed in the worker. Brain registers the matching contracts for its Agent. The sandbox provider supplies the execution environment and workspace storage. To prewarm a sandbox when a Session is created, connect Session admission to the preparation task. The host can run the dispatcher in-process or separately. Workspace volume or snapshot recovery and idle reclamation depend on the platform and provider. External object storage is optional for large checkpoints and artifacts. The Hands SSE transport uses bounded inline payloads. [Persistent sandbox bindings](/dev/en/docs/harness/durable#persistent-sandbox-bindings)
