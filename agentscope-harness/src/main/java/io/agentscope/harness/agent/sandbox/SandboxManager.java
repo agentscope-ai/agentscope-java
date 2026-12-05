@@ -293,18 +293,18 @@ public class SandboxManager {
     }
 
     /**
-     * Cleans up allocations from a failed start without overwriting the previous snapshot.
-     * The backend distinguishes new allocations from pre-existing retained resources.
+     * Cleans up the allocations a failed start made, without overwriting the previous snapshot.
+     * Called for every {@link SandboxReleasePolicy} before the policy is applied: the backend
+     * distinguishes new allocations from pre-existing retained resources, so an instance that
+     * existed before the failed start is never destroyed.
+     *
+     * @throws Exception propagated from {@link Sandbox#cleanupAfterStartFailure()}
      */
-    public void discard(SandboxAcquireResult result) {
+    public void discard(SandboxAcquireResult result) throws Exception {
         if (result == null || !result.isSelfManaged() || result.getSandbox() == null) {
             return;
         }
-        try {
-            result.getSandbox().cleanupAfterStartFailure();
-        } catch (Exception e) {
-            log.warn("[sandbox] Failed to discard sandbox: {}", e.getMessage(), e);
-        }
+        result.getSandbox().cleanupAfterStartFailure();
     }
 
     public void persistState(

@@ -15,6 +15,7 @@
  */
 package io.agentscope.harness.agent.sandbox;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -28,6 +29,7 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -217,14 +219,20 @@ class SandboxRetentionTest {
         SandboxState state = mock(SandboxState.class);
         when(sandbox.getState()).thenReturn(state);
         when(client.serializeState(state)).thenReturn("saved");
-        doThrow(new IOException("start failed")).when(sandbox).start();
+        IOException startFailure = new IOException("start failed");
+        doThrow(startFailure).when(sandbox).start();
         SandboxLease lease = mock(SandboxLease.class);
         SandboxManager guarded = new SandboxManager(client, store, "agent", key -> lease);
         RuntimeContext ctx = runtime();
         ctx.put(SandboxContext.class, context(SandboxReleasePolicy.RETAIN));
         SandboxLifecycleMiddleware middleware =
                 new SandboxLifecycleMiddleware(guarded, new SandboxBackedFilesystem());
-        assertThrows(RuntimeException.class, () -> middleware.acquireForCall(ctx));
+        RuntimeException thrown =
+                assertThrows(RuntimeException.class, () -> middleware.acquireForCall(ctx));
+        assertSame(
+                startFailure,
+                thrown.getCause(),
+                "the start failure must remain the exception the caller sees");
         verify(sandbox).cleanupAfterStartFailure();
         verify(sandbox, never()).shutdown();
         verify(sandbox, never()).stop();
@@ -302,7 +310,7 @@ class SandboxRetentionTest {
     }
 
     @Test
-    void defaultMaintenancePreservesResourcesAndDefaultFailedStartCleanupDestroysThem()
+    void defaultMaintenancePreservesResourcesAndDefaultFailedStartCleanupLeavesThemIntact()
             throws Exception {
         doCallRealMethod().when(sandbox).onRetained();
         doCallRealMethod().when(sandbox).cleanupAfterStartFailure();
@@ -311,9 +319,10 @@ class SandboxRetentionTest {
         verify(sandbox).stop();
         verify(sandbox, never()).shutdown();
         manager.discard(SandboxAcquireResult.selfManaged(sandbox));
-        verify(sandbox).shutdown();
-        // Failed-start cleanup must not persist the partially initialized workspace again.
-        verify(sandbox).stop();
+        // The default hook cannot tell which resource this start allocated, so it must neither
+        // destroy the instance nor persist the partially initialized workspace again.
+        verify(sandbox, never()).shutdown();
+        verify(sandbox, times(1)).stop();
     }
 
     @Test
@@ -341,12 +350,45 @@ class SandboxRetentionTest {
                 assertThrows(RuntimeException.class, () -> middleware.acquireForCall(ctx));
         assertSame(failure, thrown.getCause());
         InOrder order = inOrder(sandbox, lease);
+        order.verify(sandbox).cleanupAfterStartFailure();
         order.verify(sandbox).stop();
         order.verify(sandbox).shutdown();
         order.verify(lease).close();
-        verify(sandbox, never()).cleanupAfterStartFailure();
         verify(store, never()).save(any(), any());
         assertNull(ctx.get(SandboxAcquireResult.class));
+    }
+
+    @Test
+    void failedStartCleanupFailureDoesNotReplaceTheStartFailure() throws Exception {
+        IOException startFailure = new IOException("start failed");
+        IOException cleanupFailure = new IOException("cleanup failed");
+        when(store.load(any())).thenReturn(Optional.empty());
+        when(client.create(any(), any(), any())).thenReturn(sandbox);
+        doThrow(startFailure).when(sandbox).start();
+        doThrow(cleanupFailure).when(sandbox).cleanupAfterStartFailure();
+        SandboxLease lease = mock(SandboxLease.class);
+        SandboxManager guarded = new SandboxManager(client, store, "agent", key -> lease);
+        RuntimeContext ctx = runtime();
+        ctx.put(SandboxContext.class, context(SandboxReleasePolicy.DELETE));
+        SandboxLifecycleMiddleware middleware =
+                new SandboxLifecycleMiddleware(guarded, new SandboxBackedFilesystem());
+
+        RuntimeException thrown =
+                assertThrows(RuntimeException.class, () -> middleware.acquireForCall(ctx));
+
+        assertSame(
+                startFailure,
+                thrown.getCause(),
+                "a failed cleanup is reported, but the caller must still see the start failure");
+        assertArrayEquals(
+                new Throwable[] {cleanupFailure},
+                thrown.getCause().getSuppressed(),
+                "the cleanup failure must reach the caller instead of only the server log");
+        InOrder order = inOrder(sandbox, lease);
+        order.verify(sandbox).cleanupAfterStartFailure();
+        order.verify(sandbox).stop();
+        order.verify(sandbox).shutdown();
+        order.verify(lease).close();
     }
 
     @Test
