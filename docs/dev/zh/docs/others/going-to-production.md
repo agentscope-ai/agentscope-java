@@ -164,7 +164,7 @@ HarnessAgent agent = HarnessAgent.builder()
         .distributedStore(store)           // 自动注入 stateStore + baseStore
         .filesystem(new RemoteFilesystemSpec() // baseStore 由 store 自动注入
                 .isolationScope(IsolationScope.USER)
-                .workspaceIndex(WorkspaceIndex.open(workspace)))  // 加速 ls/glob
+                .workspaceIndex(WorkspaceIndex.open(workspace)))  // 短路 exists
         .build();
 
 // 或者用 JDBC store：
@@ -210,7 +210,7 @@ DistributedStore jdbcStore = JdbcDistributedStore.create(dataSource);
 .filesystem(new RemoteFilesystemSpec(store).workspaceIndex(WorkspaceIndex.open(workspace)))
 ```
 
-加速 Remote 模式下的 `ls` / `glob` / `exists` / `grep`——不开的话每次都全表扫 KV。WorkspaceIndex 是 best-effort 的 SQLite 文件（落在 `<workspace>/.index/`），失败会自动降级，不影响功能。
+短路 Remote 模式下的 `exists` 检查；枚举操作（`ls` / `glob` / `grep`）始终读取权威存储。WorkspaceIndex 是 best-effort 的 SQLite 文件（落在 `<workspace>/.index/`），失败会自动降级，不影响功能。
 
 ## 4. Skill 集中管理：选哪种 SkillRepository
 
