@@ -508,6 +508,16 @@
             <!-- AgentScope AGUI Spring Boot Starter -->
             <dependency>
                 <groupId>io.agentscope</groupId>
+                <artifactId>agentscope-durable-webflux-spring-boot-starter</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.agentscope</groupId>
+                <artifactId>agentscope-durable-webmvc-spring-boot-starter</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.agentscope</groupId>
                 <artifactId>agentscope-agui-spring-boot-starter</artifactId>
                 <version>${project.version}</version>
             </dependency>

@@ -43,7 +43,7 @@ bash agentscope-examples/durable/integrated/quickstart/run.sh
 **Turn 调度。** API 将请求和 Turn 提交到 PostgreSQL。Brain 通过数据库就绪索引发现任务并竞争租约。Brain 副本共享同一 SessionBackend，实例故障后由其他副本从持久状态继续执行。
 
 **工具执行。** 用 `agentscope-durable-runtime` 的 `SseHandsExecutor` 注册工具执行器，在 Brain 或共享其
-SessionBackend 的内部服务上挂载 `DurableWebFlux.hands(...)`，并向 Worker 池提供稳定地址。
+SessionBackend 的内部服务上挂载 Durable WebFlux 或 Web MVC starter 提供的 `hands(...)`，并向 Worker 池提供稳定地址。
 `agentscope-durable-worker` 提供的 `SseHandsWorker` 主动建立一条出站长连接，可以并发服务多个
 Session。以下路径均相对于该私有入口。
 

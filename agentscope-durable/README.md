@@ -368,7 +368,8 @@ recovery procedures aligned with the guarantees your application needs.
 
 | Directory | Responsibility |
 | --- | --- |
-| `durable-runtime` | Durable APIs, scheduling and recovery, caller-side command delivery, HTTP clients and WebFlux routes |
+| `durable-runtime` | Durable APIs, scheduling and recovery, caller-side command delivery, HTTP clients and framework-independent HTTP/SSE protocols |
+| `agentscope-durable-webmvc-spring-boot-starter` / `agentscope-durable-webflux-spring-boot-starter` | Mount selected Durable endpoints in Servlet or reactive Spring Boot hosts |
 | `durable-worker` | Hands execution ledger, recovery and batching, and the outbound SSE client |
 | `durable-adapters/durable-adapter-harness-agentscope` | Native ReActAgent/HarnessAgent adapter and checkpoint codec |
 | `agentscope-examples/durable` | Separate integrated/brain-hands host examples, not library runtime dependencies |

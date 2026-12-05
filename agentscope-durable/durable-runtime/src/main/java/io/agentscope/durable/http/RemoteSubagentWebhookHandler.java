@@ -31,13 +31,10 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import javax.crypto.spec.SecretKeySpec;
-import org.springframework.web.reactive.function.server.ServerRequest;
-import org.springframework.web.reactive.function.server.ServerResponse;
-import reactor.core.publisher.Mono;
 
 /** Receives signed reconciliation hints for one configured remote deployment. */
 public final class RemoteSubagentWebhookHandler {
-    private static final int MAX_BODY = 16 * 1024;
+    public static final int MAX_BODY = 16 * 1024;
     private static final long TIMESTAMP_WINDOW = Duration.ofMinutes(5).toSeconds();
     private static final Set<String> RECONCILE_EVENTS =
             Set.of(
@@ -99,20 +96,9 @@ public final class RemoteSubagentWebhookHandler {
         return "remote-job-webhook:" + DurableJson.hash(List.of(endpointId, remote, turnId));
     }
 
-    Mono<ServerResponse> receive(ServerRequest request, DurableWebFlux web) {
-        return web.readBody(request, MAX_BODY, "Webhook body too large")
-                .flatMap(
-                        bytes -> {
-                            handleNotification(request, new String(bytes, StandardCharsets.UTF_8));
-                            return ServerResponse.noContent().build();
-                        })
-                .onErrorResume(DurableWebFlux::error);
-    }
-
-    private void handleNotification(ServerRequest request, String body) {
-        String id = request.headers().firstHeader("webhook-id");
-        String time = request.headers().firstHeader("webhook-timestamp");
-        String signatures = request.headers().firstHeader("webhook-signature");
+    public void receive(String id, String time, String signatures, byte[] bytes) {
+        if (bytes.length > MAX_BODY) throw new IllegalArgumentException("Webhook body too large");
+        String body = new String(bytes, StandardCharsets.UTF_8);
         if (id == null || time == null || signatures == null || !valid(id, time, body, signatures))
             throw new SecurityException("Invalid webhook signature or timestamp");
         var event = DurableJson.parse(body);

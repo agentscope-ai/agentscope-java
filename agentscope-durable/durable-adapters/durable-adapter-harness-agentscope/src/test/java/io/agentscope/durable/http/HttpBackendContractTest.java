@@ -18,6 +18,7 @@ package io.agentscope.durable.http;
 
 import io.agentscope.durable.SessionBackend;
 import io.agentscope.extensions.durable.jdbc.DurableBackendTest;
+import io.agentscope.extensions.durable.webflux.DurableWebFlux;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.AfterEach;

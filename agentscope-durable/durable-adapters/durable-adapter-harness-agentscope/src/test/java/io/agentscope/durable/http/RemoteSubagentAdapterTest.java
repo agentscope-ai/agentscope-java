@@ -67,6 +67,7 @@ import io.agentscope.durable.agentscope.AgentScopeAdapter;
 import io.agentscope.durable.agentscope.DurableSubagentTools;
 import io.agentscope.durable.store.RecordStore;
 import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
+import io.agentscope.extensions.durable.webflux.DurableWebFlux;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.subagent.SubagentDeclaration;
 import java.net.URI;
@@ -91,6 +92,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.web.reactive.function.server.ServerRequest;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
@@ -146,7 +148,7 @@ class RemoteSubagentAdapterTest {
                         .build();
         server = new WebFluxTestServer();
         var authorize =
-                (DurableWebFlux.Authorizer)
+                (DurableHttpApi.Authorizer<ServerRequest>)
                         (exchange, operation, namespace, session) -> {
                             if (!"allowed".equals(exchange.headers().firstHeader("Authorization"))
                                     || (namespace != null && !REMOTE_NAMESPACE.equals(namespace)))

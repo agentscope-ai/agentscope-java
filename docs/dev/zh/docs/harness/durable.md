@@ -37,8 +37,7 @@ AgentScope Harness adapter、Claude Managed Agents 事件 adapter 与 AG-UI 事�
 AgentScope adapter 依赖 runtime、Core 和 Harness；
 worker 仅依赖 runtime（以上不含测试依赖）。不再有独立的 codec 制品。
 
-- `agentscope-durable-runtime` 自带公共 Agent API 和 Hands 私有通道的 WebFlux 路由与 Reactor
-  Netty 服务。Brain 使用 `AgentScopeAdapter` 驱动原生 Agent，`DurableRuntime` 管理 Turn 调度与恢复。
+- `agentscope-durable-runtime` 独立于 Spring 实现 Durable 协议。提供 HTTP 服务的 Spring Boot 宿主可选用 MVC 或 WebFlux starter，挂载公共 Agent API 或 Hands 私有通道。Brain 使用 `AgentScopeAdapter` 驱动原生 Agent，`DurableRuntime` 管理 Turn 调度与恢复。
 - 只处理 checkpoint 的后端使用 `agentscope-durable-adapter-harness-agentscope` 中的
   `io.agentscope.durable.codec.agentscope.AgentScopeCheckpoints` 和
   `AgentScopeCheckpointCodec.STATE_VERSION`。这些 codec 操作不构造或启动 Agent，
@@ -352,27 +351,31 @@ checkpoint 恢复使用 `agentscope-durable-adapter-harness-agentscope` 内的 c
 fork 指向同 namespace 下的其他 Thread，并继承源定义版本；目标 Session 必须已存在。
 目标 Thread 的恢复事件进入目标 Session 的时间线；继承的原生对话历史属于私有恢复状态，不伪造历史公开事件。
 
-使用 `io.agentscope:agentscope-durable-runtime` 提供公共 Runtime 路由，Spring Boot 宿主引入
-`spring-boot-starter-webflux`。宿主通过
+在提供 HTTP 服务的 Spring Boot 应用中选择一个 Durable starter。Servlet 应用引入
+`io.agentscope:agentscope-durable-webmvc-spring-boot-starter`，响应式应用引入
+`io.agentscope:agentscope-durable-webflux-spring-boot-starter`。两者分别提供 `DurableWebMvc` 和
+`DurableWebFlux` Bean，由应用按需注册路由。嵌入式 Runtime、纯 MQ Brain 和主动连接 Brain 的 Hands 都无需引入这两个 starter。宿主通过
 authorizer 校验可信身份、namespace 和 Session，fork 分别授权源与目标。公开路由只接受
 用户操作，拒绝 claim、commit 和原生状态访问等内部操作。
 
 ```java
 import io.agentscope.durable.DurableRuntime;
-import io.agentscope.durable.http.DurableWebFlux;
+import io.agentscope.durable.http.DurableHttpApi.Authorizer;
+import io.agentscope.extensions.durable.webflux.DurableWebFlux;
+import org.springframework.web.reactive.function.server.ServerRequest;
 import org.springframework.context.annotation.Bean;
 import org.springframework.web.reactive.function.server.RouterFunction;
 import org.springframework.web.reactive.function.server.ServerResponse;
 
 @Bean
 RouterFunction<ServerResponse> durableRoutes(
-        DurableRuntime api, DurableWebFlux.Authorizer authorizer) {
-    return new DurableWebFlux().publicApi("/api", "/events", api, authorizer);
+        DurableWebFlux web, DurableRuntime api, Authorizer<ServerRequest> authorizer) {
+    return web.publicApi("/api", "/events", api, authorizer);
 }
 ```
 
 监听地址、端口和 HTTP 服务的生命周期由 Spring Boot 管理。
-SSE 等待事件时不占用线程，阻塞式 Backend 调用交给有界 I/O 调度器。嵌入式 Java 应用可直接调用 Runtime。
+WebFlux 异步等待 SSE 事件，阻塞式 Backend 调用交给有界 I/O 调度器。MVC 在 Servlet 异步任务上写出 SSE。两者共用 Durable 事件帧和断线重连游标。MVC starter 默认用独立线程池处理最多 64 条并发流，宿主可提供名为 `durableMvcStreamExecutor` 的 `AsyncTaskExecutor` 调整上限。嵌入式 Java 应用可直接调用 Runtime。
 
 ```java
 import io.agentscope.durable.http.DurableHttp;
@@ -585,11 +588,11 @@ Worker 建立一条出站命令流，
 
 将 `new SseHandsExecutor()` 注册为 Brain 的 `hands` Executor。在 Brain 或共享其
 SessionBackend 的内部服务上挂载
-`new DurableWebFlux().hands("/internal/hands/", remote, authorizer)`。启动 Brain Runtime 后，
+`web.hands("/internal/hands/", remote, authorizer)`。启动 Brain Runtime 后，
 它会派发已持久化的工作。配置 TLS，关闭代理响应缓冲，并给每个请求校验 Worker 池身份。
 授权回调收到空 Session 时先检查池身份。受理回执和结果还会带目标 Session 调用该回调。
 
-Reactor Netty 异步写出命令流，邮箱读取及回执、结果事务交给有界 I/O 调度器。公共 API 路由
+WebFlux 宿主通过 Reactor Netty 异步写出命令流，邮箱读取及回执、结果事务交给有界 I/O 调度器。公共 API 路由
 与 Hands 私有路由可独立注册。Hands 进程直接使用 Worker 模块的出站客户端。
 
 在 Hands 侧用 `SseHandsWorker.builder(baseUri, "hands", handsRecords, resolver)` 构建并
@@ -1025,9 +1028,7 @@ Run 快照仍带所属 Turn 的逻辑状态，投影只保留当前关联该 Run
 `mainThread().getTurn(turnId)` 获取主 Thread 的任务；查询、历史和事件均不认领或执行任务。
 快照包含 Turn 视图和公共投影，私有原生恢复点保留在后端内部。
 
-Runtime 模块提供 Backend 和 Executor HTTP 客户端，并用 `DurableWebFlux.backend(...)`
-和 `DurableWebFlux.executor(...)` 挂载对应的内部服务。
-WebFlux Session 事件流复用 Durable 的重放与游标逻辑。
+Runtime 模块提供 Backend 和 Executor HTTP 客户端。宿主用所选 starter 的 `backend(...)` 和 `executor(...)` 挂载内部服务。两种 starter 共用 Durable 的重放与游标逻辑。
 `SseEventWriter(OutputStream)` 可用于其他 Java HTTP 服务器。
 写入/flush 失败不确认该事件。初始游标过期返回 HTTP 410，
 流中途过期发送 `resync`，客户端重新获取同一过滤范围的快照后连接。

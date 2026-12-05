@@ -30,7 +30,7 @@ import java.util.concurrent.Semaphore;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
-final class SseHandsEndpoint {
+public final class SseHandsEndpoint {
     static final Duration HEARTBEAT = Duration.ofSeconds(5);
     static final Duration CONNECTION_AGE = Duration.ofMinutes(2);
 
@@ -55,13 +55,13 @@ final class SseHandsEndpoint {
         return pollInterval;
     }
 
-    boolean acknowledge(JsonNode payload, Consumer<SessionKey> authorize) {
+    public boolean acknowledge(JsonNode payload, Consumer<SessionKey> authorize) {
         var receipt = DurableJson.convert(payload, Receipt.class);
         authorize.accept(receipt.session());
         return mailbox.acknowledge(receipt);
     }
 
-    boolean receive(JsonNode payload, Consumer<SessionKey> authorize) {
+    public boolean receive(JsonNode payload, Consumer<SessionKey> authorize) {
         DurableProtocol.validate("executionEvent", payload);
         var event = DurableJson.convert(payload, Event.class);
         authorize.accept(event.request().session());

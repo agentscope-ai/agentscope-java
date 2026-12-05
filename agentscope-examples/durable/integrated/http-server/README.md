@@ -1,19 +1,18 @@
-# HTTP Server Spring WebFlux 示例
+# HTTP Server Spring Web MVC 示例
 
 [English](README.en.md) · [返回总览](../../README.md)
 
-该模块是一个运行在 Reactor Netty 上的 Spring Boot WebFlux 应用。`HttpServerConfiguration`
-创建 `SessionBackend`、`DurableRuntime`，并用 `agentscope-durable-runtime` 提供的
-`DurableWebFlux.publicApi(...)` 注册路由和授权。
-WebFlux 按需写出 SSE，空闲时等待事件通知或定时器。事件分页、cursor 推进和过期重同步由
-`SessionEventStream` 处理。SQLite 等阻塞式后端操作在有界 I/O 调度器上执行。
+该示例是运行在 Tomcat 上的 Spring Boot MVC 应用。`HttpServerConfiguration` 创建
+`SessionBackend` 和 `DurableRuntime`，并通过 `agentscope-durable-webmvc-spring-boot-starter`
+提供的 `DurableWebMvc` Bean 挂载公共 API 和授权策略。MVC 在 Servlet 异步任务中写出 SSE，
+Durable 负责分页、推进游标和重放事件。
 
 ```mermaid
 flowchart LR
     B[Spring Boot] --> C[HttpServerConfiguration]
     C --> DB[SessionBackend Bean]
     DB --> R[DurableRuntime Bean]
-    R --> W[DurableWebFlux]
+    R --> W[DurableWebMvc]
     W --> API[POST /api]
     W --> SSE[GET /events]
 ```
@@ -70,7 +69,7 @@ mvn -T1C \
   -Djacoco.skip=true test
 ```
 
-集成测试在随机端口启动真实 Reactor Netty。客户端 A 创建 Session 并提交；客户端 B 使用同一个
+集成测试在随机端口启动真实 Tomcat。客户端 A 创建 Session 并提交；客户端 B 使用同一个
 `SessionKey` 重新获取 `QUEUED` Turn、读取历史并取消；独立 HTTP 客户端订阅 `/events`，
 确认 SSE 包含可重放 cursor，并验证错误 namespace 返回 403。
 

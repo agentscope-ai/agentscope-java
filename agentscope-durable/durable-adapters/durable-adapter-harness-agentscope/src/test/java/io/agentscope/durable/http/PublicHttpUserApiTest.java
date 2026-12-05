@@ -18,6 +18,7 @@ package io.agentscope.durable.http;
 import io.agentscope.durable.DurableRuntime;
 import io.agentscope.durable.SessionBackend;
 import io.agentscope.extensions.durable.jdbc.DurableUserApiTest;
+import io.agentscope.extensions.durable.webflux.DurableWebFlux;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;

@@ -98,7 +98,7 @@ public final class SseHandsExecutor implements ManagedExecutor, BatchDispatchExe
                         responseTimeout);
     }
 
-    SseHandsEndpoint endpoint() {
+    public SseHandsEndpoint endpoint() {
         return new SseHandsEndpoint(mailbox, bound(), pollInterval, dispatch::isShutdown);
     }
 

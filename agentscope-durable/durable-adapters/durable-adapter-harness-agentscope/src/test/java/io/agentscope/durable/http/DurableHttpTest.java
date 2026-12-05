@@ -55,6 +55,7 @@ import io.agentscope.durable.SessionStreamEvent.Committed;
 import io.agentscope.durable.TransactionalSessionBackend;
 import io.agentscope.durable.Wakeups;
 import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
+import io.agentscope.extensions.durable.webflux.DurableWebFlux;
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -90,6 +91,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.web.reactive.function.server.RouterFunctions;
+import org.springframework.web.reactive.function.server.ServerRequest;
 import org.springframework.web.reactive.function.server.ServerResponse;
 import reactor.core.scheduler.Schedulers;
 
@@ -215,7 +217,7 @@ class DurableHttpTest {
         apiRuntime = DurableRuntime.builder().backend(backend).build();
         server = new WebFluxTestServer();
         threads = Executors.newCachedThreadPool();
-        DurableWebFlux.InternalAuthorizer authorize =
+        DurableHttpApi.InternalAuthorizer<ServerRequest> authorize =
                 (request, op, session) -> {
                     if (session != null && !"tenant".equals(session.namespace()))
                         throw new SecurityException();
@@ -817,7 +819,7 @@ class DurableHttpTest {
             assertEquals(backend.snapshot(key).cursor(), reader.cursor());
             assertEquals(
                     2,
-                    output.toString(StandardCharsets.UTF_8).split("event: durable", -1).length - 1);
+                    output.toString(StandardCharsets.UTF_8).split("event:durable", -1).length - 1);
         }
     }
 
@@ -839,9 +841,9 @@ class DurableHttpTest {
                         DurableJson.value(Map.of("messageId", "message", "text", "hello"))));
 
         String frame = output.toString(StandardCharsets.UTF_8);
-        assertTrue(frame.contains("event: live"));
+        assertTrue(frame.contains("event:live"));
         assertTrue(frame.contains("message.delta"));
-        assertFalse(frame.contains("id: "));
+        assertFalse(frame.contains("id:"));
     }
 
     @Test

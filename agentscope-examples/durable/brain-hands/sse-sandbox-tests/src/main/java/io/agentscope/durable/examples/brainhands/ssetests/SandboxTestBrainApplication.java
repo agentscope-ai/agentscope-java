@@ -19,9 +19,9 @@ import io.agentscope.durable.DurableRuntime;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.TurnStatus;
 import io.agentscope.durable.SessionBackend;
-import io.agentscope.durable.http.DurableWebFlux;
 import io.agentscope.durable.http.SseHandsExecutor;
 import io.agentscope.extensions.durable.jdbc.LocalBackend;
+import io.agentscope.extensions.durable.webflux.DurableWebFlux;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
@@ -94,21 +94,20 @@ public class SandboxTestBrainApplication {
 
     @Bean
     RouterFunction<ServerResponse> handsRoutes(
-            SandboxTestProperties config, SseHandsExecutor remote) {
-        return new DurableWebFlux()
-                .hands(
-                        config.endpoint().getPath(),
-                        remote,
-                        (request, operation, session) -> {
-                            var address =
-                                    request.remoteAddress()
-                                            .orElseThrow(SecurityException::new)
-                                            .getAddress();
-                            if (address == null
-                                    || !address.isLoopbackAddress()
-                                    || session != null && !"demo".equals(session.namespace()))
-                                throw new SecurityException("Local demo Sessions only");
-                        });
+            DurableWebFlux web, SandboxTestProperties config, SseHandsExecutor remote) {
+        return web.hands(
+                config.endpoint().getPath(),
+                remote,
+                (request, operation, session) -> {
+                    var address =
+                            request.remoteAddress()
+                                    .orElseThrow(SecurityException::new)
+                                    .getAddress();
+                    if (address == null
+                            || !address.isLoopbackAddress()
+                            || session != null && !"demo".equals(session.namespace()))
+                        throw new SecurityException("Local demo Sessions only");
+                });
     }
 
     static String runTurn(DurableRuntime runtime, SandboxTestProperties config) throws Exception {

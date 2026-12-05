@@ -42,33 +42,19 @@ import io.agentscope.durable.Executor;
 import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.SessionBackend.ThreadResultDelivery;
 import io.agentscope.durable.SessionResources;
-import io.agentscope.durable.http.DurableWebFlux.InternalAuthorizer;
-import io.agentscope.durable.store.ObjectStore;
 import io.agentscope.durable.store.ObjectStore.Reference;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Base64;
 import java.util.List;
 import java.util.Objects;
-import org.springframework.http.CacheControl;
-import org.springframework.http.MediaType;
-import org.springframework.web.reactive.function.server.RouterFunction;
-import org.springframework.web.reactive.function.server.RouterFunctions;
-import org.springframework.web.reactive.function.server.ServerRequest;
-import org.springframework.web.reactive.function.server.ServerResponse;
-import reactor.core.publisher.Mono;
 
-/** Host wires its authentication/authorization and a blocking-I/O executor explicitly. */
-final class SessionBackendHandler {
+/** SessionBackend protocol dispatch and object transfer metadata. */
+public final class SessionBackendHandler {
     private final SessionBackend backend;
-    private final InternalAuthorizer authorizer;
-    private final DurableWebFlux web;
 
-    SessionBackendHandler(
-            SessionBackend backend, InternalAuthorizer authorizer, DurableWebFlux web) {
+    public SessionBackendHandler(SessionBackend backend) {
         this.backend = Objects.requireNonNull(backend);
-        this.authorizer = Objects.requireNonNull(authorizer);
-        this.web = web;
     }
 
     private static <T> T get(JsonNode payload, String field, Class<T> type) {
@@ -80,21 +66,9 @@ final class SessionBackendHandler {
         return value == null || value.isNull() ? null : value.asText();
     }
 
-    RouterFunction<ServerResponse> routes(String path) {
-        return RouterFunctions.route()
-                .POST(
-                        path,
-                        request ->
-                                web.handleJson(
-                                        request,
-                                        Endpoint.BACKEND,
-                                        payload -> invoke(request, payload)))
-                .PUT(path, this::upload)
-                .GET(path, this::download)
-                .build();
-    }
-
-    private Object invoke(ServerRequest http, JsonNode request) {
+    public <R> Object invoke(
+            R http, DurableHttpApi.InternalAuthorizer<R> authorizer, JsonNode request) {
+        DurableProtocol.validateRequest(Endpoint.BACKEND, request);
         if ("invokeObject".equals(request.path("operation").asText())) {
             var envelope = request.path("payload");
             var scope = get(envelope, "session", SessionKey.class);
@@ -383,47 +357,16 @@ final class SessionBackendHandler {
         return result;
     }
 
-    private Mono<ServerResponse> upload(ServerRequest request) {
-        return web.io(() -> objectMetadata(request, "putObject"))
-                .flatMap(
-                        metadata ->
-                                web.readBody(
-                                                request,
-                                                ObjectStore.MAX_BYTES,
-                                                "Object exceeds size limit")
-                                        .flatMap(
-                                                bytes ->
-                                                        DurableWebFlux.result(
-                                                                backend.putObject(
-                                                                        get(
-                                                                                metadata,
-                                                                                "session",
-                                                                                SessionKey.class),
-                                                                        bytes))))
-                .onErrorResume(DurableWebFlux::error);
-    }
+    public record ObjectRequest(SessionKey session, Reference reference) {}
 
-    private Mono<ServerResponse> download(ServerRequest request) {
-        return web.io(
-                        () -> {
-                            var metadata = objectMetadata(request, "readObject");
-                            return backend.readObject(
-                                    get(metadata, "session", SessionKey.class),
-                                    get(metadata, "reference", Reference.class));
-                        })
-                .flatMap(
-                        bytes ->
-                                ServerResponse.ok()
-                                        .contentType(MediaType.APPLICATION_OCTET_STREAM)
-                                        .cacheControl(CacheControl.noStore())
-                                        .bodyValue(bytes))
-                .onErrorResume(DurableWebFlux::error);
-    }
-
-    private JsonNode objectMetadata(ServerRequest request, String operation) {
-        if (!DurableProtocol.VERSION.equals(request.headers().firstHeader("X-Durable-Version")))
+    public static <R> ObjectRequest objectRequest(
+            R request,
+            DurableHttpApi.InternalAuthorizer<R> authorizer,
+            String operation,
+            String version,
+            String header) {
+        if (!DurableProtocol.VERSION.equals(version))
             throw new DurableException(DurableException.Code.INVALID, "Invalid object request");
-        String header = request.headers().firstHeader("X-Durable-Object");
         if (header == null || header.length() > 4096)
             throw new DurableException(DurableException.Code.INVALID, "Invalid object metadata");
         var metadata =
@@ -431,6 +374,6 @@ final class SessionBackendHandler {
                         new String(Base64.getUrlDecoder().decode(header), StandardCharsets.UTF_8));
         DurableProtocol.validate("objectRequest", metadata);
         authorizer.authorize(request, operation, get(metadata, "session", SessionKey.class));
-        return metadata;
+        return DurableJson.convert(metadata, ObjectRequest.class);
     }
 }

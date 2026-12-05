@@ -1,19 +1,18 @@
-# HTTP Server Spring WebFlux example
+# HTTP Server Spring Web MVC example
 
 [简体中文](README.md) · [Back to overview](../../README.en.md)
 
-This Spring Boot WebFlux application runs on Reactor Netty. `HttpServerConfiguration` creates
-the `SessionBackend` and `DurableRuntime` and registers the routes and authorization with
-`DurableWebFlux.publicApi(...)` from `agentscope-durable-runtime`. WebFlux writes SSE on demand and waits for an event notification
-or timer when idle. `SessionEventStream` handles paging, cursor advancement and expired cursors.
-Blocking backend operations such as SQLite access run on a bounded I/O scheduler.
+This Spring Boot MVC application runs on Tomcat. `HttpServerConfiguration` creates the
+`SessionBackend` and `DurableRuntime`, then mounts the public API and its authorization policy
+with the `DurableWebMvc` bean from `agentscope-durable-webmvc-spring-boot-starter`.
+MVC writes SSE on an asynchronous Servlet task. Durable handles paging, cursor advancement and replay.
 
 ```mermaid
 flowchart LR
     B[Spring Boot] --> C[HttpServerConfiguration]
     C --> DB[SessionBackend Bean]
     DB --> R[DurableRuntime Bean]
-    R --> W[DurableWebFlux]
+    R --> W[DurableWebMvc]
     W --> API[POST /api]
     W --> SSE[GET /events]
 ```
@@ -72,7 +71,7 @@ mvn -T1C \
   -Djacoco.skip=true test
 ```
 
-The integration test starts a real Reactor Netty server on a random port. Client A creates a Session and
+The integration test starts a real Tomcat server on a random port. Client A creates a Session and
 submits. Client B reacquires the same `SessionKey`, reads the `QUEUED` Turn and history, and cancels
 it. An independent HTTP client subscribes to `/events`, verifies a replayable SSE cursor, and checks
 that an unauthorized namespace returns 403.

@@ -19,40 +19,22 @@ package io.agentscope.durable.http;
 import com.fasterxml.jackson.databind.JsonNode;
 import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
+import io.agentscope.durable.DurableProtocol;
 import io.agentscope.durable.DurableProtocol.Endpoint;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.Executor;
-import io.agentscope.durable.http.DurableWebFlux.InternalAuthorizer;
 import java.util.Objects;
-import org.springframework.web.reactive.function.server.RouterFunction;
-import org.springframework.web.reactive.function.server.RouterFunctions;
-import org.springframework.web.reactive.function.server.ServerRequest;
-import org.springframework.web.reactive.function.server.ServerResponse;
 
-final class ExecutorHandler {
+public final class ExecutorHandler {
     private final Executor executor;
-    private final InternalAuthorizer authorizer;
-    private final DurableWebFlux web;
 
-    ExecutorHandler(Executor executor, InternalAuthorizer authorizer, DurableWebFlux web) {
+    public ExecutorHandler(Executor executor) {
         this.executor = Objects.requireNonNull(executor);
-        this.authorizer = Objects.requireNonNull(authorizer);
-        this.web = web;
     }
 
-    RouterFunction<ServerResponse> routes(String path) {
-        return RouterFunctions.route()
-                .POST(
-                        path,
-                        request ->
-                                web.handleJson(
-                                        request,
-                                        Endpoint.EXECUTOR,
-                                        envelope -> invoke(request, envelope)))
-                .build();
-    }
-
-    private Object invoke(ServerRequest http, JsonNode envelope) {
+    public <R> Object invoke(
+            R http, DurableHttpApi.InternalAuthorizer<R> authorizer, JsonNode envelope) {
+        DurableProtocol.validateRequest(Endpoint.EXECUTOR, envelope);
         String op = envelope.path("operation").asText();
         var payload = envelope.path("payload");
         var request =

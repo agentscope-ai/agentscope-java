@@ -42,8 +42,8 @@ the libraries; dependencies do not start services.
 The AgentScope adapter depends on runtime, Core and Harness; worker depends only on
 runtime (excluding test dependencies). There is no separate codec artifact.
 
-- The `agentscope-durable-runtime` JAR includes WebFlux routes and an embedded Reactor Netty
-  server for the public Agent API and the private Hands endpoint. Brain uses
+- The `agentscope-durable-runtime` JAR implements the Durable protocol independently of Spring.
+  A Spring Boot host selects a Web MVC or WebFlux starter to serve the public API or private Hands channel. Brain uses
   `AgentScopeAdapter` to invoke the native Agent and `DurableRuntime`
   to schedule and recover Turns.
 - Backend-only checkpoint operations use
@@ -409,28 +409,33 @@ namespace with the source's pinned definition; its target Session must already e
 Restoration appears in the target Session timeline. Inherited native conversation history
 is private recovery state, not fabricated past public events.
 
-Use `io.agentscope:agentscope-durable-runtime` for the public Runtime routes and
-`spring-boot-starter-webflux` for the Spring Boot host. The host checks
+Add one Durable starter to the Spring Boot application that serves HTTP. Use
+`io.agentscope:agentscope-durable-webmvc-spring-boot-starter` for a Servlet application or
+`io.agentscope:agentscope-durable-webflux-spring-boot-starter` for a reactive application.
+Each supplies a route builder (`DurableWebMvc` or `DurableWebFlux`). Register a route bean for each
+endpoint your application serves. An embedded runtime, an MQ-only Brain and an outbound Hands worker
+can run without either starter. The host checks
 trusted identity, namespace and Session in the authorizer, including both fork scopes.
 The public routes accept user operations and reject internal operations such as claim, commit
 and access to native state.
 
 ```java
 import io.agentscope.durable.DurableRuntime;
-import io.agentscope.durable.http.DurableWebFlux;
+import io.agentscope.durable.http.DurableHttpApi.Authorizer;
+import io.agentscope.extensions.durable.webflux.DurableWebFlux;
+import org.springframework.web.reactive.function.server.ServerRequest;
 import org.springframework.context.annotation.Bean;
 import org.springframework.web.reactive.function.server.RouterFunction;
 import org.springframework.web.reactive.function.server.ServerResponse;
 
 @Bean
 RouterFunction<ServerResponse> durableRoutes(
-        DurableRuntime api, DurableWebFlux.Authorizer authorizer) {
-    return new DurableWebFlux().publicApi("/api", "/events", api, authorizer);
+        DurableWebFlux web, DurableRuntime api, Authorizer<ServerRequest> authorizer) {
+    return web.publicApi("/api", "/events", api, authorizer);
 }
 ```
 
-Spring Boot manages the listening address, port and server lifecycle. Idle SSE streams wait
-without occupying a thread, and blocking Backend calls run on a bounded I/O scheduler.
+Spring Boot manages the listening address, port and server lifecycle. WebFlux waits asynchronously for SSE data and schedules blocking backend calls on a bounded I/O scheduler. MVC writes SSE on an asynchronous Servlet task. Both use the same Durable event frames and resume cursors. The MVC starter provides a separate pool for up to 64 concurrent streams. Supply an `AsyncTaskExecutor` bean named `durableMvcStreamExecutor` to set a different limit.
 Embedded Java applications can call the Runtime directly.
 
 ```java
@@ -670,13 +675,13 @@ side's PostgreSQL records. Start the Brain without `RocketMqTurnScheduler` to us
 Turn discovery.
 
 Register `new SseHandsExecutor()` as the Brain's `hands` Executor. Mount
-`new DurableWebFlux().hands("/internal/hands/", remote, authorizer)` on Brain or on a private
+`web.hands("/internal/hands/", remote, authorizer)` with the selected starter’s route builder on Brain or on a private
 host that shares its SessionBackend. Start the Brain Runtime to dispatch persisted work. Configure
 TLS, turn off proxy response buffering, and authorize the Worker pool on every request.
 The authorizer receives a null Session to check pool identity first. For receipts and results,
 the route also calls it with the target Session.
 
-Reactor Netty writes the command stream asynchronously. A bounded I/O scheduler runs mailbox
+In a WebFlux host, Reactor Netty writes the command stream asynchronously. A bounded I/O scheduler runs mailbox
 reads and receipt and result transactions. Register the public API and private Hands routes
 independently. The Hands process only needs the outbound client in the Worker module.
 
@@ -1202,8 +1207,8 @@ Rehydrate the Session with `runtime.getSession(session)`, then use
 work. Snapshots contain Turn views and public projections; native checkpoints remain private.
 
 The Runtime module includes the Backend and Executor HTTP clients. Mount their corresponding
-internal endpoints with `DurableWebFlux.backend(...)` and `DurableWebFlux.executor(...)`.
-The WebFlux Session stream uses the same Durable replay and cursor logic.
+internal endpoints using the selected starter’s `backend(...)` and `executor(...)` route builders.
+Both starters use the same Durable replay and cursor logic.
 `SseEventWriter(OutputStream)` supports other Java HTTP servers. Failed writes/flushes
 leave the event unacknowledged. Initial cursor expiry returns HTTP 410; expiry during
 streaming emits `resync`, requiring a new snapshot with the same filter before reconnecting.

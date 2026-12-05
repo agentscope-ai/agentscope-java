@@ -59,6 +59,7 @@ import io.agentscope.durable.worker.SseHandsWorker;
 import io.agentscope.durable.worker.TransactionalExecutionStore;
 import io.agentscope.durable.worker.WorkerRuntime;
 import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
+import io.agentscope.extensions.durable.webflux.DurableWebFlux;
 import java.io.IOException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -85,6 +86,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.core.io.buffer.DefaultDataBufferFactory;
+import org.springframework.http.MediaType;
 import org.springframework.web.reactive.function.server.RouterFunctions;
 import org.springframework.web.reactive.function.server.ServerRequest;
 import org.springframework.web.reactive.function.server.ServerResponse;
@@ -271,7 +273,15 @@ class DurableHttpRecoveryTest {
                                                                             .build();
                                                                 if (last) healthyPosted.countDown();
                                                                 else retried.countDown();
-                                                                return DurableWebFlux.result(true);
+                                                                return ServerResponse.ok()
+                                                                        .contentType(
+                                                                                MediaType
+                                                                                        .APPLICATION_JSON)
+                                                                        .bodyValue(
+                                                                                DurableHttpResponse
+                                                                                        .result(
+                                                                                                true)
+                                                                                        .body());
                                                             }))
                             .build());
             worker.start();
@@ -403,7 +413,7 @@ class DurableHttpRecoveryTest {
                                 .parallelism(2, 2)
                                 .onError(failures::add)
                                 .build()) {
-            DurableWebFlux.InternalAuthorizer auth =
+            DurableHttpApi.InternalAuthorizer<ServerRequest> auth =
                     (exchange, operation, session) -> {
                         if (!key.equals(exchange.headers().firstHeader("X-Test-Key")))
                             throw new SecurityException("Invalid test identity");

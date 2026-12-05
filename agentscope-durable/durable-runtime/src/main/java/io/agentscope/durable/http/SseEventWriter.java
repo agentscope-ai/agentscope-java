@@ -45,13 +45,13 @@ public final class SseEventWriter implements SessionEventStream.Sink {
         String cursor = Objects.requireNonNull(event.cursor());
         if (cursor.indexOf('\r') >= 0 || cursor.indexOf('\n') >= 0)
             throw new IllegalArgumentException("Invalid SSE cursor");
-        write("id: " + cursor + "\nevent: durable\ndata: " + DurableJson.value(event) + "\n\n");
+        write("id:" + cursor + "\nevent:durable\ndata:" + DurableJson.value(event) + "\n\n");
         acknowledged = cursor;
     }
 
     @Override
     public void live(LiveEvent event) {
-        write("event: live\ndata: " + DurableJson.value(event) + "\n\n");
+        write("event:live\ndata:" + DurableJson.value(event) + "\n\n");
     }
 
     /** Advance past filtered-out events without inventing a committed public event. */
@@ -60,7 +60,7 @@ public final class SseEventWriter implements SessionEventStream.Sink {
         if (cursor.equals(acknowledged)) return;
         if (cursor.indexOf('\r') >= 0 || cursor.indexOf('\n') >= 0)
             throw new IllegalArgumentException("Invalid SSE cursor");
-        write("id: " + cursor + "\nevent: cursor\ndata: {}\n\n");
+        write("id:" + cursor + "\nevent:cursor\ndata:{}\n\n");
         acknowledged = cursor;
     }
 
@@ -70,7 +70,7 @@ public final class SseEventWriter implements SessionEventStream.Sink {
     }
 
     public void heartbeat() {
-        write(": heartbeat\n\n");
+        write(":heartbeat\n\n");
     }
 
     @Override
@@ -80,7 +80,7 @@ public final class SseEventWriter implements SessionEventStream.Sink {
 
     /** The observer must fetch a fresh snapshot before reconnecting; no cursor is acknowledged. */
     public void resync() {
-        write("event: resync\ndata: {\"code\":\"CURSOR_EXPIRED\"}\n\n");
+        write("event:resync\ndata:{\"code\":\"CURSOR_EXPIRED\"}\n\n");
     }
 
     private void write(String frame) {

@@ -104,7 +104,7 @@ mvn -B -ntp -T1 \
   -Dsurefire.failIfNoSpecifiedTests=false test
 ```
 
-HTTP tests run a real Reactor Netty server on a random port and check cross-client submission, queries,
+HTTP tests run a real Tomcat server on a random port and check cross-client submission, queries,
 cancellation, and SSE. Queue tests use local tools and in-memory transport to verify result
 application, recovery, and idempotency, and check isolation of the two Spring entry points.
 They do not replace real RocketMQ SDK, broker, or multi-host fault acceptance. No example

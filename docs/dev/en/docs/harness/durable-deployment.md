@@ -43,7 +43,7 @@ The script starts Spring Boot twice with the same directory and request ID. Both
 **Turn scheduling.** Agent API commits the request and Turn to PostgreSQL. Brain replicas share a SessionBackend, discover due work in its ready index, and compete for leases. If a Brain fails, another replica can resume from durable state.
 
 **Tool execution.** Register `SseHandsExecutor` from `agentscope-durable-runtime` and mount
-`DurableWebFlux.hands(...)` on Brain or on a private host that shares its SessionBackend.
+`hands(...)` from the Durable WebFlux or Web MVC starter on Brain or on a private host that shares its SessionBackend.
 Give the worker pool a stable address for that endpoint. Each `SseHandsWorker` from
 `agentscope-durable-worker` opens one outbound command stream and can serve several Sessions
 concurrently. The following paths are relative to the private endpoint.

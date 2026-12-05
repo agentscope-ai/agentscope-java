@@ -26,6 +26,7 @@ import io.agentscope.durable.DurableTypes.Restoration;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.extensions.durable.jdbc.LocalBackend;
+import io.agentscope.extensions.durable.webflux.DurableWebFlux;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;

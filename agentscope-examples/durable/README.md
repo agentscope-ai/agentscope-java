@@ -97,7 +97,7 @@ mvn -B -ntp -T1 \
   -Dsurefire.failIfNoSpecifiedTests=false test
 ```
 
-HTTP 测试在随机端口启动真实 Reactor Netty，检查跨客户端提交、查询、取消及 SSE。队列测试使用本地工具和
+HTTP 测试在随机端口启动真实 Tomcat，检查跨客户端提交、查询、取消及 SSE。队列测试使用本地工具和
 内存传输验证结果回灌、恢复和幂等性，并检查两种 Spring 入口的装配隔离；不替代真实 RocketMQ SDK、
 Broker 或多机故障验收。所有示例均无需模型 API Key。
 

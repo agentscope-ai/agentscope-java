@@ -4,7 +4,7 @@
 
 Brain registers the frozen `run_tests` contract on an offline ReAct agent. Hands connects to Brain over SSE. It accepts the configured demo namespace, binding and command, selects the Session's sandbox and executes `python3 -m doctest -v calculations.py`. Brain prints the actual test output returned by Hands.
 
-Hands seeds each local workspace with a small Python module containing two doctests. The example uses host permissions and requires a POSIX shell and Python 3 on Hands. Run the example with Java 17+ and Maven. Spring Boot hosts the Brain WebFlux routes on loopback. Each process owns its SQLite store.
+Hands seeds each local workspace with a small Python module containing two doctests. The example uses host permissions and requires a POSIX shell and Python 3 on Hands. Run the example with Java 17+ and Maven. Spring Boot hosts the Brain WebFlux routes on loopback. Each process owns its SQLite store. The Brain gets its private route builder from `agentscope-durable-webflux-spring-boot-starter`. Hands connects with the outbound client in `agentscope-durable-worker`.
 
 Build both JARs from the repository root with Java 17+ and Maven.
 

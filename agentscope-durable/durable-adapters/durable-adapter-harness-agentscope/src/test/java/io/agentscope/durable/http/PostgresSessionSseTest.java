@@ -33,6 +33,7 @@ import io.agentscope.durable.DurableTypes.ThreadSpec;
 import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.SessionEventPush;
 import io.agentscope.extensions.durable.jdbc.PostgresBackend;
+import io.agentscope.extensions.durable.webflux.DurableWebFlux;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
