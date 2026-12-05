@@ -469,6 +469,13 @@
             <optional>true</optional>
         </dependency>
 
+        <dependency>
+            <groupId>io.agentscope</groupId>
+            <artifactId>agentscope-extensions-sandbox-opensandbox</artifactId>
+            <scope>compile</scope>
+            <optional>true</optional>
+        </dependency>
+
         <!-- MinIO SDK required by the durable S3 object store public API -->
         <dependency>
             <groupId>io.minio</groupId>
