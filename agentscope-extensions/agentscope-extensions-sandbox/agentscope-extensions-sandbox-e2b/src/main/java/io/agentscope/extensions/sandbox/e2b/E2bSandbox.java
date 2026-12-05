@@ -95,7 +95,7 @@ public class E2bSandbox extends AbstractBaseSandbox implements SandboxFileTransf
     }
 
     @Override
-    public void start() throws Exception {
+    protected void doPrepareSandbox() throws Exception {
         sandboxCreatedDuringStart = null;
         if (WorkspaceMountSupport.hasBindMounts(e2bState.getWorkspaceSpec())) {
             log.warn(
@@ -104,7 +104,6 @@ public class E2bSandbox extends AbstractBaseSandbox implements SandboxFileTransf
         }
         nativeSnapshotPlan = NativeSnapshotPlan.DEFAULT;
         ensureSandbox();
-        super.start();
     }
 
     /**

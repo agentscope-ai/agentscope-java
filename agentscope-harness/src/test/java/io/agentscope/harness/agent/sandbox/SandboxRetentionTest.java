@@ -326,7 +326,7 @@ class SandboxRetentionTest {
     }
 
     @Test
-    void defaultPolicyStillReleasesFailedStartAndClosesLease() throws Exception {
+    void defaultPolicyShutsDownFailedStartWithoutStoppingAndClosesLease() throws Exception {
         when(store.load(any())).thenReturn(Optional.empty());
         when(client.create(any(), any(), any())).thenReturn(sandbox);
         IOException failure = new IOException("start failed");
@@ -341,9 +341,9 @@ class SandboxRetentionTest {
                 assertThrows(RuntimeException.class, () -> middleware.acquireForCall(ctx));
         assertSame(failure, thrown.getCause());
         InOrder order = inOrder(sandbox, lease);
-        order.verify(sandbox).stop();
         order.verify(sandbox).shutdown();
         order.verify(lease).close();
+        verify(sandbox, never()).stop();
         verify(sandbox, never()).cleanupAfterStartFailure();
         verify(store, never()).save(any(), any());
         assertNull(ctx.get(SandboxAcquireResult.class));
