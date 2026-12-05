@@ -319,7 +319,15 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                         .toList();
         Mono<CompactionMiddleware.Candidate> compiled;
         if (reducible && compaction != null) {
-            long requestOverhead = policy.estimator().estimate(copy(current, List.of())).tokens();
+            long messageOverhead =
+                    policy.estimator()
+                            .estimate(
+                                    new ModelCallInput(
+                                            List.of(),
+                                            List.of(),
+                                            current.options(),
+                                            current.model()))
+                            .tokens();
             compiled =
                     compaction.prepareCandidate(
                             agent,
@@ -346,9 +354,13 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                                             0,
                                             policy.estimator()
                                                             .estimate(
-                                                                    copy(before, List.of(message)))
+                                                                    new ModelCallInput(
+                                                                            List.of(message),
+                                                                            List.of(),
+                                                                            before.options(),
+                                                                            before.model()))
                                                             .tokens()
-                                                    - requestOverhead));
+                                                    - messageOverhead));
         } else {
             compiled = Mono.just(new CompactionMiddleware.Candidate(current, history));
         }

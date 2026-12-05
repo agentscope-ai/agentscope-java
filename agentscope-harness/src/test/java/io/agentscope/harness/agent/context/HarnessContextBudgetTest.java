@@ -16,6 +16,7 @@
 package io.agentscope.harness.agent.context;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -217,6 +218,28 @@ class HarnessContextBudgetTest {
     }
 
     @Test
+    void perMessageCostIsMeasuredWithoutToolSchemas() {
+        List<Integer> toolCounts = new ArrayList<>();
+        ContextTokenEstimator estimator =
+                request -> {
+                    if (request.messages().size() == 1) {
+                        toolCounts.add(request.tools().size());
+                    }
+                    return ContextTokenEstimator.approximate().estimate(request);
+                };
+        List<Msg> history = readHistory("oldest", "older", "recent");
+        ModelCallInput original = input(history);
+        ModelCallInput request =
+                new ModelCallInput(
+                        original.messages(), List.of(tool("read", "Read files")), null, primary);
+
+        prepare(pruningBuilder(estimator, 300, 300), request);
+
+        assertFalse(toolCounts.isEmpty(), "pruning should cost individual messages");
+        assertTrue(toolCounts.stream().allMatch(count -> count == 0));
+    }
+
+    @Test
     void tokenTailKeepsReceiptWhenRemovingItWouldIncreaseProjectedCost() {
         List<Msg> history =
                 List.of(
@@ -245,7 +268,6 @@ class HarnessContextBudgetTest {
                 request -> {
                     assertSame(primary, request.model());
                     assertSame(options, request.options());
-                    assertEquals(tools, request.tools());
                     return new ContextTokenEstimator.Estimate(
                             200 + 150L * request.tools().size() + 100L * request.messages().size(),
                             "request-overhead",
