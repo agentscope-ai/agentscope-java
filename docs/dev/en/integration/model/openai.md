@@ -59,6 +59,52 @@ String text = reply.getTextContent();
 
 The provider's finish reason is preserved. This handling does not change structured-output validation or retry policies.
 
+## Explicit prompt caching
+
+`OpenAIChatModel` supports explicit input prefix caching on OpenAI-compatible endpoints such as Alibaba Cloud Bailian Qwen4 (`compatible-mode/v1`):
+
+```java
+import io.agentscope.core.message.MessageMetadataKeys;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.PromptCacheConfig;
+import io.agentscope.core.model.PromptCacheTtl;
+import io.agentscope.extensions.model.openai.OpenAIChatModel;
+import java.util.List;
+import java.util.Map;
+
+OpenAIChatModel model =
+        OpenAIChatModel.builder()
+                .apiKey(System.getenv("DASHSCOPE_API_KEY"))
+                .baseUrl("https://<WorkspaceId>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1")
+                .modelName("qwen4-max")
+                .stream(true)
+                .generateOptions(
+                        GenerateOptions.builder()
+                                .promptCache(PromptCacheConfig.autoCache(PromptCacheTtl.ONE_HOUR))
+                                .build())
+                .build();
+
+Msg userMsg =
+        Msg.builder()
+                .role(MsgRole.USER)
+                .content(
+                        List.of(
+                                TextBlock.builder().text(longDocument).build(),
+                                TextBlock.builder().text("Summarize the document.").build()))
+                .metadata(Map.of(MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS, List.of(0)))
+                .build();
+```
+
+Protocol details:
+- `GenerateOptions.promptCache(...)` maps `autoCache=true` to `prompt_cache_options.mode = "implicit"` (automatic explicit caching at the end of input) and `autoCache=false` to `mode = "explicit"` (manual breakpoints only), with optional `ttl` (`"5m"` / `"1h"`).
+- Manual message breakpoints (`CACHE_CONTROL = true`) and intra-message block breakpoints (`CACHE_BREAKPOINT_BLOCKS`) emit `prompt_cache_breakpoint: {"mode": "explicit"}` on content parts in both single-agent and multi-agent formatters. If an older message also carries `cache_control`, AgentScope normalizes markers to `prompt_cache_breakpoint` when `promptCache` is configured so requests do not mix both syntaxes.
+- Streaming requests enable `stream_options.include_usage` by default. Supply `additionalBodyParam("stream_options", ...)` to replace the whole options object.
+- A block index for a tool result marks the complete converted `ToolResultBlock`, including all of its output parts.
+- Do not combine `GenerateOptions.promptCache(...)` with legacy `GenerateOptions.cacheControl(true)`. For cross-protocol options, `ChatUsage` breakdowns, and Qwen4 limits, see [Model](/dev/en/docs/building-blocks/model).
+
 ## Spring Boot
 
 Spring Boot applications can use the OpenAI starter:

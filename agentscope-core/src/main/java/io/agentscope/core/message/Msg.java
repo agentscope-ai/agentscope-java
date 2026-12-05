@@ -642,6 +642,8 @@ public class Msg implements State {
                             .outputTokens(toInt(map.get("outputTokens")))
                             .cachedTokens(toInt(map.get("cachedTokens")))
                             .cacheCreationTokens(toInt(map.get("cacheCreationTokens")))
+                            .cacheCreation5mTokens(toInt(map.get("cacheCreation5mTokens")))
+                            .cacheCreation1hTokens(toInt(map.get("cacheCreation1hTokens")))
                             .reasoningTokens(toInt(map.get("reasoningTokens")))
                             .toolUsePromptTokens(toInt(map.get("toolUsePromptTokens")))
                             .time(toDouble(map.get("time")))

@@ -98,6 +98,8 @@ class MsgUsageSerializationTest {
                         .outputTokens(50)
                         .cachedTokens(30)
                         .cacheCreationTokens(10)
+                        .cacheCreation5mTokens(4)
+                        .cacheCreation1hTokens(6)
                         .toolUsePromptTokens(15)
                         .build();
         Msg msg =
@@ -113,6 +115,8 @@ class MsgUsageSerializationTest {
 
         assertNotNull(deserialized.getUsage());
         assertEquals(10, deserialized.getUsage().getCacheCreationTokens());
+        assertEquals(4, deserialized.getUsage().getCacheCreation5mTokens());
+        assertEquals(6, deserialized.getUsage().getCacheCreation1hTokens());
         assertEquals(15, deserialized.getUsage().getToolUsePromptTokens());
     }
 
@@ -130,6 +134,10 @@ class MsgUsageSerializationTest {
                                 30,
                                 "cacheCreationTokens",
                                 10,
+                                "cacheCreation5mTokens",
+                                3,
+                                "cacheCreation1hTokens",
+                                7,
                                 "reasoningTokens",
                                 20,
                                 "toolUsePromptTokens",
@@ -149,8 +157,23 @@ class MsgUsageSerializationTest {
         assertEquals(50, usage.getOutputTokens());
         assertEquals(30, usage.getCachedTokens());
         assertEquals(10, usage.getCacheCreationTokens());
+        assertEquals(3, usage.getCacheCreation5mTokens());
+        assertEquals(7, usage.getCacheCreation1hTokens());
         assertEquals(20, usage.getReasoningTokens());
         assertEquals(15, usage.getToolUsePromptTokens());
+    }
+
+    @Test
+    void legacyChatUsageJsonWithoutTtlFieldsDefaultsToZero() {
+        String legacyJson =
+                "{\"inputTokens\":100,\"outputTokens\":50,\"cachedTokens\":30,"
+                        + "\"cacheCreationTokens\":10,\"reasoningTokens\":0,"
+                        + "\"toolUsePromptTokens\":0,\"time\":1.0}";
+        ChatUsage restored = JsonUtils.getJsonCodec().fromJson(legacyJson, ChatUsage.class);
+
+        assertEquals(10, restored.getCacheCreationTokens());
+        assertEquals(0, restored.getCacheCreation5mTokens());
+        assertEquals(0, restored.getCacheCreation1hTokens());
     }
 
     @Test

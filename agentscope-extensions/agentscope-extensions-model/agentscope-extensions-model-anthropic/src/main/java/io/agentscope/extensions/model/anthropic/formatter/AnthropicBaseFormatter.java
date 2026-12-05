@@ -22,13 +22,20 @@ import com.anthropic.models.messages.MessageCreateParams;
 import com.anthropic.models.messages.MessageParam;
 import com.anthropic.models.messages.TextBlockParam;
 import io.agentscope.core.formatter.AbstractBaseFormatter;
+import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.extensions.model.anthropic.tool.AnthropicServerTool;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * Abstract base formatter for Anthropic API with shared logic for handling Anthropic-specific
@@ -49,6 +56,9 @@ public abstract class AnthropicBaseFormatter
     /** Thread-local storage for generation options (passed from applyOptions to applyTools). */
     private final ThreadLocal<GenerateOptions> currentOptions = new ThreadLocal<>();
 
+    /** Per-request TTL scoped to doFormat(msgs, options) so doFormat(msgs) overrides still see it. */
+    private final ThreadLocal<String> requestCacheTtl = new ThreadLocal<>();
+
     protected AnthropicBaseFormatter() {
         this.messageConverter = new AnthropicMessageConverter(this::convertToolResultToString);
     }
@@ -65,9 +75,12 @@ public abstract class AnthropicBaseFormatter
             MessageCreateParams.Builder paramsBuilder,
             GenerateOptions options,
             GenerateOptions defaultOptions) {
-        AnthropicToolsHelper.applyOptions(paramsBuilder, options, defaultOptions);
+        GenerateOptions effective = GenerateOptions.mergeOptions(options, defaultOptions);
+        validateCacheOptions(effective);
+        AnthropicToolsHelper.applyOptions(
+                paramsBuilder, options, defaultOptions, resolveCacheTtl(effective));
         // Save effective options for applyTools only after request option validation succeeds.
-        currentOptions.set(GenerateOptions.mergeOptions(options, defaultOptions));
+        currentOptions.set(effective);
     }
 
     /**
@@ -96,7 +109,8 @@ public abstract class AnthropicBaseFormatter
         GenerateOptions options = currentOptions.get();
 
         try {
-            AnthropicToolsHelper.applyTools(paramsBuilder, tools, serverTools, options, cacheTtl);
+            AnthropicToolsHelper.applyTools(
+                    paramsBuilder, tools, serverTools, options, resolveCacheTtl(options));
         } finally {
             // Clean up thread-local storage even when tool validation fails.
             currentOptions.remove();
@@ -143,13 +157,86 @@ public abstract class AnthropicBaseFormatter
             return;
         }
 
-        List<TextBlockParam> systemBlocks = buildCachedSystemBlocks(messages);
+        List<TextBlockParam> systemBlocks = buildCachedSystemBlocks(messages, this.cacheTtl);
         if (!systemBlocks.isEmpty()) {
             paramsBuilder.systemOfTextBlockParams(systemBlocks);
         }
     }
 
-    private List<TextBlockParam> buildCachedSystemBlocks(List<Msg> messages) {
+    /**
+     * Extract and apply the leading system message honoring per-request TTL, manual block
+     * breakpoints ({@link MessageMetadataKeys#CACHE_BREAKPOINT_BLOCKS}), message directives
+     * ({@link MessageMetadataKeys#CACHE_CONTROL}), and legacy automatic {@code cacheControl(true)}.
+     *
+     * @param paramsBuilder Anthropic request parameters builder
+     * @param messages all messages including potential leading system message
+     * @param options effective generation options (may be null)
+     */
+    public void applySystemMessage(
+            MessageCreateParams.Builder paramsBuilder,
+            List<Msg> messages,
+            GenerateOptions options) {
+        validateCacheOptions(options);
+        boolean legacyAutoCache = options != null && Boolean.TRUE.equals(options.getCacheControl());
+        Msg first = messages == null || messages.isEmpty() ? null : messages.get(0);
+        if (first == null || first.getRole() != MsgRole.SYSTEM) {
+            applySystemMessage(paramsBuilder, messages, legacyAutoCache);
+            return;
+        }
+        Boolean directive = cacheControlDirective(first);
+        Set<Integer> breakpointBlocks = resolveBreakpointBlocks(first);
+        if (breakpointBlocks.isEmpty() && !Boolean.TRUE.equals(directive)) {
+            applySystemMessage(
+                    paramsBuilder, messages, legacyAutoCache && !Boolean.FALSE.equals(directive));
+            return;
+        }
+        boolean markEnd =
+                Boolean.TRUE.equals(directive)
+                        || (legacyAutoCache && !Boolean.FALSE.equals(directive));
+        String effectiveTtl = resolveCacheTtl(options);
+
+        if (!breakpointBlocks.isEmpty()) {
+            CacheControlEphemeral cc = buildCacheControl(effectiveTtl);
+            List<TextBlockParam> systemBlocks = new ArrayList<>();
+            List<ContentBlock> rawBlocks = first.getContent();
+            int lastTextIdx = -1;
+            if (rawBlocks != null) {
+                for (int i = 0; i < rawBlocks.size(); i++) {
+                    if (rawBlocks.get(i) instanceof TextBlock tb) {
+                        TextBlockParam.Builder tbBuilder =
+                                TextBlockParam.builder().text(tb.getText());
+                        if (breakpointBlocks.contains(i)) {
+                            tbBuilder.cacheControl(cc);
+                        }
+                        systemBlocks.add(tbBuilder.build());
+                        lastTextIdx = systemBlocks.size() - 1;
+                    }
+                }
+            }
+            if (markEnd && lastTextIdx >= 0) {
+                TextBlockParam last = systemBlocks.get(lastTextIdx);
+                if (last.cacheControl().isEmpty()) {
+                    systemBlocks.set(lastTextIdx, last.toBuilder().cacheControl(cc).build());
+                }
+            }
+            if (!systemBlocks.isEmpty()) {
+                paramsBuilder.systemOfTextBlockParams(systemBlocks);
+            }
+            return;
+        }
+
+        String systemMessage = messageConverter.extractSystemMessage(messages);
+        if (systemMessage != null && !systemMessage.isEmpty()) {
+            paramsBuilder.systemOfTextBlockParams(
+                    List.of(
+                            TextBlockParam.builder()
+                                    .text(systemMessage)
+                                    .cacheControl(buildCacheControl(effectiveTtl))
+                                    .build()));
+        }
+    }
+
+    private List<TextBlockParam> buildCachedSystemBlocks(List<Msg> messages, String effectiveTtl) {
         List<String> textBlocks = messageConverter.extractSystemTextBlocks(messages);
         if (textBlocks.isEmpty()) {
             return List.of();
@@ -175,7 +262,7 @@ public abstract class AnthropicBaseFormatter
                     return List.of(
                             TextBlockParam.builder()
                                     .text(stablePrefix)
-                                    .cacheControl(buildCacheControl(this.cacheTtl))
+                                    .cacheControl(buildCacheControl(effectiveTtl))
                                     .build(),
                             TextBlockParam.builder().text(volatileSuffix).build());
                 }
@@ -189,7 +276,7 @@ public abstract class AnthropicBaseFormatter
         return List.of(
                 TextBlockParam.builder()
                         .text(systemMessage)
-                        .cacheControl(buildCacheControl(this.cacheTtl))
+                        .cacheControl(buildCacheControl(effectiveTtl))
                         .build());
     }
 
@@ -203,6 +290,95 @@ public abstract class AnthropicBaseFormatter
     /** Configure the TTL applied to prompt-caching markers (e.g. {@code "1h"}). */
     public void cacheTtl(String cacheTtl) {
         this.cacheTtl = cacheTtl;
+    }
+
+    public static void validateCacheOptions(GenerateOptions options) {
+        if (options != null
+                && Boolean.TRUE.equals(options.getCacheControl())
+                && options.getPromptCache() != null
+                && !options.getPromptCache().isEmpty()) {
+            throw new IllegalArgumentException(
+                    "GenerateOptions.cacheControl(true) cannot be combined with"
+                            + " GenerateOptions.promptCache(...)");
+        }
+    }
+
+    @Override
+    public List<MessageParam> format(List<Msg> msgs) {
+        return withCacheTtl(this.cacheTtl, () -> super.format(msgs));
+    }
+
+    @Override
+    protected List<MessageParam> doFormat(List<Msg> msgs, GenerateOptions options) {
+        validateCacheOptions(options);
+        return withCacheTtl(resolveCacheTtl(options), () -> doFormat(msgs));
+    }
+
+    private List<MessageParam> withCacheTtl(String ttl, Supplier<List<MessageParam>> format) {
+        String previousTtl = requestCacheTtl.get();
+        if (ttl != null) {
+            requestCacheTtl.set(ttl);
+        } else {
+            requestCacheTtl.remove();
+        }
+        try {
+            return format.get();
+        } finally {
+            if (previousTtl == null) {
+                requestCacheTtl.remove();
+            } else {
+                requestCacheTtl.set(previousTtl);
+            }
+        }
+    }
+
+    private String resolveCacheTtl(GenerateOptions options) {
+        if (options != null
+                && options.getPromptCache() != null
+                && options.getPromptCache().getTtl() != null) {
+            return options.getPromptCache().getTtl().getValue();
+        }
+        return this.cacheTtl;
+    }
+
+    String formattingCacheTtl() {
+        String ttl = requestCacheTtl.get();
+        return ttl != null ? ttl : this.cacheTtl;
+    }
+
+    static Boolean cacheControlDirective(Msg msg) {
+        if (msg == null || msg.getMetadata() == null) {
+            return null;
+        }
+        Object directive = msg.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL);
+        return directive instanceof Boolean value ? value : null;
+    }
+
+    static Set<Integer> resolveBreakpointBlocks(Msg msg) {
+        if (msg == null || msg.getMetadata() == null) {
+            return Set.of();
+        }
+        Object raw = msg.getMetadata().get(MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS);
+        int size = msg.getContent() == null ? 0 : msg.getContent().size();
+        if (raw instanceof Number num) {
+            int index = num.intValue();
+            return index >= 0 && index < size && num.doubleValue() == index
+                    ? Set.of(index)
+                    : Set.of();
+        }
+        if (raw instanceof Collection<?> values && !values.isEmpty()) {
+            Set<Integer> indices = new LinkedHashSet<>();
+            for (Object value : values) {
+                if (value instanceof Number num) {
+                    int index = num.intValue();
+                    if (index >= 0 && index < size && num.doubleValue() == index) {
+                        indices.add(index);
+                    }
+                }
+            }
+            return indices.isEmpty() ? Set.of() : indices;
+        }
+        return Set.of();
     }
 
     /**
@@ -227,13 +403,25 @@ public abstract class AnthropicBaseFormatter
      * @return the messages with cache control applied
      */
     public List<MessageParam> applyCacheControl(List<MessageParam> formattedMessages) {
+        return applyCacheControl(formattedMessages, (GenerateOptions) null);
+    }
+
+    /**
+     * Apply the automatic cache control strategy using per-request TTL resolution when present.
+     *
+     * @param formattedMessages the formatted Anthropic messages
+     * @param options effective generation options
+     * @return the messages with cache control applied
+     */
+    public List<MessageParam> applyCacheControl(
+            List<MessageParam> formattedMessages, GenerateOptions options) {
         if (formattedMessages == null || formattedMessages.isEmpty()) {
             return formattedMessages;
         }
 
         int lastIdx = formattedMessages.size() - 1;
         MessageParam last = formattedMessages.get(lastIdx);
-        CacheControlEphemeral cacheControl = buildCacheControl(this.cacheTtl);
+        CacheControlEphemeral cacheControl = buildCacheControl(resolveCacheTtl(options));
         MessageParam marked = markLastCacheableBlock(last, cacheControl);
         if (marked == last) {
             return formattedMessages;
@@ -300,7 +488,7 @@ public abstract class AnthropicBaseFormatter
      * Return a copy of the block with ephemeral cache_control attached, or {@code null} when the
      * block type does not support cache_control (e.g. thinking blocks).
      */
-    private static ContentBlockParam withCacheControl(
+    static ContentBlockParam withCacheControl(
             ContentBlockParam block, CacheControlEphemeral cacheControl) {
         if (block.isText()) {
             return ContentBlockParam.ofText(

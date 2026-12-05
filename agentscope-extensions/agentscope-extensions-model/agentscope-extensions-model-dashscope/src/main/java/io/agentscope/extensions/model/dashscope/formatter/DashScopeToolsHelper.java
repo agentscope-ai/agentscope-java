@@ -18,6 +18,7 @@ package io.agentscope.extensions.model.dashscope.formatter;
 import io.agentscope.core.formatter.ResponseFormat;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.PromptCacheConfig;
 import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.util.JsonUtils;
@@ -54,6 +55,17 @@ public class DashScopeToolsHelper {
      */
     public void applyOptions(
             DashScopeParameters params, GenerateOptions options, GenerateOptions defaultOptions) {
+        PromptCacheConfig promptCache =
+                PromptCacheConfig.mergeConfigs(
+                        options != null ? options.getPromptCache() : null,
+                        defaultOptions != null ? defaultOptions.getPromptCache() : null);
+        if (promptCache != null && !promptCache.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "DashScope native API does not support Qwen4 explicit PromptCacheConfig"
+                        + " (auto-cache / 1h TTL). Use OpenAI Chat Completions, OpenAI Responses,"
+                        + " or Anthropic compatible endpoints instead.");
+        }
+
         Double temperature = getOption(options, defaultOptions, GenerateOptions::getTemperature);
         if (temperature != null) {
             params.setTemperature(temperature);
