@@ -331,6 +331,8 @@ AgentScope 集成 [Model Context Protocol (MCP)](https://modelcontextprotocol.io
 
 MCP tool 在 toolkit 中以 `mcp__{server_name}__{tool_name}` 命名，避免冲突；标注了 `readOnlyHint` 的 tool 会被权限系统自动放行。
 
+OpenAI 兼容等模型接口只接受匹配 `[a-zA-Z0-9_-]+` 的工具名。若工具的模型侧名称（配置的前缀加远端名）含其他字符——例如 MCP 服务用于划分命名空间的点号 `sheet.insert_dimension`——注册时会把每个不支持的字符替换为 `_`，向模型暴露该别名，调用仍使用原始远端名。别名与同批其他工具（含已生成的别名）或不同来源的已有绑定冲突时，追加确定性的 `_2`、`_3`… 后缀；重复注册同一客户端会沿用已分配的别名。`enableTools`/`disableTools` 过滤、`presetParameters` 与 `propagateMeta` 覆盖始终按原始远端名匹配。
+
 ### 注册 MCP Tool
 
 通过 `McpClientBuilder` 构建 `McpClientWrapper`，再注册到 `Toolkit`：
