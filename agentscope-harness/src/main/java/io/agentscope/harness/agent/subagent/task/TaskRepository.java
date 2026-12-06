@@ -16,6 +16,7 @@
 package io.agentscope.harness.agent.subagent.task;
 
 import io.agentscope.core.agent.RuntimeContext;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 
@@ -34,6 +35,9 @@ public interface TaskRepository {
 
     /** RuntimeContext flag for callers that retain execution ownership and collect results themselves. */
     String SUPPRESS_COMPLETION_CALLBACK = "harness.suppressTaskCompletionCallback";
+
+    /** Task ID whose legacy completion callback should deliver its result without a wakeup. */
+    String QUIET_COMPLETION_TASK_ID = "harness.quietCompletionTaskId";
 
     /**
      * Retrieve a background task by session and task ID, or {@code null} if not found.
@@ -126,6 +130,32 @@ public interface TaskRepository {
     }
 
     /**
+     * Returns the session's tasks paired with their delivery status for summary rendering.
+     *
+     * <p>Rendering the summary through this method lets a storage-backed repository derive the
+     * task list and delivery flags from a single consistent snapshot instead of re-reading the
+     * backing store once per task via {@link #isDelivered}. The snapshot is not cached: the next
+     * call reads the latest state.
+     *
+     * <p>The default implementation preserves the per-task behaviour for repositories without a
+     * bulk read.
+     *
+     * @param rc the current call's runtime context; may be {@link RuntimeContext#empty()}
+     * @param sessionId the parent session scope
+     */
+    default List<TaskSummaryEntry> listTaskSummary(RuntimeContext rc, String sessionId) {
+        Collection<BackgroundTask> tasks = listTasks(rc, sessionId, null);
+        List<TaskSummaryEntry> entries = new ArrayList<>(tasks.size());
+        for (BackgroundTask task : tasks) {
+            entries.add(new TaskSummaryEntry(task, isDelivered(rc, sessionId, task.getTaskId())));
+        }
+        return entries;
+    }
+
+    /** A task paired with whether its result has already been delivered to the parent agent. */
+    record TaskSummaryEntry(BackgroundTask task, boolean delivered) {}
+
+    /**
      * Registers a callback invoked when any task reaches a terminal state (COMPLETED or FAILED).
      * Used by {@link io.agentscope.harness.agent.middleware.SubagentsMiddleware} to push results
      * to the session inbox and enqueue a wakeup signal. The {@code result} argument is {@code null}
@@ -157,5 +187,43 @@ public interface TaskRepository {
                 String subAgentId,
                 String sessionId,
                 String result);
+
+        /** Receives the task's optional wakeup policy when the repository supports it. */
+        default void onCompleted(
+                RuntimeContext rc,
+                String taskId,
+                String subAgentId,
+                String sessionId,
+                String result,
+                Boolean wakeOnCompletion) {
+            onCompleted(rc, taskId, subAgentId, sessionId, result);
+        }
+    }
+
+    /** A callback whose inbox delivery and wakeup can be controlled independently. */
+    @FunctionalInterface
+    interface WakeupAwareTaskCompletionCallback extends TaskCompletionCallback {
+        @Override
+        default void onCompleted(
+                RuntimeContext rc,
+                String taskId,
+                String subAgentId,
+                String sessionId,
+                String result) {
+            Boolean requested =
+                    rc != null && taskId != null && taskId.equals(rc.get(QUIET_COMPLETION_TASK_ID))
+                            ? Boolean.FALSE
+                            : null;
+            onCompleted(rc, taskId, subAgentId, sessionId, result, requested);
+        }
+
+        @Override
+        void onCompleted(
+                RuntimeContext rc,
+                String taskId,
+                String subAgentId,
+                String sessionId,
+                String result,
+                Boolean wakeOnCompletion);
     }
 }

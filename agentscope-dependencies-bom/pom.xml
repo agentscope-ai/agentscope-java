@@ -67,20 +67,22 @@
         <maven.compiler.source>${java.version}</maven.compiler.source>
         <maven.compiler.target>${java.version}</maven.compiler.target>
 
-        <opentelemetry.version>1.67.0</opentelemetry.version>
+        <opentelemetry.version>1.68.0</opentelemetry.version>
+        <minio.version>8.6.0</minio.version>
+        <aliyun-sdk-oss.version>3.18.5</aliyun-sdk-oss.version>
         <okhttp.version>5.3.2</okhttp.version>
-        <reactor-bom.version>2025.0.2</reactor-bom.version>
+        <reactor-bom.version>2025.0.6</reactor-bom.version>
         <jackson.version>2.21.1</jackson.version>
-        <mockito.version>5.23.0</mockito.version>
+        <mockito.version>5.25.0</mockito.version>
         <junit-jupiter.version>6.0.2</junit-jupiter.version>
         <testcontainers.version>1.21.4</testcontainers.version>
         <guava.version>33.7.2-jre</guava.version>
-        <google-genai.version>1.78.0</google-genai.version>
-        <dashscope-sdk-java.version>2.23.3</dashscope-sdk-java.version>
+        <google-genai.version>2.6.0</google-genai.version>
+        <dashscope-sdk-java.version>2.23.8</dashscope-sdk-java.version>
         <bailian.version>2.14.5</bailian.version>
-        <openai-java.version>4.88.0</openai-java.version>
-        <anthropic.version>2.72.0</anthropic.version>
-        <mcp.version>2.1.0</mcp.version>
+        <openai-java.version>4.116.0</openai-java.version>
+        <anthropic.version>3.16.0</anthropic.version>
+        <mcp.version>2.2.0</mcp.version>
         <slf4j.version>2.0.17</slf4j.version>
         <logback.version>1.5.18</logback.version>
         <qdrant.version>1.17.0</qdrant.version>
@@ -97,7 +99,7 @@
         <opentelemetry-reactor.version>2.33.1-alpha</opentelemetry-reactor.version>
         <opentelemetry-semconv-incubating.version>1.41.0-alpha</opentelemetry-semconv-incubating.version>
         <redisson.version>4.2.0</redisson.version>
-        <a2a-java-sdk.version>1.4.0.Final</a2a-java-sdk.version>
+        <a2a-java-sdk.version>1.5.1.Final</a2a-java-sdk.version>
         <jedis.version>7.4.1</jedis.version>
         <lettuce.version>6.4.2.RELEASE</lettuce.version>
         <mongodb-driver.version>5.3.1</mongodb-driver.version>
@@ -105,7 +107,7 @@
         <quartz.version>2.5.2</quartz.version>
         <spring.version>7.0.7</spring.version>
         <spring-boot.version>4.0.4</spring-boot.version>
-        <nacos-client.version>3.2.1-2026.03.30</nacos-client.version>
+        <nacos-client.version>3.3.0</nacos-client.version>
         <json-schema-validator.version>2.0.0</json-schema-validator.version>
         <jsonschema-generator.version>4.38.0</jsonschema-generator.version>
         <snakeyaml.version>2.6</snakeyaml.version>
@@ -116,6 +118,7 @@
         <kotlin.coroutines.version>1.10.2</kotlin.coroutines.version>
         <jgit.version>7.6.0.202603022253-r</jgit.version>
         <fabric8.kubernetes-client.version>7.8.0</fabric8.kubernetes-client.version>
+        <netty.version>4.2.15.Final</netty.version>
         <protobuf.java.version>4.35.0</protobuf.java.version>
 
         <spotless.version>3.4.0</spotless.version>
@@ -129,6 +132,8 @@
 
     <dependencyManagement>
         <dependencies>
+            <dependency><groupId>io.minio</groupId><artifactId>minio</artifactId><version>${minio.version}</version></dependency>
+            <dependency><groupId>com.aliyun.oss</groupId><artifactId>aliyun-sdk-oss</artifactId><version>${aliyun-sdk-oss.version}</version></dependency>
             <!-- OpenTelemetry -->
             <dependency>
                 <groupId>io.opentelemetry</groupId>
@@ -160,6 +165,15 @@
                 <groupId>com.google.protobuf</groupId>
                 <artifactId>protobuf-java</artifactId>
                 <version>${protobuf.java.version}</version>
+            </dependency>
+
+            <!-- Reactor Netty and the Fabric8 Vert.x 5 client share this Netty version. -->
+            <dependency>
+                <groupId>io.netty</groupId>
+                <artifactId>netty-bom</artifactId>
+                <version>${netty.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
             </dependency>
 
             <!-- Reactor -->
@@ -453,6 +467,11 @@
             <dependency>
                 <groupId>org.springframework</groupId>
                 <artifactId>spring-webflux</artifactId>
+                <version>${spring.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.springframework</groupId>
+                <artifactId>spring-context</artifactId>
                 <version>${spring.version}</version>
             </dependency>
 
