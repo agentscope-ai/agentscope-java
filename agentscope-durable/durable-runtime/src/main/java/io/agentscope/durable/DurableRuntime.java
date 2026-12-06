@@ -260,6 +260,7 @@ public final class DurableRuntime implements AutoCloseable {
         volatile boolean invoking;
         Active next;
         boolean wakeAgain;
+        boolean settled;
 
         Active(TurnDispatch dispatch) {
             this.dispatch = dispatch;
@@ -829,7 +830,9 @@ public final class DurableRuntime implements AutoCloseable {
     private void interruptActive(ThreadKey key, Active invocation, boolean onlyWhileInvoking) {
         synchronized (active) {
             if (active.get(key) != invocation || onlyWhileInvoking && !invocation.invoking) return;
-            if (invocation.stopped.compareAndSet(false, true)) invocation.thread.interrupt();
+            // A heartbeat run can outlive process(); it must not interrupt whatever runs next.
+            if (invocation.stopped.compareAndSet(false, true) && !invocation.settled)
+                invocation.thread.interrupt();
         }
     }
 
@@ -1178,6 +1181,9 @@ public final class DurableRuntime implements AutoCloseable {
                 }
             }
         } finally {
+            synchronized (active) {
+                activeCall.settled = true;
+            }
             if (heartbeat != null) heartbeat.cancel(false);
             // Shutdown and cancellation can interrupt an invocation before it reaches release.
             Thread.interrupted();
