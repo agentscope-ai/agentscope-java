@@ -18,26 +18,17 @@ package io.agentscope.durable.agentscope;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.agentscope.core.message.Msg;
-import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.durable.DurableJson;
-import io.agentscope.durable.DurableTurn;
-import io.agentscope.durable.DurableTypes.Signal;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.ModelExecutions;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/**
- * A recoverable model dispatch. A publisher acknowledges only after durable MQ acceptance,
- * and preserves the same callId on uncertain acceptance. Workers fence each replacement generation
- * with a unique begin ID. Reply consumers persist each signal on this Turn before acknowledging
- * their MQ delivery. Sequence numbers start at zero within each generation.
- */
+/** Immutable model request admitted by the fenced Model Worker ledger. */
 public record QueuedModelRequest(
         ThreadKey thread,
         String turnId,
@@ -45,7 +36,12 @@ public record QueuedModelRequest(
         String model,
         JsonNode messages,
         JsonNode tools,
-        JsonNode options) {
+        JsonNode options,
+        PreviewTarget preview) {
+    /** Authorized destination for ephemeral presentation only. */
+    public record PreviewTarget(
+            String messageId, String runId, String stepId, long attempt, boolean thinking) {}
+
     static QueuedModelRequest prepare(
             ThreadKey thread,
             String turnId,
@@ -74,7 +70,13 @@ public record QueuedModelRequest(
                 model,
                 DurableJson.value(messages),
                 DurableJson.value(tools),
-                generation);
+                generation,
+                null);
+    }
+
+    QueuedModelRequest withPreview(PreviewTarget target) {
+        return new QueuedModelRequest(
+                thread, turnId, callId, model, messages, tools, options, target);
     }
 
     ModelExecutions.Key executionKey() {
@@ -108,143 +110,5 @@ public record QueuedModelRequest(
                 };
         return GenerateOptions.mergeOptions(
                 GenerateOptions.builder().toolChoice(value).build(), decoded);
-    }
-
-    @FunctionalInterface
-    public interface Publisher {
-        void publish(QueuedModelRequest request);
-    }
-
-    /**
-     * Persist a reply before acknowledging its MQ delivery. Returns false for a late reply
-     * whose Turn has already completed or has accepted cancellation.
-     */
-    public static boolean accept(DurableTurn turn, Signal signal) {
-        if (!signal.key().startsWith("x.model:"))
-            throw new IllegalArgumentException("Expected a model reply signal");
-        return !"ignored".equals(turn.signal(signal.id(), signal.key(), signal.value()).status());
-    }
-
-    /** A delivery uses one stable unique ID. A replacement delivery uses a fresh ID. */
-    public static boolean begin(DurableTurn turn, String callId, String attempt) {
-        DurableJson.text(attempt, "worker attempt");
-        if ("0".equals(attempt))
-            throw new IllegalArgumentException("Worker attempt 0 is reserved for inline replies");
-        String id = "model-begin:" + callId + ":" + attempt;
-        var receipt =
-                turn.signal(
-                        id,
-                        key(callId, 0),
-                        DurableJson.value(
-                                java.util.Map.of(
-                                        "modelCallId",
-                                        callId,
-                                        "workerAttempt",
-                                        attempt,
-                                        "modelOperation",
-                                        "begin")));
-        return !"ignored".equals(receipt.status());
-    }
-
-    static Signal seal(String callId, String attempt) {
-        String id = "x.model:" + callId + ":seal";
-        return new Signal(
-                id,
-                id,
-                DurableJson.value(
-                        java.util.Map.of(
-                                "modelCallId",
-                                callId,
-                                "workerAttempt",
-                                attempt,
-                                "modelOperation",
-                                "seal")));
-    }
-
-    static String key(String callId, String attempt, long sequence) {
-        return "0".equals(attempt) ? key(callId, sequence) : key(callId, sequence) + ":" + attempt;
-    }
-
-    public static Signal reply(
-            String callId, String attempt, long sequence, ChatResponse response, boolean last) {
-        var original = reply(callId, sequence, response, last);
-        var data = (ObjectNode) original.value().deepCopy();
-        data.put("modelCallId", callId);
-        data.put("workerAttempt", attempt);
-        data.put("modelOperation", "reply");
-        String key = key(callId, attempt, sequence);
-        return new Signal(key, key, data);
-    }
-
-    public static Signal failure(
-            String callId, String attempt, long sequence, String error, boolean retryable) {
-        var data = (ObjectNode) failure(callId, sequence, error).value().deepCopy();
-        data.put("modelCallId", callId);
-        data.put("workerAttempt", attempt);
-        data.put("modelOperation", "reply");
-        data.put("retryable", retryable);
-        String key = key(callId, attempt, sequence);
-        return new Signal(key, key, data);
-    }
-
-    static String key(String callId, long sequence) {
-        DurableJson.text(callId, "model call ID");
-        if (sequence < 0) throw new IllegalArgumentException("Negative model reply sequence");
-        return "x.model:" + callId + ":" + sequence;
-    }
-
-    public static Signal reply(String callId, long sequence, ChatResponse response, boolean last) {
-        if (response == null && !last) throw new IllegalArgumentException("Missing model chunk");
-        var data = new LinkedHashMap<String, Object>();
-        data.put("response", response);
-        data.put("last", last);
-        String key = key(callId, sequence);
-        return new Signal(key, key, DurableJson.value(data));
-    }
-
-    public static Signal failure(String callId, long sequence, String error) {
-        if (error == null || error.isBlank())
-            throw new IllegalArgumentException("Missing model error");
-        String key = key(callId, sequence);
-        return new Signal(key, key, DurableJson.value(java.util.Map.of("error", error)));
-    }
-
-    /** Provider-neutral classification. Workers may override classification with the boolean overload. */
-    public static Signal failure(String callId, String attempt, long sequence, Throwable failure) {
-        java.util.Objects.requireNonNull(failure, "failure");
-        boolean retryable = false;
-        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
-            if (cause instanceof io.agentscope.core.model.ModelHttpException http) {
-                retryable = http.isRetryableHttpStatus();
-                break;
-            }
-            if (cause instanceof java.io.IOException
-                    || cause instanceof java.util.concurrent.TimeoutException) retryable = true;
-        }
-        return failure(callId, attempt, sequence, failure.getClass().getSimpleName(), retryable);
-    }
-
-    /** Check the broker consumer's wire payload before advancing to the next sequence. */
-    static void validateReply(Signal signal) {
-        var data = signal.value();
-        var response = data.path("response");
-        if (data.has("error")) {
-            if (data.path("error").isTextual()
-                    && !data.path("error").asText().isBlank()
-                    && !data.has("response")
-                    && !data.has("last")) return;
-        } else if (data.path("last").isBoolean()) {
-            if (data.path("last").booleanValue() && !data.hasNonNull("response")) return;
-            boolean hasResponseField =
-                    response.has("id")
-                            || response.has("content")
-                            || response.has("usage")
-                            || response.has("metadata")
-                            || response.has("finishReason");
-            if (hasResponseField
-                    && (!response.hasNonNull("content") || response.path("content").isArray()))
-                return;
-        }
-        throw new IllegalArgumentException("Invalid model reply frame " + signal.key());
     }
 }

@@ -17,6 +17,7 @@ package io.agentscope.core.journal;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -40,6 +41,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import reactor.core.publisher.Mono;
 
 @Timeout(15)
 class InvocationRecorderAsyncCommitTest {
@@ -85,6 +87,30 @@ class InvocationRecorderAsyncCommitTest {
                     List.of(1L, 2L), log.readAfter(0, 10).stream().map(JournalEvent::seq).toList());
         } finally {
             release.countDown();
+            recorder.close();
+        }
+    }
+
+    @Test
+    void aCommitContinuationReusesItsBlockingWorker() {
+        var log = log();
+        var recorder = new InvocationRecorder(log, "turn", "run", null);
+        try {
+            Mono.defer(
+                            () -> {
+                                var worker = Thread.currentThread();
+                                assertTrue(JournalSchedulers.onCommitWorker());
+                                recorder.append(
+                                        "step/start", Map.of("stepId", "next", "iteration", 0));
+                                return recorder.flush()
+                                        .doOnSuccess(
+                                                ignored ->
+                                                        assertSame(worker, Thread.currentThread()));
+                            })
+                    .subscribeOn(JournalSchedulers.commits())
+                    .block();
+            assertEquals(1, log.head().seq());
+        } finally {
             recorder.close();
         }
     }

@@ -17,11 +17,11 @@ package io.agentscope.durable.store;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import io.agentscope.durable.DurableJson;
-import io.agentscope.durable.ModelExecutions.Batch;
+import io.agentscope.durable.ModelExecutions.Result;
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 
-/** Output batches backed by immutable objects, including the embedded RecordStore implementation. */
+/** Output resultes backed by immutable objects, including the embedded RecordStore implementation. */
 public final class ObjectModelOutputStore implements ModelOutputStore {
     private final ObjectStore objects;
 
@@ -30,17 +30,17 @@ public final class ObjectModelOutputStore implements ModelOutputStore {
     }
 
     @Override
-    public JsonNode write(Batch batch) {
-        var bytes = DurableJson.value(batch).toString().getBytes(StandardCharsets.UTF_8);
+    public JsonNode write(Result result) {
+        var bytes = DurableJson.value(result).toString().getBytes(StandardCharsets.UTF_8);
         return DurableJson.value(
-                objects.put(DurableJson.hash(batch.key().thread().session()), bytes));
+                objects.put(DurableJson.hash(result.key().thread().session()), bytes));
     }
 
     @Override
-    public Batch read(JsonNode locator) {
+    public Result read(JsonNode locator) {
         var reference = DurableJson.convert(locator, ObjectStore.Reference.class);
         return DurableJson.convert(
                 DurableJson.parse(new String(objects.read(reference), StandardCharsets.UTF_8)),
-                Batch.class);
+                Result.class);
     }
 }

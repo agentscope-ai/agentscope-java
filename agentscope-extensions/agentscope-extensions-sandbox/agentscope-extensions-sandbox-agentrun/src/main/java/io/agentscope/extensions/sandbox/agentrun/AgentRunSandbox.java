@@ -63,7 +63,7 @@ public class AgentRunSandbox extends AbstractBaseSandbox {
     }
 
     @Override
-    public void start() throws Exception {
+    protected void doPrepareSandbox() throws Exception {
         if (WorkspaceMountSupport.hasBindMounts(arState.getWorkspaceSpec())) {
             log.warn(
                     "[sandbox-agentrun] WorkspaceSpec contains bind_mount entries; "
@@ -71,11 +71,13 @@ public class AgentRunSandbox extends AbstractBaseSandbox {
         }
         ensureSandbox();
         mcp.connect();
-        super.start();
     }
 
     @Override
     public void stop() throws Exception {
+        if (isStartFailed()) {
+            return;
+        }
         if (arState.isWorkspaceOnNas()) {
             try {
                 mcp.exec("sync", null, 5);
@@ -105,7 +107,7 @@ public class AgentRunSandbox extends AbstractBaseSandbox {
     }
 
     @Override
-    protected boolean probeWorkspaceRootForPreservedResume() {
+    protected boolean probeWorkspaceRootForPreservedResume() throws Exception {
         if (arState.isWorkspaceOnNas()) {
             // Files live on a persistent mount — the directory is durable across sandbox
             // recreations, so we treat it as preserved without probing.

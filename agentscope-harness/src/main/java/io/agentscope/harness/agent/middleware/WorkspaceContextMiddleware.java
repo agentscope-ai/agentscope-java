@@ -16,8 +16,10 @@
 package io.agentscope.harness.agent.middleware;
 
 import io.agentscope.core.agent.Agent;
+import io.agentscope.core.agent.AgentExecutionHost;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.context.ContextItem;
+import io.agentscope.harness.agent.context.HarnessContextBuilder;
 import io.agentscope.harness.agent.context.WorkspaceContextMaterials;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.CompositeFilesystem;
@@ -41,6 +43,8 @@ import java.time.format.DateTimeFormatter;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
@@ -220,14 +224,26 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
 
     @Override
     public Mono<String> onSystemPrompt(Agent agent, RuntimeContext ctx, String currentPrompt) {
-        return Mono.fromCallable(
-                        () -> {
-                            RuntimeContext rc = ctx != null ? ctx : RuntimeContext.empty();
-                            String base = currentPrompt != null ? currentPrompt : "";
-                            collectWorkspaceMaterials(rc);
-                            return base;
-                        })
-                .subscribeOn(Schedulers.boundedElastic());
+        var host = ctx == null ? null : ctx.get(AgentExecutionHost.class);
+        Callable<String> prepare =
+                () -> {
+                    RuntimeContext rc = ctx != null ? ctx : RuntimeContext.empty();
+                    String base = currentPrompt != null ? currentPrompt : "";
+                    Supplier<String> assemble =
+                            () -> {
+                                collectWorkspaceMaterials(rc);
+                                return base;
+                            };
+                    Supplier<String> measured =
+                            host == null
+                                    ? assemble
+                                    : () -> host.measurePreparation("prompt.middleware", assemble);
+                    var filesystem = workspaceManager.getFilesystem();
+                    return filesystem == null ? measured.get() : filesystem.readSnapshot(measured);
+                };
+        return host == null
+                ? Mono.fromCallable(prepare).subscribeOn(Schedulers.boundedElastic())
+                : host.blockingPreparation("prompt.queue", prepare);
     }
 
     private void collectWorkspaceMaterials(RuntimeContext rc) {
@@ -281,7 +297,7 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
                                 sessionContext + "\n" + workspaceParagraph),
                         ContextItem.runtimeState(
                                 "session_state",
-                                "harness:session-state",
+                                HarnessContextBuilder.SESSION_STATE_SOURCE_ID,
                                 false,
                                 buildSessionStateSection(rc)),
                         new ContextItem("memory", "workspace:MEMORY.md", memoryContent),
@@ -583,9 +599,8 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
     }
 
     /**
-     * Per-call volatile facts for the tail runtime channel: the session id and the resolved date.
-     * Both change independently of the agent's identity and instructions (a long session crosses
-     * midnight), so they must not sit in the byte-stable system head.
+     * Per-call session facts. The context compiler renders them in the leading system message;
+     * ordinary runtime data retains its existing data channel.
      */
     private String buildSessionStateSection(RuntimeContext rc) {
         String today = LocalDate.now().format(DateTimeFormatter.ofPattern("EEEE MMM d, yyyy"));

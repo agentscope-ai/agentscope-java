@@ -41,6 +41,7 @@ class ModelContextWindowsTest {
 
     @Test
     void resolvesQwenFamilies() {
+        assertEquals(1_000_000, resolve("qwen4-max"));
         assertEquals(1_000_000, resolve("qwen3.8-max"));
         assertEquals(1_000_000, resolve("qwen3.8-flash-1101"));
         // Regression: qwen3.7 was recorded as 131_072 before the series reached 1M.

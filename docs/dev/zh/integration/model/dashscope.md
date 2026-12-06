@@ -59,4 +59,7 @@ Spring Boot 应用可以使用 DashScope starter：
 </dependency>
 ```
 
+配置 DashScope API Key 后，starter 默认使用 `qwen4-max`。可以通过
+`agentscope.dashscope.model-name` 选择其他模型。
+
 完整 builder 选项、formatter、credential 和 registry context 细节见 [模型](/dev/zh/docs/building-blocks/model)。

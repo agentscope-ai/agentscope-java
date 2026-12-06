@@ -15,6 +15,7 @@
  */
 package io.agentscope.durable;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
@@ -32,9 +33,8 @@ public interface ModelExecutionStore extends ModelExecutions {
     /** Records that the provider may have been called. A lease can begin only once. */
     void begin(Lease lease);
 
-    void append(Lease lease, Batch batch);
-
-    void complete(Lease lease, Outcome outcome);
+    /** Publish one complete response and outcome in the same fenced transaction. */
+    void complete(Lease lease, Outcome outcome, JsonNode response);
 
     default Wakeups wakeups() {
         return Wakeups.none();

@@ -137,6 +137,7 @@ class SandboxControlStorageTest {
         MessageBus bus = mock(MessageBus.class);
         AsyncToolRegistry registry = mock(AsyncToolRegistry.class);
         when(bus.inboxDrain(eq("session-a"), anyInt())).thenReturn(Mono.just(List.of()));
+        when(bus.backgroundCompletions(any(), any(), anyInt())).thenReturn(Mono.just(List.of()));
         when(registry.findStale(eq("session-a"), any())).thenReturn(Mono.just(List.of()));
 
         var store =

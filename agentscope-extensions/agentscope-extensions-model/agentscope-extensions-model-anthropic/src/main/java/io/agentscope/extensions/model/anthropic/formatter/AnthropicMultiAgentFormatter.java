@@ -229,10 +229,6 @@ public class AnthropicMultiAgentFormatter extends AnthropicBaseFormatter {
             return List.of();
         }
 
-        return List.of(
-                MessageParam.builder()
-                        .role(MessageParam.Role.USER)
-                        .content(MessageParam.Content.ofBlockParams(contentBlocks))
-                        .build());
+        return List.of(MessageParam.ofUserOfContentBlockParams(contentBlocks));
     }
 }

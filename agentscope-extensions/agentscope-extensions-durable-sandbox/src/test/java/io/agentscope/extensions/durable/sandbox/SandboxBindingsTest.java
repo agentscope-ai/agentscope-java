@@ -118,6 +118,68 @@ class SandboxBindingsTest {
     }
 
     @Test
+    void replacementDispatcherPreparesOnceBeforeAnyToolStarts() throws Exception {
+        var fixture = new Fixture();
+        var settled = new AtomicBoolean(true);
+        var db = directory.resolve("prepare.db");
+        var request = request("after-preparation", "pwd");
+        try (var store = JdbcRecordStore.sqlite(db);
+                var dispatcher = manager(store, fixture, settled)) {
+            dispatcher.requestPreparation(binding);
+            dispatcher.requestPreparation(binding);
+            var executor = dispatcher.executor(binding, tool);
+            assertThrows(DurableException.class, () -> executor.validateStart(request));
+            assertThrows(DurableException.class, () -> executor.prepareStart(request));
+            assertThrows(DurableException.class, () -> executor.startExecution(request));
+            assertEquals(0, fixture.creations.get());
+        }
+        try (var store = JdbcRecordStore.sqlite(db);
+                var replacement = manager(store, fixture, settled)) {
+            replacement.tickPreparation();
+            assertTrue(replacement.status(binding).ready());
+            replacement.tickPreparation();
+            var executor = replacement.executor(binding, tool);
+            executor.validateStart(request);
+            executor.startExecution(request);
+            assertEquals(ExecutionState.SUCCEEDED, terminal(executor, request).state());
+            assertEquals(1, fixture.creations.get());
+        }
+    }
+
+    @Test
+    void preparationAfterAdmissionCannotStrandTheTool() throws Exception {
+        var fixture = new Fixture();
+        var request = request("late-preparation", "printf once >> effects");
+        try (var records = JdbcRecordStore.sqlite(directory.resolve("late-prepare.db"));
+                var worker = manager(records, fixture, new AtomicBoolean());
+                var dispatcher = manager(records, fixture, new AtomicBoolean())) {
+            var executor = worker.executor(binding, tool);
+            executor.prepareStart(request);
+            dispatcher.requestPreparation(binding);
+            dispatcher.tickPreparation();
+            assertEquals(ExecutionState.PENDING, executor.query(request, null).state());
+            assertFalse(Files.exists(fixture.last.root().resolve("effects")));
+            executor.startExecution(request);
+            assertEquals(ExecutionState.SUCCEEDED, terminal(executor, request).state());
+            assertEquals("once", Files.readString(fixture.last.root().resolve("effects")));
+            assertEquals(1, fixture.creations.get());
+        }
+    }
+
+    @Test
+    void deletionCancelsUnstartedPreparation() throws Exception {
+        var fixture = new Fixture();
+        try (var store = JdbcRecordStore.sqlite(directory.resolve("prepare-delete.db"));
+                var dispatcher = manager(store, fixture, new AtomicBoolean(true))) {
+            dispatcher.requestPreparation(binding);
+            dispatcher.requestDeletion(binding);
+            dispatcher.tickPreparation();
+            assertTrue(dispatcher.status(binding).deleted());
+            assertEquals(0, fixture.creations.get());
+        }
+    }
+
+    @Test
     void targetResolutionFailureCanRetryWithoutRecordingAnExternalCreation() throws Exception {
         var fixture = new Fixture();
         var unavailable = new AtomicBoolean(true);

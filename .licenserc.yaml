@@ -16,6 +16,11 @@ header:
       See the License for the specific language governing permissions and
       limitations under the License.
 
+  language:
+    Diff:
+      extensions: [".patch"]
+      comment_style_id: SlashAsterisk
+
   paths-ignore:
     # Configuration files (including example configurations)
     - '**/.env'

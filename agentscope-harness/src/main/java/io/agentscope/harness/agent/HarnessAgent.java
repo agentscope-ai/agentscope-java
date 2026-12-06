@@ -125,6 +125,7 @@ import io.agentscope.harness.agent.skill.curator.SkillPromotionGate;
 import io.agentscope.harness.agent.skill.curator.SkillUsageStore;
 import io.agentscope.harness.agent.skill.curator.SkillVisibilityFilter;
 import io.agentscope.harness.agent.skill.runtime.ShellPathPolicy;
+import io.agentscope.harness.agent.subagent.AsyncSubagent;
 import io.agentscope.harness.agent.subagent.DefaultAgentManager;
 import io.agentscope.harness.agent.subagent.SubagentDeclaration;
 import io.agentscope.harness.agent.subagent.SubagentExecution;
@@ -166,6 +167,7 @@ import java.util.Set;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
@@ -210,6 +212,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
     }
 
     private final ReActAgent delegate;
+    private final String namespaceAgentId;
     private final WorkspaceManager workspaceManager;
     private final BiFunction<String, String, WorkspaceManager> workspaceFactory;
     private final WorkspaceIndex ownedWorkspaceIndex;
@@ -246,6 +249,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
 
     private HarnessAgent(
             ReActAgent delegate,
+            String namespaceAgentId,
             WorkspaceManager workspaceManager,
             BiFunction<String, String, WorkspaceManager> workspaceFactory,
             WorkspaceIndex ownedWorkspaceIndex,
@@ -264,6 +268,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
             WorkspacePathNormalizer pathNormalizer,
             Toolkit ownedMcpToolkit) {
         this.delegate = delegate;
+        this.namespaceAgentId = namespaceAgentId;
         this.ownedMcpToolkit = ownedMcpToolkit;
         this.workspaceManager = workspaceManager;
         this.workspaceFactory = workspaceFactory;
@@ -661,6 +666,16 @@ public class HarnessAgent implements Agent, AutoCloseable {
     @Override
     public String getAgentId() {
         return delegate.getAgentId();
+    }
+
+    /**
+     * Returns the resolved agent id used by Harness storage and background wakeups.
+     *
+     * <p>This is the configured {@link Builder#agentId(String)}, or the agent name when unset. It
+     * can differ from {@link #getAgentId()}, which may be a generated UUID.
+     */
+    public String getNamespaceAgentId() {
+        return namespaceAgentId;
     }
 
     @Override
@@ -1344,6 +1359,28 @@ public class HarnessAgent implements Agent, AutoCloseable {
         return b.build();
     }
 
+    /** Describes a versioned Harness without constructing an Agent or opening a workspace. */
+    public static Definition definition(String name, String version, Supplier<Builder> factory) {
+        return new Definition(name, version, factory, List.of());
+    }
+
+    /** Immutable deployment definition. Each invocation receives a fresh builder from the factory. */
+    public record Definition(
+            String name, String version, Supplier<Builder> factory, List<AsyncSubagent> subagents) {
+        public Definition {
+            if (name == null || name.isBlank() || version == null || version.isBlank())
+                throw new IllegalArgumentException("A Harness definition needs a name and version");
+            Objects.requireNonNull(factory, "factory");
+            subagents = List.copyOf(subagents);
+            if (subagents.stream().map(AsyncSubagent::name).distinct().count() != subagents.size())
+                throw new IllegalArgumentException("Duplicate async subagent name in " + name);
+        }
+
+        public Definition subagents(List<AsyncSubagent> children) {
+            return new Definition(name, version, factory, children);
+        }
+    }
+
     public static Builder builder() {
         return new Builder();
     }
@@ -1595,6 +1632,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
 
         io.agentscope.harness.agent.bus.MessageBus messageBus;
         java.time.Duration asyncToolTimeout;
+        boolean executionHostHandlesAsyncWork;
         io.agentscope.harness.agent.bus.AsyncToolRegistry asyncToolRegistry;
 
         io.agentscope.harness.agent.team.TeamClient teamsModeClient;
@@ -2403,6 +2441,15 @@ public class HarnessAgent implements Agent, AutoCloseable {
         }
 
         /**
+         * Uses the execution host's inbox and tool/delegation lifecycle. The Harness then skips
+         * local background tooling and its workspace bus. Register the host's tools explicitly.
+         */
+        public Builder executionHostHandlesAsyncWork() {
+            this.executionHostHandlesAsyncWork = true;
+            return this;
+        }
+
+        /**
          * Sets the {@link io.agentscope.harness.agent.bus.MessageBus} for inbox-based message delivery.
          * When set, an {@link InboxMiddleware} is automatically registered to drain the session's
          * inbox before each reasoning step.
@@ -2907,6 +2954,17 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 }
             }
 
+            if (executionHostHandlesAsyncWork
+                    && (messageBus != null
+                            || asyncToolTimeout != null
+                            || asyncToolRegistry != null
+                            || teamsModeClient != null
+                            || taskRepository != null
+                            || !subagentDeclarations.isEmpty()
+                            || !customSubagentFactories.isEmpty()))
+                throw new IllegalArgumentException(
+                        "Register asynchronous tools and subagents with the execution host");
+
             PeriodicGate periodicGate =
                     distributedStore != null
                             ? new StoreBackedPeriodicGate(distributedStore.baseStore())
@@ -2955,6 +3013,16 @@ public class HarnessAgent implements Agent, AutoCloseable {
             SandboxContext defaultSandboxContext = null;
             SandboxBackedFilesystem capturedSandboxFs = null;
             if (sandboxFilesystemSpec != null) {
+                if (sandboxFilesystemSpec.getIsolationScope() == IsolationScope.GLOBAL
+                        && !leafSubagent
+                        && !disableSubagents
+                        && model != null) {
+                    throw new IllegalStateException(
+                            "GLOBAL sandbox isolation cannot be combined with subagents: a child"
+                                    + " spawned inside the parent call would block on the lease the"
+                                    + " parent already holds. Use USER/SESSION/AGENT isolation or"
+                                    + " disableSubagents()");
+                }
                 capturedSandboxFs = new SandboxBackedFilesystem();
                 filesystem =
                         filesystemRoutes.isEmpty()
@@ -3011,15 +3079,19 @@ public class HarnessAgent implements Agent, AutoCloseable {
             // ---- MessageBus / AsyncToolRegistry: workspace defaults ----
             // Control data must remain available after a call releases its sandbox.
             AbstractFilesystem controlFilesystem = filesystem;
-            if (capturedSandboxFs != null && (messageBus == null || asyncToolRegistry == null)) {
+            if (!executionHostHandlesAsyncWork
+                    && capturedSandboxFs != null
+                    && (messageBus == null || asyncToolRegistry == null)) {
                 controlFilesystem = new LocalFilesystem(resolvedWorkspace, true);
             }
-            if (messageBus == null && controlFilesystem != null) {
+            if (!executionHostHandlesAsyncWork && messageBus == null && controlFilesystem != null) {
                 messageBus =
                         new io.agentscope.harness.agent.bus.WorkspaceMessageBus(
                                 controlFilesystem, ".agentscope/bus");
             }
-            if (asyncToolRegistry == null && controlFilesystem != null) {
+            if (!executionHostHandlesAsyncWork
+                    && asyncToolRegistry == null
+                    && controlFilesystem != null) {
                 asyncToolRegistry =
                         new io.agentscope.harness.agent.bus.WorkspaceAsyncToolRegistry(
                                 controlFilesystem, ".agentscope/bus/async-tools");
@@ -3160,7 +3232,12 @@ public class HarnessAgent implements Agent, AutoCloseable {
             }
 
             Object capturedSubagentMw = null;
-            if (!leafSubagent && !disableSubagents && model != null) {
+            boolean localSubagents =
+                    !executionHostHandlesAsyncWork
+                            && !leafSubagent
+                            && !disableSubagents
+                            && model != null;
+            if (localSubagents) {
                 if (filesystem != null && !disableDynamicSubagents) {
                     DynamicSubagentsMiddleware dynMw =
                             HarnessAgentBuilderSupport.buildDynamicSubagentsMiddleware(
@@ -3477,7 +3554,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
                     name,
                     resolvedWorkspace,
                     filesystem.getClass().getSimpleName(),
-                    !leafSubagent && !disableSubagents && model != null);
+                    localSubagents);
 
             // ---- Build inner ReActAgent ----
             inner.middleware(new HarnessToolBindings(Collections.unmodifiableMap(frameworkTools)));
@@ -3494,6 +3571,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
 
             return new HarnessAgent(
                     delegate,
+                    resolvedAgentId,
                     wsManager,
                     workspaceFactoryFn,
                     workspaceIndex,

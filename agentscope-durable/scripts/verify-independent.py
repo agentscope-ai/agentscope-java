@@ -53,6 +53,7 @@ run(["-f", "agentscope-durable/pom.xml", "-Pdurable-standalone", "clean", "insta
 run(["-f", "agentscope-durable/pom.xml", "-Pdurable-standalone", "dependency:tree",
      "-DoutputFile=target/durable-dependencies.txt"])
 areas = [ROOT / "agentscope-durable", ROOT / "agentscope-examples/durable",
+         ROOT / "agentscope-examples/super-agent",
          *ROOT.joinpath("agentscope-extensions").glob("agentscope-extensions-durable-*")]
 for area in areas:
     for tree in area.glob("**/target/durable-dependencies.txt"):

@@ -1,4 +1,4 @@
-# Brain + Hands: echo tool
+# Brain and Hands echo with RocketMQ message queues
 
 [简体中文](README.md) · [Back to overview](../../README.en.md)
 
@@ -24,16 +24,20 @@ flowchart LR
 ## Infrastructure
 
 Following the [official RocketMQ quick start](https://rocketmq.apache.org/docs/quick-start/), prepare
-Java 17+, Maven, a reachable RocketMQ 5 **gRPC proxy endpoint** (not the NameServer address),
-and three normal topics:
+Java 17+, Maven, and a LiteTopic-capable Broker with a reachable Cluster Proxy **gRPC endpoint**.
+Provision the NORMAL Turn dispatch Topic and five LITE parent Topics:
 
+- `durable-turn-ready` (NORMAL)
+- `durable-turn-signal`
+- `durable-turn-owner`
 - `durable-hands-commands`
 - `durable-hands-controls`
 - `durable-hands-updates`
 
 Topics and consumer groups derive from the default MQ namespace `durable` and executor route
-`hands`. Groups are `durable-hands-brain`, `durable-hands-worker`, and
-`durable-hands-worker-controls`; grant their producer/consumer access. The script creates no
+`hands`. Configure a consumer group per Topic. The LITE owner group uses an explicit
+subscription and the other LITE groups use wildcard delivery. Grant access as described
+in the [Durable LiteTopic setup](../../../../docs/dev/en/docs/harness/durable.md). The script creates no
 infrastructure and configures no credentials. Production hosts add authentication and TLS to
 `ClientConfiguration`. Do not mix independent Brain databases in one consumer group.
 

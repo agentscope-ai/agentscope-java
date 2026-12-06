@@ -370,7 +370,8 @@ class ToolExecutor {
         }
         final RuntimeContext effectiveRuntimeContext = runtimeContext;
 
-        // Create emitter for streaming
+        // Preserve an emitter supplied for this call alongside the Toolkit callbacks.
+        var callerEmitter = param.getEmitter();
         ToolEmitter toolEmitter =
                 new DefaultToolEmitter(
                         toolCall,
@@ -378,7 +379,7 @@ class ToolExecutor {
                             InvocationRecorder recorder =
                                     InvocationRecorder.from(param.getRuntimeContext());
                             if (recorder != null)
-                                recorder.append(
+                                recorder.observation(
                                         "tool/chunk",
                                         Map.of(
                                                 "toolCallId",
@@ -390,6 +391,12 @@ class ToolExecutor {
                             if (executionCallback != null)
                                 invokeChunkCallback(
                                         "internal", executionCallback::onProgress, use, chunk);
+                            if (callerEmitter != NoOpToolEmitter.INSTANCE)
+                                invokeChunkCallback(
+                                        "caller",
+                                        (ignored, value) -> callerEmitter.emit(value),
+                                        use,
+                                        chunk);
                             if (userChunkCallback != null)
                                 invokeChunkCallback("user", userChunkCallback, use, chunk);
                         });

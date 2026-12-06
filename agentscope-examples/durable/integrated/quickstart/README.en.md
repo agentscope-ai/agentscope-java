@@ -41,6 +41,8 @@ contain the same Turn ID and `SUCCEEDED`; the first has `modelInvocations=1`, th
 the Run and model-call records remain queryable. To inspect persistent data, run the JAR directly
 with a fixed `--durable.quickstart.data-directory`.
 
+To delegate work from a Turn to background workers, declare the workers on the router and register its root definition with the same `DurableRuntime`. The [Durable guide](../../../../docs/dev/en/docs/harness/durable.md#detached-jobs) shows the setup for local and remote workers.
+
 ## Module and configuration
 
 Standalone Maven module `agentscope-durable-example-quickstart`, packaged as

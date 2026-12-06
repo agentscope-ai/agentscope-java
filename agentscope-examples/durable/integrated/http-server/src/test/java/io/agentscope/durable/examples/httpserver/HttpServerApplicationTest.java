@@ -85,6 +85,24 @@ class HttpServerApplicationTest {
         assertThat(forbiddenNamespaceStatus(base, key, turnId)).isEqualTo(403);
     }
 
+    @Test
+    void servesTheJobClientAndItsApprovalApiBinding() throws Exception {
+        var base = URI.create("http://127.0.0.1:" + port);
+        var http = HttpClient.newHttpClient();
+        var page =
+                http.send(
+                        HttpRequest.newBuilder(base.resolve("/jobs.html")).build(),
+                        HttpResponse.BodyHandlers.ofString());
+        assertThat(page.statusCode()).isEqualTo(200);
+        assertThat(page.body()).contains("Durable Jobs", "./jobs.js");
+        var script =
+                http.send(
+                        HttpRequest.newBuilder(base.resolve("/jobs.js")).build(),
+                        HttpResponse.BodyHandlers.ofString());
+        assertThat(script.statusCode()).isEqualTo(200);
+        assertThat(script.body()).contains("listJobs", "RESPOND");
+    }
+
     private static String readFirstSseCursor(URI base, SessionKey key, String turnId)
             throws Exception {
         var response =

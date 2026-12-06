@@ -40,6 +40,34 @@ AnthropicChatModel model = AnthropicChatModel.builder()
     .build();
 ```
 
+## Messages API 版本
+
+请求默认使用 Anthropic API `2026-10-21`。该版本拒绝 `temperature`、
+`top_p` 和 `top_k`，包括通过 `additionalBodyParam` 配置的值。
+AgentScope 会在发送请求前报告这些配置。该版本也拒绝 assistant 消息中直接包含文档，
+以及 user 文本带有非空引用的情况，包括搜索结果和文档内容中的文本。请将文档放在 user 消息中。
+
+如果模型或网关支持旧版 API，可以显式设置 `anthropic-version` 来保留采样设置：
+
+```java
+import io.agentscope.core.model.GenerateOptions;
+
+GenerateOptions legacyOptions = GenerateOptions.builder()
+    .additionalHeader("anthropic-version", "2023-06-01")
+    .temperature(0.2)
+    .build();
+```
+
+可将这些选项传给 `AnthropicChatModel.Builder.defaultOptions(legacyOptions)`，
+也可在单次模型调用中传入。单次调用配置的版本覆盖模型默认版本，头名称不区分大小写。
+省略版本头即可使用默认值。显式设置版本头时请提供非空白值。流式和非流式调用使用相同规则。
+
+自定义 formatter 构造 SDK 消息时，可以使用 `MessageParam.ofUser(...)`、
+`MessageParam.ofAssistant(...)` 或对应的 `…OfContentBlockParams(...)` 工厂方法。
+对话开头的系统指令继续使用顶层 `system` 字段。
+
+如果 HTTP 错误包含服务端错误码或请求 ID，AgentScope 会在失败信息中附上可用的字段。
+
 ## 服务端工具
 
 Anthropic 内置工具由 Anthropic 在模型服务端执行，不会进入 AgentScope 本地 Toolkit。使用 SDK

@@ -31,6 +31,7 @@ import java.util.function.Function;
 
 /** Durable asynchronous child Turns through the ordinary Executor/result-application boundary. */
 public final class DelegationExecutor implements Executor {
+    static final String CHILD_THREAD_PREFIX = "child-";
     private final SessionBackend backend;
     private final Function<ExecutionRequest, DelegationTarget> targets;
 
@@ -58,7 +59,8 @@ public final class DelegationExecutor implements Executor {
     public static ThreadKey childThread(ExecutionRequest request) {
         return new ThreadKey(
                 request.session(),
-                "child-" + DurableJson.hash(List.of(request.thread(), request.executionId())));
+                CHILD_THREAD_PREFIX
+                        + DurableJson.hash(List.of(request.thread(), request.executionId())));
     }
 
     @Override
@@ -95,15 +97,11 @@ public final class DelegationExecutor implements Executor {
                         DurableException.Code.CONFLICT, "Delegation has no child or cancellation");
             return new ExecutionResult(ExecutionState.CANCELLED, null, null, null);
         }
-        var turn = backend.turn(child.thread(), child.turnId());
-        ExecutionState state =
-                switch (turn.status()) {
-                    case SUCCEEDED -> ExecutionState.SUCCEEDED;
-                    case FAILED -> ExecutionState.FAILED;
-                    case CANCELLED -> ExecutionState.CANCELLED;
-                    default -> ExecutionState.RUNNING;
-                };
-        return new ExecutionResult(state, turn.turnId(), turn.output(), turn.error());
+        var result =
+                backend.execution(view.parent().thread(), view.parent().executionId()).result();
+        return result.state().terminal()
+                ? result
+                : new ExecutionResult(ExecutionState.RUNNING, child.turnId(), null, null);
     }
 
     @Override

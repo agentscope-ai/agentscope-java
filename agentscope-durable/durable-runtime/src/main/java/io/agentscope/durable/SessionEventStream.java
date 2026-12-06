@@ -22,9 +22,8 @@ import io.agentscope.durable.DurableTypes.PublicEvent;
 import io.agentscope.durable.DurableTypes.Snapshot;
 import java.time.Duration;
 import java.util.Objects;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
@@ -48,7 +47,7 @@ public final class SessionEventStream implements AutoCloseable {
         /** No event was available before the stream waits for a change. */
         default void idle() {}
 
-        /** The supplied cursor expired and the consumer must replace its local projection. */
+        /** Initialize or replace the local projection at the snapshot cursor. */
         default void reset(Snapshot snapshot) {
             throw new DurableException(
                     DurableException.Code.CURSOR_EXPIRED, "Event stream requires a fresh snapshot");
@@ -57,23 +56,39 @@ public final class SessionEventStream implements AutoCloseable {
 
     private final DurableSession session;
     private final EventFilter filter;
+    private final Snapshot initialSnapshot;
     private final EventPage firstPage;
-    private final ConcurrentLinkedQueue<LiveEvent> live = new ConcurrentLinkedQueue<>();
-    private final Set<String> completedMessages = ConcurrentHashMap.newKeySet();
-    private final Set<String> completedToolCalls = ConcurrentHashMap.newKeySet();
+    private final ArrayBlockingQueue<LiveEvent> live =
+            new ArrayBlockingQueue<>(EventStreamOptions.LIVE_BUFFER_CAPACITY);
+    private final LivePreviewState previews = new LivePreviewState();
     private final AutoCloseable liveSubscription;
+    private final ArrayBlockingQueue<SessionEventPush.Update> commits =
+            new ArrayBlockingQueue<>(256);
+    private final ArrayBlockingQueue<Boolean> changed = new ArrayBlockingQueue<>(1);
+    private final AtomicBoolean repair = new AtomicBoolean();
+    private final AutoCloseable pushSubscription;
+
     private final AtomicBoolean started = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
     private volatile SessionEventClient reader;
-
-    SessionEventStream(DurableSession session, EventFilter filter, String cursor) {
-        this(session, filter, EventStreamOptions.legacy(cursor));
-    }
 
     SessionEventStream(DurableSession session, EventFilter filter, EventStreamOptions options) {
         this.session = Objects.requireNonNull(session);
         this.filter = Objects.requireNonNull(filter);
         Objects.requireNonNull(options);
+        var push = session.sessionEventPush();
+        AutoCloseable pushed =
+                push == null
+                        ? null
+                        : push.subscribe(
+                                session.key(),
+                                update -> {
+                                    if (!closed.get()) {
+                                        if (update.repair() || !commits.offer(update))
+                                            repair.set(true);
+                                        changed.offer(true);
+                                    }
+                                });
         AutoCloseable subscription = () -> {};
         if (!options.deltas().isEmpty()) {
             try {
@@ -82,18 +97,28 @@ public final class SessionEventStream implements AutoCloseable {
                                 .subscribe(
                                         event -> {
                                             if (!closed.get()
+                                                    && session.key().equals(event.session())
                                                     && filter.matches(event)
-                                                    && options.accepts(event)) live.add(event);
+                                                    && options.accepts(event)) {
+                                                live.offer(event);
+                                                changed.offer(true);
+                                            }
                                         });
             } catch (RuntimeException error) {
                 logLiveFailure(error);
             }
         }
         try {
-            this.firstPage = session.listEvents(filter, options.cursor(), PAGE_SIZE);
+            initialSnapshot = options.startsFromSnapshot() ? session.snapshot(filter) : null;
+            if (initialSnapshot != null && !options.deltas().isEmpty())
+                previews.seed(initialSnapshot);
+            String start = initialSnapshot == null ? options.cursor() : initialSnapshot.cursor();
+            firstPage = session.listEvents(filter, start, PAGE_SIZE);
             this.liveSubscription = subscription;
+            this.pushSubscription = pushed;
         } catch (RuntimeException error) {
             close(subscription);
+            if (pushed != null) close(pushed);
             throw error;
         }
     }
@@ -160,9 +185,14 @@ public final class SessionEventStream implements AutoCloseable {
         SessionEventClient current = null;
         long until = duration == null ? 0 : System.nanoTime() + duration.toNanos();
         try {
+            if (initialSnapshot != null) sink.reset(initialSnapshot);
             for (var event : firstPage.events()) {
                 if (closed.get()) return;
                 durable(sink, event);
+            }
+            if (pushSubscription != null) {
+                transferPushed(sink, until, pollInterval);
+                return;
             }
             boolean replayCaughtUp = Objects.equals(firstPage.cursor(), firstPage.highWatermark());
             if (replayCaughtUp) drainLive(sink);
@@ -180,15 +210,17 @@ public final class SessionEventStream implements AutoCloseable {
                             },
                             event -> durable(sink, event));
             reader = current;
+            current.replayThrough(firstPage.highWatermarkSequence());
             if (closed.get()) return;
             while (!closed.get()) {
+                String before = current.cursor();
                 int delivered = current.poll();
+                if (reset.get()) return;
                 replayCaughtUp = replayCaughtUp || current.replayCaughtUp();
                 if (replayCaughtUp) delivered += drainLive(sink);
-                if (reset.get()) return;
                 if (filter.threadId() != null) sink.cursor(current.cursor());
                 if (expired(until)) return;
-                if (delivered == 0) {
+                if (delivered == 0 && Objects.equals(before, current.cursor())) {
                     sink.idle();
                     current.awaitChanges(waitTime(until, pollInterval));
                 }
@@ -200,26 +232,105 @@ public final class SessionEventStream implements AutoCloseable {
         } finally {
             reader = null;
             if (current != null) current.close();
-            close(liveSubscription);
+            closeSubscriptions();
             closed.set(true);
+            live.clear();
+        }
+    }
+
+    private void transferPushed(Sink sink, long until, Duration pollInterval)
+            throws InterruptedException {
+        var position = new PushPosition(firstPage.cursor(), firstPage.scannedSequence());
+        long initialThrough = Long.parseLong(firstPage.highWatermarkSequence());
+        if (position.sequence < initialThrough && !recover(sink, position, initialThrough, until))
+            return;
+        if (filter.threadId() != null) sink.cursor(position.cursor);
+        while (!closed.get() && !expired(until)) {
+            if (repair.getAndSet(false) && !recover(sink, position, 0, until)) return;
+            for (int i = 0; i < 256 && !closed.get(); i++) {
+                var update = commits.poll();
+                if (update == null) break;
+                var event = filter.threadId() == null ? update.event() : update.threadEvent();
+                if (update.event() == null) {
+                    long through =
+                            filter.threadId() == null
+                                    ? update.through()
+                                    : SessionEventCursor.decode(session.key(), update.cursor())
+                                            .path(filter.threadId())
+                                            .asLong();
+                    if (through > position.sequence && !recover(sink, position, through, until))
+                        return;
+                } else if (event != null
+                        && (filter.threadId() == null
+                                || filter.threadId().equals(event.threadId()))) {
+                    long sequence = Long.parseLong(event.sequence());
+                    if (sequence > position.sequence + 1
+                            && !recover(sink, position, sequence, until)) return;
+                    if (sequence > position.sequence) {
+                        if (filter.matches(event)) durable(sink, event);
+                        position.advance(event.cursor(), event.sequence());
+                    }
+                }
+            }
+            drainLive(sink);
+            if (filter.threadId() != null) sink.cursor(position.cursor);
+            if (closed.get() || expired(until)) return;
+            if (changed.poll(waitTime(until, pollInterval).toMillis(), TimeUnit.MILLISECONDS)
+                    == null) sink.idle();
+        }
+    }
+
+    private boolean recover(Sink sink, PushPosition position, long through, long until) {
+        try {
+            do {
+                if (closed.get() || expired(until)) return false;
+                var page = session.listEvents(filter, position.cursor, PAGE_SIZE);
+                through = Math.max(through, Long.parseLong(page.highWatermarkSequence()));
+                for (var event : page.events()) {
+                    if (closed.get()) return false;
+                    durable(sink, event);
+                }
+                long before = position.sequence;
+                position.advance(page.cursor(), page.scannedSequence());
+                if (position.sequence >= through) return true;
+                if (position.sequence == before)
+                    throw new DurableException(
+                            DurableException.Code.UNAVAILABLE,
+                            "Committed event gap is not readable");
+            } while (!closed.get());
+            return false;
+        } catch (DurableException error) {
+            if (error.code() != DurableException.Code.CURSOR_EXPIRED) throw error;
+            sink.reset(session.snapshot(filter));
+            return false;
+        }
+    }
+
+    private static final class PushPosition {
+        private String cursor;
+        private long sequence;
+
+        private PushPosition(String cursor, String sequence) {
+            advance(cursor, sequence);
+        }
+
+        private void advance(String cursor, String sequence) {
+            this.cursor = cursor;
+            this.sequence = Long.parseLong(sequence);
         }
     }
 
     private void durable(Sink sink, PublicEvent event) {
-        if ("message.completed".equals(event.type()))
-            completedMessages.add(event.data().path("messageId").asText());
-        if ("tool.call.updated".equals(event.type()))
-            completedToolCalls.add(event.data().path("callId").asText());
+        previews.committed(event);
         sink.accept(event);
     }
 
     private int drainLive(Sink sink) {
         int delivered = 0;
-        for (LiveEvent event; (event = live.poll()) != null; ) {
-            String messageId = event.data().path("messageId").asText(null);
-            if (messageId != null && completedMessages.contains(messageId)) continue;
-            String toolCallId = event.data().path("toolCallId").asText(null);
-            if (toolCallId != null && completedToolCalls.contains(toolCallId)) continue;
+        for (int i = 0; i < EventStreamOptions.LIVE_BUFFER_CAPACITY; i++) {
+            LiveEvent event = live.poll();
+            if (event == null || closed.get()) break;
+            if (!previews.accepts(event)) continue;
             sink.live(event);
             delivered++;
         }
@@ -244,7 +355,15 @@ public final class SessionEventStream implements AutoCloseable {
         if (!closed.compareAndSet(false, true)) return;
         var current = reader;
         if (current != null) current.close();
+        closeSubscriptions();
+        changed.offer(true);
+        live.clear();
+        commits.clear();
+    }
+
+    private void closeSubscriptions() {
         close(liveSubscription);
+        if (pushSubscription != null) close(pushSubscription);
     }
 
     private static void close(AutoCloseable resource) {
