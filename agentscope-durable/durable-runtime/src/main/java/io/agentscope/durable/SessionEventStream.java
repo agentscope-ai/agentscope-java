@@ -54,6 +54,13 @@ public final class SessionEventStream implements AutoCloseable {
         }
     }
 
+    /** Whether the next poll can make progress without waiting for a notification or timer. */
+    public enum PollStatus {
+        MORE,
+        IDLE,
+        CLOSED
+    }
+
     private final DurableSession session;
     private final EventFilter filter;
     private final Snapshot initialSnapshot;
@@ -71,6 +78,7 @@ public final class SessionEventStream implements AutoCloseable {
     private final AtomicBoolean started = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
     private volatile SessionEventClient reader;
+    private volatile Runnable wakeup = () -> {};
 
     SessionEventStream(DurableSession session, EventFilter filter, EventStreamOptions options) {
         this.session = Objects.requireNonNull(session);
@@ -86,7 +94,7 @@ public final class SessionEventStream implements AutoCloseable {
                                     if (!closed.get()) {
                                         if (update.repair() || !commits.offer(update))
                                             repair.set(true);
-                                        changed.offer(true);
+                                        signalChange();
                                     }
                                 });
         AutoCloseable subscription = () -> {};
@@ -101,7 +109,7 @@ public final class SessionEventStream implements AutoCloseable {
                                                     && filter.matches(event)
                                                     && options.accepts(event)) {
                                                 live.offer(event);
-                                                changed.offer(true);
+                                                signalChange();
                                             }
                                         });
             } catch (RuntimeException error) {
@@ -179,131 +187,192 @@ public final class SessionEventStream implements AutoCloseable {
             throw new IllegalArgumentException("Positive stream duration required");
         if (pollInterval.toMillis() < 1)
             throw new IllegalArgumentException("Positive poll interval required");
+
+        var poller = poller(sink, () -> {});
+        long until = duration == null ? 0 : System.nanoTime() + duration.toNanos();
+        try (this) {
+            while (!expired(until)) {
+                changed.clear();
+                var status = poller.poll();
+                if (status == PollStatus.CLOSED) return;
+                if (status == PollStatus.IDLE && !expired(until)) {
+                    sink.idle();
+                    changed.poll(waitTime(until, pollInterval).toMillis(), TimeUnit.MILLISECONDS);
+                }
+            }
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Open a single-consumer poller. The wakeup callback may run on a publisher thread and should
+     * only signal availability. Hosts should also poll on a timer to recover from missed wakeups.
+     */
+    public Poller poller(Sink sink, Runnable onChange) {
+        Objects.requireNonNull(sink);
+        Objects.requireNonNull(onChange);
         if (!started.compareAndSet(false, true))
             throw new IllegalStateException("Event stream already transferred");
-        if (closed.get()) return;
-        SessionEventClient current = null;
-        long until = duration == null ? 0 : System.nanoTime() + duration.toNanos();
-        try {
+        wakeup = onChange;
+        return new Poller(sink);
+    }
+
+    /** Reads bounded batches without waiting for the next event. Backend reads can block. */
+    public final class Poller {
+        private final Sink sink;
+        private final PushPosition position =
+                new PushPosition(firstPage.cursor(), firstPage.scannedSequence());
+        private long recoverThrough = -1;
+        private boolean initialized;
+        private boolean replayCaughtUp;
+        private boolean reset;
+
+        private Poller(Sink sink) {
+            this.sink = sink;
+        }
+
+        /** Poll serially until closed, and close the owning stream when done. */
+        public PollStatus poll() {
+            if (closed.get() || reset) return PollStatus.CLOSED;
+            try {
+                if (!initialized) return initialize();
+                return pushSubscription == null ? pollBackend() : pollPushed();
+            } catch (IllegalStateException error) {
+                if (closed.get()) return PollStatus.CLOSED;
+                throw error;
+            }
+        }
+
+        private PollStatus initialize() {
+            initialized = true;
             if (initialSnapshot != null) sink.reset(initialSnapshot);
             for (var event : firstPage.events()) {
-                if (closed.get()) return;
+                if (closed.get()) return PollStatus.CLOSED;
                 durable(sink, event);
             }
             if (pushSubscription != null) {
-                transferPushed(sink, until, pollInterval);
-                return;
+                long high = Long.parseLong(firstPage.highWatermarkSequence());
+                if (high > position.sequence) recoverThrough = high;
+                else cursor(position.cursor);
+            } else {
+                replayCaughtUp = Objects.equals(firstPage.cursor(), firstPage.highWatermark());
+                if (replayCaughtUp) drainLive(sink);
+                cursor(firstPage.cursor());
             }
-            boolean replayCaughtUp = Objects.equals(firstPage.cursor(), firstPage.highWatermark());
-            if (replayCaughtUp) drainLive(sink);
-            if (filter.threadId() != null) sink.cursor(firstPage.cursor());
-            if (closed.get() || expired(until)) return;
-            var reset = new AtomicBoolean();
-            current =
-                    new SessionEventClient(
-                            session,
-                            filter,
-                            firstPage.cursor(),
-                            snapshot -> {
-                                reset.set(true);
-                                sink.reset(snapshot);
-                            },
-                            event -> durable(sink, event));
-            reader = current;
-            current.replayThrough(firstPage.highWatermarkSequence());
-            if (closed.get()) return;
-            while (!closed.get()) {
-                String before = current.cursor();
-                int delivered = current.poll();
-                if (reset.get()) return;
-                replayCaughtUp = replayCaughtUp || current.replayCaughtUp();
-                if (replayCaughtUp) delivered += drainLive(sink);
-                if (filter.threadId() != null) sink.cursor(current.cursor());
-                if (expired(until)) return;
-                if (delivered == 0 && Objects.equals(before, current.cursor())) {
-                    sink.idle();
-                    current.awaitChanges(waitTime(until, pollInterval));
+            return PollStatus.MORE;
+        }
+
+        private PollStatus pollBackend() {
+            var current = reader;
+            if (current == null) {
+                current =
+                        new SessionEventClient(
+                                session,
+                                filter,
+                                firstPage.cursor(),
+                                this::reset,
+                                event -> durable(sink, event),
+                                SessionEventStream.this::signalChange);
+                current.replayThrough(firstPage.highWatermarkSequence());
+                reader = current;
+                if (closed.get()) {
+                    current.close();
+                    return PollStatus.CLOSED;
                 }
             }
-        } catch (IllegalStateException error) {
-            if (!closed.get()) throw error;
-        } catch (InterruptedException error) {
-            Thread.currentThread().interrupt();
-        } finally {
-            reader = null;
-            if (current != null) current.close();
-            closeSubscriptions();
-            closed.set(true);
-            live.clear();
+            String before = current.cursor();
+            int delivered = current.poll();
+            if (reset) return PollStatus.CLOSED;
+            replayCaughtUp |= current.replayCaughtUp();
+            if (replayCaughtUp) delivered += drainLive(sink);
+            cursor(current.cursor());
+            return delivered > 0 || !Objects.equals(before, current.cursor())
+                    ? PollStatus.MORE
+                    : PollStatus.IDLE;
         }
-    }
 
-    private void transferPushed(Sink sink, long until, Duration pollInterval)
-            throws InterruptedException {
-        var position = new PushPosition(firstPage.cursor(), firstPage.scannedSequence());
-        long initialThrough = Long.parseLong(firstPage.highWatermarkSequence());
-        if (position.sequence < initialThrough && !recover(sink, position, initialThrough, until))
-            return;
-        if (filter.threadId() != null) sink.cursor(position.cursor);
-        while (!closed.get() && !expired(until)) {
-            if (repair.getAndSet(false) && !recover(sink, position, 0, until)) return;
-            for (int i = 0; i < 256 && !closed.get(); i++) {
+        private PollStatus pollPushed() {
+            if (repair.getAndSet(false)) recoverThrough = Math.max(0, recoverThrough);
+            if (recoverThrough >= 0) return recover();
+            int processed = 0;
+            for (; processed < PAGE_SIZE && !closed.get(); processed++) {
                 var update = commits.poll();
                 if (update == null) break;
-                var event = filter.threadId() == null ? update.event() : update.threadEvent();
-                if (update.event() == null) {
-                    long through =
-                            filter.threadId() == null
-                                    ? update.through()
-                                    : SessionEventCursor.decode(session.key(), update.cursor())
-                                            .path(filter.threadId())
-                                            .asLong();
-                    if (through > position.sequence && !recover(sink, position, through, until))
-                        return;
-                } else if (event != null
-                        && (filter.threadId() == null
-                                || filter.threadId().equals(event.threadId()))) {
-                    long sequence = Long.parseLong(event.sequence());
-                    if (sequence > position.sequence + 1
-                            && !recover(sink, position, sequence, until)) return;
-                    if (sequence > position.sequence) {
-                        if (filter.matches(event)) durable(sink, event);
-                        position.advance(event.cursor(), event.sequence());
-                    }
-                }
+                if (apply(update)) return recover();
             }
-            drainLive(sink);
-            if (filter.threadId() != null) sink.cursor(position.cursor);
-            if (closed.get() || expired(until)) return;
-            if (changed.poll(waitTime(until, pollInterval).toMillis(), TimeUnit.MILLISECONDS)
-                    == null) sink.idle();
+            int delivered = drainLive(sink);
+            cursor(position.cursor);
+            return processed > 0 || delivered > 0 ? PollStatus.MORE : PollStatus.IDLE;
         }
-    }
 
-    private boolean recover(Sink sink, PushPosition position, long through, long until) {
-        try {
-            do {
-                if (closed.get() || expired(until)) return false;
+        private boolean apply(SessionEventPush.Update update) {
+            if (update.event() == null) {
+                long through =
+                        filter.threadId() == null
+                                ? update.through()
+                                : SessionEventCursor.decode(session.key(), update.cursor())
+                                        .path(filter.threadId())
+                                        .asLong();
+                if (through > position.sequence) recoverThrough = through;
+                return recoverThrough >= 0;
+            }
+            var event = filter.threadId() == null ? update.event() : update.threadEvent();
+            if (event == null
+                    || filter.threadId() != null && !filter.threadId().equals(event.threadId()))
+                return false;
+            long sequence = Long.parseLong(event.sequence());
+            if (sequence > position.sequence + 1) {
+                recoverThrough = sequence;
+                return true;
+            }
+            if (sequence > position.sequence) {
+                if (filter.matches(event)) durable(sink, event);
+                position.advance(event.cursor(), event.sequence());
+            }
+            return false;
+        }
+
+        private PollStatus recover() {
+            try {
                 var page = session.listEvents(filter, position.cursor, PAGE_SIZE);
-                through = Math.max(through, Long.parseLong(page.highWatermarkSequence()));
+                recoverThrough =
+                        Math.max(recoverThrough, Long.parseLong(page.highWatermarkSequence()));
                 for (var event : page.events()) {
-                    if (closed.get()) return false;
+                    if (closed.get()) return PollStatus.CLOSED;
                     durable(sink, event);
                 }
                 long before = position.sequence;
                 position.advance(page.cursor(), page.scannedSequence());
-                if (position.sequence >= through) return true;
-                if (position.sequence == before)
+                if (position.sequence >= recoverThrough) {
+                    recoverThrough = -1;
+                    cursor(position.cursor);
+                } else if (position.sequence == before) {
                     throw new DurableException(
                             DurableException.Code.UNAVAILABLE,
                             "Committed event gap is not readable");
-            } while (!closed.get());
-            return false;
-        } catch (DurableException error) {
-            if (error.code() != DurableException.Code.CURSOR_EXPIRED) throw error;
-            sink.reset(session.snapshot(filter));
-            return false;
+                }
+                return PollStatus.MORE;
+            } catch (DurableException error) {
+                if (error.code() != DurableException.Code.CURSOR_EXPIRED) throw error;
+                reset(session.snapshot(filter));
+                return PollStatus.CLOSED;
+            }
         }
+
+        private void cursor(String value) {
+            if (filter.threadId() != null) sink.cursor(value);
+        }
+
+        private void reset(Snapshot snapshot) {
+            sink.reset(snapshot);
+            reset = true;
+        }
+    }
+
+    private void signalChange() {
+        changed.offer(true);
+        wakeup.run();
     }
 
     private static final class PushPosition {
@@ -356,7 +425,7 @@ public final class SessionEventStream implements AutoCloseable {
         var current = reader;
         if (current != null) current.close();
         closeSubscriptions();
-        changed.offer(true);
+        signalChange();
         live.clear();
         commits.clear();
     }

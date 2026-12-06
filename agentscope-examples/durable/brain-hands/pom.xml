@@ -28,8 +28,8 @@
     <packaging>pom</packaging>
     <name>AgentScope Durable - Brain Hands Examples</name>
     <modules>
-        <module>echo-tool</module>
-        <module>sse-echo-tool</module>
+        <module>mcp-tool</module>
+        <module>sse-sandbox-tests</module>
         <module>tool-in-sandbox</module>
     </modules>
 </project>

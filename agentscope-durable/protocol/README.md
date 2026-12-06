@@ -495,11 +495,11 @@ mvn -T1 -f agentscope-durable/pom.xml -pl durable-runtime -am spotless:check
 
 The Surefire option allows upstream modules without the named tests to participate;
 confirm that both named test classes actually run. For HTTP boundaries and public
-operations, run the existing HTTP extension tests:
+operations, run the HTTP contract tests in the AgentScope adapter module:
 
 ```bash
 mvn -T1 -f agentscope-durable/pom.xml -Pdurable-standalone \
-  -pl :agentscope-extensions-durable-http -am test
+  -pl :agentscope-durable-adapter-harness-agentscope -am test
 ```
 
 For the broader Durable build and isolated dependency check, use the
