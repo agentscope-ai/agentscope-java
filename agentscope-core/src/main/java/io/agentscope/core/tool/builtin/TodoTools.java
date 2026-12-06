@@ -26,11 +26,14 @@ import io.agentscope.core.state.Task;
 import io.agentscope.core.state.TaskContextState;
 import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.ToolParam;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 
 /**
  * Built-in task-list tool that lets the agent maintain a structured todo list for the current
@@ -194,39 +197,77 @@ public class TodoTools {
                                 "context.state_revision",
                                 revision,
                                 "context.representation",
-                                checklist ? "full" : "receipt"))
+                                checklist ? "full" : "receipt",
+                                "context.args_digest",
+                                argsDigest(items)))
                 .withState(ToolResultState.SUCCESS);
     }
 
-    /** Checks whether replayed TODO arguments describe the current checklist in order. */
-    public static boolean matchesTasks(Object todos, List<Task> tasks) {
-        if (tasks == null || !(todos instanceof List<?> items) || items.size() != tasks.size()) {
-            return false;
+    /**
+     * Digest of the todo arguments a write accepted, or {@code null} for any other shape. Only the
+     * supplied fields take part, so nothing carried over from an earlier revision can make a
+     * replayed call look different from the one its receipt was issued for.
+     */
+    public static String argsDigest(Object todos) {
+        if (!(todos instanceof List<?> items)) {
+            return null;
         }
-        var expected = tasks.iterator();
+        StringBuilder canonical = new StringBuilder();
         for (Object item : items) {
-            if (!matchesTask(expected.next(), item)) {
-                return false;
+            String[] fields = itemFields(item);
+            if (fields == null) {
+                return null;
             }
+            // write() rejects an invalid status and blank content, so neither gets a digest.
+            Task.State state = parseState(fields[1]);
+            if (state == null || fields[0] == null || fields[0].isBlank()) {
+                return null;
+            }
+            appendField(canonical, state.name());
+            appendField(canonical, fields[0]);
+            appendField(canonical, normalizePriority(fields[2]));
         }
-        return true;
+        try {
+            return HexFormat.of()
+                    .formatHex(
+                            MessageDigest.getInstance("SHA-256")
+                                    .digest(canonical.toString().getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 is not available", e);
+        }
     }
 
-    private static boolean matchesTask(Task task, Object item) {
+    /** The content, status and priority an item supplies, or {@code null} for any other shape. */
+    private static String[] itemFields(Object item) {
+        Object content;
+        Object status;
+        Object priority;
         if (item instanceof Map<?, ?> args) {
-            return matchesTask(task, args.get("content"), args.get("status"), args.get("priority"));
+            content = args.get("content");
+            status = args.get("status");
+            priority = args.get("priority");
+        } else if (item instanceof TodoItem todo) {
+            content = todo.getContent();
+            status = todo.getStatus();
+            priority = todo.getPriority();
+        } else {
+            return null;
         }
-        return item instanceof TodoItem todo
-                && matchesTask(task, todo.getContent(), todo.getStatus(), todo.getPriority());
+        if (!(content == null || content instanceof String)
+                || !(status == null || status instanceof String)
+                || !(priority == null || priority instanceof String)) {
+            return null;
+        }
+        return new String[] {(String) content, (String) status, (String) priority};
     }
 
-    private static boolean matchesTask(Task task, Object content, Object status, Object priority) {
-        return task.getSubject().equals(content)
-                && (status == null || status instanceof String)
-                && parseState((String) status) == task.getState()
-                && (priority == null || priority instanceof String)
-                && Objects.equals(
-                        normalizePriority((String) priority), task.getMetadata().get("priority"));
+    /** Appends {@code value} length-prefixed, or {@code -} for null, so no value can forge a field. */
+    private static void appendField(StringBuilder canonical, String value) {
+        if (value == null) {
+            canonical.append('-');
+        } else {
+            canonical.append(value.length()).append(':').append(value);
+        }
     }
 
     /** Formats the immutable tool receipt for a given task revision and list. */

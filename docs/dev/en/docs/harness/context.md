@@ -154,7 +154,7 @@ Enable Todo when the Agent should maintain its work list:
 agentBuilder.enableTaskList();
 ```
 
-The `todo_write` tool updates `TaskContextState` and returns an immutable short receipt. Earlier receipts stay unchanged in conversation history so the model can reuse the request prefix. Harness uses the latest call and receipt while they still describe the current checklist. If either is missing or truncated, the receipt is stale, or the arguments differ from the stored tasks, Harness reconstructs `<TASK_STATE>` from state. Todo state survives conversation compaction.
+The `todo_write` tool updates `TaskContextState` and returns an immutable short receipt that records the revision and a digest of the arguments it accepted. Earlier receipts stay unchanged in conversation history so the model can reuse the request prefix. Harness uses the latest call and receipt while the revision is current and the call still hashes to the digest on its receipt. If the call is missing or its arguments no longer match that digest, if the receipt is missing or has lost its tracking metadata, or if the receipt is stale, Harness reconstructs `<TASK_STATE>` from state. Replacing only the receipt text, as eviction does, does not trigger a rebuild. Todo state survives conversation compaction.
 
 ### Optional task information
 

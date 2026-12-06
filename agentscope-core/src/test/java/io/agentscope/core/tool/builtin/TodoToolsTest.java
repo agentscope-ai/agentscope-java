@@ -17,6 +17,9 @@ package io.agentscope.core.tool.builtin;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
@@ -32,6 +35,7 @@ import io.agentscope.core.state.TaskContextState;
 import io.agentscope.core.state.TaskRequirement;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.tool.builtin.TodoTools.TodoItem;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
@@ -97,6 +101,9 @@ class TodoToolsTest {
                 state.getTasksContext().getRevision(),
                 result.getMetadata().get("context.state_revision"));
         assertEquals("receipt", result.getMetadata().get("context.representation"));
+        assertEquals(
+                TodoTools.argsDigest(List.of(new TodoItem("Task", "pending", null))),
+                result.getMetadata().get("context.args_digest"));
         String legacy = tool.todoWrite(List.of(new TodoItem("Task", "pending", null)), state);
         assertEquals(TodoTools.render(state.getTasksContext().getTasks()), legacy);
         assertTrue(legacy.contains("- [ ] Task"));
@@ -262,8 +269,83 @@ class TodoToolsTest {
     }
 
     @Test
-    void missingTaskListDoesNotMatchTodoArguments() {
-        assertFalse(TodoTools.matchesTasks(List.of(), null));
+    void argsDigestCoversOnlyTheSuppliedArguments() {
+        var items = List.of(new TodoItem("Task", "pending", "high"));
+        String digest = TodoTools.argsDigest(items);
+
+        // The same arguments replayed as JSON hash identically.
+        assertEquals(
+                digest,
+                TodoTools.argsDigest(
+                        List.of(
+                                Map.of(
+                                        "content",
+                                        "Task",
+                                        "status",
+                                        "pending",
+                                        "priority",
+                                        "high"))));
+        assertNotEquals(
+                digest, TodoTools.argsDigest(List.of(new TodoItem("Task", "pending", null))));
+        assertNull(TodoTools.argsDigest("not a list"));
+    }
+
+    @Test
+    void argsDigestEncodesFieldsUnambiguously() {
+        String twoItems =
+                TodoTools.argsDigest(
+                        List.of(
+                                new TodoItem("x", "pending", null),
+                                new TodoItem("y", "pending", "high")));
+
+        // Length prefixes keep a crafted value from standing in for two items, whatever
+        // separators the content contains.
+        assertNotEquals(
+                twoItems,
+                TodoTools.argsDigest(List.of(new TodoItem("x-7:PENDING1:y", "pending", "high"))));
+        assertNotEquals(
+                twoItems,
+                TodoTools.argsDigest(
+                        List.of(new TodoItem("x\0null\1PENDING\0y", "pending", "high"))));
+    }
+
+    @Test
+    void argsDigestRejectsShapesWriteWouldNotAccept() {
+        // Blank content and an invalid status are rejected by write(); so are values that are
+        // not strings and items that are neither maps nor TodoItems.
+        assertNull(TodoTools.argsDigest(List.of(new TodoItem(null, "pending", null))));
+        assertNull(TodoTools.argsDigest(List.of(new TodoItem(" ", "pending", null))));
+        assertNull(TodoTools.argsDigest(List.of(new TodoItem("Task", "doing", null))));
+        assertNull(
+                TodoTools.argsDigest(
+                        List.of(Map.of("content", 123, "status", "pending", "priority", "high"))));
+        assertNull(
+                TodoTools.argsDigest(
+                        List.of(Map.of("content", "Task", "status", 123, "priority", "high"))));
+        assertNull(
+                TodoTools.argsDigest(
+                        List.of(Map.of("content", "Task", "status", "pending", "priority", 1))));
+        assertNull(TodoTools.argsDigest(List.of("verify")));
+        assertNull(TodoTools.argsDigest(Collections.singletonList(null)));
+        // No list at all is not the same as an empty one, which clears the todo list.
+        assertNull(TodoTools.argsDigest(null));
+        assertNotNull(TodoTools.argsDigest(List.of()));
+    }
+
+    @Test
+    void argsDigestNormalizesLikeWrite() {
+        // Whitespace, case, an omitted status and an unusable priority mean the same to write().
+        assertEquals(
+                TodoTools.argsDigest(List.of(new TodoItem("Task", " IN_PROGRESS ", " HIGH "))),
+                TodoTools.argsDigest(
+                        List.of(
+                                Map.of(
+                                        "content", "Task",
+                                        "status", "in_progress",
+                                        "priority", "high"))));
+        assertEquals(
+                TodoTools.argsDigest(List.of(new TodoItem("Task", null, null))),
+                TodoTools.argsDigest(List.of(Map.of("content", "Task", "priority", "urgent"))));
     }
 
     @Test

@@ -66,41 +66,56 @@ public final class TaskContextProjection {
         if (result.getState() == ToolResultState.ERROR
                 || !(result.getMetadata().get("context.state_revision")
                         instanceof Number resultRevision)
-                || resultRevision.longValue() != revision
-                || result.getOutput().size() != 1
-                || !(result.getOutput().get(0) instanceof TextBlock text)) {
+                || resultRevision.longValue() != revision) {
             return false;
         }
         Object representation = result.getMetadata().get("context.representation");
         if ("receipt".equals(representation)) {
-            return TodoTools.receipt(revision, tasks).equals(text.getText())
-                    && intactTodoCall(call, tasks);
+            // The text is for the model only. Visibility rests on the digest of the arguments the
+            // receipt was issued for, which the paired call must still hash to.
+            return result.getMetadata().get("context.args_digest") instanceof String digest
+                    && intactTodoCall(call, digest);
         }
-        // Preserve visibility for legacy "full" receipts restored from older sessions.
-        if ("full".equals(representation)) {
-            return TodoTools.render(tasks).equals(text.getText());
-        }
-        return false;
+        // Legacy "full" receipts carry no digest, so their rendered text is still what is compared.
+        return "full".equals(representation)
+                && result.getOutput().size() == 1
+                && result.getOutput().get(0) instanceof TextBlock text
+                && TodoTools.render(tasks).equals(text.getText());
     }
 
-    private static boolean intactTodoCall(ToolUseBlock call, List<Task> tasks) {
+    /**
+     * True while the paired call still hashes to the digest recorded on its receipt. The parsed
+     * input is required, because Anthropic and Ollama replay only it. Raw JSON, when present, has
+     * to match as well, because Gemini, OpenAI and DashScope prefer it.
+     */
+    private static boolean intactTodoCall(ToolUseBlock call, String digest) {
         if (call == null
                 || call.hasMalformedArguments()
-                || !TodoTools.matchesTasks(call.getInput().get("todos"), tasks)) {
+                || !digest.equals(TodoTools.argsDigest(suppliedTodos(call.getInput())))) {
             return false;
         }
-        if (call.getContent() == null || call.getContent().isEmpty()) {
+        String content = call.getContent();
+        if (content == null || content.isEmpty()) {
             return true;
         }
-        // Some model formatters replay raw JSON while others replay the parsed input.
         try {
-            Map<?, ?> args =
-                    JsonUtils.getJsonCodec()
-                            .fromJson(JsonUtils.resolveToolCallArgsJson(call), Map.class);
-            return args != null && TodoTools.matchesTasks(args.get("todos"), tasks);
+            Map<?, ?> args = JsonUtils.getJsonCodec().fromJson(content, Map.class);
+            return args != null && digest.equals(TodoTools.argsDigest(suppliedTodos(args)));
         } catch (JsonException e) {
             return false;
         }
+    }
+
+    /**
+     * The todos a call supplied, or {@code null} when it supplied none here. An explicit null clears
+     * the list, as {@code TodoTools.write} treats it.
+     */
+    private static Object suppliedTodos(Map<?, ?> args) {
+        if (args == null || !args.containsKey("todos")) {
+            return null;
+        }
+        Object todos = args.get("todos");
+        return todos == null ? List.of() : todos;
     }
 
     public static List<Msg> project(List<Msg> input, TaskContextState state) {
