@@ -21,8 +21,10 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockingDetails;
@@ -72,6 +74,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import org.junit.jupiter.api.AfterEach;
@@ -949,27 +952,60 @@ class QueuedExecutorTest {
     }
 
     @Test
-    void lateSendFailureDoesNotReleaseAnotherHostsPublication() throws InterruptedException {
+    void lateSendFailureDoesNotReleaseAnotherHostsPublication() {
         var publications = new ArrayList<Publication>();
         var controls = new ArrayList<Command>();
         var file = directory.resolve("publication-lease.db");
-        try (var records = open(file)) {
+        var now = new AtomicLong(1_000);
+        try (var database = open(file)) {
+            var records = withTransactionClock(database, now);
             var first = confirmedQueue(records, publications, controls);
             first.startExecution(request);
-            first.tick(error -> fail(error));
+            first.tick(request, error -> fail(error));
+            assertEquals(1, publications.size());
+            var original = publications.get(0);
             var replacement = confirmedQueue(records, publications, controls);
-            replacement.tick(error -> fail(error));
+            now.set(original.deadline() - 1);
+            replacement.tick(request, error -> fail(error));
             assertEquals(1, publications.size());
 
-            Thread.sleep(260);
-            replacement.tick(error -> fail(error));
+            now.set(original.deadline());
+            replacement.tick(request, error -> fail(error));
             assertEquals(2, publications.size());
-            assertEquals(publications.get(0).batch(), publications.get(1).batch());
-            first.publicationFailed(publications.get(0));
-            Thread.sleep(15);
-            replacement.tick(error -> fail(error));
+            var takeover = publications.get(1);
+            assertEquals(original.batch(), takeover.batch());
+            first.publicationFailed(original);
+            now.set(takeover.deadline() - 1);
+            replacement.tick(request, error -> fail(error));
             assertEquals(2, publications.size());
+
+            now.set(takeover.deadline());
+            replacement.tick(request, error -> fail(error));
+            assertEquals(3, publications.size());
+            assertEquals(original.batch(), publications.get(2).batch());
         }
+    }
+
+    private RecordStore withTransactionClock(RecordStore database, AtomicLong now) {
+        var records = mock(RecordStore.class);
+        doAnswer(
+                        call -> {
+                            String scope = call.getArgument(0);
+                            Function<RecordStore.Transaction, Object> action = call.getArgument(1);
+                            return database.transaction(
+                                    scope,
+                                    tx -> {
+                                        var timed =
+                                                mock(
+                                                        RecordStore.Transaction.class,
+                                                        delegatesTo(tx));
+                                        doReturn(now.get()).when(timed).now();
+                                        return action.apply(timed);
+                                    });
+                        })
+                .when(records)
+                .transaction(any(), any());
+        return records;
     }
 
     private QueuedExecutor confirmedQueue(
