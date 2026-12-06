@@ -318,9 +318,8 @@ class AgentSkillPromptProviderTest {
     }
 
     @Test
-    @DisplayName(
-            "Should pick uploadDir template when at least one visible skill is missing originDir")
-    void testFallbackToUploadDirTemplate(@TempDir Path tempDir) {
+    @DisplayName("Should expose both original and materialized skill directories")
+    void testMixedOriginsUsePerSkillFilesRoot(@TempDir Path tempDir) {
         Path origin = tempDir.resolve("alpha").toAbsolutePath().normalize();
         AgentSkill withOrigin =
                 AgentSkill.builder()
@@ -338,10 +337,14 @@ class AgentSkillPromptProviderTest {
 
         String prompt = provider.getSkillSystemPrompt();
 
-        // Mixed visibility => fall back to the legacy single-uploadDir template
-        assertTrue(prompt.contains("Skills root directory: " + tempDir.toAbsolutePath()));
-        // Only the skill with originDir still gets a per-skill <files-root>
+        assertTrue(prompt.contains("Each skill in <available_skills>"));
         assertTrue(prompt.contains("<files-root>" + origin + "</files-root>"));
+        assertTrue(
+                prompt.contains(
+                        "<files-root>"
+                                + tempDir.resolve("beta_custom").toAbsolutePath()
+                                + "</files-root>"));
+        assertFalse(prompt.contains("/<skill-id>/scripts/"));
     }
 
     @Test

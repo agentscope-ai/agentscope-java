@@ -19,6 +19,7 @@ import java.nio.file.Path;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
@@ -216,7 +217,7 @@ public class AgentSkillPromptProvider {
         StringBuilder sb = new StringBuilder();
         boolean hasSkills = false;
         int visibleCount = 0;
-        int withOriginDir = 0;
+        int withFilesRoot = 0;
 
         for (String skillId : skillIds) {
             AgentSkill skill = skillRegistry.getSkill(skillId);
@@ -229,8 +230,8 @@ public class AgentSkillPromptProvider {
             }
             appendSkill(sb, skill);
             visibleCount++;
-            if (skill.getOriginDir().isPresent()) {
-                withOriginDir++;
+            if (skillFilesRoot(skill).isPresent()) {
+                withFilesRoot++;
             }
         }
 
@@ -241,7 +242,7 @@ public class AgentSkillPromptProvider {
         sb.append("</available_skills>");
 
         if (codeExecutionEnabled) {
-            sb.append(resolveCodeExecutionBlock(visibleCount, withOriginDir));
+            sb.append(resolveCodeExecutionBlock(visibleCount, withFilesRoot));
         }
 
         return sb.toString();
@@ -260,13 +261,13 @@ public class AgentSkillPromptProvider {
      *       absolute path is required to be meaningful.
      * </ul>
      */
-    private String resolveCodeExecutionBlock(int visibleCount, int withOriginDir) {
+    private String resolveCodeExecutionBlock(int visibleCount, int withFilesRoot) {
         if (codeExecutionInstruction != null) {
             return uploadDir != null
                     ? codeExecutionInstruction.replace("%s", uploadDir)
                     : codeExecutionInstruction;
         }
-        if (visibleCount > 0 && withOriginDir == visibleCount) {
+        if (visibleCount > 0 && withFilesRoot == visibleCount) {
             return DEFAULT_PER_SKILL_CODE_EXECUTION_INSTRUCTION;
         }
         if (uploadDir != null) {
@@ -332,15 +333,23 @@ public class AgentSkillPromptProvider {
             appendXmlNode(sb, entry.getKey(), entry.getValue(), 1);
         }
         appendXmlNode(sb, "skill-id", skill.getSkillId(), 1);
-        // Per-skill files-root: only emitted when code execution is enabled AND the skill
-        // carries an originDir (filesystem-backed). Lets the LLM build absolute shell paths
-        // without going through uploadSkillFiles or guessing layouts.
+        // Use the original directory or the same materialized path used by uploadSkillFiles.
         if (codeExecutionEnabled) {
-            skill.getOriginDir()
+            skillFilesRoot(skill)
                     .ifPresent(
                             originDir -> appendXmlNode(sb, "files-root", originDir.toString(), 1));
         }
         sb.append("</skill>\n\n");
+    }
+
+    private Optional<Path> skillFilesRoot(AgentSkill skill) {
+        return skill.getOriginDir()
+                .or(
+                        () ->
+                                uploadDir == null
+                                        ? Optional.empty()
+                                        : SkillResourcePaths.resolveDirectory(
+                                                Path.of(uploadDir), skill.getSkillId()));
     }
 
     private Map<String, Object> getPromptMetadata(AgentSkill skill) {

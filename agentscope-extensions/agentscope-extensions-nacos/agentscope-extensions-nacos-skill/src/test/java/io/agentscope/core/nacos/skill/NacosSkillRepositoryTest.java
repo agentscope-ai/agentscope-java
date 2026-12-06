@@ -41,6 +41,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Properties;
+import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 import org.junit.jupiter.api.BeforeEach;
@@ -419,14 +420,23 @@ class NacosSkillRepositoryTest {
         AgentSkill skill = repository.getSkill("resource-skill");
         SkillBox skillBox = new SkillBox(new Toolkit());
         skillBox.setWorkDir(tempDir);
+        skillBox.getSkillPromptProvider().setCodeExecutionEnable(true);
         skillBox.registerSkill(skill);
 
         assertDoesNotThrow(skillBox::uploadSkillFiles);
 
-        Path uploadedResource =
-                tempDir.resolve("skills").resolve(skill.getSkillId()).resolve("scripts/run.sh");
+        List<Path> uploadedDirectories;
+        try (Stream<Path> directories = Files.list(skillBox.getUploadDir())) {
+            uploadedDirectories = directories.toList();
+        }
+        assertEquals(1, uploadedDirectories.size());
+        Path resourceDirectory = uploadedDirectories.get(0);
+        Path uploadedResource = resourceDirectory.resolve("scripts/run.sh");
         assertTrue(Files.isRegularFile(uploadedResource));
         assertEquals("echo hello", Files.readString(uploadedResource));
+        String prompt = skillBox.getSkillPrompt();
+        assertTrue(prompt.contains("<files-root>" + resourceDirectory + "</files-root>"));
+        assertTrue(prompt.contains("<skill-id>" + skill.getSkillId() + "</skill-id>"));
     }
 
     @Test
