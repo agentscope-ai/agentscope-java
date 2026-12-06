@@ -67,6 +67,8 @@ List<Document> hits = knowledge.retrieve(
 
 读取出来的 `Document` 已经带有元数据，配合 `TextChunker` 与 `SplitStrategy` 做分块。
 
+`TextChunker` 的字符预算按 UTF-16 代码单元计算，`TOKEN` 策略按每个 token 约四个代码单元估算。分块和重叠边界会保留完整的代理对，包括 emoji 和补充平面的汉字。为避免拆开代理对，分块可能比目标多一个代码单元，重叠可能少一个代码单元。段落和语义策略拆分长段落时也遵循此规则。
+
 ## 内置 Embedding 提供方
 
 | 类 | 服务 | 模式 |

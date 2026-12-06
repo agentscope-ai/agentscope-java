@@ -23,6 +23,9 @@ import java.util.List;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 /**
  * Unit tests for TextChunker.
@@ -30,6 +33,65 @@ import org.junit.jupiter.api.Test;
 @Tag("unit")
 @DisplayName("TextChunker Unit Tests")
 class TextChunkerTest {
+
+    @Test
+    void preservesSupplementaryCharactersAtChunkEnds() {
+        assertEquals(
+                List.of("A\uD83D\uDE00", "B"),
+                TextChunker.chunkText("A\uD83D\uDE00B", 2, SplitStrategy.CHARACTER, 0));
+    }
+
+    @Test
+    void preservesSupplementaryCharactersAtOverlapStarts() {
+        assertEquals(
+                List.of("ab\uD83D\uDE00", "cd"),
+                TextChunker.chunkText("ab\uD83D\uDE00cd", 4, SplitStrategy.CHARACTER, 1));
+    }
+
+    @Test
+    void keepsACompleteCharacterWhenTheBudgetIsOneCodeUnit() {
+        assertEquals(
+                List.of("\uD83D\uDE00", "\uD842\uDFB7"),
+                TextChunker.chunkText("\uD83D\uDE00\uD842\uDFB7", 1, SplitStrategy.CHARACTER, 0));
+    }
+
+    @ParameterizedTest
+    @EnumSource(
+            value = SplitStrategy.class,
+            names = {"PARAGRAPH", "SEMANTIC"})
+    void preservesSupplementaryCharactersInParagraphOverlap(SplitStrategy strategy) {
+        assertEquals(
+                List.of("ab\uD83D\uDE00", "cd"),
+                TextChunker.chunkText("ab\uD83D\uDE00\n\ncd", 4, strategy, 1));
+    }
+
+    @Test
+    void preservesSupplementaryCharactersWithTokenBudgets() {
+        assertEquals(
+                List.of("abc\uD83D\uDE00", "xyz"),
+                TextChunker.chunkText("abc\uD83D\uDE00xyz", 1, SplitStrategy.TOKEN, 0));
+    }
+
+    @ParameterizedTest
+    @EnumSource(SplitStrategy.class)
+    @Timeout(10)
+    void producesValidUnicodeAndMakesProgressWithSmallBudgets(SplitStrategy strategy) {
+        String text = "a\uD83D\uDE00b\uD842\uDFB7cd\uD83D\uDE00ef\uD842\uDFB7gh";
+        for (int size = 1; size <= 8; size++) {
+            for (int overlap = 0; overlap < size; overlap++) {
+                List<String> chunks = TextChunker.chunkText(text, size, strategy, overlap);
+                assertTrue(chunks.size() <= text.length());
+                for (String chunk : chunks) {
+                    assertTrue(
+                            chunk.codePoints().noneMatch(cp -> cp >= 0xD800 && cp <= 0xDFFF),
+                            () -> "Unpaired surrogate: strategy=" + strategy + ", chunk=" + chunk);
+                }
+                if (overlap == 0) {
+                    assertEquals(text, String.join("", chunks));
+                }
+            }
+        }
+    }
 
     @Test
     @DisplayName("Should chunk text by character")
