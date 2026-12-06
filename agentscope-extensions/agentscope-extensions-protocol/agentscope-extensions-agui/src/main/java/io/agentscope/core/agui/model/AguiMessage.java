@@ -16,6 +16,7 @@
 package io.agentscope.core.agui.model;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import java.util.Collections;
@@ -40,11 +41,15 @@ import java.util.Objects;
  * <p>The {@code content} field uses {@link MessageContent}, a type-safe sealed union
  * that can represent either plain text or a list of structured {@link InputContent}
  * parts (text, image, audio, video, document).
+ *
+ * <p>The optional {@code name} field carries the message sender's name, per the AG-UI
+ * protocol's {@code BaseMessage.name}; it is {@code null} when the peer does not send one.
  */
 public class AguiMessage {
 
     private final String id;
     private final String role;
+    private final String name;
     private final MessageContent content;
     private final List<AguiToolCall> toolCalls;
     private final String toolCallId;
@@ -66,7 +71,7 @@ public class AguiMessage {
             MessageContent content,
             List<AguiToolCall> toolCalls,
             String toolCallId) {
-        this(id, role, content, toolCalls, toolCallId, null, null);
+        this(id, role, null, content, toolCalls, toolCallId, null, null);
     }
 
     /**
@@ -84,6 +89,7 @@ public class AguiMessage {
         this(
                 id,
                 role,
+                null,
                 content,
                 toolCalls,
                 toolCallId,
@@ -92,10 +98,59 @@ public class AguiMessage {
     }
 
     /**
+     * Creates a new AguiMessage without a sender name.
+     *
+     * @param id The unique message ID
+     * @param role The message role (user, assistant, system, tool, reasoning)
+     * @param content The message content (plain text or structured blocks), may be null
+     * @param toolCalls Tool calls for assistant messages (optional)
+     * @param toolCallId Tool call ID for tool messages (optional)
+     * @param error The error a frontend tool reported, per the AG-UI protocol's {@code error}
+     *     field on tool messages; may be null
+     * @param status Optional tool-result status extension; may be null
+     */
+    public AguiMessage(
+            String id,
+            String role,
+            MessageContent content,
+            List<AguiToolCall> toolCalls,
+            String toolCallId,
+            String error,
+            String status) {
+        this(id, role, null, content, toolCalls, toolCallId, error, status);
+    }
+
+    /**
+     * Creates a new AguiMessage with a sender name and no tool-result status.
+     *
+     * @param id The unique message ID
+     * @param role The message role (user, assistant, system, tool, reasoning)
+     * @param name The message sender's name, per the AG-UI protocol's optional {@code name}
+     *     field; may be null
+     * @param content The message content (plain text or structured blocks), may be null
+     * @param toolCalls Tool calls for assistant messages (optional)
+     * @param toolCallId Tool call ID for tool messages (optional)
+     * @param error The error a frontend tool reported, per the AG-UI protocol's {@code error}
+     *     field on tool messages; may be null
+     */
+    public AguiMessage(
+            String id,
+            String role,
+            String name,
+            MessageContent content,
+            List<AguiToolCall> toolCalls,
+            String toolCallId,
+            String error) {
+        this(id, role, name, content, toolCalls, toolCallId, error, null);
+    }
+
+    /**
      * Creates a new AguiMessage.
      *
      * @param id The unique message ID
      * @param role The message role (user, assistant, system, tool, reasoning)
+     * @param name The message sender's name, per the AG-UI protocol's optional {@code name}
+     *     field; may be null
      * @param content The message content (plain text or structured blocks), may be null
      * @param toolCalls Tool calls for assistant messages (optional)
      * @param toolCallId Tool call ID for tool messages (optional)
@@ -107,6 +162,7 @@ public class AguiMessage {
     public AguiMessage(
             @JsonProperty("id") String id,
             @JsonProperty("role") String role,
+            @JsonProperty("name") String name,
             @JsonProperty("content") MessageContent content,
             @JsonProperty("toolCalls") List<AguiToolCall> toolCalls,
             @JsonProperty("toolCallId") String toolCallId,
@@ -114,6 +170,7 @@ public class AguiMessage {
             @JsonProperty("status") String status) {
         this.id = Objects.requireNonNull(id, "id cannot be null");
         this.role = Objects.requireNonNull(role, "role cannot be null");
+        this.name = name;
         this.content = content;
         this.toolCalls =
                 toolCalls != null
@@ -136,6 +193,18 @@ public class AguiMessage {
     }
 
     /**
+     * Creates a simple user message with plain text content and a sender name.
+     *
+     * @param id The message ID
+     * @param content The message content as plain text
+     * @param name The message sender's name, may be null
+     * @return A new user message
+     */
+    public static AguiMessage userMessage(String id, String content, String name) {
+        return new AguiMessage(id, "user", name, wrapText(content), null, null, null);
+    }
+
+    /**
      * Creates a user message with structured content blocks.
      *
      * @param id The message ID
@@ -144,6 +213,19 @@ public class AguiMessage {
      */
     public static AguiMessage userMessage(String id, List<InputContent> blocks) {
         return new AguiMessage(id, "user", new MessageContent.Blocks(blocks), null, null);
+    }
+
+    /**
+     * Creates a user message with structured content blocks and a sender name.
+     *
+     * @param id The message ID
+     * @param blocks The structured content parts
+     * @param name The message sender's name, may be null
+     * @return A new user message
+     */
+    public static AguiMessage userMessage(String id, List<InputContent> blocks, String name) {
+        return new AguiMessage(
+                id, "user", name, new MessageContent.Blocks(blocks), null, null, null);
     }
 
     /**
@@ -158,6 +240,18 @@ public class AguiMessage {
     }
 
     /**
+     * Creates a simple assistant message with a sender name.
+     *
+     * @param id The message ID
+     * @param content The message content as plain text
+     * @param name The message sender's name, may be null
+     * @return A new assistant message
+     */
+    public static AguiMessage assistantMessage(String id, String content, String name) {
+        return new AguiMessage(id, "assistant", name, wrapText(content), null, null, null);
+    }
+
+    /**
      * Creates a system message.
      *
      * @param id The message ID
@@ -166,6 +260,18 @@ public class AguiMessage {
      */
     public static AguiMessage systemMessage(String id, String content) {
         return new AguiMessage(id, "system", wrapText(content), null, null);
+    }
+
+    /**
+     * Creates a system message with a sender name.
+     *
+     * @param id The message ID
+     * @param content The message content as plain text
+     * @param name The message sender's name, may be null
+     * @return A new system message
+     */
+    public static AguiMessage systemMessage(String id, String content, String name) {
+        return new AguiMessage(id, "system", name, wrapText(content), null, null, null);
     }
 
     /**
@@ -195,6 +301,21 @@ public class AguiMessage {
     }
 
     /**
+     * Creates a tool result message with a sender name.
+     *
+     * @param id The message ID
+     * @param toolCallId The ID of the tool call this is responding to
+     * @param content The tool result content as plain text
+     * @param error The error reported by the frontend tool, may be null
+     * @param name The message sender's name, may be null
+     * @return A new tool message
+     */
+    public static AguiMessage toolMessage(
+            String id, String toolCallId, String content, String error, String name) {
+        return new AguiMessage(id, "tool", name, wrapText(content), null, toolCallId, error);
+    }
+
+    /**
      * Creates a reasoning message.
      *
      * @param id The message ID
@@ -203,6 +324,18 @@ public class AguiMessage {
      */
     public static AguiMessage reasoningMessage(String id, String content) {
         return new AguiMessage(id, "reasoning", wrapText(content), null, null);
+    }
+
+    /**
+     * Creates a reasoning message with a sender name.
+     *
+     * @param id The message ID
+     * @param content The reasoning content as plain text
+     * @param name The message sender's name, may be null
+     * @return A new reasoning message
+     */
+    public static AguiMessage reasoningMessage(String id, String content, String name) {
+        return new AguiMessage(id, "reasoning", name, wrapText(content), null, null, null);
     }
 
     /**
@@ -280,10 +413,21 @@ public class AguiMessage {
     }
 
     /**
+     * Get the message sender's name, per the AG-UI protocol's optional {@code name} field.
+     *
+     * @return The sender name, or null if not set
+     */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public String getName() {
+        return name;
+    }
+
+    /**
      * Get the message content as a type-safe {@link MessageContent}.
      *
      * @return The content, may be null
      */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
     public MessageContent getContent() {
         return content;
     }
@@ -296,6 +440,7 @@ public class AguiMessage {
      *
      * @return The text value, or null if content is not plain text
      */
+    @JsonIgnore
     public String getTextContent() {
         if (content instanceof MessageContent.Text text) {
             return text.value();
@@ -317,6 +462,7 @@ public class AguiMessage {
      *
      * @return The tool calls as an immutable list, empty if none
      */
+    @JsonInclude(JsonInclude.Include.NON_EMPTY)
     public List<AguiToolCall> getToolCalls() {
         return toolCalls;
     }
@@ -326,6 +472,7 @@ public class AguiMessage {
      *
      * @return The tool call ID, or null if not a tool message
      */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
     public String getToolCallId() {
         return toolCallId;
     }
@@ -351,6 +498,7 @@ public class AguiMessage {
      *
      * @return true if role is "user"
      */
+    @JsonIgnore
     public boolean isUserMessage() {
         return "user".equalsIgnoreCase(role);
     }
@@ -360,6 +508,7 @@ public class AguiMessage {
      *
      * @return true if role is "assistant"
      */
+    @JsonIgnore
     public boolean isAssistantMessage() {
         return "assistant".equalsIgnoreCase(role);
     }
@@ -369,6 +518,7 @@ public class AguiMessage {
      *
      * @return true if role is "system"
      */
+    @JsonIgnore
     public boolean isSystemMessage() {
         return "system".equalsIgnoreCase(role);
     }
@@ -378,6 +528,7 @@ public class AguiMessage {
      *
      * @return true if role is "tool"
      */
+    @JsonIgnore
     public boolean isToolMessage() {
         return "tool".equalsIgnoreCase(role);
     }
@@ -387,6 +538,7 @@ public class AguiMessage {
      *
      * @return true if role is "reasoning"
      */
+    @JsonIgnore
     public boolean isReasoningMessage() {
         return "reasoning".equalsIgnoreCase(role);
     }
@@ -406,6 +558,8 @@ public class AguiMessage {
                 + id
                 + "', role='"
                 + role
+                + "', name='"
+                + name
                 + "', content="
                 + content
                 + ", toolCalls="
@@ -426,6 +580,7 @@ public class AguiMessage {
         AguiMessage that = (AguiMessage) o;
         return Objects.equals(id, that.id)
                 && Objects.equals(role, that.role)
+                && Objects.equals(name, that.name)
                 && Objects.equals(content, that.content)
                 && Objects.equals(toolCalls, that.toolCalls)
                 && Objects.equals(toolCallId, that.toolCallId)
@@ -435,6 +590,6 @@ public class AguiMessage {
 
     @Override
     public int hashCode() {
-        return Objects.hash(id, role, content, toolCalls, toolCallId, error, status);
+        return Objects.hash(id, role, name, content, toolCalls, toolCallId, error, status);
     }
 }

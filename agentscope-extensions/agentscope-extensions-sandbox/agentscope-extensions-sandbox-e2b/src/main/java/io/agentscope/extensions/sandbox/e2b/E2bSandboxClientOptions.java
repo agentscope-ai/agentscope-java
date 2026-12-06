@@ -17,6 +17,11 @@ package io.agentscope.extensions.sandbox.e2b;
 
 import io.agentscope.harness.agent.sandbox.SandboxClient;
 import io.agentscope.harness.agent.sandbox.SandboxClientOptions;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.function.Supplier;
 import okhttp3.OkHttpClient;
 
 /** Options for {@link E2bSandboxClient}. */
@@ -26,6 +31,9 @@ public class E2bSandboxClientOptions extends SandboxClientOptions {
     private String apiKey;
     private String apiBaseUrl = "https://api.e2b.app";
     private String domain = "e2b.app";
+    private String envdBaseUrl;
+    private Boolean recreateOnConnectFailure;
+    private int maxCapturedBytes;
 
     /**
      * Fixed data-plane URL replacing the per-sandbox {@code <port>-<sandboxId>.<domain>} envd
@@ -46,25 +54,33 @@ public class E2bSandboxClientOptions extends SandboxClientOptions {
     private String runUser = "user";
     private E2bPersistenceMode persistenceMode = E2bPersistenceMode.TAR;
     private E2bCodec codec = E2bCodec.PROTO;
+
+    /** Pre-existing E2B volumes to mount at sandbox creation time. */
+    private List<E2bVolumeMount> volumeMounts = new ArrayList<>();
+
     private int connectTimeoutSeconds = 30;
     private int readTimeoutSeconds = 120;
     private int maxRetries = 3;
 
     /**
-     * Maximum number of snapshots created by this session that are kept on shutdown; {@code <= 0}
+     * Target number of snapshots created by this session kept after release; {@code <= 0}
      * disables pruning. Defaults to {@code 0} (disabled), matching the historical no-pruning
      * behaviour.
      *
-     * <p>Pruning runs once in {@link E2bSandbox#shutdown} after the sandbox is killed (E2B locks a
-     * snapshot template while a sandbox restored from it is running, so deleting earlier returns
-     * HTTP 400). The session records every snapshot id it creates in {@link
+     * <p>Pruning runs in {@link E2bSandbox#shutdown} after destruction, or in
+     * {@link E2bSandbox#onRetained} after successful snapshot persistence under RETAIN. E2B locks a
+     * template while a sandbox restored from it runs; failed deletions remain recorded for retry.
+     * Retention is therefore a best-effort target, not a hard bound while a sandbox is retained.
+     * Provider expiry alone does not run cleanup: another release or explicit delete must do so.
+     * The session records every snapshot id it creates in {@link
      * E2bSandboxState#getSnapshotIds()} in creation order (most recent last); cleanup keeps the
      * last {@code snapshotRetention} recorded ids and deletes the rest via {@code DELETE
      * /templates/{snapshotId}} (404 is treated as already deleted). Snapshots never recorded in
      * this list — e.g. created by other sessions, or by a run whose state was never persisted —
      * are never touched. Blank ids are dropped and duplicates collapsed (first occurrence wins)
      * before counting. A snapshot whose deletion fails is kept in the record so a later
-     * shutdown can retry, which may temporarily leave more than {@code snapshotRetention} ids
+     * release or explicit delete can retry, which may temporarily leave more than
+     * {@code snapshotRetention} ids
      * recorded. A failed stop removes the id its own persist recorded, so the record always
      * matches the archive and unconditional cleanup never removes the referenced snapshot (ids
      * recorded concurrently by another session over the same state are left alone); the price is
@@ -77,6 +93,15 @@ public class E2bSandboxClientOptions extends SandboxClientOptions {
      * (and a single call cannot disable a client-level retention — disable it on the client).
      */
     private int snapshotRetention = 0;
+
+    /**
+     * Environment variables injected into the sandbox at creation time. Values are resolved
+     * through their suppliers on every sandbox creation (not once at construction), so dynamic
+     * values such as short-lived tokens stay fresh. {@code null} values are skipped. Applies only
+     * when a sandbox is created; {@code connect} to an existing sandbox keeps its original
+     * environment.
+     */
+    private Map<String, Supplier<String>> envs = new LinkedHashMap<>();
 
     @Override
     public String getType() {
@@ -110,6 +135,38 @@ public class E2bSandboxClientOptions extends SandboxClientOptions {
 
     public void setApiBaseUrl(String apiBaseUrl) {
         this.apiBaseUrl = apiBaseUrl;
+    }
+
+    /** Optional envd proxy URL. Absent values use the provider's Sandbox DNS address. */
+    public String getEnvdBaseUrl() {
+        return envdBaseUrl;
+    }
+
+    public void setEnvdBaseUrl(String value) {
+        envdBaseUrl = value;
+    }
+
+    /** Default preserves standalone recovery; external coordinators disable implicit creation. */
+    public boolean isRecreateOnConnectFailure() {
+        return recreateOnConnectFailure == null || recreateOnConnectFailure;
+    }
+
+    Boolean recreateOnConnectFailureOverride() {
+        return recreateOnConnectFailure;
+    }
+
+    public void setRecreateOnConnectFailure(boolean value) {
+        recreateOnConnectFailure = value;
+    }
+
+    /** Zero preserves the existing capture behavior; coordinators can bound stream memory. */
+    public int getMaxCapturedBytes() {
+        return maxCapturedBytes;
+    }
+
+    public void setMaxCapturedBytes(int value) {
+        if (value < 0) throw new IllegalArgumentException("Capture limit cannot be negative");
+        maxCapturedBytes = value;
     }
 
     public String getDomain() {
@@ -187,6 +244,53 @@ public class E2bSandboxClientOptions extends SandboxClientOptions {
         this.codec = codec != null ? codec : E2bCodec.PROTO;
     }
 
+    /**
+     * Returns the volume mounts attached at sandbox creation time.
+     *
+     * @return defensive copy of the configured mounts (never null)
+     */
+    public List<E2bVolumeMount> getVolumeMounts() {
+        if (volumeMounts == null) {
+            return new ArrayList<>();
+        }
+        List<E2bVolumeMount> out = new ArrayList<>(volumeMounts.size());
+        for (E2bVolumeMount m : volumeMounts) {
+            if (m == null) {
+                continue;
+            }
+            out.add(new E2bVolumeMount(m.getName(), m.getPath()));
+        }
+        return out;
+    }
+
+    public void setVolumeMounts(List<E2bVolumeMount> volumeMounts) {
+        List<E2bVolumeMount> checked = new ArrayList<>();
+        if (volumeMounts != null) {
+            for (E2bVolumeMount m : volumeMounts) {
+                if (m == null) {
+                    continue;
+                }
+                checked.add(new E2bVolumeMount(m.getName(), m.getPath()));
+            }
+        }
+        E2bVolumeMount.requireDistinctMountPaths(checked);
+        this.volumeMounts = checked;
+    }
+
+    public E2bSandboxClientOptions addVolumeMount(String name, String path) {
+        List<E2bVolumeMount> next = getVolumeMounts();
+        next.add(new E2bVolumeMount(name, path));
+        setVolumeMounts(next);
+        return this;
+    }
+
+    public E2bSandboxClientOptions addVolumeMount(E2bVolumeMount mount) {
+        if (mount == null) {
+            return this;
+        }
+        return addVolumeMount(mount.getName(), mount.getPath());
+    }
+
     public int getConnectTimeoutSeconds() {
         return connectTimeoutSeconds;
     }
@@ -217,5 +321,29 @@ public class E2bSandboxClientOptions extends SandboxClientOptions {
 
     public void setSnapshotRetention(int snapshotRetention) {
         this.snapshotRetention = snapshotRetention;
+    }
+
+    public Map<String, Supplier<String>> getEnvs() {
+        return envs;
+    }
+
+    public void setEnvs(Map<String, Supplier<String>> envs) {
+        this.envs = envs != null ? new LinkedHashMap<>(envs) : new LinkedHashMap<>();
+    }
+
+    /** Registers a sandbox-creation environment variable with a fixed value. */
+    public void env(String name, String value) {
+        if (name == null || name.isBlank()) {
+            throw new IllegalArgumentException("env name must not be blank");
+        }
+        envs.put(name, () -> value);
+    }
+
+    /** Registers a sandbox-creation environment variable resolved on every sandbox creation. */
+    public void env(String name, Supplier<String> valueSupplier) {
+        if (name == null || name.isBlank()) {
+            throw new IllegalArgumentException("env name must not be blank");
+        }
+        envs.put(name, valueSupplier);
     }
 }

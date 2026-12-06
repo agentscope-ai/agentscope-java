@@ -40,9 +40,8 @@ import io.agentscope.core.agui.model.AguiContext;
 import io.agentscope.core.agui.model.AguiMessage;
 import io.agentscope.core.agui.model.AguiResume;
 import io.agentscope.core.agui.model.AguiTool;
-import io.agentscope.core.agui.model.DocumentInputContent;
-import io.agentscope.core.agui.model.InputContentUrlSource;
 import io.agentscope.core.agui.model.RunAgentInput;
+import io.agentscope.core.agui.model.TextInputContent;
 import io.agentscope.core.event.AgentEndEvent;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentResultEvent;
@@ -111,13 +110,15 @@ class AguiAgentAdapterV2Test {
                     inputBuilder()
                             .messages(
                                     List.of(
-                                            AguiMessage.userMessage(
+                                            AguiMessage.blocksMessage(
                                                     "msg-invalid",
+                                                    "assistant",
                                                     List.of(
-                                                            new DocumentInputContent(
-                                                                    new InputContentUrlSource(
-                                                                            "https://example.com/doc.pdf"),
-                                                                    null)))))
+                                                            new TextInputContent(
+                                                                    "assistant text must use the"
+                                                                        + " text content field")),
+                                                    null,
+                                                    null)))
                             .build();
 
             List<AguiEvent> events =
@@ -2122,7 +2123,10 @@ class AguiAgentAdapterV2Test {
             when(agent.streamEvents(anyList(), any(RuntimeContext.class)))
                     .thenAnswer(
                             invocation -> {
-                                toolkit.registerAgentTool(replacementTool);
+                                // Intentional same-name replacement (duplicate registration now
+                                // fails fast since #3328); the point is that the adapter never
+                                // reverts it.
+                                toolkit.replaceAgentTool(replacementTool);
                                 return Flux.empty();
                             });
 
