@@ -40,6 +40,7 @@ import io.agentscope.core.util.JsonUtils;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -111,6 +112,8 @@ public final class InvocationRecorder {
     private final Set<String> inputMessages = new HashSet<>();
     private final Disposable heartbeat;
     private final JournalProjection initial;
+    private final Map<String, JournalEvent> initialInteractions;
+    private final Map<String, JournalEvent> initialSuspensions;
     private final JournalExporter exporter;
     private static final Logger LOGGER = LoggerFactory.getLogger(InvocationRecorder.class);
 
@@ -133,6 +136,9 @@ public final class InvocationRecorder {
         this.writer = log.acquire(runId, LEASE);
         try {
             var history = new InvocationHistory(turnId);
+            var interactions = new LinkedHashMap<String, JournalEvent>();
+            var actionEnds = new HashMap<String, JournalEvent>();
+            var suspensions = new HashMap<String, JournalEvent>();
             long recoveryAfter = log.recoveryPosition();
             initial =
                     JournalProjection.read(
@@ -143,6 +149,34 @@ public final class InvocationRecorder {
                                             "Run ID already used; prepare a new execution to"
                                                     + " resume");
                                 history.accept(event);
+                                switch (event.type()) {
+                                    case "action/end" -> {
+                                        var data = event.data();
+                                        if (data.get("observation") instanceof Map<?, ?> observation
+                                                && "SUSPENDED".equals(observation.get("status")))
+                                            actionEnds.put((String) data.get("toolCallId"), event);
+                                    }
+                                    case "interaction/requested" -> {
+                                        var data = event.data();
+                                        String requestId = (String) data.get("requestId");
+                                        interactions.put(requestId, event);
+                                        var action = actionEnds.remove(requestId);
+                                        if (action != null
+                                                && Objects.equals(
+                                                        action.executionRunId(),
+                                                        event.executionRunId())
+                                                && "external_execution".equals(data.get("kind")))
+                                            suspensions.put(requestId, action);
+                                        else suspensions.remove(requestId);
+                                    }
+                                    case "interaction/resolved" -> {
+                                        String requestId = (String) event.data().get("requestId");
+                                        interactions.remove(requestId);
+                                        suspensions.remove(requestId);
+                                    }
+                                    case "run/start", "run/end" -> actionEnds.clear();
+                                    default -> {}
+                                }
                                 if (recoveryAfter > 0 && event.seq() == recoveryAfter + 1) {
                                     var baseline = log.materialize(event).data().get("stateJson");
                                     if (!(baseline instanceof String state))
@@ -155,6 +189,8 @@ public final class InvocationRecorder {
                                 for (var message : ThreadHistory.messages(log, event))
                                     recordedMessages.add(message.getId());
                             });
+            initialInteractions = Map.copyOf(interactions);
+            initialSuspensions = Map.copyOf(suspensions);
             durableSeq = initial.asOfSeq();
             if (!initial.uncertainToolCalls().isEmpty())
                 throw new JournalException(
@@ -336,6 +372,24 @@ public final class InvocationRecorder {
 
     public JournalProjection initial() {
         return initial;
+    }
+
+    /** Returns the original outstanding external request at invocation startup, or null. */
+    public ToolUseBlock initialExternalRequest(String toolCallId) {
+        var request = initialInteractions.get(toolCallId);
+        if (request == null || !"external_execution".equals(request.data().get("kind")))
+            return null;
+        return JsonUtils.getJsonCodec()
+                .convertValue(request.data().get("call"), ToolUseBlock.class);
+    }
+
+    /** Returns the suspension paired with an outstanding external request, or null. */
+    public ToolResultBlock initialExternalSuspension(String toolCallId) {
+        var action = initialSuspensions.get(toolCallId);
+        return action == null
+                ? null
+                : JsonUtils.getJsonCodec()
+                        .convertValue(action.data().get("result"), ToolResultBlock.class);
     }
 
     /**
@@ -684,6 +738,18 @@ public final class InvocationRecorder {
                     append(type, payload);
                     return flush();
                 });
+    }
+
+    /** Stages accepted external results and their updated state in the same commit. */
+    public synchronized void captureExternalResults(
+            AgentState state, ExternalExecutionResultEvent event) {
+        try {
+            observe(event);
+            captureState(state, "external_results_applied");
+        } catch (RuntimeException error) {
+            failure = error;
+            throw error;
+        }
     }
 
     public synchronized void captureState(AgentState state, String reason) {
