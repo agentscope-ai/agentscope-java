@@ -108,6 +108,11 @@
             <artifactId>agentscope-extensions-openai-decisions</artifactId>
         </dependency>
 
+        <dependency>
+            <groupId>io.agentscope</groupId>
+            <artifactId>agentscope-extensions-bailian-decision</artifactId>
+        </dependency>
+
         <!-- RAG Extensions -->
         <dependency>
             <groupId>io.agentscope</groupId>
