@@ -57,6 +57,7 @@ public class SchemaOnlyTool extends ToolBase {
 
     private final Boolean strict;
     private final Boolean deferLoading;
+    private final Map<String, Object> outputSchema;
 
     /**
      * Creates a new SchemaOnlyTool from a ToolSchema.
@@ -71,7 +72,8 @@ public class SchemaOnlyTool extends ToolBase {
                 schema.getDescription(),
                 schema.getParameters(),
                 schema.getStrict(),
-                schema.getDeferLoading());
+                schema.getDeferLoading(),
+                schema.getOutputSchema());
     }
 
     /**
@@ -109,6 +111,32 @@ public class SchemaOnlyTool extends ToolBase {
             Map<String, Object> parameters,
             Boolean strict,
             Boolean deferLoading) {
+        this(name, description, parameters, strict, deferLoading, null);
+    }
+
+    /**
+     * Creates a new SchemaOnlyTool with the specified name, description, parameters, strict mode,
+     * deferred loading, and output schema.
+     *
+     * <p>The parameters and output schema maps are defensively copied to prevent external
+     * mutations from affecting the tool's internal state.
+     *
+     * @param name The tool name
+     * @param description The tool description
+     * @param parameters The tool parameters schema
+     * @param strict Whether the tool should use strict schema validation (null if unspecified)
+     * @param deferLoading Whether to defer loading this tool's schema until tool search (null if
+     *     unspecified)
+     * @param outputSchema The structured output schema the tool declares, if any
+     * @throws NullPointerException if name or description is null
+     */
+    public SchemaOnlyTool(
+            String name,
+            String description,
+            Map<String, Object> parameters,
+            Boolean strict,
+            Boolean deferLoading,
+            Map<String, Object> outputSchema) {
         super(
                 ToolBase.builder()
                         .name(Objects.requireNonNull(name, "name cannot be null"))
@@ -123,6 +151,10 @@ public class SchemaOnlyTool extends ToolBase {
                         .concurrencySafe(true));
         this.strict = strict;
         this.deferLoading = deferLoading;
+        this.outputSchema =
+                outputSchema != null
+                        ? Collections.unmodifiableMap(new HashMap<>(outputSchema))
+                        : null;
     }
 
     /**
@@ -150,6 +182,11 @@ public class SchemaOnlyTool extends ToolBase {
     @Override
     public Boolean getDeferLoading() {
         return deferLoading;
+    }
+
+    @Override
+    public Map<String, Object> getOutputSchema() {
+        return outputSchema;
     }
 
     /**
