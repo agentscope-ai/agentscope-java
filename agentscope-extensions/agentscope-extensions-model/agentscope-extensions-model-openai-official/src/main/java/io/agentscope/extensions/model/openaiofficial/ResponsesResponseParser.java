@@ -25,7 +25,6 @@ import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ChatResponse;
-import io.agentscope.core.model.ChatUsage;
 import io.agentscope.core.tool.ToolValidator;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.extensions.model.openaiofficial.tool.ResponsesServerToolHelper;
@@ -54,6 +53,20 @@ final class ResponsesResponseParser {
     private static final Logger log = LoggerFactory.getLogger(ResponsesResponseParser.class);
 
     static ChatResponse parse(Response response, String modelName, Instant startTime) {
+        List<ContentBlock> contentBlocks = parseContent(response.output(), modelName);
+        Map<String, Object> metadata = ResponsesHelper.extractResponseMetadata(response);
+        ResponsesReplay.capture(response, contentBlocks, metadata);
+        String finishReason = (String) metadata.get(OpenAIOfficialConstants.MD_RESPONSE_STATUS);
+        return ChatResponse.builder()
+                .id(response.id())
+                .content(contentBlocks)
+                .usage(ResponsesHelper.extractUsage(response, startTime))
+                .metadata(metadata)
+                .finishReason(finishReason)
+                .build();
+    }
+
+    static List<ContentBlock> parseContent(List<ResponseOutputItem> output, String modelName) {
         // ── Extraction: traverse output once, bucket by type ──
         StringBuilder summaryBuilder = new StringBuilder();
         String encryptedContent = null;
@@ -63,7 +76,6 @@ final class ResponsesResponseParser {
         ResponsesServerToolHelper.HostedToolSearchPairing toolSearchPairing =
                 new ResponsesServerToolHelper.HostedToolSearchPairing();
 
-        List<ResponseOutputItem> output = response.output();
         for (ResponseOutputItem item : output) {
             if (item.isReasoning()) {
                 ResponseReasoningItem reasoning = item.asReasoning();
@@ -125,19 +137,7 @@ final class ResponsesResponseParser {
         // Tool blocks preserve the output-item order.
         contentBlocks.addAll(toolBlocks);
 
-        // ── Metadata + usage + finishReason ──
-        String responseId = response.id();
-        Map<String, Object> metadata = ResponsesHelper.extractResponseMetadata(response);
-        String finishReason = (String) metadata.get(OpenAIOfficialConstants.MD_RESPONSE_STATUS);
-        ChatUsage usage = ResponsesHelper.extractUsage(response, startTime);
-
-        return ChatResponse.builder()
-                .id(responseId)
-                .content(contentBlocks)
-                .usage(usage)
-                .metadata(metadata)
-                .finishReason(finishReason)
-                .build();
+        return contentBlocks;
     }
 
     private static void extractReasoning(
