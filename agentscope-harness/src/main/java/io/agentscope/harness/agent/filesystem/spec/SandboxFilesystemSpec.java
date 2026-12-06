@@ -20,6 +20,7 @@ import io.agentscope.harness.agent.sandbox.SandboxClient;
 import io.agentscope.harness.agent.sandbox.SandboxClientOptions;
 import io.agentscope.harness.agent.sandbox.SandboxContext;
 import io.agentscope.harness.agent.sandbox.SandboxExecutionGuard;
+import io.agentscope.harness.agent.sandbox.SandboxReleasePolicy;
 import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
 import io.agentscope.harness.agent.sandbox.layout.WorkspaceEntry;
 import io.agentscope.harness.agent.sandbox.layout.WorkspaceProjectionEntry;
@@ -50,6 +51,7 @@ public abstract class SandboxFilesystemSpec {
 
     private IsolationScope isolationScope;
     private boolean lazyInitialization;
+    private SandboxReleasePolicy releasePolicy = SandboxReleasePolicy.DELETE;
     private SandboxSnapshotSpec snapshotSpecOverride;
     private SandboxExecutionGuard executionGuard;
     private boolean workspaceProjectionEnabled = true;
@@ -62,6 +64,22 @@ public abstract class SandboxFilesystemSpec {
     protected abstract SandboxSnapshotSpec snapshotSpec();
 
     protected abstract WorkspaceSpec workspaceSpec();
+
+    /**
+     * Sets the per-call release policy. RETAIN requires a retention-capable backend and a stable
+     * isolation key. Callers must serialize writes to that key, using an execution guard where
+     * appropriate. Explicit sandbox close/delete still destroys resources regardless of this
+     * setting.
+     */
+    public SandboxFilesystemSpec releasePolicy(SandboxReleasePolicy policy) {
+        this.releasePolicy = Objects.requireNonNull(policy, "releasePolicy must not be null");
+        return this;
+    }
+
+    /** Returns the release policy for SDK-managed sandboxes. */
+    public SandboxReleasePolicy getReleasePolicy() {
+        return releasePolicy;
+    }
 
     public SandboxFilesystemSpec isolationScope(IsolationScope scope) {
         this.isolationScope = scope;
@@ -99,10 +117,13 @@ public abstract class SandboxFilesystemSpec {
      * Sets a {@link SandboxExecutionGuard} that serialises concurrent executions on the same
      * isolation slot.
      *
-     * <p>Only relevant for {@link io.agentscope.harness.agent.IsolationScope#AGENT} and
-     * {@link io.agentscope.harness.agent.IsolationScope#GLOBAL} scopes, where multiple callers
-     * could otherwise race on the same persistent state. When {@code null} (default), no guard is
-     * applied and the existing no-lock behaviour is preserved.
+     * <p>This is relevant whenever callers can share an isolation slot, including concurrent
+     * calls for the same {@link io.agentscope.harness.agent.IsolationScope#SESSION} key. It is
+     * required for {@link SandboxReleasePolicy#RETAIN}, which reuses one live sandbox. {@link
+     * io.agentscope.harness.agent.IsolationScope#AGENT} and {@link
+     * io.agentscope.harness.agent.IsolationScope#GLOBAL} scopes need it for shared persistent
+     * state even without retention. When {@code null} (default), no guard is applied and the
+     * existing no-lock behaviour is preserved.
      *
      * @param executionGuard the guard to apply, or {@code null} for no guard
      * @return this spec
@@ -140,6 +161,7 @@ public abstract class SandboxFilesystemSpec {
                 .workspaceSpec(withProjection)
                 .isolationScope(isolationScope)
                 .lazyInitialization(lazyInitialization)
+                .releasePolicy(releasePolicy)
                 .build();
     }
 

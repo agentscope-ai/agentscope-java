@@ -19,11 +19,13 @@ package io.agentscope.durable.agentscope;
 import com.fasterxml.jackson.databind.JsonNode;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.tool.AgentTool;
 import io.agentscope.core.tool.ToolCallParam;
+import io.agentscope.core.tool.ToolEmitter;
 import io.agentscope.core.tool.ToolValidator;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.util.JsonUtils;
@@ -32,9 +34,11 @@ import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionResult;
 import io.agentscope.durable.DurableTypes.ExecutionState;
+import io.agentscope.durable.DurableTypes.OutputPage;
 import io.agentscope.durable.Executor;
 import io.agentscope.durable.ToolBinding;
 import java.time.Duration;
+import java.util.Base64;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -145,8 +149,13 @@ public final class AgentScopeToolExecutor implements Executor {
                     DurableException.Code.INVALID, "Invalid tool arguments: " + invalid);
     }
 
-    @SuppressWarnings("unchecked")
     public ExecutionResult startExecution(ExecutionRequest request) {
+        return startExecution(request, null);
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public ExecutionResult startExecution(ExecutionRequest request, Preview preview) {
         validateStart(request);
         var binding = bindings.get(request.call().name());
         Map<String, Object> arguments = DurableJson.convert(request.call().arguments(), Map.class);
@@ -174,6 +183,7 @@ public final class AgentScopeToolExecutor implements Executor {
                                 ToolCallParam.builder()
                                         .toolUseBlock(call)
                                         .input(arguments)
+                                        .emitter(preview == null ? null : emitter(preview))
                                         .propagateErrors(true)
                                         .runtimeContext(context)
                                         .build())
@@ -207,6 +217,35 @@ public final class AgentScopeToolExecutor implements Executor {
                 request.executionId(),
                 DurableJson.value(Map.of("format", "agentscope.tool-result.v1", "result", value)),
                 null);
+    }
+
+    private static ToolEmitter emitter(Preview preview) {
+        return new ToolEmitter() {
+            private long offset;
+
+            public synchronized void emit(ToolResultBlock chunk) {
+                if (chunk.getOutput() == null) return;
+                byte[] bytes = AgentScopeToolEvents.textBytes(chunk);
+                if (bytes.length > 0) {
+                    long next = offset + bytes.length;
+                    preview.output(
+                            new OutputPage(
+                                    offset,
+                                    next,
+                                    Base64.getEncoder().encodeToString(bytes),
+                                    next,
+                                    false,
+                                    null));
+                    offset = next;
+                }
+                if (chunk.getOutput().stream().anyMatch(block -> !(block instanceof TextBlock))
+                        || chunk.getMetadata() != null && !chunk.getMetadata().isEmpty()) {
+                    preview.progress(
+                            DurableJson.value(
+                                    JsonUtils.getJsonCodec().convertValue(chunk, Map.class)));
+                }
+            }
+        };
     }
 
     public ExecutionResult query(ExecutionRequest request, String handle) {

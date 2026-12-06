@@ -29,6 +29,8 @@ import io.agentscope.durable.DurableMessages;
 import io.agentscope.durable.DurableProtocol;
 import io.agentscope.durable.DurableRuntime;
 import io.agentscope.durable.DurableSession;
+import io.agentscope.durable.DurableTypes.BlockerKind;
+import io.agentscope.durable.DurableTypes.CancelTarget;
 import io.agentscope.durable.DurableTypes.Commit;
 import io.agentscope.durable.DurableTypes.EventFilter;
 import io.agentscope.durable.DurableTypes.EventInput;
@@ -43,15 +45,21 @@ import io.agentscope.durable.DurableTypes.StepChange;
 import io.agentscope.durable.DurableTypes.StepPhase;
 import io.agentscope.durable.DurableTypes.StepStatus;
 import io.agentscope.durable.DurableTypes.ThreadKey;
+import io.agentscope.durable.DurableTypes.TurnBlocker;
 import io.agentscope.durable.DurableTypes.TurnStatus;
+import io.agentscope.durable.DurableTypes.VerificationView;
 import io.agentscope.durable.DurableTypes.WaitCondition;
 import io.agentscope.durable.EventProjection;
 import io.agentscope.durable.EventStreamOptions;
 import io.agentscope.durable.HarnessAdapter;
 import io.agentscope.durable.HarnessContext;
 import io.agentscope.durable.SessionBackend;
+import io.agentscope.durable.SessionBackend.ClaimStatus;
 import io.agentscope.durable.SessionEventClient;
 import io.agentscope.durable.SessionStreamEvent;
+import io.agentscope.durable.SessionStreamEvent.Committed;
+import io.agentscope.durable.SessionStreamEvent.SnapshotReset;
+import io.agentscope.durable.TurnDispatch;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -117,6 +125,7 @@ public abstract class UserApiContract {
         var created = session.snapshot().cursor();
         session.createThread("research", "agent");
         assertEquals(created, session.snapshot().cursor());
+        var researchStart = research.snapshot().cursor();
         research.close();
         var closed = session.snapshot().cursor();
         research.close();
@@ -125,7 +134,7 @@ public abstract class UserApiContract {
         var terminal = session.snapshot();
         session.close();
         assertEquals(terminal.cursor(), session.snapshot().cursor());
-        var events = session.events(null, 100).events();
+        var events = session.listEvents(null, 100).events();
         assertEquals(
                 List.of(
                         "session.created",
@@ -151,7 +160,7 @@ public abstract class UserApiContract {
         assertEquals(terminal.cursor(), replay.cursor());
         var filter = new EventFilter("research", null, null);
         var scoped = new EventProjection(key, filter);
-        research.events(null, 100).events().forEach(scoped::accept);
+        research.listEvents(null, 100).events().forEach(scoped::accept);
         assertEquals(research.snapshot().projection(), scoped.value());
         assertTrue(scoped.value().path("session").isNull());
         assertEquals(1, scoped.value().path("threads").size());
@@ -166,10 +175,10 @@ public abstract class UserApiContract {
             backend.pruneEvents(key, terminal.cursor());
             try (var reader =
                     new SessionEventClient(
-                            found, filter, initial.cursor(), scoped::reset, scoped::accept)) {
+                            found, filter, researchStart, scoped::reset, scoped::accept)) {
                 reader.poll();
                 assertEquals(found.snapshot(filter).projection(), scoped.value());
-                assertEquals(terminal.cursor(), reader.cursor());
+                assertEquals(found.snapshot(filter).cursor(), reader.cursor());
             }
         }
     }
@@ -185,7 +194,6 @@ public abstract class UserApiContract {
         assertEquals(TurnStatus.QUEUED, reacquired.status().status());
         assertEquals(first.turnId(), session.getTurn(first.turnId()).turnId());
         code(DurableException.Code.NOT_FOUND, () -> session.getTurn(second.turnId()));
-        code(DurableException.Code.CONFLICT, () -> research.submit("main-request", "main input"));
         code(DurableException.Code.CONFLICT, () -> first.cancel("main-request"));
         assertEquals(1, main.history(null, 10).items().size());
         assertEquals(main.history(null, 10), session.history(null, 10));
@@ -194,15 +202,38 @@ public abstract class UserApiContract {
         assertEquals(
                 "research", research.history(null, 10).items().get(0).path("threadId").asText());
         assertEquals(2, session.listThreads(null, 10).items().size());
-        var events = research.events(null, 100);
+        var events = research.listEvents(null, 100);
         assertTrue(events.events().stream().allMatch(event -> "research".equals(event.threadId())));
-        assertEquals(session.events(null, 100).cursor(), events.cursor());
+        assertEquals(research.snapshot().cursor(), events.cursor());
+        code(DurableException.Code.INVALID, () -> main.listEvents(events.cursor(), 100));
+        code(DurableException.Code.INVALID, () -> session.listEvents(events.cursor(), 100));
         assertEquals(1, research.snapshot().turns().size());
         reacquired.cancel("cancel-research");
-        code(
-                DurableException.Code.CONFLICT,
-                () -> main.submit("cancel-research", "changed operation"));
+        assertNotEquals(first.turnId(), research.submit("main-request", "main input").turnId());
+        assertEquals(
+                main.key(), main.submit("cancel-research", "other Thread's request").threadKey());
         assertEquals(TurnStatus.QUEUED, first.status().status());
+    }
+
+    @Test
+    void threadHistoryAndRetentionAreIndependentWithinTheSession() {
+        var main = session.mainThread();
+        var child = session.createThread("child", "agent");
+        main.submit("main-first", "one");
+        child.submit("child-first", "one");
+        var mainStart = main.snapshot().cursor();
+        var childStart = child.snapshot().cursor();
+        main.submit("main-second", "two");
+        child.submit("child-second", "two");
+
+        var forward = child.listEvents(childStart, 100).events();
+        var reverse = child.listEventsBefore(null, 1);
+        assertEquals(forward.get(forward.size() - 1), reverse.events().get(0));
+        code(DurableException.Code.INVALID, () -> main.listEventsBefore(reverse.cursor(), 10));
+        backend.pruneEvents(main.key(), main.snapshot().cursor());
+        code(DurableException.Code.CURSOR_EXPIRED, () -> main.listEvents(mainStart, 100));
+        assertEquals(forward, child.listEvents(childStart, 100).events());
+        assertEquals(reverse, child.listEventsBefore(null, 1));
     }
 
     @Test
@@ -286,7 +317,7 @@ public abstract class UserApiContract {
     }
 
     @Test
-    void filteredPagesRetainSessionCursorAndValidateTheCompleteRunScope() {
+    void filteredPagesRetainThreadCursorAndValidateTheCompleteRunScope() {
         var first = session.submit("first", "first input");
         var second = session.submit("second", "second input");
         var research = session.createThread("research", "agent");
@@ -294,7 +325,8 @@ public abstract class UserApiContract {
         var lease = claim();
         var run = backend.prepareRun(lease, "native");
         var filter = new EventFilter("main", first.turnId(), run.runId());
-        var start = session.snapshot().cursor();
+        var main = session.mainThread();
+        var start = main.snapshot().cursor();
         checkpoint(
                 lease,
                 TurnStatus.RUNNING,
@@ -326,8 +358,8 @@ public abstract class UserApiContract {
                 List.of());
         second.cancel("cancel-second");
         other.cancel("cancel-other");
-        var all = session.events(start, 100);
-        var filtered = session.events(filter, start, 100);
+        var all = main.listEvents(start, 100);
+        var filtered = session.listEvents(filter, start, 100);
         assertEquals(all.cursor(), filtered.cursor());
         assertEquals(all.highWatermark(), filtered.highWatermark());
         assertEquals(
@@ -343,25 +375,28 @@ public abstract class UserApiContract {
         assertEquals(
                 first.turnId(),
                 snapshot.projection().path("artifacts").path("file").path("turnId").asText());
-        assertEquals(session.snapshot().cursor(), snapshot.cursor());
-        var empty = session.events(filter, all.events().get(all.events().size() - 2).cursor(), 1);
+        assertEquals(main.snapshot().cursor(), snapshot.cursor());
+        var empty =
+                session.listEvents(filter, all.events().get(all.events().size() - 2).cursor(), 1);
         assertTrue(empty.events().isEmpty());
         assertEquals(all.cursor(), empty.cursor());
         code(
                 DurableException.Code.NOT_FOUND,
-                () -> session.events(new EventFilter("research", first.turnId(), null), null, 10));
+                () ->
+                        session.listEvents(
+                                new EventFilter("research", first.turnId(), null), null, 10));
         code(
                 DurableException.Code.NOT_FOUND,
                 () -> session.snapshot(new EventFilter("main", second.turnId(), run.runId())));
         code(
                 DurableException.Code.NOT_FOUND,
-                () -> session.events(new EventFilter("missing", null, null), null, 10));
+                () -> session.listEvents(new EventFilter("missing", null, null), null, 10));
         var projection = new EventProjection(key, filter);
-        session.events(filter, null, 100).events().forEach(projection::accept);
+        session.listEvents(filter, null, 100).events().forEach(projection::accept);
         assertEquals(snapshot.projection().toString(), projection.value().toString());
         code(
                 DurableException.Code.INVALID,
-                () -> projection.accept(second.events(null, 100).events().get(0)));
+                () -> projection.accept(second.listEvents(null, 100).events().get(0)));
     }
 
     @Test
@@ -371,7 +406,7 @@ public abstract class UserApiContract {
         session.createThread("research", "agent").submit("research", "research input");
         var lease = claim();
         var filter = new EventFilter("main", first.turnId(), null);
-        var old = first.events(null, 1).cursor();
+        var old = first.listEvents(null, 1).cursor();
         backend.pruneEvents(key, session.snapshot().cursor());
         var resets = new AtomicInteger();
         var callbacks = new AtomicInteger();
@@ -408,7 +443,7 @@ public abstract class UserApiContract {
             assertEquals(acknowledged, reader.cursor());
             assertEquals(1, reader.poll());
             assertEquals(2, callbacks.get());
-            assertEquals(session.snapshot().cursor(), reader.cursor());
+            assertEquals(first.snapshot().cursor(), reader.cursor());
             assertEquals(0, reader.poll());
         }
         assertEquals(1, first.snapshot().turns().size());
@@ -423,13 +458,15 @@ public abstract class UserApiContract {
         var delivered = new CountDownLatch(1);
         var observed = new AtomicReference<Snapshot>();
         try (var subscription =
-                session.observe(
-                        snapshot -> {
-                            observed.set(snapshot);
-                            delivered.countDown();
-                        },
-                        event -> {},
-                        filter)) {
+                session.subscribeEvents(
+                        filter,
+                        EventStreamOptions.builder().fromSnapshot().build(),
+                        event -> {
+                            if (event instanceof SnapshotReset reset) {
+                                observed.set(reset.snapshot());
+                                delivered.countDown();
+                            }
+                        })) {
             assertTrue(delivered.await(3, TimeUnit.SECONDS));
             assertEquals(
                     List.of(first.turnId()),
@@ -437,7 +474,8 @@ public abstract class UserApiContract {
             assertEquals(1, observed.get().projection().path("messages").size());
         }
         // The documented null-cursor replay remains unambiguous at the Java call site.
-        try (var subscription = session.observe(null, snapshot -> {}, event -> {})) {
+        try (var subscription =
+                session.subscribeEvents(EventStreamOptions.defaults(), event -> {})) {
             assertFalse(subscription.isClosed());
         }
         assertEquals(TurnStatus.QUEUED, first.status().status());
@@ -462,6 +500,25 @@ public abstract class UserApiContract {
         assertFalse(delivered.isEmpty());
         assertTrue(delivered.stream().allMatch(event -> selected.turnId().equals(event.turnId())));
         assertNotNull(cursor.get());
+    }
+
+    @Test
+    void streamCanStartFromAnExplicitScopedSnapshot() {
+        var selected = session.submit("selected", "selected");
+        session.submit("excluded", "excluded");
+        var seen = new ArrayList<SessionStreamEvent>();
+        try (var stream =
+                selected.streamEvents(EventStreamOptions.builder().fromSnapshot().build())) {
+            stream.forEach(seen::add, Duration.ofMillis(20), Duration.ofMillis(1));
+        }
+        assertEquals(List.of(new SnapshotReset(selected.snapshot())), seen);
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        EventStreamOptions.builder()
+                                .fromSnapshot()
+                                .after(selected.snapshot().cursor())
+                                .build());
     }
 
     private Lease claim() {
@@ -556,7 +613,7 @@ public abstract class UserApiContract {
         code(DurableException.Code.CONFLICT, () -> session.submit("one", "changed"));
         assertEquals(
                 List.of("session.created", "thread.created", "turn.queued", "message.completed"),
-                session.events(null, 10).events().stream().map(PublicEvent::type).toList());
+                session.listEvents(null, 10).events().stream().map(PublicEvent::type).toList());
         var messages = session.history(null, 10).items();
         assertEquals(1, messages.size());
         assertEquals("user", messages.get(0).path("message").path("role").asText());
@@ -632,6 +689,406 @@ public abstract class UserApiContract {
     }
 
     @Test
+    void queueEditsReplaceInputAtTheSameMessagePositionAndFenceStaleOperations() {
+        var thread = session.mainThread();
+        var active = thread.submit("first", "initial");
+        var lease = claim();
+        var queued = thread.submit("queued", "draft");
+        var input = DurableMessages.Input.text("edited");
+        String messageId = queued.status().inputMessageId();
+        var original = queued.snapshot().projection().path("messages").path(messageId);
+
+        var edit = thread.editQueuedInput("edit", queued.turnId(), 0, input);
+        assertEquals(edit, thread.editQueuedInput("edit", queued.turnId(), 0, input));
+        assertEquals(messageId, edit.messageId());
+        assertEquals(1L, edit.inputRevision());
+        assertEquals(1L, queued.status().inputRevision());
+        assertEquals(queued.turnId(), thread.submit("queued", "draft").turnId());
+        var revised = queued.snapshot().projection().path("messages").path(messageId);
+        assertEquals(original.path("sequence"), revised.path("sequence"));
+        assertEquals("edited", revised.path("text").asText());
+        code(
+                DurableException.Code.CONFLICT,
+                () -> thread.editQueuedInput("stale-edit", queued.turnId(), 0, input));
+        code(
+                DurableException.Code.CONFLICT,
+                () ->
+                        thread.convertQueuedToSteer(
+                                "stale-convert", queued.turnId(), active.turnId(), 0));
+        code(
+                DurableException.Code.CONFLICT,
+                () -> thread.editQueuedInput("running", active.turnId(), 0, input));
+        assertTrue(backend.frame(lease).signals().isEmpty());
+        assertEquals(TurnStatus.QUEUED, queued.status().status());
+
+        var receipt = thread.convertQueuedToSteer("convert", queued.turnId(), active.turnId(), 1);
+        assertEquals(queued.turnId(), receipt.sourceTurnId());
+        assertEquals(messageId, receipt.messageId());
+        assertEquals(1L, receipt.inputRevision());
+        var signal = backend.frame(lease).signals().get(0);
+        assertEquals(messageId, signal.messageId());
+        assertEquals(DurableJson.value(input), signal.value());
+    }
+
+    @Test
+    void queuedSubmissionBecomesOneSteerAndPreservesQueueOrderAndProjection() {
+        var thread = session.mainThread();
+        var first = thread.submit("first", "active");
+        var lease = claim();
+        var queued = thread.submit("queued", "one input");
+        var tail = thread.submit("tail", "later");
+        var before = queued.snapshot().projection().path("messages").elements().next();
+        var receipt = thread.convertQueuedToSteer("convert", queued.turnId(), first.turnId(), 0);
+        assertEquals(first.turnId(), receipt.turnId());
+        assertEquals("STEER_QUEUED", receipt.operation());
+        assertEquals(
+                receipt,
+                thread.convertQueuedToSteer("convert", queued.turnId(), first.turnId(), 0));
+        code(
+                DurableException.Code.CONFLICT,
+                () -> thread.convertQueuedToSteer("convert", tail.turnId(), first.turnId(), 0));
+        code(
+                DurableException.Code.CONFLICT,
+                () ->
+                        thread.convertQueuedToSteer(
+                                "convert-again", queued.turnId(), first.turnId(), 0));
+        assertEquals(TurnStatus.CONVERTED, queued.result().status());
+        assertEquals(TurnStatus.QUEUED, tail.status().status());
+        assertEquals(queued.turnId(), thread.submit("queued", "one input").turnId());
+        var steer = backend.frame(lease).signals();
+        assertEquals(1, steer.size());
+        assertEquals("convert", steer.get(0).id());
+        assertEquals("input:steer", steer.get(0).key());
+        assertEquals(
+                DurableJson.value(DurableMessages.Input.text("one input")), steer.get(0).value());
+
+        String messageId = before.path("messageId").asText();
+        assertEquals(messageId, steer.get(0).messageId());
+        var after = first.snapshot().projection().path("messages").path(messageId);
+        assertEquals(first.turnId(), after.path("turnId").asText());
+        assertEquals("queued", after.path("requestId").asText());
+        assertEquals("steer", after.path("inputKind").asText());
+        assertEquals(before.path("sequence"), after.path("sequence"));
+        assertEquals(before.path("message"), after.path("message"));
+        assertTrue(queued.snapshot().projection().path("messages").isEmpty());
+        var full = new EventProjection(key);
+        session.listEvents(null, 100).events().forEach(full::accept);
+        assertEquals(
+                DurableJson.parse(session.snapshot().projection().toString()),
+                DurableJson.parse(full.value().toString()));
+        for (var turn : List.of(first, queued)) {
+            var view = new EventProjection(key, new EventFilter("main", turn.turnId(), null));
+            turn.listEvents(null, 100).events().forEach(view::accept);
+            assertEquals(
+                    DurableJson.parse(turn.snapshot().projection().path("messages").toString()),
+                    DurableJson.parse(view.value().path("messages").toString()));
+        }
+
+        checkpoint(lease, TurnStatus.SUCCEEDED, null, List.of(), List.of("convert"));
+        assertEquals(tail.turnId(), claim().turnId());
+        assertTrue(queued.listRuns(null, 10).items().isEmpty());
+    }
+
+    @Test
+    void queuedConversionDoesNotSatisfyAnUnrelatedWait() {
+        var thread = session.mainThread();
+        var first = thread.submit("first", "active");
+        var lease = claim();
+        var wait = new WaitCondition("x.result", 0);
+        checkpoint(lease, TurnStatus.WAITING, wait, List.of(), List.of());
+        var queued = thread.submit("queued", "steer");
+        thread.convertQueuedToSteer("convert", queued.turnId(), first.turnId(), 0);
+        assertEquals(TurnStatus.CONVERTED, queued.status().status());
+        assertEquals(wait, first.status().waiting());
+        assertTrue(backend.claim(thread.key(), "other", Duration.ofSeconds(5)).isEmpty());
+        first.signal("result", "x.result", DurableJson.value("ready"));
+        assertEquals(first.turnId(), claim().turnId());
+    }
+
+    @Test
+    void queuedConversionConflictsWithCompletionAndClaimWithoutMovingInput() {
+        var thread = session.mainThread();
+        var first = thread.submit("first", "active");
+        var lease = claim();
+        var queued = thread.submit("queued", "keep it queued");
+        checkpoint(lease, TurnStatus.SUCCEEDED, null, List.of(), List.of());
+        code(
+                DurableException.Code.CONFLICT,
+                () -> thread.convertQueuedToSteer("late", queued.turnId(), first.turnId(), 0));
+        assertEquals(TurnStatus.QUEUED, queued.status().status());
+        var running = claim();
+        assertEquals(queued.turnId(), running.turnId());
+        code(
+                DurableException.Code.CONFLICT,
+                () ->
+                        thread.convertQueuedToSteer(
+                                "late-started", queued.turnId(), queued.turnId(), 0));
+        assertTrue(backend.frame(running).signals().isEmpty());
+        assertEquals(
+                "submit",
+                queued.snapshot()
+                        .projection()
+                        .path("messages")
+                        .elements()
+                        .next()
+                        .path("inputKind")
+                        .asText());
+    }
+
+    @Test
+    void dispatchClaimChecksTargetAndGenerationBeforeStartingCurrentHead() {
+        var thread = session.mainThread();
+        var first = thread.submit("first", "active");
+        TurnDispatch work = backend.pendingDispatch(thread.key()).orElseThrow();
+        var lease = backend.claim(work, "runner", Duration.ofSeconds(5)).orElseThrow();
+        var queued = thread.submit("queued", "one input");
+        var tail = thread.submit("tail", "later");
+        thread.convertQueuedToSteer("convert", queued.turnId(), first.turnId(), 0);
+        checkpoint(lease, TurnStatus.SUCCEEDED, null, List.of(), List.of("convert"));
+        var next = backend.pendingDispatch(thread.key()).orElseThrow();
+        assertEquals(tail.turnId(), next.turnId());
+        assertEquals(
+                ClaimStatus.STALE_DISPATCH,
+                backend.claimOutcome(work, "late", Duration.ofSeconds(5)).status());
+        var wrongTurn =
+                new TurnDispatch(
+                        TurnDispatch.VERSION,
+                        thread.key(),
+                        next.binding(),
+                        queued.turnId(),
+                        next.generation(),
+                        queued.status().revision(),
+                        TurnDispatch.Reason.SUBMIT);
+        assertEquals(TurnDispatch.Reason.SUBMIT, work.reason());
+        assertEquals(TurnDispatch.Reason.NEXT_HEAD, next.reason());
+        assertTrue(backend.claim(wrongTurn, "late", Duration.ofSeconds(5)).isEmpty());
+        assertEquals(TurnStatus.QUEUED, tail.status().status());
+        assertEquals(next, backend.pendingDispatches(10).get(0));
+        long firstReservation = backend.reserveDispatch(next, Duration.ofSeconds(5), 0);
+        assertTrue(firstReservation > 0);
+        assertFalse(backend.reserveDispatch(next, Duration.ofSeconds(5)));
+        long extended = backend.reserveDispatch(next, Duration.ofSeconds(10), firstReservation);
+        assertTrue(extended > firstReservation);
+        assertEquals(0L, backend.reserveDispatch(next, Duration.ofSeconds(5), firstReservation));
+        assertTrue(backend.pendingDispatches(10).isEmpty());
+        backend.confirmDispatch(next);
+        assertTrue(backend.pendingDispatch(thread.key()).isEmpty());
+        assertTrue(backend.pendingDispatches(10).isEmpty());
+        assertFalse(backend.reserveDispatch(next, Duration.ofSeconds(5)));
+        assertEquals(
+                tail.turnId(),
+                backend.claim(next, "runner", Duration.ofSeconds(5)).orElseThrow().turnId());
+        var recovery = backend.dispatchSchedule(thread.key()).orElseThrow().dispatch();
+        backend.confirmDispatch(next);
+        assertEquals(recovery, backend.dispatchSchedule(thread.key()).orElseThrow().dispatch());
+    }
+
+    @Test
+    void queuedConversionAndTurnCompletionHaveOnlyOneWinner() throws Exception {
+        var thread = session.mainThread();
+        var first = thread.submit("first", "active");
+        var lease = claim();
+        var queued = thread.submit("queued", "steer");
+        var start = new CountDownLatch(1);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var conversion =
+                    pool.submit(
+                            () -> {
+                                start.await();
+                                try {
+                                    thread.convertQueuedToSteer(
+                                            "convert", queued.turnId(), first.turnId(), 0);
+                                    return true;
+                                } catch (DurableException e) {
+                                    assertEquals(DurableException.Code.CONFLICT, e.code());
+                                    return false;
+                                }
+                            });
+            var completion =
+                    pool.submit(
+                            () -> {
+                                start.await();
+                                try {
+                                    checkpoint(
+                                            lease,
+                                            TurnStatus.SUCCEEDED,
+                                            null,
+                                            List.of(),
+                                            List.of());
+                                    return true;
+                                } catch (DurableException e) {
+                                    assertEquals(DurableException.Code.CONFLICT, e.code());
+                                    return false;
+                                }
+                            });
+            start.countDown();
+            boolean converted = conversion.get(30, TimeUnit.SECONDS);
+            assertNotEquals(converted, completion.get(30, TimeUnit.SECONDS));
+            assertEquals(
+                    converted ? TurnStatus.CONVERTED : TurnStatus.QUEUED, queued.status().status());
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void reverseHistoryUsesAnExclusiveSessionCursorAndReportsPrunedPages() {
+        session.submit("one", "one");
+        session.submit("two", "two");
+        var forward = session.listEvents(null, 50).events();
+        var head = session.listEventsBefore(null, 2);
+        assertEquals(forward.get(forward.size() - 1), head.events().get(0));
+        assertEquals(forward.get(forward.size() - 2), head.events().get(1));
+        session.submit("another", "new");
+        var nextPage = session.listEventsBefore(head.cursor(), 1);
+        assertEquals(forward.get(forward.size() - 3), nextPage.events().get(0));
+        var foreign = api.createSession(new SessionKey("elsewhere", key.sessionId()), "agent");
+        code(DurableException.Code.INVALID, () -> foreign.listEventsBefore(head.cursor(), 10));
+        backend.pruneEvents(key, nextPage.cursor());
+        code(
+                DurableException.Code.CURSOR_EXPIRED,
+                () -> session.listEventsBefore(head.cursor(), 10));
+        var cutoff = session.snapshot().cursor();
+        backend.pruneEvents(key, cutoff);
+        var retained = session.listEventsBefore(null, 10);
+        assertTrue(retained.events().isEmpty());
+        assertEquals(cutoff, retained.highWatermark());
+    }
+
+    @Test
+    void sessionActivityAggregatesOpenThreadsAndUnansweredInteractions() {
+        var primary = session.submit("primary", "first");
+        var child = session.createThread("child", "agent");
+        child.submit("child", "second");
+        var primaryLease = claim();
+        var childLease = backend.claim(child.key(), "child", Duration.ofMinutes(1)).orElseThrow();
+        var approval = interaction(primary.turnId(), "approval", "confirmation", false);
+        var custom = interaction(primary.turnId(), "custom", "external_execution", false);
+        var automatic = interaction(primary.turnId(), "automatic", "external_execution", true);
+        checkpoint(
+                primaryLease,
+                TurnStatus.WAITING,
+                new WaitCondition("interaction:approval", 0),
+                List.of(approval, custom, automatic),
+                List.of());
+        assertEquals(List.of("RUNNING"), activityPhases());
+
+        checkpoint(childLease, TurnStatus.SUCCEEDED, null, List.of(), List.of());
+        assertEquals(List.of("RUNNING", "REQUIRES_ACTION"), activityPhases());
+        assertEquals(
+                DurableJson.value(List.of("approval", "custom")),
+                lastActivity().data().required("interactionIds"));
+        primary.respond("answer-approval", "approval", true);
+        assertEquals(
+                DurableJson.value(List.of("custom")),
+                lastActivity().data().required("interactionIds"));
+        primary.respond("answer-custom", "custom", DurableJson.value("result"));
+        assertEquals("RUNNING", lastActivity().data().required("phase").asText());
+
+        checkpoint(claim(), TurnStatus.SUCCEEDED, null, List.of(), List.of());
+        assertEquals(
+                List.of("RUNNING", "REQUIRES_ACTION", "REQUIRES_ACTION", "RUNNING", "IDLE"),
+                activityPhases());
+        assertEquals(
+                DurableJson.value(session.view()), session.snapshot().projection().path("session"));
+    }
+
+    private EventInput interaction(String turnId, String id, String kind, boolean automatic) {
+        return new EventInput(
+                id,
+                "interaction.requested",
+                DurableJson.value(
+                        Map.of(
+                                "id",
+                                id,
+                                "requestId",
+                                id,
+                                "turnId",
+                                turnId,
+                                "key",
+                                "interaction:" + id,
+                                "kind",
+                                kind,
+                                "status",
+                                "pending",
+                                "automatic",
+                                automatic,
+                                "call",
+                                Map.of("name", id, "arguments", Map.of()))));
+    }
+
+    private List<PublicEvent> activities() {
+        return session.listEvents(null, 100).events().stream()
+                .filter(event -> event.type().equals("session.activity_changed"))
+                .toList();
+    }
+
+    private List<String> activityPhases() {
+        return activities().stream().map(event -> event.data().required("phase").asText()).toList();
+    }
+
+    private PublicEvent lastActivity() {
+        var active = activities();
+        return active.get(active.size() - 1);
+    }
+
+    @Test
+    void cancellationSelectsStartedHeadsOnceAndPublishesApplicationAfterTheySettle() {
+        var main = session.mainThread();
+        var child = session.createThread("child", "agent");
+        var idle = session.createThread("idle", "agent");
+        session.createThread("archived", "agent").close();
+        var first = main.submit("first", "one");
+        var following = main.submit("following", "two");
+        var other = child.submit("child-task", "child");
+        var queued = idle.submit("idle-task", "wait");
+        var empty = session.cancelActiveTurns("idle-cancel", "idle");
+        assertTrue(empty.targets().isEmpty());
+
+        var mainLease = backend.claim(main.key(), "main", Duration.ofMinutes(1)).orElseThrow();
+        var childLease = backend.claim(child.key(), "child", Duration.ofMinutes(1)).orElseThrow();
+        var focused = session.cancelActiveTurns("focused", "child");
+        assertEquals(List.of(new CancelTarget("child", other.turnId())), focused.targets());
+        assertEquals(TurnStatus.RUNNING, first.status().status());
+        var all = session.cancelActiveTurns("session-cancel", null);
+        assertEquals(
+                List.of(
+                        new CancelTarget("child", other.turnId()),
+                        new CancelTarget("main", first.turnId())),
+                all.targets());
+        assertEquals(TurnStatus.CANCELLING, first.status().status());
+        assertEquals(TurnStatus.CANCELLING, other.status().status());
+        assertEquals(TurnStatus.QUEUED, following.status().status());
+        assertEquals(TurnStatus.QUEUED, queued.status().status());
+        code(
+                DurableException.Code.CONFLICT,
+                () -> session.cancelActiveTurns("session-cancel", "main"));
+        var beforeSettlement = session.snapshot().cursor();
+
+        checkpoint(childLease, TurnStatus.CANCELLED, null, List.of(), List.of());
+        assertEquals(List.of("focused"), appliedCancellations(beforeSettlement));
+        checkpoint(mainLease, TurnStatus.CANCELLED, null, List.of(), List.of());
+        assertEquals(List.of("focused", "session-cancel"), appliedCancellations(beforeSettlement));
+
+        var next = backend.claim(main.key(), "replacement", Duration.ofMinutes(1)).orElseThrow();
+        backend.claim(idle.key(), "idle", Duration.ofMinutes(1)).orElseThrow();
+        assertEquals(following.turnId(), next.turnId());
+        assertEquals(all, session.cancelActiveTurns("session-cancel", null));
+        assertEquals(empty, session.cancelActiveTurns("idle-cancel", "idle"));
+        assertFalse(following.status().cancellationRequested());
+        assertFalse(queued.status().cancellationRequested());
+        assertEquals(List.of("focused", "session-cancel"), appliedCancellations(beforeSettlement));
+    }
+
+    private List<String> appliedCancellations(String cursor) {
+        return session.listEvents(cursor, 100).events().stream()
+                .filter(event -> event.type().equals("turns.cancel_applied"))
+                .map(event -> event.data().required("requestId").asText())
+                .toList();
+    }
+
+    @Test
     void cancellationCannotRewriteACommittedSuccessOrAnotherTurnsState() {
         var first = session.submit("one", "one");
         var lease = claim();
@@ -700,6 +1157,100 @@ public abstract class UserApiContract {
     }
 
     @Test
+    void progressKeepsVerificationSeparateFromTurnOutcomeAfterEventRetention() {
+        var turn = session.submit("submit", "produce artifact");
+        var check =
+                new VerificationView(
+                        "check-1",
+                        "columns",
+                        "action",
+                        "csv",
+                        "FAILED",
+                        "task",
+                        2,
+                        "artifact@3",
+                        100);
+        var superseded =
+                new VerificationView(
+                        "check-old",
+                        "columns",
+                        "action",
+                        "csv",
+                        "PASSED",
+                        "task",
+                        2,
+                        "artifact@3",
+                        99);
+        var lease = claim();
+        assertTrue(turn.progress().leaseHeld());
+        checkpoint(
+                lease,
+                TurnStatus.SUCCEEDED,
+                null,
+                List.of(
+                        new EventInput(
+                                "old", VerificationView.EVENT_TYPE, DurableJson.value(superseded)),
+                        new EventInput(
+                                "latest", VerificationView.EVENT_TYPE, DurableJson.value(check))),
+                List.of());
+        var progress = turn.progress();
+        assertEquals(TurnStatus.SUCCEEDED, progress.turn().status());
+        assertFalse(progress.leaseHeld());
+        assertTrue(progress.blockers().isEmpty());
+        assertEquals(List.of(check), progress.verifications());
+        assertEquals(turn.snapshot().cursor(), progress.cursor());
+        code(
+                DurableException.Code.NOT_FOUND,
+                () ->
+                        backend.turnProgress(
+                                session.createThread("other", "agent").key(), turn.turnId()));
+        backend.pruneEvents(key, session.snapshot().cursor());
+        assertEquals(List.of(check), turn.progress().verifications());
+    }
+
+    @Test
+    void progressShowsTheRemainingApprovalAfterTheFirstAnswerIsAccepted() {
+        var turn = session.submit("submit", "two approvals");
+        var events =
+                Stream.of("first", "second")
+                        .map(
+                                id ->
+                                        new EventInput(
+                                                id,
+                                                "interaction.requested",
+                                                DurableJson.value(
+                                                        Map.of(
+                                                                "id",
+                                                                id,
+                                                                "requestId",
+                                                                id,
+                                                                "turnId",
+                                                                turn.turnId(),
+                                                                "key",
+                                                                "interaction:" + id,
+                                                                "kind",
+                                                                "confirmation",
+                                                                "status",
+                                                                "pending",
+                                                                "automatic",
+                                                                false))))
+                        .toList();
+        checkpoint(
+                claim(),
+                TurnStatus.WAITING,
+                new WaitCondition("interaction:first", 0),
+                events,
+                List.of());
+        assertEquals(
+                List.of("first", "second"),
+                turn.progress().blockers().stream().map(TurnBlocker::targetId).toList());
+        turn.respond("approve-first", "first", true);
+        assertEquals(
+                List.of(new TurnBlocker(BlockerKind.APPROVAL, "second", null)),
+                turn.progress().blockers());
+    }
+
+    @Test
     void responsesAreScopedTypedAndCannotForgeAutomaticHandsResults() {
         var turn = session.submit("one", "one");
         var lease = claim();
@@ -746,6 +1297,9 @@ public abstract class UserApiContract {
                         new EventInput("tool", "interaction.requested", automatic)),
                 List.of());
         assertEquals(2, turn.pendingInteractions().size());
+        assertEquals(
+                List.of(new TurnBlocker(BlockerKind.APPROVAL, "approval", null)),
+                turn.progress().blockers());
         code(
                 DurableException.Code.INVALID,
                 () -> turn.respond("bad", "approval", DurableJson.value("yes")));
@@ -754,6 +1308,9 @@ public abstract class UserApiContract {
                 () -> turn.respond("forge", "tool", DurableJson.value("done")));
         code(DurableException.Code.CONFLICT, () -> turn.resume("skip", turn.status().revision()));
         turn.pause("pause-approval");
+        assertEquals(
+                List.of(new TurnBlocker(BlockerKind.PAUSED, turn.turnId(), null)),
+                turn.progress().blockers());
         var accepted = turn.respond("answer", "approval", true);
         assertEquals(accepted, turn.respond("answer", "approval", true));
         code(DurableException.Code.CONFLICT, () -> turn.respond("answer", "approval", false));
@@ -763,6 +1320,9 @@ public abstract class UserApiContract {
                 backend.claim(session.mainThread().key(), "paused-answer", Duration.ofSeconds(1))
                         .isEmpty());
         var other = session.submit("two", "two");
+        assertEquals(
+                List.of(new TurnBlocker(BlockerKind.QUEUE_HEAD, turn.turnId(), null)),
+                other.progress().blockers());
         code(DurableException.Code.NOT_FOUND, () -> other.respond("cross-turn", "approval", true));
         assertEquals(
                 "respond", session.history(null, 10).items().get(1).path("inputKind").asText());
@@ -802,7 +1362,7 @@ public abstract class UserApiContract {
         assertTrue(
                 backend.claim(session.mainThread().key(), "replacement", Duration.ofSeconds(1))
                         .isPresent());
-        var events = session.events(null, 100).events();
+        var events = session.listEvents(null, 100).events();
         assertEquals(2, events.stream().filter(e -> "turn.paused".equals(e.type())).count());
         events.forEach(event -> DurableProtocol.validate("event", event));
     }
@@ -904,27 +1464,33 @@ public abstract class UserApiContract {
     void observationTimeoutFilteringAndCloseDoNotCancelTasks() throws Exception {
         var first = session.submit("one", "one");
         var second = session.submit("two", "two");
-        var filtered = second.events(null, 1);
+        var filtered = second.listEvents(null, 1);
         assertTrue(filtered.events().isEmpty());
         assertNotNull(filtered.cursor());
-        var next = second.events(filtered.cursor(), 10);
+        var next = second.listEvents(filtered.cursor(), 10);
         assertEquals(2, next.events().size());
         var seen = new CountDownLatch(1);
-        try (var observation = session.observe(s -> seen.countDown(), e -> {})) {
+        try (var observation =
+                session.subscribeEvents(
+                        EventStreamOptions.builder().fromSnapshot().build(),
+                        event -> {
+                            if (event instanceof SnapshotReset) seen.countDown();
+                        })) {
             assertTrue(seen.await(5, TimeUnit.SECONDS));
             assertEquals(TurnStatus.QUEUED, first.status().status());
         }
         for (int i = 0; i < 2; i++) {
             var replayed = new CountDownLatch(2);
             try (var stream =
-                    session.stream(
-                            "one",
-                            DurableMessages.Input.text("one"),
-                            s -> {},
-                            e -> {
-                                assertEquals(first.turnId(), e.turnId());
-                                replayed.countDown();
+                    first.subscribeEvents(
+                            EventStreamOptions.defaults(),
+                            event -> {
+                                if (event instanceof Committed committed) {
+                                    assertEquals(first.turnId(), committed.event().turnId());
+                                    replayed.countDown();
+                                }
                             })) {
+                assertEquals(first.turnId(), session.submit("one", "one").turnId());
                 assertTrue(replayed.await(5, TimeUnit.SECONDS));
             }
         }

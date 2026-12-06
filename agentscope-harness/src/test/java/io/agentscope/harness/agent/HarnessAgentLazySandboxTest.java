@@ -205,6 +205,8 @@ class HarnessAgentLazySandboxTest {
             InMemorySandboxClient client, boolean lazy, Model model, boolean workspaceContext) {
         MessageBus bus = mock(MessageBus.class);
         when(bus.inboxDrain(anyString(), anyInt())).thenReturn(Mono.just(List.of()));
+        when(bus.backgroundCompletions(anyString(), anyString(), anyInt()))
+                .thenReturn(Mono.just(List.of()));
         AsyncToolRegistry registry = mock(AsyncToolRegistry.class);
         when(registry.findStale(anyString(), any())).thenReturn(Mono.just(List.of()));
         InMemorySandboxFilesystemSpec spec = new InMemorySandboxFilesystemSpec(client);

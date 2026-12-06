@@ -72,6 +72,8 @@ scheduler.cancel("DailyReportAgent");
 scheduler.shutdown();
 ```
 
+Agent definitions (model, system prompt, toolkit) stay in the memory of the process that called `schedule(...)`; Quartz persists only the job and its triggers. If a trigger fires in a JVM where that scheduler or task is not registered, for example right after a restart with a persistent job store, the run fails with a `JobExecutionException` and an error log instead of being recorded as successful. Quartz neither refires it immediately nor removes its schedule.
+
 ## XXL-Job mode
 
 ### Add the dependency

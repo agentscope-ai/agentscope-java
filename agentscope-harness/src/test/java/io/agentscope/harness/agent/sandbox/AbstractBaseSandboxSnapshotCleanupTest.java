@@ -16,11 +16,14 @@
 package io.agentscope.harness.agent.sandbox;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
@@ -34,11 +37,78 @@ import static org.mockito.Mockito.withSettings;
 import io.agentscope.harness.agent.sandbox.snapshot.SandboxSnapshot;
 import java.io.IOException;
 import java.io.InputStream;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.InOrder;
 
 class AbstractBaseSandboxSnapshotCleanupTest {
+
+    @Test
+    void missingWorkspaceProbeTreatsExitOneAsMissing() throws Exception {
+        InputStream archive = mock(InputStream.class);
+        AbstractBaseSandbox sandbox = sandboxForProbe(archive);
+        doReturn(new ExecResult(1, "", "missing", false))
+                .when(sandbox)
+                .doExec(any(), any(), anyInt());
+
+        sandbox.start();
+
+        verify(sandbox).doSetupWorkspace();
+        verify(sandbox).doHydrateWorkspace(archive);
+        assertTrue(sandbox.getState().isWorkspaceRootReady());
+    }
+
+    @Test
+    void unknownProbeFailurePreservesReadyMetadataWithoutRestoring() throws Exception {
+        AbstractBaseSandbox sandbox = sandboxForProbe(null);
+        sandbox.getState().setWorkspaceProjectionHash("previous-projection");
+        doThrow(new SandboxException.ExecException(2, "", "probe failed"))
+                .when(sandbox)
+                .doExec(any(), any(), anyInt());
+
+        assertThrows(SandboxException.WorkspaceStartException.class, sandbox::start);
+
+        assertTrue(sandbox.getState().isWorkspaceRootReady());
+        assertEquals("previous-projection", sandbox.getState().getWorkspaceProjectionHash());
+        verify(sandbox, never()).doSetupWorkspace();
+        verify(sandbox, never()).doHydrateWorkspace(any());
+    }
+
+    @Test
+    void unknownProbeFailureOnNewAllocationInvalidatesStaleMetadata() throws Exception {
+        AbstractBaseSandbox sandbox = sandboxForProbe(null);
+        sandbox.getState().setWorkspaceProjectionHash("stale-projection");
+        doReturn(true).when(sandbox).isSandboxAllocationCreatedDuringStart();
+        doThrow(new SandboxException.ExecException(2, "", "probe failed"))
+                .when(sandbox)
+                .doExec(any(), any(), anyInt());
+
+        assertThrows(SandboxException.WorkspaceStartException.class, sandbox::start);
+
+        assertFalse(sandbox.getState().isWorkspaceRootReady());
+        assertNull(sandbox.getState().getWorkspaceProjectionHash());
+        verify(sandbox, never()).doSetupWorkspace();
+        verify(sandbox, never()).doHydrateWorkspace(any());
+    }
+
+    @Test
+    void workspaceMutationFailureInvalidatesProjectionMetadata() throws Exception {
+        InputStream archive = mock(InputStream.class);
+        AbstractBaseSandbox sandbox = sandboxForProbe(archive);
+        sandbox.getState().setWorkspaceProjectionHash("previous-projection");
+        doReturn(new ExecResult(1, "", "missing", false))
+                .when(sandbox)
+                .doExec(any(), any(), anyInt());
+        doThrow(new IOException("restore failed")).when(sandbox).doHydrateWorkspace(any());
+
+        SandboxException.WorkspaceStartException failure =
+                assertThrows(SandboxException.WorkspaceStartException.class, sandbox::start);
+
+        assertEquals("restore failed", failure.getCause().getMessage());
+        assertFalse(sandbox.getState().isWorkspaceRootReady());
+        assertNull(sandbox.getState().getWorkspaceProjectionHash());
+    }
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
@@ -95,9 +165,22 @@ class AbstractBaseSandboxSnapshotCleanupTest {
 
     private AbstractBaseSandbox sandboxForRestore(boolean previouslyReady, InputStream archive)
             throws Exception {
+        AbstractBaseSandbox sandbox = sandboxForProbe(archive, previouslyReady);
+        doReturn(false).when(sandbox).probeWorkspaceRootForPreservedResume();
+        return sandbox;
+    }
+
+    private AbstractBaseSandbox sandboxForProbe(InputStream archive) throws Exception {
+        return sandboxForProbe(archive, true);
+    }
+
+    private AbstractBaseSandbox sandboxForProbe(InputStream archive, boolean previouslyReady)
+            throws Exception {
         SandboxSnapshot snapshot = mock(SandboxSnapshot.class);
-        when(snapshot.isRestorable()).thenReturn(true);
-        when(snapshot.restore()).thenReturn(archive);
+        if (archive != null) {
+            when(snapshot.isRestorable()).thenReturn(true);
+            when(snapshot.restore()).thenReturn(archive);
+        }
         SandboxState state = new SandboxState() {};
         state.setWorkspaceSpec(new WorkspaceSpec());
         state.setWorkspaceRootReady(previouslyReady);
@@ -106,7 +189,7 @@ class AbstractBaseSandboxSnapshotCleanupTest {
                 mock(
                         AbstractBaseSandbox.class,
                         withSettings().useConstructor(state).defaultAnswer(CALLS_REAL_METHODS));
-        doReturn(false).when(sandbox).probeWorkspaceRootForPreservedResume();
+        doReturn("/workspace").when(sandbox).getWorkspaceRoot();
         return sandbox;
     }
 }

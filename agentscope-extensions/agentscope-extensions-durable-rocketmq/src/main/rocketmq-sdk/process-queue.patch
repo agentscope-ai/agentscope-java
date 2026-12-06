@@ -1,0 +1,155 @@
+/*
+ * Copyright 2024-2026 the original author or authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+--- a/org/apache/rocketmq/client/java/impl/consumer/ProcessQueueImpl.java
++++ b/org/apache/rocketmq/client/java/impl/consumer/ProcessQueueImpl.java
+@@ -38,7 +38,9 @@
+ import java.util.List;
+ import java.util.Set;
+ import java.util.UUID;
++import java.util.concurrent.RejectedExecutionException;
+ import java.util.concurrent.ScheduledExecutorService;
++import java.util.concurrent.ScheduledFuture;
+ import java.util.concurrent.TimeUnit;
+ import java.util.concurrent.atomic.AtomicLong;
+ import java.util.concurrent.locks.ReadWriteLock;
+@@ -85,7 +87,7 @@
+ 
+     private static final Duration RECEIVING_FLOW_CONTROL_BACKOFF_DELAY = Duration.ofMillis(20);
+     private static final Duration RECEIVING_FAILURE_BACKOFF_DELAY = Duration.ofSeconds(1);
+-    private static final Duration RECEIVING_BACKOFF_DELAY_WHEN_CACHE_IS_FULL = Duration.ofSeconds(1);
++    private static final Duration CACHE_CAPACITY_RECHECK = Duration.ofSeconds(1);
+ 
+     private final PushConsumerImpl consumer;
+ 
+@@ -110,6 +112,10 @@
+ 
+     private volatile long activityNanoTime = System.nanoTime();
+     private volatile long cacheFullNanoTime = Long.MIN_VALUE;
++    // Guarded by cacheReceiveLock, separately from the message list.
++    private final Object cacheReceiveLock = new Object();
++    private String pausedReceiveAttempt;
++    private ScheduledFuture<?> capacityRecheck;
+ 
+     public ProcessQueueImpl(PushConsumerImpl consumer, MessageQueueImpl mq, FilterExpression filterExpression) {
+         this.consumer = consumer;
+@@ -130,7 +136,14 @@
+ 
+     @Override
+     public void drop() {
+-        this.dropped = true;
++        dropped = true;
++        synchronized (cacheReceiveLock) {
++            pausedReceiveAttempt = null;
++            if (capacityRecheck != null) {
++                capacityRecheck.cancel(false);
++                capacityRecheck = null;
++            }
++        }
+     }
+ 
+     @Override
+@@ -215,12 +228,57 @@
+             log.info("Process queue has been dropped, no longer receive message, mq={}, clientId={}", mq, clientId);
+             return;
+         }
+-        if (this.isCacheFull()) {
+-            log.warn("Process queue cache is full, would receive message later, mq={}, clientId={}", mq, clientId);
+-            receiveMessageLater(RECEIVING_BACKOFF_DELAY_WHEN_CACHE_IS_FULL, attemptId);
++        synchronized (cacheReceiveLock) {
++            if (dropped) {
++                return;
++            }
++            if (isCacheFull()) {
++                pausedReceiveAttempt = attemptId;
++                scheduleCapacityRecheck();
++                return;
++            }
++        }
++        receiveMessageImmediately(attemptId);
++    }
++
++    private void scheduleCapacityRecheck() {
++        if (capacityRecheck != null || !consumer.isRunning()) {
+             return;
+         }
+-        receiveMessageImmediately(attemptId);
++        // Assignment changes can also expand the allowance without evicting a message.
++        final ScheduledExecutorService scheduler = consumer.getScheduler();
++        try {
++            capacityRecheck = scheduler.schedule(this::recheckCapacity,
++                CACHE_CAPACITY_RECHECK.toNanos(), TimeUnit.NANOSECONDS);
++        } catch (RejectedExecutionException error) {
++            if (!scheduler.isShutdown()) {
++                throw error;
++            }
++        }
++    }
++
++    private void recheckCapacity() {
++        synchronized (cacheReceiveLock) {
++            capacityRecheck = null;
++        }
++        resumeReceive();
++        synchronized (cacheReceiveLock) {
++            if (pausedReceiveAttempt != null) {
++                scheduleCapacityRecheck();
++            }
++        }
++    }
++
++    private void resumeReceive() {
++        final String attemptId;
++        synchronized (cacheReceiveLock) {
++            if (dropped || pausedReceiveAttempt == null || isCacheFull()) {
++                return;
++            }
++            attemptId = pausedReceiveAttempt;
++            pausedReceiveAttempt = null;
++        }
++        receiveMessage(attemptId);
+     }
+ 
+     private void receiveMessageImmediately() {
+@@ -229,7 +287,7 @@
+ 
+     private void receiveMessageImmediately(String attemptId) {
+         final ClientId clientId = consumer.getClientId();
+-        if (!consumer.isRunning()) {
++        if (dropped || !consumer.isRunning()) {
+             log.info("Stop to receive message because consumer is not running, mq={}, clientId={}", mq, clientId);
+             return;
+         }
+@@ -409,13 +467,18 @@
+     }
+ 
+     private void evictCache(MessageViewImpl messageView) {
++        final boolean removed;
+         cachedMessageLock.writeLock().lock();
+         try {
+-            if (cachedMessages.remove(messageView)) {
++            removed = cachedMessages.remove(messageView);
++            if (removed) {
+                 cachedMessagesBytes.addAndGet(-messageView.getBody().remaining());
+             }
+         } finally {
+             cachedMessageLock.writeLock().unlock();
++        }
++        if (removed) {
++            resumeReceive();
+         }
+     }
+ 

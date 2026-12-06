@@ -53,9 +53,39 @@ All sandbox configuration lives on the `SandboxFilesystemSpec` (e.g. `DockerFile
     .isolationScope(IsolationScope.SESSION))
 ```
 
-`SESSION` is naturally concurrency-safe (each session has its own slot). `USER` / `AGENT` / `GLOBAL` in multi-replica deployments should pair with a mutex (see "Concurrency control" below).
+Distinct `SESSION` keys use separate slots, but concurrent calls with the same key still need serialization. This applies to all isolation scopes, especially when retaining a live sandbox; use an execution guard or external coordination (see "Concurrency control" below).
 
 **USER-scope fallback:** when `IsolationScope.USER` is active (either explicitly or by default) but `RuntimeContext.userId` is absent, the framework automatically falls back to `SESSION` scope using `sessionId`. This means you don't need to guard against missing userId — the sandbox degrades gracefully.
+
+## Retaining a sandbox between calls (E2B example)
+
+`SandboxReleasePolicy.DELETE` is the default: each framework-managed call saves its configured
+snapshot and destroys the sandbox. Backends that support retention can explicitly select `RETAIN`
+to reuse a live instance across calls. Using E2B as an example:
+
+```java
+E2bFilesystemSpec spec = new E2bFilesystemSpec()
+    .apiKey(System.getenv("E2B_API_KEY"))
+    .sandboxTimeoutSeconds(300)
+    .releasePolicy(SandboxReleasePolicy.RETAIN)
+    .snapshotSpec(new LocalSnapshotSpec("./sandbox-snapshots"));
+spec.isolationScope(IsolationScope.SESSION);
+```
+
+`RETAIN` still runs `stop()` and saves the configured snapshot; it only skips per-call destruction.
+The next call reconnects with the persisted sandbox ID. Explicit `sandbox.close()`,
+`sandbox.shutdown()`, or `client.delete(sandbox)` remains destructive.
+
+- Allow one writer per isolation key, including the same `SESSION`; configure `executionGuard(...)`
+  or serialize calls externally.
+- Use durable state storage and a finite backend instance timeout. If a state record is lost or the
+  isolation key changes, the SDK does not discover or reconcile the instance; explicitly delete
+  abandoned sandboxes before removing their records.
+- Recovery after instance expiry still depends on snapshots; `NoopSnapshotSpec` cannot restore files.
+- A failed start cleans up only resources allocated by that start. Existing retained instances remain
+  retryable, and the framework persists invalidated workspace metadata.
+- With explicit `externalSandboxState` and no isolation key, the caller serializes calls, saves the
+  updated state, and performs deletion.
 
 ## Cross-call recovery = snapshots
 
@@ -115,7 +145,7 @@ If you're using a local `AgentStateStore` (the default `JsonFileAgentStateStore`
 
 ## Concurrency control (multi-replica)
 
-In `USER` / `AGENT` / `GLOBAL` modes across replicas, two replicas serving the same user concurrently both write to the same slot — last writer wins. If that's not OK, you need a distributed lock.
+In `USER` / `AGENT` / `GLOBAL` modes across replicas, two replicas serving the same user and agent concurrently both write to the same slot — last writer wins. If that's not OK, you need a distributed lock.
 
 **Recommended**: use `distributedStore(...)` — snapshot and execution guard are auto-injected:
 
@@ -154,7 +184,7 @@ mySandbox.start();
 
 SandboxContext callCtx = SandboxContext.builder()
     .client(dockerClient)
-    .externalSandbox(mySandbox)       // framework only stops() at end of call, doesn't shutdown()
+    .externalSandbox(mySandbox)       // caller owns stop/snapshot and shutdown
     .build();
 
 agent.call(msgs, RuntimeContext.builder()
@@ -235,7 +265,7 @@ The agent-sandbox backend does not `kubectl exec` into the container; it talks t
 
 | Endpoint | Semantics |
 |----------|-----------|
-| `GET /capabilities` | Returns `{"execute":{"timeout_seconds":true,"max_timeout_seconds":900,"cleanup_timeout_seconds":6}}`. Limits are positive whole seconds; cleanup allowance is nonnegative. The SDK verifies support and the requested limit before submitting a command. Missing/invalid capabilities reject execution; there is no fallback that ignores timeout |
+| `GET /capabilities` | Returns `{"execute":{"timeout_seconds":true,"max_timeout_seconds":900,"cleanup_timeout_seconds":6}}`. Limits are positive whole seconds; cleanup allowance is nonnegative. A 404 selects legacy execution; other errors or invalid capabilities reject execution |
 | `POST /execute` (body `{"command": "...", "timeout_seconds": 30}`) | **Must interpret the command with POSIX shell semantics** (equivalent to `sh -c`) and return `{"stdout", "stderr", "exit_code"}`. Harness sends commands containing `cd ... && (...)`, pipes, and other shell constructs |
 | `POST /upload` (multipart; `filename` is a relative path) | writes a file under the file-API base directory |
 | `GET /download/{path}` | downloads file bytes by relative path |
@@ -243,9 +273,9 @@ The agent-sandbox backend does not `kubectl exec` into the container; it talks t
 
 `timeout_seconds` is a positive whole-second deadline covering queue wait, process creation and execution, and draining stdout/stderr. Reject invalid or unsupported values before starting the process. On expiry, terminate the command process group, bound cleanup by the advertised `cleanup_timeout_seconds`, and return exit code `124` with all output collected so far. The deadline must also cover inherited output pipes after the parent shell exits. Cancellation must clean up the process group. Detached processes that create a new session are outside the process-group guarantee.
 
-The `execute` tool defaults to 30 seconds; direct SDK `commands().run(command)` defaults to 60 seconds. Both send the effective timeout explicitly. The HTTP wait budget for each command POST is **execution timeout + advertised cleanup allowance + connector `perAttemptTimeout`**; concurrent requests do not change each other's budgets. The capability preflight has its own connector `perAttemptTimeout` budget before the command POST; this formula does not include that preflight. Set every gateway/router request and idle timeout to cover the largest supported budget (or disable those limits deliberately). A fixed 180-second route still prevents a 300-second command from completing through that route.
+The `execute` tool defaults to 30 seconds; direct SDK `commands().run(command)` defaults to 60 seconds. With a supported runtime, both send the effective timeout explicitly. The HTTP wait budget for each command POST is **execution timeout + advertised cleanup allowance + connector `perAttemptTimeout`**; concurrent requests do not change each other's budgets. The capability preflight has its own connector `perAttemptTimeout` budget before the command POST; this formula does not include that preflight. Set every gateway/router request and idle timeout to cover the largest supported budget (or disable those limits deliberately). A fixed 180-second route still prevents a 300-second command from completing through that route.
 
-Deploy the conforming runtime and route settings before this SDK. Existing runtime images without capabilities are rejected before command submission, including workspace setup and file-tool commands. Do not advertise capabilities until timeout enforcement is implemented. HTTP errors, wait expiry, and invalid responses once command submission is attempted mean **execution outcome unknown** (Harness exit code `null` / outcome `UNKNOWN`), not confirmed process timeout. Transport submission failures are conservatively UNKNOWN because acceptance cannot be proven from the caller. Capability verification failures use `SandboxRequestException.RuntimeCapabilityException` (with the original HTTP status when available), so applications must treat them as runtime failures even when the status is 400 or 404; a supported runtime rejecting an excessive requested timeout remains an ordinary 422 input error. Workspace directory creation also checks the command exit code before setup, hydration, or upload can continue. Command POSTs are not retried or redirected; inspect command state before deciding to retry.
+When capabilities returns 404, the SDK logs a warning and sends the legacy `{"command":"..."}` request, with an HTTP wait budget of the requested timeout plus 30 seconds plus the connector `perAttemptTimeout` (the same transport allowance the modern budget adds). This bounds client waiting only; it cannot guarantee the remote command stops. A 404 can also indicate incorrect routing. Other capability errors and invalid responses reject execution. Do not advertise capabilities until timeout enforcement is implemented. HTTP errors, wait expiry, and invalid responses once command submission is attempted mean **execution outcome unknown** (Harness exit code `null` / outcome `UNKNOWN`), not confirmed process timeout. Transport submission failures are conservatively UNKNOWN because acceptance cannot be proven from the caller. Capability verification failures use `SandboxRequestException.RuntimeCapabilityException` (with the original HTTP status when available); a supported runtime rejecting an excessive requested timeout remains an ordinary 422 input error. Workspace directory creation checks the command exit code before setup, hydration, or upload can continue. Command POSTs are not retried or redirected; inspect command state before deciding to retry.
 
 **The file-API base directory must match the workspace root** (recommended: `/workspace` for both). Harness transfers two kinds of content through `/upload` / `/download`: workspace snapshot tarballs (temp files under `.agentscope-tmp/` inside that directory), and single-file bytes for `write_file` / file downloads when the path lies under the base directory (Linux caps a single command-line argument at about 128 KiB; native file-API transfer has no such limit). The base directory is configured via `KubernetesSandboxClientOptions.fileApiBaseDir` (default `/workspace`); setting it blank falls back to base64-over-exec transfer.
 

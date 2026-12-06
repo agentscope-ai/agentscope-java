@@ -40,6 +40,40 @@ AnthropicChatModel model = AnthropicChatModel.builder()
     .build();
 ```
 
+## Messages API version
+
+Requests default to Anthropic API version `2026-10-21`. That version rejects
+`temperature`, `top_p`, and `top_k`, including values set through
+`additionalBodyParam`. AgentScope reports these settings before sending the request.
+It also rejects documents directly in assistant messages and non-empty citations
+on user text, including within search results and document content. Send documents in user messages.
+
+To retain sampling settings on a model or gateway that supports the older API,
+set `anthropic-version` explicitly:
+
+```java
+import io.agentscope.core.model.GenerateOptions;
+
+GenerateOptions legacyOptions = GenerateOptions.builder()
+    .additionalHeader("anthropic-version", "2023-06-01")
+    .temperature(0.2)
+    .build();
+```
+
+Pass these options to `AnthropicChatModel.Builder.defaultOptions(legacyOptions)` or
+to a single model call. A version set on a single call takes precedence over
+the model default, regardless of header-name casing. Omit the version header to
+use the default, or supply a nonblank value. The same rules apply to streaming
+and non-streaming calls.
+
+Custom formatters that construct SDK messages can use `MessageParam.ofUser(...)`,
+`MessageParam.ofAssistant(...)` or the corresponding `…OfContentBlockParams(...)`
+factories. Start-of-conversation system instructions continue to use the top-level
+`system` field.
+
+When the service includes an error code or request ID in an HTTP failure,
+AgentScope includes the available fields in the reported error.
+
 ## Server-side tools
 
 Anthropic built-in tools run on Anthropic's infrastructure instead of the local AgentScope toolkit.

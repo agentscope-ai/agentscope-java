@@ -48,6 +48,11 @@ final class ModelCapture {
     private String finishReason;
     private long bytes;
 
+    ModelCapture() {
+        this.request = Map.of();
+        this.replayHash = null;
+    }
+
     ModelCapture(
             String model,
             String purpose,
@@ -112,22 +117,24 @@ final class ModelCapture {
         outcome.put("replayHash", replayHash);
         if (usage != null) outcome.put("usage", freeze(usage));
         if (finishReason != null) outcome.put("finishReason", finishReason);
-        if ("completed".equals(status)) {
-            var message = content.buildFinalMessage();
-            var blocks = new ArrayList<ContentBlock>();
-            if (message != null) blocks.addAll(message.getContent());
-            blocks.addAll(additional);
-            var response =
-                    ChatResponse.builder()
-                            .id(id)
-                            .content(blocks)
-                            .usage(usage)
-                            .metadata(metadata)
-                            .finishReason(finishReason)
-                            .build();
-            outcome.put("responses", List.of(freeze(response)));
-        } else outcome.put("responses", List.of());
+        outcome.put(
+                "responses",
+                "completed".equals(status) ? List.of(freeze(finalResponse())) : List.of());
         return freeze(outcome);
+    }
+
+    synchronized ChatResponse finalResponse() {
+        var message = content.buildFinalMessage();
+        var blocks = new ArrayList<ContentBlock>();
+        if (message != null) blocks.addAll(message.getContent());
+        blocks.addAll(additional);
+        return ChatResponse.builder()
+                .id(id)
+                .content(blocks)
+                .usage(usage)
+                .metadata(metadata)
+                .finishReason(finishReason)
+                .build();
     }
 
     @SuppressWarnings("unchecked")

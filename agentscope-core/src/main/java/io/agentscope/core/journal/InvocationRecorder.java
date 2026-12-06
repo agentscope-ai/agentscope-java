@@ -24,6 +24,7 @@ import io.agentscope.core.event.ExternalExecutionResultEvent;
 import io.agentscope.core.event.RequireExternalExecutionEvent;
 import io.agentscope.core.event.RequireUserConfirmEvent;
 import io.agentscope.core.event.TextBlockDeltaEvent;
+import io.agentscope.core.event.ThinkingBlockDeltaEvent;
 import io.agentscope.core.event.ToolCallDeltaEvent;
 import io.agentscope.core.event.ToolResultEndEvent;
 import io.agentscope.core.event.UserConfirmResultEvent;
@@ -52,12 +53,18 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
+import jdk.jfr.Enabled;
+import jdk.jfr.Event;
+import jdk.jfr.EventType;
+import jdk.jfr.Name;
+import jdk.jfr.StackTrace;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.Disposable;
 import reactor.core.publisher.Mono;
-import reactor.core.scheduler.Scheduler;
+import reactor.core.scheduler.Schedulers;
 
 /** Per-execution ordered acceptance and acknowledged checkpoints. Buffer retained on failure. */
 public final class InvocationRecorder {
@@ -74,6 +81,8 @@ public final class InvocationRecorder {
     private int pendingBytes;
     private Throwable failure;
     private boolean closed;
+    private boolean bufferedStartup;
+    private BooleanSupplier startupCommitWorker = () -> false;
     private RunOutcome resultOutcome;
     private String resultJson;
     private String stepId;
@@ -92,6 +101,11 @@ public final class InvocationRecorder {
     private final Map<String, String> actionIds = new ConcurrentHashMap<>();
     private final Map<String, String> messageModelCalls = new ConcurrentHashMap<>();
     private String previousState;
+    private String pendingModelCallId;
+    private String previousPendingModelCallId;
+    private String modelAnswerId;
+    private String previousModelAnswerId;
+    private final String modelContinuationTurnId;
     private List<String> previousMessages = List.of();
     private final Set<String> recordedMessages = new HashSet<>();
     private final Set<String> inputMessages = new HashSet<>();
@@ -119,6 +133,7 @@ public final class InvocationRecorder {
         this.writer = log.acquire(runId, LEASE);
         try {
             var history = new InvocationHistory(turnId);
+            long recoveryAfter = log.recoveryPosition();
             initial =
                     JournalProjection.read(
                             log,
@@ -128,6 +143,15 @@ public final class InvocationRecorder {
                                             "Run ID already used; prepare a new execution to"
                                                     + " resume");
                                 history.accept(event);
+                                if (recoveryAfter > 0 && event.seq() == recoveryAfter + 1) {
+                                    var baseline = log.materialize(event).data().get("stateJson");
+                                    if (!(baseline instanceof String state))
+                                        throw new JournalException(
+                                                "Recovery baseline lacks native state");
+                                    AgentState.fromJsonString(state).getContext().stream()
+                                            .map(Msg::getId)
+                                            .forEach(recordedMessages::add);
+                                }
                                 for (var message : ThreadHistory.messages(log, event))
                                     recordedMessages.add(message.getId());
                             });
@@ -137,6 +161,11 @@ public final class InvocationRecorder {
                         "Explicit reconciliation required for unknown tool outcomes: "
                                 + initial.uncertainToolCalls());
             previousState = initial.stateJson();
+            pendingModelCallId = history.pendingModelCallId;
+            previousPendingModelCallId = pendingModelCallId;
+            modelAnswerId = history.modelAnswerId;
+            previousModelAnswerId = modelAnswerId;
+            modelContinuationTurnId = history.modelContinuationTurnId;
             boolean continuing = history.continues(initial);
             interruptedStep = continuing ? history.interruptedStep : null;
             if (continuing && initial.executionPosition() != null) {
@@ -161,6 +190,9 @@ public final class InvocationRecorder {
         private String latestTurn;
         private boolean finished;
         private String interruptedStep;
+        private String pendingModelCallId;
+        private String modelAnswerId;
+        private String modelContinuationTurnId;
 
         private InvocationHistory(String turnId) {
             this.turnId = turnId;
@@ -173,6 +205,14 @@ public final class InvocationRecorder {
                 latestTurn = null;
                 interruptedStep = null;
                 finished = true;
+                pendingModelCallId = null;
+                modelAnswerId = null;
+                modelContinuationTurnId = null;
+            }
+            if ("state/checkpoint".equals(event.type())) {
+                pendingModelCallId = (String) data.get("pendingModelCallId");
+                modelAnswerId = (String) data.get("modelAnswerId");
+                modelContinuationTurnId = event.turnId();
             }
             if ("run/start".equals(event.type())) {
                 if (turnId == null && (finished || event.turnId() != null)) interruptedStep = null;
@@ -255,7 +295,10 @@ public final class InvocationRecorder {
                                 () -> {
                                     synchronized (this) {
                                         delayedFlush = null;
-                                        if (closed || failure != null || pending.isEmpty()) return;
+                                        if (closed
+                                                || failure != null
+                                                || bufferedStartup
+                                                || pending.isEmpty()) return;
                                     }
                                     flush().subscribe(ignored -> {}, this::failed);
                                 },
@@ -391,8 +434,34 @@ public final class InvocationRecorder {
         pending.add(accepted);
         pendingBytes += byteLength;
         acceptedVersion++;
-        scheduleFlush();
+        if (!bufferedStartup) scheduleFlush();
         return seq;
+    }
+
+    /** Give the host a separate presentation lane without assigning a durable sequence. */
+    public void observation(String type, Map<String, Object> payload) {
+        observation(type, payload, true);
+    }
+
+    private void observation(
+            String type, Map<String, Object> payload, boolean recordWithoutLiveLane) {
+        var data = new LinkedHashMap<>(payload);
+        synchronized (this) {
+            check();
+            if (stepId != null) data.putIfAbsent("stepId", stepId);
+            if ("model/chunk".equals(type) && data.get("chunk") instanceof ChatResponse chunk)
+                messageModelCalls.put(chunk.getId(), String.valueOf(data.get("modelCallId")));
+        }
+        if (!log.observe(
+                        writer,
+                        new ThreadJournal.Observation(
+                                UUID.randomUUID().toString(),
+                                System.currentTimeMillis(),
+                                type,
+                                runId,
+                                turnId,
+                                data))
+                && recordWithoutLiveLane) append(type, data);
     }
 
     // Map<String, Object> erases polymorphic block types in Jackson. Preserve their discriminator
@@ -411,11 +480,27 @@ public final class InvocationRecorder {
         return value;
     }
 
-    public Mono<Void> flush() {
-        return flushOn(JournalSchedulers.commits());
+    @Name("io.agentscope.JournalFlushQueue")
+    @Enabled(false)
+    @StackTrace(false)
+    private static final class FlushQueueTiming extends Event {
+        private static final EventType TYPE = EventType.getEventType(FlushQueueTiming.class);
+        String turnId;
+
+        static FlushQueueTiming start(String turnId) {
+            if (turnId == null || !TYPE.isEnabled()) return null;
+            var timing = new FlushQueueTiming();
+            timing.turnId = turnId;
+            timing.begin();
+            return timing;
+        }
     }
 
-    private Mono<Void> flushOn(Scheduler scheduler) {
+    public Mono<Void> flush() {
+        return flush(false);
+    }
+
+    private Mono<Void> flush(boolean firstDirectModel) {
         return Mono.defer(
                 () -> {
                     long target;
@@ -423,20 +508,44 @@ public final class InvocationRecorder {
                         check();
                         target = acceptedVersion;
                     }
-                    return flushThrough(target, scheduler);
+                    return flushThrough(target, firstDirectModel);
                 });
     }
 
-    private Mono<Void> flushThrough(long target, Scheduler scheduler) {
+    private Mono<Void> flushThrough(long target, boolean firstDirectModel) {
         Mono<Void> active;
         synchronized (this) {
             check();
             if (flushing == null) {
                 var identity = new AtomicReference<Mono<Void>>();
+                var timing = FlushQueueTiming.start(turnId);
+                var flush =
+                        Mono.<Void>fromRunnable(
+                                () -> {
+                                    if (timing != null) timing.commit();
+                                    flushNow();
+                                });
+                var write =
+                        Mono.defer(
+                                () -> {
+                                    // Check the thread of the first actual subscriber. Another
+                                    // observer
+                                    // may subscribe to the cached barrier before its creator does.
+                                    boolean onStartupWorker;
+                                    synchronized (this) {
+                                        onStartupWorker =
+                                                firstDirectModel
+                                                        && bufferedStartup
+                                                        && startupCommitWorker.getAsBoolean();
+                                    }
+                                    return JournalSchedulers.onCommitWorker()
+                                                    || (onStartupWorker
+                                                            && !Schedulers.isInNonBlockingThread())
+                                            ? flush
+                                            : flush.subscribeOn(JournalSchedulers.commits());
+                                });
                 var work =
-                        Mono.<Void>fromRunnable(this::flushNow)
-                                .subscribeOn(scheduler)
-                                .doOnSuccess(ignored -> clearFlush(identity.get()))
+                        write.doOnSuccess(ignored -> clearFlush(identity.get()))
                                 .doOnError(
                                         error -> {
                                             failed(error);
@@ -458,7 +567,7 @@ public final class InvocationRecorder {
                                 if (flushedVersion >= target) return Mono.empty();
                                 check();
                             }
-                            return flushThrough(target, scheduler);
+                            return flushThrough(target, firstDirectModel);
                         }));
     }
 
@@ -509,6 +618,10 @@ public final class InvocationRecorder {
                     pendingBytes += event.payloadJson().getBytes(StandardCharsets.UTF_8).length;
                 }
                 batchId = null;
+                if (bufferedStartup) {
+                    bufferedStartup = false;
+                    if (!pending.isEmpty()) scheduleFlush();
+                }
             }
         } catch (RuntimeException error) {
             failed(error);
@@ -552,7 +665,7 @@ public final class InvocationRecorder {
     public Optional<JournalEvent> findLast(String type, Predicate<JournalEvent> predicate) {
         long cursor = 0;
         JournalEvent found = null;
-        for (var event : log.scan(0, log.head().seq()))
+        for (var event : log.scan(log.recoveryPosition(), log.head().seq()))
             if (event.type().equals(type) && predicate.test(event)) found = event;
         return Optional.ofNullable(found);
     }
@@ -578,6 +691,8 @@ public final class InvocationRecorder {
         String json = state.toJson();
         if (json.equals(previousState)
                 && executionPosition.equals(previousPosition)
+                && Objects.equals(pendingModelCallId, previousPendingModelCallId)
+                && Objects.equals(modelAnswerId, previousModelAnswerId)
                 && state.getContext().stream()
                         .allMatch(message -> recordedMessages.contains(message.getId()))) return;
         var messages = messageJson(state);
@@ -639,19 +754,26 @@ public final class InvocationRecorder {
         append("state/checkpoint", checkpointData(json, reason));
         previousState = json;
         previousPosition = executionPosition;
+        previousPendingModelCallId = pendingModelCallId;
+        previousModelAnswerId = modelAnswerId;
         previousMessages = messages;
     }
 
     private Map<String, Object> checkpointData(String json, String reason) {
-        return Map.of(
-                "projectorVersion",
-                1,
-                "stateJson",
-                json,
-                "reason",
-                reason,
-                "executionPosition",
-                executionPosition);
+        var data =
+                new LinkedHashMap<String, Object>(
+                        Map.of(
+                                "projectorVersion",
+                                1,
+                                "stateJson",
+                                json,
+                                "reason",
+                                reason,
+                                "executionPosition",
+                                executionPosition));
+        if (pendingModelCallId != null) data.put("pendingModelCallId", pendingModelCallId);
+        if (modelAnswerId != null) data.put("modelAnswerId", modelAnswerId);
+        return data;
     }
 
     /** Native progress is committed with state, never inferred from Run/Step counts. */
@@ -709,37 +831,68 @@ public final class InvocationRecorder {
     }
 
     public Mono<Void> start(List<Msg> input, AgentState state) {
+        return start(input, state, false);
+    }
+
+    public Mono<Void> start(List<Msg> input, AgentState state, boolean deferFlush) {
+        return start(input, state, deferFlush, () -> false);
+    }
+
+    /** Allows the first model barrier to reuse an existing blocking preparation worker. */
+    public Mono<Void> start(
+            List<Msg> input,
+            AgentState state,
+            boolean deferFlush,
+            BooleanSupplier startupCommitWorker) {
+        Objects.requireNonNull(startupCommitWorker, "startupCommitWorker");
         return Mono.defer(
                 () -> {
-                    boolean pendingBaseline =
-                            pending.stream()
-                                    .anyMatch(
-                                            event ->
-                                                    event.type().equals("migration/baseline")
-                                                            || event.type()
-                                                                    .equals("state/initialized"));
-                    if (initial.stateJson() == null && !pendingBaseline)
-                        append(
-                                "state/initialized",
-                                Map.of("stateJson", state.toJson(), "coverage", "baseline_only"));
-                    if (!initial.activeRuns().isEmpty())
-                        append(
-                                "recovery/applied",
-                                Map.of(
-                                        "interruptedRuns",
-                                        initial.activeRuns(),
-                                        "sourceSeq",
-                                        initial.asOfSeq()));
-                    append(
-                            "run/start",
-                            Map.of("executionRunId", runId, "coverage", "adapter_chunks"));
-                    if (input != null) for (var message : input) inputMessages.add(message.getId());
-                    append("input/received", Map.of("messages", input == null ? List.of() : input));
-                    // A crash before the first model boundary must recover this invocation's
-                    // starting position, not counters from an earlier completed call.
-                    append("state/checkpoint", checkpointData(state.toJson(), "run_start"));
-                    return flush();
+                    stageStart(input, state, deferFlush, startupCommitWorker);
+                    return deferFlush ? Mono.empty() : flush();
                 });
+    }
+
+    private synchronized void stageStart(
+            List<Msg> input,
+            AgentState state,
+            boolean deferFlush,
+            BooleanSupplier startupCommitWorker) {
+        bufferedStartup = deferFlush;
+        this.startupCommitWorker = startupCommitWorker;
+        if (deferFlush) cancelDelayedFlush();
+        boolean pendingBaseline =
+                pending.stream()
+                        .anyMatch(
+                                event ->
+                                        event.type().equals("migration/baseline")
+                                                || event.type().equals("state/initialized"));
+        if (initial.stateJson() == null && !pendingBaseline)
+            append(
+                    "state/initialized",
+                    Map.of("stateJson", state.toJson(), "coverage", "baseline_only"));
+        if (!initial.activeRuns().isEmpty())
+            append(
+                    "recovery/applied",
+                    Map.of(
+                            "interruptedRuns",
+                            initial.activeRuns(),
+                            "sourceSeq",
+                            initial.asOfSeq()));
+        append("run/start", Map.of("executionRunId", runId, "coverage", "adapter_chunks"));
+        if (input != null) for (var message : input) inputMessages.add(message.getId());
+        append("input/received", Map.of("messages", input == null ? List.of() : input));
+        // A crash before the first model boundary must recover this invocation's
+        // starting position, not counters from an earlier completed call.
+        append("state/checkpoint", checkpointData(state.toJson(), "run_start"));
+    }
+
+    private synchronized boolean bufferedStartup() {
+        return bufferedStartup;
+    }
+
+    /** Force the staged start before an effect backed by a different durable write. */
+    public void flushStartupNow() {
+        if (bufferedStartup()) flushNow();
     }
 
     public synchronized void step(int iteration) {
@@ -749,7 +902,37 @@ public final class InvocationRecorder {
 
     /** A logical decision has entered native state; transport retries do not call this again. */
     public synchronized void reasoningCompleted(int iteration) {
+        reasoningCompleted(iteration, null);
+    }
+
+    /** Preserve a terminal model answer until this Run finishes. */
+    public synchronized void reasoningCompleted(int iteration, Msg answer) {
         executionPosition = new AgentExecutionPosition(Math.addExact(iteration, 1), iteration);
+        if (pendingModelCallId != null && answer != null) modelAnswerId = answer.getId();
+        pendingModelCallId = null;
+    }
+
+    public synchronized String pendingModelCallId() {
+        return pendingModelCallId;
+    }
+
+    /** Check ownership of a suspended model call before recording the next Run or its inputs. */
+    public void verifyModelContinuation(boolean hasHost, List<Msg> input) {
+        if (pendingModelCallId == null && modelAnswerId == null) return;
+        if (!hasHost
+                || turnId == null
+                || !turnId.equals(modelContinuationTurnId)
+                || input != null && !input.isEmpty())
+            throw new JournalException(
+                    "Thread requires a model continuation on Turn " + modelContinuationTurnId);
+    }
+
+    public Msg modelAnswer(AgentState state) {
+        if (modelAnswerId == null) return null;
+        return state.getContext().stream()
+                .filter(message -> modelAnswerId.equals(message.getId()))
+                .findFirst()
+                .orElseThrow(() -> new JournalException("Missing model answer " + modelAnswerId));
     }
 
     /** A new Step in this Run continues the prior acting phase without another model decision. */
@@ -799,38 +982,46 @@ public final class InvocationRecorder {
     }
 
     public Mono<Void> finish(AgentState state, String status) {
-        return Mono.defer(
-                        () -> {
-                            synchronized (this) {
-                                captureState(state, "run_" + status);
-                                RunOutcome invocation =
-                                        "completed".equals(status) && resultOutcome != null
-                                                ? resultOutcome
-                                                : new RunOutcome(
-                                                        RunOutcome.Status.fromValue(status), null);
-                                String terminal = invocation.status().value();
-                                if (resultJson != null && !terminal.equals("suspended"))
-                                    append(
-                                            "run/output",
-                                            Map.of(
-                                                    "message",
-                                                    JsonUtils.getJsonCodec()
-                                                            .fromJson(resultJson, Map.class),
-                                                    "status",
-                                                    terminal.equals("completed")
-                                                            ? "completed"
-                                                            : "incomplete"));
-                                Map<String, Object> outcome = new LinkedHashMap<>();
-                                outcome.put("status", terminal);
-                                outcome.put("reason", invocation.reason());
-                                if (stepId != null) {
-                                    append("step/end", stepData(terminal));
-                                    stepId = null;
-                                }
-                                append("run/end", outcome);
-                            }
-                            return flush();
-                        })
+        return Mono.defer(() -> bufferedStartup() ? flush() : Mono.<Void>empty())
+                .then(
+                        Mono.defer(
+                                () -> {
+                                    synchronized (this) {
+                                        RunOutcome invocation =
+                                                "completed".equals(status) && resultOutcome != null
+                                                        ? resultOutcome
+                                                        : new RunOutcome(
+                                                                RunOutcome.Status.fromValue(status),
+                                                                null);
+                                        if (invocation.status() == RunOutcome.Status.COMPLETED) {
+                                            pendingModelCallId = null;
+                                            modelAnswerId = null;
+                                        }
+                                        captureState(state, "run_" + status);
+                                        String terminal = invocation.status().value();
+                                        if (resultJson != null && !terminal.equals("suspended"))
+                                            append(
+                                                    "run/output",
+                                                    Map.of(
+                                                            "message",
+                                                            JsonUtils.getJsonCodec()
+                                                                    .fromJson(
+                                                                            resultJson, Map.class),
+                                                            "status",
+                                                            terminal.equals("completed")
+                                                                    ? "completed"
+                                                                    : "incomplete"));
+                                        Map<String, Object> outcome = new LinkedHashMap<>();
+                                        outcome.put("status", terminal);
+                                        outcome.put("reason", invocation.reason());
+                                        if (stepId != null) {
+                                            append("step/end", stepData(terminal));
+                                            stepId = null;
+                                        }
+                                        append("run/end", outcome);
+                                    }
+                                    return flush();
+                                }))
                 .then(Mono.<Void>fromRunnable(this::close).subscribeOn(JournalSchedulers.commits()))
                 .onErrorResume(
                         error ->
@@ -865,9 +1056,20 @@ public final class InvocationRecorder {
         // A forwarded child's requests belong to its own journal, never the parent's inbox.
         if (event.getExecution() != null && !runId.equals(event.getExecution().runId())) return;
         if (event.getSource() != null && !event.getSource().isBlank()) return;
+        if (event instanceof ThinkingBlockDeltaEvent delta) {
+            if (delta.getDelta() != null && !delta.getDelta().isEmpty())
+                observation(
+                        "presentation/thinking",
+                        Map.of(
+                                "replyId", delta.getReplyId(),
+                                "blockId", delta.getBlockId(),
+                                "text", delta.getDelta()),
+                        false);
+            return;
+        }
         if (event instanceof TextBlockDeltaEvent delta) {
             if (delta.getDelta() != null && !delta.getDelta().isEmpty())
-                append(
+                observation(
                         "presentation/text",
                         Map.of(
                                 "replyId", delta.getReplyId(),
@@ -882,7 +1084,7 @@ public final class InvocationRecorder {
                 data.put("toolCallId", delta.getToolCallId());
                 if (delta.getToolCallName() != null) data.put("name", delta.getToolCallName());
                 data.put("text", delta.getDelta());
-                append("presentation/tool_arguments", data);
+                observation("presentation/tool_arguments", data);
             }
             return;
         }
@@ -904,16 +1106,29 @@ public final class InvocationRecorder {
             return;
         }
         if (event instanceof RequireExternalExecutionEvent external) {
-            for (var call : external.getToolCalls())
-                append(
-                        "interaction/requested",
-                        Map.of(
-                                "requestId",
-                                call.getId(),
-                                "kind",
-                                "external_execution",
-                                "call",
-                                call));
+            // A delayed flush must not publish a partial model action to the execution host.
+            synchronized (this) {
+                int start = pending.size();
+                int bytes = pendingBytes;
+                long version = acceptedVersion;
+                try {
+                    for (var call : external.getToolCalls())
+                        append(
+                                "interaction/requested",
+                                Map.of(
+                                        "requestId",
+                                        call.getId(),
+                                        "kind",
+                                        "external_execution",
+                                        "call",
+                                        call));
+                } catch (RuntimeException invalid) {
+                    pending.subList(start, pending.size()).clear();
+                    pendingBytes = bytes;
+                    acceptedVersion = version;
+                    throw invalid;
+                }
+            }
             return;
         }
         if (event instanceof ExternalExecutionResultEvent external) {
@@ -968,12 +1183,50 @@ public final class InvocationRecorder {
 
     public Mono<Void> prepareModel(
             ModelCallInput input, String callId, String purpose, AgentState state) {
+        return prepareModel(input, callId, purpose, state, ModelPreparation.DIRECT, null);
+    }
+
+    Mono<Void> prepareModelAttempt(
+            ModelCallInput input,
+            String callId,
+            String purpose,
+            AgentState state,
+            Map<String, Object> attempt) {
+        return prepareModel(input, callId, purpose, state, ModelPreparation.DIRECT, attempt);
+    }
+
+    Mono<Void> prepareModelHandoff(
+            ModelCallInput input, String callId, String purpose, AgentState state) {
+        return prepareModel(input, callId, purpose, state, ModelPreparation.HANDOFF, null);
+    }
+
+    Mono<Void> collectModelReply(
+            ModelCallInput input, String callId, String purpose, AgentState state) {
+        return prepareModel(input, callId, purpose, state, ModelPreparation.COLLECT, null);
+    }
+
+    private enum ModelPreparation {
+        DIRECT,
+        HANDOFF,
+        COLLECT
+    }
+
+    private Mono<Void> prepareModel(
+            ModelCallInput input,
+            String callId,
+            String purpose,
+            AgentState state,
+            ModelPreparation preparation,
+            Map<String, Object> attempt) {
         return Mono.defer(
                 () -> {
                     synchronized (this) {
+                        if (preparation == ModelPreparation.HANDOFF) pendingModelCallId = callId;
                         captureState(state, "before_model");
                         var payload = new LinkedHashMap<String, Object>();
                         payload.put("modelCallId", callId);
+                        if (preparation == ModelPreparation.COLLECT)
+                            payload.put("collecting", true);
                         payload.put("purpose", purpose);
                         payload.put("iteration", executionPosition.reasoningIteration());
                         payload.put("model", input.model().getModelName());
@@ -984,8 +1237,9 @@ public final class InvocationRecorder {
                         append(
                                 "model/dispatch",
                                 Map.of("modelCallId", callId, "attemptId", callId));
+                        if (attempt != null) append("model/request_started", attempt);
                     }
-                    return flush();
+                    return flush(preparation == ModelPreparation.DIRECT);
                 });
     }
 }

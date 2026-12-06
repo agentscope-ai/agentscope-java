@@ -19,6 +19,7 @@ package io.agentscope.extensions.durable.http;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -28,6 +29,7 @@ import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableProtocol;
 import io.agentscope.durable.DurableProtocol.Endpoint;
 import io.agentscope.durable.DurableRuntime;
+import io.agentscope.durable.DurableTypes.AppliedResult;
 import io.agentscope.durable.DurableTypes.Commit;
 import io.agentscope.durable.DurableTypes.DelegationTarget;
 import io.agentscope.durable.DurableTypes.EventInput;
@@ -41,10 +43,16 @@ import io.agentscope.durable.DurableTypes.ThreadBinding;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.DurableTypes.ThreadSpec;
 import io.agentscope.durable.DurableTypes.ToolCall;
+import io.agentscope.durable.DurableTypes.ToolExecutionStatus;
+import io.agentscope.durable.DurableTypes.ToolOutputDelta;
 import io.agentscope.durable.DurableTypes.TurnStatus;
+import io.agentscope.durable.EventStreamOptions;
+import io.agentscope.durable.ExecutionMessages;
 import io.agentscope.durable.Executor;
+import io.agentscope.durable.LiveEvents;
 import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.SessionEventClient;
+import io.agentscope.durable.SessionStreamEvent.Committed;
 import io.agentscope.durable.TransactionalSessionBackend;
 import io.agentscope.durable.Wakeups;
 import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
@@ -60,17 +68,25 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -85,6 +101,61 @@ class DurableHttpTest {
     HttpSessionBackend remote;
     URI base;
     SessionKey key = new SessionKey("tenant", "session");
+
+    @Test
+    void webhookRetriesKeepTheSameScopedIdentityAndSignTheExactPayload() throws Exception {
+        record Delivery(String id, String timestamp, String signature, String body) {}
+        var deliveries = new LinkedBlockingQueue<Delivery>();
+        var attempts = new AtomicInteger();
+        server.createContext(
+                "/webhook",
+                exchange -> {
+                    try (exchange) {
+                        var headers = exchange.getRequestHeaders();
+                        deliveries.add(
+                                new Delivery(
+                                        headers.getFirst("webhook-id"),
+                                        headers.getFirst("webhook-timestamp"),
+                                        headers.getFirst("webhook-signature"),
+                                        new String(
+                                                exchange.getRequestBody().readAllBytes(),
+                                                StandardCharsets.UTF_8)));
+                        exchange.sendResponseHeaders(
+                                attempts.incrementAndGet() == 1 ? 503 : 204, -1);
+                    }
+                });
+        byte[] secret = new byte[32];
+        var now = Instant.parse("2026-11-27T00:00:00Z");
+        var publisher =
+                new DurableWebhookPublisher(
+                        base.resolve("/webhook"),
+                        secret,
+                        Duration.ofSeconds(2),
+                        Clock.fixed(now, ZoneOffset.UTC));
+        var event = apiRuntime.getSession(key).listEvents(null, 10).events().get(0);
+        assertEquals(
+                DurableException.Code.UNAVAILABLE,
+                assertThrows(DurableException.class, () -> publisher.accept(event)).code());
+        publisher.accept(event);
+        var first = deliveries.remove();
+        assertEquals(first, deliveries.remove());
+        assertEquals(Long.toString(now.getEpochSecond()), first.timestamp());
+        var notification = DurableJson.parse(first.body());
+        DurableProtocol.validate("webhookNotification", notification);
+        assertEquals(event.eventId(), notification.path("eventId").asText());
+        assertEquals(event.cursor(), notification.path("cursor").asText());
+        assertEquals(DurableJson.value(event.session()), notification.path("session"));
+        assertFalse(notification.has("data"));
+        Mac hmac = Mac.getInstance("HmacSHA256");
+        hmac.init(new SecretKeySpec(secret, "HmacSHA256"));
+        var signed = String.join(".", first.id(), first.timestamp(), first.body());
+        assertEquals(
+                "v1,"
+                        + Base64.getEncoder()
+                                .encodeToString(
+                                        hmac.doFinal(signed.getBytes(StandardCharsets.UTF_8))),
+                first.signature());
+    }
 
     @Test
     void delegationCannotHideAnotherSessionInsideAnAuthorizedEnvelope() throws Exception {
@@ -245,6 +316,177 @@ class DurableHttpTest {
     }
 
     @Test
+    void ssePreviewsRequireOptInAndUseTheLiveFrame() throws Exception {
+        var preview =
+                new LiveEvent(
+                        "1",
+                        "preview",
+                        key,
+                        "main",
+                        "turn",
+                        "run",
+                        "step",
+                        1,
+                        ToolOutputDelta.TYPE,
+                        DurableJson.value(
+                                new ToolOutputDelta("call", "execution", 1, 0, 0, 3, "YWJj")));
+        var feed =
+                new LiveEvents() {
+                    @Override
+                    public void publish(LiveEvent event) {}
+
+                    @Override
+                    public AutoCloseable subscribe(Consumer<LiveEvent> listener) {
+                        listener.accept(preview);
+                        listener.accept(
+                                new LiveEvent(
+                                        "1",
+                                        "progress",
+                                        key,
+                                        "main",
+                                        "turn",
+                                        "run",
+                                        "step",
+                                        2,
+                                        "tool.progress.delta",
+                                        DurableJson.value(
+                                                Map.of(
+                                                        "callId",
+                                                        "call",
+                                                        "executionId",
+                                                        "execution",
+                                                        "progress",
+                                                        75))));
+                        return () -> {};
+                    }
+                };
+        try (var runtime = DurableRuntime.builder().backend(backend).liveEvents(feed).build()) {
+            server.createContext(
+                    "/preview-events",
+                    new SessionEventHandler(
+                            runtime,
+                            (e, o, n, s) -> {},
+                            Duration.ofMillis(100),
+                            Duration.ofMillis(10)));
+            var client = HttpClient.newHttpClient();
+            String path = "/preview-events?namespace=tenant&sessionId=session";
+            var committed =
+                    client.send(
+                            HttpRequest.newBuilder(base.resolve(path)).GET().build(),
+                            HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, committed.statusCode());
+            assertFalse(committed.body().contains(ToolOutputDelta.TYPE));
+            var live =
+                    client.send(
+                            HttpRequest.newBuilder(base.resolve(path + "&deltas=TOOL_OUTPUT"))
+                                    .GET()
+                                    .build(),
+                            HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, live.statusCode());
+            assertTrue(live.body().contains("event: live\ndata:"));
+            assertTrue(live.body().contains(ToolOutputDelta.TYPE));
+            assertFalse(live.body().contains("tool.progress.delta"));
+            var progress =
+                    client.send(
+                            HttpRequest.newBuilder(base.resolve(path + "&deltas=TOOL_PROGRESS"))
+                                    .GET()
+                                    .build(),
+                            HttpResponse.BodyHandlers.ofString());
+            assertTrue(progress.body().contains("tool.progress.delta"));
+            assertFalse(progress.body().contains(ToolOutputDelta.TYPE));
+            assertFalse(progress.body().contains("id: progress"));
+        }
+    }
+
+    @Test
+    void decisionQueryIsScopedToTheTurnAndSurvivesHistoryPruning() {
+        server.createContext(
+                "/api",
+                new DurableRuntimeHandler(
+                        apiRuntime,
+                        (e, o, n, s) -> {
+                            if (s != null && !key.equals(s)) throw new SecurityException();
+                        }));
+        try (var client =
+                DurableRuntime.builder().transport(new DurableHttp(base.resolve("/api"))).build()) {
+            verifyToolDecision(client);
+        }
+    }
+
+    private void verifyToolDecision(DurableRuntime client) {
+        var thread = apiRuntime.getSession(key).mainThread();
+        var turn = thread.submit("source", "prompt");
+        var unrelated = thread.submit("other", "unrelated");
+        var externalTurn = client.getSession(key).getTurn(turn.turnId());
+        var lease = remote.claim(thread.key(), "owner", Duration.ofSeconds(10)).orElseThrow();
+        var frame = remote.frame(lease);
+        remote.commit(
+                lease,
+                new Commit(
+                        "dispatch",
+                        frame.turn().revision(),
+                        frame.checkpoint(),
+                        List.of(new ToolCall("call", "hands", "tool", DurableJson.value("args"))),
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        TurnStatus.RUNNING,
+                        null,
+                        null,
+                        null));
+        var request = remote.frame(lease).tools().get(0).request();
+        String executionId = request.executionId();
+        assertEquals(ToolExecutionStatus.REQUESTED, externalTurn.getToolCall("call").status());
+        var capabilities = new Executor.Capabilities(true, true, false, true);
+        remote.beginDispatch(lease, executionId, capabilities);
+        assertEquals(
+                ToolExecutionStatus.DISPATCHED,
+                externalTurn.getToolExecution(executionId).status());
+        remote.acceptExecutionEvent(
+                ExecutionMessages.event(
+                        request, 1, ExecutionResult.unknown("external status unconfirmed")));
+        assertEquals(ToolExecutionStatus.UNKNOWN, externalTurn.getToolCall("call").status());
+        remote.acceptExecutionEvent(
+                ExecutionMessages.event(
+                        request,
+                        2,
+                        new ExecutionResult(
+                                ExecutionState.SUCCEEDED,
+                                executionId,
+                                DurableJson.value("done"),
+                                null)));
+        var accepted = externalTurn.getToolExecution(executionId);
+        assertEquals(ToolExecutionStatus.SUCCEEDED, accepted.status());
+        assertFalse(accepted.applied());
+        frame = remote.frame(lease);
+        remote.commit(
+                lease,
+                new Commit(
+                        "applied",
+                        frame.turn().revision(),
+                        DurableJson.value("native state"),
+                        List.of(),
+                        List.of(new AppliedResult(executionId, null)),
+                        List.of(),
+                        List.of(),
+                        TurnStatus.SUCCEEDED,
+                        null,
+                        DurableJson.value("done"),
+                        null));
+        var applied = externalTurn.getToolExecution(executionId);
+        assertTrue(applied.applied());
+        assertEquals(applied, remote.toolExecution(thread.key(), turn.turnId(), "call", null));
+        remote.pruneEvents(key, remote.snapshot(key).cursor());
+        assertEquals(applied, externalTurn.getToolCall("call"));
+        assertThrows(
+                DurableException.class,
+                () ->
+                        client.getSession(key)
+                                .getTurn(unrelated.turnId())
+                                .getToolExecution(executionId));
+    }
+
+    @Test
     void remoteBackendUsesOriginalTransactionsAndReceipts() {
         var receipt =
                 remote.submit(new ThreadKey(key, "main"), "request", DurableJson.value("input"));
@@ -309,6 +551,49 @@ class DurableHttpTest {
     }
 
     @Test
+    void disconnectingTheObserverKeepsTheTurnRunningAndReplaysAfterItsCursor() throws Exception {
+        var thread = new ThreadKey(key, "main");
+        var first = remote.submit(thread, "observed", DurableJson.value("first"));
+        var lease = remote.claim(thread, "brain", Duration.ofSeconds(15)).orElseThrow();
+        remote.prepareRun(lease, "call");
+        var http = HttpClient.newHttpClient();
+        URI events = base.resolve("/events?namespace=tenant&sessionId=session");
+        var stream =
+                http.send(
+                        HttpRequest.newBuilder(events).GET().build(),
+                        HttpResponse.BodyHandlers.ofInputStream());
+        assertEquals(200, stream.statusCode());
+        String cursor;
+        try (var reader =
+                new BufferedReader(new InputStreamReader(stream.body(), StandardCharsets.UTF_8))) {
+            String line;
+            do {
+                line = reader.readLine();
+                assertNotNull(line);
+            } while (!line.startsWith("id: "));
+            cursor = line.substring("id: ".length());
+            while (!"".equals(line)) {
+                line = reader.readLine();
+                assertNotNull(line);
+            }
+        }
+
+        assertEquals(TurnStatus.RUNNING, remote.turn(thread, first.turnId()).status());
+        var next = remote.submit(thread, "after-disconnect", DurableJson.value("next"));
+        var reconnected =
+                http.send(
+                        HttpRequest.newBuilder(events)
+                                .header("Last-Event-ID", cursor)
+                                .GET()
+                                .build(),
+                        HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, reconnected.statusCode());
+        assertTrue(reconnected.body().contains(next.turnId()));
+        assertFalse(reconnected.body().contains("id: " + cursor + "\n"));
+        assertEquals(TurnStatus.RUNNING, remote.turn(thread, first.turnId()).status());
+    }
+
+    @Test
     void sseFiltersRunScopeAndAdvancesPastUnrelatedEvents() throws Exception {
         var thread = new ThreadKey(key, "main");
         var first = remote.submit(thread, "first", DurableJson.value("first"));
@@ -317,12 +602,12 @@ class DurableHttpTest {
         var second = remote.submit(thread, "second", DurableJson.value("second"));
         remote.cancel(thread, second.turnId(), "cancel-second");
         String runCursor =
-                remote.events(key, null, 100).events().stream()
+                remote.events(thread, null, 100).events().stream()
                         .filter(e -> run.runId().equals(e.runId()))
                         .findFirst()
                         .orElseThrow()
                         .cursor();
-        String cursor = remote.snapshot(key).cursor();
+        String cursor = remote.snapshot(thread).cursor();
         String scope =
                 "/events?namespace=tenant&sessionId=session&threadId=main&turnId="
                         + first.turnId()
@@ -374,7 +659,7 @@ class DurableHttpTest {
                                 .build(),
                         HttpResponse.BodyHandlers.ofString());
         assertEquals(404, wrongParent.statusCode());
-        remote.pruneEvents(key, cursor);
+        remote.pruneEvents(thread, cursor);
         var expired =
                 http.send(
                         HttpRequest.newBuilder(base.resolve(scope))
@@ -567,11 +852,13 @@ class DurableHttpTest {
                                 .build();
                 var subscription =
                         runtime.getSession(key)
-                                .observe(
-                                        snapshot -> snapshotReady.countDown(),
+                                .subscribeEvents(
+                                        EventStreamOptions.builder().fromSnapshot().build(),
                                         event -> {
-                                            eventTypes.add(event.type());
-                                            delivered.countDown();
+                                            if (event instanceof Committed committed) {
+                                                eventTypes.add(committed.event().type());
+                                                delivered.countDown();
+                                            } else snapshotReady.countDown();
                                         })) {
             assertTrue(snapshotReady.await(3, TimeUnit.SECONDS));
             var turn = runtime.getSession(key).submit("observed", "hello");
