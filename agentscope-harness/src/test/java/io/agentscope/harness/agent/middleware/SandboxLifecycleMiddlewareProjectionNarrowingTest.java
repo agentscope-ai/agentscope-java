@@ -32,6 +32,7 @@ import io.agentscope.harness.agent.sandbox.SandboxClient;
 import io.agentscope.harness.agent.sandbox.SandboxContext;
 import io.agentscope.harness.agent.sandbox.SandboxLease;
 import io.agentscope.harness.agent.sandbox.SandboxManager;
+import io.agentscope.harness.agent.sandbox.SandboxReleasePolicy;
 import io.agentscope.harness.agent.sandbox.SandboxState;
 import io.agentscope.harness.agent.sandbox.SessionSandboxStateStore;
 import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
@@ -95,12 +96,17 @@ class SandboxLifecycleMiddlewareProjectionNarrowingTest {
 
     /** Mirrors the entry {@code SandboxFilesystemSpec} registers for workspace projection. */
     private static SandboxContext contextWithProjection(List<String> includeRoots) {
+        return contextWithProjection(includeRoots, SandboxReleasePolicy.DELETE);
+    }
+
+    private static SandboxContext contextWithProjection(
+            List<String> includeRoots, SandboxReleasePolicy releasePolicy) {
         WorkspaceProjectionEntry projection = new WorkspaceProjectionEntry();
         projection.setSourceRoot("C:/ws");
         projection.setIncludeRoots(includeRoots);
         WorkspaceSpec spec = new WorkspaceSpec();
         spec.getEntries().put("__workspace_projection__", projection);
-        return SandboxContext.builder().workspaceSpec(spec).build();
+        return SandboxContext.builder().workspaceSpec(spec).releasePolicy(releasePolicy).build();
     }
 
     /** Manager that records the context it was handed and returns a self-managed no-op sandbox. */
@@ -170,6 +176,36 @@ class SandboxLifecycleMiddlewareProjectionNarrowingTest {
                 List.of("AGENTS.md", "skills"),
                 projectionRoots(captured.get()),
                 "an empty grant list must project nothing of the cache");
+    }
+
+    @Test
+    void narrowingPreservesTheConfiguredReleasePolicy() {
+        AtomicReference<SandboxContext> captured = new AtomicReference<>();
+        SandboxLifecycleMiddleware mw =
+                new SandboxLifecycleMiddleware(
+                        capturingManager(captured), new SandboxBackedFilesystem());
+        SandboxContext original =
+                contextWithProjection(
+                        List.of("AGENTS.md", ".skills-cache"), SandboxReleasePolicy.RETAIN);
+        RuntimeContext ctx =
+                RuntimeContext.builder()
+                        .sessionId("s1")
+                        .put(SandboxContext.class, original)
+                        .build();
+
+        mw.setProjectionAwareBeforeStart(rc -> List.of(".skills-cache/u1/market/alpha"));
+        mw.acquireForCall(ctx);
+
+        assertEquals(
+                SandboxReleasePolicy.RETAIN,
+                captured.get().getReleasePolicy(),
+                "the derived per-call copy must carry the caller's release policy; dropping it"
+                        + " silently downgrades RETAIN to DELETE and destroys the sandbox after"
+                        + " every call");
+        assertEquals(
+                SandboxReleasePolicy.RETAIN,
+                original.getReleasePolicy(),
+                "the shared configured context keeps its policy");
     }
 
     @Test
