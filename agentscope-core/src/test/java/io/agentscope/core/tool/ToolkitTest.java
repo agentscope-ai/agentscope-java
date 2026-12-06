@@ -741,6 +741,52 @@ class ToolkitTest {
     }
 
     @Test
+    @DisplayName("Should detach a removed tool from every group so the name can be reused")
+    void testRemoveToolDetachesFromGroups() {
+        toolkit.createToolGroup("inactiveGroup", "Inactive group", false);
+        toolkit.registration().tool(sampleTools).group("inactiveGroup").apply();
+        assertEquals(Set.of("inactiveGroup"), toolkit.getToolGroupsOf("add"));
+
+        toolkit.removeTool("add");
+
+        assertTrue(
+                toolkit.getToolGroupsOf("add").isEmpty(),
+                "a removed tool must not keep its group membership");
+        assertFalse(
+                toolkit.getToolGroup("inactiveGroup").containsTool("add"),
+                "the group must not keep the removed tool in its membership");
+
+        // Re-register the same name, ungrouped. A stale membership would hide it behind the
+        // inactive group and make it uncallable.
+        toolkit.registerTool(sampleTools);
+
+        assertNotNull(toolkit.getTool("add"));
+        assertTrue(
+                toolkit.getToolSchemas().stream()
+                        .anyMatch(schema -> "add".equals(schema.getName())),
+                "a re-registered ungrouped tool must be exposed to the model: "
+                        + toolkit.getToolSchemas());
+    }
+
+    @Test
+    @DisplayName("Should detach a conditionally removed tool from every group")
+    void testRemoveToolIfSameDetachesFromGroups() {
+        toolkit.createToolGroup("inactiveGroup2", "Inactive group", false);
+        AgentTool registered = namedAgentTool("grouped_remove_if_same");
+        toolkit.registerAgentTool(registered);
+        toolkit.addToolToGroup("inactiveGroup2", "grouped_remove_if_same");
+        assertEquals(Set.of("inactiveGroup2"), toolkit.getToolGroupsOf("grouped_remove_if_same"));
+
+        assertTrue(toolkit.removeToolIfSame("grouped_remove_if_same", registered));
+
+        assertNull(toolkit.getTool("grouped_remove_if_same"));
+        assertTrue(
+                toolkit.getToolGroupsOf("grouped_remove_if_same").isEmpty(),
+                "a conditionally removed tool must not keep its group membership");
+        assertFalse(toolkit.getToolGroup("inactiveGroup2").containsTool("grouped_remove_if_same"));
+    }
+
+    @Test
     @DisplayName("Should support preset parameters in tool registration")
     void testPresetParameters() {
         // Create a test tool that uses preset parameters
