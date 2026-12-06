@@ -237,8 +237,13 @@ public class SandboxLifecycleMiddleware implements HarnessRuntimeMiddleware {
                 filesystemProxy.clearSandboxIfCurrent(sandbox);
                 try {
                     markMirrorSandboxReleased(result);
-                    if (result.getReleasePolicy() == SandboxReleasePolicy.RETAIN) {
+                    // Reclaim this start's allocations before applying the policy.
+                    try {
                         sandboxManager.discard(result);
+                    } catch (Exception cleanupFailure) {
+                        e.addSuppressed(cleanupFailure);
+                    }
+                    if (result.getReleasePolicy() == SandboxReleasePolicy.RETAIN) {
                         // Persist invalidation flags before another acquire reloads stale
                         // ready/projection metadata from the state store.
                         sandboxManager.persistState(result, sandboxContext, ctx);
@@ -373,6 +378,7 @@ public class SandboxLifecycleMiddleware implements HarnessRuntimeMiddleware {
                 .externalSandbox(original.getExternalSandbox())
                 .externalSandboxState(original.getExternalSandboxState())
                 .isolationScope(original.getIsolationScope())
+                .releasePolicy(original.getReleasePolicy())
                 .build();
     }
 

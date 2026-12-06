@@ -369,6 +369,39 @@ class E2bSandboxStartFailureTest {
     }
 
     @Test
+    void failedReplacementIsReclaimedBeforeTheDeletePolicyDestroysTheExistingInstance()
+            throws Exception {
+        options.setSnapshotRetention(0);
+        state.setWorkspaceRootReady(false);
+        state.setSnapshot(new LocalSnapshotSpec(temp).build("archive"));
+        state.getSnapshot()
+                .persist(new ByteArrayInputStream(E2bSnapshotRefs.encodeSnapshotId("latest")));
+        nativeRestore = true;
+        connected("retained-live");
+        server.enqueue(new MockResponse().setBody("{\"sandboxID\":\"native-replacement\"}"));
+        server.enqueue(new MockResponse().setResponseCode(500));
+        server.enqueue(new MockResponse().setResponseCode(200));
+        server.enqueue(new MockResponse().setResponseCode(200));
+        Sandbox sandbox = sandbox();
+
+        assertThrows(Exception.class, sandbox::start);
+
+        // Middleware order: reclaim the failed start's allocation, then let DELETE destroy the
+        // pre-existing instance.
+        sandbox.cleanupAfterStartFailure();
+        sandbox.shutdown();
+
+        request("POST", "/sandboxes/retained-live/connect");
+        request("POST", "/sandboxes");
+        request("DELETE", "/sandboxes/retained-live");
+        request("DELETE", "/sandboxes/native-replacement");
+        request("DELETE", "/sandboxes/retained-live");
+        assertEquals(5, server.getRequestCount());
+        assertNull(state.getSandboxId());
+        assertFalse(state.isWorkspaceRootReady());
+    }
+
+    @Test
     void failedStartNeverDeletesCallerOwnedSandbox() throws Exception {
         state.setSandboxOwned(false);
         failProbe = true;
