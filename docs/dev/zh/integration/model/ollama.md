@@ -39,6 +39,8 @@ OllamaChatModel model = OllamaChatModel.builder()
     .build();
 ```
 
+流式调用中，Ollama 用 `done: true` 标记最后一段响应。如果 HTTP 响应在收到该标记前就结束，即使已经输出了部分文字，模型流也会报错。
+
 ## Spring Boot
 
 Spring Boot 应用可以使用 Ollama starter：
