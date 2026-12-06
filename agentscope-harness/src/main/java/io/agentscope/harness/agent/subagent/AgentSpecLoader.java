@@ -387,22 +387,13 @@ public final class AgentSpecLoader {
             switch (key) {
                 case "triggerMessages" -> config.triggerMessages(compactionInt(key, setting));
                 case "triggerTokens" -> config.triggerTokens(compactionInt(key, setting));
+                case "triggerRatio" -> config.triggerRatio(compactionUnitRatio(key, setting));
                 case "reserved" -> config.reserved(compactionInt(key, setting));
                 case "keepMessages" -> config.keepMessages(compactionInt(key, setting));
                 case "keepTokens" -> config.keepTokens(compactionInt(key, setting));
                 case "keepTokensMin" -> config.keepTokensMin(compactionInt(key, setting));
                 case "keepTokensMax" -> config.keepTokensMax(compactionInt(key, setting));
-                case "keepTokensRatio" -> {
-                    if (!(setting instanceof Number number)
-                            || !Double.isFinite(number.doubleValue())) {
-                        throw new IllegalArgumentException(key + " must be a finite number");
-                    }
-                    if (number.doubleValue() <= 0 || number.doubleValue() > 1) {
-                        throw new IllegalArgumentException(
-                                key + " must be greater than 0 and at most 1");
-                    }
-                    config.keepTokensRatio(number.doubleValue());
-                }
+                case "keepTokensRatio" -> config.keepTokensRatio(compactionUnitRatio(key, setting));
                 case "summaryPrompt" -> {
                     if (!(setting instanceof String prompt)) {
                         throw new IllegalArgumentException(key + " must be a string");
@@ -427,6 +418,16 @@ public final class AgentSpecLoader {
             throw new IllegalArgumentException("keepTokensMin must not exceed keepTokensMax");
         }
         declaration.compaction(built);
+    }
+
+    private static double compactionUnitRatio(String key, Object value) {
+        if (!(value instanceof Number number) || !Double.isFinite(number.doubleValue())) {
+            throw new IllegalArgumentException(key + " must be a finite number");
+        }
+        if (number.doubleValue() <= 0 || number.doubleValue() > 1) {
+            throw new IllegalArgumentException(key + " must be greater than 0 and at most 1");
+        }
+        return number.doubleValue();
     }
 
     private static int compactionInt(String key, Object value) {

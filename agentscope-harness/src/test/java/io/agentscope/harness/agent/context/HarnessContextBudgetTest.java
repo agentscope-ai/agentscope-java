@@ -19,11 +19,16 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.agent.ThreadKey;
+import io.agentscope.core.journal.InMemoryThreadJournalStore;
+import io.agentscope.core.journal.InvocationRecorder;
+import io.agentscope.core.journal.ThreadHistory;
 import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
@@ -259,7 +264,7 @@ class HarnessContextBudgetTest {
 
         ModelCallInput prepared =
                 prepare(
-                        builder(1000, estimator, 0),
+                        builder(1200, estimator, 0),
                         new ModelCallInput(messages, tools, options, primary));
 
         assertEquals(0, summaryCalls.get());
@@ -511,6 +516,206 @@ class HarnessContextBudgetTest {
         assertEquals(64_000, manifests.get(0).inputLimit());
         // 2000 - min(4096, 2000 / 8) - 2000 / 50
         assertEquals(1_710, manifests.get(1).inputLimit());
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1000})
+    void defaultCompactionWatermarkCountsFixedInputAgainstWindowOrCap(int cap) {
+        when(primary.getContextWindowSize()).thenReturn(cap == 0 ? 1_000 : 10_000);
+        ContextTokenEstimator estimator =
+                request ->
+                        new ContextTokenEstimator.Estimate(
+                                request.messages().stream()
+                                        .mapToLong(
+                                                msg ->
+                                                        isSummary(msg)
+                                                                ? 50
+                                                                : msg.getTextContent().length())
+                                        .sum(),
+                                "linear",
+                                false);
+        HarnessContextBuilder contextBuilder =
+                new HarnessContextBuilder(
+                        new ContextPolicy(cap, 100, 10, estimator, manifests::add),
+                        new CompactionMiddleware(
+                                null,
+                                summary,
+                                CompactionConfig.builder()
+                                        .keepMessages(1)
+                                        .keepTokens(0)
+                                        .flushBeforeCompact(false)
+                                        .build()),
+                        null);
+
+        Msg fixed = Msg.builder().role(MsgRole.SYSTEM).textContent("s".repeat(200)).build();
+        Msg latest = message("b".repeat(10));
+        List<Msg> below = List.of(message("a".repeat(589)), latest);
+        input(below);
+        prepare(
+                contextBuilder,
+                new ModelCallInput(List.of(fixed, below.get(0), latest), List.of(), null, primary));
+        assertEquals(0, summaryCalls.get());
+        assertEquals(below, state.getContext());
+        state.contextMutable().clear();
+        List<Msg> at = List.of(message("a".repeat(590)), latest);
+        input(at);
+        prepare(
+                contextBuilder,
+                new ModelCallInput(List.of(fixed, at.get(0), latest), List.of(), null, primary));
+        assertEquals(1, summaryCalls.get());
+        assertSame(latest, state.getContext().get(1));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rejectsTruncatedSummaryAndDropsOnlyAReadablePrefix(boolean readable) {
+        InMemoryThreadJournalStore store = new InMemoryThreadJournalStore();
+        RuntimeContext runtime =
+                RuntimeContext.builder()
+                        .userId("user")
+                        .sessionId("session")
+                        .agentState(state)
+                        .build();
+        var writerStore = readable ? store : new InMemoryThreadJournalStore();
+        var journal =
+                writerStore.open(new ThreadKey("user", "test-id", "session", "main"), runtime);
+        Msg prior =
+                Msg.builder()
+                        .role(MsgRole.USER)
+                        .name(ConversationCompactor.SUMMARY_MSG_NAME)
+                        .textContent("Earlier successful summary")
+                        .build();
+        Msg old = message("old".repeat(1_000));
+        Msg latest = message("continue");
+        List<Msg> history = List.of(prior, old, latest);
+        ModelCallInput original = input(history);
+        Model rejected = mock(Model.class);
+        when(rejected.getModelName()).thenReturn("rejected");
+        when(rejected.stream(any(), any(), any()))
+                .thenReturn(Flux.just(ChatResponse.builder().finishReason("length").build()));
+        var compaction =
+                new CompactionMiddleware(
+                        null,
+                        rejected,
+                        CompactionConfig.builder()
+                                .triggerTokens(100)
+                                .keepTokens(0)
+                                .keepMessages(1)
+                                .flushBeforeCompact(false)
+                                .build(),
+                        null,
+                        false,
+                        store,
+                        "test-id");
+        var builder = new HarnessContextBuilder(ContextPolicy.defaults(), compaction, null);
+        var recorder = new InvocationRecorder(journal, "turn");
+        try {
+            runtime.put(InvocationRecorder.CONTEXT_KEY, recorder);
+            if (readable) {
+                recorder.captureState(state, "test");
+                recorder.flush().block();
+            }
+            ModelCallInput result =
+                    builder.prepare(agent, runtime, original, "budget", Purpose.REASONING).block();
+            if (readable) {
+                assertSame(prior, result.messages().get(0));
+                assertTrue(
+                        result.messages()
+                                .get(1)
+                                .getTextContent()
+                                .contains(
+                                        "thread_history(agentId=\"test-id\","
+                                                + " sessionId=\"session\""));
+                assertSame(latest, result.messages().get(2));
+                assertEquals(result.messages(), state.getContext());
+            } else {
+                assertEquals(history, result.messages());
+                assertEquals(history, state.getContext());
+            }
+            assertTrue(
+                    ThreadHistory.transcript(journal).messages().stream()
+                            .anyMatch(message -> old.getId().equals(message.getId())));
+        } finally {
+            recorder.close();
+        }
+    }
+
+    @Test
+    void aSmallerSummaryModelCanCompactALargeReasoningWindow() {
+        when(primary.getContextWindowSize()).thenReturn(1_000_000);
+        Model smaller = mock(Model.class);
+        when(smaller.getModelName()).thenReturn("small-summary");
+        when(smaller.getContextWindowSize()).thenReturn(128_000);
+        when(smaller.stream(any(), any(), any()))
+                .thenAnswer(
+                        invocation -> {
+                            summaryCalls.incrementAndGet();
+                            List<Msg> messages = invocation.getArgument(0);
+                            assertTrue(
+                                    ContextTokenEstimator.approximate()
+                                                    .estimate(
+                                                            new ModelCallInput(
+                                                                    messages, List.of(), null,
+                                                                    smaller))
+                                                    .tokens()
+                                            <= 121_344);
+                            return Flux.just(
+                                    ChatResponse.builder()
+                                            .content(
+                                                    List.of(
+                                                            TextBlock.builder()
+                                                                    .text("Earlier work.")
+                                                                    .build()))
+                                            .build());
+                        });
+        List<Msg> history = new ArrayList<>();
+        Msg user = message("Keep the build report");
+        history.add(user);
+        String output = "Build completed with artifact and test result. ".repeat(43);
+        for (int i = 0; i < 1_000; i++) {
+            String id = "call-" + i;
+            history.add(toolCall(id, "execute"));
+            history.add(
+                    Msg.builder()
+                            .role(MsgRole.TOOL)
+                            .content(
+                                    ToolResultBlock.of(
+                                            id,
+                                            "execute",
+                                            TextBlock.builder().text(output).build()))
+                            .build());
+        }
+        var config = CompactionConfig.builder().flushBeforeCompact(false).build();
+        var builder =
+                new HarnessContextBuilder(
+                        ContextPolicy.defaults(),
+                        new CompactionMiddleware(null, smaller, config),
+                        null);
+
+        ModelCallInput prepared = prepare(builder, input(history));
+
+        assertTrue(summaryCalls.get() > 1);
+        assertTrue(isSummary(prepared.messages().get(0)));
+        assertSame(user, prepared.messages().get(1));
+        assertSame(
+                history.get(history.size() - 1),
+                prepared.messages().get(prepared.messages().size() - 1));
+        assertEquals(prepared.messages(), state.getContext());
+    }
+
+    @Test
+    void explicitPruneOptInStillPrunesOlderToolResultsWhenConfigured() {
+        List<Msg> history = readHistory("older", "recent");
+        HarnessContextBuilder optInBuilder =
+                pruningBuilder(ContextTokenEstimator.approximate(), 200, 100);
+
+        ModelCallInput prepared = prepare(optInBuilder, input(history));
+
+        assertEquals(0, summaryCalls.get());
+        ToolResultBlock older =
+                prepared.messages().get(1).getContentBlocks(ToolResultBlock.class).get(0);
+        assertTrue(((TextBlock) older.getOutput().get(0)).getText().contains("chars pruned"));
+        assertSame(history.get(3), state.contextMutable().get(3));
     }
 
     private HarnessContextBuilder builder(

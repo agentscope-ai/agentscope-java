@@ -127,6 +127,35 @@ public final class WorkspaceThreadJournalStore implements ThreadJournalStore {
                 Base64.getUrlDecoder().decode(segment.substring(2)), StandardCharsets.UTF_8);
     }
 
+    /**
+     * Opens a thread journal for history lookup using the thread's session and thread identifiers.
+     * For workspace-backed stores, falls back to the caller's un-sessioned namespace when the
+     * caller did not supply a session ID and the session-scoped journal is empty.
+     *
+     * @param store journal store to read from
+     * @param key thread identity to open
+     * @param context caller's runtime context, may be {@code null}
+     * @return journal view for history inspection
+     */
+    public static ThreadJournal openForHistory(
+            ThreadJournalStore store, ThreadKey key, RuntimeContext context) {
+        RuntimeContext rc = context == null ? RuntimeContext.empty() : context;
+        RuntimeContext scoped =
+                RuntimeContext.builder(rc)
+                        .sessionId(key.sessionId())
+                        .threadId(key.threadId())
+                        .build();
+        ThreadJournal log = store.open(key, scoped);
+        String originalSession = rc.getSessionId();
+        if (store instanceof WorkspaceThreadJournalStore
+                && (originalSession == null || originalSession.isBlank())
+                && log.head().seq() == 0) {
+            return store.open(
+                    key, RuntimeContext.builder(scoped).sessionId(originalSession).build());
+        }
+        return log;
+    }
+
     @Override
     public ThreadJournal open(ThreadKey key, RuntimeContext context) {
         return new AtomicThreadJournal(
