@@ -26,6 +26,12 @@ en_link: /dev/en/docs/harness/architecture
 
 调用示例见[智能体](/dev/zh/docs/building-blocks/agent)，后台任务接入见 [Durable](/dev/zh/docs/harness/durable)。已有工作流调度器的应用可继续直接调用。
 
+### Team worker 暂停
+
+应用通过 `teamsMode(...)` 托管 worker 时，可恢复的暂停会让其已认领任务保持 `IN_PROGRESS`。worker 返回 `TOOL_SUSPENDED` 后，应用执行待处理的外部工具，并向同一 worker、同一会话提交匹配的结果。worker 随后继续处理，通过 `completeTask` 或 `failTask` 报告任务结果。
+
+等待权限确认，或等待宿主、中间件继续执行时，也会保留任务归属，不向 lead 发送失败通知。如果 worker 结束执行却没有报告结果，其尚未完成的已认领任务会被标记为 `FAILED`，并通知 lead。
+
 ## 核心组件
 
 按应用需要配置能力，或调用会话操作。
