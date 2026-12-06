@@ -49,6 +49,7 @@ import io.agentscope.core.event.ConfirmResult;
 import io.agentscope.core.event.RequestStopEvent;
 import io.agentscope.core.event.RequireExternalExecutionEvent;
 import io.agentscope.core.journal.InMemoryThreadJournalStore;
+import io.agentscope.core.journal.ThreadHistory;
 import io.agentscope.core.message.AssistantMessage;
 import io.agentscope.core.message.AudioBlock;
 import io.agentscope.core.message.Base64Source;
@@ -242,6 +243,22 @@ class InputMessageDeduplicationMiddlewareTest {
                             user("u2", "next"));
 
             assertEquals(List.of("u2"), ids(delta(persisted, incoming)));
+        }
+
+        @Test
+        void keepsOtherBlocksAlongsideAReplayedToolCall() {
+            List<Msg> persisted =
+                    List.of(
+                            toolCall("reply:use:old", "old"),
+                            toolResult("result", "old"),
+                            assistant("reply", "done"));
+            Msg mixed = toolCall("old:use:old", "more", "old", "new");
+            List<Msg> effective = delta(persisted, List.of(assistant("copy", "done"), mixed));
+
+            assertEquals(List.of("old:use:old"), ids(effective));
+            assertEquals(List.of("more"), texts(effective));
+            assertEquals(List.of("new"), toolCallIds(effective));
+            assertEquals(List.of("old", "new"), toolCallIds(List.of(mixed)));
         }
 
         @Test
@@ -874,6 +891,72 @@ class InputMessageDeduplicationMiddlewareTest {
 
             assertEquals(List.of("hello", "ok", "again"), texts(model.rounds.get(1)));
             assertEquals(0, events.stream().filter(AguiEvent.RunError.class::isInstance).count());
+        }
+
+        @Test
+        void fullHistoryWithASplitToolCallIsRecordedOnce() {
+            ChatResponse firstReply =
+                    ChatResponse.builder()
+                            .content(List.of(text("ok"), use("call-1", Map.of())))
+                            .build();
+            var model = new ScriptedModel(List.of(() -> Flux.just(firstReply)));
+            var toolkit = new Toolkit();
+            toolkit.registerTool(
+                    new Object() {
+                        @Tool(description = "Looks up an item")
+                        public String lookup() {
+                            return "found";
+                        }
+                    });
+            var builder =
+                    ReActAgent.builder()
+                            .name("asst")
+                            .model(model)
+                            .toolkit(toolkit)
+                            .threadJournalStore(new InMemoryThreadJournalStore())
+                            .middleware(new InputMessageDeduplicationMiddleware());
+            List<AguiMessage> history = new ArrayList<>();
+            for (int turn = 1; turn <= 3; turn++) {
+                // A fresh agent must recover the conversation from this thread's journal.
+                var agent = builder.build();
+                var adapter = new AguiAgentAdapter(agent, AguiAdapterConfig.defaultConfig());
+                history.add(AguiMessage.userMessage("u" + turn, "question " + turn));
+                var events =
+                        adapter.run(
+                                        input(
+                                                CONTEXT.getSessionId(),
+                                                history.toArray(AguiMessage[]::new)),
+                                        CONTEXT)
+                                .collectList()
+                                .block(TIMEOUT);
+                assertTrue(
+                        events.stream().noneMatch(AguiEvent.RunError.class::isInstance),
+                        () -> "run failed: " + events);
+
+                var log = agent.threadJournal(CONTEXT);
+                for (List<Msg> messages :
+                        List.of(
+                                agent.inspectThreadState(CONTEXT).state().getContext(),
+                                ThreadHistory.transcript(log).messages())) {
+                    assertEquals(
+                            turn,
+                            messages.stream().filter(m -> m.getRole() == MsgRole.USER).count());
+                    assertEquals(List.of("call-1"), toolCallIds(messages));
+                    assertEquals(List.of("call-1"), toolResultIds(messages));
+                    assertEquals(2 * turn + 2, messages.size());
+                }
+                if (turn == 1) {
+                    // The client received the text and call separately and missed the final "ok".
+                    history.add(AguiMessage.assistantMessage("streamed-text", "ok"));
+                    var call = new AguiToolCall("call-1", new AguiFunctionCall("lookup", "{}"));
+                    history.add(
+                            AguiMessage.textMessage(
+                                    "call-1:use:call-1", "assistant", null, List.of(call), null));
+                    history.add(AguiMessage.toolMessage("client-result", "call-1", "found"));
+                } else {
+                    history.add(AguiMessage.assistantMessage("a" + turn, "ok"));
+                }
+            }
         }
 
         @Test
