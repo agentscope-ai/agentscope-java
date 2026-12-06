@@ -11,6 +11,7 @@ Model provider extensions connect AgentScope Java to hosted or local chat model 
 - [GLM](/dev/en/integration/model/glm)
 - [Kimi](/dev/en/integration/model/kimi)
 - [MiniMax](/dev/en/integration/model/minimax)
+- [Volcengine](/dev/en/integration/model/volcengine)
 - [DashScope](/dev/en/integration/model/dashscope)
 - [Gemini](/dev/en/integration/model/gemini)
 - [Anthropic](/dev/en/integration/model/anthropic)
