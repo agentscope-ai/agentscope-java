@@ -367,6 +367,12 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
     /** Cache of state per {@code (userId, sessionId)} slot key. */
     private final ConcurrentHashMap<String, AgentState> stateCache = new ConcurrentHashMap<>();
 
+    /**
+     * Whether {@link #stateCache} drops a slot once its call ends; see {@link
+     * Builder#evictStateCacheAfterCall}.
+     */
+    private final boolean evictStateCacheAfterCall;
+
     /** Detached working copies for the compatibility get/mutate/save API; never execution state. */
     private final ConcurrentHashMap<String, ThreadStateAccess.Snapshot> nativeStateCopies =
             new ConcurrentHashMap<>();
@@ -460,6 +466,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         this.stateStore = builder.stateStore;
         this.threadJournalStore = builder.threadJournalStore;
         this.journalEnabled = builder.journalEnabled;
+        this.evictStateCacheAfterCall = builder.evictStateCacheAfterCall;
         this.journalAgentId =
                 builder.journalAgentId != null
                         ? builder.journalAgentId
@@ -927,7 +934,12 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                             slot, k -> new PermissionEngine(effectivePermissionContext));
         }
         return new CallExecution(
-                loaded, loadedEngine, context.getUserId(), key.sessionId(), loadedVersion);
+                loaded,
+                loadedEngine,
+                context.getUserId(),
+                key.sessionId(),
+                loadedVersion,
+                key.storagePath());
     }
 
     // ==================== Config assembly helpers ====================
@@ -1095,7 +1107,24 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         } else {
             finish = recorder.finish(ce.state, status);
         }
-        return "cancelled".equals(status) ? finish.then(Mono.defer(ce::closeStateWrites)) : finish;
+        // doOnTerminate, not doFinally: doFinally runs after the terminal signal has gone
+        // downstream, so the caller could observe completion while the entries are still cached.
+        return ("cancelled".equals(status) ? finish.then(Mono.defer(ce::closeStateWrites)) : finish)
+                .doOnTerminate(() -> evictStateCache(ce));
+    }
+
+    /**
+     * Drops the slot this call activated from the per-slot caches. Identity-checked so a slot
+     * that a later call has already re-activated (or an APPEND_MERGE baseline) keeps its entry.
+     */
+    private void evictStateCache(CallExecution ce) {
+        if (!evictStateCacheAfterCall || stateStore == null) {
+            return;
+        }
+        if (stateCache.remove(ce.cacheKey, ce.state)) {
+            slotVersions.remove(ce.cacheKey);
+        }
+        permissionEngineCache.remove(ce.cacheKey, ce.permissionEngine);
     }
 
     @Override
@@ -2532,6 +2561,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         /** Opaque cache / serialization key derived from {@link #userId} and {@link #sessionId}. */
         final String slotKey;
 
+        /** Key of the slot this call activated in the agent-level state caches. */
+        final String cacheKey;
+
         /**
          * Store version observed when this call loaded {@link #state}. Used for CAS on save.
          * {@link AgentStateStore#UNVERSIONED} when the backend does not version.
@@ -2661,12 +2693,14 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 PermissionEngine permissionEngine,
                 String userId,
                 String sessionId,
-                long loadedVersion) {
+                long loadedVersion,
+                String cacheKey) {
             this.state = state;
             this.permissionEngine = permissionEngine;
             this.userId = userId;
             this.sessionId = sessionId;
             this.slotKey = slotKey(userId, sessionId);
+            this.cacheKey = cacheKey;
             this.loadedVersion = loadedVersion;
             this.loadedContextSize = state != null ? state.getContext().size() : 0;
         }
@@ -6619,6 +6653,11 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         return conflictPolicy;
     }
 
+    /** See {@link Builder#evictStateCacheAfterCall(boolean)}. */
+    public boolean isEvictStateCacheAfterCall() {
+        return evictStateCacheAfterCall;
+    }
+
     /** Returns the {@link AgentStateStore} configured for state persistence, or {@code null}. */
     public AgentStateStore getStateStore() {
         return stateStore;
@@ -6784,6 +6823,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         private Boolean flatStopOnReject;
         private AgentStateStore stateStore;
         private ConflictPolicy conflictPolicy;
+        private boolean evictStateCacheAfterCall;
         private String defaultSessionId;
 
         // ==================== 1.x legacy compatibility fields ====================
@@ -6879,6 +6919,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             copy.flatStopOnReject = this.flatStopOnReject;
             copy.stateStore = this.stateStore;
             copy.conflictPolicy = this.conflictPolicy;
+            copy.evictStateCacheAfterCall = this.evictStateCacheAfterCall;
             copy.defaultSessionId = this.defaultSessionId;
             copy.longTermMemory = this.longTermMemory;
             copy.longTermMemoryMode = this.longTermMemoryMode;
@@ -7238,6 +7279,20 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          */
         public Builder conflictPolicy(ConflictPolicy conflictPolicy) {
             this.conflictPolicy = conflictPolicy;
+            return this;
+        }
+
+        /**
+         * Drops a session's cached state, version and permission engine when its call ends. With a
+         * {@link #stateStore(AgentStateStore)} every call reloads the session, so the entry is not
+         * needed between calls, and a long-lived agent serving many sessions would otherwise keep
+         * all of them in memory. Off by default: {@code getAgentState} after a call re-reads the
+         * store instead of returning the cached instance. Without a store the cache is the only
+         * state holder and is kept; with a Thread journal only the permission engine is dropped,
+         * as the journal does not route state through the cache.
+         */
+        public Builder evictStateCacheAfterCall(boolean evict) {
+            this.evictStateCacheAfterCall = evict;
             return this;
         }
 
