@@ -337,4 +337,33 @@ public class ReasoningContext {
         }
         return null;
     }
+
+    /**
+     * Get the finish reason reported by the provider on the last chunk that carried one.
+     *
+     * @return finish reason (e.g. "stop", "length"), or null if never reported
+     */
+    public String getFinishReason() {
+        return finishReason;
+    }
+
+    /**
+     * Reset all per-attempt stream accumulation state (text, thinking, tool calls,
+     * server tool results, provider metadata, message id and finish reason).
+     *
+     * <p>Used by the opt-in truncated-stream recovery: before re-subscribing to a model
+     * call whose stream died after partial content reached downstream, the reasoning
+     * layer clears the accumulators so the retried attempt's chunks replace — rather
+     * than append to — the aborted attempt's partial content when building the final
+     * message.
+     */
+    public void resetStreamState() {
+        textAcc.reset();
+        thinkingAcc.reset();
+        toolCallsAcc.reset();
+        serverToolResults.reset();
+        responseMetadata.clear();
+        messageId = null;
+        finishReason = null;
+    }
 }
