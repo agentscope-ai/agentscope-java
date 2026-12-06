@@ -148,6 +148,28 @@ class E2bSandboxRecoveryTest {
     }
 
     @Test
+    void closeAfterSnapshotRestoreFailureSkipsSnapshotPersistence() throws Exception {
+        server.enqueue(new MockResponse().setResponseCode(404).setBody("sandbox expired"));
+        server.enqueue(new MockResponse().setResponseCode(500).setBody("snapshot unavailable"));
+        server.enqueue(new MockResponse().setResponseCode(200));
+        E2bSandboxState state = stateForResumeWithNativeSnapshot("snap-123");
+        state.setSandboxOwned(true);
+        E2bSandbox sandbox = new E2bSandbox(state, startOptions());
+
+        SandboxException.SandboxRuntimeException failure =
+                assertThrows(SandboxException.SandboxRuntimeException.class, sandbox::start);
+        assertEquals(SandboxErrorCode.SNAPSHOT_RESTORE_ERROR, failure.getErrorCode());
+
+        sandbox.close();
+
+        assertEquals(3, server.getRequestCount());
+        assertEquals("/sandboxes/old-sandbox/connect", server.takeRequest().getPath());
+        assertEquals("/sandboxes", server.takeRequest().getPath());
+        assertEquals("/sandboxes/old-sandbox", server.takeRequest().getPath());
+        assertFalse(state.isWorkspaceRootReady());
+    }
+
+    @Test
     void startFailsWhenSnapshotArchiveCannotBeRestoredWithoutTemplateFallback() throws Exception {
         server.enqueue(new MockResponse().setResponseCode(404).setBody("sandbox expired"));
         E2bSandboxState state = stateForResumeWithNativeSnapshot("snap-123");
