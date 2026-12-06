@@ -110,18 +110,6 @@ class TodoToolsTest {
     }
 
     @Test
-    void receiptKeepsItsCommittedRevisionWhenStateAdvances() {
-        var state = stateWithInterleavedTaskReplacement();
-        var result = tool.write(List.of(new TodoItem("Original task", "pending", null)), state);
-
-        assertEquals(2, state.getTasksContext().getRevision());
-        assertEquals(1L, result.getMetadata().get("context.state_revision"));
-        assertEquals(
-                "Todo list updated (revision 1; 1 open).",
-                assertText(result, ToolResultState.SUCCESS));
-    }
-
-    @Test
     void legacyChecklistRendersItsOwnUpdateWhenStateAdvances() {
         var state = stateWithInterleavedTaskReplacement();
         var checklist =
@@ -311,11 +299,17 @@ class TodoToolsTest {
 
     @Test
     void argsDigestRejectsShapesWriteWouldNotAccept() {
-        // Blank content and an invalid status are rejected by write(); so are values that are
-        // not strings and items that are neither maps nor TodoItems.
+        // Blank content, an invalid status, and multiple in_progress items are rejected by
+        // write(); so are values that are not strings and items that are neither maps nor
+        // TodoItems.
         assertNull(TodoTools.argsDigest(List.of(new TodoItem(null, "pending", null))));
         assertNull(TodoTools.argsDigest(List.of(new TodoItem(" ", "pending", null))));
         assertNull(TodoTools.argsDigest(List.of(new TodoItem("Task", "doing", null))));
+        assertNull(
+                TodoTools.argsDigest(
+                        List.of(
+                                new TodoItem("A", "in_progress", null),
+                                new TodoItem("B", "in_progress", null))));
         assertNull(
                 TodoTools.argsDigest(
                         List.of(Map.of("content", 123, "status", "pending", "priority", "high"))));

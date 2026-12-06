@@ -164,7 +164,7 @@ public final class TaskContextProjection {
                                                     : "")
                                             + (visible
                                                     ? "Todo progress: use the latest todo_write"
-                                                            + " call and receipt.\n"
+                                                            + " call.\n"
                                                     : "Current todo status (agent-maintained, not"
                                                             + " independent verification):\n"
                                                             + escape(TodoTools.render(tasks)))

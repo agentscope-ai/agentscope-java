@@ -388,7 +388,8 @@ class TaskContextProjectionTest {
         var result = new TodoTools().write(items, state).withIdAndName("call-1", "todo_write");
         var receipt = Msg.builder().role(MsgRole.TOOL).content(result).build();
 
-        // Damaged raw JSON is not trusted: Gemini sends "{}" as is, and anything malformed fails
+        // Legacy pre-#3886 persisted blocks can carry fabricated "{}" beside an intact parsed
+        // input (which GeminiMessageConverter replays as empty args), and malformed raw JSON fails
         // closed instead of being recovered from the parsed input.
         for (String content : List.of("{}", "{\"todos\":[{\"content\":\"ver\"", "[]", "null")) {
             var call =

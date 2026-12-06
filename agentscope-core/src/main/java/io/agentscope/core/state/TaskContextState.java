@@ -134,7 +134,7 @@ public final class TaskContextState {
         revision++;
     }
 
-    /** Atomically replaces progress and advances the revision by one, preserving requirements. */
+    /** Atomically replaces progress without overwriting requirements. */
     public synchronized void replaceTasks(List<Task> replacement, long expectedRevision) {
         checkRevision(expectedRevision);
         List<Task> validated = List.copyOf(replacement);
