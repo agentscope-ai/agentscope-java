@@ -122,6 +122,7 @@ public final class ModelContextWindows {
 
     public static final Map<String, Integer> MINIMAX =
             Map.ofEntries(
+                    Map.entry("minimax-m4", 1_000_000),
                     Map.entry("minimax-m3", 1_000_000),
                     Map.entry("minimax-m2.7-highspeed", 204_800),
                     Map.entry("minimax-m2.7", 204_800),

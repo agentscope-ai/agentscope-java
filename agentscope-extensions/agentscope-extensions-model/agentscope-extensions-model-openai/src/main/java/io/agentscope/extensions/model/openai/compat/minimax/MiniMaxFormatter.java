@@ -106,7 +106,9 @@ public class MiniMaxFormatter extends OpenAIChatFormatter {
 
     static void removeUnsupported(OpenAIRequest request) {
         request.setThinkingBudget(null);
-        request.setReasoningEffort(null);
+        if (!"MiniMax-M4".equalsIgnoreCase(request.getModel())) {
+            request.setReasoningEffort(null);
+        }
         request.setFrequencyPenalty(null);
         request.setPresencePenalty(null);
         request.setParallelToolCalls(null);
