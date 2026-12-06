@@ -26,6 +26,7 @@ import static org.junit.jupiter.api.Assertions.fail;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.agentscope.durable.DelegatedJobExecutor;
 import io.agentscope.durable.DelegationExecutor;
 import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
@@ -33,6 +34,8 @@ import io.agentscope.durable.DurableMessages;
 import io.agentscope.durable.DurableProtocol;
 import io.agentscope.durable.DurableRuntime;
 import io.agentscope.durable.DurableTypes.AppliedResult;
+import io.agentscope.durable.DurableTypes.BackgroundCompletion;
+import io.agentscope.durable.DurableTypes.BlockerKind;
 import io.agentscope.durable.DurableTypes.Commit;
 import io.agentscope.durable.DurableTypes.CommitReceipt;
 import io.agentscope.durable.DurableTypes.ControlCommand;
@@ -45,12 +48,14 @@ import io.agentscope.durable.DurableTypes.ExecutionState;
 import io.agentscope.durable.DurableTypes.Failure;
 import io.agentscope.durable.DurableTypes.Frame;
 import io.agentscope.durable.DurableTypes.HarnessSelector;
+import io.agentscope.durable.DurableTypes.JobAction;
+import io.agentscope.durable.DurableTypes.JobCommand;
+import io.agentscope.durable.DurableTypes.JobView;
 import io.agentscope.durable.DurableTypes.JournalAppend;
 import io.agentscope.durable.DurableTypes.Lease;
 import io.agentscope.durable.DurableTypes.Lifecycle;
 import io.agentscope.durable.DurableTypes.ModelObservation;
 import io.agentscope.durable.DurableTypes.ModelStatus;
-import io.agentscope.durable.DurableTypes.OutputPage;
 import io.agentscope.durable.DurableTypes.PublicEvent;
 import io.agentscope.durable.DurableTypes.RecoveryPolicy;
 import io.agentscope.durable.DurableTypes.Restoration;
@@ -70,6 +75,8 @@ import io.agentscope.durable.DurableTypes.ThreadSpec;
 import io.agentscope.durable.DurableTypes.TokenUsage;
 import io.agentscope.durable.DurableTypes.ToolCall;
 import io.agentscope.durable.DurableTypes.ToolExecution;
+import io.agentscope.durable.DurableTypes.ToolExecutionStatus;
+import io.agentscope.durable.DurableTypes.TurnBlocker;
 import io.agentscope.durable.DurableTypes.TurnReceipt;
 import io.agentscope.durable.DurableTypes.TurnStatus;
 import io.agentscope.durable.DurableTypes.WaitCondition;
@@ -78,12 +85,18 @@ import io.agentscope.durable.ExecutionMessages;
 import io.agentscope.durable.Executor;
 import io.agentscope.durable.HarnessAdapter;
 import io.agentscope.durable.HarnessContext;
+import io.agentscope.durable.ModelExecutions;
 import io.agentscope.durable.SessionBackend;
+import io.agentscope.durable.SessionBackend.ClaimStatus;
 import io.agentscope.durable.SessionEventClient;
 import io.agentscope.durable.SessionResources;
 import io.agentscope.durable.SessionResources.Operation;
+import io.agentscope.durable.TransactionalModelExecutionStore;
 import io.agentscope.durable.TransactionalSessionBackend;
+import io.agentscope.durable.TransactionalSessionBackend.CommitPrerequisite;
 import io.agentscope.durable.Wakeups;
+import io.agentscope.durable.store.ModelOutputStore;
+import io.agentscope.durable.store.RecordObjectStore;
 import io.agentscope.durable.store.RecordStore;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
@@ -93,6 +106,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -100,7 +114,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -132,48 +148,63 @@ public abstract class SessionBackendContract {
                                     public <T> T transaction(
                                             String key, Function<Transaction, T> action) {
                                         return store.transaction(
-                                                key,
-                                                tx ->
-                                                        action.apply(
-                                                                new Transaction() {
-                                                                    public long now() {
-                                                                        return clock.get();
-                                                                    }
+                                                key, tx -> action.apply(withClock(tx)));
+                                    }
 
-                                                                    public JsonNode get(
-                                                                            String part) {
-                                                                        return tx.get(part);
-                                                                    }
+                                    public <T> T snapshot(
+                                            String key, Function<Transaction, T> action) {
+                                        return store.snapshot(
+                                                key, tx -> action.apply(withClock(tx)));
+                                    }
 
-                                                                    public void put(
-                                                                            String part,
-                                                                            JsonNode value) {
-                                                                        tx.put(part, value);
-                                                                    }
+                                    private Transaction withClock(Transaction tx) {
+                                        return new Transaction() {
+                                            public Transaction scope(String key) {
+                                                return withClock(tx.scope(key));
+                                            }
 
-                                                                    public List<String> keys(
-                                                                            String prefix,
-                                                                            String after,
-                                                                            int limit) {
-                                                                        return tx.keys(
-                                                                                prefix, after,
-                                                                                limit);
-                                                                    }
+                                            public long now() {
+                                                return clock.get();
+                                            }
 
-                                                                    public void schedule(
-                                                                            String queue,
-                                                                            String workId,
-                                                                            long readyAt,
-                                                                            JsonNode value) {
-                                                                        tx.schedule(
-                                                                                queue, workId,
-                                                                                readyAt, value);
-                                                                    }
-                                                                }));
+                                            public JsonNode get(String part) {
+                                                return tx.get(part);
+                                            }
+
+                                            public void prefetch(List<String> parts) {
+                                                tx.prefetch(parts);
+                                            }
+
+                                            public void put(String part, JsonNode value) {
+                                                tx.put(part, value);
+                                            }
+
+                                            public List<String> keys(
+                                                    String prefix, String after, int limit) {
+                                                return tx.keys(prefix, after, limit);
+                                            }
+
+                                            public List<Part> parts(
+                                                    String prefix, String after, int limit) {
+                                                return tx.parts(prefix, after, limit);
+                                            }
+
+                                            public void schedule(
+                                                    String queue,
+                                                    String workId,
+                                                    long readyAt,
+                                                    JsonNode value) {
+                                                tx.schedule(queue, workId, readyAt, value);
+                                            }
+                                        };
                                     }
 
                                     public List<Work> ready(String queue, int limit) {
                                         return store.ready(queue, limit);
+                                    }
+
+                                    public List<Work> ready(String queue, String scope, int limit) {
+                                        return store.ready(queue, scope, limit);
                                     }
 
                                     public List<String> keys(
@@ -184,6 +215,112 @@ public abstract class SessionBackendContract {
         backend.create(
                 new SessionSpec(
                         key, new ThreadBinding("test", "v1", "1"), DurableJson.value(null)));
+    }
+
+    @Test
+    void priorSessionLayoutIsRejectedWithoutChangingStoredData() {
+        String scope = key.storageKey();
+        store.transaction(
+                scope,
+                tx -> {
+                    var data = (ObjectNode) tx.get("");
+                    data.put("format", 29);
+                    tx.put("", data);
+                    return null;
+                });
+        code(DurableException.Code.INCOMPATIBLE, () -> backend.session(key));
+        int format = store.transaction(scope, tx -> tx.get("").path("format").asInt());
+        assertEquals(29, format);
+    }
+
+    @Test
+    void terminalCommitArchivesHeadSealsCheckpointAndPromotesQueuedTurnAtomically() {
+        var thread = new ThreadKey(key, "main");
+        var first = backend.submit(thread, "first", DurableJson.value("first input"));
+        var queued = backend.submit(thread, "second", DurableJson.value("second input"));
+        var lease = backend.claim(thread, "brain", Duration.ofSeconds(10)).orElseThrow();
+        var checkpoint = DurableJson.value(Map.of("state", "recoverable"));
+        var written =
+                backend.commit(
+                        lease,
+                        new Commit(
+                                "save",
+                                backend.frame(lease).turn().revision(),
+                                checkpoint,
+                                List.of(),
+                                List.of(),
+                                List.of(),
+                                List.of(),
+                                TurnStatus.RUNNING,
+                                null,
+                                null,
+                                null));
+        assertFalse(backend.checkpoint(thread, 1).settled());
+        var terminal =
+                new Commit(
+                        "finish",
+                        written.revision(),
+                        DurableJson.value(null),
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        TurnStatus.SUCCEEDED,
+                        null,
+                        DurableJson.value("done"),
+                        null,
+                        new JournalAppend(0, List.of(), true, List.of(), 0));
+        var receipt = backend.commit(lease, terminal);
+        assertTrue(receipt.ownershipReleased());
+        var sealed = backend.checkpoint(thread, 1);
+        assertTrue(sealed.settled());
+        assertEquals(checkpoint, sealed.checkpoint());
+        assertEquals(TurnStatus.SUCCEEDED, backend.turn(thread, first.turnId()).status());
+
+        var successor = backend.claim(thread, "next-brain", Duration.ofSeconds(10)).orElseThrow();
+        assertEquals(queued.turnId(), successor.turnId());
+        assertEquals("second input", backend.frame(successor).input().asText());
+        assertEquals(receipt, backend.commit(lease, terminal));
+        assertEquals(successor.turnId(), backend.frame(successor).turn().turnId());
+    }
+
+    @Test
+    void prerequisiteRefreshRevalidatesOwnershipBeforeReplaying() {
+        var thread = new ThreadKey(key, "main");
+        var refreshes = new AtomicInteger();
+        var guarded =
+                new TransactionalSessionBackend(
+                        store,
+                        new RecordObjectStore(store),
+                        (tx, definition, lease, commit) -> {
+                            throw new CommitPrerequisite(
+                                    () -> {
+                                        refreshes.incrementAndGet();
+                                        backend.release(lease, Duration.ZERO);
+                                    });
+                        });
+        var turn = guarded.submit(thread, "request", DurableJson.value("input"));
+        var lease = guarded.claim(thread, "brain", Duration.ofMinutes(1)).orElseThrow();
+        var command =
+                new Commit(
+                        "finish",
+                        guarded.frame(lease).turn().revision(),
+                        DurableJson.value(null),
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        TurnStatus.SUCCEEDED,
+                        null,
+                        DurableJson.value("output"),
+                        null);
+        var fenced = assertThrows(DurableException.class, () -> guarded.commit(lease, command));
+        assertEquals(DurableException.Code.FENCED, fenced.code());
+        assertEquals(1, refreshes.get());
+        assertTrue(guarded.receipt(thread, turn.turnId(), command.commitId()).isEmpty());
+        assertEquals(
+                turn.turnId(),
+                guarded.claim(thread, "replacement", Duration.ofMinutes(1)).orElseThrow().turnId());
     }
 
     @Test
@@ -272,46 +409,14 @@ public abstract class SessionBackendContract {
     void resourceLifecycleCommitsRollBackTogetherAndLostRepliesAreIdempotent() {
         var rollback = new AtomicBoolean();
         var lostReply = new AtomicBoolean();
-        var faulty =
-                wrap(
-                        new TransactionalSessionBackend(
-                                new RecordStore() {
-                                    public <T> T transaction(
-                                            String scope, Function<Transaction, T> action) {
-                                        T result =
-                                                store.transaction(
-                                                        scope,
-                                                        tx -> {
-                                                            T value = action.apply(tx);
-                                                            if (rollback.getAndSet(false))
-                                                                throw new DurableException(
-                                                                        DurableException.Code
-                                                                                .UNAVAILABLE,
-                                                                        "before commit");
-                                                            return value;
-                                                        });
-                                        if (lostReply.getAndSet(false))
-                                            throw new DurableException(
-                                                    DurableException.Code.UNAVAILABLE,
-                                                    "reply lost after commit");
-                                        return result;
-                                    }
-
-                                    public List<Work> ready(String queue, int limit) {
-                                        return store.ready(queue, limit);
-                                    }
-
-                                    public List<String> keys(
-                                            String prefix, String after, int limit) {
-                                        return store.keys(prefix, after, limit);
-                                    }
-                                }));
         var target = new SessionKey("tenant", "lifecycle");
+        var faulty = faultingBackend(target, rollback, lostReply);
         var specification =
                 new SessionSpec(
                         target, new ThreadBinding("test", "v1", "1"), DurableJson.value(null));
         var side = new ThreadKey(target, "side");
         var thread = new ThreadSpec(side, specification.primaryBinding());
+        var faultyThread = faultingScope(side.storageKey(), rollback, lostReply);
         rollback.set(true);
         code(DurableException.Code.UNAVAILABLE, () -> faulty.create(specification));
         code(DurableException.Code.NOT_FOUND, () -> backend.session(target));
@@ -332,12 +437,12 @@ public abstract class SessionBackendContract {
         var withThread = backend.snapshot(target);
         assertEquals("3", withThread.sequence());
         rollback.set(true);
-        code(DurableException.Code.UNAVAILABLE, () -> faulty.closeThread(side));
+        code(DurableException.Code.UNAVAILABLE, () -> faultyThread.closeThread(side));
         assertEquals(Lifecycle.OPEN, backend.thread(side).status());
         assertEquals(withThread, backend.snapshot(target));
         lostReply.set(true);
-        code(DurableException.Code.UNAVAILABLE, () -> faulty.closeThread(side));
-        faulty.closeThread(side);
+        code(DurableException.Code.UNAVAILABLE, () -> faultyThread.closeThread(side));
+        faultyThread.closeThread(side);
         var closedThread = backend.snapshot(target);
         assertEquals("4", closedThread.sequence());
         rollback.set(true);
@@ -351,6 +456,183 @@ public abstract class SessionBackendContract {
         var replay = new EventProjection(target);
         backend.events(target, null, 100).events().forEach(replay::accept);
         assertEquals(backend.snapshot(target).projection(), replay.value());
+    }
+
+    @Test
+    void forkSessionRollsBackTheDestinationAndRecoversAfterLostReply() {
+        var rollback = new AtomicBoolean();
+        var lostReply = new AtomicBoolean();
+        var target = new SessionKey("tenant", "fork-recovery");
+        var thread = new ThreadKey(target, "main");
+        var definition = new ThreadSpec(thread, new ThreadBinding("test", "v1", "1"));
+        var checkpoint = DurableJson.value(Map.of("state", "at-source-checkpoint"));
+        var resource =
+                new SessionResources.Value(
+                        List.of("workspace"), "note", DurableJson.value(Map.of("text", "copy")), 1);
+        var fork =
+                new Restoration(
+                        "fork", 0, definition, checkpoint, List.of(), List.of(resource), true);
+        var faulty = faultingBackend(target, rollback, lostReply);
+
+        rollback.set(true);
+        code(DurableException.Code.UNAVAILABLE, () -> faulty.restore(fork));
+        code(DurableException.Code.NOT_FOUND, () -> backend.session(target));
+        assertTrue(store.transaction(target.storageKey(), tx -> tx.keys("", null, 100)).isEmpty());
+
+        lostReply.set(true);
+        code(DurableException.Code.UNAVAILABLE, () -> faulty.restore(fork));
+        var committed = backend.snapshot(target);
+        assertEquals("3", committed.sequence());
+        assertEquals(definition, backend.thread(thread).definition());
+        assertEquals(checkpoint, backend.checkpoint(thread, 1).checkpoint());
+        assertEquals(List.of(resource), backend.checkpointResources(thread, 1));
+
+        try (var reopened = wrap(new TransactionalSessionBackend(openStore()))) {
+            var receipt = reopened.restore(fork);
+            assertEquals(1, receipt.revision());
+            assertEquals(receipt, reopened.restore(fork));
+            assertEquals(committed, reopened.snapshot(target));
+            var changed =
+                    new Restoration(
+                            "fork",
+                            0,
+                            definition,
+                            DurableJson.value("changed"),
+                            List.of(),
+                            List.of(resource),
+                            true);
+            code(DurableException.Code.CONFLICT, () -> reopened.restore(changed));
+            var another =
+                    new Restoration(
+                            "another",
+                            0,
+                            definition,
+                            checkpoint,
+                            List.of(),
+                            List.of(resource),
+                            true);
+            code(DurableException.Code.CONFLICT, () -> reopened.restore(another));
+            assertEquals(committed, reopened.snapshot(target));
+        }
+        backend.submit(thread, "after-fork", DurableJson.value("continue"));
+        var lease = backend.claim(thread, "fork-runner", Duration.ofMinutes(1)).orElseThrow();
+        var before = backend.frame(lease);
+        backend.commit(
+                lease,
+                new Commit(
+                        "same-checkpoint",
+                        before.turn().revision(),
+                        checkpoint,
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        TurnStatus.RUNNING,
+                        null,
+                        null,
+                        null));
+        assertEquals(before.checkpointMetadata(), backend.frame(lease).checkpointMetadata());
+    }
+
+    @Test
+    void concurrentForksIntoTheSameSessionHaveOnlyOneWinner() throws Exception {
+        var target = new SessionKey("tenant", "fork-race");
+        var thread = new ThreadKey(target, "main");
+        var definition = new ThreadSpec(thread, new ThreadBinding("test", "v1", "1"));
+        var left =
+                new Restoration(
+                        "left",
+                        0,
+                        definition,
+                        DurableJson.value("left"),
+                        List.of(),
+                        List.of(),
+                        true);
+        var right =
+                new Restoration(
+                        "right",
+                        0,
+                        definition,
+                        DurableJson.value("right"),
+                        List.of(),
+                        List.of(),
+                        true);
+        var pool = Executors.newFixedThreadPool(2);
+        var start = new CountDownLatch(1);
+        try {
+            var attempts =
+                    List.of(left, right).stream()
+                            .map(
+                                    fork ->
+                                            pool.submit(
+                                                    () -> {
+                                                        start.await();
+                                                        try {
+                                                            backend.restore(fork);
+                                                            return fork;
+                                                        } catch (DurableException conflict) {
+                                                            assertEquals(
+                                                                    DurableException.Code.CONFLICT,
+                                                                    conflict.code());
+                                                            return null;
+                                                        }
+                                                    }))
+                            .toList();
+            start.countDown();
+            var first = attempts.get(0).get(10, TimeUnit.SECONDS);
+            var second = attempts.get(1).get(10, TimeUnit.SECONDS);
+            assertTrue((first == null) != (second == null));
+            var winner = first == null ? second : first;
+            assertEquals(winner.checkpoint(), backend.checkpoint(thread, 1).checkpoint());
+            assertEquals("3", backend.snapshot(target).sequence());
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private SessionBackend faultingBackend(
+            SessionKey target, AtomicBoolean rollback, AtomicBoolean lostReply) {
+        return faultingScope(target.storageKey(), rollback, lostReply);
+    }
+
+    private SessionBackend faultingScope(
+            String target, AtomicBoolean rollback, AtomicBoolean lostReply) {
+        return wrap(
+                new TransactionalSessionBackend(
+                        new RecordStore() {
+                            public <T> T transaction(
+                                    String scope, Function<Transaction, T> action) {
+                                boolean destination = scope.equals(target);
+                                T result =
+                                        store.transaction(
+                                                scope,
+                                                tx -> {
+                                                    T value = action.apply(tx);
+                                                    if (destination && rollback.getAndSet(false))
+                                                        throw new DurableException(
+                                                                DurableException.Code.UNAVAILABLE,
+                                                                "before commit");
+                                                    return value;
+                                                });
+                                if (destination && lostReply.getAndSet(false))
+                                    throw new DurableException(
+                                            DurableException.Code.UNAVAILABLE,
+                                            "reply lost after commit");
+                                return result;
+                            }
+
+                            public <T> T snapshot(String scope, Function<Transaction, T> action) {
+                                return store.snapshot(scope, action);
+                            }
+
+                            public List<Work> ready(String queue, int limit) {
+                                return store.ready(queue, limit);
+                            }
+
+                            public List<String> keys(String prefix, String after, int limit) {
+                                return store.keys(prefix, after, limit);
+                            }
+                        }));
     }
 
     @Test
@@ -448,21 +730,68 @@ public abstract class SessionBackendContract {
     }
 
     @Test
-    void sessionRequestIdentityCannotBeReusedAgainstAnotherThread() {
+    void requestIdentityIsIndependentBetweenThreads() {
         var main = new ThreadKey(key, "main");
         var side = new ThreadKey(key, "research");
         backend.createThread(new ThreadSpec(side, new ThreadBinding("test", "v1", "1")));
         var input = DurableJson.value("same");
-        var receipt = backend.submit(main, "same-request", input);
-        assertEquals(receipt, backend.submit(main, "same-request", input));
-        assertEquals(
-                DurableException.Code.CONFLICT,
-                assertThrows(
-                                DurableException.class,
-                                () -> backend.submit(side, "same-request", input))
-                        .code());
-        assertTrue(backend.turns(side, null, 10).items().isEmpty());
-        assertEquals(main, backend.admission(key, "same-request").orElseThrow().thread());
+        var first = backend.submit(main, "same-request", input);
+        var second = backend.submit(side, "same-request", input);
+        assertNotEquals(first.turnId(), second.turnId());
+        assertEquals(first, backend.submit(main, "same-request", input));
+        assertEquals(second, backend.admission(side, "same-request").orElseThrow());
+        assertEquals(first, backend.admission(main, "same-request").orElseThrow());
+    }
+
+    @Test
+    void sessionClosureAndThreadAdmissionAreLinearizable() throws Exception {
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            for (int i = 0; i < 8; i++) {
+                var session = new SessionKey("tenant", "close-admission-" + i);
+                var thread = new ThreadKey(session, "main");
+                backend.create(
+                        new SessionSpec(
+                                session,
+                                new ThreadBinding("test", "v1", "1"),
+                                DurableJson.value(null)));
+                var start = new CountDownLatch(1);
+                var close =
+                        pool.submit(
+                                () -> {
+                                    start.await();
+                                    try {
+                                        backend.closeSession(session);
+                                        return true;
+                                    } catch (DurableException error) {
+                                        assertEquals(DurableException.Code.CONFLICT, error.code());
+                                        return false;
+                                    }
+                                });
+                var submit =
+                        pool.submit(
+                                () -> {
+                                    start.await();
+                                    try {
+                                        return backend.submit(
+                                                thread, "request", DurableJson.value("input"));
+                                    } catch (DurableException error) {
+                                        assertEquals(DurableException.Code.CONFLICT, error.code());
+                                        return null;
+                                    }
+                                });
+                start.countDown();
+                boolean closed = close.get(5, TimeUnit.SECONDS);
+                var receipt = submit.get(5, TimeUnit.SECONDS);
+                assertEquals(closed, receipt == null);
+                assertEquals(
+                        closed ? Lifecycle.CLOSED : Lifecycle.OPEN,
+                        backend.session(session).status());
+                assertEquals(closed ? 0 : 1, backend.snapshot(thread).turns().size());
+            }
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     @Test
@@ -1259,6 +1588,17 @@ public abstract class SessionBackendContract {
         var all = backend.ready(List.of(HarnessSelector.all("test"), selected), 100);
         assertEquals(13, all.size());
         assertEquals(13, all.stream().distinct().count());
+        assertEquals(
+                List.of(new ThreadKey(key, "main")),
+                backend.ready(key, List.of(HarnessSelector.all("test")), 1).stream()
+                        .map(ThreadSpec::key)
+                        .toList());
+        assertTrue(
+                backend.ready(
+                                new SessionKey(key.namespace(), "missing"),
+                                List.of(HarnessSelector.all("test")),
+                                1)
+                        .isEmpty());
     }
 
     @Test
@@ -1340,7 +1680,7 @@ public abstract class SessionBackendContract {
                         List.of(),
                         List.of()));
         store.transaction(
-                key.storageKey(),
+                lease.thread().storageKey(),
                 tx -> {
                     tx.put(
                             "thread-data:" + DurableJson.hash("main") + ":checkpoint",
@@ -1469,6 +1809,36 @@ public abstract class SessionBackendContract {
     }
 
     @Test
+    void leaseRenewalsKeepTheRecoveryDispatchIdentityAndMoveItsDeadline() {
+        Assumptions.assumeTrue(backend.localStorage().isPresent());
+        var thread = new ThreadKey(key, "main");
+        var turn = submit();
+        var dispatch = backend.pendingDispatch(thread).orElseThrow();
+        var duration = Duration.ofSeconds(1);
+        var lease = backend.claim(dispatch, "first", duration).orElseThrow();
+        clock.addAndGet(500);
+        assertFalse(backend.renewControl(lease, duration).cancellationRequested());
+        backend.frame(lease);
+
+        clock.set(2000);
+        assertTrue(backend.pendingDispatch(thread).isEmpty());
+        clock.set(2500);
+        var recovered = backend.pendingDispatch(thread).orElseThrow();
+        assertEquals(turn.turnId(), recovered.turnId());
+        assertEquals(dispatch.generation() + 1, recovered.generation());
+        assertEquals(
+                ClaimStatus.STALE_DISPATCH,
+                backend.claimOutcome(dispatch, "second", duration).status());
+        var takeover = backend.claim(recovered, "second", duration).orElseThrow();
+        assertEquals(lease.epoch() + 1, takeover.epoch());
+        assertEquals(
+                1,
+                backend.events(key, null, 100).events().stream()
+                        .filter(event -> event.type().equals("turn.started"))
+                        .count());
+    }
+
+    @Test
     protected void notificationsFollowCommittedFactsAcrossAllWriteEntrypoints() throws Exception {
         var hints = Wakeups.local();
         backend = backend.withWakeups(hints);
@@ -1495,7 +1865,7 @@ public abstract class SessionBackendContract {
                                     List.of(tool()),
                                     List.of(),
                                     List.of()));
-            assertEquals(receipt.cursor(), visible.get(3).cursor());
+            assertEquals(receipt.cursor(), backend.snapshot(lease.thread()).cursor());
             var execution = backend.frame(lease).tools().get(0).request().executionId();
             backend.beginDispatch(lease, execution);
             backend.acceptResult(
@@ -1515,7 +1885,7 @@ public abstract class SessionBackendContract {
             assertTrue(visible.get(8).turns().get(0).cancellationRequested());
             backend.pruneEvents(key, backend.snapshot(key).cursor());
             assertEquals(10, visible.size());
-            backend.admission(key, "request");
+            backend.admission(new ThreadKey(key, "main"), "request");
             backend.sessions(null, 100);
             backend.turn(new ThreadKey(key, "main"), turn.turnId());
             backend.events(key, backend.snapshot(key).cursor(), 100);
@@ -1549,7 +1919,9 @@ public abstract class SessionBackendContract {
                             throw new IllegalStateException("Notification unavailable");
                         })) {
             var receipt = submit();
-            assertEquals(receipt, backend.admission(key, "request").orElseThrow());
+            assertEquals(
+                    receipt,
+                    backend.admission(new ThreadKey(key, "main"), "request").orElseThrow());
             assertEquals(receipt, submit());
             assertEquals(2, reporting.get());
             assertEquals(1, backend.snapshot(key).turns().size());
@@ -1628,6 +2000,9 @@ public abstract class SessionBackendContract {
                 turn.turnId(),
                 new Signal("late", "input:steer", DurableJson.value("also check the result")));
         var frame = backend.frame(lease);
+        var pendingInputs = backend.pendingInputs(lease);
+        assertEquals(frame.turn().revision(), pendingInputs.control().revision());
+        assertEquals(List.of("late"), pendingInputs.signals().stream().map(Signal::id).toList());
         code(
                 DurableException.Code.CONFLICT,
                 () ->
@@ -1679,6 +2054,10 @@ public abstract class SessionBackendContract {
 
     @Test
     protected void claimRetryRecoversSameLeaseAndReadyIndexTracksWaits() {
+        var thread = new ThreadKey(key, "main");
+        var duration = Duration.ofSeconds(30);
+        assertEquals(
+                ClaimStatus.NO_WORK, backend.claimOutcome(thread, "runner", duration).status());
         submit();
         assertEquals(
                 List.of(new ThreadKey(key, "main")),
@@ -1686,15 +2065,35 @@ public abstract class SessionBackendContract {
                         .map(ThreadSpec::key)
                         .toList());
         assertTrue(backend.ready(List.of(HarnessSelector.all("unserved")), 10).isEmpty());
-        var lease = claim();
+        clock.addAndGet(12);
+        var initial = backend.claimOutcome(thread, "runner", duration);
+        assertEquals(ClaimStatus.ACQUIRED, initial.status());
+        assertEquals(12L, initial.discoveryDelayMillis());
+        var recovered = backend.recover(initial);
+        assertEquals(initial.lease().turnId(), recovered.turn().turnId());
+        assertEquals(TurnStatus.RUNNING, recovered.turn().status());
+        assertEquals(backend.leaseControl(initial.lease()).sequence(), recovered.controlSequence());
+        var retry = backend.claimOutcome(thread, "runner", duration);
+        assertEquals(ClaimStatus.REUSED, retry.status());
+        assertEquals(initial.lease(), retry.lease());
+        assertNull(retry.discoveryDelayMillis());
+        assertEquals(initial.position(), retry.position());
+        assertEquals(recovered, backend.recover(retry));
         assertEquals(
-                lease,
-                backend.claim(new ThreadKey(key, "main"), lease.owner(), Duration.ofSeconds(30))
-                        .orElseThrow());
-        assertTrue(
-                backend.claim(new ThreadKey(key, "main"), "competitor", Duration.ofSeconds(30))
-                        .isEmpty());
-        var frame = backend.frame(lease);
+                ClaimStatus.LEASE_HELD,
+                backend.claimOutcome(thread, "competitor", duration).status());
+        backend.release(initial.lease(), Duration.ofMillis(30));
+        assertEquals(
+                ClaimStatus.NOT_DUE, backend.claimOutcome(thread, "runner", duration).status());
+        clock.addAndGet(37);
+        var next = backend.claimOutcome(thread, "runner", duration);
+        assertEquals(ClaimStatus.ACQUIRED, next.status());
+        assertEquals(7L, next.discoveryDelayMillis());
+        var lease = next.ownership().orElseThrow();
+        assertTrue(next.lease().epoch() > initial.lease().epoch());
+        var frame = backend.recover(next);
+        assertEquals(backend.frame(lease), frame);
+        assertThrows(DurableException.class, () -> backend.frame(initial.lease()));
         backend.commit(
                 lease,
                 new Commit(
@@ -1710,10 +2109,18 @@ public abstract class SessionBackendContract {
                         null,
                         null));
         assertTrue(backend.ready(List.of(HarnessSelector.all("test")), 10).isEmpty());
+        assertEquals(
+                ClaimStatus.WAITING, backend.claimOutcome(thread, "runner", duration).status());
+        var progress = backend.turnProgress(thread, lease.turnId());
+        assertFalse(progress.leaseHeld());
+        assertEquals(
+                List.of(new TurnBlocker(BlockerKind.SIGNAL, "approval", null)),
+                progress.blockers());
         backend.signal(
                 new ThreadKey(key, "main"),
                 lease.turnId(),
                 new Signal("a", "approval", DurableJson.value(true)));
+        assertTrue(backend.turnProgress(thread, lease.turnId()).blockers().isEmpty());
         assertEquals(1, backend.ready(List.of(HarnessSelector.all("test")), 10).size());
     }
 
@@ -1765,6 +2172,81 @@ public abstract class SessionBackendContract {
     }
 
     @Test
+    protected void checkpointEvidenceAndNativePrefixCommitWithOneTransactionalWinner() {
+        var turn = submit();
+        var thread = new ThreadKey(key, "main");
+        var lease = claim();
+        var intent =
+                backend.commit(
+                        lease,
+                        commit(
+                                backend.frame(lease),
+                                "intent",
+                                TurnStatus.RUNNING,
+                                List.of(tool()),
+                                List.of(),
+                                List.of()));
+        var execution = backend.frame(lease).tools().get(0).request().executionId();
+        backend.beginDispatch(lease, execution);
+        var evidence = new AppliedResult(execution, null);
+        var checkpoint = DurableJson.value("native-state");
+        var entry = DurableJson.value(Map.of("native", "state"));
+        var batch =
+                new Commit(
+                        "checkpoint",
+                        intent.revision(),
+                        checkpoint,
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        TurnStatus.RUNNING,
+                        null,
+                        null,
+                        null,
+                        new JournalAppend(0, List.of(entry), false, List.of(evidence), 1));
+        code(DurableException.Code.INVALID, () -> backend.commit(lease, batch));
+        assertTrue(backend.journal(lease, 0, 10).isEmpty());
+        assertFalse(backend.execution(thread, execution).applied());
+        backend.acceptResult(
+                thread,
+                execution,
+                new ExecutionResult(
+                        ExecutionState.SUCCEEDED, "execution", DurableJson.value("result"), null));
+        backend.control(
+                thread,
+                new ControlCommand(turn.turnId(), "pause", ControlKind.PAUSE, null, null, 0));
+        var committed = backend.commit(lease, batch);
+        assertEquals(committed, backend.commit(lease, batch));
+        assertEquals(List.of(entry), backend.journal(lease, 0, 10));
+        assertEquals(TurnStatus.PAUSING, backend.frame(lease).turn().status());
+        assertTrue(backend.execution(thread, execution).applied());
+        var metadata = backend.frame(lease).checkpointMetadata();
+        var tail =
+                new Commit(
+                        "tail",
+                        committed.revision(),
+                        DurableJson.value(null),
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        TurnStatus.RUNNING,
+                        null,
+                        null,
+                        null,
+                        new JournalAppend(
+                                1, List.of(DurableJson.value("tail")), true, List.of(), 0));
+        backend.commit(lease, tail);
+        assertEquals(metadata, backend.frame(lease).checkpointMetadata());
+        assertEquals(checkpoint, backend.frame(lease).checkpoint());
+        assertEquals(2, backend.frame(lease).journalHead().position());
+        clock.addAndGet(60_000);
+        code(DurableException.Code.FENCED, () -> backend.frame(lease));
+        assertEquals(committed, backend.commit(lease, batch));
+    }
+
+    @Test
     protected void historicalRunsAndEventsDoNotAccumulateInSessionOrRunHeaders() {
         for (int i = 0; i < 40; i++) {
             backend.submit(new ThreadKey(key, "main"), "history-" + i, DurableJson.value("input"));
@@ -1787,6 +2269,12 @@ public abstract class SessionBackendContract {
                     assertFalse(tx.get("").has("events"));
                     assertFalse(tx.get("").has("checkpoint"));
                     assertTrue(tx.get("").toString().length() < 2048);
+                    assertTrue(tx.keys("turn:", null, 100).isEmpty());
+                    return null;
+                });
+        store.snapshot(
+                new ThreadKey(key, "main").storageKey(),
+                tx -> {
                     var records = tx.keys("turn:", null, 100);
                     assertEquals(40, records.size());
                     for (var record : records) {
@@ -1800,7 +2288,57 @@ public abstract class SessionBackendContract {
     }
 
     @Test
-    protected void largeCheckpointAndJournalUseScopedImmutableContent() {
+    protected void threadQueriesReadCommittedStateWhileItsWriterOwnsTheRow() throws Exception {
+        Assumptions.assumeTrue(store.capabilities().sharedAcrossHosts());
+        var turn = submit();
+        var lease = claim();
+        backend.prepareRun(lease, "prepared");
+        var acquired = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var threads = Executors.newFixedThreadPool(2);
+        try {
+            var writer =
+                    threads.submit(
+                            () ->
+                                    store.transaction(
+                                            lease.thread().storageKey(),
+                                            tx -> {
+                                                acquired.countDown();
+                                                try {
+                                                    assertTrue(release.await(5, TimeUnit.SECONDS));
+                                                } catch (InterruptedException error) {
+                                                    Thread.currentThread().interrupt();
+                                                    throw new AssertionError(error);
+                                                }
+                                                return null;
+                                            }));
+            assertTrue(acquired.await(5, TimeUnit.SECONDS));
+            var reader =
+                    threads.submit(
+                            () -> {
+                                assertEquals(
+                                        1, backend.turns(lease.thread(), null, 10).items().size());
+                                backend.history(lease.thread(), null, 10);
+                                assertTrue(
+                                        backend.interactions(lease.thread(), turn.turnId())
+                                                .isEmpty());
+                                assertEquals(
+                                        1,
+                                        backend.runs(lease.thread(), turn.turnId(), null, 10)
+                                                .items()
+                                                .size());
+                            });
+            reader.get(3, TimeUnit.SECONDS);
+            release.countDown();
+            writer.get(5, TimeUnit.SECONDS);
+        } finally {
+            release.countDown();
+            threads.shutdownNow();
+        }
+    }
+
+    @Test
+    protected void databaseCheckpointAndJournalCommitInTheOwningThread() {
         submit();
         var lease = claim();
         var big = DurableJson.value("state-".repeat(5000));
@@ -1822,25 +2360,18 @@ public abstract class SessionBackendContract {
                         new JournalAppend(0, List.of(big))));
         assertEquals(big, backend.frame(lease).checkpoint());
         assertEquals(List.of(big), backend.journal(lease, 0, 5));
-        store.transaction(
-                key.storageKey(),
+        store.snapshot(
+                lease.thread().storageKey(),
                 tx -> {
-                    assertTrue(
-                            tx.get("thread-data:" + DurableJson.hash("main") + ":checkpoint")
-                                    .hasNonNull("reference"));
-                    assertTrue(
-                            tx.get("thread-data:" + DurableJson.hash("main") + ":checkpoint")
-                                            .toString()
-                                            .length()
-                                    < 1024);
-                    assertTrue(
-                            tx.get(
-                                            "thread-data:"
-                                                    + DurableJson.hash("main")
-                                                    + ":journal:initial:00000000000000000001")
-                                    .hasNonNull("reference"));
+                    String prefix = "thread-data:" + DurableJson.hash("main") + ":";
+                    assertEquals(big, tx.get(prefix + "checkpoint").required("inline"));
+                    assertEquals(
+                            big,
+                            tx.get(prefix + "journal:initial:00000000000000000001")
+                                    .required("inline"));
                     return null;
                 });
+        assertTrue(store.keys("object:", null, 10).isEmpty());
         byte[] bytes = "private artifact".getBytes(StandardCharsets.UTF_8);
         var ref = backend.putObject(key, bytes);
         assertEquals(ref, backend.putObject(key, bytes));
@@ -1906,7 +2437,7 @@ public abstract class SessionBackendContract {
     }
 
     @Test
-    protected void resourceReceiptsFreezeReadsAndWritesAcrossLeaseReplacementAndCheckpoint() {
+    protected void workspaceSnapshotsAndMutationReceiptsSurviveLeaseReplacement() {
         submit();
         var lease = claim();
         var write =
@@ -1924,7 +2455,9 @@ public abstract class SessionBackendContract {
                 new SessionResources.Request(
                         "read", Operation.GET, List.of("workspace"), "note", null, 0, 0, 0);
         var original = backend.resource(lease, read);
+        var snapshot = backend.resourceSnapshot(lease, null);
         long version = original.path("version").asLong();
+        assertEquals(version, snapshot.version().position());
         var cas =
                 new SessionResources.Request(
                         "cas",
@@ -1935,16 +2468,43 @@ public abstract class SessionBackendContract {
                         version,
                         0,
                         0);
-        assertTrue(backend.resource(lease, cas).asBoolean());
-        assertTrue(
-                backend.resource(lease, cas).asBoolean(), "CAS retry returns its durable receipt");
+        var changed = backend.resource(lease, cas);
+        assertEquals(version + 1, changed.path("position").asLong());
         assertEquals(
-                original,
-                backend.resource(lease, read),
-                "Read receipt freezes finalization observations");
+                changed.path("position").asLong(),
+                backend.resource(lease, cas).path("position").asLong(),
+                "CAS retry returns its durable receipt");
+        assertEquals("changed", backend.resource(lease, read).path("value").path("text").asText());
         backend.release(lease, Duration.ZERO);
         var replacement = claim();
-        assertEquals(original, backend.resource(replacement, read));
+        assertEquals(snapshot, backend.resourceSnapshot(replacement, snapshot.version()));
+        assertEquals("original", snapshot.values().get(0).value().path("text").asText());
+        assertEquals(
+                "changed",
+                backend.resourceSnapshot(replacement, null)
+                        .values()
+                        .get(0)
+                        .value()
+                        .path("text")
+                        .asText());
+        code(DurableException.Code.FENCED, () -> backend.resourceSnapshot(lease, null));
+        var delete =
+                new SessionResources.Request(
+                        "delete", Operation.DELETE, List.of("workspace"), "note", null, 0, 0, 0);
+        assertEquals(version + 2, backend.resource(replacement, delete).path("position").asLong());
+        assertTrue(backend.resourceSnapshot(replacement, null).values().isEmpty());
+        assertEquals(snapshot, backend.resourceSnapshot(replacement, snapshot.version()));
+        backend.resource(
+                replacement,
+                new SessionResources.Request(
+                        "restore",
+                        Operation.PUT,
+                        List.of("workspace"),
+                        "note",
+                        DurableJson.value(Map.of("text", "changed")),
+                        0,
+                        0,
+                        0));
         code(DurableException.Code.FENCED, () -> backend.resource(lease, write));
         backend.commit(
                 replacement,
@@ -1961,7 +2521,7 @@ public abstract class SessionBackendContract {
     }
 
     @Test
-    protected void sourceStreamRejectsMissingPrefixAndUnsealedTerminalAndPreservesGapFacts() {
+    protected void sourceStreamRejectsMissingDecisionPrefixAndDeduplicatesTerminalOutcome() {
         submit();
         var lease = claim();
         backend.commit(
@@ -1975,46 +2535,27 @@ public abstract class SessionBackendContract {
                         List.of()));
         var execution = backend.frame(lease).tools().get(0).request();
         backend.beginDispatch(lease, execution.executionId());
-        var first =
-                ExecutionMessages.event(
-                        execution,
-                        1,
-                        new ExecutionResult(
-                                ExecutionState.RUNNING, execution.executionId(), null, null));
-        var second =
-                ExecutionMessages.event(
-                        execution, 2, null, new OutputPage(0, 3, "YWJj", 10, false, null));
-        code(DurableException.Code.CONFLICT, () -> backend.acceptExecutionEvent(second));
-        backend.acceptExecutionEvent(first);
-        backend.acceptExecutionEvent(second);
-        backend.acceptExecutionEvent(second);
+        var unknown =
+                ExecutionMessages.event(execution, 1, ExecutionResult.unknown("awaiting evidence"));
         var terminal =
-                new ExecutionResult(
-                        ExecutionState.SUCCEEDED,
-                        execution.executionId(),
-                        DurableJson.value("done"),
-                        null);
-        code(
-                DurableException.Code.CONFLICT,
-                () ->
-                        backend.acceptExecutionEvent(
-                                ExecutionMessages.event(execution, 3, terminal)));
-        var gap =
                 ExecutionMessages.event(
                         execution,
-                        3,
-                        null,
-                        new OutputPage(3, 10, "", 10, true, "provider output retention expired"));
-        backend.acceptExecutionEvent(gap);
-        backend.acceptExecutionEvent(ExecutionMessages.event(execution, 4, terminal));
-        assertEquals(terminal, backend.frame(lease).tools().get(0).result());
-        var output =
-                backend.events(key, null, 1000).events().stream()
-                        .filter(event -> event.type().startsWith("tool.output"))
-                        .toList();
-        assertEquals(2, output.size());
-        assertEquals("tool.output.gap", output.get(1).type());
-        output.forEach(event -> DurableProtocol.validate("event", event));
+                        2,
+                        new ExecutionResult(
+                                ExecutionState.SUCCEEDED,
+                                execution.executionId(),
+                                DurableJson.value("done"),
+                                null));
+        code(DurableException.Code.CONFLICT, () -> backend.acceptExecutionEvent(terminal));
+        backend.acceptExecutionEvent(unknown);
+        backend.acceptExecutionEvent(terminal);
+        backend.acceptExecutionEvent(terminal);
+        backend.pruneEvents(key, backend.snapshot(key).cursor());
+        var view =
+                backend.toolExecution(
+                        execution.thread(), execution.turnId(), null, execution.executionId());
+        assertEquals(ToolExecutionStatus.SUCCEEDED, view.status());
+        assertFalse(view.applied());
     }
 
     private Commit commit(
@@ -2116,6 +2657,573 @@ public abstract class SessionBackendContract {
         var request = backend.frame(lease).tools().get(0).request();
         backend.beginDispatch(lease, request.executionId());
         return new ParentExecution(lease, request);
+    }
+
+    @Test
+    protected void detachedJobCommandsStayScopedAndDeliverEachChildTurnOnce() {
+        var owner = new ThreadKey(key, "main");
+        var parent = admittedDelegation(owner, "job-command");
+        var request = parent.request();
+        String jobId = request.executionId();
+        var child = DelegationExecutor.childThread(request);
+        var target = new ThreadSpec(child, new ThreadBinding("child", "v1", "1"));
+        var initial =
+                backend.delegate(
+                                request,
+                                new DelegationTarget(target, DurableJson.value("first"), true))
+                        .child();
+        var childLease = backend.claim(child, "child-brain", Duration.ofMinutes(1)).orElseThrow();
+        assertEquals(initial.turnId(), childLease.turnId());
+        var steer =
+                new JobCommand(
+                        "guide",
+                        jobId,
+                        JobAction.STEER,
+                        initial.turnId(),
+                        DurableMessages.Input.text("adjust first"));
+        var guided = backend.commandJob(owner, steer);
+        assertEquals(initial, guided.child());
+        assertEquals(guided, backend.commandJob(owner, steer));
+        var signals = backend.pendingInputs(childLease).signals();
+        assertEquals(1, signals.size());
+        assertEquals("input:steer", signals.get(0).key());
+        assertEquals(
+                "adjust first",
+                signals.get(0).value().path("content").get(0).path("text").asText());
+        var enqueue =
+                new JobCommand(
+                        "enqueue",
+                        jobId,
+                        JobAction.ENQUEUE,
+                        null,
+                        DurableMessages.Input.text("follow up"));
+        var followup = backend.commandJob(owner, enqueue).child();
+        assertEquals(child, followup.thread());
+        assertNotEquals(initial.turnId(), followup.turnId());
+        assertEquals(followup, backend.commandJob(owner, enqueue).child());
+        code(
+                DurableException.Code.CONFLICT,
+                () ->
+                        backend.commandJob(
+                                owner,
+                                new JobCommand(
+                                        enqueue.requestId(),
+                                        jobId,
+                                        JobAction.ENQUEUE,
+                                        null,
+                                        DurableMessages.Input.text("different follow-up"))));
+        assertEquals(TurnStatus.QUEUED, backend.job(owner, jobId).status());
+        assertEquals(TurnStatus.RUNNING, backend.job(owner, jobId, initial.turnId()).status());
+        var other = new ThreadKey(key, "other-parent");
+        backend.createThread(new ThreadSpec(other, new ThreadBinding("test", "v1", "1")));
+        assertTrue(backend.jobs(other, null, null, 1).items().isEmpty());
+        code(DurableException.Code.NOT_FOUND, () -> backend.commandJob(other, steer));
+        var listed = backend.jobs(owner, TurnStatus.QUEUED, null, 1);
+        assertEquals(List.of(followup), listed.items().stream().map(JobView::child).toList());
+        assertTrue(backend.jobs(owner, TurnStatus.QUEUED, listed.cursor(), 1).items().isEmpty());
+        assertTrue(backend.jobs(owner, TurnStatus.RUNNING, null, 1).items().isEmpty());
+        code(
+                DurableException.Code.INVALID,
+                () -> backend.jobs(other, TurnStatus.QUEUED, listed.cursor(), 1));
+        var cancel = new JobCommand("stop", jobId, JobAction.CANCEL, followup.turnId(), null);
+        assertEquals(followup, backend.commandJob(owner, cancel).child());
+        assertEquals(followup, backend.commandJob(owner, cancel).child());
+        assertEquals(TurnStatus.CANCELLED, backend.job(owner, jobId).status());
+        assertEquals(TurnStatus.RUNNING, backend.job(owner, jobId, initial.turnId()).status());
+        backend.commit(
+                childLease,
+                new Commit(
+                        "child-done",
+                        backend.frame(childLease).turn().revision(),
+                        DurableJson.value(Map.of("native", "checkpoint")),
+                        List.of(),
+                        List.of(),
+                        List.of(signals.get(0).id()),
+                        List.of(),
+                        TurnStatus.SUCCEEDED,
+                        null,
+                        DurableJson.value("done"),
+                        null));
+        assertEquals(guided, backend.commandJob(owner, steer));
+        code(
+                DurableException.Code.CONFLICT,
+                () ->
+                        backend.commandJob(
+                                owner,
+                                new JobCommand(
+                                        "late",
+                                        jobId,
+                                        JobAction.STEER,
+                                        initial.turnId(),
+                                        DurableMessages.Input.text("late"))));
+        var deliveries = backend.pendingThreadResults(10);
+        assertEquals(
+                Set.of(initial.turnId(), followup.turnId()),
+                deliveries.stream().map(delivery -> delivery.turnId()).collect(Collectors.toSet()));
+        deliveries.forEach(backend::deliverThreadResult);
+        deliveries.forEach(backend::deliverThreadResult);
+        var notices =
+                backend.pendingInputs(parent.lease()).signals().stream()
+                        .filter(signal -> BackgroundCompletion.SIGNAL_KEY.equals(signal.key()))
+                        .toList();
+        assertEquals(2, notices.size());
+        assertEquals(
+                Set.of(initial, followup),
+                notices.stream()
+                        .map(
+                                signal ->
+                                        DurableJson.convert(
+                                                        signal.value(), BackgroundCompletion.class)
+                                                .child())
+                        .collect(Collectors.toSet()));
+    }
+
+    @Test
+    void interruptAdmitsOneReplacementAndSettlesTheOldApprovalFirst() {
+        var owner = new ThreadKey(key, "main");
+        var parent = admittedDelegation(owner, "interrupt");
+        var job = parent.request().executionId();
+        var thread = DelegationExecutor.childThread(parent.request());
+        var first =
+                backend.delegate(
+                                parent.request(),
+                                new DelegationTarget(
+                                        new ThreadSpec(
+                                                thread, new ThreadBinding("child", "v1", "1")),
+                                        DurableJson.value("initial"),
+                                        true))
+                        .child();
+        var lease = backend.claim(thread, "working", Duration.ofMinutes(1)).orElseThrow();
+        var approval =
+                new EventInput(
+                        "ask",
+                        "interaction.requested",
+                        DurableJson.value(
+                                Map.of(
+                                        "id",
+                                        "approve",
+                                        "requestId",
+                                        "approve",
+                                        "turnId",
+                                        first.turnId(),
+                                        "kind",
+                                        "confirmation",
+                                        "key",
+                                        "interaction:approve",
+                                        "status",
+                                        "pending")));
+        backend.commit(
+                lease,
+                new Commit(
+                        "approval",
+                        backend.frame(lease).turn().revision(),
+                        DurableJson.value("working"),
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        List.of(approval),
+                        TurnStatus.WAITING,
+                        new WaitCondition("interaction:approve", 0),
+                        null,
+                        null));
+        var interrupt =
+                new JobCommand(
+                        "replace",
+                        job,
+                        JobAction.INTERRUPT,
+                        first.turnId(),
+                        DurableMessages.Input.text("replacement"));
+        var admitted = backend.commandJob(owner, interrupt);
+        assertEquals(admitted, backend.commandJob(owner, interrupt));
+        assertEquals(TurnStatus.CANCELLING, backend.job(owner, job, first.turnId()).status());
+        assertEquals(TurnStatus.QUEUED, backend.job(owner, job).status());
+        var stopping = backend.claim(thread, "settle", Duration.ofMinutes(1)).orElseThrow();
+        assertEquals(first.turnId(), stopping.turnId());
+        backend.commit(
+                stopping,
+                commit(
+                        backend.frame(stopping),
+                        "cancelled",
+                        TurnStatus.CANCELLED,
+                        List.of(),
+                        List.of(),
+                        List.of()));
+        assertTrue(backend.interactions(thread, first.turnId()).isEmpty());
+        assertEquals(
+                admitted.child().turnId(),
+                backend.claim(thread, "replacement", Duration.ofMinutes(1)).orElseThrow().turnId());
+        assertEquals(admitted, backend.commandJob(owner, interrupt));
+    }
+
+    @Test
+    void unconsumedCompletionRetriesOneFailedWakeupAndSurvivesTheRetry() {
+        var owner = new ThreadKey(key, "main");
+        var parent = admittedDelegation(owner, "wake-retry");
+        var request = parent.request();
+        var thread = DelegationExecutor.childThread(request);
+        var child =
+                backend.delegate(
+                                request,
+                                new DelegationTarget(
+                                        new ThreadSpec(
+                                                thread, new ThreadBinding("child", "v1", "1")),
+                                        DurableJson.value("work"),
+                                        true,
+                                        true))
+                        .child();
+        backend.acceptResult(
+                owner,
+                request.executionId(),
+                new ExecutionResult(
+                        ExecutionState.SUCCEEDED, "job", DurableJson.value("accepted"), null));
+        backend.commit(
+                parent.lease(),
+                commit(
+                        backend.frame(parent.lease()),
+                        "parent-result",
+                        TurnStatus.FAILED,
+                        List.of(),
+                        List.of(),
+                        List.of()));
+        backend.cancel(thread, child.turnId(), "cancel-child");
+        backend.pendingThreadResults(10).forEach(backend::deliverThreadResult);
+        var first = backend.claim(owner, "first-reporter", Duration.ofMinutes(1)).orElseThrow();
+        var notice = backend.frame(first).signals().get(0);
+        assertEquals(BackgroundCompletion.SIGNAL_KEY, notice.key());
+        backend.commit(
+                first,
+                commit(
+                        backend.frame(first),
+                        "report-failed",
+                        TurnStatus.FAILED,
+                        List.of(),
+                        List.of(),
+                        List.of()));
+        var retry =
+                backend.claim(owner, "replacement-reporter", Duration.ofMinutes(1)).orElseThrow();
+        assertNotEquals(first.turnId(), retry.turnId());
+        assertEquals(List.of(notice), backend.frame(retry).signals());
+        backend.commit(
+                retry,
+                commit(
+                        backend.frame(retry),
+                        "retry-failed",
+                        TurnStatus.FAILED,
+                        List.of(),
+                        List.of(),
+                        List.of()));
+        assertTrue(backend.claim(owner, "no-third-reporter", Duration.ofMinutes(1)).isEmpty());
+        backend.submit(
+                owner, "next-user", DurableJson.value(DurableMessages.Input.text("continue")));
+        var next = backend.claim(owner, "user-reporter", Duration.ofMinutes(1)).orElseThrow();
+        assertEquals(List.of(notice), backend.frame(next).signals());
+    }
+
+    @Test
+    protected void detachedJobsRetainTheirReceiptAndBoundWaitsByTheOriginalDeadline() {
+        var owner = new ThreadKey(key, "main");
+        var jobs =
+                new DelegatedJobExecutor(
+                        backend,
+                        request ->
+                                new DelegationTarget(
+                                        new ThreadSpec(
+                                                DelegationExecutor.childThread(request),
+                                                new ThreadBinding("child", "v1", "1")),
+                                        DurableJson.value("child input")));
+        backend.submit(owner, "detach-job", DurableJson.value("parent input"));
+        var starting = backend.claim(owner, "first", Duration.ofSeconds(10)).orElseThrow();
+        backend.commit(
+                starting,
+                commit(
+                        backend.frame(starting),
+                        "start-intent",
+                        TurnStatus.RUNNING,
+                        List.of(
+                                new ToolCall(
+                                        "start",
+                                        "jobs",
+                                        DelegatedJobExecutor.START,
+                                        DurableJson.value(Map.of()))),
+                        List.of(),
+                        List.of()));
+        var start = backend.frame(starting).tools().get(0).request();
+        backend.beginDispatch(starting, start.executionId());
+        var receipt = jobs.startExecution(start);
+        assertEquals(ExecutionState.SUCCEEDED, receipt.state());
+        String jobId = receipt.result().required("jobId").asText();
+        var started = backend.job(owner, jobId);
+        assertEquals(TurnStatus.QUEUED, started.status());
+        var replacement =
+                new DelegatedJobExecutor(
+                        backend,
+                        request -> {
+                            throw new AssertionError("Job recovery must reuse the admitted child");
+                        });
+        assertEquals(receipt, replacement.startExecution(start));
+        backend.cancel(owner, starting.turnId(), "cancel-parent");
+        assertEquals(receipt, replacement.cancel(start, jobId));
+        backend.acceptResult(owner, start.executionId(), receipt);
+        backend.commit(
+                starting,
+                commit(
+                        backend.frame(starting),
+                        "cancelled-parent",
+                        TurnStatus.CANCELLED,
+                        List.of(),
+                        List.of(start.executionId()),
+                        List.of()));
+        assertEquals(TurnStatus.QUEUED, backend.job(owner, jobId).status());
+        code(DurableException.Code.NOT_FOUND, () -> backend.job(started.child().thread(), jobId));
+
+        backend.submit(owner, "wait-on-job", DurableJson.value("join"));
+        var waiting = backend.claim(owner, "second", Duration.ofSeconds(10)).orElseThrow();
+        backend.commit(
+                waiting,
+                commit(
+                        backend.frame(waiting),
+                        "wait-intents",
+                        TurnStatus.RUNNING,
+                        List.of(
+                                new ToolCall(
+                                        "short",
+                                        "jobs",
+                                        DelegatedJobExecutor.AWAIT,
+                                        DurableJson.value(
+                                                Map.of("jobId", jobId, "timeoutMillis", 50))),
+                                new ToolCall(
+                                        "long",
+                                        "jobs",
+                                        DelegatedJobExecutor.AWAIT,
+                                        DurableJson.value(
+                                                Map.of("jobId", jobId, "timeoutMillis", 200)))),
+                        List.of(),
+                        List.of()));
+        var waits =
+                backend.frame(waiting).tools().stream()
+                        .map(ToolExecution::request)
+                        .collect(
+                                Collectors.toMap(
+                                        request -> request.call().callId(), request -> request));
+        var shortWait = waits.get("short");
+        var longWait = waits.get("long");
+        for (var wait : waits.values()) {
+            backend.beginDispatch(waiting, wait.executionId());
+            var pending = jobs.startExecution(wait);
+            assertEquals(ExecutionState.RUNNING, pending.state());
+            backend.acceptResult(owner, wait.executionId(), pending);
+        }
+        backend.release(waiting, Duration.ZERO);
+        assertTrue(backend.claim(owner, "before-deadline", Duration.ofSeconds(10)).isEmpty());
+        clock.set(1049);
+        assertTrue(backend.claim(owner, "too-early", Duration.ofSeconds(10)).isEmpty());
+        assertEquals(ExecutionState.RUNNING, replacement.query(shortWait, jobId).state());
+        clock.set(1050);
+        waiting = backend.claim(owner, "due", Duration.ofSeconds(10)).orElseThrow();
+        var timeout = replacement.query(shortWait, jobId);
+        assertEquals(ExecutionState.FAILED, timeout.state());
+        assertEquals("Job wait timed out", timeout.error());
+        backend.acceptResult(owner, shortWait.executionId(), timeout);
+        backend.release(waiting, Duration.ZERO);
+        assertTrue(backend.claim(owner, "while-job-runs", Duration.ofSeconds(10)).isEmpty());
+        assertEquals(TurnStatus.QUEUED, backend.job(owner, jobId).status());
+        var followup =
+                backend.commandJob(
+                                owner,
+                                new JobCommand(
+                                        "new-work",
+                                        jobId,
+                                        JobAction.ENQUEUE,
+                                        null,
+                                        DurableMessages.Input.text("follow up")))
+                        .child();
+        assertEquals(followup, backend.job(owner, jobId).child());
+        clock.set(1199);
+        backend.cancel(started.child().thread(), started.child().turnId(), "cancel-child");
+        backend.pendingThreadResults(10).forEach(backend::deliverThreadResult);
+        var woken = backend.claim(owner, "child-completed", Duration.ofSeconds(10)).orElseThrow();
+        var pending = backend.frame(woken).signals();
+        assertEquals(1, pending.size());
+        assertEquals(BackgroundCompletion.SIGNAL_KEY, pending.get(0).key());
+        backend.commit(
+                woken,
+                commit(
+                        backend.frame(woken),
+                        "apply-timeout",
+                        TurnStatus.RUNNING,
+                        List.of(),
+                        List.of(shortWait.executionId()),
+                        List.of()));
+        assertEquals(pending, backend.frame(woken).signals());
+        clock.set(1300);
+        var completed = replacement.query(longWait, jobId);
+        assertEquals(ExecutionState.CANCELLED, completed.state());
+        assertEquals(
+                started.child(), DurableJson.convert(completed.result(), JobView.class).child());
+        assertEquals(TurnStatus.QUEUED, backend.job(owner, jobId).status());
+        backend.acceptResult(owner, longWait.executionId(), completed);
+        assertTrue(backend.pendingInputs(woken).signals().isEmpty());
+        assertEquals(pending, backend.frame(woken).signals());
+        backend.commit(
+                woken,
+                commit(
+                        backend.frame(woken),
+                        "apply-job-result",
+                        TurnStatus.RUNNING,
+                        List.of(),
+                        List.of(longWait.executionId()),
+                        List.of()));
+        assertTrue(backend.frame(woken).signals().isEmpty());
+        assertEquals(timeout, replacement.query(shortWait, jobId));
+        assertEquals(receipt, replacement.query(start, jobId));
+    }
+
+    @Test
+    void siblingNativeAppendDoesNotWaitForTheSessionOrParentLock() throws Exception {
+        Assumptions.assumeTrue(store.capabilities().sharedAcrossHosts());
+        var parent = new ThreadKey(key, "main");
+        var sibling = new ThreadKey(key, "sibling");
+        backend.createThread(new ThreadSpec(sibling, new ThreadBinding("test", "v1", "1")));
+        backend.submit(sibling, "sibling-input", DurableJson.value("work"));
+        var lease = backend.claim(sibling, "writer", Duration.ofMinutes(1)).orElseThrow();
+        var frame = backend.frame(lease);
+        var pool = Executors.newFixedThreadPool(2);
+        var locked = new CountDownLatch(1);
+        var unlock = new CountDownLatch(1);
+        try {
+            var lock =
+                    pool.submit(
+                            () ->
+                                    store.transaction(
+                                            key.storageKey(),
+                                            tx -> {
+                                                tx.scope(parent.storageKey());
+                                                locked.countDown();
+                                                try {
+                                                    assertTrue(unlock.await(10, TimeUnit.SECONDS));
+                                                } catch (InterruptedException interrupted) {
+                                                    Thread.currentThread().interrupt();
+                                                    throw new AssertionError(interrupted);
+                                                }
+                                                return null;
+                                            }));
+            assertTrue(locked.await(5, TimeUnit.SECONDS));
+            var append =
+                    pool.submit(
+                            () ->
+                                    backend.commit(
+                                            lease,
+                                            new Commit(
+                                                    "sibling-append",
+                                                    frame.turn().revision(),
+                                                    DurableJson.value(null),
+                                                    List.of(),
+                                                    List.of(),
+                                                    List.of(),
+                                                    List.of(),
+                                                    TurnStatus.RUNNING,
+                                                    null,
+                                                    null,
+                                                    null,
+                                                    new JournalAppend(
+                                                            0,
+                                                            List.of(
+                                                                    DurableJson.value(
+                                                                            "record"))))));
+            assertEquals("sibling-append", append.get(3, TimeUnit.SECONDS).commitId());
+            assertEquals(List.of(DurableJson.value("record")), backend.journal(lease, 0, 10));
+            unlock.countDown();
+            lock.get(5, TimeUnit.SECONDS);
+        } finally {
+            unlock.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void modelCompletionIsAtomicAndAnIdenticalReceiptIsIdempotent() {
+        var receipt = submit();
+        var call = new ModelExecutions.Key(receipt.thread(), receipt.turnId(), "model-call");
+        var ledger =
+                new TransactionalModelExecutionStore(
+                        store,
+                        new ModelOutputStore() {
+                            public JsonNode write(ModelExecutions.Result result) {
+                                return DurableJson.value(result);
+                            }
+
+                            public ModelExecutions.Result read(JsonNode locator) {
+                                return DurableJson.convert(locator, ModelExecutions.Result.class);
+                            }
+                        },
+                        Wakeups.none());
+        ledger.submit(new ModelExecutions.Request(call, "model", DurableJson.value(Map.of())));
+        var lease = ledger.claim(call, "model-worker", Duration.ofMinutes(1)).orElseThrow();
+        ledger.begin(lease);
+        assertFalse(ledger.query(call).available());
+        var result = DurableJson.value(Map.of("content", "complete"));
+        var outcome = new ModelExecutions.Outcome(ModelExecutions.Status.SUCCEEDED, null, false);
+        ledger.complete(lease, outcome, result);
+        ledger.complete(lease, outcome, result);
+        var view = ledger.query(call);
+        assertEquals(outcome, view.outcome());
+        assertEquals(result, view.response());
+        code(
+                DurableException.Code.FENCED,
+                () ->
+                        ledger.complete(
+                                lease, outcome, DurableJson.value(Map.of("content", "changed"))));
+    }
+
+    @Test
+    void childResultRecoversAfterTheParentCommitsBeforeTheSourceAcknowledges() {
+        var parent = new ThreadKey(key, "main");
+        var admitted = admittedDelegation(parent, "parent");
+        var request = admitted.request();
+        var executor = new DelegationExecutor(backend, "child", "v1", "1");
+        var start = executor.startExecution(request);
+        var child = DelegationExecutor.childThread(request);
+        var childLease = backend.claim(child, "child", Duration.ofMinutes(1)).orElseThrow();
+        backend.commit(
+                childLease,
+                new Commit(
+                        "done",
+                        backend.frame(childLease).turn().revision(),
+                        DurableJson.value(null),
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        TurnStatus.SUCCEEDED,
+                        null,
+                        DurableJson.value("result"),
+                        null));
+
+        var result = backend.pendingThreadResults(10).get(0);
+        assertEquals(ExecutionState.RUNNING, executor.query(request, start.handle()).state());
+        var faulty =
+                faultingScope(child.storageKey(), new AtomicBoolean(true), new AtomicBoolean());
+        code(DurableException.Code.UNAVAILABLE, () -> faulty.deliverThreadResult(result));
+        assertEquals(List.of(result), backend.pendingThreadResults(10));
+        assertEquals("result", executor.query(request, start.handle()).result().asText());
+        var before = backend.snapshot(parent).cursor();
+
+        backend.deliverThreadResult(result);
+        backend.deliverThreadResult(result);
+        assertTrue(backend.pendingThreadResults(10).isEmpty());
+        assertEquals(before, backend.snapshot(parent).cursor());
+        assertEquals(
+                1,
+                backend.events(parent, null, 100).events().stream()
+                        .filter(event -> event.type().equals("tool.result.accepted"))
+                        .count());
+
+        clock.addAndGet(Duration.ofMinutes(2).toMillis());
+        var replacement = backend.claim(parent, "replacement", Duration.ofMinutes(1)).orElseThrow();
+        assertEquals(admitted.lease().turnId(), replacement.turnId());
+        assertEquals(
+                "result", backend.frame(replacement).tools().get(0).result().result().asText());
+        code(DurableException.Code.FENCED, () -> backend.frame(admitted.lease()));
     }
 
     @Test
@@ -2295,9 +3403,11 @@ public abstract class SessionBackendContract {
         code(
                 DurableException.Code.CONFLICT,
                 () -> executor.cancel(first.request(), secondChild.handle()));
+        executor.cancel(first.request(), firstChild.handle());
+        backend.pendingThreadResults(10).forEach(backend::deliverThreadResult);
         assertEquals(
                 ExecutionState.CANCELLED,
-                executor.cancel(first.request(), firstChild.handle()).state());
+                executor.query(first.request(), firstChild.handle()).state());
         assertEquals(TurnStatus.QUEUED, backend.turn(child.key(), unrelated.turnId()).status());
         assertEquals(TurnStatus.QUEUED, backend.turn(child.key(), secondChild.handle()).status());
         backend.control(
@@ -2329,6 +3439,7 @@ public abstract class SessionBackendContract {
                         null,
                         DurableJson.value(42),
                         null));
+        backend.pendingThreadResults(10).forEach(backend::deliverThreadResult);
         var replacement =
                 new DelegationExecutor(
                         backend,
@@ -2518,6 +3629,53 @@ public abstract class SessionBackendContract {
         assertEquals(
                 TurnStatus.SUCCEEDED,
                 backend.turn(new ThreadKey(key, "main"), turn.turnId()).status());
+    }
+
+    @Test
+    protected void cancellationAndCompletionPreserveTheOutcomeOfTheWinningDecision() {
+        var thread = new ThreadKey(key, "main");
+        var first = submit();
+        var owner = claim();
+        backend.cancel(thread, first.turnId(), "cancel-first");
+        var late =
+                commit(
+                        backend.frame(owner),
+                        "late-completion",
+                        TurnStatus.SUCCEEDED,
+                        List.of(),
+                        List.of(),
+                        List.of());
+        var receipt = backend.commit(owner, late);
+        assertEquals(receipt, backend.commit(owner, late));
+        var cancelled = backend.turn(thread, first.turnId());
+        assertEquals(TurnStatus.CANCELLED, cancelled.status());
+        assertTrue(cancelled.output().isNull());
+        assertEquals(
+                List.of("turn.cancelled"),
+                backend.events(key, null, 100).events().stream()
+                        .filter(event -> first.turnId().equals(event.turnId()))
+                        .map(PublicEvent::type)
+                        .filter(
+                                type ->
+                                        type.equals("turn.cancelled")
+                                                || type.equals("turn.succeeded"))
+                        .toList());
+
+        var second = backend.submit(thread, "second", DurableJson.value("next"));
+        var next = claim();
+        backend.commit(
+                next,
+                commit(
+                        backend.frame(next),
+                        "first-completion",
+                        TurnStatus.SUCCEEDED,
+                        List.of(),
+                        List.of(),
+                        List.of()));
+        backend.cancel(thread, second.turnId(), "late-cancel");
+        var completed = backend.turn(thread, second.turnId());
+        assertEquals(TurnStatus.SUCCEEDED, completed.status());
+        assertEquals("done", completed.output().asText());
     }
 
     @Test
@@ -2837,11 +3995,24 @@ public abstract class SessionBackendContract {
                                 SessionBackend.class.getClassLoader(),
                                 new Class<?>[] {SessionBackend.class},
                                 (proxy, method, args) -> {
-                                    if (method.getName().equals("renew")
+                                    if (method.getName().equals("renewControl")
                                             && renewing.getCount() > 0) {
                                         renewing.countDown();
-                                        // Fail this renewal only after tick() has returned.
+                                        // Fail this renewal only after process() has returned.
                                         returned.await(5, TimeUnit.SECONDS);
+                                        throw new IllegalStateException("Renewal failed");
+                                    }
+                                    if (method.getName().equals("pendingThreadResults")
+                                            && renewing.getCount() == 0
+                                            && returned.getCount() > 0) {
+                                        returned.countDown();
+                                        // The invocation stays registered until tick() returns;
+                                        // give the late failure time to interrupt this thread.
+                                        try {
+                                            Thread.sleep(300);
+                                        } catch (InterruptedException interrupted) {
+                                            Thread.currentThread().interrupt();
+                                        }
                                     }
                                     try {
                                         return method.invoke(backend, args);
@@ -2888,10 +4059,11 @@ public abstract class SessionBackendContract {
                         .onError((k, e) -> {})
                         .build()) {
             runtime.tick(thread);
-            returned.countDown();
         }
-        // close() joins the heartbeat timer, so a late interrupt would already have landed.
-        assertFalse(Thread.interrupted());
+        // close() joins the heartbeat scheduler, so a late interrupt would already have landed.
+        assertFalse(
+                Thread.interrupted(),
+                "A late heartbeat failure interrupted the caller after the invocation returned");
         assertEquals(TurnStatus.SUCCEEDED, backend.turn(thread, turn.turnId()).status());
     }
 
@@ -3231,6 +4403,84 @@ public abstract class SessionBackendContract {
     }
 
     @Test
+    protected void nativeToolReconciliationIsHostOnlyAndRejectionIsFenced() {
+        var thread = new ThreadKey(key, "main");
+        var turn = submit();
+        var waitingKey = WaitCondition.NATIVE_TOOL_RECONCILIATION;
+        var proof = new Signal("proof", waitingKey, DurableJson.value("verified"));
+        code(DurableException.Code.CONFLICT, () -> backend.signal(thread, turn.turnId(), proof));
+        var initial = claim();
+        var frame = backend.frame(initial);
+        backend.commit(
+                initial,
+                new Commit(
+                        "await-proof",
+                        frame.turn().revision(),
+                        frame.checkpoint(),
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        TurnStatus.WAITING,
+                        new WaitCondition(waitingKey, 0),
+                        null,
+                        null));
+        code(
+                DurableException.Code.INVALID,
+                () ->
+                        backend.control(
+                                thread,
+                                new ControlCommand(
+                                        turn.turnId(),
+                                        "user-proof",
+                                        ControlKind.SIGNAL,
+                                        waitingKey,
+                                        proof.value(),
+                                        0)));
+        backend.signal(thread, turn.turnId(), proof);
+        backend.signal(thread, turn.turnId(), proof);
+        code(
+                DurableException.Code.CONFLICT,
+                () ->
+                        backend.signal(
+                                thread,
+                                turn.turnId(),
+                                new Signal("other-proof", waitingKey, proof.value())));
+        code(
+                DurableException.Code.INVALID,
+                () ->
+                        backend.control(
+                                thread,
+                                new ControlCommand(
+                                        turn.turnId(),
+                                        "user-withdraw",
+                                        ControlKind.WITHDRAW,
+                                        proof.id(),
+                                        null,
+                                        0)));
+        code(
+                DurableException.Code.INVALID,
+                () ->
+                        backend.withdraw(
+                                thread, turn.turnId(), proof.id(), "withdraw-without-lease"));
+        var holder = claim();
+        clock.addAndGet(1_001);
+        var replacement = backend.claim(thread, "replacement", Duration.ofSeconds(1)).orElseThrow();
+        code(
+                DurableException.Code.FENCED,
+                () -> backend.rejectNativeToolReconciliation(holder, proof.id()));
+        assertEquals(List.of(proof), backend.frame(replacement).signals());
+        backend.rejectNativeToolReconciliation(replacement, proof.id());
+        backend.rejectNativeToolReconciliation(replacement, proof.id());
+        assertTrue(backend.frame(replacement).signals().isEmpty());
+        assertEquals(
+                1,
+                backend.events(key, null, 100).events().stream()
+                        .filter(event -> event.type().equals("signal.withdrawn"))
+                        .count());
+    }
+
+    @Test
     protected void signalsSurviveEarlyDeliveryAndRejectChangedDuplicate() {
         TurnReceipt r = submit();
         Signal early = new Signal("signal", "approval", DurableJson.value(true));
@@ -3280,7 +4530,7 @@ public abstract class SessionBackendContract {
                         List.of(
                                 new EventInput(
                                         "e1",
-                                        "message.delta",
+                                        "message.completed",
                                         DurableJson.value(
                                                 Map.of(
                                                         "messageId",
@@ -3293,7 +4543,7 @@ public abstract class SessionBackendContract {
                                                         "old"))),
                                 new EventInput(
                                         "e2",
-                                        "message.delta",
+                                        "message.completed",
                                         DurableJson.value(
                                                 Map.of(
                                                         "messageId",

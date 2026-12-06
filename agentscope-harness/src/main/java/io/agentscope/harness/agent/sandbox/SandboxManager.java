@@ -27,9 +27,9 @@ import org.slf4j.LoggerFactory;
  *
  * <p>Acquire priority: {@link SandboxContext#getExternalSandbox()} &gt; {@link
  * SandboxContext#getExternalSandboxState()} &gt; persisted {@link SandboxState} &gt; {@link
- * SandboxClient#create}. When a persisted state exists but the resume fails, the fresh-create
- * fallback keeps the persisted snapshot id so the workspace restores from the previous archive
- * instead of silently resetting.
+ * SandboxClient#create}. Under DELETE, a failed resume falls back to fresh creation while keeping
+ * the persisted snapshot id so the workspace restores from the previous archive. RETAIN propagates
+ * state-load and resume failures rather than replacing a potentially live instance.
  *
  * <p>When a {@link SandboxExecutionGuard} is configured, the manager acquires an execution
  * {@link SandboxLease} before sandbox resume/create for isolation keys that are present. The
@@ -61,9 +61,50 @@ public class SandboxManager {
             SandboxExecutionGuard executionGuard) {
         this.client = Objects.requireNonNull(client, "client must not be null");
         this.stateStore = Objects.requireNonNull(stateStore, "stateStore must not be null");
-        this.agentId = Objects.requireNonNull(agentId, "agentId must not be null");
+        this.agentId = requireConsistentAgentId(stateStore, agentId);
         this.executionGuard =
                 executionGuard != null ? executionGuard : SandboxExecutionGuard.noop();
+    }
+
+    /**
+     * The execution guard and the persisted slot must be scoped by the <b>same</b> agent id:
+     * {@link SandboxManager} uses it for the guard key (see
+     * {@link SandboxIsolationKey#forExecutionGuard}), while {@link SessionSandboxStateStore}
+     * uses it to compose the slot ({@code sandbox/user/{agentId}/{userId}},
+     * {@code sandbox/agent/{agentId}}). If the two ever diverge, equal slots no longer imply
+     * equal locks and the guard silently stops serialising the right executions — so fail at
+     * build time rather than at first acquire.
+     *
+     * <p>Also rejects a null/blank agentId here: a blank id would make the guard-key derivation
+     * throw on the first call — including on the default {@code noop()} guard path, where a
+     * configuration that previously worked would suddenly fail. Failing in the constructor
+     * instead moves that to build time.
+     *
+     * @param stateStore the store whose agent id must match
+     * @param agentId the agent id supplied for guard-key derivation
+     * @return the validated agent id
+     */
+    private static String requireConsistentAgentId(
+            SessionSandboxStateStore stateStore, String agentId) {
+        if (agentId == null || agentId.isBlank()) {
+            throw new IllegalArgumentException(
+                    "agentId must not be null or blank: guard-key derivation for the USER scope"
+                            + " requires it, and failing at first acquire is harder to diagnose"
+                            + " than failing here");
+        }
+        String storeAgentId = stateStore.getAgentId();
+        // getAgentId() returns a final field the store's constructor requires to be non-null,
+        // so the equality check below holds unconditionally.
+        if (!agentId.equals(storeAgentId)) {
+            throw new IllegalArgumentException(
+                    "agentId '"
+                            + agentId
+                            + "' does not match the state store's agent id '"
+                            + storeAgentId
+                            + "' — guard keys and persisted slots would be scoped by different"
+                            + " agents, and equal slots would no longer imply equal locks");
+        }
+        return agentId;
     }
 
     public SandboxAcquireResult acquire(
@@ -77,13 +118,19 @@ public class SandboxManager {
             return SandboxAcquireResult.userManaged(external);
         }
 
+        SandboxReleasePolicy releasePolicy = sandboxContext.getReleasePolicy();
+        if (releasePolicy == SandboxReleasePolicy.RETAIN && !client.supportsRetention()) {
+            throw new SandboxException.SandboxConfigurationException(
+                    "RETAIN is not supported by this sandbox client");
+        }
+
         // Priority 2: user-supplied state — guard does not apply
         if (sandboxContext.getExternalSandboxState() != null) {
             Sandbox sandbox = client.resume(sandboxContext.getExternalSandboxState());
             log.debug(
                     "[sandbox] Priority 2: resuming from explicit state: {}",
                     sandboxContext.getExternalSandboxState().getSessionId());
-            return SandboxAcquireResult.selfManaged(sandbox);
+            return SandboxAcquireResult.selfManaged(sandbox, SandboxLease.noop(), releasePolicy);
         }
 
         // Priority 3 / 4: harness-managed — apply guard when a scope key is present
@@ -91,10 +138,24 @@ public class SandboxManager {
                 SandboxIsolationKey.resolve(
                         sandboxContext.getIsolationScope(), runtimeContext, agentId);
 
+        if (releasePolicy == SandboxReleasePolicy.RETAIN && scopeKey.isEmpty()) {
+            throw new SandboxException.SandboxConfigurationException(
+                    "RETAIN requires a stable sandbox isolation key (userId/sessionId or"
+                            + " AGENT/GLOBAL scope)");
+        }
+
         SandboxLease lease = SandboxLease.noop();
         if (scopeKey.isPresent()) {
-            log.debug("[sandbox] Acquiring execution guard for scope {}", scopeKey.get());
-            lease = executionGuard.tryEnter(scopeKey.get());
+            // The persisted slot key and the guard key differ for USER scope: the slot is
+            // sandbox/user/{agentId}/{userId}, so the guard must discriminate by agent too.
+            // Otherwise a subagent spawned inside its parent's call window would request the
+            // key its parent holds for the whole call and deadlock.
+            SandboxIsolationKey guardKey = scopeKey.get().forExecutionGuard(agentId);
+            log.debug(
+                    "[sandbox] Acquiring execution guard for scope {} (guard key {})",
+                    scopeKey.get(),
+                    guardKey);
+            lease = executionGuard.tryEnter(guardKey);
         }
 
         try {
@@ -117,9 +178,14 @@ public class SandboxManager {
                             persistedSnapshotId = state.getSnapshot().getId();
                         }
                         Sandbox sandbox = client.resume(state);
-                        return SandboxAcquireResult.selfManaged(sandbox, lease);
+                        return SandboxAcquireResult.selfManaged(sandbox, lease, releasePolicy);
                     }
                 } catch (Exception e) {
+                    if (releasePolicy == SandboxReleasePolicy.RETAIN) {
+                        // The stored id may still name a live sandbox. Do not overwrite it with
+                        // a fresh instance when the state store or deserializer is unavailable.
+                        throw e;
+                    }
                     log.warn(
                             "[sandbox] Failed to load persisted state for scope {}, falling through"
                                     + " to fresh create: {}",
@@ -145,7 +211,7 @@ public class SandboxManager {
                             sandboxContext.getClientOptions());
             carryOverPersistedSnapshotId(
                     sandbox, persistedSnapshotId, sandboxContext.getSnapshotSpec());
-            return SandboxAcquireResult.selfManaged(sandbox, lease);
+            return SandboxAcquireResult.selfManaged(sandbox, lease, releasePolicy);
 
         } catch (Exception e) {
             // Guard must be released if acquire fails — the caller won't see the result
@@ -198,10 +264,25 @@ public class SandboxManager {
             return;
         }
 
+        boolean stopped = false;
         try {
             sandbox.stop();
+            stopped = true;
         } catch (Exception e) {
             log.warn("[sandbox] Sandbox stop failed: {}", e.getMessage(), e);
+        }
+
+        if (result.getReleasePolicy() == SandboxReleasePolicy.RETAIN) {
+            // A failed persist must not prune snapshots still referenced by the last archive.
+            if (stopped) {
+                try {
+                    sandbox.onRetained();
+                } catch (Exception e) {
+                    log.warn(
+                            "[sandbox] Retained sandbox maintenance failed: {}", e.getMessage(), e);
+                }
+            }
+            return;
         }
 
         try {
@@ -209,6 +290,21 @@ public class SandboxManager {
         } catch (Exception e) {
             log.warn("[sandbox] Sandbox shutdown failed: {}", e.getMessage(), e);
         }
+    }
+
+    /**
+     * Cleans up the allocations a failed start made, without overwriting the previous snapshot.
+     * Called for every {@link SandboxReleasePolicy} before the policy is applied: the backend
+     * distinguishes new allocations from pre-existing retained resources, so an instance that
+     * existed before the failed start is never destroyed.
+     *
+     * @throws Exception propagated from {@link Sandbox#cleanupAfterStartFailure()}
+     */
+    public void discard(SandboxAcquireResult result) throws Exception {
+        if (result == null || !result.isSelfManaged() || result.getSandbox() == null) {
+            return;
+        }
+        result.getSandbox().cleanupAfterStartFailure();
     }
 
     public void persistState(

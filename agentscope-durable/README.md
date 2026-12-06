@@ -166,9 +166,10 @@ var current = turn.status();
 var history = session.history(null, 100);
 ```
 
-For continuous observation, `session.observe(onSnapshot, onEvent)` delivers a
-consistent snapshot followed by events. The overload taking a saved cursor resumes
-replay, and expired cursors trigger snapshot resynchronization. HTTP hosts expose
+For continuous observation, use `subscribeEvents` with
+`EventStreamOptions.builder().fromSnapshot().build()` to receive a consistent snapshot
+and then follow its cursor. Use `after(savedCursor)` to resume replay. Expired cursors
+trigger snapshot resynchronization. HTTP hosts expose
 the same model through SSE and `Last-Event-ID`. Message IDs and attempt/revision
 rules let clients replace partial output rather than append replayed text twice.
 Closing the stream stops observation; it does not cancel the task.
@@ -272,9 +273,9 @@ checks that its controlled file effect happens once:
 bash agentscope-examples/durable/integrated/tool-in-sandbox/run.sh
 ```
 
-For separate Brain and Hands processes, start with the
+For separate Brain and Hands processes, try the [SSE/HTTP echo example](../agentscope-examples/durable/brain-hands/sse-echo-tool/README.en.md) or the
 [RocketMQ echo example](../agentscope-examples/durable/brain-hands/echo-tool/README.en.md), then
-the [queued Sandbox example](../agentscope-examples/durable/brain-hands/tool-in-sandbox/README.en.md).
+the [RocketMQ or SSE Sandbox example](../agentscope-examples/durable/brain-hands/tool-in-sandbox/README.en.md).
 Brain–Hands separation is optional; it does not require every tool to become a
 remote service.
 
@@ -411,11 +412,11 @@ bash agentscope-examples/durable/brain-hands/tool-in-sandbox/run.sh --compile-on
 
 `integrated` includes quickstart, API-only http-server and colocated tool-in-sandbox.
 The tool-in-sandbox launcher runs sequential `start` and `resume` JVMs, each colocating
-Brain and Hands. `brain-hands` includes echo-tool and tool-in-sandbox, with independent
-Brain/Hands processes communicating through MQ. Each module packages `${artifact}-brain.jar`
+Brain and Hands. `brain-hands` includes sse-echo-tool, echo-tool and tool-in-sandbox, with independent
+Brain/Hands processes communicating over SSE/HTTP or RocketMQ. Each module packages `${artifact}-brain.jar`
 and `${artifact}-hands.jar` with separate Java main classes and runners, without a Java role
 argument or enum. Use `run.sh <brain|hands> <endpoint> [data-directory]` to select the JAR;
-there is no `worker` alias. Start Hands first, then Brain in another terminal.
+there is no `worker` alias. For RocketMQ, start Hands first, then Brain in another terminal.
 Offline fixtures need no model credentials. Local Sandbox requires POSIX shell and Python 3
 and runs with host permissions, not production isolation. Real queued runs also require
 RocketMQ 5, topics/groups and authorization. `--compile-only` checks packaging, not broker
