@@ -3,8 +3,8 @@
 [中文](README.md) | [Examples](../../README.en.md)
 
 One Maven module packages **two independent Spring Boot applications and runners**, rather than a
-role-switching application. The offline model needs no API key. The example supports loopback SSE
-and RocketMQ. The script provisions neither infrastructure nor topics.
+role-switching application. The offline model needs no API key. By default, Brain and Hands exchange commands and results through RocketMQ message queues.
+Select the SSE transport to run both processes over loopback HTTP. The script provisions neither infrastructure nor topics.
 
 ## Process boundary
 
@@ -26,7 +26,7 @@ is `sandbox-<turnId>`, stable across recovery of the same Turn and independent b
 masquerade as success. Brain verifies the terminal status and final answer;
 success/failure/cancellation observations all wake its waiter.
 
-## Run both processes without a broker
+## Run both processes over SSE and HTTP
 
 Set `DURABLE_TOOL_IN_SANDBOX_TRANSPORT=sse` on both sides and use the same loopback HTTP URL.
 Hands opens an outbound command stream. Brain uses SQLite to discover Turns and pending

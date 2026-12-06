@@ -124,6 +124,7 @@ import io.agentscope.harness.agent.skill.curator.SkillPromotionGate;
 import io.agentscope.harness.agent.skill.curator.SkillUsageStore;
 import io.agentscope.harness.agent.skill.curator.SkillVisibilityFilter;
 import io.agentscope.harness.agent.skill.runtime.ShellPathPolicy;
+import io.agentscope.harness.agent.subagent.AsyncSubagent;
 import io.agentscope.harness.agent.subagent.DefaultAgentManager;
 import io.agentscope.harness.agent.subagent.SubagentDeclaration;
 import io.agentscope.harness.agent.subagent.SubagentExecution;
@@ -165,6 +166,7 @@ import java.util.Set;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
@@ -1354,6 +1356,28 @@ public class HarnessAgent implements Agent, AutoCloseable {
             b.put(WorkspacePathNormalizer.class, pathNormalizer);
         }
         return b.build();
+    }
+
+    /** Describes a versioned Harness without constructing an Agent or opening a workspace. */
+    public static Definition definition(String name, String version, Supplier<Builder> factory) {
+        return new Definition(name, version, factory, List.of());
+    }
+
+    /** Immutable deployment definition. Each invocation receives a fresh builder from the factory. */
+    public record Definition(
+            String name, String version, Supplier<Builder> factory, List<AsyncSubagent> subagents) {
+        public Definition {
+            if (name == null || name.isBlank() || version == null || version.isBlank())
+                throw new IllegalArgumentException("A Harness definition needs a name and version");
+            Objects.requireNonNull(factory, "factory");
+            subagents = List.copyOf(subagents);
+            if (subagents.stream().map(AsyncSubagent::name).distinct().count() != subagents.size())
+                throw new IllegalArgumentException("Duplicate async subagent name in " + name);
+        }
+
+        public Definition subagents(List<AsyncSubagent> children) {
+            return new Definition(name, version, factory, children);
+        }
     }
 
     public static Builder builder() {

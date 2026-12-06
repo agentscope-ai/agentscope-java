@@ -14,7 +14,7 @@
     </marker>
   </defs>
   <rect x="0" y="0" width="1440" height="645" rx="0" fill="#ffffff" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
-  <text x="50" y="50" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="33" font-weight="600" fill="#1d3043">生产部署 · 无 RocketMQ</text>
+  <text x="50" y="50" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="33" font-weight="600" fill="#1d3043">生产部署 · SSE/HTTP</text>
   <text x="50" y="80" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="18" font-weight="400" fill="#465b6b">独立 API、Brain 和共享 Hands Worker 池</text>
   <rect x="35" y="255" width="1370" height="126" rx="16" fill="#f5f8fa" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
   <path d="M88 180 V267" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#526c80" stroke-width="2" stroke-dasharray="none" marker-end="url(#gray)" />

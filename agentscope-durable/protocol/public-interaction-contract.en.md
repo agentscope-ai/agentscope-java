@@ -71,7 +71,6 @@ entries can appear on subsequent pages.
 | snapshot | session, optional filter | Scoped Snapshot consistent with sequence/cursor |
 | events | session, cursor, limit, optional filter | EventPage with events, cursor, highWatermark, scannedSequence, and highWatermarkSequence |
 | eventsBefore | session, cursor, limit | EventPage newest first, strictly before the cursor. A null cursor starts at the latest retained event |
-| toolOutput | session, threadId, turnId, executionId, offset | Accepted output page at a byte boundary |
 | getToolExecution | session, threadId, turnId, and exactly one of callId or executionId | Committed tool execution view |
 | checkpoints | session, threadId, after, limit | CheckpointMetadata list; after is a Thread checkpoint position, not event cursor |
 | restore | session, threadId, position, expectedPosition, requestId | CommitReceipt |
@@ -197,7 +196,7 @@ Tool-call views share snapshot.projection.tools, keyed by `tool:` + hash([thread
 using the same DurableJson canonical digest. Local and Hands tools use the same call view; only real
 external executions carry executionId. Views retain threadId, turnId, available Run/Step links, first
 sequence and merged data. In data, name/arguments describe the public request, content contains the
-result, and progress contains committed progress content. Native execution parameters must not expose
+result. Native execution parameters must not expose
 host-injected credentials or configuration. Received results remain distinct from applied results.
 
 Hands `ExecutionRequest.call.origin` identifies the original tool intent with `{runId, stepId}`.
@@ -205,7 +204,7 @@ Custom execution outside an invocation may explicitly use null; auxiliary operat
 The AgentScope adapter takes provenance from each native interaction, so a batch covering multiple Steps
 never attributes every call to its last Step. Origin participates in the full request digest and survives
 redelivery, takeover, batch expansion and Sandbox routing. Changing it under the same executionId is rejected.
-`tool.requested/dispatching/progress/result.accepted/output` correlate with that original position.
+`tool.requested/dispatching/result.accepted` correlate with that original position.
 
 Result application commits use `appliedResults: [{executionId, appliedAt: {runId, stepId}}]`, stored atomically
 with the checkpoint. An active invocation requires an application position; host settlement after an invocation
@@ -218,21 +217,21 @@ replaces string appliedResults directly, without old-format readers or writers.
 | Call event | Payload and behavior |
 | --- | --- |
 | tool.call.updated | callId, status; optional name, arguments, messageId, content, reason. Status is REQUESTED/RUNNING/WAITING/SUCCEEDED/FAILED/CANCELLED/DENIED/UNKNOWN |
-| tool.call.progress | callId, content; append public progress without treating it as a model tool result; late progress does not reopen a terminal call |
 
-The tool.requested/dispatching/progress/result.accepted/result.applied/output facts describe external
+The tool.requested/dispatching/result.accepted/result.applied facts describe external
 execution and merge by callId into the same view. UNKNOWN means the execution outcome is
 unconfirmed, never that retrying is safe or cancellation is complete.
 
 Core event families: session.created/closed; thread.created/closed; turn.*; run.prepared/started/ended/lost; step.started/phase_changed/ended;
 signal.accepted/applied/withdrawn; interaction.requested/resolved;
-message.completed; tool.call.updated/progress; tool.requested/dispatching/progress/result.accepted/result.applied;
-tool.output/output.gap; artifact.published; checkpoint.restored; turn.recovery.
+message.completed; tool.call.updated; tool.requested/dispatching/progress/result.accepted/result.applied;
+artifact.published; checkpoint.restored; turn.recovery.
 
-Committed output events report sealed byte ranges or gaps. Clients can read accepted
-pages by calling `toolOutput` with the scoped execution ID, starting at zero and
-following `nextOffset`. Opted-in live `tool.output.delta` preview frames carry Base64
-bytes, call identity, attempt, revision, and offsets. Live frames have no event cursor.
+Hands sends display-only stdout and progress directly to opted-in subscribers using
+`tool.output.delta` and `tool.progress.delta`. Output carries Base64 bytes and offsets.
+The execution ID, worker generation and preview sequence identify the live stream.
+Reconnecting clients resume committed decisions by cursor. Display frames have no
+resume cursor. Tools that require retained output can return an artifact reference.
 Application extensions use `x.<namespace>.<name>` and cannot replace core lifecycle facts.
 
 Session/Thread creation and closure emit events within the resource transaction. Creating a Session

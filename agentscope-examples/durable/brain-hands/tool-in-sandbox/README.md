@@ -3,7 +3,7 @@
 [English](README.en.md) | [示例总览](../../README.md)
 
 一个 Maven 模块打包**两个完全独立的 Spring Boot 应用与 runner**，不通过角色参数切换应用。
-离线模型无需 API Key。示例支持本机 SSE 及 RocketMQ 两种传输。脚本不创建基础设施或 Topic。
+离线模型无需 API Key。Brain 与 Hands 默认通过 RocketMQ 消息队列交换工具命令和结果，也可选择本机 SSE/HTTP 传输。脚本不创建基础设施或 Topic。
 
 ## 进程边界
 
@@ -23,7 +23,7 @@
 失败、取消、未完成或无效结果不能伪装成功。Brain 再校验终态与最终答案，成功、失败、取消
 的终态观察均会唤醒等待。
 
-## 不使用 Broker 的双进程示例
+## 通过 SSE 和 HTTP 运行双进程示例
 
 两侧都设置 `DURABLE_TOOL_IN_SANDBOX_TRANSPORT=sse`，并使用同一回环 HTTP 地址。Hands 只建立出站连接，
 Brain 使用 SQLite 发现 Turn 和待交付命令。Brain 将用两个 Session 验证结果，

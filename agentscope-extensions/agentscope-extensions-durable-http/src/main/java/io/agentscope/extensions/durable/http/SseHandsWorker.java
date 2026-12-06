@@ -23,6 +23,7 @@ import io.agentscope.durable.ExecutionMessages;
 import io.agentscope.durable.ExecutionMessages.Command;
 import io.agentscope.durable.ExecutionMessages.Kind;
 import io.agentscope.durable.Executor;
+import io.agentscope.durable.LiveEvents;
 import io.agentscope.durable.store.RecordStore;
 import io.agentscope.durable.worker.ExecutionStore;
 import io.agentscope.durable.worker.TransactionalExecutionStore;
@@ -84,7 +85,7 @@ public final class SseHandsWorker implements AutoCloseable {
         pollInterval = builder.pollInterval;
         store = new TransactionalExecutionStore(builder.records, route, key -> {});
         worker =
-                WorkerRuntime.builder()
+                workerBuilder(builder)
                         .executionStore(store)
                         .resolver(builder.resolver)
                         .authorizeStart(builder.authorizeStart)
@@ -93,6 +94,11 @@ public final class SseHandsWorker implements AutoCloseable {
                         .discoveryInterval(pollInterval)
                         .onError(errors)
                         .build();
+    }
+
+    private static WorkerRuntime.Builder workerBuilder(Builder builder) {
+        var worker = WorkerRuntime.builder();
+        return builder.liveEvents == null ? worker : worker.liveEvents(builder.liveEvents);
     }
 
     public static Builder builder(
@@ -303,6 +309,13 @@ public final class SseHandsWorker implements AutoCloseable {
     }
 
     public static final class Builder {
+        private LiveEvents liveEvents;
+
+        public Builder liveEvents(LiveEvents value) {
+            liveEvents = Objects.requireNonNull(value);
+            return this;
+        }
+
         private final URI endpoint;
         private final String route;
         private final RecordStore records;
