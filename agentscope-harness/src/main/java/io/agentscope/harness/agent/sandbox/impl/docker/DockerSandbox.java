@@ -61,7 +61,8 @@ import org.slf4j.LoggerFactory;
  *
  * <h2>Workspace Operations</h2>
  * <ul>
- *   <li>Exec: {@code docker exec -w <root> <containerId> sh -c <command>}</li>
+ *   <li>Exec: {@code docker exec -i -w <root> <containerId> sh -c <fixed wrapper>}, with the
+ *       command streamed via stdin and verified by byte count</li>
  *   <li>PersistWorkspace: {@code docker exec <containerId> tar -cf - -C <root> .}</li>
  *   <li>HydrateWorkspace: {@code docker exec -i <containerId> tar -xpf - -C <root>}</li>
  *   <li>UploadFile / DownloadFile ({@link SandboxFileTransfer}): a host temp file round-tripped
@@ -79,6 +80,10 @@ public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTra
     private static final int CONTAINER_START_TIMEOUT_SECONDS = 60;
     private static final int CONTAINER_STOP_TIMEOUT_SECONDS = 30;
     private static final int TAR_TIMEOUT_SECONDS = 120;
+    private static final String EXEC_WRAPPER =
+            "tmp=/tmp/agentscope-exec.$$; trap 'rm -f $tmp' EXIT; cat > $tmp; "
+                    + "bytes=$(wc -c < $tmp); if [ \"$bytes\" -ne \"$1\" ]; then exit 125; fi; "
+                    + "sh $tmp";
 
     private final DockerSandboxState dockerState;
 
@@ -146,22 +151,14 @@ public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTra
         String containerId = dockerState.getContainerId();
         String workspaceRoot = dockerState.getWorkspaceRoot();
 
-        List<String> cmd = new ArrayList<>();
-        cmd.add("docker");
-        cmd.add("exec");
-        cmd.add("-w");
-        cmd.add(workspaceRoot);
-        cmd.add(containerId);
-        cmd.add("sh");
-        cmd.add("-c");
-        cmd.add(command);
-
-        ProcessBuilder pb = new ProcessBuilder(cmd);
+        byte[] script = command.getBytes(StandardCharsets.UTF_8);
+        ProcessBuilder pb =
+                new ProcessBuilder(buildExecCommand(containerId, workspaceRoot, script.length));
         Process process = pb.start();
 
         ExecutorService drainer =
                 Executors.newFixedThreadPool(
-                        2,
+                        3,
                         r -> {
                             Thread t =
                                     new Thread(
@@ -175,6 +172,18 @@ public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTra
                 drainer.submit(() -> readStream(process.getInputStream(), OUTPUT_TRUNCATE_BYTES));
         Future<String> stderrFuture =
                 drainer.submit(() -> readStream(process.getErrorStream(), OUTPUT_TRUNCATE_BYTES));
+        drainer.submit(
+                () -> {
+                    try (OutputStream stdin = process.getOutputStream()) {
+                        writeShellProgram(stdin, script);
+                    } catch (IOException e) {
+                        log.warn(
+                                "[sandbox-docker] Error writing command to container stdin: {}",
+                                e.getMessage(),
+                                e);
+                    }
+                    return null;
+                });
         drainer.shutdown();
 
         boolean exited = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
@@ -196,6 +205,26 @@ public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTra
             throw new SandboxException.ExecException(exitCode, stdout, stderr);
         }
         return result;
+    }
+
+    static List<String> buildExecCommand(
+            String containerId, String workspaceRoot, int scriptBytes) {
+        return List.of(
+                "docker",
+                "exec",
+                "-i",
+                "-w",
+                workspaceRoot,
+                containerId,
+                "sh",
+                "-c",
+                EXEC_WRAPPER,
+                "sh",
+                Integer.toString(scriptBytes));
+    }
+
+    static void writeShellProgram(OutputStream stdin, byte[] script) throws IOException {
+        stdin.write(script);
     }
 
     @Override

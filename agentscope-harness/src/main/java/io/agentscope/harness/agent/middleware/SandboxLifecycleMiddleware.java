@@ -241,13 +241,20 @@ public class SandboxLifecycleMiddleware implements HarnessRuntimeMiddleware {
                     markMirrorSandboxReleased(result);
                     if (started) {
                         sandboxManager.release(result);
-                    } else if (result.getReleasePolicy() == SandboxReleasePolicy.RETAIN) {
-                        sandboxManager.discard(result);
-                        // Persist invalidation flags before another acquire reloads stale
-                        // ready/projection metadata from the state store.
-                        sandboxManager.persistState(result, sandboxContext, ctx);
-                    } else if (result.isSelfManaged()) {
-                        sandbox.shutdown();
+                    } else {
+                        // Reclaim this start's allocations before applying the policy.
+                        try {
+                            sandboxManager.discard(result);
+                        } catch (Exception cleanupFailure) {
+                            e.addSuppressed(cleanupFailure);
+                        }
+                        if (result.getReleasePolicy() == SandboxReleasePolicy.RETAIN) {
+                            // Persist invalidation flags before another acquire reloads stale
+                            // ready/projection metadata from the state store.
+                            sandboxManager.persistState(result, sandboxContext, ctx);
+                        } else {
+                            sandboxManager.release(result);
+                        }
                     }
                 } catch (Exception releaseErr) {
                     log.warn(
@@ -377,6 +384,7 @@ public class SandboxLifecycleMiddleware implements HarnessRuntimeMiddleware {
                 .externalSandbox(original.getExternalSandbox())
                 .externalSandboxState(original.getExternalSandboxState())
                 .isolationScope(original.getIsolationScope())
+                .releasePolicy(original.getReleasePolicy())
                 .build();
     }
 

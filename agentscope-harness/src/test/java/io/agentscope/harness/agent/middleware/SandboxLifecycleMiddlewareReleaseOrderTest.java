@@ -172,7 +172,7 @@ class SandboxLifecycleMiddlewareReleaseOrderTest {
     }
 
     @Test
-    void failedStartShutsDownSelfManagedSandboxWithoutStopping() throws Exception {
+    void failedStartDiscardsThenReleasesSelfManagedSandbox() throws Exception {
         List<String> lifecycle = new ArrayList<>();
         IOException startFailure = new IOException("snapshot restore failed");
         FailingStartSandbox sandbox = new FailingStartSandbox(lifecycle, startFailure, null);
@@ -198,15 +198,15 @@ class SandboxLifecycleMiddlewareReleaseOrderTest {
 
         assertSame(startFailure, thrown.getCause());
         assertEquals(
-                List.of("start", "shutdown"),
+                List.of("start", "cleanup", "stop", "shutdown"),
                 lifecycle,
-                "failed start must shut down self-managed resources without invoking stop");
+                "failed start must reclaim its allocation before applying the release policy");
         assertTrue(lease.closed, "failed start must still close the call's lease");
         assertNull(ctx.get(SandboxAcquireResult.class));
         verify(store, never()).save(any(), any());
 
         mw.releaseForCall(ctx);
-        assertEquals(List.of("start", "shutdown"), lifecycle);
+        assertEquals(List.of("start", "cleanup", "stop", "shutdown"), lifecycle);
         verify(store, never()).save(any(), any());
     }
 
@@ -267,7 +267,7 @@ class SandboxLifecycleMiddlewareReleaseOrderTest {
                 assertThrows(RuntimeException.class, () -> mw.acquireForCall(ctx));
 
         assertSame(startFailure, thrown.getCause());
-        assertEquals(List.of("start", "shutdown"), lifecycle);
+        assertEquals(List.of("start", "cleanup", "stop", "shutdown"), lifecycle);
         assertTrue(lease.closed);
     }
 
@@ -339,7 +339,7 @@ class SandboxLifecycleMiddlewareReleaseOrderTest {
                 assertThrows(RuntimeException.class, () -> mw.acquireForCall(ctx));
 
         assertInstanceOf(SandboxException.WorkspaceStartException.class, thrown.getCause());
-        verify(sandbox, never()).stop();
+        verify(sandbox).stop();
         verify(snapshot, never()).persist(any());
         verify(sandbox).shutdown();
         verify(store, never()).save(any(), any());
@@ -374,6 +374,11 @@ class SandboxLifecycleMiddlewareReleaseOrderTest {
         public void stop() {
             lifecycle.add("stop");
             running = false;
+        }
+
+        @Override
+        public void cleanupAfterStartFailure() {
+            lifecycle.add("cleanup");
         }
 
         @Override
