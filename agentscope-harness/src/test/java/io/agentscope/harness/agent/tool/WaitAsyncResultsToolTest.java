@@ -40,6 +40,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -678,10 +679,15 @@ class WaitAsyncResultsToolTest {
         }
     }
 
+    /**
+     * The completer thread appends while the tool thread polls this list from {@code getTask()}, so
+     * a plain {@link ArrayList} threw ConcurrentModificationException in #4471 (2026-11-28), #4395
+     * and main run 46441604698 (both 2026-11-30), all windows-latest.
+     */
     private static class MutableTaskRepository extends StubTaskRepository {
 
         MutableTaskRepository(List<BackgroundTask> tasks) {
-            super(new ArrayList<>(tasks));
+            super(new CopyOnWriteArrayList<>(tasks));
         }
 
         void add(BackgroundTask task) {

@@ -17,11 +17,12 @@ package io.agentscope.durable.agentscope;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.sun.net.httpserver.HttpServer;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.TextBlock;
@@ -33,12 +34,14 @@ import io.agentscope.core.model.ToolSchema;
 import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableRuntime;
+import io.agentscope.durable.DurableTypes.LiveEvent;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.DurableTypes.TurnStatus;
 import io.agentscope.durable.LiveEvents;
-import io.agentscope.durable.ModelExecutions.Batch;
 import io.agentscope.durable.ModelExecutions.Key;
+import io.agentscope.durable.ModelExecutions.Outcome;
+import io.agentscope.durable.ModelExecutions.Result;
 import io.agentscope.durable.ModelExecutions.Status;
 import io.agentscope.durable.TransactionalModelExecutionStore;
 import io.agentscope.durable.TransactionalSessionBackend;
@@ -50,6 +53,8 @@ import io.agentscope.durable.store.ObjectStore;
 import io.agentscope.durable.store.RecordObjectStore;
 import io.agentscope.extensions.durable.jdbc.FileObjectStore;
 import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
+import io.agentscope.extensions.model.openai.OpenAIChatModel;
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -59,12 +64,14 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
 
 class ModelWorkerTest {
@@ -75,7 +82,7 @@ class ModelWorkerTest {
     @TempDir Path directory;
 
     @Test
-    void directModelUsesTheExistingJournalSizeThreshold() {
+    void directModelPersistsTheFinalAnswerWithoutPersistingChunks() {
         var longText = "x".repeat(17_000);
         var model =
                 new Model() {
@@ -106,7 +113,7 @@ class ModelWorkerTest {
                 assertEquals(
                         "small-" + longText,
                         turn.status().output().path("content").get(0).path("text").asText());
-                assertEquals(List.of(false, true), journalChunkReferences(records, objects));
+                assertTrue(journalChunkReferences(records, objects).isEmpty());
             }
         }
     }
@@ -114,9 +121,10 @@ class ModelWorkerTest {
     @ParameterizedTest
     @ValueSource(strings = {"sqlite", "objects", "offsets"})
     @Timeout(25)
-    void workerPersistsBatchesForAnotherAgent(String outputBackend) throws Exception {
+    void workerCommitsOneCompleteResponseAcrossHostReplacement(String outputBackend)
+            throws Exception {
         var sqlite = directory.resolve("shared.db");
-        var offsets = new CopyOnWriteArrayList<Batch>();
+        var offsets = new CopyOnWriteArrayList<Result>();
         var wakeups = Wakeups.local();
         var local = new AgentScopeAdapterTest.ScriptedModel(false);
         var options =
@@ -136,8 +144,23 @@ class ModelWorkerTest {
                 assertEquals(turnId, call.turnId());
             }
         }
+        var previewAttempts = new CopyOnWriteArrayList<LiveEvent>();
+        var previewDelivery =
+                new LiveEvents() {
+                    @Override
+                    public void publish(LiveEvent event) {
+                        previewAttempts.add(event);
+                        throw new IllegalStateException("preview transport unavailable");
+                    }
+
+                    @Override
+                    public AutoCloseable subscribe(Consumer<LiveEvent> listener) {
+                        throw new UnsupportedOperationException();
+                    }
+                };
         var providerCalls = new AtomicInteger();
         var lastChunk = Sinks.<ChatResponse>one();
+        var firstChunk = new CountDownLatch(1);
         var provider =
                 new Model() {
                     @Override
@@ -154,7 +177,13 @@ class ModelWorkerTest {
                                         .anyMatch(
                                                 m -> "original input".equals(m.getTextContent())));
                         assertEquals(options.getToolChoice(), prepared.getToolChoice());
-                        return Flux.concat(Flux.just(chunk("first-")), lastChunk.asMono());
+                        return Flux.concat(
+                                Flux.just(chunk("first-")),
+                                Mono.defer(
+                                        () -> {
+                                            firstChunk.countDown();
+                                            return lastChunk.asMono();
+                                        }));
                     }
                 };
         try (var workerRecords = JdbcRecordStore.sqlite(sqlite);
@@ -163,7 +192,7 @@ class ModelWorkerTest {
             var readerObjects = objects(outputBackend, readerRecords);
             var workerLedger =
                     ledger(workerRecords, workerObjects, outputBackend, offsets, wakeups);
-            // A lost notification cannot hide a committed batch or its ready Turn.
+            // A lost notification cannot hide a committed result or its ready Turn.
             var readerLedger =
                     ledger(readerRecords, readerObjects, outputBackend, offsets, Wakeups.none());
             try (var worker =
@@ -174,7 +203,12 @@ class ModelWorkerTest {
                                             name -> {
                                                 assertEquals("fixture", name);
                                                 return provider;
-                                            }));
+                                            }),
+                                    Duration.ofSeconds(30),
+                                    Duration.ofMillis(100),
+                                    new ModelWorker.Previews(
+                                            previewDelivery,
+                                            (request, chunk) -> chunk.getContent()));
                     var replacement =
                             runtime(
                                     readerRecords,
@@ -185,44 +219,13 @@ class ModelWorkerTest {
                                     local,
                                     options)) {
                 worker.start();
-                var firstDelta = new CountDownLatch(1);
-                var live = LiveEvents.local();
-                try (var intermediateRecords = JdbcRecordStore.sqlite(sqlite)) {
-                    var intermediateObjects = objects(outputBackend, intermediateRecords);
-                    var intermediateLedger =
-                            ledger(
-                                    intermediateRecords,
-                                    intermediateObjects,
-                                    outputBackend,
-                                    offsets,
-                                    Wakeups.none());
-                    try (var subscription =
-                                    live.subscribe(
-                                            event -> {
-                                                if ("message.delta".equals(event.type())
-                                                        && "first-"
-                                                                .equals(
-                                                                        event.data()
-                                                                                .path("text")
-                                                                                .asText()))
-                                                    firstDelta.countDown();
-                                            });
-                            var intermediate =
-                                    runtime(
-                                            intermediateRecords,
-                                            intermediateObjects,
-                                            intermediateLedger,
-                                            Wakeups.none(),
-                                            live,
-                                            local,
-                                            options)) {
-                        intermediate.start();
-                        assertTrue(firstDelta.await(8, TimeUnit.SECONDS));
-                        var view = intermediateLedger.query(call);
-                        assertEquals(Status.RUNNING, view.status());
-                        assertEquals(1, view.nextSequence());
-                    }
-                }
+                assertTrue(firstChunk.await(8, TimeUnit.SECONDS));
+                assertEquals(1, previewAttempts.size());
+                assertEquals("message.delta", previewAttempts.get(0).type());
+                assertEquals("first-", previewAttempts.get(0).data().path("text").asText());
+                assertEquals(Status.RUNNING, readerLedger.query(call).status());
+                assertNull(readerLedger.query(call).response());
+                assertTrue(offsets.isEmpty());
                 var turn = replacement.getSession(SESSION).getTurn(turnId);
                 long end = System.nanoTime() + Duration.ofSeconds(12).toNanos();
                 assertEquals(Sinks.EmitResult.OK, lastChunk.tryEmitValue(chunk("second")));
@@ -236,26 +239,20 @@ class ModelWorkerTest {
                         turn.status().output().path("content").get(0).path("text").asText());
                 var view = readerLedger.query(call);
                 assertEquals(Status.SUCCEEDED, view.outcome().status());
-                assertEquals(2, view.nextSequence());
-                var first = readerLedger.readOutput(call, view.generation(), 0);
                 assertEquals(
-                        "first-",
-                        first.chunks().get(0).path("content").get(0).path("text").asText());
-                var second = readerLedger.readOutput(call, view.generation(), first.nextSequence());
-                assertNotNull(second);
+                        "first-second",
+                        view.response().path("content").get(0).path("text").asText());
+                if ("offsets".equals(outputBackend)) assertEquals(1, offsets.size());
                 assertEquals(1, providerCalls.get());
                 assertTrue(local.inputs.isEmpty());
-                var chunkReferences = journalChunkReferences(readerRecords, readerObjects);
-                assertTrue(chunkReferences.size() >= 2);
-                boolean external = !"sqlite".equals(outputBackend);
-                assertTrue(chunkReferences.stream().allMatch(reference -> reference == external));
+                assertTrue(journalChunkReferences(readerRecords, readerObjects).isEmpty());
                 if (!"sqlite".equals(outputBackend)) {
-                    readerRecords.transaction(
-                            SESSION.storageKey(),
+                    readerRecords.snapshot(
+                            call.storageKey(),
                             tx -> {
                                 var parts = tx.keys("model-execution:", null, 50);
                                 assertTrue(
-                                        parts.stream().anyMatch(part -> part.contains(":batch:")));
+                                        parts.stream().noneMatch(part -> part.contains(":batch:")));
                                 assertFalse(
                                         parts.stream()
                                                 .map(tx::get)
@@ -294,10 +291,14 @@ class ModelWorkerTest {
                 while (ledger.ready(ROUTE, 1).isEmpty()) Thread.sleep(10);
                 assertTrue(ledger.claim(call, "takeover", Duration.ofSeconds(1)).isEmpty());
                 assertEquals(Status.UNKNOWN, ledger.query(call).outcome().status());
-                var late =
-                        new Batch(
-                                call, lease.epoch(), 0, List.of(DurableJson.value(chunk("stale"))));
-                var error = assertThrows(DurableException.class, () -> ledger.append(lease, late));
+                var error =
+                        assertThrows(
+                                DurableException.class,
+                                () ->
+                                        ledger.complete(
+                                                lease,
+                                                new Outcome(Status.SUCCEEDED, null, false),
+                                                DurableJson.value(chunk("stale"))));
                 assertEquals(DurableException.Code.FENCED, error.code());
                 runtime.tick(THREAD);
                 assertEquals(TurnStatus.FAILED, turn.status().status());
@@ -305,12 +306,183 @@ class ModelWorkerTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @Timeout(20)
+    void cleanEofFromModelIsAFailedAttemptAndDurableCanRecover(boolean deliverPartial)
+            throws Exception {
+        var requests = new AtomicInteger();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext(
+                "/v1/chat/completions",
+                exchange -> {
+                    try (exchange) {
+                        exchange.getRequestBody().readAllBytes();
+                        int attempt = requests.incrementAndGet();
+                        String body =
+                                attempt == 1
+                                        ? (deliverPartial ? frame("partial", null) : "")
+                                        : frame("recovered", "stop") + "data: [DONE]\n\n";
+                        var bytes = body.getBytes(StandardCharsets.UTF_8);
+                        exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
+                        exchange.sendResponseHeaders(200, bytes.length);
+                        exchange.getResponseBody().write(bytes);
+                    }
+                });
+        server.start();
+        try (var records = JdbcRecordStore.sqlite(directory.resolve("upstream-disconnect.db"))) {
+            var objects = new RecordObjectStore(records);
+            var ledger =
+                    new TransactionalModelExecutionStore(
+                            records, new ObjectModelOutputStore(objects), Wakeups.none());
+            var model = httpModel(server);
+            try (var runtime =
+                            runtime(
+                                    records,
+                                    objects,
+                                    ledger,
+                                    Wakeups.none(),
+                                    LiveEvents.none(),
+                                    new AgentScopeAdapterTest.ScriptedModel(false),
+                                    GenerateOptions.builder().build());
+                    var worker =
+                            new ModelWorker(ledger, ROUTE, ModelExecutor.using(name -> model))) {
+                var turn = runtime.createSession(SESSION, "agent").submit("upstream-eof", "hello");
+                runtime.tick(THREAD);
+                var failedCall = ledger.ready(ROUTE, 1).get(0);
+                worker.tick();
+                var failed = ledger.query(failedCall).outcome();
+                assertEquals(Status.FAILED, failed.status());
+                assertTrue(failed.retryable());
+                assertEquals(1, requests.get());
+                runtime.tick(THREAD);
+                long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
+                while (ledger.ready(ROUTE, 1).isEmpty() && System.nanoTime() < until) {
+                    runtime.tick(THREAD);
+                    Thread.sleep(25);
+                }
+                var recoveredCall = ledger.ready(ROUTE, 1).get(0);
+                assertEquals(failedCall.turnId(), recoveredCall.turnId());
+                assertTrue(!failedCall.callId().equals(recoveredCall.callId()));
+                worker.tick();
+                runtime.tick(THREAD);
+                assertEquals(
+                        TurnStatus.SUCCEEDED, turn.status().status(), turn.status().toString());
+                assertEquals(
+                        "recovered",
+                        turn.status().output().path("content").get(0).path("text").asText());
+                assertEquals(2, requests.get());
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    @Timeout(15)
+    void cancellingATurnReleasesTheUpstreamHttpStream() throws Exception {
+        var started = new CountDownLatch(1);
+        var disconnected = new CountDownLatch(1);
+        var server =
+                reactor.netty.http.server.HttpServer.create()
+                        .host("127.0.0.1")
+                        .handle(
+                                (request, response) ->
+                                        response.header("Content-Type", "text/event-stream")
+                                                .sendString(
+                                                        Flux.concat(
+                                                                        Mono.just(
+                                                                                frame(
+                                                                                        "partial",
+                                                                                        null)),
+                                                                        Flux.<String>never())
+                                                                .doOnCancel(
+                                                                        disconnected::countDown)))
+                        .bindNow();
+        try (var records = JdbcRecordStore.sqlite(directory.resolve("upstream-cancel.db"))) {
+            var objects = new RecordObjectStore(records);
+            var ledger =
+                    new TransactionalModelExecutionStore(
+                            records, new ObjectModelOutputStore(objects), Wakeups.none());
+            var model = httpModel(server.port());
+            try (var runtime =
+                            runtime(
+                                    records,
+                                    objects,
+                                    ledger,
+                                    Wakeups.none(),
+                                    LiveEvents.none(),
+                                    new AgentScopeAdapterTest.ScriptedModel(false),
+                                    GenerateOptions.builder().build());
+                    var worker =
+                            new ModelWorker(
+                                    ledger,
+                                    ROUTE,
+                                    request ->
+                                            ModelExecutor.using(name -> model)
+                                                    .execute(request)
+                                                    .doOnNext(chunk -> started.countDown()),
+                                    Duration.ofMillis(800),
+                                    Duration.ofMillis(20))) {
+                var turn =
+                        runtime.createSession(SESSION, "agent").submit("upstream-cancel", "hello");
+                runtime.tick(THREAD);
+                worker.start();
+                assertTrue(started.await(5, TimeUnit.SECONDS));
+                turn.cancel("cancel-model");
+                runtime.tick(THREAD);
+                assertTrue(disconnected.await(5, TimeUnit.SECONDS));
+                assertEquals(
+                        TurnStatus.CANCELLED, turn.status().status(), turn.status().toString());
+            }
+        } finally {
+            server.disposeNow();
+        }
+    }
+
+    private static OpenAIChatModel httpModel(HttpServer server) {
+        return httpModel(server.getAddress().getPort());
+    }
+
+    private static OpenAIChatModel httpModel(int port) {
+        return OpenAIChatModel.builder()
+                .apiKey("local-test-key")
+                .baseUrl("http://127.0.0.1:" + port + "/v1")
+                .modelName("fixture")
+                .stream(true)
+                .build();
+    }
+
+    private static String frame(String content, String finishReason) {
+        return "data: "
+                + DurableJson.value(
+                        Map.of(
+                                "id",
+                                "local-model",
+                                "object",
+                                "chat.completion.chunk",
+                                "model",
+                                "fixture",
+                                "choices",
+                                List.of(
+                                        Map.of(
+                                                "index",
+                                                0,
+                                                "delta",
+                                                Map.of("role", "assistant", "content", content),
+                                                "finish_reason",
+                                                finishReason == null
+                                                        ? DurableJson.parse("null")
+                                                        : DurableJson.value(finishReason)))))
+                + "\n\n";
+    }
+
     private static List<Boolean> journalChunkReferences(
             JdbcRecordStore records, ObjectStore objects) {
         var prefix = "thread-data:" + DurableJson.hash(THREAD.threadId()) + ":journal:";
         var journal =
-                records.transaction(
-                        SESSION.storageKey(),
+                records.snapshot(
+                        THREAD.storageKey(),
                         tx ->
                                 tx.keys(prefix, null, 1000).stream()
                                         .map(tx::get)
@@ -345,23 +517,23 @@ class ModelWorkerTest {
             JdbcRecordStore records,
             ObjectStore objects,
             String type,
-            List<Batch> offsets,
+            List<Result> offsets,
             Wakeups wakeups) {
         ModelOutputStore outputs =
                 "offsets".equals(type)
                         ? new ModelOutputStore() {
                             @Override
-                            public JsonNode write(Batch batch) {
+                            public JsonNode write(Result result) {
                                 synchronized (offsets) {
                                     int offset = offsets.size();
-                                    offsets.add(batch);
+                                    offsets.add(result);
                                     return DurableJson.value(
                                             Map.of("partition", 0, "offset", offset));
                                 }
                             }
 
                             @Override
-                            public Batch read(JsonNode locator) {
+                            public Result read(JsonNode locator) {
                                 return offsets.get(locator.path("offset").asInt());
                             }
                         }
