@@ -42,6 +42,8 @@ import io.agentscope.core.agui.model.AguiResume;
 import io.agentscope.core.agui.model.AguiTool;
 import io.agentscope.core.agui.model.RunAgentInput;
 import io.agentscope.core.event.AgentEndEvent;
+import io.agentscope.core.event.AgentErrorCode;
+import io.agentscope.core.event.AgentErrorEvent;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentResultEvent;
 import io.agentscope.core.event.AgentStartEvent;
@@ -2065,6 +2067,60 @@ class AguiAgentAdapterV2Test {
             assertEquals(
                     List.of(AguiEventType.RUN_STARTED, AguiEventType.RUN_ERROR), types(events));
             assertErrorRun(events.subList(1, 2), "boom", "INTERNAL_ERROR");
+        }
+
+        @Test
+        void testAgentErrorEventMapsToSingleRunError() {
+            List<AguiEvent> events =
+                    runReActFlux(
+                            Flux.concat(
+                                    Flux.just(
+                                            new AgentStartEvent("thread-v2", "reply", "react"),
+                                            new AgentErrorEvent(
+                                                    "reply",
+                                                    AgentErrorCode.MODEL_ERROR,
+                                                    "provider down",
+                                                    "ModelException")),
+                                    Flux.error(new RuntimeException("provider down"))));
+
+            assertEquals(
+                    List.of(AguiEventType.RUN_STARTED, AguiEventType.RUN_ERROR), types(events));
+            AguiEvent.RunError runError = assertInstanceOf(AguiEvent.RunError.class, events.get(1));
+            assertEquals("provider down", runError.message());
+            assertEquals("MODEL_ERROR", runError.code());
+        }
+
+        @Test
+        void testAgentErrorEventAndThrowablePathDoNotDuplicateRunError() {
+            List<AguiEvent> events =
+                    runReActFlux(
+                            Flux.concat(
+                                    Flux.just(
+                                            new AgentStartEvent("thread-v2", "reply", "react"),
+                                            new AgentErrorEvent(
+                                                    "reply",
+                                                    AgentErrorCode.INTERNAL,
+                                                    "boom",
+                                                    "RuntimeException")),
+                                    Flux.error(new RuntimeException("boom"))));
+
+            assertEquals(
+                    1,
+                    events.stream().filter(AguiEvent.RunError.class::isInstance).count(),
+                    () -> "expected a single RUN_ERROR: " + events);
+        }
+
+        @Test
+        void testThrowableFallbackStillWorksWithoutAgentErrorEvent() {
+            List<AguiEvent> events =
+                    runReActFlux(
+                            Flux.concat(
+                                    Flux.just(new AgentStartEvent("thread-v2", "reply", "react")),
+                                    Flux.error(new IllegalArgumentException("bad input"))));
+
+            assertEquals(
+                    List.of(AguiEventType.RUN_STARTED, AguiEventType.RUN_ERROR), types(events));
+            assertErrorRun(events.subList(1, 2), "bad input", "INVALID_INPUT_ERROR");
         }
 
         @Test

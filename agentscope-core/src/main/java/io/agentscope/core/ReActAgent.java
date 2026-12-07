@@ -35,6 +35,7 @@ import io.agentscope.core.agent.config.FailoverListener;
 import io.agentscope.core.agent.config.ModelConfig;
 import io.agentscope.core.agent.config.ReactConfig;
 import io.agentscope.core.event.AgentEndEvent;
+import io.agentscope.core.event.AgentErrorEvent;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentEventEmitter;
 import io.agentscope.core.event.AgentResultEvent;
@@ -1555,11 +1556,12 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
      * Single implementation shared by both {@code call()} (via {@link #callInternal}) and
      * {@code streamEvents()}.
      *
-     * <p>The stream is bookended by {@link AgentStartEvent} / {@link AgentEndEvent}, wraps the
-     * full {@link AgentBase#runLifecycle} (shutdown guard, serialization gate, pre/post hooks,
-     * tracing), and emits {@link AgentResultEvent} carrying the final {@link Msg} immediately
-     * before {@link AgentEndEvent}.  The {@code onAgent} middleware chain is applied exactly
-     * once around this core.
+     * <p>The stream is bookended by {@link AgentStartEvent} and either {@link AgentEndEvent}
+     * (success) or {@link AgentErrorEvent} (failure; Reactor {@code onError} is still signaled).
+     * It wraps the full {@link AgentBase#runLifecycle} (shutdown guard, serialization gate,
+     * pre/post hooks, tracing), and on success emits {@link AgentResultEvent} carrying the final
+     * {@link Msg} immediately before {@link AgentEndEvent}. The {@code onAgent} middleware chain
+     * is applied exactly once around this core.
      *
      * @param msgs      input messages
      * @param context   caller-supplied per-call {@link RuntimeContext}, or {@code null}
@@ -1684,19 +1686,23 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                                                     (AgentEventEmitter)
                                                                                             sink
                                                                                                     ::next))
-                                                    .doFinally(
-                                                            signal -> {
-                                                                sink.next(
-                                                                        new AgentEndEvent(replyId));
-                                                                sink.complete();
-                                                            })
                                                     .contextWrite(subscriberCtx)
                                                     .subscribe(
                                                             finalMsg ->
                                                                     sink.next(
                                                                             new AgentResultEvent(
                                                                                     finalMsg)),
-                                                            sink::error);
+                                                            error -> {
+                                                                sink.next(
+                                                                        AgentErrorEvent.from(
+                                                                                replyId, error));
+                                                                sink.error(error);
+                                                            },
+                                                            () -> {
+                                                                sink.next(
+                                                                        new AgentEndEvent(replyId));
+                                                                sink.complete();
+                                                            });
                                     sink.onCancel(lifecycleDisposable);
                                 },
                                 FluxSink.OverflowStrategy.BUFFER);
