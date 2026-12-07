@@ -720,7 +720,8 @@
                   }
                 ]
               }
-            ]
+            ],
+            "default": true
           },
           {
             "version": "2.0.5",
@@ -1109,8 +1110,7 @@
                   }
                 ]
               }
-            ],
-            "default": true
+            ]
           },
           {
             "version": "2.0.4",
@@ -4257,7 +4257,8 @@
                   }
                 ]
               }
-            ]
+            ],
+            "default": true
           },
           {
             "version": "2.0.5",
@@ -4646,8 +4647,7 @@
                   }
                 ]
               }
-            ],
-            "default": true
+            ]
           },
           {
             "version": "2.0.4",
@@ -10272,11 +10272,11 @@
     },
     {
       "source": "/index.html",
-      "destination": "/v2/en/intro"
+      "destination": "/v2.1.0-beta2/en/intro"
     },
     {
       "source": "/",
-      "destination": "/v2.0.5/en/intro"
+      "destination": "/v2.1.0-beta2/en/intro"
     },
     {
       "source": "/en/harness/:slug*",

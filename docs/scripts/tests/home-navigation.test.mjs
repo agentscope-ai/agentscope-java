@@ -4,12 +4,25 @@ import test from 'node:test';
 import { inspectPage, navigationPages } from '../check-docs.mjs';
 
 const docs = new URL('../../', import.meta.url);
-const { navigation } = JSON.parse(fs.readFileSync(new URL('docs.json', docs), 'utf8'));
+const { navigation, redirects } = JSON.parse(fs.readFileSync(new URL('docs.json', docs), 'utf8'));
+
+test('the site root and both language selectors default to 2.1.0-beta2', () => {
+  for (const { versions } of navigation.languages) {
+    assert.deepEqual(versions.filter((v) => v.default).map((v) => v.version), ['2.1.0-beta2']);
+  }
+  for (const source of ['/', '/index.html']) {
+    assert.equal(redirects.find((r) => r.source === source)?.destination, '/v2.1.0-beta2/en/intro');
+  }
+});
 
 for (const { language, versions } of navigation.languages) {
-  test(`all ${language} homepages use the shared layout and link to their own guides`, () => {
+  test(`all ${language} homepages link to beta2 Durable and their version-specific guides`, () => {
     const snippet = `snippets/home-${language}.mdx`;
     const template = fs.readFileSync(new URL(snippet, docs), 'utf8');
+    const durableSection = template.match(/<section id="durable"[^>]*>[\s\S]*?<\/section>/)[0];
+    const durablePage = `v2.1.0-beta2/${language}/docs/durable/index`;
+    assert.ok(inspectPage(durableSection).links.includes('/' + durablePage));
+    assert.ok(navigationPages(versions).includes(durablePage));
     const targets = [...template.matchAll(/href=\{(\w+)\}/g)].map((match) => match[1]);
     for (const version of versions) {
       const pages = navigationPages(version);
