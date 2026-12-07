@@ -674,6 +674,11 @@ public final class DurableTypes {
         NOT_FOUND,
         UNKNOWN;
 
+        /** Outcomes that affect the waiting Thread. */
+        public boolean decision() {
+            return terminal() || this == UNKNOWN;
+        }
+
         public boolean terminal() {
             return this == SUCCEEDED || this == FAILED || this == CANCELLED || this == DENIED;
         }
@@ -684,6 +689,13 @@ public final class DurableTypes {
         public ExecutionResult {
             Objects.requireNonNull(state);
             result = DurableJson.copy(result);
+        }
+
+        /** Keep only the provider handle and execution state until there is a decision. */
+        public ExecutionResult recoveryState() {
+            return state.decision() || result == null && error == null
+                    ? this
+                    : new ExecutionResult(state, handle, null, null);
         }
 
         public static ExecutionResult unknown(String error) {
@@ -726,16 +738,7 @@ public final class DurableTypes {
             RunStepRef appliedAt,
             String reason,
             long updatedAt,
-            Executor.Capabilities executorCapabilities,
-            JsonNode progress,
-            ToolOutputView output) {
-        public ToolExecutionView {
-            progress = DurableJson.copy(progress);
-        }
-    }
-
-    /** Output ranges up to nextOffset may include durable gaps. */
-    public record ToolOutputView(long nextOffset, boolean sealed, boolean hasGaps) {}
+            Executor.Capabilities executorCapabilities) {}
 
     public record DelegationLink(ThreadKey thread, String turnId) {
         public DelegationLink {

@@ -44,7 +44,6 @@ import io.agentscope.durable.DurableTypes.Lease;
 import io.agentscope.durable.DurableTypes.LeaseControl;
 import io.agentscope.durable.DurableTypes.ModelCallPage;
 import io.agentscope.durable.DurableTypes.ModelCallView;
-import io.agentscope.durable.DurableTypes.OutputPage;
 import io.agentscope.durable.DurableTypes.RecoveryView;
 import io.agentscope.durable.DurableTypes.Restoration;
 import io.agentscope.durable.DurableTypes.RunPage;
@@ -463,8 +462,13 @@ final class NotifyingSessionBackend implements SessionBackend {
     }
 
     @Override
-    public boolean reserveDispatch(TurnDispatch dispatch, Duration retry) {
-        return delegate.reserveDispatch(dispatch, retry);
+    public long reserveDispatch(TurnDispatch dispatch, Duration retry, long expectedUntil) {
+        return delegate.reserveDispatch(dispatch, retry, expectedUntil);
+    }
+
+    @Override
+    public void confirmDispatch(TurnDispatch dispatch) {
+        delegate.confirmDispatch(dispatch);
     }
 
     @Override
@@ -673,11 +677,6 @@ final class NotifyingSessionBackend implements SessionBackend {
     public ToolExecutionView toolExecution(
             ThreadKey thread, String turnId, String callId, String executionId) {
         return delegate.toolExecution(thread, turnId, callId, executionId);
-    }
-
-    @Override
-    public OutputPage toolOutput(ThreadKey thread, String turnId, String executionId, long offset) {
-        return delegate.toolOutput(thread, turnId, executionId, offset);
     }
 
     @Override
