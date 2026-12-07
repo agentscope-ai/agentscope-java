@@ -89,6 +89,9 @@ public class AgentRunSandboxClient implements SandboxClient<AgentRunSandboxClien
         state.setAccountId(merged.getAccountId());
         state.setRegion(merged.getRegion());
         state.setMcpServerUrl(merged.getMcpServerUrl());
+        state.setDataPlaneBaseUrl(resolveDataPlaneBaseUrlOrNull(merged));
+        state.setNasConfig(merged.getNasConfig());
+        state.setOssMountConfigs(merged.getOssMountConfigs());
         state.setSandboxId(sandboxId);
         state.setSandboxOwned(true);
         state.setWorkspaceRootReady(false);
@@ -116,10 +119,14 @@ public class AgentRunSandboxClient implements SandboxClient<AgentRunSandboxClien
         applyPersistedCoordinates(merged, ar);
         String previousRoot = ar.getWorkspaceRoot();
         String workspaceRoot = resolveWorkspaceRoot(ar.getWorkspaceSpec(), previousRoot);
+        boolean hasPersistedMountConfig =
+                ar.getNasConfig() != null || ar.getOssMountConfigs() != null;
         if (!Objects.equals(previousRoot, workspaceRoot)) {
             ar.setWorkspaceRootReady(false);
             ar.setWorkspaceProjectionHash(null);
             ar.setWorkspaceRoot(workspaceRoot);
+            ar.setWorkspaceOnNas(isWorkspaceUnderMounts(workspaceRoot, merged));
+        } else if (hasPersistedMountConfig) {
             ar.setWorkspaceOnNas(isWorkspaceUnderMounts(workspaceRoot, merged));
         }
         return build(ar, merged);
@@ -207,10 +214,27 @@ public class AgentRunSandboxClient implements SandboxClient<AgentRunSandboxClien
         if (!isBlank(state.getMcpServerUrl())) {
             merged.setMcpServerUrl(state.getMcpServerUrl());
         }
+        if (!isBlank(state.getDataPlaneBaseUrl())) {
+            merged.setDataPlaneBaseUrl(state.getDataPlaneBaseUrl());
+        }
+        if (state.getNasConfig() != null) {
+            merged.setNasConfig(state.getNasConfig());
+        }
+        if (state.getOssMountConfigs() != null) {
+            merged.setOssMountConfigs(state.getOssMountConfigs());
+        }
     }
 
     private static boolean isBlank(String value) {
         return value == null || value.isBlank();
+    }
+
+    private static String resolveDataPlaneBaseUrlOrNull(AgentRunSandboxClientOptions options) {
+        if (!isBlank(options.getDataPlaneBaseUrl())
+                || (!isBlank(options.getAccountId()) && !isBlank(options.getRegion()))) {
+            return options.getResolvedDataPlaneBaseUrl();
+        }
+        return null;
     }
 
     private static boolean isWorkspaceUnderMounts(String root, AgentRunSandboxClientOptions opt) {

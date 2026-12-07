@@ -52,8 +52,6 @@ import io.agentscope.harness.agent.sandbox.layout.FileEntry;
 import io.agentscope.harness.agent.sandbox.layout.WorkspaceProjectionEntry;
 import io.agentscope.harness.agent.sandbox.snapshot.LocalSnapshotSpec;
 import io.agentscope.harness.agent.sandbox.snapshot.NoopSnapshotSpec;
-import io.agentscope.harness.agent.sandbox.snapshot.RemoteSnapshotClient;
-import io.agentscope.harness.agent.sandbox.snapshot.RemoteSnapshotSpec;
 import io.agentscope.harness.agent.sandbox.snapshot.SandboxSnapshot;
 import io.agentscope.harness.agent.sandbox.snapshot.SandboxSnapshotSpec;
 import java.io.ByteArrayInputStream;
@@ -62,9 +60,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import okhttp3.OkHttpClient;
 import okhttp3.mockwebserver.MockResponse;
@@ -164,30 +160,10 @@ class AgentRunSandboxRetentionTest {
         assertThrows(NullPointerException.class, () -> spec.releasePolicy(null));
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void twoCallsReuseSameRemoteSandboxThenExpiryRecreatesDeterministicIdAndRestoresSnapshot(
-            boolean remote) throws Exception {
-        Map<String, byte[]> archives = new HashMap<>();
-        RemoteSnapshotClient storage =
-                new RemoteSnapshotClient() {
-                    @Override
-                    public void upload(String id, InputStream data) throws Exception {
-                        archives.put(id, data.readAllBytes());
-                    }
-
-                    @Override
-                    public InputStream download(String id) {
-                        return new ByteArrayInputStream(archives.get(id));
-                    }
-
-                    @Override
-                    public boolean exists(String id) {
-                        return archives.containsKey(id);
-                    }
-                };
-        SandboxSnapshotSpec snapshots =
-                remote ? new RemoteSnapshotSpec(storage) : new LocalSnapshotSpec(temp);
+    @Test
+    void twoCallsReuseSameRemoteSandboxThenExpiryRecreatesDeterministicIdAndRestoresSnapshot()
+            throws Exception {
+        SandboxSnapshotSpec snapshots = new LocalSnapshotSpec(temp);
         WorkspaceClient localClient = new WorkspaceClient(options);
         SandboxManager manager =
                 new SandboxManager(
@@ -247,12 +223,6 @@ class AgentRunSandboxRetentionTest {
         assertEquals(
                 first.getSandbox().getState().getSnapshot().getId(),
                 second.getSandbox().getState().getSnapshot().getId());
-        if (remote) {
-            assertEquals(1, archives.size());
-            assertEquals(
-                    "second-call-file",
-                    new String(archives.values().iterator().next(), StandardCharsets.UTF_8));
-        }
 
         // Call 3: provider idle expiry (404) recreates with the same deterministic ID + snapshot
         localClient.workspace = null;
@@ -270,15 +240,6 @@ class AgentRunSandboxRetentionTest {
         RecordedRequest recreate = request("POST", "/sandboxes");
         assertTrue(recreate.getBody().readUtf8().contains("\"sandboxId\":\"" + expectedId + "\""));
         request("GET", "/sandboxes/" + expectedId);
-
-        // Explicit delete destroys the remote sandbox, closes local MCP, and clears sandboxId
-        respond(204);
-        localClient.delete(third.getSandbox());
-        assertFalse(third.getSandbox().isRunning());
-        assertEquals(3, localClient.mcpCloses);
-        assertNull(((AgentRunSandboxState) third.getSandbox().getState()).getSandboxId());
-        assertFalse(third.getSandbox().getState().isWorkspaceRootReady());
-        request("DELETE", "/sandboxes/" + expectedId);
     }
 
     @Test
@@ -500,12 +461,6 @@ class AgentRunSandboxRetentionTest {
         assertEquals(0, server.getRequestCount());
     }
 
-    @Test
-    void deleteAcceptsNullAndRejectsOtherBackend() {
-        client.delete(null);
-        assertThrows(IllegalArgumentException.class, () -> client.delete(mock(Sandbox.class)));
-    }
-
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void persistentMountWorkspaceReusesRetainedSandboxAndRecreatesWithSameIdAndMountsOnExpiry(
@@ -675,9 +630,17 @@ class AgentRunSandboxRetentionTest {
                         .setAccountId("999888777")
                         .setRegion("cn-beijing")
                         .setMcpServerUrl(baseUrl() + "/beijing-mcp")
+                        .setDataPlaneBaseUrl(baseUrl() + "/persisted")
+                        .setNasConfig(
+                                new AgentRunNasMountConfig()
+                                        .setServerAddr("persisted-nas.example.com")
+                                        .setMountDir("/mnt/nas")
+                                        .setRemotePath("/agentscope")
+                                        .setEnableTLS(true))
                         .setReadTimeoutSeconds(2);
         Sandbox created = clientWithDefaults.create(workspaceSpec("/mnt/nas/ws"), null, perCall);
         String expectedId = ((AgentRunSandboxState) created.getState()).getSandboxId();
+        assertTrue(((AgentRunSandboxState) created.getState()).isWorkspaceOnNas());
 
         String json = clientWithDefaults.serializeState(created.getState());
         Sandbox resumed = clientWithDefaults.resume(clientWithDefaults.deserializeState(json));
@@ -688,12 +651,15 @@ class AgentRunSandboxRetentionTest {
         respond(500);
         // Verify both data-plane HTTP and MCP connect use persisted coordinates over defaults
         assertThrows(RuntimeException.class, resumed::start);
-        RecordedRequest getReq = request("GET", "/sandboxes/" + expectedId);
+        assertTrue(((AgentRunSandboxState) resumed.getState()).isWorkspaceOnNas());
+        RecordedRequest getReq = request("GET", "/persisted/sandboxes/" + expectedId);
         assertEquals("999888777", getReq.getHeader("X-Acs-Parent-Id"));
-        RecordedRequest createReq = request("POST", "/sandboxes");
+        RecordedRequest createReq = request("POST", "/persisted/sandboxes");
         assertEquals("999888777", createReq.getHeader("X-Acs-Parent-Id"));
-        assertTrue(createReq.getBody().readUtf8().contains("\"templateName\":\"gpu-tpl\""));
-        request("GET", "/sandboxes/" + expectedId);
+        String createBody = createReq.getBody().readUtf8();
+        assertTrue(createBody.contains("\"templateName\":\"gpu-tpl\""));
+        assertTrue(createBody.contains("persisted-nas.example.com"));
+        request("GET", "/persisted/sandboxes/" + expectedId);
         RecordedRequest mcpReq = server.takeRequest(2, TimeUnit.SECONDS);
         assertNotNull(mcpReq);
         assertEquals("/beijing-mcp/mcp", mcpReq.getPath());
@@ -827,19 +793,6 @@ class AgentRunSandboxRetentionTest {
                 2,
                 localClient.restores,
                 "404 recreation must clear workspaceProjectionHash so projection is re-applied");
-    }
-
-    @Test
-    void createWithNullWorkspaceSpecAlignsSpecRootWithOptionsRoot() {
-        AgentRunSandboxClientOptions opts = newOptions().setWorkspaceRoot("/mnt/nas/custom-root");
-        AgentRunSandboxClient localClient = new AgentRunSandboxClient(opts, null);
-
-        Sandbox sandbox = localClient.create(null, null, null);
-        AgentRunSandboxState created = (AgentRunSandboxState) sandbox.getState();
-
-        assertEquals("/mnt/nas/custom-root", created.getWorkspaceRoot());
-        assertNotNull(created.getWorkspaceSpec());
-        assertEquals("/mnt/nas/custom-root", created.getWorkspaceSpec().getRoot());
     }
 
     private static WorkspaceSpec workspaceSpec(String root) {

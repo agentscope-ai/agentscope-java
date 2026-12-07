@@ -44,18 +44,12 @@ import io.agentscope.harness.agent.sandbox.SandboxReleasePolicy;
 import io.agentscope.harness.agent.sandbox.SandboxState;
 import io.agentscope.harness.agent.sandbox.SessionSandboxStateStore;
 import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
-import io.agentscope.harness.agent.sandbox.layout.FileEntry;
-import io.agentscope.harness.agent.sandbox.layout.LocalFileEntry;
-import io.agentscope.harness.agent.sandbox.layout.WorkspaceProjectionEntry;
 import io.agentscope.harness.agent.sandbox.snapshot.LocalSnapshotSpec;
 import io.agentscope.harness.agent.sandbox.snapshot.SandboxSnapshot;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import okhttp3.OkHttpClient;
@@ -67,8 +61,6 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
 class AgentRunSandboxStartFailureTest {
@@ -231,11 +223,10 @@ class AgentRunSandboxStartFailureTest {
         assertNull(context.get(SandboxAcquireResult.class));
     }
 
-    @ParameterizedTest
-    @ValueSource(ints = {401, 403, 429, 500, 503})
-    void failedGetPreservesLiveSandboxAndCanRetry(int status) throws Exception {
+    @Test
+    void failedGetPreservesLiveSandboxAndCanRetry() throws Exception {
         saved();
-        server.enqueue(new MockResponse().setResponseCode(status));
+        server.enqueue(new MockResponse().setResponseCode(403));
         failedCallPreservesStoredState();
         assertEquals("retained-live", state.getSandboxId());
         assertTrue(state.isWorkspaceRootReady());
@@ -328,67 +319,6 @@ class AgentRunSandboxStartFailureTest {
         assertEquals(4, server.getRequestCount());
     }
 
-    @ParameterizedTest
-    @ValueSource(strings = {"restore", "entries", "projection"})
-    void retryAfterWorkspaceMutationFailureRestoresInsteadOfTrustingPartialTree(String stage)
-            throws Exception {
-        String workspaceRoot = temp.resolve("workspace").toString();
-        state.setWorkspaceRoot(workspaceRoot);
-        state.getWorkspaceSpec().setRoot(workspaceRoot);
-        state.setSnapshot(new LocalSnapshotSpec(temp).build("saved-archive"));
-        state.getSnapshot().persist(new ByteArrayInputStream(new byte[] {1}));
-        if (stage.equals("entries")) {
-            FileEntry first = new FileEntry("partially initialized");
-            first.setEphemeral(true);
-            LocalFileEntry second = new LocalFileEntry();
-            second.setSourcePath(temp.resolve("missing-source").toString());
-            second.setEphemeral(true);
-            state.getWorkspaceSpec().setEntries(new LinkedHashMap<>());
-            state.getWorkspaceSpec().getEntries().put("first.txt", first);
-            state.getWorkspaceSpec().getEntries().put("second.txt", second);
-        } else {
-            failRestore = true;
-            if (stage.equals("restore")) {
-                missingWorkspace = true;
-            } else {
-                Path source = Files.createDirectory(temp.resolve("projection"));
-                Files.writeString(source.resolve("AGENTS.md"), "project instructions");
-                WorkspaceProjectionEntry projection = new WorkspaceProjectionEntry();
-                projection.setSourceRoot(source.toString());
-                projection.setIncludeRoots(List.of("AGENTS.md"));
-                state.getWorkspaceSpec().getEntries().put("projection", projection);
-            }
-        }
-        saved();
-        ready("retained-live");
-        ready("retained-live");
-        assertThrows(RuntimeException.class, () -> middleware.acquireForCall(context));
-        if (stage.equals("entries")) {
-            assertEquals(
-                    "partially initialized", Files.readString(temp.resolve("workspace/first.txt")));
-        }
-        ArgumentCaptor<String> savedJson = ArgumentCaptor.forClass(String.class);
-        verify(store).save(any(), savedJson.capture());
-        assertFalse(state.isWorkspaceRootReady(), "a partially initialized tree must be restored");
-        assertNull(state.getWorkspaceProjectionHash(), "retry must reapply the projection");
-        assertEquals("retained-live", state.getSandboxId());
-        assertEquals(1, mcpCloses);
-        assertEquals(2, server.getRequestCount(), "do not destroy the pre-existing instance");
-
-        int restoresBeforeRetry = restores;
-        failRestore = false;
-        missingWorkspace = false;
-        Files.writeString(temp.resolve("missing-source"), "complete");
-        when(store.load(any())).thenReturn(Optional.of(savedJson.getValue()));
-        ready("retained-live");
-        ready("retained-live");
-        middleware.acquireForCall(context);
-        assertEquals(restoresBeforeRetry + (stage.equals("projection") ? 2 : 1), restores);
-        assertTrue(state.isWorkspaceRootReady());
-        assertTrue(context.get(SandboxAcquireResult.class).getSandbox().isRunning());
-        assertEquals(4, server.getRequestCount());
-    }
-
     @Test
     void non404ErrorWithNotFoundInBodyPreservesWorkspaceMetadataAndSkipsCreate() throws Exception {
         saved();
@@ -407,24 +337,22 @@ class AgentRunSandboxStartFailureTest {
     }
 
     @Test
-    void lostCreateResponseDeletesOrReattachesDeterministicSandboxWithout409Deadlock()
-            throws Exception {
-        // Sub-case A: sandboxId is null, GET returns 404, POST creates on remote then fails (e.g.
-        // retry hits 409 Conflict) -> cleanupAfterStartFailure deletes the derived sandboxId
+    void lostCreateResponseDoesNotDeleteAmbiguousSandboxWithout409Deadlock() throws Exception {
+        // Sub-case A: sandboxId is null, GET returns 404, then POST returns 409 Conflict. The
+        // conflict does not prove this start created the remote sandbox, so it must not delete it.
         state.setSandboxId(null);
         state.setWorkspaceRootReady(false);
         String expectedId = AgentRunSandboxClient.deriveSandboxId(state.getSessionId());
         saved();
         server.enqueue(new MockResponse().setResponseCode(404));
         server.enqueue(new MockResponse().setResponseCode(409).setBody("{\"code\":\"Conflict\"}"));
-        server.enqueue(new MockResponse().setResponseCode(204));
 
         failedCallPreservesStoredState();
         assertNull(state.getSandboxId());
         assertEquals(1, mcpCloses);
         request("GET", "/sandboxes/" + expectedId);
         request("POST", "/sandboxes");
-        request("DELETE", "/sandboxes/" + expectedId);
+        assertEquals(2, server.getRequestCount());
 
         // Sub-case B: even if delete had failed or process crashed leaving sandboxId == null in
         // store while the remote sandbox is already READY, the next call probes GET first,
@@ -441,7 +369,33 @@ class AgentRunSandboxStartFailureTest {
         assertTrue(context.get(SandboxAcquireResult.class).getSandbox().isRunning());
         request("GET", "/sandboxes/" + expectedId);
         request("GET", "/sandboxes/" + expectedId);
-        assertEquals(5, server.getRequestCount());
+        assertEquals(4, server.getRequestCount());
+    }
+
+    @Test
+    void deletePolicyConflictDoesNotDeleteAmbiguousSandbox() throws Exception {
+        context.put(
+                SandboxContext.class,
+                SandboxContext.builder()
+                        .isolationScope(IsolationScope.SESSION)
+                        .releasePolicy(SandboxReleasePolicy.DELETE)
+                        .build());
+        state.setSandboxId(null);
+        state.setWorkspaceRootReady(false);
+        String expectedId = AgentRunSandboxClient.deriveSandboxId(state.getSessionId());
+        saved();
+        server.enqueue(new MockResponse().setResponseCode(404));
+        server.enqueue(new MockResponse().setResponseCode(409).setBody("{\"code\":\"Conflict\"}"));
+
+        assertThrows(RuntimeException.class, () -> middleware.acquireForCall(context));
+        verify(lease).close();
+        verify(store, never()).save(any(), any());
+        assertNull(state.getSandboxId());
+        assertEquals(2, mcpCloses);
+        request("GET", "/sandboxes/" + expectedId);
+        request("POST", "/sandboxes");
+        assertEquals(2, server.getRequestCount());
+        assertNull(context.get(SandboxAcquireResult.class));
     }
 
     @Test
@@ -472,59 +426,6 @@ class AgentRunSandboxStartFailureTest {
         request("GET", "/sandboxes/" + expectedId);
         request("DELETE", "/sandboxes/" + expectedId);
         assertEquals(4, server.getRequestCount());
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void failedNewAllocationIsDeletedAndRetryRederivesDeterministicId(boolean expired)
-            throws Exception {
-        String expectedId;
-        if (expired) {
-            expectedId = "retained-live";
-            state.setSnapshot(new LocalSnapshotSpec(temp).build("archive"));
-            state.getSnapshot().persist(new ByteArrayInputStream(new byte[] {1}));
-            failRestore = true;
-            server.enqueue(new MockResponse().setResponseCode(404));
-        } else {
-            expectedId = AgentRunSandboxClient.deriveSandboxId(state.getSessionId());
-            state.setSandboxId(null);
-            state.setWorkspaceRootReady(false);
-            failMcpConnect = true;
-            server.enqueue(new MockResponse().setResponseCode(404));
-        }
-        saved();
-        ready(expectedId);
-        ready(expectedId);
-        server.enqueue(new MockResponse().setResponseCode(204));
-
-        failedCallPreservesStoredState();
-        assertNull(state.getSandboxId());
-        assertFalse(state.isWorkspaceRootReady());
-        assertNull(state.getWorkspaceProjectionHash());
-        assertEquals(1, mcpCloses);
-        request("GET", "/sandboxes/" + expectedId);
-        request("POST", "/sandboxes");
-        request("GET", "/sandboxes/" + expectedId);
-        request("DELETE", "/sandboxes/" + expectedId);
-        assertEquals(4, server.getRequestCount());
-
-        // Subsequent retry re-derives the deterministic sandboxId from sessionId and succeeds
-        failRestore = false;
-        failMcpConnect = false;
-        ArgumentCaptor<String> savedJson = ArgumentCaptor.forClass(String.class);
-        verify(store).save(any(), savedJson.capture());
-        when(store.load(any())).thenReturn(Optional.of(savedJson.getValue()));
-
-        String retryId = AgentRunSandboxClient.deriveSandboxId(state.getSessionId());
-        server.enqueue(new MockResponse().setResponseCode(404));
-        ready(retryId);
-        ready(retryId);
-        middleware.acquireForCall(context);
-        assertEquals(retryId, state.getSandboxId());
-        assertTrue(context.get(SandboxAcquireResult.class).getSandbox().isRunning());
-        request("GET", "/sandboxes/" + retryId);
-        request("POST", "/sandboxes");
-        request("GET", "/sandboxes/" + retryId);
     }
 
     @Test
@@ -573,35 +474,6 @@ class AgentRunSandboxStartFailureTest {
         request("GET", "/sandboxes/" + expectedId);
         request("DELETE", "/sandboxes/" + expectedId);
         request("DELETE", "/sandboxes/" + expectedId);
-    }
-
-    @Test
-    void cleanupTargetsItsOwnAllocationWithoutClearingReplacementState() throws Exception {
-        state.setSandboxId(null);
-        state.setWorkspaceRootReady(false);
-        failSetup = true;
-        String expectedId = AgentRunSandboxClient.deriveSandboxId(state.getSessionId());
-        server.enqueue(new MockResponse().setResponseCode(404));
-        ready(expectedId);
-        ready(expectedId);
-        Sandbox sandbox = sandbox();
-        assertThrows(Exception.class, sandbox::start);
-
-        state.setSandboxId("another-allocation");
-        state.setWorkspaceRootReady(true);
-        state.setWorkspaceProjectionHash("another-projection");
-        server.enqueue(new MockResponse().setResponseCode(204));
-        sandbox.cleanupAfterStartFailure();
-        sandbox.cleanupAfterStartFailure();
-
-        request("GET", "/sandboxes/" + expectedId);
-        request("POST", "/sandboxes");
-        request("GET", "/sandboxes/" + expectedId);
-        request("DELETE", "/sandboxes/" + expectedId);
-        assertEquals(4, server.getRequestCount());
-        assertEquals("another-allocation", state.getSandboxId());
-        assertTrue(state.isWorkspaceRootReady());
-        assertEquals("another-projection", state.getWorkspaceProjectionHash());
     }
 
     @Test

@@ -333,9 +333,16 @@ public class AgentRunSandbox extends AbstractBaseSandbox {
     }
 
     private void createAndWaitSandbox(String id) throws Exception {
+        try {
+            http.createSandbox(id);
+        } catch (Exception e) {
+            // This path follows a GET 404. A failed POST, including 409 Conflict, does not
+            // prove that this start owns the remote sandbox.
+            arState.setSandboxId(null);
+            throw e;
+        }
         arState.setSandboxId(id);
         sandboxCreatedDuringStart = id;
-        http.createSandbox(id);
         http.waitUntilReady(id, START_WAIT_SECONDS);
     }
 
