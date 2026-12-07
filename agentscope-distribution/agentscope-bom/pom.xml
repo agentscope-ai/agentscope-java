@@ -115,11 +115,6 @@
             </dependency>
             <dependency>
                 <groupId>io.agentscope</groupId>
-                <artifactId>agentscope-extensions-durable-http</artifactId>
-                <version>${project.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>io.agentscope</groupId>
                 <artifactId>agentscope-extensions-durable-sandbox</artifactId>
                 <version>${project.version}</version>
             </dependency>
@@ -511,6 +506,16 @@
             </dependency>
 
             <!-- AgentScope AGUI Spring Boot Starter -->
+            <dependency>
+                <groupId>io.agentscope</groupId>
+                <artifactId>agentscope-durable-webflux-spring-boot-starter</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.agentscope</groupId>
+                <artifactId>agentscope-durable-webmvc-spring-boot-starter</artifactId>
+                <version>${project.version}</version>
+            </dependency>
             <dependency>
                 <groupId>io.agentscope</groupId>
                 <artifactId>agentscope-agui-spring-boot-starter</artifactId>

@@ -37,19 +37,18 @@ AgentScope Harness adapter、Claude Managed Agents 事件 adapter 与 AG-UI 事�
 AgentScope adapter 依赖 runtime、Core 和 Harness；
 worker 仅依赖 runtime（以上不含测试依赖）。不再有独立的 codec 制品。
 
-- Brain 使用 `AgentScopeAdapter` 驱动原生 Agent，`DurableRuntime` 管理 Turn 调度与恢复。
+- `agentscope-durable-runtime` 独立于 Spring 实现 Durable 协议。提供 HTTP 服务的 Spring Boot 宿主可选用 MVC 或 WebFlux starter，挂载公共 Agent API 或 Hands 私有通道。Brain 使用 `AgentScopeAdapter` 驱动原生 Agent，`DurableRuntime` 管理 Turn 调度与恢复。
 - 只处理 checkpoint 的后端使用 `agentscope-durable-adapter-harness-agentscope` 中的
   `io.agentscope.durable.codec.agentscope.AgentScopeCheckpoints` 和
   `AgentScopeCheckpointCodec.STATE_VERSION`。这些 codec 操作不构造或启动 Agent，
   但引入制品会带入 Harness 依赖。codec 准备并校验原生 baseline，
   `SessionBackend` 负责事务安装及目标空闲/位置检查。
-- `agentscope-durable-worker` 同时提供调用侧可靠交付和 Hands 执行管理。
-  `QueuedExecutor` 部署在 Brain 或 Backend 服务中，持久化命令、接收结果并交给 Backend；
+- `agentscope-durable-runtime` 的 `QueuedExecutor` 部署在 Brain 或 Backend 服务中，
+  持久化命令并将收到的结果交给 Backend。
   `WorkerRuntime` 配合 `ExecutionStore` 部署在 Hands，管理工具执行、恢复、取消和输出。
   `BatchExecutor` 组合子工具执行。引入 worker JAR 不等于启动 Hands。
-- 本地宿主可将这些对象放在同一 JVM。独立部署时，由 HTTP/RocketMQ 扩展连接边界；
-  RocketMQ 扩展两侧都依赖 worker，分别装配 `RocketMqRemoteExecutor` 和 `RocketMqWorker`。
-  不需要为了区分部署角色再拆分库模块。
+- 本地宿主可将这些对象放在同一 JVM。独立部署可使用内置 HTTP 通道，也可选用
+  RocketMQ 扩展，在两端分别装配 `RocketMqRemoteExecutor` 和 `RocketMqWorker`。
 
 ## 嵌入宿主
 
@@ -352,13 +351,34 @@ checkpoint 恢复使用 `agentscope-durable-adapter-harness-agentscope` 内的 c
 fork 指向同 namespace 下的其他 Thread，并继承源定义版本；目标 Session 必须已存在。
 目标 Thread 的恢复事件进入目标 Session 的时间线；继承的原生对话历史属于私有恢复状态，不伪造历史公开事件。
 
-HTTP 服务可以挂载 `DurableRuntimeHandler(api, authorizer)` 和
-`SessionEventHandler(api, authorizer)`。authorizer 必须校验可信身份、namespace 和 Session；
-fork 分别授权源与目标。公开 handler 只接受用户操作，拒绝 claim/commit/原生状态等内部操作。
-其他 Web 框架可直接调用 Runtime；HTTP 并非必选组件。
+在提供 HTTP 服务的 Spring Boot 应用中选择一个 Durable starter。Servlet 应用引入
+`io.agentscope:agentscope-durable-webmvc-spring-boot-starter`，响应式应用引入
+`io.agentscope:agentscope-durable-webflux-spring-boot-starter`。两者分别提供 `DurableWebMvc` 和
+`DurableWebFlux` Bean，由应用按需注册路由。嵌入式 Runtime、纯 MQ Brain 和主动连接 Brain 的 Hands 都无需引入这两个 starter。宿主通过
+authorizer 校验可信身份、namespace 和 Session，fork 分别授权源与目标。公开路由只接受
+用户操作，拒绝 claim、commit 和原生状态访问等内部操作。
 
 ```java
-import io.agentscope.extensions.durable.http.DurableHttp;
+import io.agentscope.durable.DurableRuntime;
+import io.agentscope.durable.http.DurableHttpApi.Authorizer;
+import io.agentscope.extensions.durable.webflux.DurableWebFlux;
+import org.springframework.web.reactive.function.server.ServerRequest;
+import org.springframework.context.annotation.Bean;
+import org.springframework.web.reactive.function.server.RouterFunction;
+import org.springframework.web.reactive.function.server.ServerResponse;
+
+@Bean
+RouterFunction<ServerResponse> durableRoutes(
+        DurableWebFlux web, DurableRuntime api, Authorizer<ServerRequest> authorizer) {
+    return web.publicApi("/api", "/events", api, authorizer);
+}
+```
+
+监听地址、端口和 HTTP 服务的生命周期由 Spring Boot 管理。
+WebFlux 异步等待 SSE 事件，阻塞式 Backend 调用交给有界 I/O 调度器。MVC 在 Servlet 异步任务上写出 SSE。两者共用 Durable 事件帧和断线重连游标。MVC starter 默认用独立线程池处理最多 64 条并发流，宿主可提供名为 `durableMvcStreamExecutor` 的 `AsyncTaskExecutor` 调整上限。嵌入式 Java 应用可直接调用 Runtime。
+
+```java
+import io.agentscope.durable.http.DurableHttp;
 import java.net.URI;
 
 var web = DurableRuntime.builder()
@@ -509,8 +529,8 @@ var backend = PostgresBackend.builder()
         .build();
 ```
 
-每个 API 实例使用一条直连或 Session 池化的 PostgreSQL 监听连接，继续使用现有
-`SessionEventHandler` 或 Claude 事件 handler。处理器先订阅，再读初始游标，之后
+每个 API 实例使用一条直连或 Session 池化的 PostgreSQL 监听连接。Durable WebFlux 和
+Claude 事件入口先订阅，再读初始游标，之后
 在内存中按 Session 扇出已提交事件。Session 提交索引固定不同 Thread 写入的顺序，
 按 Thread 过滤的连接继续使用原 Thread 游标。事件和提交水位在同一事务保存，
 PostgreSQL 在提交后发送通知。
@@ -554,22 +574,26 @@ var worker = WorkerRuntime.builder()
 | --- | --- |
 | 最简本地 | 直接注册 Executor，不启用 Worker 或 MQ |
 | 同 JVM Worker | 注册 `worker.localExecutor()`，WorkerRuntime 的执行账本可使用 SQLite |
-| HTTP Sidecar / 独立服务 | HttpExecutor → ExecutorHandler → `worker.localExecutor()` → WorkerRuntime |
+| HTTP Sidecar / 独立服务 | HttpExecutor → `DurableWebFlux.executor(...)` → `worker.localExecutor()` |
 | 独立 MQ Worker | RocketMqRemoteExecutor → 命令队列 → RocketMqWorker → 执行更新队列 |
 | Worker 主动连接 HTTP | SseHandsExecutor → 持久命令 → SseHandsWorker → HTTP 结果 |
 
 ### Worker 主动连接的 SSE
 
-HTTP 扩展提供 `SseHandsExecutor` 和 `SseHandsWorker`。Worker 建立一条出站命令流，
+`agentscope-durable-runtime` 提供 `SseHandsExecutor`，`agentscope-durable-worker` 自带 `SseHandsWorker`。
+Worker 建立一条出站命令流，
 可以并发执行多个 Session 的工具。Brain 与 Hands 池各自持久化账本，同一侧的多个副本
 共享该侧 PostgreSQL 记录。Brain 直接使用数据库发现 Turn，装配时省略
 `RocketMqTurnScheduler`。
 
 将 `new SseHandsExecutor()` 注册为 Brain 的 `hands` Executor。在 Brain 或共享其
-SessionBackend 的服务中，将 `remote.handler(authorizer)` 挂载到 `/internal/hands/`
-等私有路径。启动 Brain Runtime 派发已持久化的工作。HTTP 服务须给长连接和普通 POST
-预留并发容量。配置 TLS，关闭代理响应缓冲，并给每个请求校验 Worker 池身份。
+SessionBackend 的内部服务上挂载
+`web.hands("/internal/hands/", remote, authorizer)`。启动 Brain Runtime 后，
+它会派发已持久化的工作。配置 TLS，关闭代理响应缓冲，并给每个请求校验 Worker 池身份。
 授权回调收到空 Session 时先检查池身份。受理回执和结果还会带目标 Session 调用该回调。
+
+WebFlux 宿主通过 Reactor Netty 异步写出命令流，邮箱读取及回执、结果事务交给有界 I/O 调度器。公共 API 路由
+与 Hands 私有路由可独立注册。Hands 进程直接使用 Worker 模块的出站客户端。
 
 在 Hands 侧用 `SseHandsWorker.builder(baseUri, "hands", handsRecords, resolver)` 构建并
 调用 `start()`。在 `baseUri` 末尾保留斜杠。通过 `transport(client, headers)` 传递凭据，
@@ -881,7 +905,7 @@ normalizers))` 配置有序的工具策略和结果规范化回调。可以运�
 构造 `CommittedEventOutbox`。调用 `capture(limit)` 原子保存一页事件和游标，再由应用 Worker
 调用 `deliver(receiver)`。投递失败后使用原事件 ID 重试，接收方可用该 ID 去重。投递超时应
 小于配置的租期。若尚未保存的历史已被裁剪，采集会报告游标过期，由应用决定如何重新同步。
-通过 HTTP 投递时，可将 Durable HTTP 扩展的 `DurableWebhookPublisher` 传给 `deliver`。
+通过 HTTP 投递时，可将 Runtime 模块中的 `DurableWebhookPublisher` 传给 `deliver`。
 它只发送事件 ID、类型、资源 ID、序号、游标和提交时间，并添加 Standard Webhooks
 请求头和 HMAC-SHA256 签名。接收方可通过授权 API 取资源当前状态，或从上次已应用
 游标继续补读历史。先验证签名和时间，再用重试时保持稳定的 `webhook-id` 去重。
@@ -1004,8 +1028,7 @@ Run 快照仍带所属 Turn 的逻辑状态，投影只保留当前关联该 Run
 `mainThread().getTurn(turnId)` 获取主 Thread 的任务；查询、历史和事件均不认领或执行任务。
 快照包含 Turn 视图和公共投影，私有原生恢复点保留在后端内部。
 
-HTTP 扩展提供 Backend/Executor 客户端与可挂载 handler。
-`SessionEventHandler` 复用同一套重放/确认客户端；
+Runtime 模块提供 Backend 和 Executor HTTP 客户端。宿主用所选 starter 的 `backend(...)` 和 `executor(...)` 挂载内部服务。两种 starter 共用 Durable 的重放与游标逻辑。
 `SseEventWriter(OutputStream)` 可用于其他 Java HTTP 服务器。
 写入/flush 失败不确认该事件。初始游标过期返回 HTTP 410，
 流中途过期发送 `resync`，客户端重新获取同一过滤范围的快照后连接。
@@ -1105,14 +1128,25 @@ new NativeToolReconciliation(requestId, evidenceRef, List.of(result))
 
 ## Brain 与 Hands 共用冻结工具
 
-AgentScope Adapter 与 Worker 使用同一份 `ToolBinding` 目录。绑定固定 schema、
-定义版本、路由和私有目标，调用携带其摘要。目标保存凭据引用；宿主解析密钥并授权 Worker 边界。
+部署时配置工具契约。Brain 给每个 Agent 注册允许使用的工具子集，Hands 安装对应的契约和执行器。请求携带参数和绑定摘要，摘要涵盖工具名、版本、schema、路由和私有目标。独立开发的两个应用可以读取同一份版本化的契约数据。
 
-原生工具通过 `AgentScopeToolExecutor.binding(tool, version, route, target)` 生成绑定，
-交给 `AgentScopeAdapter.forReAct(factory, bindings)` 或 `forHarness`；
-WorkerRuntime 注册 `new AgentScopeToolExecutor(toolkit, bindings, timeout)`。
-Brain 工厂可使用空 Toolkit，由 Adapter 注册 schema。Hands 保留 Toolkit 参数校验、
-预设参数和默认上下文；Executor 使用期间保持工具注册不变。Brain 权限和宿主 Worker 授权均须生效。
+```java
+var agent = AgentScopeAdapter.forReAct(ctx -> agentBuilder(ctx), List.of(runTests, getDiff));
+```
+
+在 Hands 安装每个绑定，将解析器交给 SSE 或 RocketMQ Worker。这里的 `runTests` 是 `SandboxOperation.EXEC` 绑定，`getDiff` 由 `McpExecutor.binding(...)` 从 Git MCP Server 的工具描述生成。宿主负责为 Session 选择工作区并从 `McpConnections` 借出已授权的 Git 服务连接。
+
+```java
+var mcp = McpExecutor.pooled(getDiff, request -> gitConnectionFor(request.session()),
+        Duration.ofSeconds(30));
+var resolver = new HandsToolResolver(Map.of(
+        runTests, request -> sandboxes.executor(sandboxFor(request.session()), runTests),
+        getDiff, request -> mcp));
+```
+
+解析器先校验工具名、路由和摘要，再选择资源。宿主在接纳命令时校验命名空间和操作权限。MCP 调用使用绑定的远端工具名和本次参数，并校验服务端实际工具描述。只有沙箱调用会选择工作区。给另一个 Agent 开放已授权的绑定，只需修改 Brain 配置。增加绑定、权限或服务连接时，先由部署方在 Hands 配置生效，再由 Brain 开放给 Agent。
+
+自定义 Java 工具由用户在 Hands 部署实现。用 Hands 的 `Toolkit` 注册方法，通过 `AgentScopeToolExecutor.onHands(toolkit, name, version, route)` 生成契约，用 `new AgentScopeToolExecutor(toolkit, List.of(binding), timeout)` 绑定实现。将版本化契约交给 Brain，由 Agent 注册。Hands 在启动时检查已部署实现的 schema。仅在 Brain Toolkit 注册的普通工具仍在 Brain 本地执行。
 
 原生内容、元数据和显式结果状态在交接中保留；普通已完成返回值遵循 AgentScope 终态判定。
 调用异常、空返回或挂起仍表示结果未确认。`ToolCallParam.propagateErrors(true)` 使 Toolkit
@@ -1201,22 +1235,22 @@ RocketMqWorker 还会等待已受理的 MQ 回调和待发布事件。宿主应�
 Java 示例位于 `agentscope-examples/durable`，归属 Examples Maven 聚合模块。
 Durable 的 `durable-standalone` profile 也显式纳入这些示例，用于独立构建和检查。
 每个场景的启动器位于 `agentscope-examples/durable/{integrated|brain-hands}/{scenario}/run.sh`。
-integrated 包含 quickstart、http-server 和 tool-in-sandbox；brain-hands 包含 `echo-tool`（RocketMQ 消息队列）、`sse-echo-tool`（SSE/HTTP）和 `tool-in-sandbox`（RocketMQ 或 SSE/HTTP）。
+integrated 包含 quickstart、http-server 和 tool-in-sandbox；brain-hands 包含 `sse-sandbox-tests`（通过 SSE 执行沙箱测试）、`tool-in-sandbox`（通过 RocketMQ 或 SSE 恢复沙箱执行）和 `mcp-tool`（通过 RocketMQ Hands 查询 MCP 服务）。
 从仓库根目录运行：
 
 ```sh
 bash agentscope-examples/durable/integrated/quickstart/run.sh
 bash agentscope-examples/durable/integrated/http-server/run.sh
 bash agentscope-examples/durable/integrated/tool-in-sandbox/run.sh
-bash agentscope-examples/durable/brain-hands/echo-tool/run.sh --compile-only
+bash agentscope-examples/durable/brain-hands/mcp-tool/run.sh --compile-only
 bash agentscope-examples/durable/brain-hands/tool-in-sandbox/run.sh --compile-only
 ```
 
-运行 SSE Echo 示例时，在终端一启动 Brain。看到监听地址后，在终端二启动 Hands。示例使用离线模型和两个独立的 SQLite 存储。
+运行 SSE 沙箱测试示例时，在终端一启动 Brain。看到监听地址后，在终端二启动 Hands。模型离线运行，Hands 使用 Python 3 和 POSIX shell 运行工作区 doctest。
 
 ```sh
-bash agentscope-examples/durable/brain-hands/sse-echo-tool/run.sh brain http://127.0.0.1:8088/hands/
-bash agentscope-examples/durable/brain-hands/sse-echo-tool/run.sh hands http://127.0.0.1:8088/hands/
+bash agentscope-examples/durable/brain-hands/sse-sandbox-tests/run.sh brain http://127.0.0.1:8088/hands/
+bash agentscope-examples/durable/brain-hands/sse-sandbox-tests/run.sh hands http://127.0.0.1:8088/hands/
 ```
 
 一体式 tool-in-sandbox 启动器依次运行 `start`、`resume` 两个 JVM，每个 JVM 内同时装配 Brain 和 Hands。
@@ -1359,10 +1393,11 @@ Durable Backend 上运行的 Agent 创建的 Job。
 
 #### 远端子 Agent Job
 
-子 Agent 运行在独立的 Durable 部署时，在远端挂载 `DurableRuntimeHandler`，启动远端执行
-Runtime，为每个调用方部署分配独立的委派 Session namespace，并通过 authorizer 授权。需要 SSE
-的客户端可以访问 `SessionEventHandler`。由远端注册并运行 `code-review`。父端宿主用
-`agentscope-extensions-durable-http` 配好工程团队的连接后，Router 即可按名称引用远端 Worker，和本地的 `fix` 一起声明。
+子 Agent 运行在独立的 Durable 部署时，在远端挂载 `DurableWebFlux.operations(...)`，启动远端
+执行 Runtime，为每个调用方部署分配独立的委派 Session namespace，并通过 authorizer 授权。
+需要 SSE 时也可挂载 `DurableWebFlux.events(...)`。由远端注册并运行 `code-review`。父端用
+`agentscope-durable-runtime` 中的 `RemoteSubagentAdapter` 配好远端连接后，Router 即可按名称
+引用远端 Worker，和本地的 `fix` 一起声明。
 
 ```java
 var remote = DurableRuntime.builder()
@@ -1395,7 +1430,7 @@ authenticate, recordStore)`。返回的 `ThreadBinding` 用于 `DurableSubagentT
 服务端凭据由宿主通过 `authenticate` 提供。远端 Job 的 `remote.confirmed` 标记最近状态是否
 完成对账。
 
-要启用 Webhook，将共享的 `RecordStore` 作为上例 `RemoteSubagentAdapter` 构造器的最后一个参数，再在父端挂载 `RemoteSubagentWebhookHandler`。用相同的端点 ID
+要启用 Webhook，将共享的 `RecordStore` 作为上例 `RemoteSubagentAdapter` 构造器的最后一个参数，再在父端用 `DurableWebFlux.webhook(...)` 挂载 `RemoteSubagentWebhookHandler`。用相同的端点 ID
 和记录存储配置 Adapter 与接收端。远端用 `CommittedEventOutbox` 和 `DurableWebhookPublisher`
 投递签名事件，父端验签并按事件 ID 幂等触发对账。结果、审批与状态仍从远端公共 API
 确认，漏投时由持久轮询补偿。
