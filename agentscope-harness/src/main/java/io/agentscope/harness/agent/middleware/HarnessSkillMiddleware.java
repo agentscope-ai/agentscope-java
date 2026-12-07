@@ -364,13 +364,17 @@ public class HarnessSkillMiddleware implements HarnessRuntimeMiddleware {
 
     private void installEmptyCatalog(RuntimeContext ctx, Toolkit toolkit) {
         runtime.install(SkillCatalog.empty(), ctx, toolkit);
-        registerSkillsMaterial(
-                ctx,
+        String note =
                 hasSkillLoader(ctx, toolkit)
                         ? "No skills are available for this request. Do not call "
                                 + SkillLoadTool.TOOL_NAME
                                 + "."
-                        : "");
+                        : "";
+        WorkspaceContextMaterials.register(
+                ctx,
+                List.of(
+                        ContextItem.instruction(
+                                "skills", HarnessContextBuilder.SKILL_CATALOG_SOURCE_ID, note)));
     }
 
     private static boolean hasSkillLoader(RuntimeContext ctx, Toolkit toolkit) {
