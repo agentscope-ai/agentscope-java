@@ -1,5 +1,7 @@
 ---
-title: "Build Agent Harnesses with JEV"
+title: "JEV guide"
+sidebarTitle: JEV
+description: "Choose a JEV guide for evaluation, context management, tool use, routing, and operations."
 zh_link: /dev/zh/docs/harness/jev/index
 ---
 
@@ -10,20 +12,39 @@ This guide covers the dev version. Its APIs and examples may differ from release
 
 JEV supplies typed decisions where a Harness needs semantic judgment: which tools fit, whether an answer has evidence, which history to retain or when a task needs verification. Call components directly or integrate them into Agent execution as middleware or read-only tools.
 
+## Getting started
+
+Start with the [decision types and outcomes](/dev/en/docs/harness/jev/concepts), then [run the offline example](/dev/en/docs/harness/jev/guides/agent-integration-example) to see an agent revise a draft. To make the same calls from your application, follow the [client guide](/dev/en/docs/harness/jev/guides/client).
+
 ## Capabilities
 
-| Area | Typical task | Guides |
-|---|---|---|
-| Trace evaluation and reusable definitions | Check tool use, grounding and requirement coverage with shared offline and online metrics | [Review definitions](/dev/en/docs/harness/jev/guides/judge-api), [trace evaluation](/dev/en/docs/harness/jev/guides/trace-evaluation-api), [custom metrics](/dev/en/docs/harness/jev/guides/metric-definitions), [batch evaluation](/dev/en/docs/harness/jev/guides/evaluator-api) |
-| Context management and recovery | Preserve constraints, reduce tool history and recover original material | [Compaction and archives](/dev/en/docs/harness/jev/guides/context-compaction-api), [explicit exchange planning](/dev/en/docs/harness/jev/guides/context-planner-api), [memory admission](/dev/en/docs/harness/jev/guides/memory-api) |
-| Progress and delivery supervision | Observe drift, stalls, missing verification and readiness for review | [Continuous supervision](/dev/en/docs/harness/jev/guides/supervision-api), [verification evidence](/dev/en/docs/harness/jev/guides/supervision-evidence), [checkpoint review](/dev/en/docs/harness/jev/guides/task-review) |
-| Tool selection and execution guards | Narrow a large catalog; check proposed refunds or outbound messages | [Tool selection](/dev/en/docs/harness/jev/guides/tool-selection-api), [pre-execution guards](/dev/en/docs/harness/jev/guides/tool-guard-api) |
-| Model, stage and team routing | Choose candidates by complexity, tools, capacity and quota | [Per-call routing](/dev/en/docs/harness/jev/guides/model-routing-api), [explicit stages](/dev/en/docs/harness/jev/guides/phase-routing-api), [team recommendations](/dev/en/docs/harness/jev/guides/team-routing) |
-| Retrieval and knowledge answers | Filter injection, retain conflicting evidence, rerank results and check grounding | [Evidence processing](/dev/en/docs/harness/jev/guides/evidence-pipeline-api), [relevance and grounding](/dev/en/docs/harness/jev/guides/rag-api), [Knowledge adapter](/dev/en/docs/harness/jev/guides/knowledge-adapter-api) |
-| Content screening and answer revision | Screen input/output before publication; revise only rejected drafts | [Content guardrails](/dev/en/docs/harness/jev/guides/content-guardrail-api), [Agent answer revision](/dev/en/docs/harness/jev/guides/answer-refinement-api), [standalone draft pipeline](/dev/en/docs/harness/jev/guides/draft-pipeline-api) |
-| Code review and evidence location | Screen diffs or source snapshots for risk and locate evidence | [Staged code review](/dev/en/docs/harness/jev/guides/code-review-api) |
-| Read-only browser navigation and verification | Follow visible links to find information on authorized pages | [Browser execution](/dev/en/docs/harness/jev/guides/browser-execution-api), [action proposals only](/dev/en/docs/harness/jev/guides/browser-proposals) |
-| Business classification and support | Route multiple requests and check conditional refunds and reply promises | [Candidate classification](/dev/en/docs/harness/jev/guides/application-api), [support review](/dev/en/docs/harness/jev/guides/support-api) |
+### Evaluate a run and supervise a task
+
+- Decide what counts as a good answer or a successful tool call. [Review criteria](/dev/en/docs/harness/jev/guides/judge-api) · [Reusable metrics](/dev/en/docs/harness/jev/guides/metric-definitions)
+- Inspect a single run or compare a baseline with a JEV-assisted workflow. [Trace evaluation](/dev/en/docs/harness/jev/guides/trace-evaluation-api) · [Batch evaluation](/dev/en/docs/harness/jev/guides/evaluator-api) · [Harness and backend benchmarks](/dev/en/docs/harness/jev/evaluation)
+- Watch for stalled work and check a deliverable before accepting it. [Continuous supervision](/dev/en/docs/harness/jev/guides/supervision-api) · [Verification evidence](/dev/en/docs/harness/jev/guides/supervision-evidence) · [Checkpoint review](/dev/en/docs/harness/jev/guides/task-review)
+
+### Manage context and retrieved evidence
+
+- Keep relevant tool history in the conversation and recover source material on demand. [Context compaction](/dev/en/docs/harness/jev/guides/context-compaction-api) · [Retention planning](/dev/en/docs/harness/jev/guides/context-planner-api) · [Archive and restore](/dev/en/docs/harness/jev/guides/context-archive)
+- Check whether a fact belongs in long-term memory and whether it conflicts with an existing entry. [Memory admission](/dev/en/docs/harness/jev/guides/memory-api)
+- Filter and rank retrieved passages, then check the evidence supporting an answer. [Evidence processing](/dev/en/docs/harness/jev/guides/evidence-pipeline-api) · [Relevance and grounding](/dev/en/docs/harness/jev/guides/rag-api) · [Connect a Knowledge retriever](/dev/en/docs/harness/jev/guides/knowledge-adapter-api)
+
+### Select tools and route work
+
+- Narrow a large tool catalog and check proposed actions such as refunds before execution. [Tool selection](/dev/en/docs/harness/jev/guides/tool-selection-api) · [Execution guards](/dev/en/docs/harness/jev/guides/tool-guard-api)
+- Choose a model for one call or assign a stage to a model or team. [Model routing](/dev/en/docs/harness/jev/guides/model-routing-api) · [Stage routing](/dev/en/docs/harness/jev/guides/phase-routing-api) · [Team selection](/dev/en/docs/harness/jev/guides/team-routing)
+
+### Review content and actions
+
+- Screen content and revise drafts that fail review. [Content guardrails](/dev/en/docs/harness/jev/guides/content-guardrail-api) · [Agent answer revision](/dev/en/docs/harness/jev/guides/answer-refinement-api) · [Standalone draft review](/dev/en/docs/harness/jev/guides/draft-pipeline-api)
+- Locate evidence for a finding in a diff or source snapshot. [Code review](/dev/en/docs/harness/jev/guides/code-review-api)
+- Propose browser actions or follow visible links to verify completion. [Action proposals](/dev/en/docs/harness/jev/guides/browser-proposals) · [Read-only browser execution](/dev/en/docs/harness/jev/guides/browser-execution-api)
+- Classify a request and review the reply for conditions or commitments. [Candidate classification](/dev/en/docs/harness/jev/guides/application-api) · [Customer support review](/dev/en/docs/harness/jev/guides/support-api)
+
+## SDK and operations
+
+Find Java classes and packages in the [SDK reference](/dev/en/docs/harness/jev/sdk-reference). To run checks alongside your agent, [configure execution modes](/dev/en/docs/harness/jev/guides/harness-runtime), then [set budgets and inspect decision records](/dev/en/docs/harness/jev/operations).
 
 ## Combine checks in a support workflow
 

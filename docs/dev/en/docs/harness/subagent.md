@@ -134,7 +134,7 @@ Both `agent_spawn` and `agent_send` accept the optional boolean `wake_on_complet
 
 When `asyncToolTimeout` offloads a call, a subagent's acceptance or timeout-promotion receipt stays available in the inbox. The subagent's terminal result owns the wakeup. Another tool in the same batch can still wake the session. Custom task repositories using the five-argument completion callback should pass back the task's submission `RuntimeContext`. Repositories restoring tasks can persist the policy and pass it to the six-argument callback.
 
-For Durable execution, list workers with `SubagentDeclaration.async(...)` on a `HarnessAgent.definition(...)` and register the root. The host installs the Job tools and can recover interrupted work. See [Durable Harness](./durable#detached-jobs).
+For Durable execution, list workers with `SubagentDeclaration.async(...)` on a `HarnessAgent.definition(...)` and register the root. The host installs the Job tools and can recover interrupted work. See [Durable Harness](/dev/en/docs/durable/super-agent/jobs#detached-jobs).
 
 With a shared workspace bus, upgrade the dispatchers and the Harness processes that read the completion inbox before upgrading the processes that publish completions. Existing wakeup queue entries are still drained during the upgrade.
 
@@ -394,7 +394,7 @@ in-process task handles and Gateway serialization. With a persistent workspace, 
 lookup can resume polling an already accepted remote `/tasks` task by its saved `task_id`. This
 lookup can also recover a completed result. The parent needs an active poller for Gateway wakeup,
 and a local child executor is tied to the process that started it. For background reconciliation and
-wakeup after parent restarts, use [Durable remote subagent jobs](/dev/en/docs/harness/durable#remote-subagent-jobs).
+wakeup after parent restarts, use [Durable remote subagent jobs](/dev/en/docs/durable/super-agent/remote-workers#remote-subagent-jobs).
 
 Just set `url` + optional `headers` and the subagent runs through a remote HTTP service (Agent Protocol):
 
