@@ -413,6 +413,13 @@
                 <version>${project.version}</version>
             </dependency>
 
+            <!-- AgentScope Bailian Decision Model Extension -->
+            <dependency>
+                <groupId>io.agentscope</groupId>
+                <artifactId>agentscope-extensions-bailian-decision</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+
             <!-- AgentScope OpenAI Model Extension -->
             <dependency>
                 <groupId>io.agentscope</groupId>
