@@ -315,8 +315,7 @@ public class HarnessSkillMiddleware implements HarnessRuntimeMiddleware {
 
         Map<String, RepoBound> merged = skillsForCall(ctx);
         if (merged.isEmpty()) {
-            runtime.install(SkillCatalog.empty(), ctx, agentToolkit);
-            registerSkillsMaterial(ctx, "");
+            installEmptyCatalog(ctx, agentToolkit);
             return Mono.just(currentPrompt);
         }
 
@@ -324,8 +323,7 @@ public class HarnessSkillMiddleware implements HarnessRuntimeMiddleware {
         List<RepoBound> enabled =
                 applyCapabilityFilter(applySkillFilter(visible, effectiveFilter(ctx)), ctx);
         if (enabled.isEmpty()) {
-            runtime.install(SkillCatalog.empty(), ctx, agentToolkit);
-            registerSkillsMaterial(ctx, "");
+            installEmptyCatalog(ctx, agentToolkit);
             return Mono.just(currentPrompt);
         }
 
@@ -357,17 +355,33 @@ public class HarnessSkillMiddleware implements HarnessRuntimeMiddleware {
         SkillCatalog catalog = SkillCatalog.of(entries);
         runtime.install(catalog, ctx, agentToolkit);
 
-        boolean canDiscover =
-                agentToolkit != null
-                        && agentToolkit.getTool(SkillLoadTool.TOOL_NAME, ctx.getToolRequestConfig())
-                                instanceof SkillLoadTool;
-        registerSkillsMaterial(ctx, runtime.renderPrompt(catalog, SkillFilter.all(), canDiscover));
+        registerSkillsMaterial(
+                ctx,
+                runtime.renderPrompt(
+                        catalog, SkillFilter.all(), hasSkillLoader(ctx, agentToolkit)));
         return Mono.just(currentPrompt);
+    }
+
+    private void installEmptyCatalog(RuntimeContext ctx, Toolkit toolkit) {
+        runtime.install(SkillCatalog.empty(), ctx, toolkit);
+        registerSkillsMaterial(
+                ctx,
+                hasSkillLoader(ctx, toolkit)
+                        ? "No skills are available for this request. Do not call "
+                                + SkillLoadTool.TOOL_NAME
+                                + "."
+                        : "");
+    }
+
+    private static boolean hasSkillLoader(RuntimeContext ctx, Toolkit toolkit) {
+        return toolkit != null
+                && toolkit.getTool(SkillLoadTool.TOOL_NAME, ctx.getToolRequestConfig())
+                        instanceof SkillLoadTool;
     }
 
     /**
      * Register the catalog as required material so skill discovery survives history compaction.
-     * A blank item replaces the previous catalog when no skills are visible.
+     * Each request replaces the previous skills material, including when its catalog is empty.
      */
     private static void registerSkillsMaterial(RuntimeContext ctx, String block) {
         WorkspaceContextMaterials.register(

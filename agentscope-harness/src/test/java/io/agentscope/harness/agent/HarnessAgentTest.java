@@ -649,6 +649,37 @@ class HarnessAgentTest {
     }
 
     @Test
+    void emptySkillNoteReachesModelUntilAWorkspaceSkillAppears() throws IOException {
+        Files.createDirectories(workspace.resolve("skills"));
+        RecordingModel model = new RecordingModel();
+        RuntimeContext context = RuntimeContext.builder().sessionId("empty-skills").build();
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("catalog-test")
+                        .model(model)
+                        .workspace(workspace)
+                        .journalEnabled(false)
+                        .stateStore(new InMemoryAgentStateStore())
+                        .disableFilesystemTools()
+                        .disableShellTool()
+                        .disableMemoryHooks()
+                        .disableSubagents()
+                        .disableCompaction()
+                        .build()) {
+            agent.call(userText("first turn"), context).block(Duration.ofSeconds(20));
+            writeWorkspaceSkill("New catalog entry");
+            agent.call(userText("second turn"), context).block(Duration.ofSeconds(20));
+        }
+        String note =
+                "No skills are available for this request. Do not call load_skill_through_path.";
+        assertEquals(2, model.inputs().size());
+        assertTrue(joinAllText(model.inputs().get(0)).contains(note));
+        String second = joinAllText(model.inputs().get(1));
+        assertTrue(second.contains("New catalog entry"));
+        assertFalse(second.contains(note));
+    }
+
+    @Test
     void skillCatalogPrecedesGrowingHistoryAndChangingRuntimeState() throws IOException {
         writeWorkspaceSkill("Catalog entry");
         RecordingModel model = new RecordingModel();
