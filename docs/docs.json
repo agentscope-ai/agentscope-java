@@ -675,6 +675,7 @@
                   {
                     "group": "Publications",
                     "pages": [
+                      "v2.1.0-beta2/zh/blogs/agentscope-durable-super-agent",
                       "v2.1.0-beta2/zh/blogs/agentscope-durable",
                       "v2.1.0-beta2/zh/blogs/durable-agent-deep-dive",
                       "v2.1.0-beta2/zh/blogs/agent-as-a-service-architecture",
@@ -4211,6 +4212,7 @@
                   {
                     "group": "内容发布",
                     "pages": [
+                      "v2.1.0-beta2/zh/blogs/agentscope-durable-super-agent",
                       "v2.1.0-beta2/zh/blogs/agentscope-durable",
                       "v2.1.0-beta2/zh/blogs/durable-agent-deep-dive",
                       "v2.1.0-beta2/zh/blogs/agent-as-a-service-architecture",
