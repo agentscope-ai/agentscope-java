@@ -34,13 +34,16 @@ import io.agentscope.durable.DurableTypes.Frame;
 import io.agentscope.durable.DurableTypes.HarnessSelector;
 import io.agentscope.durable.DurableTypes.HistoryPage;
 import io.agentscope.durable.DurableTypes.Interaction;
+import io.agentscope.durable.DurableTypes.JobAction;
+import io.agentscope.durable.DurableTypes.JobCommand;
+import io.agentscope.durable.DurableTypes.JobCommandReceipt;
+import io.agentscope.durable.DurableTypes.JobPage;
 import io.agentscope.durable.DurableTypes.JobView;
 import io.agentscope.durable.DurableTypes.JournalHead;
 import io.agentscope.durable.DurableTypes.Lease;
 import io.agentscope.durable.DurableTypes.LeaseControl;
 import io.agentscope.durable.DurableTypes.ModelCallPage;
 import io.agentscope.durable.DurableTypes.ModelCallView;
-import io.agentscope.durable.DurableTypes.OutputPage;
 import io.agentscope.durable.DurableTypes.RecoveryView;
 import io.agentscope.durable.DurableTypes.Restoration;
 import io.agentscope.durable.DurableTypes.RunPage;
@@ -166,6 +169,11 @@ final class NotifyingSessionBackend implements SessionBackend {
         } catch (RuntimeException reportingError) {
             logFailure(session, reportingError);
         }
+    }
+
+    @Override
+    public SessionEventPush sessionEventPush(SessionKey session) {
+        return delegate.sessionEventPush(session);
     }
 
     @Override
@@ -454,8 +462,13 @@ final class NotifyingSessionBackend implements SessionBackend {
     }
 
     @Override
-    public boolean reserveDispatch(TurnDispatch dispatch, Duration retry) {
-        return delegate.reserveDispatch(dispatch, retry);
+    public long reserveDispatch(TurnDispatch dispatch, Duration retry, long expectedUntil) {
+        return delegate.reserveDispatch(dispatch, retry, expectedUntil);
+    }
+
+    @Override
+    public void confirmDispatch(TurnDispatch dispatch) {
+        delegate.confirmDispatch(dispatch);
     }
 
     @Override
@@ -571,8 +584,29 @@ final class NotifyingSessionBackend implements SessionBackend {
     }
 
     @Override
-    public JobView job(ThreadKey owner, String jobId) {
-        return delegate.job(owner, jobId);
+    public JobView job(ThreadKey owner, String jobId, String turnId) {
+        return delegate.job(owner, jobId, turnId);
+    }
+
+    @Override
+    public JobPage jobs(ThreadKey owner, TurnStatus status, String cursor, int limit) {
+        return delegate.jobs(owner, status, cursor, limit);
+    }
+
+    @Override
+    public JobCommandReceipt commandJob(ThreadKey owner, JobCommand command) {
+        var result = delegate.commandJob(owner, command);
+        var child = result.child();
+        if (command.action() == JobAction.ENQUEUE) changed(child.thread());
+        else if (command.action() == JobAction.INTERRUPT) {
+            controlChanged(child.thread(), command.turnId());
+            notifyThreadResult(new ThreadResultDelivery(child.thread(), command.turnId(), owner));
+        } else {
+            controlChanged(child.thread(), child.turnId());
+            if (command.action() == JobAction.CANCEL)
+                notifyThreadResult(new ThreadResultDelivery(child.thread(), child.turnId(), owner));
+        }
+        return result;
     }
 
     @Override
@@ -643,11 +677,6 @@ final class NotifyingSessionBackend implements SessionBackend {
     public ToolExecutionView toolExecution(
             ThreadKey thread, String turnId, String callId, String executionId) {
         return delegate.toolExecution(thread, turnId, callId, executionId);
-    }
-
-    @Override
-    public OutputPage toolOutput(ThreadKey thread, String turnId, String executionId, long offset) {
-        return delegate.toolOutput(thread, turnId, executionId, offset);
     }
 
     @Override

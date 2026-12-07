@@ -30,7 +30,8 @@ public final class EventStreamOptions {
         MESSAGE,
         THINKING,
         TOOL_ARGUMENTS,
-        TOOL_OUTPUT
+        TOOL_OUTPUT,
+        TOOL_PROGRESS
     }
 
     private final String cursor;
@@ -66,6 +67,7 @@ public final class EventStreamOptions {
             case "message.started", "message.delta" -> deltas.contains(EventDeltaType.MESSAGE);
             case "thinking.delta" -> deltas.contains(EventDeltaType.THINKING);
             case "tool.arguments.delta" -> deltas.contains(EventDeltaType.TOOL_ARGUMENTS);
+            case "tool.progress.delta" -> deltas.contains(EventDeltaType.TOOL_PROGRESS);
             case "tool.output.delta" -> deltas.contains(EventDeltaType.TOOL_OUTPUT);
             default -> false;
         };

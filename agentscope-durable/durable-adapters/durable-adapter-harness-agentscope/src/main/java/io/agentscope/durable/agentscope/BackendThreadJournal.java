@@ -23,18 +23,22 @@ import io.agentscope.core.journal.JournalEvent;
 import io.agentscope.core.journal.JournalEventTypes;
 import io.agentscope.core.journal.ThreadJournal;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.TaskVerification;
 import io.agentscope.core.util.JsonUtils;
+import io.agentscope.durable.DelegatedJobExecutor;
 import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableMessages.Input;
 import io.agentscope.durable.DurableMessages.Message;
 import io.agentscope.durable.DurableTypes.AppliedResult;
 import io.agentscope.durable.DurableTypes.Commit;
+import io.agentscope.durable.DurableTypes.DelegationDeny;
+import io.agentscope.durable.DurableTypes.DelegationPolicy;
 import io.agentscope.durable.DurableTypes.EventInput;
 import io.agentscope.durable.DurableTypes.JournalAppend;
 import io.agentscope.durable.DurableTypes.LiveEventInput;
@@ -55,9 +59,11 @@ import io.agentscope.durable.TransactionalSessionBackend;
 import io.agentscope.durable.codec.agentscope.AgentScopeCheckpointCodec;
 import io.agentscope.durable.codec.agentscope.DurableEventSchemas;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -69,6 +75,7 @@ final class BackendThreadJournal implements ThreadJournal {
     private final HarnessContext context;
     private final Map<String, String> executors;
     private final Map<String, ToolBinding> bindings;
+    private final Map<String, JsonNode> delegationContexts = new LinkedHashMap<>();
     private final String initialInputId;
     private final JsonNode initialInput;
     private final Set<String> sealed = new HashSet<>();
@@ -177,6 +184,65 @@ final class BackendThreadJournal implements ThreadJournal {
 
     synchronized SessionResources.Version workspaceVersion() {
         return workspaceVersion;
+    }
+
+    synchronized void captureDelegationContext(ToolUseBlock call, AgentState state) {
+        var binding = bindings.get(call.getName());
+        if (!DelegatedJobExecutor.START.equals(call.getName()) || binding == null) return;
+        Object name = call.getInput().get("agent");
+        if (!(name instanceof String child)) return;
+        var registered = binding.target().path("children").path(child);
+        if (registered.isMissingNode()) return;
+        var inherited = context.initialFrame().delegationPolicy();
+        var deny = new LinkedHashSet<DelegationDeny>();
+        if (inherited != null) deny.addAll(inherited.denyRules());
+        if (registered.path("inheritPermissions").asBoolean())
+            state.getPermissionContext()
+                    .getDenyRules()
+                    .values()
+                    .forEach(
+                            rules ->
+                                    rules.forEach(
+                                            rule ->
+                                                    deny.add(
+                                                            new DelegationDeny(
+                                                                    rule.toolName(),
+                                                                    rule.ruleContent()))));
+        boolean readOnly =
+                state.getPlanModeContext().isPlanActive()
+                        || inherited != null && inherited.readOnly();
+        var policy =
+                readOnly || !deny.isEmpty()
+                        ? new DelegationPolicy(readOnly, List.copyOf(deny))
+                        : null;
+        var history =
+                registered.path("includeParentContext").asBoolean()
+                        ? excerpt(state)
+                        : List.<String>of();
+        if (policy != null || !history.isEmpty())
+            delegationContexts.put(
+                    call.getId(),
+                    DurableJson.value(new DurableSubagentTools.Context(history, policy)));
+    }
+
+    private static List<String> excerpt(AgentState state) {
+        var messages = state.getContext();
+        var text = new ArrayDeque<String>();
+        for (int i = messages.size() - 1; i >= 0 && text.size() < 12; i--) {
+            var message = messages.get(i);
+            if (message.getRole() != MsgRole.USER && message.getRole() != MsgRole.ASSISTANT)
+                continue;
+            String value = message.getTextContent();
+            if (value.isBlank()) continue;
+            int end =
+                    value.offsetByCodePoints(
+                            0, Math.min(1000, value.codePointCount(0, value.length())));
+            text.addFirst(
+                    message.getRole().name().toLowerCase(Locale.ROOT)
+                            + ": "
+                            + value.substring(0, end));
+        }
+        return List.copyOf(text);
     }
 
     synchronized void pinWorkspace(SessionResources.Version version) {
@@ -370,7 +436,9 @@ final class BackendThreadJournal implements ThreadJournal {
                                                 evidence.subjectVersion(),
                                                 check.recordedAt()))));
             }
-            if ("input/applied".equals(event.type()) && initialInputId.equals(data.get("inputId")))
+            if (initialInputId != null
+                    && "input/applied".equals(event.type())
+                    && initialInputId.equals(data.get("inputId")))
                 publicEvents.add(initialInputApplication());
             if ("run/start".equals(event.type())) {
                 runChange =
@@ -429,7 +497,8 @@ final class BackendThreadJournal implements ThreadJournal {
                                             ? bindings.get(call.getName()).digest()
                                             : null,
                                     new RunStepRef(
-                                            event.executionRunId(), (String) data.get("stepId"))));
+                                            event.executionRunId(), (String) data.get("stepId")),
+                                    delegationContexts.get(call.getId())));
             }
             if ("interaction/requested".equals(event.type())
                     || "interaction/resolved".equals(event.type())) {

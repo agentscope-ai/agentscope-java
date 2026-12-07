@@ -118,10 +118,12 @@ public sealed interface SessionStreamEvent
                             event.runId(),
                             event.stepId(),
                             data);
-            case "tool.output.delta" ->
+            case "tool.output.delta", "tool.progress.delta" ->
                     new EventDelta(
                             data.required("callId").asText(),
-                            EventDeltaType.TOOL_OUTPUT,
+                            "tool.output.delta".equals(event.type())
+                                    ? EventDeltaType.TOOL_OUTPUT
+                                    : EventDeltaType.TOOL_PROGRESS,
                             null,
                             event.threadId(),
                             event.turnId(),

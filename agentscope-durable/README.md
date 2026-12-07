@@ -277,11 +277,7 @@ checks that its controlled file effect happens once:
 bash agentscope-examples/durable/integrated/tool-in-sandbox/run.sh
 ```
 
-For separate Brain and Hands processes, start with the
-[RocketMQ echo example](../agentscope-examples/durable/brain-hands/echo-tool/README.en.md), then
-the [queued Sandbox example](../agentscope-examples/durable/brain-hands/tool-in-sandbox/README.en.md).
-Brain–Hands separation is optional; it does not require every tool to become a
-remote service.
+For separate Brain and Hands processes, start with the [SSE sandbox tests](../agentscope-examples/durable/brain-hands/sse-sandbox-tests/README.en.md). The [sandbox recovery example](../agentscope-examples/durable/brain-hands/tool-in-sandbox/README.en.md) covers recovery over RocketMQ or SSE. The [RocketMQ MCP example](../agentscope-examples/durable/brain-hands/mcp-tool/README.en.md) shows Hands proxying an Agent tool call to an independent MCP server.
 
 ### 4. Automatically claim unfinished work after a host fails
 
@@ -376,8 +372,9 @@ recovery procedures aligned with the guarantees your application needs.
 
 | Directory | Responsibility |
 | --- | --- |
-| `durable-runtime` | Public APIs, scheduling/recovery, transactional state machine, messages and events |
-| `durable-worker` | Caller-side reliable delivery, Hands execution ledger, recovery and batching |
+| `durable-runtime` | Durable APIs, scheduling and recovery, caller-side command delivery, HTTP clients and framework-independent HTTP/SSE protocols |
+| `agentscope-durable-webmvc-spring-boot-starter` / `agentscope-durable-webflux-spring-boot-starter` | Mount selected Durable endpoints in Servlet or reactive Spring Boot hosts |
+| `durable-worker` | Hands execution ledger, recovery and batching, and the outbound SSE client |
 | `durable-adapters/durable-adapter-harness-agentscope` | Native ReActAgent/HarnessAgent adapter and checkpoint codec |
 | `agentscope-examples/durable` | Separate integrated/brain-hands host examples, not library runtime dependencies |
 
@@ -392,7 +389,6 @@ Infrastructure extensions all live in [`../agentscope-extensions`](../agentscope
 | Extension directory | Use |
 | --- | --- |
 | [durable-jdbc](../agentscope-extensions/agentscope-extensions-durable-jdbc) | File, SQLite and PostgreSQL backends |
-| [durable-http](../agentscope-extensions/agentscope-extensions-durable-http) | Public/internal HTTP clients, handlers and SSE |
 | [durable-sandbox](../agentscope-extensions/agentscope-extensions-durable-sandbox) | Sandbox bindings, detached operations, output and cleanup |
 | [durable-rocketmq](../agentscope-extensions/agentscope-extensions-durable-rocketmq) | Queued Brain–Hands execution and optional wakeups |
 | [durable-objects](../agentscope-extensions/agentscope-extensions-durable-objects) | S3/MinIO and OSS object stores |
@@ -413,17 +409,17 @@ Run from the repository root; launchers live alongside each scenario:
 bash agentscope-examples/durable/integrated/quickstart/run.sh
 bash agentscope-examples/durable/integrated/http-server/run.sh
 bash agentscope-examples/durable/integrated/tool-in-sandbox/run.sh
-bash agentscope-examples/durable/brain-hands/echo-tool/run.sh --compile-only
+bash agentscope-examples/durable/brain-hands/mcp-tool/run.sh --compile-only
 bash agentscope-examples/durable/brain-hands/tool-in-sandbox/run.sh --compile-only
 ```
 
 `integrated` includes quickstart, API-only http-server and colocated tool-in-sandbox.
 The tool-in-sandbox launcher runs sequential `start` and `resume` JVMs, each colocating
-Brain and Hands. `brain-hands` includes echo-tool and tool-in-sandbox, with independent
-Brain/Hands processes communicating through MQ. Each module packages `${artifact}-brain.jar`
+Brain and Hands. `brain-hands` includes sse-sandbox-tests, mcp-tool and tool-in-sandbox, with independent
+Brain/Hands processes communicating over SSE/HTTP or RocketMQ. Each module packages `${artifact}-brain.jar`
 and `${artifact}-hands.jar` with separate Java main classes and runners, without a Java role
 argument or enum. Use `run.sh <brain|hands> <endpoint> [data-directory]` to select the JAR;
-there is no `worker` alias. Start Hands first, then Brain in another terminal.
+there is no `worker` alias. For RocketMQ, start Hands first, then Brain in another terminal.
 Offline fixtures need no model credentials. Local Sandbox requires POSIX shell and Python 3
 and runs with host permissions, not production isolation. Real queued runs also require
 RocketMQ 5, topics/groups and authorization. `--compile-only` checks packaging, not broker
