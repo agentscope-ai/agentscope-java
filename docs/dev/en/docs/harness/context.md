@@ -61,7 +61,7 @@ try (HarnessAgent agent = agentBuilder.build()) {
 }
 ```
 
-Configure the shared builder before the first build; carry request data in a fresh RuntimeContext. Close direct-call Agents after execution. Background persistent tasks use [Durable](/dev/en/docs/harness/durable), whose Runtime owns execution-host lifetime.
+Configure the shared builder before the first build; carry request data in a fresh RuntimeContext. Close direct-call Agents after execution. Background persistent tasks use [Durable](/dev/en/docs/durable/index), whose Runtime owns execution-host lifetime.
 
 ## Prepare useful input for each reasoning step
 
