@@ -3,6 +3,7 @@
 <modelVersion>4.0.0</modelVersion>
 <parent><groupId>io.agentscope</groupId><artifactId>agentscope-extensions</artifactId><version>${revision}</version></parent>
 <artifactId>agentscope-extensions-durable-rocketmq</artifactId>
+<name>AgentScope Durable - RocketMQ</name>
 <properties><rocketmq-client-java.version>5.2.2</rocketmq-client-java.version></properties>
 <dependencies>
 <dependency><groupId>io.agentscope</groupId><artifactId>agentscope-durable-runtime</artifactId><version>${revision}</version></dependency>

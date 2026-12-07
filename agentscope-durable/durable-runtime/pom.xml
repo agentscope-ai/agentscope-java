@@ -25,6 +25,7 @@
         <relativePath>../pom.xml</relativePath>
     </parent>
     <artifactId>agentscope-durable-runtime</artifactId>
+    <name>AgentScope Durable - Runtime</name>
     <dependencies>
         <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>

@@ -25,6 +25,7 @@
         <relativePath>../pom.xml</relativePath>
     </parent>
     <artifactId>agentscope-durable-adapter-harness-agentscope</artifactId>
+    <name>AgentScope Durable - AgentScope Harness Adapter</name>
     <dependencies>
         <dependency>
             <groupId>io.agentscope</groupId>
