@@ -1290,6 +1290,14 @@ Hands numbers durable decisions for each execution. Brain deduplicates these dec
 
 `BatchExecutor` persists child manifests and identities, queries original operations during recovery and stops admitting children after cancellation. The `McpExecutor` in `agentscope-extensions-durable-mcp` preserves MCP content and structured results. Ordinary MCP has no reliable operation lookup or cancellation confirmation, so uncertain effects remain UNKNOWN; the Worker ledger prevents blind retries.
 
+### HTTP tools with idempotent endpoints
+
+Use `HttpToolExecutor` from `agentscope-extensions-durable-http` when a service honors `Idempotency-Key` for concurrent requests and returns the original successful response on replay. Register the executor under the executor name in its `ToolBinding`, on Hands for distributed deployments or on the local Runtime. Configure the binding's target with `method` (`POST`, `PUT`, or `PATCH`) and `uri` (a fixed HTTP(S) endpoint). The tool's JSON arguments become the request body, and the successful response body is returned as text.
+
+The executor saves the serialized body to a durable `RecordStore` before dispatch and sets a stable key for the original execution. If the response is lost, recovery uses the stored body and the same key. After the Runtime or Worker records a successful result, it reuses that result. Keep the request store available to all workers that can recover the execution. Set the replay window shorter than the endpoint's idempotency retention, leaving time for the request to reach the server. Once the window expires, the outcome remains UNKNOWN for reconciliation. Refresh credentials within the same upstream account or tenant.
+
+Supply authorization headers at runtime through the header supplier. Keep credentials out of the URI and JSON arguments, and protect stored request bodies as application data. Redirects are disabled. A non-2xx response or lost connection leaves the outcome UNKNOWN. This executor has no separate status lookup or cancellation API.
+
 The current source tree provides the Java implementation only; it contains no TypeScript/Pi client. A language-neutral protocol is not a claim of implemented cross-language clients.
 
 ## Pinned capabilities and verified UNKNOWN outcomes

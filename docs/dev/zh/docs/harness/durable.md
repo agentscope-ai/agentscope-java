@@ -1097,6 +1097,14 @@ Agent 工厂返回全新的 `ReActAgent.Builder` 或 `HarnessAgent.Builder`；ad
 
 `BatchExecutor` 持久化子调用清单与稳定身份，恢复时查询原操作，取消后不接纳新子调用。`agentscope-extensions-durable-mcp` 的 `McpExecutor` 保留 MCP 内容块和结构化结果；普通 MCP 协议没有可靠的操作查询/取消确认，因此故障时返回 UNKNOWN，由 Worker 账本防止盲目重放。
 
+### 支持幂等的 HTTP 工具
+
+当服务端能用 `Idempotency-Key` 对并发请求去重，并在重放时返回原始成功响应时，可以使用 `agentscope-extensions-durable-http` 的 `HttpToolExecutor`。在分布式部署的 Hands 或本地 Runtime 中，按 `ToolBinding` 中的执行器名称注册该执行器。绑定目标里的 `method` 可为 `POST`、`PUT` 或 `PATCH`，`uri` 为固定的 HTTP(S) 端点。工具的 JSON 参数作为请求体，成功响应的响应体以文本返回。
+
+执行器在发送前将序列化后的请求体写入持久化的 `RecordStore`，并为原调用设置稳定的幂等键。响应丢失后，恢复时会使用保存的原始请求体和同一个键。Runtime 或 Worker 一旦记下成功结果，就会复用该结果。应让所有可能接手恢复的 Worker 访问同一请求存储。重放窗口应短于服务端幂等记录的保留期，并为请求到达服务端预留时间。窗口到期后，仍未确认的结果保持为 UNKNOWN，由运维人员核实。刷新凭据时应使用同一上游账号或租户。
+
+通过请求头供应器在运行时提供认证信息，避免在 URI 或 JSON 参数中包含凭据，并按应用数据的要求保护已保存的请求体。执行器禁用重定向。收到非 2xx 响应或连接中断时，结果保留为 UNKNOWN。此执行器没有独立的状态查询或取消接口。
+
 当前源码树仅提供 Java 实现，没有 TypeScript/Pi 客户端。语言中立协议不代表已经实现其他语言客户端。
 
 ## UNKNOWN 的受控核实
