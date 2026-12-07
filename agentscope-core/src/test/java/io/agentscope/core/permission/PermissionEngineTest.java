@@ -421,9 +421,7 @@ class PermissionEngineTest {
         PermissionDecision decision =
                 engine.checkPermission(
                                 tool,
-                                Map.of(
-                                        "path",
-                                        wd.resolve("dangling").resolve("x.txt").toString()))
+                                Map.of("path", wd.resolve("dangling").resolve("x.txt").toString()))
                         .block();
 
         assertEquals(PermissionBehavior.ASK, decision.getBehavior());
@@ -443,8 +441,7 @@ class PermissionEngineTest {
 
         PermissionDecision decision =
                 engine.checkPermission(
-                                tool,
-                                Map.of("path", wd.resolve("a").toString() + '\u0000' + "b"))
+                                tool, Map.of("path", wd.resolve("a").toString() + '\u0000' + "b"))
                         .block();
 
         assertEquals(PermissionBehavior.ASK, decision.getBehavior());
