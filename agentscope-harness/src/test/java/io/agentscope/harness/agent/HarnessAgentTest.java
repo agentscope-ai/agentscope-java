@@ -673,7 +673,19 @@ class HarnessAgentTest {
         String note =
                 "No skills are available for this request. Do not call load_skill_through_path.";
         assertEquals(2, model.inputs().size());
-        assertTrue(joinAllText(model.inputs().get(0)).contains(note));
+        List<Msg> first = model.inputs().get(0);
+        Msg firstUser =
+                first.stream()
+                        .filter(msg -> msg.getRole() == MsgRole.USER)
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals("first turn", firstUser.getTextContent());
+        assertTrue(
+                first.stream()
+                        .anyMatch(
+                                msg ->
+                                        msg.getRole() == MsgRole.SYSTEM
+                                                && msg.getTextContent().contains(note)));
         String second = joinAllText(model.inputs().get(1));
         assertTrue(second.contains("New catalog entry"));
         assertFalse(second.contains(note));
