@@ -18,13 +18,13 @@ An execution loads the conversation state, builds model input, calls tools as ne
 
 - **Get a reply or invoke an Agent within a workflow**: use `call(input, ctx)`.
 - **Display live text and tool progress within the current request**: use `streamEvents(input, ctx)`.
-- **Run persistent background tasks with queueing, guidance and recovery**: use [DurableRuntime](/dev/en/docs/harness/durable).
+- **Run persistent background tasks with queueing, guidance and recovery**: use [DurableRuntime](/dev/en/docs/durable/index).
 
 Direct calls support ongoing conversations and save state through the default Thread journal and checkpoints. Durable handles persistent admission, Thread queues and interaction association. Harness supplies the same model, tools and middleware capabilities through the AgentScope adapter; it does not own another task scheduler.
 
 Ordinary calls do not create persistent Turns. Local subagents have their own Runs and execution counters, with parent Run/Step references for provenance. They do not inherit parent control objects or recovery positions. Durable manages the corresponding Thread/Turn when persistent tasks, background takeover and cross-process control are required.
 
-See [Agent](/dev/en/docs/building-blocks/agent) for direct calls and [Durable](/dev/en/docs/harness/durable) for background task workflows. Applications with an existing workflow scheduler can continue using direct calls.
+See [Agent](/dev/en/docs/building-blocks/agent) for direct calls and [Durable](/dev/en/docs/durable/index) for background task workflows. Applications with an existing workflow scheduler can continue using direct calls.
 
 ## Core components
 
@@ -34,7 +34,7 @@ Configure capabilities and use session operations as your application needs them
 |---|---|---|---|
 | Workspace-driven persona | Persona, knowledge, subagent specs, skills, MCP allowlist all live as files | `.workspace(path)` | [Workspace](/dev/en/docs/harness/workspace) |
 | State and execution history | Full facts, checkpoints, cross-request/node recovery | journal mode by default; override threadJournalStore | [Session logs](/dev/en/docs/harness/session-log) |
-| Persistent tasks | Background work, queueing, guidance and recovery | `DurableRuntime` | [Durable](/dev/en/docs/harness/durable) |
+| Persistent tasks | Background work, queueing, guidance and recovery | `DurableRuntime` | [Durable](/dev/en/docs/durable/index) |
 | Two-layer long-term memory | Facts in long conversations sediment into `MEMORY.md` | opt-in via `.enableLongTermMemory()`; `.memory(...)` customizes prompts / trigger policy | [Memory](/dev/en/docs/harness/memory) |
 | Conversation compaction | History bounded; force-retry on real overflow | `.compaction(...)` | [Context management](/dev/en/docs/harness/context) |
 | Large tool-result offloading | >80K-char results moved to disk + placeholder | `.toolResultEviction(...)` | [Context management](/dev/en/docs/harness/context) |
@@ -82,7 +82,7 @@ A persisted completion can be retrieved through the workspace message bus after
 restart. A process exit before completion can leave an operation with an
 unconfirmed outcome.
 
-See [Durable Runtime](/dev/en/docs/harness/durable#run-a-durable-tool-in-the-background)
+See [long-running tools](/dev/en/docs/durable/core/async-tools#run-a-durable-tool-in-the-background)
 for independently recoverable execution.
 
 ## Repeated tool failures

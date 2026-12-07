@@ -22,7 +22,7 @@ Provision the NORMAL Turn dispatch Topic and five LITE parent Topics:
 Topics and consumer groups derive from the default MQ namespace `durable` and executor route
 `hands`. Configure a consumer group per Topic. The LITE owner group uses an explicit
 subscription and the other LITE groups use wildcard delivery. Grant access as described
-in the [Durable LiteTopic setup](../../../../docs/dev/en/docs/harness/durable.md). The script creates no
+in the [Durable LiteTopic setup](../../../../docs/dev/en/docs/durable/index.md). The script creates no
 infrastructure and configures no credentials. Production hosts add authentication and TLS to
 `ClientConfiguration`. Do not mix independent Brain databases in one consumer group.
 

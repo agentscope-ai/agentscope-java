@@ -18,13 +18,13 @@ en_link: /dev/en/docs/harness/architecture
 
 - **获取回复或把 Agent 接入工作流**：使用 `call(input, ctx)`。
 - **在当前请求内展示实时文本和工具进度**：使用 `streamEvents(input, ctx)`。
-- **让任务在后台继续，支持排队、补充要求和恢复**：使用 [DurableRuntime](/dev/zh/docs/harness/durable)。
+- **让任务在后台继续，支持排队、补充要求和恢复**：使用 [DurableRuntime](/dev/zh/docs/durable/index)。
 
 直接调用也支持多轮会话，并使用默认的 Thread 日志 和 checkpoint 保存状态。Durable 负责持久受理、Thread 队列和待办关联。Harness 经由 AgentScope adapter 提供同一套模型、工具和中间件能力，不再持有另一套任务调度器。
 
 普通调用不创建持久 Turn。本地子 Agent 使用自己的 Run 和执行计数，通过父 Run/Step 关联来源；不继承父调用的控制对象或恢复位置。需要持久任务、后台接管与跨进程控制时，由 Durable 管理相应 Thread/Turn。
 
-调用示例见[智能体](/dev/zh/docs/building-blocks/agent)，后台任务接入见 [Durable](/dev/zh/docs/harness/durable)。已有工作流调度器的应用可继续直接调用。
+调用示例见[智能体](/dev/zh/docs/building-blocks/agent)，后台任务接入见 [Durable](/dev/zh/docs/durable/index)。已有工作流调度器的应用可继续直接调用。
 
 ## 核心组件
 
@@ -34,7 +34,7 @@ en_link: /dev/en/docs/harness/architecture
 |---|---|---|---|
 | 工作区驱动的人格 | 人格 / 知识 / 子 agent / 技能 / MCP 白名单都以文件形式存在 | `.workspace(path)` | [工作区](/dev/zh/docs/harness/workspace) |
 | 状态持久化与执行日志 | 完整事实、checkpoint、跨请求和跨节点恢复 | 默认日志模式；`.threadJournalStore(...)` 替换 | [会话日志](/dev/zh/docs/harness/session-log) |
-| 持久任务 | 后台执行、排队、补充信息和恢复 | `DurableRuntime` | [Durable](/dev/zh/docs/harness/durable) |
+| 持久任务 | 后台执行、排队、补充信息和恢复 | `DurableRuntime` | [Durable](/dev/zh/docs/durable/index) |
 | 双层长期记忆 | 长会话里有价值的事实自动沉淀到 `MEMORY.md` | 默认关闭，用 `.enableLongTermMemory()` 开启；`.memory(...)` 定制 prompt / 触发策略 | [记忆](/dev/zh/docs/harness/memory) |
 | 对话压缩 | 上下文有界；模型真的溢出时强制重试 | `.compaction(...)` | [上下文管理](/dev/zh/docs/harness/context) |
 | 大工具结果卸载 | 超 80K 字符的结果落盘 + 占位符 | `.toolResultEviction(...)` | [上下文管理](/dev/zh/docs/harness/context) |
@@ -78,7 +78,7 @@ en_link: /dev/en/docs/harness/architecture
 独立模式在当前进程内执行。进程重启后，可以从工作区消息总线读取已持久化的完成结果。
 进程在工具完成前退出时，操作结果可能无法确认。
 
-需要独立恢复执行时，参见 [Durable Runtime](/dev/zh/docs/harness/durable#在后台执行-durable-工具)。
+需要独立恢复执行时，参见[长时间运行的工具](/dev/zh/docs/durable/core/async-tools#在后台执行-durable-工具)。
 
 ## 工具重复失败
 

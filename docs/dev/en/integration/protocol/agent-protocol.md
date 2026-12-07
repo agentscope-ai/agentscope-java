@@ -13,7 +13,7 @@ zh_link: /dev/zh/integration/protocol/agent-protocol
 - You're hosting a [remote subagent](/dev/en/docs/harness/subagent#remote-subagent) that another Harness parent calls over HTTP.
 
 For a Durable parent that needs recoverable remote Jobs, use the Durable public API and
-[`RemoteSubagentAdapter`](/dev/en/docs/harness/durable#remote-subagent-jobs). It uses a persistent
+[`RemoteSubagentAdapter`](/dev/en/docs/durable/super-agent/remote-workers#remote-subagent-jobs). It uses a persistent
 Thread for follow-ups and can deliver results after the parent worker restarts.
 
 ## Protocol layering
