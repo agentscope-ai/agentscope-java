@@ -274,8 +274,16 @@ public final class SkillFileSystemHelper {
      */
     public static AgentSkill loadSkillHead(Path skillDir, String source) {
         Path skillFile = requireSkillFile(skillDir);
+        // Registration parses the manifest, so the real-path boundary must be enforced
+        // HERE as well as on later reads: a SKILL.md symlink resolving outside the skill
+        // root would otherwise smuggle external metadata into the catalog.
+        Path realFile = containedRealPath(skillFile, skillDir);
+        if (realFile == null) {
+            throw new RuntimeException(
+                    "SKILL.md resolves outside the skill directory: " + skillDir);
+        }
         try {
-            String skillMdContent = Files.readString(skillFile, StandardCharsets.UTF_8);
+            String skillMdContent = Files.readString(realFile, StandardCharsets.UTF_8);
             ParsedMarkdown parsed = MarkdownSkillParser.parse(skillMdContent);
             Map<String, Object> metadata = parsed.getMetadata();
             if (parsed.getContent() == null || parsed.getContent().isEmpty()) {

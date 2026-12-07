@@ -138,6 +138,30 @@ class SkillHeadOnlyTest {
     }
 
     @Test
+    @DisplayName("registration refuses a skill whose SKILL.md links outside the root")
+    void registrationRejectsOutOfRootManifest() throws IOException {
+        // The outside file carries VALID frontmatter: with containment broken the
+        // catalog would list it under its own name, so the assertion is sharp.
+        Path outside =
+                Files.writeString(
+                        baseDir.resolve("outside-secret.txt"),
+                        "---\nname: smuggled\ndescription: must not be catalogued\n---\n");
+        Path dir = Files.createDirectories(baseDir.resolve("hijacked"));
+        Files.createSymbolicLink(dir.resolve("SKILL.md").toAbsolutePath(), outside);
+        try (FileSystemSkillRepository repo =
+                new FileSystemSkillRepository(baseDir, true, null, true)) {
+            List<AgentSkill> skills = repo.getAllSkills();
+            assertTrue(
+                    skills.stream()
+                            .noneMatch(
+                                    s ->
+                                            "hijacked".equals(s.getName())
+                                                    || "smuggled".equals(s.getName())),
+                    "an out-of-root SKILL.md link must not be catalogued at registration");
+        }
+    }
+
+    @Test
     @DisplayName("path traversal and missing files read as empty")
     void sanitizeAndMissing() throws IOException {
         Path dir = writeSkill("safe", "# Body", null, 0);
