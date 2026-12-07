@@ -50,6 +50,13 @@ Mintlify's native version selector is configured under
 
 The former 2.0 entry is hidden in the selector. Its pages remain available under `v2/` for existing links.
 
+The `dev` version tracks the `main` branch. For documentation changes targeting
+`main`, edit the corresponding pages under `docs/dev/en/` and `docs/dev/zh/`.
+When a PR changes a feature, API, configuration, or user-visible behavior, include
+both language updates in that PR. For menu changes, edit the `dev` entry for
+each language in `docs.json`. Revise an existing release snapshot only when the
+request explicitly targets that version.
+
 All versions use the same landing page in each language. Edit `snippets/home-en.mdx`
 and `snippets/home-zh.mdx` to change the homepage. Each version's `intro.md`
 supplies the links for its guides and source code. When adding a release, point
@@ -67,8 +74,7 @@ Exact-version snapshots include their own published Blog and Community pages.
 The root redirect `/` opens `/v2.0.5/en/intro`; each language's 2.0.5 entry explicitly
 sets `default: true`.
 
-Edit `dev/` when changing the current source APIs. Keep 2.0 consistent with the
-`v2.0.4` code; only apply corrections appropriate to that release. Its SDK quickstart
+The legacy 2.0 guides describe the `v2.0.4` release. Its SDK quickstart
 uses Maven version `2.0.4`, and repository source links are pinned to the tag.
 Historical guides retain the modules and availability limitations documented at
 that tag, even when those modules are no longer part of the current source tree.
