@@ -1,4 +1,3 @@
-
 /*
  * Copyright 2024-2026 the original author or authors.
  *
@@ -67,11 +66,7 @@ class HttpToolExecutorTest {
                                         exchange.getRequestBody().readAllBytes(),
                                         StandardCharsets.UTF_8);
 
-                        requests.add(
-                                List.of(
-                                        key,
-                                        body,
-                                        headers.getFirst("Authorization")));
+                        requests.add(List.of(key, body, headers.getFirst("Authorization")));
 
                         orders.putIfAbsent(key, "order-1");
 
@@ -82,8 +77,7 @@ class HttpToolExecutorTest {
                             return;
                         }
 
-                        var response =
-                                orders.get(key).getBytes(StandardCharsets.UTF_8);
+                        var response = orders.get(key).getBytes(StandardCharsets.UTF_8);
 
                         exchange.sendResponseHeaders(200, response.length);
                         exchange.getResponseBody().write(response);
@@ -131,35 +125,24 @@ class HttpToolExecutorTest {
             // A new execution ID has no prepared request.
             var unprepared = request(binding, "second", originalBody);
 
-            assertEquals(
-                    ExecutionState.UNKNOWN,
-                    executor.startExecution(unprepared).state());
+            assertEquals(ExecutionState.UNKNOWN, executor.startExecution(unprepared).state());
 
             assertEquals(1, requests.size());
 
             // A different request body must not reuse the original idempotency key.
             var changed = request(binding, "first", "{\"quantity\":2}");
 
-            assertThrows(
-                    DurableException.class,
-                    () -> executor.prepareStart(changed));
+            assertThrows(DurableException.class, () -> executor.prepareStart(changed));
 
-            assertEquals(
-                    ExecutionState.UNKNOWN,
-                    executor.startExecution(changed).state());
+            assertEquals(ExecutionState.UNKNOWN, executor.startExecution(changed).state());
 
             assertEquals(1, requests.size());
 
             // A reconstructed JSON object can have a different member order.
             // It must still be recognized as the original request.
-            var reordered =
-                    request(
-                            binding,
-                            "first",
-                            "{\"product\":\"abc\",\"quantity\":1}");
+            var reordered = request(binding, "first", "{\"product\":\"abc\",\"quantity\":1}");
 
-            var refreshedExecutor =
-                    executor(records, binding, "Bearer refreshed");
+            var refreshedExecutor = executor(records, binding, "Bearer refreshed");
 
             result = refreshedExecutor.startExecution(reordered);
 
@@ -170,15 +153,10 @@ class HttpToolExecutorTest {
             assertEquals(2, requests.size());
             assertEquals(1, orders.size());
 
-            assertEquals(
-                    requests.get(0).get(0),
-                    requests.get(1).get(0));
+            assertEquals(requests.get(0).get(0), requests.get(1).get(0));
 
             assertEquals(
-                    List.of(
-                            requests.get(0).get(0),
-                            originalBody,
-                            "Bearer refreshed"),
+                    List.of(requests.get(0).get(0), originalBody, "Bearer refreshed"),
                     requests.get(1));
 
             // A new execution ID can prepare and execute a separate request.
@@ -190,9 +168,7 @@ class HttpToolExecutorTest {
             assertEquals(3, requests.size());
             assertEquals(2, orders.size());
 
-            assertNotEquals(
-                    requests.get(0).get(0),
-                    requests.get(2).get(0));
+            assertNotEquals(requests.get(0).get(0), requests.get(2).get(0));
 
             // Expired replay windows must prevent further HTTP requests.
             String originalKey = requests.get(0).get(0);
@@ -206,9 +182,7 @@ class HttpToolExecutorTest {
                         return null;
                     });
 
-            assertEquals(
-                    ExecutionState.UNKNOWN,
-                    refreshedExecutor.startExecution(first).state());
+            assertEquals(ExecutionState.UNKNOWN, refreshedExecutor.startExecution(first).state());
 
             assertEquals(3, requests.size());
 
@@ -219,9 +193,7 @@ class HttpToolExecutorTest {
     }
 
     private static HttpToolExecutor executor(
-            RecordStore records,
-            ToolBinding binding,
-            String authorization) {
+            RecordStore records, ToolBinding binding, String authorization) {
 
         return new HttpToolExecutor(
                 records,
@@ -231,16 +203,11 @@ class HttpToolExecutorTest {
                 () -> Map.of("Authorization", authorization));
     }
 
-    private static ExecutionRequest request(
-            ToolBinding binding,
-            String id,
-            String body) {
+    private static ExecutionRequest request(ToolBinding binding, String id, String body) {
 
         return new ExecutionRequest(
                 id,
-                new ThreadKey(
-                        new SessionKey("tenant", "session"),
-                        "thread"),
+                new ThreadKey(new SessionKey("tenant", "session"), "thread"),
                 "turn",
                 binding.call(id, DurableJson.parse(body)));
     }
@@ -250,8 +217,7 @@ class HttpToolExecutorTest {
      */
     private static final class InMemoryRecordStore implements RecordStore {
 
-        private final Map<String, Map<String, JsonNode>> scopes =
-                new ConcurrentHashMap<>();
+        private final Map<String, Map<String, JsonNode>> scopes = new ConcurrentHashMap<>();
 
         @Override
         public Capabilities capabilities() {
@@ -259,54 +225,46 @@ class HttpToolExecutorTest {
         }
 
         @Override
-        public <T> T transaction(
-                String scope,
-                java.util.function.Function<Transaction, T> action) {
+        public <T> T transaction(String scope, java.util.function.Function<Transaction, T> action) {
 
-            var records =
-                    scopes.computeIfAbsent(scope, ignored -> new HashMap<>());
+            var records = scopes.computeIfAbsent(scope, ignored -> new HashMap<>());
 
             synchronized (records) {
-                return action.apply(new Transaction() {
+                return action.apply(
+                        new Transaction() {
 
-                    @Override
-                    public long now() {
-                        return System.currentTimeMillis();
-                    }
+                            @Override
+                            public long now() {
+                                return System.currentTimeMillis();
+                            }
 
-                    @Override
-                    public JsonNode get(String part) {
-                        return records.get(part);
-                    }
+                            @Override
+                            public JsonNode get(String part) {
+                                return records.get(part);
+                            }
 
-                    @Override
-                    public void put(String part, JsonNode value) {
-                        records.put(part, value.deepCopy());
-                    }
+                            @Override
+                            public void put(String part, JsonNode value) {
+                                records.put(part, value.deepCopy());
+                            }
 
-                    @Override
-                    public List<String> keys(
-                            String prefix,
-                            String after,
-                            int limit) {
+                            @Override
+                            public List<String> keys(String prefix, String after, int limit) {
 
-                        return records.keySet().stream()
-                                .filter(key -> key.startsWith(prefix))
-                                .filter(key -> after == null || key.compareTo(after) > 0)
-                                .sorted(Comparator.naturalOrder())
-                                .limit(limit)
-                                .toList();
-                    }
+                                return records.keySet().stream()
+                                        .filter(key -> key.startsWith(prefix))
+                                        .filter(key -> after == null || key.compareTo(after) > 0)
+                                        .sorted(Comparator.naturalOrder())
+                                        .limit(limit)
+                                        .toList();
+                            }
 
-                    @Override
-                    public void schedule(
-                            String queue,
-                            String workId,
-                            long readyAt,
-                            JsonNode value) {
-                        // Not required by HttpToolExecutor tests.
-                    }
-                });
+                            @Override
+                            public void schedule(
+                                    String queue, String workId, long readyAt, JsonNode value) {
+                                // Not required by HttpToolExecutor tests.
+                            }
+                        });
             }
         }
 
@@ -316,10 +274,7 @@ class HttpToolExecutorTest {
         }
 
         @Override
-        public List<String> keys(
-                String prefix,
-                String after,
-                int limit) {
+        public List<String> keys(String prefix, String after, int limit) {
 
             return List.of();
         }
