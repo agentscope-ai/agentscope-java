@@ -21,6 +21,7 @@ import io.agentscope.durable.DurableTypes.CommitReceipt;
 import io.agentscope.durable.DurableTypes.EventFilter;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionResult;
+import io.agentscope.durable.DurableTypes.ExecutionState;
 import io.agentscope.durable.DurableTypes.Failure;
 import io.agentscope.durable.DurableTypes.Frame;
 import io.agentscope.durable.DurableTypes.HarnessSelector;
@@ -1260,8 +1261,10 @@ public final class DurableRuntime implements AutoCloseable {
         var handled = new HashSet<DispatchGroup>();
         for (var tool : tools) {
             var request = tool.request();
+            var executor = executors.get(request.call().executor());
             if (!tool.result().state().terminal()
-                    && executors.get(request.call().executor()) instanceof BatchDispatchExecutor)
+                    && executor instanceof BatchDispatchExecutor
+                    && backgroundSupported(request, executor))
                 batches.computeIfAbsent(DispatchGroup.of(request), ignored -> new ArrayList<>())
                         .add(tool);
         }
@@ -1273,6 +1276,19 @@ public final class DurableRuntime implements AutoCloseable {
             if (executor == null)
                 throw new DurableException(
                         DurableException.Code.INCOMPATIBLE, "Executor is not registered");
+            if (!stopping && !backgroundSupported(request, executor)) {
+                var before = prepareDispatch(lease, tool, executor, false);
+                if (before != null && !before.result().state().terminal())
+                    backend.acceptResult(
+                            lease.thread(),
+                            request.executionId(),
+                            new ExecutionResult(
+                                    ExecutionState.DENIED,
+                                    request.executionId(),
+                                    null,
+                                    "Executor does not support durable background execution"));
+                continue;
+            }
             if (!stopping && executor instanceof BatchDispatchExecutor batchExecutor) {
                 var group = DispatchGroup.of(request);
                 if (handled.add(group))
@@ -1285,6 +1301,12 @@ public final class DurableRuntime implements AutoCloseable {
             resolve(lease, tool, executor, cancel, activeCall);
         }
         return !activeCall.stopped.get();
+    }
+
+    private static boolean backgroundSupported(ExecutionRequest request, Executor executor) {
+        return request.call().backgroundWake() == null
+                || executor instanceof BatchDispatchExecutor batch
+                        && batch.supportsBackgroundExecution();
     }
 
     private void dispatchBatch(
@@ -1310,7 +1332,12 @@ public final class DurableRuntime implements AutoCloseable {
     }
 
     private ToolExecution prepareDispatch(Lease lease, ToolExecution tool, Executor executor) {
-        if (!tool.dispatchAttempted()) executor.prepareStart(tool.request());
+        return prepareDispatch(lease, tool, executor, true);
+    }
+
+    private ToolExecution prepareDispatch(
+            Lease lease, ToolExecution tool, Executor executor, boolean prepare) {
+        if (prepare && !tool.dispatchAttempted()) executor.prepareStart(tool.request());
         try {
             return backend.beginDispatch(
                     lease,

@@ -61,6 +61,25 @@ en_link: /dev/en/docs/harness/architecture
 - 压缩、记忆提炼、后台维护都被节流闸门管着，不会每轮都跑。
 - `AgentState` 的持久化由 Core 执行生命周期管理：日志模式 写 checkpoint，快照模式写状态存储。Harness 配置默认日志后端。
 
+## 在后台执行一次工具调用
+
+独立运行的 Harness 可以通过 Builder 的 `backgroundTools("report_lookup")`
+允许指定工具后台执行。名单只接受已注册、支持并发且没有注入状态或直接返回行为的
+本地工具。适合使用该能力的操作可以在原 Turn 结束后继续执行。
+
+对名单中的工具，模型传入 `background: true` 后，会在权限检查通过后收到带
+`task_id` 的接纳回执。同一批可以包含正常的前台调用。工具参数、校验、拦截器
+和执行超时仍然生效。省略 `background` 时沿用前台执行。
+
+完成或失败的结果会进入下一次推理。默认情况下，当会话空闲且宿主已接入
+`WakeupDispatcher` 时，完成事件也会请求开启新的 Turn。单次调用传入
+`wake_on_completion: false` 可等后续推理收取结果。宿主可以通过
+`backgroundToolWakeups(false)` 统一关闭这类工具的主动唤醒。
+独立模式在当前进程内执行。进程重启后，可以从工作区消息总线读取已持久化的完成结果。
+进程在工具完成前退出时，操作结果可能无法确认。
+
+需要独立恢复执行时，参见[长时间运行的工具](/dev/zh/docs/durable/core/async-tools#在后台执行-durable-工具)。
+
 ## 工具重复失败
 
 内置工具通过 `ToolResultBlock.metadata` 标注失败：

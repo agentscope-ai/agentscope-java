@@ -130,6 +130,11 @@ import jdk.jfr.StackTrace;
  * Each Thread owns its active Turn, journal, checkpoints and events in one storage scope.
  */
 public final class TransactionalSessionBackend implements SessionBackend {
+    /** Internal signal for terminal background tool results. */
+    public static final String BACKGROUND_TOOL_INPUT = "input:background-tool";
+
+    private static final String BACKGROUND_TOOL_PREFIX = "background-tool:";
+
     @Name("io.agentscope.DurableExecutionResultCommit")
     @Enabled(false)
     @StackTrace(false)
@@ -388,6 +393,11 @@ public final class TransactionalSessionBackend implements SessionBackend {
         public ExecutionRequest request;
         public boolean attempted;
         public boolean eventDriven;
+
+        @com.fasterxml.jackson.annotation.JsonInclude(
+                com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        public Boolean backgroundAccepted;
+
         public Executor.Capabilities executorCapabilities;
         public long resultRevision;
         public long sourceSequence;
@@ -399,10 +409,29 @@ public final class TransactionalSessionBackend implements SessionBackend {
         public JobWait jobWait;
 
         public ToolExecution view() {
+            return view(result);
+        }
+
+        private ToolExecution turnView() {
+            if (!Boolean.TRUE.equals(backgroundAccepted)) return view();
+            return view(
+                    new ExecutionResult(
+                            ExecutionState.SUCCEEDED,
+                            request.executionId(),
+                            DurableJson.value(
+                                    Map.of("status", "accepted", "task_id", request.executionId())),
+                            null));
+        }
+
+        private boolean blocksTurn() {
+            return !Boolean.TRUE.equals(backgroundAccepted) && !result.state().terminal();
+        }
+
+        private ToolExecution view(ExecutionResult visibleResult) {
             return new ToolExecution(
                     request,
                     attempted,
-                    result,
+                    visibleResult,
                     applied,
                     appliedAt,
                     delegation == null ? null : delegation.child);
@@ -498,8 +527,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
         boolean waitingForNativeEvidence = awaitingNativeToolReconciliation(turn);
         if (waitingForNativeEvidence
                 && !waitSatisfied(turn, turn.waiting, now)
-                && turn.tools.values().stream().allMatch(tool -> tool.result.state().terminal()))
-            return -1;
+                && turn.tools.values().stream().noneMatch(ToolData::blocksTurn)) return -1;
         long ready = Math.max(turn.nextAttemptAt, turn.expiresAt);
         if (turn.cancel || turn.status == TurnStatus.PAUSING) return ready;
         if (turn.recovery != null) {
@@ -521,7 +549,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
         if (turn.eventDrivenTools && !turn.jobWaitRegistered) {
             boolean pending = false;
             for (var tool : turn.tools.values()) {
-                if (tool.result.state().terminal()) continue;
+                if (!tool.blocksTurn()) continue;
                 if (!tool.eventDriven) return ready;
                 pending = true;
             }
@@ -530,7 +558,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
         if (turn.jobWaitRegistered) {
             long nextJobDeadline = Long.MAX_VALUE;
             for (var tool : turn.tools.values()) {
-                if (tool.result.state().terminal()) continue;
+                if (!tool.blocksTurn()) continue;
                 if (tool.jobWait == null || tool.jobWait.outcome() != null) return ready;
                 nextJobDeadline = Math.min(nextJobDeadline, tool.jobWait.deadline());
             }
@@ -1552,7 +1580,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
         }
         for (var tool : turn.tools.values()) {
             var result = tool.result.state();
-            if (result.terminal()) continue;
+            if (!tool.blocksTurn()) continue;
             if (tool.jobWait != null) {
                 if (tool.jobWait.outcome() == null && tool.jobWait.deadline() > now)
                     blockers.add(
@@ -2092,7 +2120,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
                 DurableJson.copy(state.tx.get(inputPart(turn.id))),
                 DurableJson.copy(state.threadTx.get("checkpoint")),
                 state.thread.checkpointMetadata,
-                turn.tools.values().stream().map(ToolData::view).toList(),
+                turn.tools.values().stream().map(ToolData::turnView).toList(),
                 turn.signals.values().stream()
                         .filter(
                                 signal ->
@@ -2309,7 +2337,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
                     for (var application : applications) {
                         String id = application.executionId();
                         ToolData tool = requireTool(r, id);
-                        if (!tool.result.state().terminal())
+                        if (tool.blocksTurn())
                             throw error(
                                     DurableException.Code.INVALID,
                                     "Unsettled result cannot be applied");
@@ -3139,15 +3167,21 @@ public final class TransactionalSessionBackend implements SessionBackend {
 
     /** Called under the owning Thread's transaction after deduplicating the terminal result. */
     private static void stageBackgroundCompletion(State state, JobView job, boolean wake) {
-        var thread = state.thread;
-        if (thread.status != Lifecycle.OPEN || thread.sessionClosed) return;
-        String id = backgroundInputId(job.child().turnId());
-        if (thread.backgroundInputs.putIfAbsent(id, wake) != null) return;
-        state.tx.put(
-                "background-input:" + id,
+        stageBackgroundCompletion(
+                state,
+                backgroundInputId(job.child().turnId()),
                 DurableJson.value(
                         new BackgroundCompletion(
-                                job.jobId(), job.child(), job.status(), backgroundSummary(job))));
+                                job.jobId(), job.child(), job.status(), backgroundSummary(job))),
+                wake);
+    }
+
+    private static void stageBackgroundCompletion(
+            State state, String id, JsonNode input, boolean wake) {
+        var thread = state.thread;
+        if (thread.status != Lifecycle.OPEN || thread.sessionClosed) return;
+        if (thread.backgroundInputs.putIfAbsent(id, wake) != null) return;
+        state.tx.put("background-input:" + id, input);
         var active = current(state);
         if (active != null && !active.cancel) attachBackgroundInputs(state, active);
         if (active == null && wake) state.scheduleUnchanged = false;
@@ -3216,7 +3250,9 @@ public final class TransactionalSessionBackend implements SessionBackend {
                     id,
                     new Signal(
                             id,
-                            BackgroundCompletion.SIGNAL_KEY,
+                            id.startsWith(BACKGROUND_TOOL_PREFIX)
+                                    ? BACKGROUND_TOOL_INPUT
+                                    : BackgroundCompletion.SIGNAL_KEY,
                             state.tx.get("background-input:" + id),
                             id));
             turn.pendingInputs.add(id);
@@ -3387,9 +3423,31 @@ public final class TransactionalSessionBackend implements SessionBackend {
                         turn.eventDrivenTools = true;
                         pending.add(request);
                     }
+                    T value = stage.apply(state.tx, List.copyOf(pending));
+                    for (var request : pending) {
+                        var tool = requireTool(turn, request.executionId());
+                        if (request.call().backgroundWake() != null
+                                && !Boolean.TRUE.equals(tool.backgroundAccepted)) {
+                            tool.backgroundAccepted = true;
+                            turn.pendingToolResults--;
+                            append(
+                                    state,
+                                    turn,
+                                    toolEvent(
+                                            "background-accepted:" + request.executionId(),
+                                            "tool.background.accepted",
+                                            DurableJson.value(
+                                                    Map.of(
+                                                            "executionId",
+                                                            request.executionId(),
+                                                            "callId",
+                                                            request.call().callId())),
+                                            request.call().origin()));
+                        }
+                    }
                     state.scheduleUnchanged =
                             true; // The active lease sets the Thread's recovery deadline.
-                    return stage.apply(state.tx, List.copyOf(pending));
+                    return value;
                 });
     }
 
@@ -3426,10 +3484,11 @@ public final class TransactionalSessionBackend implements SessionBackend {
         }
         if (DurableJson.hash(t.result).equals(DurableJson.hash(result))) return;
         t.result = result;
-        if (result.state().terminal()) r.pendingToolResults--;
-        s.dispatchReason = TurnDispatch.Reason.TOOL_RESULT;
-        r.nextAttemptAt = 0; // Accepted result and durable recovery work are the same
-        // transaction.
+        if (!Boolean.TRUE.equals(t.backgroundAccepted)) {
+            if (result.state().terminal()) r.pendingToolResults--;
+            s.dispatchReason = TurnDispatch.Reason.TOOL_RESULT;
+            r.nextAttemptAt = 0;
+        }
         append(
                 s,
                 r,
@@ -3445,6 +3504,28 @@ public final class TransactionalSessionBackend implements SessionBackend {
                                         "result",
                                         result)),
                         t.request.call().origin()));
+        if (Boolean.TRUE.equals(t.backgroundAccepted) && result.state().terminal()) {
+            String text =
+                    "Background tool "
+                            + t.request.call().name()
+                            + " (task_id: "
+                            + id
+                            + ") finished with "
+                            + result.state()
+                            + ".";
+            if (!result.result().isNull())
+                text +=
+                        "\n\nResult:\n"
+                                + (result.result().isTextual()
+                                        ? result.result().asText()
+                                        : result.result().toString());
+            if (result.error() != null) text += "\n\nError:\n" + result.error();
+            stageBackgroundCompletion(
+                    s,
+                    BACKGROUND_TOOL_PREFIX + id,
+                    DurableJson.value(DurableMessages.Input.text(text)),
+                    Boolean.TRUE.equals(t.request.call().backgroundWake()));
+        }
     }
 
     private static EventInput toolEvent(
@@ -3986,7 +4067,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
             }
         }
         boolean waiting =
-                turn.tools.values().stream().anyMatch(t -> !t.result.state().terminal())
+                turn.tools.values().stream().anyMatch(ToolData::blocksTurn)
                         || turn.waiting != null && !waitSatisfied(turn, turn.waiting, now);
         turn.status =
                 waiting

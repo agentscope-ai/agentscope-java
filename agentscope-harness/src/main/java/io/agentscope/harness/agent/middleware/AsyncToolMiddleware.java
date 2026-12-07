@@ -27,6 +27,7 @@ import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.middleware.ActingInput;
 import io.agentscope.core.state.AgentState;
+import io.agentscope.core.tool.ToolCallOffload;
 import io.agentscope.core.tool.ToolResultMessageBuilder;
 import io.agentscope.harness.agent.bus.AsyncToolRecord;
 import io.agentscope.harness.agent.bus.AsyncToolRegistry;
@@ -40,9 +41,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
@@ -111,72 +114,97 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
 
         return Flux.create(
                 sink -> {
-                    AtomicBoolean completed = new AtomicBoolean(false);
-                    AtomicBoolean timedOut = new AtomicBoolean(false);
+                    var due = new AtomicBoolean();
+                    var completed = new AtomicBoolean();
+                    var offloaded = new AtomicReference<List<ToolUseBlock>>();
+                    Set<String> settled = ConcurrentHashMap.newKeySet();
                     List<AgentEvent> backgroundBuffer = new CopyOnWriteArrayList<>();
+                    var handoffs =
+                            input.toolCalls().stream()
+                                    .filter(
+                                            call ->
+                                                    sink.contextView()
+                                                            .hasKey(new ToolCallOffload.Key(call)))
+                                    .map(ToolUseBlock::getId)
+                                    .toList();
+                    Runnable expire =
+                            () -> {
+                                if (!due.get() || completed.get() || !settled.containsAll(handoffs))
+                                    return;
+                                var pending =
+                                        input.toolCalls().stream()
+                                                .filter(call -> !settled.contains(call.getId()))
+                                                .toList();
+                                if (pending.isEmpty() || !offloaded.compareAndSet(null, pending))
+                                    return;
+                                log.info(
+                                        "Tool execution timed out after {}s, offloading to"
+                                                + " background: session={}",
+                                        offloadTimeout.getSeconds(),
+                                        ctx != null ? ctx.getSessionId() : null);
+                                emitPlaceholderAndComplete(sink, pending, agent, ctx);
+                            };
 
                     Disposable sub =
                             next.apply(input)
+                                    .contextWrite(sink.contextView())
                                     .subscribe(
                                             event -> {
-                                                if (!timedOut.get()) {
+                                                var pending = offloaded.get();
+                                                if (pending == null) {
+                                                    if (event instanceof ToolResultEndEvent end)
+                                                        settled.add(end.getToolCallId());
                                                     sink.next(event);
-                                                } else {
+                                                    expire.run();
+                                                } else if (event
+                                                                instanceof
+                                                                ToolResultTextDeltaEvent delta
+                                                        && pending.stream()
+                                                                .anyMatch(
+                                                                        call ->
+                                                                                call.getId()
+                                                                                        .equals(
+                                                                                                delta
+                                                                                                        .getToolCallId()))) {
                                                     backgroundBuffer.add(event);
                                                 }
                                             },
                                             error -> {
-                                                if (!timedOut.get()) {
-                                                    sink.error(error);
-                                                } else {
+                                                completed.set(true);
+                                                var pending = offloaded.get();
+                                                if (pending == null) sink.error(error);
+                                                else {
                                                     log.warn(
-                                                            "Background tool execution failed"
-                                                                    + " after timeout",
+                                                            "Background tool execution failed after"
+                                                                    + " timeout",
                                                             error);
                                                     if (asyncToolRegistry != null) {
-                                                        String errMsg =
-                                                                error.getMessage() != null
-                                                                        ? error.getMessage()
-                                                                        : error.getClass()
-                                                                                .getSimpleName();
-                                                        for (ToolUseBlock tc : input.toolCalls()) {
+                                                        String message =
+                                                                error.getMessage() == null
+                                                                        ? error.getClass()
+                                                                                .getSimpleName()
+                                                                        : error.getMessage();
+                                                        for (ToolUseBlock call : pending)
                                                             asyncToolRegistry
-                                                                    .fail(tc.getId(), errMsg)
+                                                                    .fail(call.getId(), message)
                                                                     .subscribe();
-                                                        }
                                                     }
                                                 }
                                             },
                                             () -> {
-                                                if (completed.compareAndSet(false, true)) {
-                                                    if (!timedOut.get()) {
-                                                        sink.complete();
-                                                    } else {
-                                                        deliverBackgroundResult(
-                                                                backgroundBuffer,
-                                                                input.toolCalls(),
-                                                                ctx);
-                                                    }
-                                                }
+                                                completed.set(true);
+                                                var pending = offloaded.get();
+                                                if (pending == null) sink.complete();
+                                                else
+                                                    deliverBackgroundResult(
+                                                            backgroundBuffer, pending, ctx);
                                             });
-
                     Disposable timer =
                             Schedulers.parallel()
                                     .schedule(
                                             () -> {
-                                                if (!completed.get()
-                                                        && timedOut.compareAndSet(false, true)) {
-                                                    log.info(
-                                                            "Tool execution timed out after {}s,"
-                                                                    + " offloading to background:"
-                                                                    + " session={}",
-                                                            offloadTimeout.getSeconds(),
-                                                            ctx != null
-                                                                    ? ctx.getSessionId()
-                                                                    : "null");
-                                                    emitPlaceholderAndComplete(
-                                                            sink, input.toolCalls(), agent, ctx);
-                                                }
+                                                due.set(true);
+                                                expire.run();
                                             },
                                             offloadTimeout.toMillis(),
                                             TimeUnit.MILLISECONDS);
@@ -184,9 +212,7 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
                     sink.onDispose(
                             () -> {
                                 timer.dispose();
-                                if (!timedOut.get()) {
-                                    sub.dispose();
-                                }
+                                if (offloaded.get() == null) sub.dispose();
                             });
                 },
                 FluxSink.OverflowStrategy.BUFFER);
@@ -199,6 +225,10 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
             RuntimeContext ctx) {
         String replyId = UUID.randomUUID().toString().replace("-", "");
         AgentState state = RuntimeContext.resolveAgentState(ctx, agent);
+        if (ctx != null && state != null)
+            ctx.put(
+                    ToolCallOffload.PLACEHOLDER_CALLS_CONTEXT_KEY,
+                    Set.copyOf(toolCalls.stream().map(ToolCallOffload.Key::new).toList()));
 
         String sessionId = ctx != null ? ctx.getSessionId() : null;
         for (ToolUseBlock toolCall : toolCalls) {

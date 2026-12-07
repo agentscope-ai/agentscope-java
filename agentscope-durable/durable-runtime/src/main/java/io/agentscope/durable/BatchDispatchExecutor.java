@@ -21,6 +21,11 @@ import java.util.List;
 
 /** A transport that durably admits one action's runnable tools together. */
 public interface BatchDispatchExecutor extends Executor {
+    /** Whether dispatch atomically persists the request and supports eventual result delivery. */
+    default boolean supportsBackgroundExecution() {
+        return false;
+    }
+
     /**
      * Stage requests from one action. Existing identities must be reused across retries.
      * Observations arrive independently through the backend.

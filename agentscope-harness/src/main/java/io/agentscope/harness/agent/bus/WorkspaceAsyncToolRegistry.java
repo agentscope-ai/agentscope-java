@@ -74,7 +74,10 @@ public class WorkspaceAsyncToolRegistry implements AsyncToolRegistry {
                                     "toolCallId", record.toolCallId(),
                                     "status", record.status(),
                                     "createdAt", record.createdAt().toString());
-                    fs.write(RC, path, JsonUtils.getJsonCodec().toJson(data));
+                    var written = fs.write(RC, path, JsonUtils.getJsonCodec().toJson(data));
+                    if (!written.isSuccess() && !written.isAlreadyExists())
+                        throw new IllegalStateException(
+                                "Cannot register async tool execution " + record.id());
                 });
     }
 

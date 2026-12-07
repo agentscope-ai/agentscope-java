@@ -612,6 +612,7 @@ public final class DurableTypes {
             JsonNode arguments,
             String binding,
             RunStepRef origin,
+            @JsonInclude(JsonInclude.Include.NON_NULL) Boolean backgroundWake,
             @JsonInclude(JsonInclude.Include.NON_NULL) JsonNode delegationContext) {
         public ToolCall(
                 String callId,
@@ -619,8 +620,9 @@ public final class DurableTypes {
                 String name,
                 JsonNode arguments,
                 String binding,
-                RunStepRef origin) {
-            this(callId, executor, name, arguments, binding, origin, null);
+                RunStepRef origin,
+                JsonNode delegationContext) {
+            this(callId, executor, name, arguments, binding, origin, null, delegationContext);
         }
 
         /** Direct executors may use an unbound call. Catalog-backed workers require a binding digest. */
@@ -634,9 +636,26 @@ public final class DurableTypes {
             this(callId, executor, name, arguments, binding, null);
         }
 
+        public ToolCall(
+                String callId,
+                String executor,
+                String name,
+                JsonNode arguments,
+                String binding,
+                RunStepRef origin) {
+            this(callId, executor, name, arguments, binding, origin, null);
+        }
+
         public ToolCall withOrigin(RunStepRef origin) {
             return new ToolCall(
-                    callId, executor, name, arguments, binding, origin, delegationContext);
+                    callId,
+                    executor,
+                    name,
+                    arguments,
+                    binding,
+                    origin,
+                    backgroundWake,
+                    delegationContext);
         }
 
         public ToolCall {

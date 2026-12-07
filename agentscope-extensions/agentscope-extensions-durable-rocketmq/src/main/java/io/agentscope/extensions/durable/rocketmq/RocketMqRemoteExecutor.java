@@ -300,6 +300,11 @@ public final class RocketMqRemoteExecutor implements ManagedExecutor, BatchDispa
     }
 
     @Override
+    public boolean supportsBackgroundExecution() {
+        return executor != null;
+    }
+
+    @Override
     public ExecutionResult startExecution(ExecutionRequest request) {
         bound().ensureOpen();
         try (var permit = commands.acquire()) {
