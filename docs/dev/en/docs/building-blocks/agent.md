@@ -595,6 +595,8 @@ System.out.println(weather.temperature());   // "18°C"
 
 Structured output works alongside tools — the agent can call tools to gather information first, then emit the final result in the specified schema.
 
+When an [external-execution tool](#external-tool-execution) needs a result from the caller, a structured-output call can pause with `GenerateReason.TOOL_SUSPENDED`. This message contains the pending tool calls and has no structured data yet. Submit matching `ToolResultBlock`s through the next `call` or `streamEvents`, using the same session and output class or schema. Read `getStructuredData` after the agent produces its final answer; the pause itself does not trigger a fallback or repeat the model request.
+
 ### How it works
 
 The framework automatically selects the implementation path based on model capabilities:

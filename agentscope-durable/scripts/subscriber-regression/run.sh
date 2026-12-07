@@ -10,14 +10,14 @@ cleanup() {
     rm -rf "$lab"
 }
 trap cleanup EXIT
-mvn -B -ntp -pl :agentscope-durable-example-echo-tool -am package -DskipTests -Dmaven.javadoc.skip=true -Djacoco.skip=true
-jarfile=$(ls "$PWD"/agentscope-examples/durable/brain-hands/echo-tool/target/*-brain.jar)
+mvn -B -ntp -pl :agentscope-durable-example-sse-sandbox-tests -am package -DskipTests -Dmaven.javadoc.skip=true -Djacoco.skip=true
+jarfile="$PWD/agentscope-examples/durable/brain-hands/sse-sandbox-tests/target/agentscope-durable-example-sse-sandbox-tests-brain.jar"
 version=$(python3 -c 'import xml.etree.ElementTree as E; print(E.parse("agentscope-dependencies-bom/pom.xml").findtext("{*}properties/{*}postgresql.version"))')
 mvn -B -ntp -f agentscope-dependencies-bom/pom.xml dependency:copy "-Dartifact=org.postgresql:postgresql:$version" "-DoutputDirectory=$lab"
 cd "$lab"
 jar xf "$jarfile" BOOT-INF
 cp=".:postgresql-$version.jar:BOOT-INF/classes:BOOT-INF/lib/*"
-javac --release 17 -cp "$cp" -d . "$here"/*.java
+javac --release 17 -cp "$cp" -d . "$here"/../fixtures/EchoHarness.java "$here"/*.java
 docker network create "$network" >/dev/null
 docker run --rm -d --name "$network-pg" --network "$network" --network-alias pg -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17-alpine >/dev/null
 docker run --rm -d --name "$network-client" --network "$network" -v "$lab:/lab:ro" -w /lab eclipse-temurin:21-jre sleep infinity >/dev/null

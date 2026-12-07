@@ -33,11 +33,18 @@ final class LivePreviewState {
         if (!data.has("previewSequence") || !remote && !data.has("ownerEpoch")) return true;
         var key =
                 remote
-                        ? List.of(event.threadId(), event.turnId(), data.path("messageId").asText())
+                        ? List.of(
+                                event.threadId(),
+                                event.turnId(),
+                                data.hasNonNull("executionId")
+                                        ? "tool:" + data.get("executionId").asText()
+                                        : data.path("messageId").asText())
                         : List.of(event.threadId(), event.turnId());
         var current =
                 new Preview(
-                        remote ? data.path("attempt").asLong() : 0,
+                        remote && !data.hasNonNull("executionId")
+                                ? data.path("attempt").asLong()
+                                : 0,
                         data.path(remote ? "workerGeneration" : "ownerEpoch").asLong(),
                         data.path("previewSequence").asLong());
         var previous = previews.get(key);

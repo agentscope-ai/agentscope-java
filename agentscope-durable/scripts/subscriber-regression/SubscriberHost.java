@@ -44,8 +44,8 @@ public final class SubscriberHost {
                 }
                 public ExecutionResult cancel(ExecutionRequest request, String handle) { return query(request, handle); }
             };
-            try (var runtime = EchoBrainExample.runtime(backend, echo)) {
-                var session = runtime.createSession(KEY, EchoBrainExample.HARNESS);
+            try (var runtime = EchoHarness.runtime(backend, echo)) {
+                var session = runtime.createSession(KEY, EchoHarness.HARNESS);
                 if (args[0].equals("brain")) {
                     runtime.start();
                     System.out.println("READY");

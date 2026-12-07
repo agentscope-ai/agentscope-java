@@ -82,7 +82,7 @@ public class Subscriber {
                                 try {
                                     if (e instanceof SessionStreamEvent.Committed c) {
                                         var data = c.event().data();
-                                        if (EchoBrainExample.FINAL_ANSWER.equals(
+                                        if (EchoHarness.FINAL_ANSWER.equals(
                                                 data.path("text").asText())) {
                                             var id = data.required("messageId").asText();
                                             Files.writeString(
@@ -102,7 +102,7 @@ public class Subscriber {
                                             if (!args[1].equals(
                                                     message.required("turnId").asText()))
                                                 throw new AssertionError("turn leak");
-                                            if (!EchoBrainExample.FINAL_ANSWER.equals(
+                                            if (!EchoHarness.FINAL_ANSWER.equals(
                                                     message.path("text").asText())) continue;
                                             String id = message.required("messageId").asText();
                                             if (!Files.readString(Path.of("/tmp/display-" + id))
@@ -260,6 +260,6 @@ public class Subscriber {
 
     private static boolean answer(SessionStreamEvent e) {
         return e instanceof SessionStreamEvent.Committed c
-                && EchoBrainExample.FINAL_ANSWER.equals(c.event().data().path("text").asText());
+                && EchoHarness.FINAL_ANSWER.equals(c.event().data().path("text").asText());
     }
 }

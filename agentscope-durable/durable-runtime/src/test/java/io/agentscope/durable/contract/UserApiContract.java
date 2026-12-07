@@ -908,11 +908,23 @@ public abstract class UserApiContract {
         assertTrue(backend.claim(wrongTurn, "late", Duration.ofSeconds(5)).isEmpty());
         assertEquals(TurnStatus.QUEUED, tail.status().status());
         assertEquals(next, backend.pendingDispatches(10).get(0));
-        assertTrue(backend.reserveDispatch(next, Duration.ofSeconds(5)));
+        long firstReservation = backend.reserveDispatch(next, Duration.ofSeconds(5), 0);
+        assertTrue(firstReservation > 0);
+        assertFalse(backend.reserveDispatch(next, Duration.ofSeconds(5)));
+        long extended = backend.reserveDispatch(next, Duration.ofSeconds(10), firstReservation);
+        assertTrue(extended > firstReservation);
+        assertEquals(0L, backend.reserveDispatch(next, Duration.ofSeconds(5), firstReservation));
+        assertTrue(backend.pendingDispatches(10).isEmpty());
+        backend.confirmDispatch(next);
+        assertTrue(backend.pendingDispatch(thread.key()).isEmpty());
+        assertTrue(backend.pendingDispatches(10).isEmpty());
         assertFalse(backend.reserveDispatch(next, Duration.ofSeconds(5)));
         assertEquals(
                 tail.turnId(),
                 backend.claim(next, "runner", Duration.ofSeconds(5)).orElseThrow().turnId());
+        var recovery = backend.dispatchSchedule(thread.key()).orElseThrow().dispatch();
+        backend.confirmDispatch(next);
+        assertEquals(recovery, backend.dispatchSchedule(thread.key()).orElseThrow().dispatch());
     }
 
     @Test

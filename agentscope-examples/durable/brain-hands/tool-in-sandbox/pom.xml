@@ -54,8 +54,9 @@
             <version>${revision}</version>
         </dependency>
         <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter</artifactId>
+            <groupId>io.agentscope</groupId>
+            <artifactId>agentscope-durable-webflux-spring-boot-starter</artifactId>
+            <version>${revision}</version>
         </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
@@ -93,6 +94,16 @@
                         </goals>
                         <configuration>
                             <classifier>hands</classifier>
+                            <excludes>
+                                <exclude>
+                                    <groupId>io.agentscope</groupId>
+                                    <artifactId>agentscope-durable-webflux-spring-boot-starter</artifactId>
+                                </exclude>
+                                <exclude>
+                                    <groupId>org.springframework</groupId>
+                                    <artifactId>spring-webflux</artifactId>
+                                </exclude>
+                            </excludes>
                             <mainClass>io.agentscope.durable.examples.brainhands.toolinsandbox.SandboxHandsApplication</mainClass>
                         </configuration>
                     </execution>
