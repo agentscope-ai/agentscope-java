@@ -49,6 +49,10 @@ public final class DurableSession {
         return runtime.wakeups();
     }
 
+    SessionEventPush sessionEventPush() {
+        return runtime.sessionEventPush(key());
+    }
+
     LiveEvents liveEvents() {
         return runtime.liveEvents();
     }

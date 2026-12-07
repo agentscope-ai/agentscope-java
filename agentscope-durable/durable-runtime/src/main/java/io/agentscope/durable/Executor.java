@@ -15,9 +15,11 @@
  */
 package io.agentscope.durable;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionResult;
 import io.agentscope.durable.DurableTypes.OutputPage;
+import java.util.Optional;
 
 /**
  * Starts and controls external tool executions.
@@ -45,18 +47,53 @@ public interface Executor extends AutoCloseable {
      */
     default void validateStart(ExecutionRequest request) {}
 
+    /**
+     * Prepare infrastructure before recording the first tool dispatch. May be retried after a
+     * crash and must never start the tool itself.
+     */
+    default void prepareStart(ExecutionRequest request) {
+        validateStart(request);
+    }
+
     /** Starts or recovers the execution identified by the request. */
     ExecutionResult startExecution(ExecutionRequest request);
 
+    /** Optional display channel for tools that produce progress while startExecution is running. */
+    interface Preview {
+        void progress(JsonNode detail);
+
+        void output(OutputPage page);
+    }
+
+    default ExecutionResult startExecution(ExecutionRequest request, Preview preview) {
+        return startExecution(request);
+    }
+
     /**
      * Return NOT_FOUND only for authoritative absence. A worker may then issue another start
-     * when idempotentStart is advertised and the provider has not already issued a handle. A timeout, partition, or eventually consistent lookup
-     * cannot establish absence and must report UNKNOWN or a transient failure. Idempotent start
-     * must suppress duplicate effects across concurrent workers using the same execution ID.
+     * when idempotentStart is advertised and the provider has not already issued a handle. A
+     * timeout, partition, or eventually consistent lookup cannot establish absence and must report
+     * UNKNOWN or a transient failure. Idempotent start must suppress duplicate effects across
+     * concurrent workers using the same execution ID.
      */
     ExecutionResult query(ExecutionRequest request, String handle);
 
+    /**
+     * Recover the original dispatch. A provider may finish a positively identified, prepared
+     * admission. Missing evidence never authorizes a non-idempotent effect.
+     */
+    default Optional<ExecutionResult> recoverPrepared(ExecutionRequest request, String handle) {
+        return Optional.empty();
+    }
+
     ExecutionResult cancel(ExecutionRequest request, String handle);
+
+    /** A provider's single observation of status and one page of its output. */
+    record Observation(ExecutionResult result, OutputPage output) {}
+
+    default Optional<Observation> observe(ExecutionRequest request, String handle, long offset) {
+        return Optional.empty();
+    }
 
     default OutputPage output(ExecutionRequest request, long offset) {
         throw new DurableException(

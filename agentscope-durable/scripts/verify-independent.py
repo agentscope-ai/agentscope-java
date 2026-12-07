@@ -43,9 +43,11 @@ def run(arguments):
 print("Isolated Maven repository:", repository, flush=True)
 for pom in ["agentscope-dependencies-bom/pom.xml", "agentscope-distribution/agentscope-bom/pom.xml",
             "pom.xml", "agentscope-examples/pom.xml", "agentscope-extensions/pom.xml",
+            "agentscope-extensions/agentscope-extensions-model/pom.xml",
             "agentscope-extensions/agentscope-extensions-protocol/pom.xml"]:
     run(["-N", "-f", pom, "-DskipTests", "install"])
 for pom in ["agentscope-core/pom.xml",
+            "agentscope-extensions/agentscope-extensions-model/agentscope-extensions-model-openai/pom.xml",
             "agentscope-extensions/agentscope-extensions-protocol/agentscope-extensions-agui/pom.xml",
             "agentscope-harness/pom.xml"]:
     run(["-f", pom, "-DskipTests", "install"])
@@ -53,6 +55,7 @@ run(["-f", "agentscope-durable/pom.xml", "-Pdurable-standalone", "clean", "insta
 run(["-f", "agentscope-durable/pom.xml", "-Pdurable-standalone", "dependency:tree",
      "-DoutputFile=target/durable-dependencies.txt"])
 areas = [ROOT / "agentscope-durable", ROOT / "agentscope-examples/durable",
+         ROOT / "agentscope-examples/super-agent",
          *ROOT.joinpath("agentscope-extensions").glob("agentscope-extensions-durable-*")]
 for area in areas:
     for tree in area.glob("**/target/durable-dependencies.txt"):

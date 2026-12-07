@@ -143,12 +143,12 @@ def compile_probes(folder):
         "-Dmaven.javadoc.skip=true",
     ]
     subprocess.run(
-        [*args, "-pl", ":agentscope-durable-example-echo-tool", "-am", "package"],
+        [*args, "-pl", ":agentscope-durable-example-brain-hands-tool-in-sandbox", "-am", "package"],
         check=True,
         cwd=ROOT,
     )
     copy_driver(folder)
-    example = ROOT / "agentscope-examples/durable/brain-hands/echo-tool"
+    example = ROOT / "agentscope-examples/durable/brain-hands/tool-in-sandbox"
     with zipfile.ZipFile(next((example / "target").glob("*-brain.jar"))) as jar:
         for path in jar.namelist():
             if path.startswith("BOOT-INF/"):
@@ -163,7 +163,7 @@ def compile_probes(folder):
         folder,
     )
     model = instrument(
-        next(example.rglob("EchoBrainExample.java")),
+        HERE.parent / "fixtures" / "EchoHarness.java",
         ".text(FINAL_ANSWER)",
         ".text(Probe.answer(turnId, options))",
         folder,

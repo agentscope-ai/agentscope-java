@@ -41,7 +41,6 @@ import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.UserMessage;
 import io.agentscope.core.model.ExecutionConfig;
 import io.agentscope.core.state.AgentState;
-import io.agentscope.core.tool.ToolBase;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.util.JsonUtils;
@@ -49,10 +48,14 @@ import io.agentscope.core.util.MessageUtils;
 import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableMessages.ToolResponse;
+import io.agentscope.durable.DurableRuntime.HarnessBundle;
+import io.agentscope.durable.DurableRuntime.HarnessModule;
+import io.agentscope.durable.DurableRuntime.Registration;
 import io.agentscope.durable.DurableTypes.Commit;
 import io.agentscope.durable.DurableTypes.EventInput;
 import io.agentscope.durable.DurableTypes.JournalAppend;
 import io.agentscope.durable.DurableTypes.Signal;
+import io.agentscope.durable.DurableTypes.ThreadBinding;
 import io.agentscope.durable.DurableTypes.ThreadSpec;
 import io.agentscope.durable.DurableTypes.TurnStatus;
 import io.agentscope.durable.DurableTypes.WaitCondition;
@@ -65,6 +68,7 @@ import io.agentscope.durable.codec.agentscope.AgentScopeCheckpointCodec;
 import io.agentscope.durable.codec.agentscope.DurableEventSchemas;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.middleware.MemoryFlushMiddleware;
+import io.agentscope.harness.agent.subagent.AsyncSubagent;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -78,12 +82,11 @@ import java.util.UUID;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import reactor.core.publisher.Flux;
-import reactor.core.publisher.Mono;
 
 /**
  * Embeds the native AgentScope loop. Factories return a fresh Agent builder; the adapter installs
- * invocation-scoped persistence before building the Agent. Register externally executed tools as
- * schema-only tools; native permission checks still turn first.
+ * invocation-scoped persistence before building the Agent. Routed tools pass native permission checks before dispatch.
+ * Their schemas can come from a frozen binding or a registered Toolkit tool.
  */
 public final class AgentScopeAdapter implements HarnessAdapter {
 
@@ -93,6 +96,8 @@ public final class AgentScopeAdapter implements HarnessAdapter {
     private record InvocationBinding(Binding binding, ThreadJournalStore journalStore) {}
 
     private interface NativeAgent extends AutoCloseable {
+        Toolkit toolkit();
+
         ThreadJournal log(RuntimeContext context);
 
         ToolResultBlock replay(ToolUseBlock call, RuntimeContext context);
@@ -118,6 +123,11 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                                 .build())
                 .map(result -> result.withState(result.completedState()))
                 .block();
+    }
+
+    @Override
+    public boolean supportsDelegationPolicy() {
+        return true;
     }
 
     /** Visibility of middleware-produced thinking previews and completed public messages. */
@@ -252,6 +262,65 @@ public final class AgentScopeAdapter implements HarnessAdapter {
         return createReAct(factory, ToolBinding.routes(frozen.values()), frozen);
     }
 
+    /** A host-provided deployment connection. Resolving a target constructs only a local adapter. */
+    public record Deployment(Function<String, HarnessAdapter> agents) {
+        public Deployment {
+            Objects.requireNonNull(agents, "agents");
+        }
+
+        public AsyncSubagent.Target agent(String definition) {
+            return new Deployed(this, DurableJson.text(definition, "remote definition"));
+        }
+    }
+
+    private record Deployed(Deployment deployment, String definition)
+            implements AsyncSubagent.Target {}
+
+    /** Assemble the root and its allowed workers without invoking any Harness builder factory. */
+    public static HarnessModule forHarness(HarnessAgent.Definition root) {
+        return (backend, allowWakeups) -> {
+            var children = new ArrayList<Registration>();
+            var allowed = new ArrayList<DurableSubagentTools.Child>();
+            for (var child : root.subagents()) {
+                HarnessAdapter adapter;
+                if (child.target() instanceof AsyncSubagent.Local local) {
+                    adapter = forHarness(ignored -> local.factory().get(), List.of());
+                } else if (child.target() instanceof Deployed deployed) {
+                    adapter = deployed.deployment().agents().apply(deployed.definition());
+                } else {
+                    throw new IllegalArgumentException("Unsupported async target: " + child.name());
+                }
+                // Root-scoped keys allow different routers to use the same model-facing role name.
+                String key = "async-child-" + DurableJson.hash(List.of(root.name(), child.name()));
+                children.add(new Registration(key, root.version(), adapter));
+                allowed.add(
+                        new DurableSubagentTools.Child(
+                                child.name(),
+                                child.description(),
+                                new ThreadBinding(
+                                        key, root.version(), adapter.capabilities().stateVersion()),
+                                true,
+                                child.includeParentContext(),
+                                child.wakeOnCompletion()));
+            }
+            Function<Binding, HarnessAgent.Builder> factory = ignored -> root.factory().get();
+            if (allowed.isEmpty()) {
+                return new HarnessBundle(
+                        new Registration(
+                                root.name(), root.version(), forHarness(factory, List.of())),
+                        children,
+                        Map.of());
+            }
+            String route = "async-jobs-" + DurableJson.hash(List.of(root.name(), root.version()));
+            var jobs = new DurableSubagentTools(backend, route, allowWakeups, allowed);
+            return new HarnessBundle(
+                    new Registration(
+                            root.name(), root.version(), forHarness(factory, jobs.bindings())),
+                    children,
+                    Map.of(route, jobs.executor()));
+        };
+    }
+
     public static AgentScopeAdapter forHarness(
             Function<Binding, HarnessAgent.Builder> factory, Collection<ToolBinding> tools) {
         var frozen = ToolBinding.catalog(tools);
@@ -287,6 +356,10 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                         throw error;
                     }
                     return new NativeAgent() {
+                        public Toolkit toolkit() {
+                            return agent.getToolkit();
+                        }
+
                         public ThreadJournal log(RuntimeContext context) {
                             return agent.threadJournal(context);
                         }
@@ -342,6 +415,10 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                         throw error;
                     }
                     return new NativeAgent() {
+                        public Toolkit toolkit() {
+                            return agent.getToolkit();
+                        }
+
                         public ThreadJournal log(RuntimeContext context) {
                             return agent.threadJournal(context);
                         }
@@ -370,37 +447,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 throw new DurableException(
                         DurableException.Code.INCOMPATIBLE,
                         "Missing schema for routed tool: " + name);
-            if (toolkit.isExternalTool(name)) continue;
-            toolkit.replaceAgentTool(
-                    new ToolBase(
-                            ToolBase.builder()
-                                    .name(tool.getName())
-                                    .description(tool.getDescription())
-                                    .inputSchema(tool.getParameters())
-                                    .externalTool(true)
-                                    .readOnly(tool.isReadOnly())
-                                    .returnDirect(tool.isReturnDirect())
-                                    .concurrencySafe(true)) {
-                        @Override
-                        public Boolean getStrict() {
-                            return tool.getStrict();
-                        }
-
-                        @Override
-                        public Boolean getDeferLoading() {
-                            return tool.getDeferLoading();
-                        }
-
-                        @Override
-                        public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
-                            return Mono.just(ToolResultBlock.suspended(param.getToolUseBlock()));
-                        }
-
-                        @Override
-                        public Map<String, Object> getOutputSchema() {
-                            return tool.getOutputSchema();
-                        }
-                    });
+            toolkit.routeExternally(name);
         }
     }
 
@@ -597,6 +644,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 throw new DurableException(
                         DurableException.Code.INCOMPATIBLE,
                         "Adapter did not install the invocation journal");
+            host.toolkit(agent.toolkit());
             if (!nativeCalls.isEmpty()) {
                 for (var dispatch : dispatches) {
                     if (!nativeCalls.contains(dispatch.call().getId())) continue;

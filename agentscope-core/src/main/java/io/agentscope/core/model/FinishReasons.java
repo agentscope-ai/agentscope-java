@@ -23,16 +23,16 @@ import java.util.Objects;
  *
  * <p>Providers report termination with raw strings (for example {@code "stop"}, {@code "length"},
  * {@code "MAX_TOKENS"}), and some report no reason at all. This helper identifies the one case
- * callers must treat as incomplete output: the provider explicitly stopped at an output-token
- * limit. A missing or unrecognized reason never indicates truncation, so callers keep accepting
- * providers that do not report one.
+ * callers must treat as incomplete output: the provider stopped at an output-token limit or filled
+ * the context window. A missing or unrecognized reason never indicates truncation, so callers keep
+ * accepting providers that do not report one.
  */
 public final class FinishReasons {
 
     private FinishReasons() {}
 
     /**
-     * Returns whether the reported termination means the output was cut at an output-token limit.
+     * Returns whether the reported termination means the output was cut short.
      *
      * @param finishReason     the last reported finish reason, or {@code null} when none was
      * @param responseMetadata response metadata accompanying that report, or {@code null}
@@ -40,9 +40,11 @@ public final class FinishReasons {
     public static boolean indicatesOutputLimit(
             String finishReason, Map<String, Object> responseMetadata) {
         // OpenAI Chat Completions and DashScope report "length"; Anthropic and Gemini report
-        // "max_tokens" or "MAX_TOKENS".
+        // "max_tokens" or "MAX_TOKENS"; Anthropic reports "model_context_window_exceeded" when the
+        // response fills the context window instead of reaching its own output limit.
         if ("length".equalsIgnoreCase(finishReason)
-                || "max_tokens".equalsIgnoreCase(finishReason)) {
+                || "max_tokens".equalsIgnoreCase(finishReason)
+                || "model_context_window_exceeded".equalsIgnoreCase(finishReason)) {
             return true;
         }
         // The OpenAI Responses API reports "incomplete" and names the cause in metadata; only the

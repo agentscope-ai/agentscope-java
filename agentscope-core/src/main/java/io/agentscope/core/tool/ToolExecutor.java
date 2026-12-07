@@ -340,7 +340,7 @@ class ToolExecutor {
         // External tool short-circuit: once availability and schema are validated, surface the call
         // without preset injection or local invocation. SchemaOnlyTool and any
         // @Tool(externalTool=true) method end up here.
-        if (tool instanceof ToolBase tb && tb.isExternalTool()) {
+        if (toolRegistry.isExternal(tool)) {
             if (config.getBeforeToolCall() == null) {
                 return Mono.just(ToolResultBlock.suspended(toolCall));
             }
@@ -370,7 +370,8 @@ class ToolExecutor {
         }
         final RuntimeContext effectiveRuntimeContext = runtimeContext;
 
-        // Create emitter for streaming
+        // Preserve an emitter supplied for this call alongside the Toolkit callbacks.
+        var callerEmitter = param.getEmitter();
         ToolEmitter toolEmitter =
                 new DefaultToolEmitter(
                         toolCall,
@@ -390,6 +391,12 @@ class ToolExecutor {
                             if (executionCallback != null)
                                 invokeChunkCallback(
                                         "internal", executionCallback::onProgress, use, chunk);
+                            if (callerEmitter != NoOpToolEmitter.INSTANCE)
+                                invokeChunkCallback(
+                                        "caller",
+                                        (ignored, value) -> callerEmitter.emit(value),
+                                        use,
+                                        chunk);
                             if (userChunkCallback != null)
                                 invokeChunkCallback("user", userChunkCallback, use, chunk);
                         });

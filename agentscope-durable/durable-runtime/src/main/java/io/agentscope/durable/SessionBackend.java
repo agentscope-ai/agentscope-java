@@ -15,6 +15,7 @@
  */
 package io.agentscope.durable;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.databind.JsonNode;
 import io.agentscope.durable.DurableTypes.ActiveTurnCancellation;
 import io.agentscope.durable.DurableTypes.CheckpointMetadata;
@@ -31,13 +32,15 @@ import io.agentscope.durable.DurableTypes.ExecutionResult;
 import io.agentscope.durable.DurableTypes.Failure;
 import io.agentscope.durable.DurableTypes.Frame;
 import io.agentscope.durable.DurableTypes.HarnessSelector;
+import io.agentscope.durable.DurableTypes.JobCommand;
+import io.agentscope.durable.DurableTypes.JobCommandReceipt;
+import io.agentscope.durable.DurableTypes.JobPage;
 import io.agentscope.durable.DurableTypes.JobView;
 import io.agentscope.durable.DurableTypes.JournalHead;
 import io.agentscope.durable.DurableTypes.Lease;
 import io.agentscope.durable.DurableTypes.LeaseControl;
 import io.agentscope.durable.DurableTypes.ModelCallPage;
 import io.agentscope.durable.DurableTypes.ModelCallView;
-import io.agentscope.durable.DurableTypes.OutputPage;
 import io.agentscope.durable.DurableTypes.RecoveryView;
 import io.agentscope.durable.DurableTypes.Restoration;
 import io.agentscope.durable.DurableTypes.RunPage;
@@ -58,6 +61,7 @@ import io.agentscope.durable.DurableTypes.ToolExecutionView;
 import io.agentscope.durable.DurableTypes.TurnInputs;
 import io.agentscope.durable.DurableTypes.TurnProgress;
 import io.agentscope.durable.DurableTypes.TurnReceipt;
+import io.agentscope.durable.DurableTypes.TurnStatus;
 import io.agentscope.durable.DurableTypes.TurnView;
 import io.agentscope.durable.store.ObjectStore;
 import io.agentscope.durable.store.ObjectStore.Reference;
@@ -86,6 +90,11 @@ public interface SessionBackend extends AutoCloseable {
 
     default Optional<LocalStorage> localStorage() {
         return Optional.empty();
+    }
+
+    /** Optional committed push transport for this Session. */
+    default SessionEventPush sessionEventPush(SessionKey session) {
+        return null;
     }
 
     /**
@@ -279,7 +288,7 @@ public interface SessionBackend extends AutoCloseable {
         return claimOutcome(dispatch, owner, duration);
     }
 
-    /** Indexed publication backlog. A send receipt does not consume a dispatch. */
+    /** Indexed backlog of dispatches whose publication is not yet confirmed. */
     default List<TurnDispatch> pendingDispatches(int limit) {
         throw new UnsupportedOperationException("Turn dispatch is not supported");
     }
@@ -289,7 +298,19 @@ public interface SessionBackend extends AutoCloseable {
     }
 
     /** A publication delay measured using the same storage clock that governs claims. */
-    record DispatchSchedule(TurnDispatch dispatch, long delayMillis) {}
+    record DispatchSchedule(
+            TurnDispatch dispatch,
+            long delayMillis,
+            @JsonIgnore long reservedUntil,
+            @JsonIgnore boolean leaseExpiry) {
+        public DispatchSchedule(TurnDispatch dispatch, long delayMillis) {
+            this(dispatch, delayMillis, 0, false);
+        }
+
+        public DispatchSchedule(TurnDispatch dispatch, long delayMillis, long reservedUntil) {
+            this(dispatch, delayMillis, reservedUntil, false);
+        }
+    }
 
     default Optional<DispatchSchedule> dispatchSchedule(ThreadKey thread) {
         return Optional.empty();
@@ -308,8 +329,18 @@ public interface SessionBackend extends AutoCloseable {
         return new ControlUpdate(receipt, null, dispatchSchedule(thread).orElse(null));
     }
 
-    /** Atomically reserves a publication attempt and schedules retry even after a successful send. */
+    /** Atomically reserves a publication attempt and schedules retry if confirmation is lost. */
     default boolean reserveDispatch(TurnDispatch dispatch, Duration retry) {
+        return reserveDispatch(dispatch, retry, 0) > 0;
+    }
+
+    /** Reserve due work (expectedUntil = 0), or extend the exact attempt while queued locally. */
+    default long reserveDispatch(TurnDispatch dispatch, Duration retry, long expectedUntil) {
+        throw new UnsupportedOperationException("Turn dispatch is not supported");
+    }
+
+    /** Removes a broker-confirmed publication from the backlog without invalidating delivery. */
+    default void confirmDispatch(TurnDispatch dispatch) {
         throw new UnsupportedOperationException("Turn dispatch is not supported");
     }
 
@@ -417,7 +448,15 @@ public interface SessionBackend extends AutoCloseable {
     Optional<DelegationView> delegation(ExecutionRequest parent);
 
     /** Read an admitted detached job in its originating Thread. */
-    JobView job(ThreadKey owner, String jobId);
+    default JobView job(ThreadKey owner, String jobId) {
+        return job(owner, jobId, null);
+    }
+
+    JobView job(ThreadKey owner, String jobId, String turnId);
+
+    JobPage jobs(ThreadKey owner, TurnStatus status, String cursor, int limit);
+
+    JobCommandReceipt commandJob(ThreadKey owner, JobCommand command);
 
     /** Observe or register a durable wait for a detached job. */
     ExecutionResult awaitJob(ExecutionRequest waiter, String jobId, long timeoutMillis);
@@ -458,12 +497,6 @@ public interface SessionBackend extends AutoCloseable {
 
     /** Persist a nonterminal direct executor observation under the active Brain lease. */
     void acceptResult(Lease lease, String executionId, ExecutionResult result);
-
-    /** Read an accepted output page by its byte offset within the named Turn and execution. */
-    default OutputPage toolOutput(
-            ThreadKey thread, String turnId, String executionId, long offset) {
-        throw new DurableException(DurableException.Code.INCOMPATIBLE, "Tool output unavailable");
-    }
 
     void signal(ThreadKey session, String turnId, Signal signal);
 

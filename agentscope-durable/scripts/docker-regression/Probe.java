@@ -138,7 +138,7 @@ public class Probe {
                             return;
                         }
                         var bytes =
-                                EchoBrainExample.FINAL_ANSWER.getBytes(
+                                EchoHarness.FINAL_ANSWER.getBytes(
                                         java.nio.charset.StandardCharsets.UTF_8);
                         exchange.sendResponseHeaders(200, bytes.length);
                         exchange.getResponseBody().write(bytes);
@@ -222,8 +222,8 @@ public class Probe {
                                 .namespace("regression")
                                 .clientConfiguration(mq)
                                 .build();
-                try (var runtime = EchoBrainExample.runtime(backend, executor)) {
-                    runtime.createSession(KEY, EchoBrainExample.HARNESS);
+                try (var runtime = EchoHarness.runtime(backend, executor)) {
+                    runtime.createSession(KEY, EchoHarness.HARNESS);
                     runtime.start();
                     System.out.println("READY");
                     Thread.sleep(Long.MAX_VALUE);

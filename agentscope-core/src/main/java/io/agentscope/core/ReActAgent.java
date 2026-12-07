@@ -2068,9 +2068,13 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                             .flatMap(
                                     result -> {
                                         Msg out =
-                                                wrapNativeStructuredResult(
-                                                        result,
-                                                        scope.nativeResponseFormat.getJsonSchema());
+                                                result.getGenerateReason()
+                                                                == GenerateReason.TOOL_SUSPENDED
+                                                        ? result
+                                                        : wrapNativeStructuredResult(
+                                                                result,
+                                                                scope.nativeResponseFormat
+                                                                        .getJsonSchema());
                                         return saveStateToSession(scope).thenReturn(out);
                                     })
                             .switchIfEmpty(
@@ -3343,6 +3347,14 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
         // ==================== Core ReAct Loop ====================
 
+        private sealed interface LoopState permits ReasoningStep, ActingStep, LoopDone {}
+
+        private record ReasoningStep(int iteration, boolean ignoreMaxIters) implements LoopState {}
+
+        private record ActingStep(int iteration) implements LoopState {}
+
+        private record LoopDone(Msg message) implements LoopState {}
+
         /**
          * Entry point for reasoning, optionally continuing a durable host's iteration budget.
          */
@@ -3356,13 +3368,38 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * jumps directly into the acting phase without another reasoning step.
          */
         private Mono<Msg> resumeAgent() {
-            return acting(lastSessionIteration);
+            return runLoop(new ActingStep(lastSessionIteration));
         }
 
         private int lastSessionIteration;
 
         private Mono<Msg> executeIteration(int iter) {
-            return reasoning(iter, false);
+            return runLoop(new ReasoningStep(iter, false));
+        }
+
+        private Mono<Msg> runLoop(LoopState first) {
+            return Mono.defer(
+                    () -> {
+                        AtomicReference<LoopState> current = new AtomicReference<>(first);
+                        // Repeat subscribes to one phase at a time without nesting subscriptions.
+                        return Mono.defer(() -> runPhase(current.get()))
+                                .defaultIfEmpty(new LoopDone(null))
+                                .doOnNext(current::set)
+                                .repeat(() -> !(current.get() instanceof LoopDone))
+                                .ofType(LoopDone.class)
+                                .single()
+                                .flatMap(done -> Mono.justOrEmpty(done.message()));
+                    });
+        }
+
+        private Mono<LoopState> runPhase(LoopState phase) {
+            if (phase instanceof ReasoningStep step) {
+                return reasoning(step.iteration(), step.ignoreMaxIters());
+            }
+            if (phase instanceof ActingStep step) {
+                return acting(step.iteration());
+            }
+            throw new IllegalStateException("Cannot run a completed ReAct loop");
         }
 
         /**
@@ -3374,20 +3411,20 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * @param iter Current iteration number
          * @param ignoreMaxIters If true, skip maxIters check (for gotoReasoning and the
          * structured-output forced retries)
-         * @return Mono containing the final result message
+         * @return Mono containing the next phase or terminal result
          */
-        private Mono<Msg> reasoning(int iter, boolean ignoreMaxIters) {
+        private Mono<LoopState> reasoning(int iter, boolean ignoreMaxIters) {
             return hostBoundary(rc, state, AgentExecutionHost.Boundary.REASONING)
                     .then(Mono.defer(() -> reasoningAtBoundary(iter, ignoreMaxIters)));
         }
 
-        private Mono<Msg> reasoningAtBoundary(int iter, boolean ignoreMaxIters) {
+        private Mono<LoopState> reasoningAtBoundary(int iter, boolean ignoreMaxIters) {
             lastSessionIteration = iter;
             // Check maxIters unless ignoreMaxIters is set
             if (!ignoreMaxIters && iter >= maxIters) {
                 InvocationRecorder recorder = InvocationRecorder.from(rc);
                 if (recorder != null) recorder.finalizationStep();
-                return summarizing();
+                return summarizing().map(LoopDone::new);
             }
 
             InvocationRecorder recorder = InvocationRecorder.from(rc);
@@ -3536,14 +3573,14 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                 == GenerateReason.MIDDLEWARE_STOP_REQUESTED
                                         || msg.getGenerateReason()
                                                 == GenerateReason.PERMISSION_ASKING) {
-                                    return Mono.just(msg);
+                                    return Mono.just(new LoopDone(msg));
                                 }
                                 return runPostReasoningPipeline(msg, iter);
                             });
         }
 
         @SuppressWarnings("deprecation")
-        private Mono<Msg> runPostReasoningPipeline(Msg msg, int iter) {
+        private Mono<LoopState> runPostReasoningPipeline(Msg msg, int iter) {
             return hookDispatcher
                     .firePostReasoning(msg, getModel(rc).getModelName())
                     .flatMap(
@@ -3561,9 +3598,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                     if (eventMsg == null) {
                                         return Mono.empty();
                                     }
-                                    return applied.thenReturn(
+                                    Msg stopped =
                                             eventMsg.withGenerateReason(
-                                                    GenerateReason.REASONING_STOP_REQUESTED));
+                                                    GenerateReason.REASONING_STOP_REQUESTED);
+                                    return applied.thenReturn(new LoopDone(stopped));
                                 }
 
                                 // gotoReasoning requested (e.g., by a PostReasoning hook)
@@ -3572,7 +3610,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                     if (gotoMsgs != null) {
                                         state.contextMutable().addAll(gotoMsgs);
                                     }
-                                    return applied.then(reasoning(iter + 1, true));
+                                    return applied.thenReturn(new ReasoningStep(iter + 1, true));
                                 }
 
                                 // Check finish conditions
@@ -3594,7 +3632,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                             // maxIters=1 caller still gets the pending
                                             // generate_response), and the total extra model
                                             // calls stay bounded by the 3-retry ceiling above.
-                                            return applied.then(reasoning(iter + 1, true));
+                                            return applied.thenReturn(
+                                                    new ReasoningStep(iter + 1, true));
                                         }
                                         log.warn(
                                                 "Structured output tool '{}' not called after {} "
@@ -3607,7 +3646,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                     }
                                     return eventMsg == null
                                             ? Mono.empty()
-                                            : reasoningApplied(iter, eventMsg).thenReturn(eventMsg);
+                                            : reasoningApplied(iter, eventMsg)
+                                                    .thenReturn(new LoopDone(eventMsg));
                                 }
 
                                 // Empty final response: no tool calls and no visible content
@@ -3624,14 +3664,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 }
 
                                 // Continue to acting
-                                return applied.then(checkInterrupted()).then(acting(iter));
-                            })
-                    .switchIfEmpty(
-                            Mono.defer(
-                                    () -> {
-                                        // No message was produced
-                                        return Mono.justOrEmpty((Msg) null);
-                                    }));
+                                return applied.then(checkInterrupted())
+                                        .thenReturn(new ActingStep(iter));
+                            });
         }
 
         private Mono<Void> reasoningApplied(int iteration, Msg answer) {
@@ -4081,14 +4116,14 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * </ul>
          *
          * @param iter Current iteration number
-         * @return Mono containing the final result message
+         * @return Mono containing the next phase or terminal result
          */
-        private Mono<Msg> acting(int iter) {
+        private Mono<LoopState> acting(int iter) {
             return hostBoundary(rc, state, AgentExecutionHost.Boundary.ACTING)
                     .then(Mono.defer(() -> actingAtBoundary(iter)));
         }
 
-        private Mono<Msg> actingAtBoundary(int iter) {
+        private Mono<LoopState> actingAtBoundary(int iter) {
             InvocationRecorder recorder = InvocationRecorder.from(rc);
             if (recorder != null) recorder.actingStep();
             List<ToolUseBlock> pendingToolCalls =
@@ -4120,7 +4155,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 state.contextMutable(), roundToolCalls)) {
                     return emitAllToolsDeniedThroughMiddleware(roundToolCalls, iter);
                 }
-                return executeIteration(iter + 1);
+                return Mono.just(new ReasoningStep(iter + 1, false));
             }
 
             AtomicReference<List<Map.Entry<ToolUseBlock, ToolResultBlock>>> resultHolder =
@@ -4182,7 +4217,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                             buildStopMsg(
                                                                     orderedResults,
                                                                     events,
-                                                                    rs.getGenerateReason()));
+                                                                    rs.getGenerateReason()))
+                                            .map(LoopDone::new);
                                 }
                                 List<Map.Entry<ToolUseBlock, ToolResultBlock>> successPairs =
                                         results.stream()
@@ -4195,9 +4231,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
                                 if (successPairs.isEmpty()) {
                                     if (!pendingPairs.isEmpty()) {
-                                        return Mono.just(buildSuspendedMsg(pendingPairs));
+                                        return Mono.just(
+                                                new LoopDone(buildSuspendedMsg(pendingPairs)));
                                     }
-                                    return executeIteration(iter + 1);
+                                    return Mono.just(new ReasoningStep(iter + 1, false));
                                 }
 
                                 boolean returnDirect =
@@ -4228,10 +4265,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                 })
                                         .collectList()
                                         .map(this::earliestStopOrLast)
-                                        .flatMap(
+                                        .map(
                                                 event -> {
                                                     if (event.isStopRequested()) {
-                                                        return Mono.just(
+                                                        return new LoopDone(
                                                                 event.getToolResultMsg()
                                                                         .withGenerateReason(
                                                                                 GenerateReason
@@ -4239,17 +4276,17 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                     }
 
                                                     if (returnDirect) {
-                                                        return Mono.just(
+                                                        return new LoopDone(
                                                                 finalizeReturnDirect(
                                                                         successPairs, replyId));
                                                     }
 
                                                     if (!pendingPairs.isEmpty()) {
-                                                        return Mono.just(
+                                                        return new LoopDone(
                                                                 buildSuspendedMsg(pendingPairs));
                                                     }
 
-                                                    return executeIteration(iter + 1);
+                                                    return new ReasoningStep(iter + 1, false);
                                                 });
                             });
         }
@@ -5766,7 +5803,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * middlewares the opportunity to emit a {@link RequestStopEvent}. If a stop is requested,
          * the agent returns immediately; otherwise it continues to the next iteration.
          */
-        private Mono<Msg> emitAllToolsDeniedThroughMiddleware(
+        private Mono<LoopState> emitAllToolsDeniedThroughMiddleware(
                 List<ToolUseBlock> deniedToolCalls, int iter) {
             AtomicReference<RequestStopEvent> stopRef = new AtomicReference<>();
 
@@ -5789,7 +5826,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 }
                             })
                     .then(
-                            Mono.defer(
+                            Mono.fromSupplier(
                                     () -> {
                                         RequestStopEvent rs = stopRef.get();
                                         if (rs != null) {
@@ -5801,17 +5838,17 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                             ? rs.getGenerateReason()
                                                             : GenerateReason.ALL_TOOLS_DENIED;
                                             if (lastMsg != null) {
-                                                return Mono.just(
+                                                return new LoopDone(
                                                         lastMsg.withGenerateReason(reason));
                                             }
-                                            return Mono.just(
+                                            return new LoopDone(
                                                     Msg.builder()
                                                             .role(MsgRole.ASSISTANT)
                                                             .textContent("")
                                                             .generateReason(reason)
                                                             .build());
                                         }
-                                        return executeIteration(iter + 1);
+                                        return new ReasoningStep(iter + 1, false);
                                     }));
         }
 
