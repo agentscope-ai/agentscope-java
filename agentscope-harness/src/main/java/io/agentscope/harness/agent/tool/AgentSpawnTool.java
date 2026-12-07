@@ -1712,6 +1712,14 @@ public class AgentSpawnTool implements AutoCloseable {
             String taskId = "task_" + UUID.randomUUID();
             String parentSessionId = runtimeContext != null ? runtimeContext.getSessionId() : null;
             CompletableFuture<String> textFuture = bridge.thenApply(AgentSpawnTool::textOf);
+            // Cancelling the promoted task must stop the child: disposing its subscription runs
+            // doFinally(CANCEL), which interrupts the agent and releases the lease.
+            textFuture.whenComplete(
+                    (ignored, error) -> {
+                        if (textFuture.isCancelled()) {
+                            innerSub.dispose();
+                        }
+                    });
             submitTask(
                     runtimeContext,
                     taskId,
