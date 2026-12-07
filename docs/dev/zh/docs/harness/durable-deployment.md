@@ -42,7 +42,10 @@ bash agentscope-examples/durable/integrated/quickstart/run.sh
 
 **Turn 调度。** API 将请求和 Turn 提交到 PostgreSQL。Brain 通过数据库就绪索引发现任务并竞争租约。Brain 副本共享同一 SessionBackend，实例故障后由其他副本从持久状态继续执行。
 
-**工具执行。** Brain 注册 `SseHandsExecutor`。在 Brain 或共享其 SessionBackend 的内部服务上挂载 Hands HTTP 入口，并向 Worker 池提供稳定地址。每个 `SseHandsWorker` 主动建立一条出站长连接，可以并发服务多个 Session。以下路径均相对于该私有入口。
+**工具执行。** 用 `agentscope-durable-runtime` 的 `SseHandsExecutor` 注册工具执行器，在 Brain 或共享其
+SessionBackend 的内部服务上挂载 Durable WebFlux 或 Web MVC starter 提供的 `hands(...)`，并向 Worker 池提供稳定地址。
+`agentscope-durable-worker` 提供的 `SseHandsWorker` 主动建立一条出站长连接，可以并发服务多个
+Session。以下路径均相对于该私有入口。
 
 | 请求 | 数据流向 | 用途 |
 | --- | --- | --- |
@@ -63,4 +66,4 @@ bash agentscope-examples/durable/integrated/quickstart/run.sh
 
 每个 API 实例配置专用的 PostgreSQL 监听连接，使用直连或 Session 池化。读写副本启用相同的 `sessionEventPush` 配置和同一部署的 32 字节密钥。正常连流在内存分发，建立初始游标、重连、发现序号缺口或通知载荷超限时读取持久记录。启用前创建的 Session 沿用旧的轮询路径。图中两种生产部署均通过 Redis 传递跨实例预览。 [实时预览配置](/dev/zh/docs/harness/durable#分离部署的实时预览传输) · [PostgreSQL 事件推送配置](/dev/zh/docs/harness/durable#通过-postgresql-推送已提交事件)
 
-**推理、沙箱与存储。** Brain 调用已有的模型网关或推理服务。Hands 按 Session 解析沙箱绑定并在对应工作区执行工具，Worker 的并发度可以独立于沙箱数量。沙箱 Provider 提供执行环境和工作区持久化。需要会话创建时预热的部署，由平台把 Session 准入接到准备任务，可将 Dispatcher 嵌入宿主或独立运行。工作区卷或快照的恢复、空闲回收由平台与所选供应商实现。大检查点和产物可选用独立对象存储，SSE 工具通道当前使用有大小上限的内联载荷。 [持久 Sandbox 绑定](/dev/zh/docs/harness/durable#持久-sandbox-绑定)
+**推理、沙箱与存储。** Brain 调用已有的模型网关或推理服务。Hands 仅在执行沙箱工具时按 Session 选择工作区。MCP 工具使用已配置的服务连接，自定义 Java 工具使用部署在 Worker 的实现。Brain 为 Agent 注册对应的工具契约。沙箱 Provider 提供执行环境和工作区持久化。需要会话创建时预热的部署，由平台把 Session 准入接到准备任务，可将 Dispatcher 嵌入宿主或独立运行。工作区卷或快照的恢复、空闲回收由平台与所选供应商实现。大检查点和产物可选用独立对象存储，SSE 工具通道当前使用有大小上限的内联载荷。 [持久 Sandbox 绑定](/dev/zh/docs/harness/durable#持久-sandbox-绑定)
