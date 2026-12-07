@@ -521,23 +521,22 @@ public final class TransactionalSessionBackend implements SessionBackend {
                                                 && turn.waiting.matches(v.key()))) {
             return turn.waiting.deadline() == 0 ? -1 : Math.max(ready, turn.waiting.deadline());
         }
-        if (turn.eventDrivenTools && !turn.jobWaitRegistered) {
-            boolean pending = false;
-            for (var tool : turn.tools.values()) {
-                if (tool.result.state().terminal()) continue;
-                if (!tool.eventDriven) return ready;
-                pending = true;
-            }
-            if (pending) return -1;
-        }
-        if (turn.jobWaitRegistered) {
+        if (turn.eventDrivenTools || turn.jobWaitRegistered) {
+            boolean hasEventDriven = false;
             long nextJobDeadline = Long.MAX_VALUE;
             for (var tool : turn.tools.values()) {
                 if (tool.result.state().terminal()) continue;
-                if (tool.jobWait == null || tool.jobWait.outcome() != null) return ready;
-                nextJobDeadline = Math.min(nextJobDeadline, tool.jobWait.deadline());
+                if (tool.jobWait != null) {
+                    if (tool.jobWait.outcome() != null) return ready;
+                    nextJobDeadline = Math.min(nextJobDeadline, tool.jobWait.deadline());
+                } else if (tool.eventDriven) {
+                    hasEventDriven = true;
+                } else {
+                    return ready;
+                }
             }
             if (nextJobDeadline != Long.MAX_VALUE) return Math.max(ready, nextJobDeadline);
+            if (hasEventDriven) return -1;
         }
         return ready;
     }
