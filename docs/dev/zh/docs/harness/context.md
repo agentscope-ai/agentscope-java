@@ -65,7 +65,7 @@ try (HarnessAgent agent = builder.build()) {
 }
 ```
 
-后续示例均在应用启动、第一次 build 之前配置 builder。上下文管理可用于普通直接调用；后台排队、运行中补充要求和暂停恢复使用 [Durable](/dev/zh/docs/harness/durable)。
+后续示例均在应用启动、第一次 build 之前配置 builder。上下文管理可用于普通直接调用；后台排队、运行中补充要求和暂停恢复使用 [Durable](/dev/zh/docs/durable/index)。
 
 <span id="材料与稳定指令" />
 

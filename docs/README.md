@@ -43,15 +43,28 @@ Mintlify's native version selector is configured under
 
 | Selector | Source and scope | Page paths |
 | --- | --- | --- |
-| **2.0** (default) | Published user documentation from the `v2.0.4` tag | `v2/{en,zh}/` |
 | **dev** | Current development APIs and user guides | `dev/{en,zh}/` |
+| **2.1.0-beta2** | Snapshot of dev, including Harness and Durable | `v2.1.0-beta2/{en,zh}/` |
+| **2.0.5** through **2.0.0** | Independent snapshots of the 2.0 guides. **2.0.5** is the default. | `v2.0.0/` through `v2.0.5/` |
 | **v1** | Legacy documentation | `v1/{en,zh}/` |
 
-Home, SDK/Harness, Integration and JEV are versioned. In 2.0, JEV has its own tab. In dev, its English and Chinese guides live under Harness → JEV, in `dev/{en,zh}/docs/harness/jev/`. Blog and Community
+The former 2.0 entry is hidden in the selector. Its pages remain available under `v2/` for existing links.
+
+All versions use the same landing page in each language. Edit `snippets/home-en.mdx`
+and `snippets/home-zh.mdx` to change the homepage. Each version's `intro.md`
+supplies the links for its guides and source code. When adding a release, point
+these links at pages in that version and check the labels against their targets.
+
+SDK/Harness, Integration and JEV are versioned. The dev **Durable** tab contains
+the execution, recovery and deployment guides in `dev/{en,zh}/docs/durable/`.
+In 2.0, JEV has its own tab. In dev, Harness → JEV opens the guide directory in
+`dev/{en,zh}/docs/harness/jev/index.md`. Link each JEV child page from its language's
+directory and list it in the hidden, searchable JEV guides group. Blog and Community
 remain shared under `v2/{en,zh}/blogs/` and `v2/{en,zh}/community/`; dev navigation
 omits articles about removed modules. Their content is not a release snapshot,
 but repository source links still use the appropriate release tag or commit.
-The root redirect `/` opens `/v2/en/intro`; each language's 2.0 entry explicitly
+Exact-version snapshots include their own published Blog and Community pages.
+The root redirect `/` opens `/v2.0.5/en/intro`; each language's 2.0.5 entry explicitly
 sets `default: true`.
 
 Edit `dev/` when changing the current source APIs. Keep 2.0 consistent with the
@@ -62,23 +75,16 @@ that tag, even when those modules are no longer part of the current source tree.
 Release-specific images and downloads are preserved under `v2/assets/`. Current
 dev pages use `imgs/` and `examples/`; refreshing them does not alter stable examples.
 
-To publish a future 2.1 release:
+For a new release, create a `v<full-version>/` directory with the English and Chinese
+published pages, including the editorial pages selected by its navigation. Copy the assets
+they use, keep internal links and translation links within the snapshot, and update install
+instructions and source links for that release. Preserve historical changelog entries.
+Add the full version to each language in `docs.json` and redirect the version and language
+roots to their landing pages. When promoting a new default, update both selectors and
+the site root redirect. Run the checks above before publishing.
 
-1. Snapshot the released user-facing pages from `dev/` into `v2.1/{en,zh}/` and
-   pin examples, dependencies, source links and changed assets to that release.
-   Do not copy development plans, test reports or acceptance-only data.
-2. Add a `"version": "2.1"` entry to both language arrays. Update its page paths,
-   internal links, `en_link` and `zh_link` to `v2.1/...`. Keep Blog and Community
-   pointing to their shared pages. Leave dev available for ongoing development.
-3. Add `/v2.1`, `/v2.1/en` and `/v2.1/zh` landing redirects and any legacy `.html`
-   aliases. Preserve existing stable URLs. If 2.1 becomes the default, move
-   `default: true` to it in both languages and update the `/` redirect.
-4. Run `npm test`, `npm run validate` and `npm run broken-links`, then publish
-   through the branch connected to Mintlify. One project hosts all versions.
-
-The local checker discovers `dev`, `v1`, `v2`, `v2.1`, `v3` and other numeric
-version directories, including unlisted pages. It checks translation links within
-each version. Do not publish an empty version entry ahead of its documentation.
+The checker discovers numbered releases and prereleases such as `v2.1.0-beta2` as well
+as `dev`, and checks that translations belong to the same version.
 
 See [Mintlify's version navigation reference](https://www.mintlify.com/docs/organize/navigation#versions)
 for the selector and default-version fields.
@@ -111,7 +117,7 @@ to both language versions and future edits.
 ### Site conventions
 
 - `docs.json` is the single source of truth for navigation, versions, languages,
-  branding and redirects. Default navigation is English 2.0, served from `v2/`.
+  branding and redirects. Default navigation is English 2.0.5, served from `v2.0.5/`.
 - `v1/{en,zh}/`, `v2/{en,zh}/` and `dev/{en,zh}/` contain versioned pages. `.md` files support
   Mintlify's MDX components; keeping the extension preserves GitHub source links.
 - Keep English and Chinese documentation aligned. Add pages to the corresponding
