@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package io.agentscope.extensions.durable.http;
+package io.agentscope.durable.http;
 
 import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
