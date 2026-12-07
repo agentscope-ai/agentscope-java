@@ -402,6 +402,55 @@ class PermissionEngineTest {
     }
 
     @Test
+    void acceptEdits_danglingLinkTarget_stillAsks(@TempDir Path root) throws Exception {
+        // A path whose component is a link to nowhere is ambiguous: exists() answers false
+        // for "missing" and for "unresolvable" alike, and what the link points at can appear
+        // later, anywhere. The auto-allow must not rebuild such a component as a plain suffix
+        // and grant on the lexical remainder — it fails closed to ASK (#2870 review).
+        assumeTrue(isSymlinkSupported(root));
+        Path wd = Files.createDirectories(root.resolve("workspace"));
+        Path nowhere = root.resolve("nowhere-does-not-exist");
+        Files.createSymbolicLink(wd.resolve("dangling"), nowhere);
+
+        PermissionEngine engine =
+                new PermissionEngine(
+                        contextWithWorkingDir(
+                                PermissionMode.ACCEPT_EDITS, wd.toString(), "write_file"));
+        FakePermissionTool tool = new FakePermissionTool("write_file", false);
+
+        PermissionDecision decision =
+                engine.checkPermission(
+                                tool,
+                                Map.of(
+                                        "path",
+                                        wd.resolve("dangling").resolve("x.txt").toString()))
+                        .block();
+
+        assertEquals(PermissionBehavior.ASK, decision.getBehavior());
+    }
+
+    @Test
+    void acceptEdits_invalidTargetPath_stillAsks(@TempDir Path root) throws Exception {
+        // A path the filesystem cannot parse (NUL on every supported platform) must be kept
+        // inside the fail-closed boundary: the tool gets the default ASK, never an exception
+        // and never an ALLOW (#2870 review).
+        Path wd = Files.createDirectories(root.resolve("workspace"));
+        PermissionEngine engine =
+                new PermissionEngine(
+                        contextWithWorkingDir(
+                                PermissionMode.ACCEPT_EDITS, wd.toString(), "write_file"));
+        FakePermissionTool tool = new FakePermissionTool("write_file", false);
+
+        PermissionDecision decision =
+                engine.checkPermission(
+                                tool,
+                                Map.of("path", wd.resolve("a").toString() + '\u0000' + "b"))
+                        .block();
+
+        assertEquals(PermissionBehavior.ASK, decision.getBehavior());
+    }
+
+    @Test
     void acceptEdits_symlinkEscapeViaNewFileInLinkedDirectory_stillAsks(@TempDir Path root)
             throws Exception {
         assumeTrue(isSymlinkSupported(root));
