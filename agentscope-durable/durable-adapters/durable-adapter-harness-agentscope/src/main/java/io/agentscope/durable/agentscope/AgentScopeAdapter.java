@@ -40,8 +40,6 @@ import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.UserMessage;
 import io.agentscope.core.model.ExecutionConfig;
 import io.agentscope.core.state.AgentState;
-import io.agentscope.core.tool.ToolBase;
-import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.core.util.MessageUtils;
@@ -82,12 +80,11 @@ import java.util.UUID;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import reactor.core.publisher.Flux;
-import reactor.core.publisher.Mono;
 
 /**
  * Embeds the native AgentScope loop. Factories return a fresh Agent builder; the adapter installs
- * invocation-scoped persistence before building the Agent. Register externally executed tools as
- * schema-only tools; native permission checks still turn first.
+ * invocation-scoped persistence before building the Agent. Routed tools pass native permission checks before dispatch.
+ * Their schemas can come from a frozen binding or a registered Toolkit tool.
  */
 public final class AgentScopeAdapter implements HarnessAdapter {
 
@@ -389,37 +386,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 throw new DurableException(
                         DurableException.Code.INCOMPATIBLE,
                         "Missing schema for routed tool: " + name);
-            if (toolkit.isExternalTool(name)) continue;
-            toolkit.replaceAgentTool(
-                    new ToolBase(
-                            ToolBase.builder()
-                                    .name(tool.getName())
-                                    .description(tool.getDescription())
-                                    .inputSchema(tool.getParameters())
-                                    .externalTool(true)
-                                    .readOnly(tool.isReadOnly())
-                                    .returnDirect(tool.isReturnDirect())
-                                    .concurrencySafe(true)) {
-                        @Override
-                        public Boolean getStrict() {
-                            return tool.getStrict();
-                        }
-
-                        @Override
-                        public Boolean getDeferLoading() {
-                            return tool.getDeferLoading();
-                        }
-
-                        @Override
-                        public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
-                            return Mono.just(ToolResultBlock.suspended(param.getToolUseBlock()));
-                        }
-
-                        @Override
-                        public Map<String, Object> getOutputSchema() {
-                            return tool.getOutputSchema();
-                        }
-                    });
+            toolkit.routeExternally(name);
         }
     }
 
