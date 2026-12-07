@@ -236,8 +236,9 @@ HarnessAgent agent = HarnessAgent.builder()
 | 方法 | 说明 | 默认值 |
 |------|------|-------|
 | `isolationScope(IsolationScope)` | 隔离维度 | 后端默认（默认 `USER`） |
+| `releasePolicy(SandboxReleasePolicy)` | 调用结束后的释放策略（`DELETE` 每次调用后销毁；`RETAIN` 在 E2B、AgentRun 等支持保留的后端上跨调用复用运行中实例） | `DELETE` |
 | `snapshotSpec(SandboxSnapshotSpec)` | 快照策略 | `NoopSnapshotSpec` |
-| `executionGuard(SandboxExecutionGuard)` | AGENT/GLOBAL scope 下的并发串行化守卫 | 无 |
+| `executionGuard(SandboxExecutionGuard)` | 共享隔离键的并发串行化守卫，包括同键 `RETAIN` 调用 | 无 |
 | `workspaceProjectionEnabled(boolean)` | 是否从宿主投影静态资产到沙箱 | `true` |
 | `workspaceProjectionRoots(List)` | 投影的根路径列表 | `AGENTS.md`, `skills`, `subagents`, `knowledge`, `.skills-cache` |
 
@@ -406,7 +407,7 @@ agent 可以读写 `/Users/alice/my-project` 和 `/Users/alice/.config` 下的�
 
 ### 沙箱模式下的并发行为
 
-`IsolationScope` 在沙箱模式下是**顺序复用**的共享，不是实时的实例共享。同一 scope key 的并发调用各自启动独立容器；每次调用结束时，最后写入的快照胜出。对 `AGENT` / `GLOBAL` 这种多用户共享 scope，如果需要串行化，使用 `executionGuard(SandboxExecutionGuard)` 做并发守卫。
+`IsolationScope` 在沙箱模式下是**顺序复用**的共享，不是实时的实例共享。同一 scope key 的并发调用各自启动独立容器；每次调用结束时，最后写入的快照胜出。只要并发调用可能共享同一个 scope key，就应使用 `executionGuard(SandboxExecutionGuard)`：同键 `RETAIN` 必须配置；`AGENT` / `GLOBAL` 的跨调用共享状态也通常需要配置。
 
 ### 示例：用 Scope 组合实现不同业务需求
 
