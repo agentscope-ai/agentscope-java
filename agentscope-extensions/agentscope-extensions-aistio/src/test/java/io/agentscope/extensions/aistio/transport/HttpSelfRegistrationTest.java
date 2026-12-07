@@ -266,6 +266,83 @@ class HttpSelfRegistrationTest {
     }
 
     @Test
+    void aCloseRacingTheInitialRegistration_handoffIsSafe() throws Exception {
+        // close() completing while the initial registration is still finishing must leave
+        // start() on a path that neither throws (the scheduling step is ordered against the
+        // shutdown) nor orphans the registration: it is withdrawn by the worker, and no
+        // heartbeat may survive the close (review of #4542, post-registration handoff).
+        CountDownLatch arrived = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch withdrawn = new CountDownLatch(1);
+        AtomicInteger registrations = new AtomicInteger();
+        AtomicInteger deletions = new AtomicInteger();
+        AtomicInteger heartbeats = new AtomicInteger();
+        AtomicReference<Throwable> startFailure = new AtomicReference<>();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        ExecutorService handlers = Executors.newCachedThreadPool();
+        server.setExecutor(handlers);
+        server.createContext(
+                "/api/v1/agent-registrations",
+                exchange -> {
+                    registrations.incrementAndGet();
+                    readJson(exchange);
+                    arrived.countDown();
+                    awaitRelease(release);
+                    respondQuietly(exchange, 201, REGISTERED);
+                });
+        server.createContext(
+                "/api/v1/dataplanes/" + DURABLE_ID + "/heartbeat",
+                exchange -> {
+                    readJson(exchange);
+                    heartbeats.incrementAndGet();
+                    respondQuietly(exchange, 200, HEARTBEAT_OK);
+                });
+        server.createContext(
+                "/api/v1/dataplanes/" + DURABLE_ID,
+                exchange -> {
+                    readJson(exchange);
+                    deletions.incrementAndGet();
+                    withdrawn.countDown();
+                    respond(exchange, 204, "");
+                });
+        server.start();
+
+        HttpSelfRegistration registration = registration(server);
+        Thread starting =
+                new Thread(
+                        () -> {
+                            try {
+                                registration.start();
+                            } catch (Throwable t) {
+                                startFailure.set(t);
+                            }
+                        },
+                        "starting");
+        starting.start();
+        Thread closing = new Thread(registration::close, "closing");
+        try {
+            assertTrue(arrived.await(10, TimeUnit.SECONDS), "the registration must be in flight");
+            closing.start();
+        } finally {
+            release.countDown();
+            registration.close();
+            starting.join(TimeUnit.SECONDS.toMillis(10));
+            closing.join(TimeUnit.SECONDS.toMillis(15));
+            server.stop(0);
+            handlers.shutdownNow();
+        }
+        assertTrue(withdrawn.await(5, TimeUnit.SECONDS), "the registration must be withdrawn");
+        assertTrue(
+                heartbeats.get() <= 1,
+                "at most the one scheduled heartbeat may run during the shutdown, got "
+                        + heartbeats.get());
+        assertEquals(
+                1, deletions.get(), "the withdrawn registration is the only delete that is sent");
+        assertEquals(1, registrations.get(), "the withdrawn registration is never retried");
+        assertNull(startFailure.get(), "start() must not throw while close() races it");
+    }
+
+    @Test
     void startAfterCloseRegistersTheInstanceAgain() throws Exception {
         CountDownLatch registrations = new CountDownLatch(2);
         CountDownLatch deletions = new CountDownLatch(2);

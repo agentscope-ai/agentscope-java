@@ -141,16 +141,24 @@ public final class HttpSelfRegistration implements AutoCloseable {
                         });
         scheduler = created;
         tryRegister();
-        if (closed.get()) {
-            // close() ran while the registration was in flight; a late success has withdrawn
-            // itself, so there is nothing left to heartbeat.
-            return;
+        lifecycle.lock();
+        try {
+            if (closed.get()) {
+                // close() ran while the registration was in flight; a late success has withdrawn
+                // itself, so there is nothing left to heartbeat.
+                return;
+            }
+            // Ordered against close()'s shutdown under the same lock — no I/O is held here:
+            // either the schedule lands first and close() shuts the executor down afterwards,
+            // or the flag is already set and start() leaves without scheduling (#4542 review).
+            created.scheduleWithFixedDelay(
+                    this::heartbeatSafe,
+                    heartbeatIntervalMs,
+                    heartbeatIntervalMs,
+                    TimeUnit.MILLISECONDS);
+        } finally {
+            lifecycle.unlock();
         }
-        created.scheduleWithFixedDelay(
-                this::heartbeatSafe,
-                heartbeatIntervalMs,
-                heartbeatIntervalMs,
-                TimeUnit.MILLISECONDS);
     }
 
     /** Returns the last successfully registered stable identity, or {@code null}. */
