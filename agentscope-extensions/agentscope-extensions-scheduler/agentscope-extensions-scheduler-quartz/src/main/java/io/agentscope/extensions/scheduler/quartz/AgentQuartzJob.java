@@ -22,6 +22,7 @@ import io.agentscope.extensions.scheduler.config.ScheduleMode;
 import org.quartz.InterruptableJob;
 import org.quartz.JobExecutionContext;
 import org.quartz.JobExecutionException;
+import org.quartz.JobKey;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -42,7 +43,8 @@ public class AgentQuartzJob implements InterruptableJob {
      * Executes the agent task.
      *
      * @param context The Quartz JobExecutionContext
-     * @throws JobExecutionException if the job execution fails
+     * @throws JobExecutionException if the scheduler or task of this job cannot be resolved in the
+     *     current JVM, or if the job execution fails
      */
     @Override
     public void execute(JobExecutionContext context) throws JobExecutionException {
@@ -56,11 +58,16 @@ public class AgentQuartzJob implements InterruptableJob {
         String taskName = context.getJobDetail().getJobDataMap().getString("taskName");
         QuartzAgentScheduler scheduler = QuartzAgentSchedulerRegistry.get(schedulerId);
         if (scheduler == null) {
-            return;
+            throw unresolvedTask(
+                    context, schedulerId, taskName, "its scheduler is not registered in this JVM");
         }
         QuartzScheduleAgentTask task = scheduler.getScheduledAgent(taskName);
         if (task == null) {
-            return;
+            throw unresolvedTask(
+                    context,
+                    schedulerId,
+                    taskName,
+                    "its task is not registered with the scheduler");
         }
 
         ScheduleAgentTask<Msg> t = task;
@@ -112,6 +119,39 @@ public class AgentQuartzJob implements InterruptableJob {
             long delay = context.getJobDetail().getJobDataMap().getLongValue("fixedDelay");
             scheduler.rescheduleNextFixedDelay(context.getJobDetail().getKey(), delay);
         }
+    }
+
+    /**
+     * Builds the failure reported when a trigger fires but this JVM cannot resolve its agent task.
+     *
+     * <p>Agent tasks live in the memory of the process that scheduled them, while Quartz persists
+     * only the job and its triggers. With a persistent job store, a trigger can therefore fire
+     * after a restart before the scheduler or task is registered again. Reporting a failure keeps
+     * Quartz and its listeners from recording a run that never happened as successful. The trigger
+     * is neither refired immediately nor unscheduled, and the message carries identifiers only,
+     * never the input message.
+     */
+    private static JobExecutionException unresolvedTask(
+            JobExecutionContext context, String schedulerId, String taskName, String reason) {
+        JobKey jobKey = context.getJobDetail().getKey();
+        logger.error(
+                "Scheduled agent task was not executed because {}. schedulerId={}, taskName={},"
+                        + " jobKey={}",
+                reason,
+                schedulerId,
+                taskName,
+                jobKey);
+        return new JobExecutionException(
+                "Scheduled agent task was not executed because "
+                        + reason
+                        + " (schedulerId="
+                        + schedulerId
+                        + ", taskName="
+                        + taskName
+                        + ", jobKey="
+                        + jobKey
+                        + ")",
+                false);
     }
 
     /**

@@ -53,9 +53,33 @@ All sandbox configuration lives on the `SandboxFilesystemSpec` (e.g. `DockerFile
     .isolationScope(IsolationScope.SESSION))
 ```
 
-`SESSION` is naturally concurrency-safe (each session has its own slot). `USER` / `AGENT` / `GLOBAL` in multi-replica deployments should pair with a mutex (see "Concurrency control" below).
+Distinct `SESSION` keys use separate slots, but concurrent calls with the same key still need serialization. This applies to all isolation scopes, especially when retaining a live sandbox; use an execution guard or external coordination (see "Concurrency control" below).
 
 **USER-scope fallback:** when `IsolationScope.USER` is active (either explicitly or by default) but `RuntimeContext.userId` is absent, the framework automatically falls back to `SESSION` scope using `sessionId`. This means you don't need to guard against missing userId — the sandbox degrades gracefully.
+
+## Retaining a sandbox between calls
+
+`SandboxReleasePolicy.DELETE` is the default: each framework-managed call saves its configured snapshot and destroys the sandbox. Backends that support retention (such as E2B and AgentRun) can explicitly select `RETAIN` to reuse a live remote instance across calls. Using AgentRun as an example:
+
+```java
+AgentRunFilesystemSpec spec = new AgentRunFilesystemSpec()
+    .apiKey(System.getenv("AGENTRUN_API_KEY"))
+    .accountId("your-account-id")
+    .region("cn-hangzhou")
+    .templateName("python3.12")
+    .sandboxIdleTimeoutSeconds(600)
+    .releasePolicy(SandboxReleasePolicy.RETAIN)
+    .snapshotSpec(new LocalSnapshotSpec("./sandbox-snapshots"));
+spec.isolationScope(IsolationScope.SESSION);
+```
+
+When `RETAIN` is enabled, release still runs `stop()` and persists the configured snapshot (or runs `sync` for NAS-backed AgentRun workspaces), closes per-call local transport channels such as AgentRun's MCP connection, and skips destroying the remote instance. The next call reconnects using the persisted sandbox ID. On AgentRun, if the provider has already expired the instance (HTTP `404`), the next start recreates it using the deterministic sandbox ID and configured NAS/OSS mounts and restores workspace files from the snapshot (or reuses persistent NAS/OSS data directly). Explicit `sandbox.close()`, `sandbox.shutdown()`, or `client.delete(sandbox)` still destroys owned instances.
+
+- Allow one writer per isolation key, including the same `SESSION`; configure `executionGuard(...)` or serialize calls externally.
+- Use durable state storage and a finite backend idle timeout (such as `sandboxIdleTimeoutSeconds` on AgentRun). If a state record is lost or the isolation key changes, the SDK does not discover or reconcile abandoned instances; explicitly delete sandboxes before removing their state records.
+- Recovery after provider expiry still depends on snapshots unless the workspace lives on a persistent NAS/OSS mount; `NoopSnapshotSpec` cannot restore ephemeral files.
+- A failed start cleans up only resources allocated by that start and closes local transport channels. Pre-existing retained instances remain retryable, and the framework persists invalidated workspace metadata.
+- With explicit `externalSandboxState` and no isolation key, the caller is responsible for serializing calls, saving the updated state, and performing explicit deletion.
 
 ## Cross-call recovery = snapshots
 
@@ -151,7 +175,7 @@ mySandbox.start();
 
 SandboxContext callCtx = SandboxContext.builder()
     .client(dockerClient)
-    .externalSandbox(mySandbox)       // framework only stops() at end of call, doesn't shutdown()
+    .externalSandbox(mySandbox)       // stop/snapshot persistence and shutdown are owned by the caller
     .build();
 
 agent.call(msgs, RuntimeContext.builder()
@@ -235,7 +259,7 @@ The agent-sandbox backend does not `kubectl exec` into the container; it talks t
 
 The `Sandbox` abstraction's primary data-plane entry point is `exec(command)`. This is deliberate — tool semantics like `edit_file` / `grep_files` (regex, string replacement, globbing) cannot be expressed through a small set of file-API endpoints; running shell scripts against a standard toolchain inside the image is the only portable answer. The file API (upload/download) handles pure byte transfer only: workspace snapshots and single-file upload/download go through it (backends declare the capability by implementing the optional `SandboxFileTransfer` interface); everything else goes through `execute`. Which also means: **the image contract is part of the sandbox interface** — run the conformance check above before switching images.
 
-**Crossing the boundary from the model's point of view.** The file API (upload/download) above is an internal mechanism — invisible to the LLM, and `FilesystemTool` exposes no transfer tools. The supported way for a sandboxed agent to hand an artifact it produced to a destination outside the sandbox is the generic **`deliver_artifact`** tool. It is registered only when you configure an `ArtifactDeliveryTarget` via `HarnessAgent.builder().artifactDeliveryTarget(...)`. The SPI stays business-agnostic — `deliver(RuntimeContext, ArtifactDeliveryRequest) -> ArtifactDeliveryResult` — so destination logic (e.g. WebDAV upload) lives in your application. The tool downloads the file bytes from the sandbox workspace and delegates the transport to the target. Without a configured target, the sandbox workspace prompt states plainly that files cannot leave the container.
+**Crossing the boundary from the model's point of view.** The file API (upload/download) above is an internal mechanism — invisible to the LLM, and `FilesystemTool` exposes no transfer tools. The supported way for a sandboxed agent to hand an artifact it produced to a destination outside the sandbox is the generic **`deliver_artifact`** tool. It is registered only when you configure an `ArtifactDeliveryTarget` via `HarnessAgent.builder().artifactDeliveryTarget(...)`. The SPI stays business-agnostic — `deliver(RuntimeContext, ArtifactDeliveryRequest) -> ArtifactDeliveryResult` — so destination logic (e.g. WebDAV upload) lives in your application. The tool downloads the file bytes from the sandbox workspace and delegates the transport to the target. Without a configured target, the sandbox workspace prompt names no delivery tool; it tells the model that files remain in the execution backend unless its tool list includes a delivery or upload tool, such as one registered by the host application.
 
 ## Kubernetes state persistence: PVC is the first layer
 

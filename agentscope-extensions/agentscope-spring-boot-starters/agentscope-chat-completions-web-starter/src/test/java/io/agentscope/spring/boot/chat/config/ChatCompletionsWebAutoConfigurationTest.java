@@ -16,15 +16,24 @@
 package io.agentscope.spring.boot.chat.config;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.chat.completions.builder.ChatCompletionsResponseBuilder;
 import io.agentscope.core.chat.completions.converter.ChatMessageConverter;
+import io.agentscope.core.chat.completions.model.ChatMessage;
 import io.agentscope.core.chat.completions.streaming.ChatCompletionsStreamingAdapter;
+import io.agentscope.core.message.ImageBlock;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.URLSource;
 import io.agentscope.spring.boot.chat.service.ChatCompletionsStreamingService;
 import io.agentscope.spring.boot.chat.web.ChatCompletionsController;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.WebApplicationContextRunner;
@@ -94,5 +103,48 @@ class ChatCompletionsWebAutoConfigurationTest {
                                     context.getBean(ChatCompletionsProperties.class);
                             assertEquals("/v1/chat/completions", properties.getBasePath());
                         });
+    }
+
+    @Test
+    void shouldRejectRemoteImageUrlsByDefault() {
+        contextRunner.run(
+                context -> {
+                    assertFalse(
+                            context.getBean(ChatCompletionsProperties.class)
+                                    .isAllowRemoteImageUrls());
+                    ChatMessageConverter converter = context.getBean(ChatMessageConverter.class);
+                    List<ChatMessage> messages = List.of(remoteImageMessage());
+                    assertThrows(
+                            IllegalArgumentException.class,
+                            () -> converter.convertMessages(messages));
+                });
+    }
+
+    @Test
+    void shouldAcceptRemoteImageUrlsWhenEnabled() {
+        contextRunner
+                .withPropertyValues("agentscope.chat-completions.allow-remote-image-urls=true")
+                .run(
+                        context -> {
+                            List<Msg> converted =
+                                    context.getBean(ChatMessageConverter.class)
+                                            .convertMessages(List.of(remoteImageMessage()));
+                            ImageBlock image =
+                                    assertInstanceOf(
+                                            ImageBlock.class, converted.get(0).getContent().get(0));
+                            assertInstanceOf(URLSource.class, image.getSource());
+                        });
+    }
+
+    private static ChatMessage remoteImageMessage() throws Exception {
+        return new ObjectMapper()
+                .readValue(
+                        """
+                        {"role": "user", "content": [
+                          {"type": "image_url", "image_url": {
+                            "url": "https://example.com/cat.png"}}
+                        ]}
+                        """,
+                        ChatMessage.class);
     }
 }

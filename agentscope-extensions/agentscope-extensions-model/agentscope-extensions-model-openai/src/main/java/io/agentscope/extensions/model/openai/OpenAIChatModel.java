@@ -18,28 +18,36 @@ package io.agentscope.extensions.model.openai;
 import io.agentscope.core.formatter.Formatter;
 import io.agentscope.core.formatter.JsonSchema;
 import io.agentscope.core.formatter.ResponseFormat;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.model.ChatModelBase;
 import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.ExecutionConfig;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ModelContextWindows;
 import io.agentscope.core.model.ModelException;
+import io.agentscope.core.model.ModelHttpException;
+import io.agentscope.core.model.ModelProvenance;
 import io.agentscope.core.model.ModelSchedulers;
 import io.agentscope.core.model.ModelUtils;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.model.transport.HttpTransport;
 import io.agentscope.core.model.transport.HttpTransportConfig;
 import io.agentscope.core.model.transport.HttpTransportFactory;
-import io.agentscope.core.model.transport.OkHttpTransport;
 import io.agentscope.core.model.transport.ProxyConfig;
+import io.agentscope.core.model.transport.ReactorNettyHttpTransport;
 import io.agentscope.extensions.model.openai.dto.OpenAIMessage;
 import io.agentscope.extensions.model.openai.dto.OpenAIRequest;
 import io.agentscope.extensions.model.openai.dto.OpenAIResponse;
 import io.agentscope.extensions.model.openai.dto.OpenAIStreamOptions;
 import io.agentscope.extensions.model.openai.formatter.OpenAIChatFormatter;
+import io.agentscope.extensions.model.openai.formatter.OpenAIReasoningReplayPolicy;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
@@ -71,6 +79,13 @@ import reactor.core.publisher.Flux;
 public class OpenAIChatModel extends ChatModelBase {
 
     private static final Logger log = LoggerFactory.getLogger(OpenAIChatModel.class);
+    private static final GenerateOptions DEFAULT_EXECUTION_OPTIONS =
+            GenerateOptions.builder()
+                    .executionConfig(
+                            ExecutionConfig.mergeConfigs(
+                                    ExecutionConfig.builder().maxAttempts(1).build(),
+                                    ExecutionConfig.MODEL_DEFAULTS))
+                    .build();
 
     private final OpenAIClient client;
     private final Formatter<OpenAIMessage, OpenAIResponse, OpenAIRequest> formatter;
@@ -96,14 +111,47 @@ public class OpenAIChatModel extends ChatModelBase {
     }
 
     @Override
+    public boolean observesProviderAttempts() {
+        return true;
+    }
+
+    @Override
     protected Flux<ChatResponse> doStream(
             List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+        var effective = GenerateOptions.mergeOptions(options, configuredOptions);
+        var retryOn = effective.getExecutionConfig().getRetryOn();
+        var retryGuard =
+                GenerateOptions.builder()
+                        .executionConfig(
+                                ExecutionConfig.builder()
+                                        .retryOn(
+                                                error ->
+                                                        isRateLimited(error) && retryOn.test(error))
+                                        .build())
+                        .build();
         return ModelUtils.applyTimeoutAndRetry(
                 doStream0(messages, tools, options),
-                options,
-                configuredOptions,
+                retryGuard,
+                effective,
                 configuredOptions.getModelName(),
-                "openai");
+                OpenAIReasoningReplayPolicy.PROVIDER_OPENAI);
+    }
+
+    // A connection error or 5xx can occur after the provider has accepted the POST.
+    private static boolean isRateLimited(Throwable error) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof ModelHttpException http && http.getStatusCode() != null) {
+                return http.getStatusCode() == 429;
+            }
+        }
+        return false;
+    }
+
+    /** Defaults for the managed OpenAI HTTP transport. */
+    public static HttpTransportConfig.Builder httpTransportDefaults() {
+        return HttpTransportConfig.builder()
+                .http2PingInterval(Duration.ofSeconds(10))
+                .retryOnConnectionFailure(false);
     }
 
     protected Flux<ChatResponse> doStream0(
@@ -121,19 +169,85 @@ public class OpenAIChatModel extends ChatModelBase {
         log.debug("OpenAI API call: model={}", modelName);
 
         // Determine streaming mode (effectiveOptions.stream takes precedence)
-        boolean stream =
-                effectiveOptions.getStream() != null ? effectiveOptions.getStream() : false;
-
-        // Get apiKey and baseUrl from effectiveOptions
-        String apiKey = effectiveOptions.getApiKey();
-        String baseUrl = effectiveOptions.getBaseUrl();
+        boolean stream = Boolean.TRUE.equals(effectiveOptions.getStream());
 
         Instant start = Instant.now();
 
         // Format messages using formatter (handles provider-specific transformations)
         List<OpenAIMessage> openaiMessages = formatter.format(messages, effectiveOptions);
+        OpenAIRequest request =
+                buildRequest(modelName, openaiMessages, stream, tools, effectiveOptions);
+        boolean canRepairReasoning =
+                OpenAIReasoningReplayPolicy.hasModelBoundReasoning(openaiMessages);
 
-        // Build request
+        // Make the API call
+        return Flux.defer(
+                        () -> {
+                            AtomicBoolean emitted = new AtomicBoolean(false);
+                            Flux<ChatResponse> primary =
+                                    executeRequest(request, effectiveOptions, start)
+                                            .doOnNext(
+                                                    response -> {
+                                                        if (hasResponseOutput(response)) {
+                                                            emitted.set(true);
+                                                        }
+                                                    });
+                            if (!canRepairReasoning) {
+                                return primary;
+                            }
+                            return primary.onErrorResume(
+                                    error ->
+                                            !emitted.get()
+                                                    && OpenAIReasoningReplayPolicy
+                                                            .isReasoningReplayRejection(error),
+                                    error -> {
+                                        log.warn(
+                                                "Model {} rejected replayed reasoning metadata"
+                                                        + " before first output; retrying once"
+                                                        + " without model-bound reasoning"
+                                                        + " metadata: {}",
+                                                modelName,
+                                                error.getMessage());
+                                        List<OpenAIMessage> repairedMessages =
+                                                OpenAIReasoningReplayPolicy
+                                                        .copyWithoutModelBoundReasoning(
+                                                                openaiMessages);
+                                        OpenAIRequest repairedRequest =
+                                                buildRequest(
+                                                        modelName,
+                                                        repairedMessages,
+                                                        stream,
+                                                        tools,
+                                                        effectiveOptions);
+                                        Map<String, Object> resetMetadata =
+                                                Map.of(
+                                                        MessageMetadataKeys.REASONING_REPLAY_RESET,
+                                                        Boolean.TRUE);
+                                        return executeRequest(
+                                                        repairedRequest,
+                                                        effectiveOptions,
+                                                        Instant.now())
+                                                .map(
+                                                        response ->
+                                                                ModelProvenance.attachMetadata(
+                                                                        response, resetMetadata));
+                                    });
+                        })
+                .subscribeOn(ModelSchedulers.requests());
+    }
+
+    private static boolean hasResponseOutput(ChatResponse response) {
+        return response != null
+                && response.getContent() != null
+                && !response.getContent().isEmpty();
+    }
+
+    private OpenAIRequest buildRequest(
+            String modelName,
+            List<OpenAIMessage> openaiMessages,
+            boolean stream,
+            List<ToolSchema> tools,
+            GenerateOptions effectiveOptions) {
         OpenAIRequest.Builder requestBuilder =
                 OpenAIRequest.builder().model(modelName).messages(openaiMessages).stream(stream);
 
@@ -160,40 +274,30 @@ public class OpenAIChatModel extends ChatModelBase {
             formatter.applyToolChoice(request, effectiveOptions.getToolChoice());
         }
 
-        // Make the API call
-        if (stream) {
-            // Streaming mode: defer creation so that retryWhen re-subscriptions re-issue
-            // the HTTP request. Without defer, transports whose stream() is tied to a
-            // single future (e.g. JdkHttpTransport) would replay the same failed stream.
-            return Flux.defer(
-                            () ->
-                                    client.stream(apiKey, baseUrl, request, effectiveOptions)
-                                            .map(
-                                                    response ->
-                                                            formatter.parseResponse(
-                                                                    response, start))
-                                            .filter(Objects::nonNull))
-                    .subscribeOn(ModelSchedulers.requests());
-        } else {
-            // Non-streaming mode: make a single call and return as Flux
-            return Flux.defer(
-                            () -> {
-                                try {
-                                    OpenAIResponse response =
-                                            client.call(apiKey, baseUrl, request, effectiveOptions);
-                                    ChatResponse chatResponse =
-                                            formatter.parseResponse(response, start);
-                                    return Flux.just(chatResponse);
-                                } catch (Exception e) {
-                                    return Flux.error(
-                                            new ModelException(
-                                                    "Failed to call OpenAI API: " + e.getMessage(),
-                                                    e,
-                                                    modelName,
-                                                    "openai"));
-                                }
-                            })
-                    .subscribeOn(ModelSchedulers.requests());
+        return request;
+    }
+
+    private Flux<ChatResponse> executeRequest(
+            OpenAIRequest request, GenerateOptions effectiveOptions, Instant start) {
+        String apiKey = effectiveOptions.getApiKey();
+        String baseUrl = effectiveOptions.getBaseUrl();
+        String modelName = effectiveOptions.getModelName();
+        if (Boolean.TRUE.equals(effectiveOptions.getStream())) {
+            return client.stream(apiKey, baseUrl, request, effectiveOptions)
+                    .map(response -> formatter.parseResponse(response, start))
+                    .filter(Objects::nonNull);
+        }
+        try {
+            OpenAIResponse response = client.call(apiKey, baseUrl, request, effectiveOptions);
+            ChatResponse chatResponse = formatter.parseResponse(response, start);
+            return chatResponse != null ? Flux.just(chatResponse) : Flux.empty();
+        } catch (Exception e) {
+            return Flux.error(
+                    new ModelException(
+                            "Failed to call OpenAI API: " + e.getMessage(),
+                            e,
+                            modelName,
+                            OpenAIReasoningReplayPolicy.PROVIDER_OPENAI));
         }
     }
 
@@ -233,6 +337,17 @@ public class OpenAIChatModel extends ChatModelBase {
         return configuredOptions != null ? configuredOptions.getModelName() : null;
     }
 
+    @Override
+    protected String getProviderName() {
+        return OpenAIReasoningReplayPolicy.PROVIDER_OPENAI;
+    }
+
+    @Override
+    protected String getEndpointFingerprint(GenerateOptions options) {
+        GenerateOptions effective = GenerateOptions.mergeOptions(options, configuredOptions);
+        return OpenAIReasoningReplayPolicy.endpointFingerprint(effective);
+    }
+
     /** Package-private test seam for verifying model-level strict JSON schema configuration. */
     Boolean getStrictJsonSchema() {
         return strictJsonSchema;
@@ -262,6 +377,7 @@ public class OpenAIChatModel extends ChatModelBase {
         private String endpointPath;
         private Formatter<OpenAIMessage, OpenAIResponse, OpenAIRequest> formatter;
         private HttpTransport httpTransport;
+        private HttpTransportConfig httpTransportConfig;
         private ProxyConfig proxyConfig;
         private int contextWindowSize = -1;
         private Boolean nativeStructuredOutput;
@@ -387,6 +503,16 @@ public class OpenAIChatModel extends ChatModelBase {
         }
 
         /**
+         * Configure the managed HTTP transport for this model. Start with
+         * {@link OpenAIChatModel#httpTransportDefaults()} to customize selected settings.
+         * An explicit {@link #httpTransport(HttpTransport)} takes precedence.
+         */
+        public Builder httpTransportConfig(HttpTransportConfig config) {
+            this.httpTransportConfig = config;
+            return this;
+        }
+
+        /**
          * Sets the proxy configuration for HTTP traffic.
          *
          * <p><b>Interaction with {@link #httpTransport(HttpTransport)}:</b>
@@ -395,7 +521,7 @@ public class OpenAIChatModel extends ChatModelBase {
          * determined as follows:
          *
          * <ul>
-         *   <li>If only {@code proxy()} is called: the default {@link OkHttpTransport}
+         *   <li>If only {@code proxy()} is called: the default {@link ReactorNettyHttpTransport}
          *       is used with the specified proxy configuration applied.
          *   <li>If only {@code httpTransport()} is called: the provided transport is
          *       used as-is (proxy must be configured within the transport's own
@@ -404,8 +530,7 @@ public class OpenAIChatModel extends ChatModelBase {
          *       The {@code proxy()} setting is <b>ignored</b> and a warning is logged.
          *       To configure proxy with a custom transport, set it within the transport's
          *       {@link HttpTransportConfig} directly.
-         *   <li>If neither is called: the default transport from {@link HttpTransportFactory}
-         *       is used (no proxy).
+         *   <li>If neither is called: use the shared OpenAI transport or the application override.
          * </ul>
          *
          * @param proxyConfig the proxy configuration (see {@link ProxyConfig})
@@ -516,7 +641,7 @@ public class OpenAIChatModel extends ChatModelBase {
 
             // Ensure execution config has defaults
             GenerateOptions effectiveOptions =
-                    ModelUtils.ensureDefaultExecutionConfig(mergedOptions);
+                    GenerateOptions.mergeOptions(mergedOptions, DEFAULT_EXECUTION_OPTIONS);
 
             // Resolve transport
             HttpTransport transport = resolveTransport();
@@ -529,7 +654,7 @@ public class OpenAIChatModel extends ChatModelBase {
             model.setContextWindowSize(
                     contextWindowSize >= 0
                             ? contextWindowSize
-                            : ModelContextWindows.lookup(modelName, ModelContextWindows.OPENAI));
+                            : ModelContextWindows.resolve(modelName, ModelContextWindows.OPENAI));
             model.setNativeStructuredOutput(
                     nativeStructuredOutput != null ? nativeStructuredOutput : true);
             if (nativeStructuredOutputWithTools != null) {
@@ -547,7 +672,7 @@ public class OpenAIChatModel extends ChatModelBase {
          * <p>If {@code httpTransport()} is set, it takes full precedence and
          * {@code proxyConfig} is ignored (with a warning logged). Otherwise,
          * if {@code proxy()} is set, a default transport with the proxy applied
-         * is created. If neither is set, the factory default is used.
+         * is created. Otherwise, the factory manages the default OpenAI transport.
          *
          * @return the resolved HttpTransport
          */
@@ -565,15 +690,19 @@ public class OpenAIChatModel extends ChatModelBase {
                 return httpTransport;
             }
 
-            if (proxyConfig != null) {
-                // Only proxy() called → use default transport with proxy
-                return OkHttpTransport.builder()
-                        .config(HttpTransportConfig.builder().proxy(proxyConfig).build())
-                        .build();
+            if (httpTransportConfig != null || proxyConfig != null) {
+                var config =
+                        httpTransportConfig != null
+                                ? httpTransportConfig
+                                : httpTransportDefaults().proxy(proxyConfig).build();
+                var transport = new ReactorNettyHttpTransport(config);
+                HttpTransportFactory.register(transport);
+                return transport;
             }
 
-            // Neither called → use factory default
-            return HttpTransportFactory.getDefault();
+            return HttpTransportFactory.getDefault(
+                    OpenAIChatModel.class,
+                    () -> new ReactorNettyHttpTransport(httpTransportDefaults().build()));
         }
     }
 }

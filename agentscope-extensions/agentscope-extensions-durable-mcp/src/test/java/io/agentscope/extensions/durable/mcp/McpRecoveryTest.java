@@ -38,6 +38,7 @@ import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.ExecutionMessages;
 import io.agentscope.durable.ToolBinding;
+import io.agentscope.durable.worker.HandsToolResolver;
 import io.agentscope.durable.worker.TransactionalExecutionStore;
 import io.agentscope.durable.worker.WorkerRuntime;
 import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
@@ -155,13 +156,9 @@ class McpRecoveryTest {
         }
 
         McpExecutor executor() {
-            return new McpExecutor(
+            return McpExecutor.pooled(
                     binding,
-                    request ->
-                            McpExecutor.Target.leased(
-                                    pool.borrow("tenant/server", DurableJson.value(Map.of())),
-                                    "job",
-                                    Map.of()),
+                    request -> pool.borrow("tenant/server", DurableJson.value(Map.of())),
                     Duration.ofSeconds(1));
         }
 
@@ -202,10 +199,13 @@ class McpRecoveryTest {
         try (var fixture = new Fixture(true);
                 var records = JdbcRecordStore.sqlite(directory.resolve("mcp.db"))) {
             var store = new TransactionalExecutionStore(records);
+            var executor = fixture.executor();
             try (var worker =
                     WorkerRuntime.builder()
                             .executionStore(store)
-                            .executor("mcp", fixture.executor())
+                            .resolver(
+                                    new HandsToolResolver(
+                                            Map.of(fixture.binding, request -> executor)))
                             .pollInterval(Duration.ofMillis(1))
                             .build()) {
                 worker.localExecutor().startExecution(fixture.request);

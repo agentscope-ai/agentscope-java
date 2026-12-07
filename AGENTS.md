@@ -102,7 +102,8 @@ AI coding instructions for AgentScope Java.
 - Inspect `git status` and relevant code first.
 - Clarify public behavior, compatibility, and scope before coding.
 - Implement → test → inspect the complete diff.
-- User-visible behavior change → update matching `docs/dev` EN and ZH pages and affected examples.
+- The `dev` documentation tracks `main`. Make documentation changes for `main` under `docs/dev/`. When a PR changes a feature, API, configuration, or user-visible behavior, update the corresponding English and Chinese dev guides and affected examples in the same PR.
+- For navigation changes on `main`, update the `dev` entries in `docs/docs.json` for both languages. Edit the shared homepage templates in `docs/snippets/` for homepage changes. Revise an existing release snapshot only when the request explicitly targets that version.
 - Run the relevant §4 check; cross-module or public-contract changes require the full check.
 - Check for unrelated files, generated output, format errors, and secrets.
 - Do not commit or push without user authorization.
