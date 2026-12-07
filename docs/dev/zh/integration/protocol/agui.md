@@ -319,6 +319,10 @@ AG-UI 前端可以在 `RunAgentInput.tools` 中传入工具 schema。adapter 将
 
 这两类场景都使用官方 AG-UI `reason: "tool_call"`，因为 interrupt 绑定到具体 `toolCallId`。不要把这类工具审批写成 `reason: "confirmation"`。
 
+对于 Durable 事件流，`DurableAguiEventStreamSink` 使用 `run.ended` 中已提交的交互快照，
+为等待人工输入的 Run 输出带 interrupt outcome 的 `RUN_FINISHED`。发出
+`RUN_FINISHED` 或 `RUN_ERROR` 后，事件转发在下一次 Run 开始时恢复。
+
 ```json
 {
   "type": "RUN_FINISHED",

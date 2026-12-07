@@ -6,7 +6,9 @@ zh_link: /dev/zh/docs/building-blocks/permission-system
 
 ## Overview
 
-The permission system (`io.agentscope.core.permission`) intercepts every tool call the agent makes and produces one of three decisions: **ALLOW**, **DENY**, or **ASK** (request user confirmation).
+The permission system (`io.agentscope.core.permission`) evaluates calls to `ToolBase` tools. It can allow execution (**ALLOW**), deny it (**DENY**), or request user confirmation (**ASK**).
+
+Use a grant when tool availability depends on the caller's role. See the [complete configuration for supervisor-only refunds with confirmation](/dev/en/docs/building-blocks/capability-grant#configure-grants-and-refund-approval-together).
 
 It combines static configuration with dynamic runtime analysis. Three components together decide the outcome:
 
