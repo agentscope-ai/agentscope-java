@@ -13,7 +13,7 @@ en_link: /dev/en/integration/protocol/agent-protocol
 - 作为 [远程子 agent](/dev/zh/docs/harness/subagent#远程子-agent) 的托管端，供另一个 Harness 父代理通过 HTTP 调用。
 
 Durable 父 Agent 需要可恢复的远端 Job 时，使用 Durable 公共 API 和
-[`RemoteSubagentAdapter`](/dev/zh/docs/harness/durable#远端子-agent-job)。续办复用持久 Thread，父端
+[`RemoteSubagentAdapter`](/dev/zh/docs/durable/super-agent/remote-workers#远端子-agent-job)。续办复用持久 Thread，父端
 执行节点重启后仍可交付结果。
 
 ## 协议分层
