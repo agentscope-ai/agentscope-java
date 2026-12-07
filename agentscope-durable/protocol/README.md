@@ -55,7 +55,7 @@ not prove that a commit, cancellation, or replay is correct.
 | Backend | Durable facts, admission, leases, atomic commits, checkpoints, and replay | `SessionBackend`; `Endpoint.BACKEND` |
 | Native Harness | Interpretation and restoration of native agent state | `HarnessAdapter` |
 | Executor | Independently queryable side effects, cancellation, and output | `Executor`; `Endpoint.EXECUTOR` |
-| Queued Brain–Hands transport | Immutable execution commands and result/output delivery | `ExecutionMessages`, `QueuedExecutor`, and Worker components |
+| Queued Brain–Hands transport | Immutable execution commands and decision delivery | `ExecutionMessages`, `QueuedExecutor`, and Worker components |
 
 `DurableTypes` defines execution and storage records. `DurableMessages` defines
 typed Input, Message, Content, Source, and Artifact records. `DurableProtocol`
@@ -413,21 +413,27 @@ approved calls from the same action going to the same Hands route. Its `batchId`
 is the canonical hash of the request array. Each child keeps its original request
 and execution identity. Hands validates and authorizes the whole envelope, then
 admits each child to its ledger before acknowledging the message. Redelivery
-reuses admitted children. When preparing the envelope for publication, Brain
+reuses admitted children. Brain retries an unconfirmed send with the same
+execution identities. Once the broker confirms publication, subsequent delivery
+attempts belong to the broker. After admission, Hands recovers pending work from its ledger.
+When preparing the envelope for publication, Brain
 omits children with a staged cancellation and sends their individual `CANCEL` commands.
 
-The control Topic carries individual `CANCEL` and `QUERY` commands.
-`ExecutionMessages` validates schema, canonical identity, and request digest.
-Individual command IDs derive from request digest, command kind, and replay position.
+The control Topic carries individual `CANCEL` commands. Brain persists and sends
+each cancellation until its broker confirmation is recorded. `ExecutionMessages`
+validates schema, canonical identity, and request digest. Individual command IDs
+derive from request digest and kind.
 
-Events carry a positive safe-integer source sequence and either output or an
-execution result. Event IDs derive from request digest and sequence. Events are
-immutable: receivers persist out-of-order events but apply only a contiguous
-prefix. `QUERY` requests replay after the acknowledged source sequence; it never
-creates work. Delivery need not be FIFO.
+Events carry a positive safe-integer source sequence and a terminal outcome or an
+UNKNOWN decision requiring evidence. Event IDs derive from request digest and sequence. Events are
+immutable. Hands publishes pending events until the broker confirms the send.
+Brain persists out-of-order events, applies only a contiguous prefix, and confirms
+broker deliveries after inbox persistence and SessionBackend acceptance. The
+consumer group's dead-letter handling can redrive exhausted deliveries using
+the original message identity.
 
 Cancel-before-execute persists a cancellation tombstone. `NOT_FOUND` is not an
-event outcome. Queued output must be sealed before the terminal result is applied.
+event outcome. Live output and progress are optional previews. A terminal result may reference a separately retained artifact.
 Hands source sequences are not public SSE cursors.
 
 ### MCP recovery
@@ -476,8 +482,7 @@ the external fact and authorizes the operator, claims the original execution wit
 `ExecutionStore.claim(request, owner, lease)`, then calls `reconcile(work, command)`.
 
 Only `UNKNOWN` can be settled through this path. Audit evidence, outcome, and
-outbox commit together; missing output receives an explicit terminal gap before
-the result. Identical request ID/content is idempotent; changed content conflicts.
+outbox commit together. Recovery can deliver the verified result independently of display output. Identical request ID/content is idempotent; changed content conflicts.
 After an uncertain reply, query `reconciliation(request, requestId)`. Evidence
 references remain private to the Hands ledger. Result delivery and native
 application continue through their normal paths.
@@ -498,11 +503,11 @@ mvn -T1 -f agentscope-durable/pom.xml -pl durable-runtime -am spotless:check
 
 The Surefire option allows upstream modules without the named tests to participate;
 confirm that both named test classes actually run. For HTTP boundaries and public
-operations, run the existing HTTP extension tests:
+operations, run the HTTP contract tests in the AgentScope adapter module:
 
 ```bash
 mvn -T1 -f agentscope-durable/pom.xml -Pdurable-standalone \
-  -pl :agentscope-extensions-durable-http -am test
+  -pl :agentscope-durable-adapter-harness-agentscope -am test
 ```
 
 For the broader Durable build and isolated dependency check, use the

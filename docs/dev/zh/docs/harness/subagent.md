@@ -132,7 +132,7 @@ HarnessAgent.builder()
 
 当 `asyncToolTimeout` 将调用转入后台时，子 Agent 的受理回执或同步超时转后台回执仍可从收件箱读取，由子任务终态结果决定是否唤醒。同一批次里的其他工具仍可唤醒会话。使用五参数完成回调的自定义仓库应传回任务提交时的 `RuntimeContext`。支持任务恢复的仓库可持久化策略，并通过六参数回调传入。
 
-以上适用于独立运行的 Harness。由 Durable 接管执行时，注册独立 Job 工具，并在 `DelegatedJobExecutor` 上配置策略。参见 [Durable Harness](./durable)。
+在 Durable 模式下，用 `SubagentDeclaration.async(...)` 在 `HarnessAgent.definition(...)` 上声明 Worker，向运行时注册根定义即可安装 Job 工具并支持恢复。参见 [Durable Harness](./durable#独立运行的-job)。
 
 使用共享工作区总线时，先升级调度器和读取完成收件箱的 Harness 进程，再升级发布完成结果的进程。升级期间仍会处理旧唤醒队列中的记录。
 
@@ -386,6 +386,11 @@ ChatUiChannel chat = agent.channel(ChatUiChannel.create());  // 恢复能力自�
 - **流式转发**：父 agent `stream()` 时，同步子 agent 的中间事件会实时流回父的 `Flux`（带来源标记），见下文 [子 Agent 流式](#子-agent-流式)。
 
 ## 远程子 agent
+
+Standalone 父端将 Session 固定在同一个持续运行的实例上，可保留进程内任务句柄和 Gateway
+的会话串行控制。使用持久工作区时，后续查询能按保存的 `task_id` 恢复轮询已经受理的远程
+`/tasks` 任务，并找回结果。Gateway 唤醒依赖父端正在轮询，本地子任务也依赖发起时的进程。
+需要父端重启后自动对账和唤醒时，可使用 [Durable 远端子 Agent Job](/dev/zh/docs/harness/durable#远端子-agent-job)。
 
 声明里只填 `url` + 可选 `headers`，子 agent 就走远程 HTTP 服务（Agent Protocol）执行：
 

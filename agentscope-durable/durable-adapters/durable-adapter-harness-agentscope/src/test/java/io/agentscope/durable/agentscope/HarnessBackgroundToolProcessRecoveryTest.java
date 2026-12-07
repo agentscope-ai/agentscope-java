@@ -46,9 +46,8 @@ import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.DurableTypes.TurnStatus;
 import io.agentscope.durable.ExecutionMessages;
 import io.agentscope.durable.ExecutionMessages.Kind;
-import io.agentscope.durable.LiveEvents;
+import io.agentscope.durable.QueuedExecutor;
 import io.agentscope.durable.TransactionalSessionBackend;
-import io.agentscope.durable.worker.QueuedExecutor;
 import io.agentscope.durable.worker.TransactionalExecutionStore;
 import io.agentscope.durable.worker.WorkerRuntime;
 import io.agentscope.extensions.durable.jdbc.FileObjectStore;
@@ -179,8 +178,8 @@ public class HarnessBackgroundToolProcessRecoveryTest {
                             "hands",
                             records,
                             backend,
-                            batch -> {
-                                for (var request : batch.requests()) {
+                            publication -> {
+                                for (var request : publication.batch().requests()) {
                                     var command = ExecutionMessages.command(Kind.EXECUTE, request);
                                     hands.receive(command);
                                     hands.receive(command);
@@ -188,8 +187,7 @@ public class HarnessBackgroundToolProcessRecoveryTest {
                             },
                             hands::receive,
                             Duration.ofMillis(10),
-                            Duration.ofSeconds(1),
-                            LiveEvents.none());
+                            Duration.ofSeconds(1));
             boolean stage = phase.equals("stage-and-stop");
             var executor =
                     new BatchDispatchExecutor() {

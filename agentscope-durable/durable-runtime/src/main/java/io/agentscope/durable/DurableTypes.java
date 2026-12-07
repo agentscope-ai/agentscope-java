@@ -18,6 +18,7 @@ package io.agentscope.durable;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.agentscope.durable.DurableMessages.Input;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -560,6 +561,13 @@ public final class DurableTypes {
         /** Host-only evidence resolves a native tool whose outcome is unknown. */
         public static final String NATIVE_TOOL_RECONCILIATION = "native-tool-reconciliation";
 
+        public static final String REMOTE_SUBAGENT_EVENT = "x.remote-subagent.event";
+
+        public boolean matches(String signalKey) {
+            return key.equals(signalKey)
+                    || REMOTE_SUBAGENT_EVENT.equals(signalKey) && targets.contains(signalKey);
+        }
+
         public WaitCondition(String key, long deadline) {
             this(key, deadline, List.of());
         }
@@ -604,7 +612,19 @@ public final class DurableTypes {
             JsonNode arguments,
             String binding,
             RunStepRef origin,
-            @JsonInclude(JsonInclude.Include.NON_NULL) Boolean backgroundWake) {
+            @JsonInclude(JsonInclude.Include.NON_NULL) Boolean backgroundWake,
+            @JsonInclude(JsonInclude.Include.NON_NULL) JsonNode delegationContext) {
+        public ToolCall(
+                String callId,
+                String executor,
+                String name,
+                JsonNode arguments,
+                String binding,
+                RunStepRef origin,
+                JsonNode delegationContext) {
+            this(callId, executor, name, arguments, binding, origin, null, delegationContext);
+        }
+
         /** Direct executors may use an unbound call. Catalog-backed workers require a binding digest. */
         public ToolCall(String callId, String executor, String name, JsonNode arguments) {
             this(callId, executor, name, arguments, null, null);
@@ -627,7 +647,15 @@ public final class DurableTypes {
         }
 
         public ToolCall withOrigin(RunStepRef origin) {
-            return new ToolCall(callId, executor, name, arguments, binding, origin, backgroundWake);
+            return new ToolCall(
+                    callId,
+                    executor,
+                    name,
+                    arguments,
+                    binding,
+                    origin,
+                    backgroundWake,
+                    delegationContext);
         }
 
         public ToolCall {
@@ -637,6 +665,7 @@ public final class DurableTypes {
             DurableJson.text(executor, "executor");
             DurableJson.text(name, "tool name");
             arguments = DurableJson.copy(arguments);
+            if (delegationContext != null) delegationContext = DurableJson.copy(delegationContext);
         }
     }
 
@@ -664,6 +693,11 @@ public final class DurableTypes {
         NOT_FOUND,
         UNKNOWN;
 
+        /** Outcomes that affect the waiting Thread. */
+        public boolean decision() {
+            return terminal() || this == UNKNOWN;
+        }
+
         public boolean terminal() {
             return this == SUCCEEDED || this == FAILED || this == CANCELLED || this == DENIED;
         }
@@ -674,6 +708,13 @@ public final class DurableTypes {
         public ExecutionResult {
             Objects.requireNonNull(state);
             result = DurableJson.copy(result);
+        }
+
+        /** Keep only the provider handle and execution state until there is a decision. */
+        public ExecutionResult recoveryState() {
+            return state.decision() || result == null && error == null
+                    ? this
+                    : new ExecutionResult(state, handle, null, null);
         }
 
         public static ExecutionResult unknown(String error) {
@@ -716,16 +757,7 @@ public final class DurableTypes {
             RunStepRef appliedAt,
             String reason,
             long updatedAt,
-            Executor.Capabilities executorCapabilities,
-            JsonNode progress,
-            ToolOutputView output) {
-        public ToolExecutionView {
-            progress = DurableJson.copy(progress);
-        }
-    }
-
-    /** Output ranges up to nextOffset may include durable gaps. */
-    public record ToolOutputView(long nextOffset, boolean sealed, boolean hasGaps) {}
+            Executor.Capabilities executorCapabilities) {}
 
     public record DelegationLink(ThreadKey thread, String turnId) {
         public DelegationLink {
@@ -743,9 +775,33 @@ public final class DurableTypes {
         }
     }
 
+    /** Restrictions fixed at delegation. The receiving Harness enforces rules against its tools. */
+    public record DelegationPolicy(boolean readOnly, List<DelegationDeny> denyRules) {
+        public static final String SESSION_METADATA_KEY = "agentscopeDelegationPolicy";
+
+        public DelegationPolicy {
+            denyRules = List.copyOf(denyRules);
+        }
+    }
+
+    public record DelegationDeny(String toolName, String pattern) {
+        public DelegationDeny {
+            DurableJson.text(toolName, "toolName");
+        }
+    }
+
     /** Frozen child binding and input; naming an existing Thread explicitly reuses its context. */
     public record DelegationTarget(
-            ThreadSpec child, JsonNode input, boolean detached, boolean wakeOnCompletion) {
+            ThreadSpec child,
+            JsonNode input,
+            boolean detached,
+            boolean wakeOnCompletion,
+            @JsonInclude(JsonInclude.Include.NON_NULL) DelegationPolicy policy) {
+        public DelegationTarget(
+                ThreadSpec child, JsonNode input, boolean detached, boolean wakeOnCompletion) {
+            this(child, input, detached, wakeOnCompletion, null);
+        }
+
         public DelegationTarget(ThreadSpec child, JsonNode input) {
             this(child, input, false, false);
         }
@@ -758,6 +814,9 @@ public final class DurableTypes {
             Objects.requireNonNull(child);
             if (!detached && wakeOnCompletion)
                 throw new IllegalArgumentException("Completion delivery requires a detached job");
+            if (!detached && policy != null)
+                throw new IllegalArgumentException(
+                        "Delegation policy requires a dedicated child Job");
             input = DurableJson.copy(input);
         }
     }
@@ -768,11 +827,51 @@ public final class DurableTypes {
 
     /** A job's identity is the execution ID of its admission call. */
     public record JobView(
-            String jobId, DelegationLink child, TurnStatus status, JsonNode output, String error) {
+            String jobId,
+            DelegationLink child,
+            TurnStatus status,
+            JsonNode output,
+            String error,
+            WaitCondition waiting,
+            List<String> interactionIds,
+            RemoteJobProgress remote) {
         public JobView {
             output = DurableJson.copy(output);
+            interactionIds = List.copyOf(interactionIds);
         }
     }
+
+    /** Last observed state at the deployment that owns execution. */
+    public record RemoteJobProgress(
+            ThreadKey thread, String turnId, TurnStatus status, boolean confirmed) {}
+
+    public record JobPage(List<JobView> items, String cursor) {}
+
+    public enum JobAction {
+        CANCEL,
+        STEER,
+        ENQUEUE,
+        INTERRUPT
+    }
+
+    /** A control request scoped to the originating Thread. */
+    public record JobCommand(
+            String requestId, String jobId, JobAction action, String turnId, Input input) {
+        public JobCommand {
+            DurableJson.text(requestId, "requestId");
+            DurableJson.text(jobId, "jobId");
+            Objects.requireNonNull(action, "action");
+            if (turnId != null) DurableJson.text(turnId, "turnId");
+            if (action == JobAction.CANCEL ? input != null : input == null)
+                throw new IllegalArgumentException("Invalid job command input");
+            if ((action == JobAction.STEER || action == JobAction.INTERRUPT) && turnId == null
+                    || action == JobAction.ENQUEUE && turnId != null)
+                throw new IllegalArgumentException("Invalid job command target");
+        }
+    }
+
+    /** The control was admitted. Read the child Turn for its execution state. */
+    public record JobCommandReceipt(String jobId, DelegationLink child, JobAction action) {}
 
     /** Bounded child result passed to the originating Thread at a reasoning boundary. */
     public record BackgroundCompletion(
@@ -1227,7 +1326,8 @@ public final class DurableTypes {
             JournalHead journalHead,
             SessionResources.Version resourceVersion,
             long controlSequence,
-            SessionResources.Version invocationWorkspaceVersion) {
+            SessionResources.Version invocationWorkspaceVersion,
+            @JsonInclude(JsonInclude.Include.NON_NULL) DelegationPolicy delegationPolicy) {
         Frame atResourceVersion(SessionResources.Version version) {
             return new Frame(
                     definition,
@@ -1241,7 +1341,8 @@ public final class DurableTypes {
                     journalHead,
                     version,
                     controlSequence,
-                    invocationWorkspaceVersion);
+                    invocationWorkspaceVersion,
+                    delegationPolicy);
         }
     }
 }

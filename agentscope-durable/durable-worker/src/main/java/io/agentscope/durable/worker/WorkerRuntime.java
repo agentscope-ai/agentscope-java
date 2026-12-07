@@ -21,12 +21,15 @@ import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionResult;
 import io.agentscope.durable.DurableTypes.ExecutionState;
-import io.agentscope.durable.DurableTypes.OutputPage;
 import io.agentscope.durable.ExecutionRecovery;
 import io.agentscope.durable.ExecutionThreads;
 import io.agentscope.durable.Executor;
+import io.agentscope.durable.LiveEvents;
 import io.agentscope.durable.store.RecordStore;
+import io.agentscope.durable.worker.ExecutionStore.Work;
 import java.time.Duration;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -44,6 +47,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import jdk.jfr.Enabled;
+import jdk.jfr.Event;
+import jdk.jfr.EventType;
+import jdk.jfr.Name;
+import jdk.jfr.StackTrace;
 
 /**
  * Hands-side execution and recovery manager, embedded locally or hosted in a separate process.
@@ -52,10 +60,39 @@ import java.util.function.Function;
  * lifecycle component as an {@link Executor}.
  */
 public final class WorkerRuntime implements AutoCloseable {
+    @Name("io.agentscope.DurableHandsStage")
+    @Enabled(false)
+    @StackTrace(false)
+    private static final class HandsStageEvent extends Event {
+        private static final EventType TYPE = EventType.getEventType(HandsStageEvent.class);
+
+        String executionId;
+        String turnId;
+        String stage;
+        String outcome = "error";
+        long epoch;
+
+        static HandsStageEvent start(String stage, ExecutionStore.Work work) {
+            if (!TYPE.isEnabled()) return null;
+            var event = new HandsStageEvent();
+            event.stage = stage;
+            if (work != null) event.work(work);
+            event.begin();
+            return event;
+        }
+
+        void work(ExecutionStore.Work work) {
+            executionId = work.request().executionId();
+            turnId = work.request().turnId();
+            epoch = work.epoch();
+        }
+    }
+
     private final ExecutionStore store;
     private final Function<ExecutionRequest, Executor> resolver;
     private final Function<ExecutionRequest, Optional<String>> authorizeStart;
     private final Duration lease;
+    private final Duration observationLease;
     private final Duration poll;
     private final Duration discovery;
     private final Duration retryMaximum;
@@ -63,9 +100,14 @@ public final class WorkerRuntime implements AutoCloseable {
     private final int recoveryParallelism;
     private final Consumer<Throwable> errors;
     private final LocalWorkerExecutor localExecutor;
+    private final WorkerPreviews previews;
     private final String owner = UUID.randomUUID().toString();
     private final Set<String> active = ConcurrentHashMap.newKeySet();
     private final Set<String> recovering = ConcurrentHashMap.newKeySet();
+    private static final int PENDING_PER_LANE = 256;
+    private final Set<String> waitingStarts = new LinkedHashSet<>();
+    private final Set<String> waitingRecoveries = new LinkedHashSet<>();
+    private final Set<String> parked = new HashSet<>();
     private final Map<String, ProviderCall> providerCalls = new ConcurrentHashMap<>();
     private final Object lifecycle = new Object();
     private final ExecutorService workers;
@@ -142,12 +184,15 @@ public final class WorkerRuntime implements AutoCloseable {
         resolver = Objects.requireNonNull(builder.resolver, "resolver");
         authorizeStart = builder.authorizeStart;
         lease = builder.lease;
+        observationLease =
+                lease.compareTo(Duration.ofSeconds(6)) < 0 ? lease : Duration.ofSeconds(6);
         poll = builder.poll;
         discovery = builder.discovery == null ? poll : builder.discovery;
         retryMaximum = builder.retryMaximum.compareTo(poll) < 0 ? poll : builder.retryMaximum;
         parallelism = builder.parallelism;
         recoveryParallelism = builder.recoveryParallelism;
         errors = builder.errors;
+        previews = new WorkerPreviews(builder.liveEvents);
         localExecutor = new LocalWorkerExecutor(this);
         workers = ExecutionThreads.create(parallelism, "durable-executor", this::trackThread);
         recoveries =
@@ -199,10 +244,6 @@ public final class WorkerRuntime implements AutoCloseable {
         return store.cancel(request);
     }
 
-    OutputPage readOutput(ExecutionRequest request, long offset) {
-        return store.output(request, offset);
-    }
-
     public Status status() {
         synchronized (lifecycle) {
             return new Status(
@@ -210,7 +251,7 @@ public final class WorkerRuntime implements AutoCloseable {
                     accepting.get(),
                     closed.get(),
                     active.size() - recovering.size(),
-                    recovering.size(),
+                    recovering.size() - parked.size(),
                     parallelism,
                     recoveryParallelism,
                     failures.get(),
@@ -257,35 +298,85 @@ public final class WorkerRuntime implements AutoCloseable {
     }
 
     private void dispatch(boolean recovery) {
+        synchronized (lifecycle) {
+            if (!hasSlot(recovery)) return;
+        }
         int capacity = recovery ? recoveryParallelism : parallelism;
         int page = capacity == 0 ? 1000 : (int) Math.max(100, Math.min(1000, 2L * capacity));
         for (var key : store.ready(recovery, page)) {
-            if (!offer(key, recovery)) return;
+            synchronized (lifecycle) {
+                if (!accepting.get() || !hasSlot(recovery)) return;
+                if (!active.contains(key)
+                        && !waitingStarts.contains(key)
+                        && !waitingRecoveries.contains(key)) startJob(key, recovery);
+            }
         }
     }
 
-    /** Offers an execution after durable command admission. Discovery repairs a missed offer. */
+    /** Queue a targeted delivery locally after durable admission. A full FIFO backpressures its producer. */
     public boolean offer(String key, boolean recovery) {
         synchronized (lifecycle) {
-            if (closed.get() || !accepting.get()) return false;
-            if (active.contains(key)) return true;
-            int count = recovery ? recovering.size() : active.size() - recovering.size();
-            int limit = recovery ? recoveryParallelism : parallelism;
-            if (limit > 0 && count >= limit) return false;
-            active.add(key);
-            if (recovery) recovering.add(key);
-            try {
-                (recovery ? recoveries : workers).execute(new Job(key));
-            } catch (RejectedExecutionException stopped) {
-                finished(key);
-                return false;
+            var pending = recovery ? waitingRecoveries : waitingStarts;
+            while (accepting.get() && !closed.get()) {
+                if (active.contains(key)
+                        || waitingStarts.contains(key)
+                        || waitingRecoveries.contains(key)) return true;
+                if (hasSlot(recovery)) return startJob(key, recovery);
+                if (pending.size() < PENDING_PER_LANE) return pending.add(key);
+                try {
+                    lifecycle.wait();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new DurableException(
+                            DurableException.Code.UNAVAILABLE,
+                            "Execution admission interrupted",
+                            interrupted);
+                }
             }
+            return false;
+        }
+    }
+
+    private boolean hasSlot(boolean recovery) {
+        int count =
+                recovery ? recovering.size() - parked.size() : active.size() - recovering.size();
+        int limit = recovery ? recoveryParallelism : parallelism;
+        return limit == 0 || count < limit;
+    }
+
+    private boolean startJob(String key, boolean recovery) {
+        active.add(key);
+        if (recovery) recovering.add(key);
+        try {
+            (recovery ? recoveries : workers).execute(new Job(key));
             return true;
+        } catch (RejectedExecutionException stopped) {
+            active.remove(key);
+            recovering.remove(key);
+            return false;
+        }
+    }
+
+    private void drainOffers(boolean recovery) {
+        var pending = (recovery ? waitingRecoveries : waitingStarts).iterator();
+        while (!closed.get() && pending.hasNext() && hasSlot(recovery)) {
+            String key = pending.next();
+            pending.remove();
+            startJob(key, recovery);
         }
     }
 
     private final class Job implements Runnable {
         private final String key;
+        private final ProviderCall call = new ProviderCall();
+        private final AtomicBoolean stopped = new AtomicBoolean();
+        private Work work;
+        private Executor provider;
+        private ScheduledFuture<?> renewal;
+        private volatile boolean observing;
+        private WorkerPreviews.Stream preview;
+        private boolean released;
+        private boolean retry;
 
         private Job(String key) {
             this.key = key;
@@ -293,20 +384,85 @@ public final class WorkerRuntime implements AutoCloseable {
 
         @Override
         public void run() {
+            synchronized (lifecycle) {
+                parked.remove(key);
+            }
             try {
-                if (!closed.get()) process(key);
+                process(this, true);
             } catch (RuntimeException error) {
                 if (!closed.get()) report(key, error);
+            }
+        }
+
+        private void renew(Work claimed) {
+            try {
+                if (store.renew(claimed, observing ? observationLease : lease)) call.cancel();
+            } catch (RuntimeException error) {
+                leaseFailures.incrementAndGet();
+                stopped.set(true);
+                call.interrupt();
+                report(claimed.request().executionId(), error);
+            }
+        }
+
+        private boolean observeAgain() {
+            synchronized (lifecycle) {
+                if (!accepting.get() || closed.get() || stopped.get()) return false;
+                // A detached effect waiting for its next observation occupies no call slot.
+                recovering.add(key);
+                parked.add(key);
+                drainOffers(false);
+                drainOffers(true);
+                lifecycle.notifyAll();
+            }
+            if (!observing) {
+                observing = true;
+                if (store.renew(work, observationLease)) call.cancel();
+            }
+            try {
+                scheduler.schedule(
+                        () -> {
+                            try {
+                                recoveries.execute(this);
+                            } catch (RejectedExecutionException closing) {
+                                finish();
+                            }
+                        },
+                        poll.toMillis(),
+                        TimeUnit.MILLISECONDS);
+                return true;
+            } catch (RejectedExecutionException closing) {
+                return false;
+            }
+        }
+
+        private void finish() {
+            if (preview != null) preview.stop();
+            if (renewal != null) renewal.cancel(false);
+            providerCalls.remove(key, call);
+            try {
+                if (work != null && !released && !stopped.get() && !closed.get()) {
+                    if (call.requested() && !work.cancellationRequested())
+                        store.release(work, Duration.ZERO);
+                    else if (retry) store.defer(work, poll, retryMaximum);
+                    else store.release(work, accepting.get() ? poll : Duration.ZERO);
+                }
+            } catch (DurableException error) {
+                if (error.code() != DurableException.Code.FENCED) throw error;
             } finally {
                 finished(key);
+                Thread.interrupted();
             }
         }
     }
 
     private void finished(String key) {
         synchronized (lifecycle) {
+            parked.remove(key);
             recovering.remove(key);
             active.remove(key);
+            drainOffers(false);
+            drainOffers(true);
             lifecycle.notifyAll();
         }
     }
@@ -320,117 +476,120 @@ public final class WorkerRuntime implements AutoCloseable {
                 if (!accepting.get()) return;
                 if (!active.add(key)) continue;
             }
-            try {
-                process(key);
-            } finally {
-                finished(key);
-            }
+            process(new Job(key), false);
         }
     }
 
-    private void process(String key) {
-        var claimed = store.claim(key, owner + ":" + UUID.randomUUID(), lease);
-        if (claimed.isEmpty()) return;
-        var work = claimed.get();
-        Thread thread = Thread.currentThread();
-        var providerCall = new ProviderCall(thread);
-        providerCalls.put(key, providerCall);
-        var stopped = new AtomicBoolean();
-        ScheduledFuture<?> renewal;
+    private void process(Job job, boolean background) {
+        boolean retained = false;
         try {
-            renewal =
-                    scheduler.scheduleWithFixedDelay(
-                            () -> {
-                                try {
-                                    if (store.renew(work, lease)) providerCall.cancel();
-                                } catch (RuntimeException error) {
-                                    leaseFailures.incrementAndGet();
-                                    stopped.set(true);
-                                    thread.interrupt();
-                                    report(work.request().executionId(), error);
-                                }
-                            },
-                            Math.max(25, lease.toMillis() / 3),
-                            Math.max(25, lease.toMillis() / 3),
-                            TimeUnit.MILLISECONDS);
-        } catch (RejectedExecutionException closing) {
-            // Shutdown can race with a claim. No dispatch marker or external call exists yet.
-            providerCalls.remove(key, providerCall);
-            store.release(work, Duration.ZERO);
-            return;
-        }
-        boolean retry = false;
-        boolean released = false;
-        try {
-            if (!work.attempted() && !work.cancellationRequested()) {
-                var denial = authorizeStart.apply(work.request());
-                if (denial.isPresent()) {
-                    store.denyStart(work, denial.get());
-                    return;
-                }
+            if (closed.get() || job.stopped.get()) return;
+            if (job.work == null) {
+                if (!prepare(job)) return;
+            } else if (!accepting.get()) {
+                return;
             }
-            Executor provider = resolver.apply(work.request());
-            if (provider == null)
-                throw new DurableException(
-                        DurableException.Code.INCOMPATIBLE, "Worker provider unavailable");
-            if (!work.attempted() && !work.cancellationRequested())
-                provider.validateStart(work.request());
-            var before = store.begin(work, provider.capabilities().output());
-            ExecutionResult result;
-            providerCall.enter(before.cancellationRequested());
-            try {
-                result =
-                        ExecutionRecovery.resolve(
-                                provider,
-                                before.request(),
-                                before.result(),
-                                before.attempted(),
-                                before.cancellationRequested());
-            } finally {
-                providerCall.leave();
-            }
-            retry = result.state() == ExecutionState.UNKNOWN;
-            if (!stopped.get() && !closed.get()) {
-                if (before.cancellationRequested() && !before.attempted() && !before.outputSealed())
-                    store.appendOutput(work, new OutputPage(0, 0, "", 0, true, null));
-                released = store.update(work, result);
-                if (provider.capabilities().output()
-                        && !before.outputSealed()
-                        && !(before.cancellationRequested() && !before.attempted())) {
-                    long offset = before.outputOffset();
-                    for (int i = 0; i < 16 && !stopped.get() && !closed.get(); i++) {
-                        if (providerCall.requested() && !before.cancellationRequested()) break;
-                        OutputPage page;
-                        providerCall.enter(before.cancellationRequested());
-                        try {
-                            page = provider.output(before.request(), offset);
-                        } finally {
-                            providerCall.leave();
-                        }
-                        released = store.appendOutput(work, page);
-                        if (page.terminal() || page.nextOffset() == offset) break;
-                        offset = page.nextOffset();
-                    }
-                }
-            }
+            if (job.work.result().state().terminal()) return;
+            observe(job);
+            if (background && !job.released && !job.retry) retained = job.observeAgain();
         } catch (RuntimeException error) {
-            retry = true;
+            job.retry = true;
             throw error;
         } finally {
-            renewal.cancel(false);
-            providerCalls.remove(key, providerCall);
-            try {
-                if (!released && !stopped.get() && !closed.get()) {
-                    if (providerCall.requested() && !work.cancellationRequested())
-                        store.release(work, Duration.ZERO);
-                    else if (retry) store.defer(work, poll, retryMaximum);
-                    else store.release(work, accepting.get() ? poll : Duration.ZERO);
-                }
-            } catch (DurableException error) {
-                if (error.code() != DurableException.Code.FENCED) throw error;
-            }
-            Thread.interrupted();
+            if (!retained) job.finish();
         }
+    }
+
+    private boolean prepare(Job job) {
+        var claimTiming = HandsStageEvent.start("claim", null);
+        try {
+            job.work = store.claim(job.key, owner + ":" + UUID.randomUUID(), lease).orElse(null);
+            if (job.work == null) return false;
+            if (claimTiming != null) {
+                claimTiming.work(job.work);
+                claimTiming.outcome = "acquired";
+            }
+        } finally {
+            if (claimTiming != null && claimTiming.executionId != null) claimTiming.commit();
+        }
+        var claimed = job.work;
+        providerCalls.put(job.key, job.call);
+        long interval = Math.max(25, observationLease.toMillis() / 3);
+        try {
+            job.renewal =
+                    scheduler.scheduleWithFixedDelay(
+                            () -> job.renew(claimed), interval, interval, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException closing) {
+            return false;
+        }
+        if (!claimed.attempted() && !claimed.cancellationRequested()) {
+            var denial = authorizeStart.apply(claimed.request());
+            if (denial.isPresent()) {
+                store.denyStart(claimed, denial.get());
+                job.released = true;
+                return false;
+            }
+        }
+        job.provider = resolver.apply(claimed.request());
+        if (job.provider == null)
+            throw new DurableException(
+                    DurableException.Code.INCOMPATIBLE, "Worker provider unavailable");
+        if (!claimed.attempted() && !claimed.cancellationRequested())
+            job.provider.prepareStart(claimed.request());
+        job.work = store.begin(claimed);
+        if (previews.enabled()) {
+            job.preview = previews.stream(job.work);
+            if (!claimed.attempted()) job.preview.status(ExecutionState.PENDING, null);
+        }
+        return true;
+    }
+
+    private void observe(Job job) {
+        var before = job.work;
+        var provider = job.provider;
+        boolean cancelling = before.cancellationRequested() || job.call.requested();
+        ExecutionResult result;
+
+        var timing =
+                HandsStageEvent.start(
+                        cancelling ? "cancel" : before.attempted() ? "query" : "start", before);
+        job.call.enter(cancelling);
+        try {
+            result =
+                    ExecutionRecovery.resolve(
+                            provider,
+                            before.request(),
+                            before.result(),
+                            before.attempted(),
+                            cancelling,
+                            job.preview);
+            if (timing != null) timing.outcome = result.state().name();
+        } finally {
+            job.call.leave();
+            if (timing != null) timing.commit();
+        }
+        job.retry = result.state() == ExecutionState.UNKNOWN;
+        if (job.stopped.get() || closed.get()) return;
+        if (!result.state().decision()) {
+            if (job.preview != null
+                    && (result.result() != null || before.result().state() != result.state()))
+                job.preview.status(result.state(), result.result());
+            result = result.recoveryState();
+        }
+        if (!before.result().equals(result)) job.released = store.update(before, result);
+        job.work =
+                new Work(
+                        before.key(),
+                        before.request(),
+                        before.owner(),
+                        before.epoch(),
+                        before.attempted() || !cancelling,
+                        cancelling,
+                        result);
+        if (job.preview != null
+                && !cancelling
+                && provider.capabilities().output()
+                && !result.state().terminal()) job.preview.read(provider);
     }
 
     /** Signals a locally hosted provider after cancellation is durable. */
@@ -440,28 +599,29 @@ public final class WorkerRuntime implements AutoCloseable {
     }
 
     private static final class ProviderCall {
-        private final Thread thread;
-        private boolean interruptible;
+        private Thread thread;
+        private boolean handlingCancellation;
         private boolean cancelled;
 
-        ProviderCall(Thread thread) {
-            this.thread = thread;
-        }
-
         synchronized void enter(boolean handlingCancellation) {
-            interruptible = !handlingCancellation;
-            if (interruptible && cancelled) thread.interrupt();
+            thread = Thread.currentThread();
+            this.handlingCancellation = handlingCancellation;
+            if (!handlingCancellation && cancelled) thread.interrupt();
         }
 
         synchronized void leave() {
-            interruptible = false;
+            thread = null;
             if (cancelled) Thread.interrupted();
         }
 
         synchronized void cancel() {
             if (cancelled) return;
             cancelled = true;
-            if (interruptible) thread.interrupt();
+            if (!handlingCancellation) interrupt();
+        }
+
+        synchronized void interrupt() {
+            if (thread != null) thread.interrupt();
         }
 
         synchronized boolean requested() {
@@ -490,6 +650,7 @@ public final class WorkerRuntime implements AutoCloseable {
     public void quiesce() {
         synchronized (lifecycle) {
             accepting.set(false);
+            lifecycle.notifyAll();
         }
     }
 
@@ -517,7 +678,9 @@ public final class WorkerRuntime implements AutoCloseable {
         synchronized (lifecycle) {
             if (!closed.compareAndSet(false, true)) return;
             accepting.set(false);
+            lifecycle.notifyAll();
         }
+        previews.close();
         scheduler.shutdownNow();
         stopJobs(workers);
         stopJobs(recoveries);
@@ -532,6 +695,12 @@ public final class WorkerRuntime implements AutoCloseable {
             }
         }
         synchronized (lifecycle) {
+            active.clear();
+            waitingStarts.clear();
+            waitingRecoveries.clear();
+            recovering.clear();
+            parked.clear();
+            providerCalls.clear();
             lifecycle.notifyAll();
         }
     }
@@ -542,6 +711,7 @@ public final class WorkerRuntime implements AutoCloseable {
     }
 
     public static final class Builder {
+        private LiveEvents liveEvents;
         private ExecutionStore store;
         private Function<ExecutionRequest, Executor> resolver;
         private Function<ExecutionRequest, Optional<String>> authorizeStart =
@@ -561,6 +731,12 @@ public final class WorkerRuntime implements AutoCloseable {
                                         error);
 
         private Builder() {}
+
+        /** Publish optional tool previews directly to observers on this borrowed transport. */
+        public Builder liveEvents(LiveEvents value) {
+            liveEvents = Objects.requireNonNull(value);
+            return this;
+        }
 
         /** Use a custom Hands execution ledger. */
         public Builder executionStore(ExecutionStore value) {

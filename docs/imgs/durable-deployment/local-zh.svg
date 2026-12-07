@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1220" height="490" viewBox="0 0 1220 490">
+  <defs>
+    <marker id="blue" refX="8" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+      <path d="M1 1.5 L8 5 L1 8.5" stroke="#236a9b" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+    </marker>
+    <marker id="violet" refX="8" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+      <path d="M1 1.5 L8 5 L1 8.5" stroke="#7853a6" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+    </marker>
+    <marker id="green" refX="8" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+      <path d="M1 1.5 L8 5 L1 8.5" stroke="#186d61" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+    </marker>
+    <marker id="gray" refX="8" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+      <path d="M1 1.5 L8 5 L1 8.5" stroke="#526c80" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1220" height="490" rx="0" fill="#ffffff" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="50" y="50" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="33" font-weight="600" fill="#1d3043">本地快速启动</text>
+  <text x="50" y="80" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="18" font-weight="400" fill="#465b6b">一个 Spring Boot 进程，一份可重复打开的本地数据目录</text>
+  <rect x="40" y="111" width="1140" height="180" rx="14" fill="#f0f5fa" stroke="#c3d3df" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="62" y="141" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="18" font-weight="600" fill="#236a9b">Spring Boot JVM</text>
+  <rect x="70" y="168" width="235" height="80" rx="10" fill="#eaf2f9" stroke="#a3c2d8" stroke-width="1.5" stroke-dasharray="none" />
+  <rect x="83" y="182" width="4" height="17" rx="2" fill="#236a9b" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="96" y="196" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="600" fill="#1d3043">示例应用</text>
+  <text x="86" y="221" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">Java Session API</text>
+  <rect x="468" y="168" width="245" height="80" rx="10" fill="#eaf2f9" stroke="#a3c2d8" stroke-width="1.5" stroke-dasharray="none" />
+  <rect x="481" y="182" width="4" height="17" rx="2" fill="#236a9b" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="494" y="196" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="600" fill="#1d3043">DurableRuntime</text>
+  <text x="484" y="221" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">Turn 调度与提交</text>
+  <rect x="877" y="168" width="261" height="80" rx="10" fill="#eaf2f9" stroke="#a3c2d8" stroke-width="1.5" stroke-dasharray="none" />
+  <rect x="890" y="182" width="4" height="17" rx="2" fill="#236a9b" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="903" y="196" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="600" fill="#1d3043">ReActAgent</text>
+  <text x="893" y="221" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">进程内确定性模型</text>
+  <path d="M305 191 H468" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#526c80" stroke-width="2" stroke-dasharray="none" marker-end="url(#gray)" />
+  <path d="M468 232 H305" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#236a9b" stroke-width="2" stroke-dasharray="none" marker-end="url(#blue)" />
+  <text x="386" y="182" text-anchor="middle" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#526c80">submit</text>
+  <text x="386" y="224" text-anchor="middle" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#236a9b">Session 事件回调</text>
+  <path d="M713 208 H877" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#526c80" stroke-width="2" stroke-dasharray="none" marker-end="url(#gray)" />
+  <text x="795" y="196" text-anchor="middle" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#526c80">AgentScopeAdapter</text>
+  <path d="M589 248 V339" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#236a9b" stroke-width="2" stroke-dasharray="none" marker-end="url(#blue)" />
+  <text x="605" y="314" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#236a9b">SessionBackend</text>
+  <rect x="235" y="339" width="727" height="112" rx="10" fill="#edf3f9" stroke="#acbfd2" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="258" y="376" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="23" font-weight="600" fill="#1d3043">LocalBackend</text>
+  <text x="258" y="416" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">本地数据目录</text>
+  <rect x="457" y="357" width="229" height="74" rx="10" fill="#f8fafb" stroke="#bfd0db" stroke-width="1.5" stroke-dasharray="none" />
+  <rect x="470" y="371" width="4" height="17" rx="2" fill="#526c80" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="483" y="385" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="600" fill="#1d3043">SQLite</text>
+  <text x="473" y="410" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">durable.db · 状态 / 日志</text>
+  <rect x="702" y="357" width="239" height="74" rx="10" fill="#f8fafb" stroke="#bfd0db" stroke-width="1.5" stroke-dasharray="none" />
+  <rect x="715" y="371" width="4" height="17" rx="2" fill="#526c80" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="728" y="385" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="600" fill="#1d3043">文件对象存储</text>
+  <text x="718" y="410" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">objects/ · 对象内容</text>
+</svg>

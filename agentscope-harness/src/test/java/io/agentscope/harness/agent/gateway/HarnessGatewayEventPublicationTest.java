@@ -28,6 +28,7 @@ import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentResultEvent;
+import io.agentscope.core.journal.InMemoryThreadJournalStore;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
@@ -56,6 +57,12 @@ import reactor.test.StepVerifier;
 
 class HarnessGatewayEventPublicationTest {
 
+    /**
+     * The agent runs on an ephemeral {@link InMemoryThreadJournalStore}: the test asserts gateway
+     * wakeup semantics, not journal persistence, and the default workspace journal is SQLite on
+     * Windows, where this test took 0.99-8.67s when green against 0.15-0.32s on ubuntu, and #2871
+     * (2026-12-01, windows-latest) crossed {@code turn.get(5s)}.
+     */
     @Test
     void completionsDuringTheFinalModelCallWakeOnceAfterTheTurn(@TempDir java.nio.file.Path dir)
             throws Exception {
@@ -101,6 +108,7 @@ class HarnessGatewayEventPublicationTest {
                                 .name("main")
                                 .model(model)
                                 .workspace(dir.resolve("agent"))
+                                .threadJournalStore(new InMemoryThreadJournalStore())
                                 .messageBus(bus)
                                 .disableSubagents()
                                 .build();

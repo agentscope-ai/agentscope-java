@@ -54,6 +54,9 @@ Java 是它的绑定；其他语言可使用自己的 Future/Promise、回调或
 | submit | session、threadId、requestId、input | TurnReceipt(thread, requestId, turnId) |
 | getTurn | session、threadId、turnId | TurnView |
 | getTurnProgress | session、threadId、turnId | TurnProgress，包含一致的游标、阻塞原因和可保留的验收事实 |
+| getJob | session、父 threadId、jobId、可空 turnId | JobView，包含子 Turn、等待与交互引用。远端 Job 附带最后观察的远端状态和确认标记 |
+| listJobs | session、父 threadId、可空 status、cursor、limit | JobPage，以父 Thread 为授权和分页范围。status 过滤本地子 Turn |
+| commandJob | session、父 threadId、command | JobCommandReceipt，确认子 Turn 控制或续办受理 |
 | getRun / listRuns | session、threadId、turnId、runId / cursor、limit | RunView / RunPage；一次实际执行的只读记录 |
 | getStep / listSteps | session、threadId、turnId、runId、stepId / cursor、limit | StepView / StepPage；限定所属 Run |
 | getModelCall / listModelCalls | session、threadId、turnId、runId、modelCallId / stepId（可为 null）、cursor、limit | ModelCallView / ModelCallPage；只读请求来源与用量 |
@@ -63,7 +66,6 @@ Java 是它的绑定；其他语言可使用自己的 Future/Promise、回调或
 | snapshot | session、可选 filter | 与 sequence/cursor 一致且按范围过滤的 Snapshot |
 | events | session、cursor、limit、可选 filter | EventPage 包含 events、cursor、highWatermark、scannedSequence 和 highWatermarkSequence |
 | eventsBefore | session、cursor、limit | 最新事件优先，严格早于 cursor。cursor 为 null 时从最新保留事件开始 |
-| toolOutput | session、threadId、turnId、executionId、offset | 指定字节边界的已受理输出页 |
 | getToolExecution | session、threadId、turnId、callId 或 executionId（两者选一） | 已提交的工具执行视图 |
 | checkpoints | session、threadId、after、limit | CheckpointMetadata 列表；after 是 Thread checkpoint 位置，非事件游标 |
 | restore | session、threadId、position、expectedPosition、requestId | CommitReceipt |
@@ -170,14 +172,14 @@ AgentScope 的公开文本取自 middleware 处理后的原生 presentation/text
 工具调用视图统一放在 snapshot.projection.tools，键为 `tool:` + hash([threadId, turnId, callId])，
 hash 使用同一 DurableJson 规范摘要。本地和 Hands 工具采用同一调用视图；只有真实外部执行
 携带 executionId。视图保留 threadId、turnId、关联 Run/Step、首次 sequence 和合并后的 data。
-data 中 name/arguments 是公开工具请求，content 是结果，progress 是已提交的进度内容；
+data 中 name/arguments 是公开工具请求，content 是结果；
 不从原生执行参数中暴露宿主注入的凭据或配置。结果已接收与 applied 仍然分开。
 
 Hands 的 `ExecutionRequest.call.origin` 是最初提交工具意图的 `{runId, stepId}`；
 独立于调用记录的自定义执行可以显式为 null，辅助操作的 stepId 可以为 null。
 AgentScope adapter 从每条原生交互事实取得来源，同批多个 Step 的工具不会被归到最后一个 Step。
 来源参与完整请求摘要，重投、接管、批处理和 Sandbox 路由均保留该来源；同一 executionId 改变来源会被拒绝。
-`tool.requested/dispatching/progress/result.accepted/output` 的事件关联指向原始位置。
+`tool.requested/dispatching/result.accepted` 的事件关联指向原始位置。
 
 提交结果应用使用 `appliedResults: [{executionId, appliedAt: {runId, stepId}}]`，
 与 checkpoint 同事务保存；活跃 Agent 调用必须提交应用位置。宿主在调用结束后结清结果时
@@ -189,18 +191,17 @@ appliedAt 为 null，不虚构 Run/Step。
 | 调用事件 | 载荷与作用 |
 | --- | --- |
 | tool.call.updated | callId、status；可附 name、arguments、messageId、content、reason。状态为 REQUESTED/RUNNING/WAITING/SUCCEEDED/FAILED/CANCELLED/DENIED/UNKNOWN |
-| tool.call.progress | callId、content；追加公开进度，不作为模型工具结果；终态后的迟到进度不重新打开调用 |
 
-tool.requested/dispatching/progress/result.accepted/result.applied/output 记录外部执行链路，
+tool.requested/dispatching/result.accepted/result.applied 记录外部执行链路，
 并按 callId 合入同一视图。UNKNOWN 表示执行结果不确定，不能解释为可安全重试或已取消。
 
 核心事件族：session.created/closed；thread.created/closed；turn.*；run.prepared/started/ended/lost；step.started/phase_changed/ended；signal.accepted/applied/withdrawn；interaction.requested/resolved；
-message.completed；tool.call.updated/progress；tool.requested/dispatching/progress/result.accepted/result.applied；
-tool.output/output.gap；artifact.published；checkpoint.restored；turn.recovery。
+message.completed；tool.call.updated；tool.requested/dispatching/progress/result.accepted/result.applied；
+artifact.published；checkpoint.restored；turn.recovery。
 
-持久输出事件记录封闭范围或缺口。客户端用带作用域的 executionId 调用 `toolOutput`，
-从零开始按 `nextOffset` 读取已受理的输出页。按需订阅的 `tool.output.delta` 预览
-携带 Base64 字节、调用身份、attempt、revision 和偏移。实时帧无事件游标。
+Hands 将展示用的输出和进度直接发给订阅了 `tool.output.delta` 和 `tool.progress.delta` 的客户端。
+输出包含 Base64 字节和偏移。executionId、workerGeneration 和 previewSequence 标识实时流。
+重连后客户端按持久游标恢复决策事件。预览帧没有恢复游标；需要保留的输出可在最终结果中返回制品引用。
 应用扩展使用 `x.<namespace>.<name>`，不能替代核心生命周期事实。
 
 Session/Thread 创建与关闭在资源事务中产生对应事件；创建 Session 同时产生主 Thread 的
@@ -329,17 +330,27 @@ Run/Step 来源和固定请求摘要在整个流程中保持不变。跨 Session
 | tool.delegation.cancel_requested | 父作用域；executionId、callId、可空 child。只确认取消意图，不宣称子任务已停止 |
 | turn.delegated | 子 Thread/Turn，Run/Step 为空；载荷为父引用，不把父 Run 错当成子 Run |
 
-子 Thread 在提交终态时同时保存待投递结果。父 Thread 按 executionId 幂等写入收件箱，提交后才
+子 Thread 在提交终态时同时保存待投递结果。父 Thread 按子 Turn ID 幂等写入收件箱，提交后才
 确认子 Thread 的记录。两次提交之间崩溃时可以重投。RocketMQ 通知路由到父 Thread；
 通知丢失或进程重启时通过持久索引补偿。本地无 MQ 模式复用同一套记录。父流程应用结果时，
 仍与父 checkpoint 一起提交。
 
 `DelegationTarget.detached=true` 表示受理独立运行的 Job。目标必须是父执行 ID 派生的专用
-子 Thread。父执行 ID 同时是 `jobId`。Backend 的 `job` 和 `awaitJob` 是特权操作，Job 查询
-限定在发起 Thread，等待登记绑定到已派发的 `await_job` 执行与冻结参数。
-首次登记时使用存储时钟计算等待期限。结果交付在发起 Thread 的事务中更新等待结果和调度记录。超时只结束等待。已受理 Job 的生命周期由子 Turn 管理。
+子 Thread。父执行 ID 同时是 `jobId`。Backend 的 `job`、`jobs`、`commandJob` 和 `awaitJob`
+是特权操作，范围限定在发起 Thread。`job` 默认读取最近受理的子 Turn，也可指定 Turn ID。
+`jobs` 可按状态过滤当前扫描页，游标按扫描过的条目推进。`commandJob` 在子 Thread 保存稳定回执。
+`STEER` 向活动子 Turn 提交指导，由后续推理边界应用。`ENQUEUE` 在同一子 Thread 受理续办，
+沿用 Job 身份。`CANCEL` 取消选定的子 Turn。
+
+等待登记绑定到已派发的 `await_job` 执行与冻结参数。首次登记固定最近受理的子 Turn 和存储时钟
+计算出的等待期限。结果交付在发起 Thread 的事务中更新等待结果和调度记录。超时只结束等待，
+已受理 Job 的生命周期由子 Turn 管理。
 
 独立 Job 在受理时固定 `wakeOnCompletion`。父 Thread 保留 Job ID、子 Turn 引用、终态和限长预览，
 直至推理 checkpoint 消费通知或应用同一任务的 `await_job` 终态。开启唤醒后，空闲且开放的
 父 Thread 可受理自动 Turn。其 `turn.queued` 事件的 `data.source` 为 `"background"`，
 `inputMessageId` 为 null。
+
+`INTERRUPT` 带目标 `turnId`，同一事务接受取消并受理替代 Turn。替代 Turn 遵循子 Thread 的
+FIFO，在旧 Turn 结清后执行。终态处置未决交互。自动汇报 Turn 最终失败且结果尚未消费时，
+每条通知允许一次再唤醒。显式取消后由后续用户 Turn 消费结果。
