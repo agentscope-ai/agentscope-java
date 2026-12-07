@@ -19,7 +19,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mockStatic;
 
 import java.awt.image.BufferedImage;
@@ -46,8 +45,10 @@ class MediaUtilsImageStreamTest {
         assertTrue(ImageIO.write(image, "png", path.toFile()));
 
         try (TrackedInputStream source = new TrackedInputStream(path);
-                MockedStatic<MediaUtils> media = mockStatic(MediaUtils.class, CALLS_REAL_METHODS)) {
+                MockedStatic<MediaUtils> media = mockStatic(MediaUtils.class)) {
             media.when(() -> MediaUtils.urlToInputStream(path.toString())).thenReturn(source);
+            media.when(() -> MediaUtils.urlToRgbaImageInputStream(path.toString()))
+                    .thenCallRealMethod();
 
             try (InputStream converted = MediaUtils.urlToRgbaImageInputStream(path.toString())) {
                 assertTrue(source.closed, "The source must not be owned by the returned stream");
@@ -68,8 +69,10 @@ class MediaUtilsImageStreamTest {
         Files.writeString(path, "This is not an image");
 
         try (TrackedInputStream source = new TrackedInputStream(path);
-                MockedStatic<MediaUtils> media = mockStatic(MediaUtils.class, CALLS_REAL_METHODS)) {
+                MockedStatic<MediaUtils> media = mockStatic(MediaUtils.class)) {
             media.when(() -> MediaUtils.urlToInputStream(path.toString())).thenReturn(source);
+            media.when(() -> MediaUtils.urlToRgbaImageInputStream(path.toString()))
+                    .thenCallRealMethod();
 
             IllegalArgumentException failure =
                     assertThrows(
@@ -86,8 +89,10 @@ class MediaUtilsImageStreamTest {
         Files.write(path, new byte[] {(byte) 0x89, 'P', 'N', 'G', 13, 10, 26, 10});
 
         try (TrackedInputStream source = new TrackedInputStream(path);
-                MockedStatic<MediaUtils> media = mockStatic(MediaUtils.class, CALLS_REAL_METHODS)) {
+                MockedStatic<MediaUtils> media = mockStatic(MediaUtils.class)) {
             media.when(() -> MediaUtils.urlToInputStream(path.toString())).thenReturn(source);
+            media.when(() -> MediaUtils.urlToRgbaImageInputStream(path.toString()))
+                    .thenCallRealMethod();
 
             assertThrows(
                     IOException.class, () -> MediaUtils.urlToRgbaImageInputStream(path.toString()));
