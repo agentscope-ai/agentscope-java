@@ -59,6 +59,23 @@ retention remain application responsibilities.
 
 Use [approvals and external input](/dev/en/docs/durable/core/interactions) when an external client supplies the decision or result.
 
+## Recover native tools
+
+```java
+var recovery = adapter.withNativeToolRecovery(
+        Map.of("lookup", NativeToolRecovery.Replay.SAFE, "charge", NativeToolRecovery.Replay.NEVER),
+        new NativeToolRecovery.ModelCheck(checkModel, evidenceLookup));
+```
+
+The first dispatch records the recovery policy and the admitted arguments. Use `SAFE` for
+tools that tolerate repeated execution. A replacement Brain can repeat the call under its
+original identity. Unlisted tools default to `NEVER`. A model can suggest a lookup hint,
+and the application's read-only `EvidenceLookup` checks the original operation against
+an independent record. The check returns a terminal result with the original tool name,
+call ID, and evidence reference. If the check is inconclusive, the Turn waits for an
+authorized host to submit verified evidence. Pass `null` for the model check to require
+operator reconciliation.
+
 ## Tool policies and result hooks
 
 Use `AgentScopeAdapter.withToolHooks(new AgentScopeToolHooks(version, timeout, policies,

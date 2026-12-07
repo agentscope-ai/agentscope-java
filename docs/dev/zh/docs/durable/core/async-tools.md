@@ -52,6 +52,20 @@ runtime.start();
 
 需要客户端提供决定或结果时，参阅[审批、外部输入与等待](/dev/zh/docs/durable/core/interactions)。
 
+## 恢复原生工具
+
+```java
+var recovery = adapter.withNativeToolRecovery(
+        Map.of("lookup", NativeToolRecovery.Replay.SAFE, "charge", NativeToolRecovery.Replay.NEVER),
+        new NativeToolRecovery.ModelCheck(checkModel, evidenceLookup));
+```
+
+首次派发时，journal 记录恢复策略和已获准执行的参数。允许重复执行的工具可配置为
+`SAFE`，接管的 Brain 按原调用身份重新执行。未配置的工具默认使用 `NEVER`。模型可
+提供查询线索，应用的只读 `EvidenceLookup` 根据独立记录核实原操作，并返回带原工具名、
+调用 ID 和证据引用的终态结果。无法核实时，Turn 等待授权宿主提交已核实的证据。将模型
+自查参数设为 `null` 时，由操作人员核实。
+
 ## 工具策略与结果 Hooks
 
 使用 `AgentScopeAdapter.withToolHooks(new AgentScopeToolHooks(version, timeout, policies,
