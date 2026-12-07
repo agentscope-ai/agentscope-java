@@ -42,6 +42,7 @@ import io.agentscope.core.journal.ThreadJournal;
 import io.agentscope.core.journal.ThreadJournalStore;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.GenerateReason;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
@@ -363,9 +364,20 @@ class ReActAgentStructuredOutputBoundaryTest {
         }
     }
 
-    @ParameterizedTest
-    @ValueSource(strings = {"paused", "journal", "wrapped_interrupt"})
-    void summarizingBoundaryExceptionsRethrowInsteadOfMaskingAsSummaryFailed(String kind) {
+    static Stream<Arguments> summaryBoundaryModes() {
+        List<Arguments> modes = new ArrayList<>();
+        for (Invocation invocation : Invocation.values()) {
+            for (String kind : List.of("paused", "journal", "action_obs", "wrapped_interrupt")) {
+                modes.add(Arguments.of(invocation, kind));
+            }
+        }
+        return modes.stream();
+    }
+
+    @ParameterizedTest(name = "{0}, kind={1}")
+    @MethodSource("summaryBoundaryModes")
+    void summarizingBoundaryExceptionsRethrowInsteadOfMaskingAsSummaryFailed(
+            Invocation invocation, String kind) {
         Toolkit toolkit = new Toolkit();
         toolkit.registerAgentTool(new AllowingTool("fetchData", new AtomicInteger()));
         AtomicInteger modelCalls = new AtomicInteger();
@@ -380,6 +392,9 @@ class ReActAgentStructuredOutputBoundaryTest {
                             throw switch (kind) {
                                 case "paused" -> new AgentExecutionHost.Paused();
                                 case "journal" -> new JournalException("summary checkpoint fail");
+                                case "action_obs" ->
+                                        new ActionObservationException(
+                                                new IllegalStateException("summary obs fail"));
                                 case "wrapped_interrupt" ->
                                         new RuntimeException(
                                                 new RuntimeException(
@@ -397,21 +412,118 @@ class ReActAgentStructuredOutputBoundaryTest {
                         .maxIters(1)
                         .build()) {
             if ("paused".equals(kind)) {
-                Msg res = agent.call(INPUT, Answer.class).block(TIMEOUT);
+                Msg res = invoke(agent, INPUT, invocation).result();
                 assertNotNull(res);
                 assertEquals(GenerateReason.HOST_PAUSED, res.getGenerateReason());
+                assertFalse(res.hasStructuredData());
             } else if ("wrapped_interrupt".equals(kind)) {
-                Msg res = agent.call(INPUT, Answer.class).block(TIMEOUT);
+                Msg res = invoke(agent, INPUT, invocation).result();
                 assertNotNull(res);
                 assertEquals(GenerateReason.INTERRUPTED, res.getGenerateReason());
+                assertFalse(res.hasStructuredData());
+            } else if ("action_obs".equals(kind)) {
+                RuntimeException thrown =
+                        assertThrows(
+                                RuntimeException.class, () -> invoke(agent, INPUT, invocation));
+                assertTrue(ActionObservationException.causedBy(thrown));
+                assertEquals(
+                        List.of(MsgRole.USER, MsgRole.ASSISTANT, MsgRole.TOOL),
+                        rolesOf(agent.getAgentState(null, SESSION_ID).getContext()));
             } else {
                 RuntimeException thrown =
                         assertThrows(
-                                RuntimeException.class,
-                                () -> agent.call(INPUT, Answer.class).block(TIMEOUT));
+                                RuntimeException.class, () -> invoke(agent, INPUT, invocation));
                 assertTrue(JournalException.causedBy(thrown));
+                assertEquals(
+                        List.of(MsgRole.USER, MsgRole.ASSISTANT, MsgRole.TOOL),
+                        rolesOf(agent.getAgentState(null, SESSION_ID).getContext()));
             }
             assertEquals(2, modelCalls.get(), "Summary boundary error must not trigger fallback");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "call:journal",
+                "call:action_obs",
+                "call:paused",
+                "stream:journal",
+                "stream:action_obs",
+                "stream:paused",
+                "fallback:journal"
+            })
+    void plainCallAndStreamPreserveSummaryFailedContractOnSummaryBoundaryErrors(String mode) {
+        String[] parts = mode.split(":");
+        String path = parts[0];
+        String kind = parts[1];
+        boolean nonNativeFallback = "fallback".equals(path);
+
+        Toolkit toolkit = new Toolkit();
+        toolkit.registerAgentTool(new AllowingTool("fetchData", new AtomicInteger()));
+        AtomicInteger modelCalls = new AtomicInteger();
+        Model model =
+                new Model() {
+                    @Override
+                    public String getModelName() {
+                        return nonNativeFallback ? "fallback-summary-model" : "plain-summary-model";
+                    }
+
+                    @Override
+                    public boolean supportsNativeStructuredOutput() {
+                        return !nonNativeFallback;
+                    }
+
+                    @Override
+                    public boolean supportsNativeStructuredOutputWithTools() {
+                        return !nonNativeFallback;
+                    }
+
+                    @Override
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        int call = modelCalls.incrementAndGet();
+                        if (call == 1) {
+                            return Flux.just(toolUseResponse("tc-plain-sum", "fetchData", "item"));
+                        }
+                        throw switch (kind) {
+                            case "journal" -> new JournalException("summary journal failure");
+                            case "action_obs" ->
+                                    new ActionObservationException(
+                                            new IllegalStateException("summary obs failure"));
+                            case "paused" -> new AgentExecutionHost.Paused();
+                            default -> new IllegalStateException(kind);
+                        };
+                    }
+                };
+
+        try (ReActAgent agent =
+                ReActAgent.builder()
+                        .name("plain-summary-contract")
+                        .model(model)
+                        .toolkit(toolkit)
+                        .stateStore(new InMemoryAgentStateStore())
+                        .maxIters(1)
+                        .build()) {
+            Msg result;
+            if ("stream".equals(path)) {
+                result =
+                        agent.streamEvents(INPUT)
+                                .ofType(AgentResultEvent.class)
+                                .map(AgentResultEvent::getResult)
+                                .last()
+                                .block(TIMEOUT);
+            } else if (nonNativeFallback) {
+                result = agent.call(INPUT, Answer.class).block(TIMEOUT);
+            } else {
+                result = agent.call(INPUT).block(TIMEOUT);
+            }
+            assertNotNull(result);
+            assertEquals(GenerateReason.MAX_ITERATIONS, result.getGenerateReason());
+            assertEquals(
+                    Boolean.TRUE, result.getMetadata().get(MessageMetadataKeys.SUMMARY_FAILED));
+            assertTrue(result.getTextContent().contains("Error generating summary"));
+            assertEquals(2, modelCalls.get());
         }
     }
 
