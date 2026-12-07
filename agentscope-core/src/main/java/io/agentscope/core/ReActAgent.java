@@ -5695,7 +5695,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         }
 
         private Mono<Msg> handleSummaryError(Throwable error) {
-            if (shouldSkipStructuredFallback(error)) {
+            if (error instanceof InterruptedException
+                    || (nativeResponseFormat != null && shouldSkipStructuredFallback(error))) {
                 return Mono.error(error);
             }
             log.error("Error generating summary", error);
