@@ -173,10 +173,13 @@ class HttpSelfRegistrationTest {
         CountDownLatch firstHeartbeat = new CountDownLatch(1);
         CountDownLatch reRegistering = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
-        CountDownLatch deleted = new CountDownLatch(1);
+        CountDownLatch oldDeleted = new CountDownLatch(1);
+        CountDownLatch newDeleted = new CountDownLatch(1);
         AtomicInteger registrations = new AtomicInteger();
         AtomicInteger heartbeats = new AtomicInteger();
-        AtomicReference<JsonNode> deleteBody = new AtomicReference<>();
+        AtomicReference<JsonNode> oldDeleteBody = new AtomicReference<>();
+        AtomicReference<JsonNode> newDeleteBody = new AtomicReference<>();
+        String secondDurableId = DURABLE_ID + "-b";
         List<String> unmatched = Collections.synchronizedList(new ArrayList<>());
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         ExecutorService handlers = Executors.newCachedThreadPool();
@@ -185,9 +188,17 @@ class HttpSelfRegistrationTest {
                 "/api/v1/agent-registrations",
                 exchange -> {
                     if (registrations.incrementAndGet() > 1) {
-                        // Hold the response of the re-registration: the heartbeat is inside it.
+                        // Hold the response of the re-registration — it runs on the heartbeat
+                        // scheduler thread and is in flight while close() runs.
                         reRegistering.countDown();
                         awaitRelease(release);
+                        respondQuietly(
+                                exchange,
+                                201,
+                                REGISTERED
+                                        .replace(DURABLE_ID, secondDurableId)
+                                        .replace("\"generation\":7", "\"generation\":8"));
+                        return;
                     }
                     respondQuietly(exchange, 201, REGISTERED);
                 });
@@ -206,8 +217,15 @@ class HttpSelfRegistrationTest {
         server.createContext(
                 "/api/v1/dataplanes/" + DURABLE_ID,
                 exchange -> {
-                    deleteBody.set(readJson(exchange));
-                    deleted.countDown();
+                    oldDeleteBody.set(readJson(exchange));
+                    oldDeleted.countDown();
+                    respond(exchange, 204, "");
+                });
+        server.createContext(
+                "/api/v1/dataplanes/" + secondDurableId,
+                exchange -> {
+                    newDeleteBody.set(readJson(exchange));
+                    newDeleted.countDown();
                     respond(exchange, 204, "");
                 });
         recordUnmatched(server, unmatched);
@@ -215,24 +233,34 @@ class HttpSelfRegistrationTest {
 
         HttpSelfRegistration registration = registration(server);
         registration.start();
+        Thread closing = new Thread(registration::close, "closing");
         try {
             assertTrue(firstHeartbeat.await(10, TimeUnit.SECONDS));
             assertTrue(
                     reRegistering.await(10, TimeUnit.SECONDS),
                     "the failed heartbeat must be inside its re-registration");
-            registration.close();
+            closing.start();
+            // close() now waits for the in-flight re-registration instead of interrupting it.
+            Thread.sleep(300);
+            assertTrue(closing.isAlive(), "close() must wait for the in-flight registration");
         } finally {
             release.countDown();
             registration.close();
+            closing.join(TimeUnit.SECONDS.toMillis(10));
             server.stop(0);
             handlers.shutdownNow();
         }
         assertTrue(
-                deleted.await(2, TimeUnit.SECONDS),
-                "close() must deregister while a heartbeat is re-registering");
-        assertEquals(7, deleteBody.get().path("generation").asLong());
+                newDeleted.await(5, TimeUnit.SECONDS),
+                "the re-registration must be withdrawn by the worker that made it");
+        assertTrue(
+                oldDeleted.await(5, TimeUnit.SECONDS),
+                "close() must deregister the original registration");
+        assertEquals(8, newDeleteBody.get().path("generation").asLong());
+        assertEquals(7, oldDeleteBody.get().path("generation").asLong());
         assertEquals(
                 2, registrations.get(), "one re-registration before close(), and none after it");
+        assertFalse(closing.isAlive(), "close() must return once the reconcile has finished");
         // The second close, in the finally block, had no id left: it must send nothing.
         assertTrue(unmatched.isEmpty(), "a repeated close must not send anything: " + unmatched);
     }
@@ -344,25 +372,29 @@ class HttpSelfRegistrationTest {
                         },
                         "starting");
         starting.start();
+        Thread closing = new Thread(registration::close, "closing");
         try {
             assertTrue(arrived.await(10, TimeUnit.SECONDS), "the registration must be in flight");
-            registration.close();
-            // close() did not wait for the held response, and did not touch what it
-            // could not see published yet.
+            closing.start();
+            // close() waits for the in-flight registration to finish instead of interrupting it.
+            Thread.sleep(300);
+            assertTrue(closing.isAlive(), "close() must wait for the in-flight registration");
             assertEquals(0, deletions.get(), "nothing is deleted before anything is published");
         } finally {
             release.countDown();
             registration.close();
             starting.join(TimeUnit.SECONDS.toMillis(10));
+            closing.join(TimeUnit.SECONDS.toMillis(10));
             server.stop(0);
             handlers.shutdownNow();
         }
         assertTrue(
-                withdrawn.await(2, TimeUnit.SECONDS),
+                withdrawn.await(5, TimeUnit.SECONDS),
                 "the registration that completed after close() must withdraw itself");
         assertEquals(
                 1, deletions.get(), "the withdrawn registration is the only delete that is sent");
         assertEquals(1, registrations.get(), "the withdrawn registration is never retried");
+        assertFalse(closing.isAlive(), "close() must return once the reconcile has finished");
         assertNull(startFailure.get(), "start() must survive the close() that raced it");
         assertNull(registration.identity(), "an abandoned registration publishes no identity");
     }
@@ -408,20 +440,25 @@ class HttpSelfRegistrationTest {
                         },
                         "starting");
         starting.start();
+        Thread closing = new Thread(registration::close, "closing");
         try {
             assertTrue(arrived.await(10, TimeUnit.SECONDS));
-            registration.close();
+            closing.start();
+            Thread.sleep(300);
+            assertTrue(closing.isAlive(), "close() must wait for the in-flight registration");
         } finally {
             release.countDown();
             registration.close();
             starting.join(TimeUnit.SECONDS.toMillis(10));
+            closing.join(TimeUnit.SECONDS.toMillis(10));
             server.stop(0);
             handlers.shutdownNow();
         }
         assertTrue(
-                withdrawn.await(2, TimeUnit.SECONDS),
+                withdrawn.await(5, TimeUnit.SECONDS),
                 "the withdraw attempt was made despite failing");
         assertEquals(1, registrations.get());
+        assertFalse(closing.isAlive(), "close() must return once the reconcile has finished");
         assertNull(startFailure.get(), "start() must survive the close() that raced it");
         assertNull(registration.identity(), "an abandoned registration publishes no identity");
     }

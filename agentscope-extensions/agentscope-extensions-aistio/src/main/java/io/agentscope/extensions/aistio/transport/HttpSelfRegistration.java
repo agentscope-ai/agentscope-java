@@ -26,6 +26,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.logging.Level;
@@ -76,6 +77,16 @@ public final class HttpSelfRegistration implements AutoCloseable {
      * I/O; it guards a handful of field writes.
      */
     private final ReentrantLock lifecycle = new ReentrantLock();
+
+    /** Signalled whenever {@link #registrationInFlight} goes back to false. */
+    private final Condition registrationDone = lifecycle.newCondition();
+
+    /**
+     * A registration request is on the wire. Guarded by {@link #lifecycle}; set at the entry of
+     * {@link #tryRegister()} and cleared when the attempt fully completes — including its
+     * withdraw — so that close()'s wait covers the reconcile request too.
+     */
+    private boolean registrationInFlight;
 
     private final AtomicReference<String> registeredInstanceId = new AtomicReference<>();
     private final AtomicLong generation = new AtomicLong();
@@ -159,15 +170,37 @@ public final class HttpSelfRegistration implements AutoCloseable {
      * The id is null until a registration succeeded and after a close, so there is nothing to
      * check beyond that; an instance that never registered is not deregistered.
      *
-     * <p>A registration still in flight is coordinated through {@link #lifecycle}: it either
-     * published before the flag is set, in which case it is deregistered below, or it sees the
-     * flag when it completes and withdraws what the control plane just created.
+     * <p>A registration still in flight is coordinated through {@link #lifecycle}: the flag is
+     * set first, then close() waits — bounded — for the registration to finish before it shuts
+     * the executor down. Shutting down first would interrupt the worker mid-request: the control
+     * plane may already have committed the POST, but the worker would die without the response
+     * carrying the new id and generation, so neither a publish nor a withdraw could happen and
+     * the registration would be orphaned (review of #4542). After the wait the registration has
+     * either published before the flag was set — and is deregistered below — or has seen the
+     * flag and withdrawn what the control plane just created.
      */
     @Override
     public void close() {
         lifecycle.lock();
         try {
             closed.set(true);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+            while (registrationInFlight) {
+                long left = deadline - System.nanoTime();
+                if (left <= 0) {
+                    LOG.warning(
+                            "aistio: registration still in flight at close; it may stay"
+                                    + " registered on the control plane");
+                    break;
+                }
+                registrationDone.await(left, TimeUnit.NANOSECONDS);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            LOG.log(
+                    Level.FINE,
+                    "aistio: interrupted while waiting for an in-flight registration",
+                    e);
         } finally {
             lifecycle.unlock();
         }
@@ -223,11 +256,33 @@ public final class HttpSelfRegistration implements AutoCloseable {
     }
 
     private void tryRegister() {
-        if (closed.get()) {
-            // A heartbeat interrupted by close() gets here by its failure path. Registering again
-            // now would leave the instance registered after it was deregistered (#3132).
-            return;
+        lifecycle.lock();
+        try {
+            if (closed.get()) {
+                // A heartbeat interrupted by close() gets here by its failure path. Registering
+                // again now would leave the instance registered after it was deregistered
+                // (#3132).
+                return;
+            }
+            registrationInFlight = true;
+        } finally {
+            lifecycle.unlock();
         }
+        try {
+            registerOnce();
+        } finally {
+            lifecycle.lock();
+            try {
+                registrationInFlight = false;
+                registrationDone.signalAll();
+            } finally {
+                lifecycle.unlock();
+            }
+        }
+    }
+
+    /** One registration attempt against the control plane; called only while not closed. */
+    private void registerOnce() {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("tenant", tenant);
         body.put("agentKey", agentKey);
