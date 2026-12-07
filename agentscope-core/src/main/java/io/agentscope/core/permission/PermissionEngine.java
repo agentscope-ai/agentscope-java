@@ -303,13 +303,18 @@ public final class PermissionEngine {
      *
      * <p>This runs only after explicit rules and the tool's own {@code checkPermissions} — so
      * a tool's DENY, ALLOW or ASK always wins over the mode, and a path-shaped argument can
-     * never turn a tool's refusal into an approval. The engine also cannot tell an edit tool
-     * from any other tool taking a path, and cannot resolve a relative path the way the
-     * executing tool will (its working root, or a remote/sandbox backend, is unknown here).
-     * Both limits are handled by declining to decide: only an <em>absolute</em> target whose
-     * <em>real</em> location — symlinks resolved on the nearest existing ancestor, so a link
-     * cannot lead outside, and a not-yet-created file is judged by its existing parent — is
-     * inside a working directory is auto-allowed. Anything else falls through to the default.
+     * never turn a tool's refusal into an approval. The mode's contract covers <em>file
+     * edits</em>, and a path cannot establish a tool's capability: a working directory
+     * auto-allows only the tools explicitly listed in its {@link
+     * AdditionalWorkingDirectory#editTools() edit tools}, and lists none by default — a
+     * tool that merely takes a path-shaped argument keeps the default decision (#2870
+     * review). The engine also cannot resolve a relative path the way the executing tool
+     * will (its working root, or a remote/sandbox backend, is unknown here), so only an
+     * <em>absolute</em> target whose <em>real</em> location — symlinks resolved on the
+     * nearest existing ancestor, so a link cannot lead outside, and a not-yet-created file
+     * is judged by its existing parent — is inside the directory is auto-allowed; entries
+     * are for tools whose writes go to that same plain filesystem target. Anything else
+     * falls through to the default.
      *
      * @return the ALLOW decision, or {@code null} when the engine should keep going
      */
@@ -326,6 +331,9 @@ public final class PermissionEngine {
             if (wd == null || wd.path() == null || wd.path().isBlank()) {
                 continue;
             }
+            if (!wd.editTools().contains(tool.getName())) {
+                continue;
+            }
             if (isContainedByWorkingDirectory(wd.path(), target)) {
                 return PermissionDecision.builder()
                         .behavior(PermissionBehavior.ALLOW)
@@ -335,7 +343,8 @@ public final class PermissionEngine {
                                         + " (accept edits mode - target inside working"
                                         + " directory)")
                         .decisionReason(
-                                "Accept edits mode auto-allows edits inside working directory: "
+                                "Accept edits mode auto-allows the opted-in edit tool inside"
+                                        + " working directory: "
                                         + wd.path())
                         .build();
             }

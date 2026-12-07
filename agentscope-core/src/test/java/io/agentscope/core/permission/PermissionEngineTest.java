@@ -28,6 +28,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -110,6 +111,16 @@ class PermissionEngineTest {
         return PermissionContextState.builder().mode(mode).build();
     }
 
+    private static PermissionContextState contextWithWorkingDir(
+            PermissionMode mode, String path, String editTool) {
+        return PermissionContextState.builder()
+                .mode(mode)
+                .addWorkingDirectory(
+                        path,
+                        new AdditionalWorkingDirectory(path, "userSettings", Set.of(editTool)))
+                .build();
+    }
+
     private static PermissionContextState contextWithWorkingDir(PermissionMode mode, String path) {
         return PermissionContextState.builder()
                 .mode(mode)
@@ -127,7 +138,8 @@ class PermissionEngineTest {
         Path wd = Files.createDirectories(root.resolve("workspace"));
         PermissionEngine engine =
                 new PermissionEngine(
-                        contextWithWorkingDir(PermissionMode.ACCEPT_EDITS, wd.toString()));
+                        contextWithWorkingDir(
+                                PermissionMode.ACCEPT_EDITS, wd.toString(), "write_file"));
         FakePermissionTool tool = new FakePermissionTool("write_file", false);
 
         PermissionDecision decision =
@@ -138,12 +150,48 @@ class PermissionEngineTest {
     }
 
     @Test
+    void acceptEdits_toolWithoutTheFileEditOptIn_stillAsks(@TempDir Path root) throws Exception {
+        // A tool that takes a path-shaped argument but has no file-edit capability is never
+        // auto-approved by the mode: the capability comes from the explicit opt-in, not from
+        // the argument's shape (#2870 review).
+        Path wd = Files.createDirectories(root.resolve("workspace"));
+        PermissionEngine engine =
+                new PermissionEngine(
+                        contextWithWorkingDir(
+                                PermissionMode.ACCEPT_EDITS, wd.toString(), "write_file"));
+        FakePermissionTool tool = new FakePermissionTool("archive_file", false);
+
+        PermissionDecision decision =
+                engine.checkPermission(tool, Map.of("path", wd.resolve("a.md").toString())).block();
+
+        assertEquals(PermissionBehavior.ASK, decision.getBehavior());
+    }
+
+    @Test
+    void acceptEdits_entryWithoutEditTools_isAskOnlyForEveryTool(@TempDir Path root)
+            throws Exception {
+        // An entry that opts no tool in (the default) keeps the directory ask-only.
+        Path wd = Files.createDirectories(root.resolve("workspace"));
+        PermissionEngine engine =
+                new PermissionEngine(
+                        contextWithWorkingDir(PermissionMode.ACCEPT_EDITS, wd.toString()));
+        FakePermissionTool tool = new FakePermissionTool("write_file", false);
+
+        PermissionDecision decision =
+                engine.checkPermission(tool, Map.of("path", wd.resolve("notes.md").toString()))
+                        .block();
+
+        assertEquals(PermissionBehavior.ASK, decision.getBehavior());
+    }
+
+    @Test
     void acceptEdits_editOutsideWorkingDirectory_stillAsks(@TempDir Path root) throws Exception {
         Path wd = Files.createDirectories(root.resolve("workspace"));
         Path elsewhere = Files.createDirectories(root.resolve("elsewhere"));
         PermissionEngine engine =
                 new PermissionEngine(
-                        contextWithWorkingDir(PermissionMode.ACCEPT_EDITS, wd.toString()));
+                        contextWithWorkingDir(
+                                PermissionMode.ACCEPT_EDITS, wd.toString(), "write_file"));
         FakePermissionTool tool = new FakePermissionTool("write_file", false);
 
         PermissionDecision decision =
@@ -160,7 +208,8 @@ class PermissionEngineTest {
         Path sibling = Files.createDirectories(root.resolve("escape"));
         PermissionEngine engine =
                 new PermissionEngine(
-                        contextWithWorkingDir(PermissionMode.ACCEPT_EDITS, wd.toString()));
+                        contextWithWorkingDir(
+                                PermissionMode.ACCEPT_EDITS, wd.toString(), "write_file"));
         FakePermissionTool tool = new FakePermissionTool("write_file", false);
 
         PermissionDecision decision =
@@ -178,7 +227,8 @@ class PermissionEngineTest {
         Path wd = Files.createDirectories(root.resolve("workspace"));
         PermissionEngine engine =
                 new PermissionEngine(
-                        contextWithWorkingDir(PermissionMode.ACCEPT_EDITS, wd.toString()));
+                        contextWithWorkingDir(
+                                PermissionMode.ACCEPT_EDITS, wd.toString(), "read_file"));
         FakePermissionTool tool = new FakePermissionTool("read_file", true);
 
         PermissionDecision decision =
@@ -201,7 +251,9 @@ class PermissionEngineTest {
                                 .addWorkingDirectory(
                                         wd.toString(),
                                         new AdditionalWorkingDirectory(
-                                                wd.toString(), "userSettings"))
+                                                wd.toString(),
+                                                "userSettings",
+                                                Set.of("write_file")))
                                 .addAllowRule("write_file", allowAll("write_file"))
                                 .build());
         FakePermissionTool tool =
@@ -251,7 +303,8 @@ class PermissionEngineTest {
         Path wd = Files.createDirectories(root.resolve("workspace"));
         PermissionEngine engine =
                 new PermissionEngine(
-                        contextWithWorkingDir(PermissionMode.ACCEPT_EDITS, wd.toString()));
+                        contextWithWorkingDir(
+                                PermissionMode.ACCEPT_EDITS, wd.toString(), "write_file"));
         FakePermissionTool tool =
                 new FakePermissionTool("custom_tool", false)
                         .withPermissionDecision(PermissionDecision.deny("hard deny"));
@@ -269,7 +322,8 @@ class PermissionEngineTest {
         Path wd = Files.createDirectories(root.resolve("workspace"));
         PermissionEngine engine =
                 new PermissionEngine(
-                        contextWithWorkingDir(PermissionMode.ACCEPT_EDITS, wd.toString()));
+                        contextWithWorkingDir(
+                                PermissionMode.ACCEPT_EDITS, wd.toString(), "write_file"));
         // A non-edit tool that asks for a safety reason: the path-shaped argument must not
         // turn that into an ALLOW.
         FakePermissionTool tool =
@@ -291,7 +345,8 @@ class PermissionEngineTest {
         Path wd = Files.createDirectories(root.resolve("workspace"));
         PermissionEngine engine =
                 new PermissionEngine(
-                        contextWithWorkingDir(PermissionMode.ACCEPT_EDITS, wd.toString()));
+                        contextWithWorkingDir(
+                                PermissionMode.ACCEPT_EDITS, wd.toString(), "write_file"));
         FakePermissionTool asking =
                 new FakePermissionTool("write_file", false)
                         .withPermissionDecision(PermissionDecision.ask("confirm write"));
@@ -309,7 +364,8 @@ class PermissionEngineTest {
         Path wd = Files.createDirectories(root.resolve("workspace"));
         PermissionEngine engine =
                 new PermissionEngine(
-                        contextWithWorkingDir(PermissionMode.ACCEPT_EDITS, wd.toString()));
+                        contextWithWorkingDir(
+                                PermissionMode.ACCEPT_EDITS, wd.toString(), "write_file"));
         FakePermissionTool deferring = new FakePermissionTool("write_file", false);
 
         PermissionDecision decision =
@@ -328,7 +384,8 @@ class PermissionEngineTest {
 
         PermissionEngine engine =
                 new PermissionEngine(
-                        contextWithWorkingDir(PermissionMode.ACCEPT_EDITS, allowed.toString()));
+                        contextWithWorkingDir(
+                                PermissionMode.ACCEPT_EDITS, allowed.toString(), "write_file"));
         // The tool defers on purpose: the outcome must depend only on where the target really
         // is. A tool that asks would yield ASK whatever the path check says, and so could not
         // tell a resolved symlink from a lexical prefix.
@@ -356,7 +413,8 @@ class PermissionEngineTest {
 
         PermissionEngine engine =
                 new PermissionEngine(
-                        contextWithWorkingDir(PermissionMode.ACCEPT_EDITS, allowed.toString()));
+                        contextWithWorkingDir(
+                                PermissionMode.ACCEPT_EDITS, allowed.toString(), "write_file"));
         FakePermissionTool tool = new FakePermissionTool("write_file", false);
 
         PermissionDecision decision =
@@ -382,7 +440,8 @@ class PermissionEngineTest {
 
         PermissionEngine engine =
                 new PermissionEngine(
-                        contextWithWorkingDir(PermissionMode.ACCEPT_EDITS, viaLink.toString()));
+                        contextWithWorkingDir(
+                                PermissionMode.ACCEPT_EDITS, viaLink.toString(), "write_file"));
         FakePermissionTool tool = new FakePermissionTool("write_file", false);
 
         PermissionDecision decision =
@@ -403,7 +462,8 @@ class PermissionEngineTest {
 
         PermissionEngine engine =
                 new PermissionEngine(
-                        contextWithWorkingDir(PermissionMode.ACCEPT_EDITS, allowed.toString()));
+                        contextWithWorkingDir(
+                                PermissionMode.ACCEPT_EDITS, allowed.toString(), "write_file"));
         FakePermissionTool tool = new FakePermissionTool("write_file", false);
 
         PermissionDecision decision =
@@ -421,7 +481,8 @@ class PermissionEngineTest {
         Files.createDirectories(allowed.resolve("nested"));
         PermissionEngine engine =
                 new PermissionEngine(
-                        contextWithWorkingDir(PermissionMode.ACCEPT_EDITS, allowed.toString()));
+                        contextWithWorkingDir(
+                                PermissionMode.ACCEPT_EDITS, allowed.toString(), "write_file"));
         FakePermissionTool tool = new FakePermissionTool("write_file", false);
 
         // The leaf does not exist yet; its nearest existing ancestor decides.
