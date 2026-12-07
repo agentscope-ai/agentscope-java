@@ -13,11 +13,9 @@ import Home from "/snippets/home-zh.mdx";
 <Home
   quickStart="/v2.0.2/zh/docs/quickstart"
   overview="/v2.0.2/zh/docs/index"
-  durable="/v2.0.2/zh/integration/session/overview"
   harness="/v2.0.2/zh/docs/harness/architecture"
   agentLoop="/v2.0.2/zh/docs/building-blocks/agent#主循环"
   integration="/v2.0.2/zh/integration/overview"
-  durableLabel="本版的会话持久化指南"
   release="2.0.2"
   source="https://github.com/agentscope-ai/agentscope-java/tree/v2.0.2"
 />
