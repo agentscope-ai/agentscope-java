@@ -60,6 +60,7 @@ import io.agentscope.durable.DurableTypes.ModelCallPage;
 import io.agentscope.durable.DurableTypes.ModelCallView;
 import io.agentscope.durable.DurableTypes.PreviewIdentity;
 import io.agentscope.durable.DurableTypes.PublicEvent;
+import io.agentscope.durable.DurableTypes.RecoveryPolicy;
 import io.agentscope.durable.DurableTypes.RecoveryView;
 import io.agentscope.durable.DurableTypes.RemoteJobProgress;
 import io.agentscope.durable.DurableTypes.Restoration;
@@ -368,8 +369,10 @@ public final class TransactionalSessionBackend implements SessionBackend {
         public JsonNode output;
         public String error;
         public WaitCondition waiting;
+        public DurableTypes.RecoveryPolicy claimPolicy;
         public RecoveryView recovery;
         public long failedEpoch;
+        public int consecutiveLostRuns;
         public boolean jobWaitRegistered;
         public boolean eventDrivenTools;
         public boolean hasTools;
@@ -520,23 +523,22 @@ public final class TransactionalSessionBackend implements SessionBackend {
                                                 && turn.waiting.matches(v.key()))) {
             return turn.waiting.deadline() == 0 ? -1 : Math.max(ready, turn.waiting.deadline());
         }
-        if (turn.eventDrivenTools && !turn.jobWaitRegistered) {
-            boolean pending = false;
-            for (var tool : turn.tools.values()) {
-                if (tool.result.state().terminal()) continue;
-                if (!tool.eventDriven) return ready;
-                pending = true;
-            }
-            if (pending) return -1;
-        }
-        if (turn.jobWaitRegistered) {
+        if (turn.eventDrivenTools || turn.jobWaitRegistered) {
+            boolean hasEventDriven = false;
             long nextJobDeadline = Long.MAX_VALUE;
             for (var tool : turn.tools.values()) {
                 if (tool.result.state().terminal()) continue;
-                if (tool.jobWait == null || tool.jobWait.outcome() != null) return ready;
-                nextJobDeadline = Math.min(nextJobDeadline, tool.jobWait.deadline());
+                if (tool.jobWait != null) {
+                    if (tool.jobWait.outcome() != null) return ready;
+                    nextJobDeadline = Math.min(nextJobDeadline, tool.jobWait.deadline());
+                } else if (tool.eventDriven) {
+                    hasEventDriven = true;
+                } else {
+                    return ready;
+                }
             }
             if (nextJobDeadline != Long.MAX_VALUE) return Math.max(ready, nextJobDeadline);
+            if (hasEventDriven) return -1;
         }
         return ready;
     }
@@ -1836,18 +1838,35 @@ public final class TransactionalSessionBackend implements SessionBackend {
 
     @Override
     public ClaimOutcome claimOutcome(ThreadKey thread, String owner, Duration duration) {
-        return claimOutcome(thread, null, owner, duration);
+        return claimOutcome(thread, owner, duration, null);
+    }
+
+    @Override
+    public ClaimOutcome claimOutcome(
+            ThreadKey thread, String owner, Duration duration, RecoveryPolicy policy) {
+        return claimOutcome(thread, null, owner, duration, policy);
     }
 
     @Override
     public ClaimOutcome claimOutcome(TurnDispatch dispatch, String owner, Duration duration) {
-        return claimOutcome(dispatch.thread(), dispatch, owner, duration);
+        return claimOutcome(dispatch, owner, duration, null);
+    }
+
+    @Override
+    public ClaimOutcome claimOutcome(
+            TurnDispatch dispatch, String owner, Duration duration, RecoveryPolicy policy) {
+        return claimOutcome(dispatch.thread(), dispatch, owner, duration, policy);
     }
 
     private ClaimOutcome claimOutcome(
-            ThreadKey key, TurnDispatch dispatch, String owner, Duration duration) {
+            ThreadKey key,
+            TurnDispatch dispatch,
+            String owner,
+            Duration duration,
+            RecoveryPolicy policy) {
         DurableJson.text(owner, "owner");
         long ttl = positive(duration);
+        store.boundIdleTransactionTime(duration);
         return changeAndRead(
                 key,
                 "claim",
@@ -1868,7 +1887,37 @@ public final class TransactionalSessionBackend implements SessionBackend {
                     if (ready > now) return ClaimOutcome.unavailable(ClaimStatus.NOT_DUE);
                     if (!turn.cancel) attachBackgroundInputs(s, turn);
                     Long eligibleAt = s.thread.dispatchEligibleAt;
-                    invocations(s, turn).abandon(now, true);
+                    if (turn.claimPolicy == null)
+                        turn.claimPolicy =
+                                policy == null ? DurableTypes.RecoveryPolicy.defaults() : policy;
+                    var records = invocations(s, turn);
+                    if (turn.owner != null
+                            && turn.lastRunId != null
+                            && !records.run(turn.lastRunId).status().terminal()
+                            && (turn.recovery == null || turn.recovery.retryAllowed())) {
+                        var lostPolicy =
+                                turn.recovery == null ? turn.claimPolicy : turn.recovery.policy();
+                        if (++turn.consecutiveLostRuns > lostPolicy.maxRetries()) {
+                            turn.error =
+                                    "Repeated ownership loss without completed execution progress";
+                            turn.recovery =
+                                    new RecoveryView(
+                                            lostPolicy.maxRetries() + 1,
+                                            lostPolicy,
+                                            false,
+                                            null,
+                                            turn.error);
+                            turn.revision++;
+                            append(
+                                    s,
+                                    turn,
+                                    new EventInput(
+                                            "lost-limit:" + turn.id + ":" + turn.epoch,
+                                            "turn.recovery",
+                                            DurableJson.value(turn.recovery)));
+                        }
+                    }
+                    records.abandon(now, true);
                     turn.owner = owner;
                     turn.epoch = ++s.thread.epoch;
                     turn.expiresAt = Math.addExact(now, ttl);
@@ -1993,6 +2042,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
                         return null;
                     }
                     invocations(s, r).abandon(n, false);
+                    r.consecutiveLostRuns = 0;
                     r.owner = null;
                     r.expiresAt = 0;
                     r.nextAttemptAt = Math.max(r.nextAttemptAt, Math.addExact(n, delay.toMillis()));
@@ -2220,6 +2270,9 @@ public final class TransactionalSessionBackend implements SessionBackend {
                     if (startsModel && (r.cancel || r.status == TurnStatus.PAUSING))
                         throw error(
                                 DurableException.Code.FENCED, "Turn stopped before model start");
+                    boolean cancellationRepair = r.cancel && nativeCancellationRepair(r, command);
+                    if (r.cancel && command.status() != TurnStatus.CANCELLED && !cancellationRepair)
+                        throw error(DurableException.Code.FENCED, "Invocation cancelled");
                     boolean appendOnly =
                             append != null
                                     && !append.entries().isEmpty()
@@ -2252,6 +2305,9 @@ public final class TransactionalSessionBackend implements SessionBackend {
                         if (!journal.isEmpty()) s.thread.journalCommitId = command.commitId();
                     }
                     var effectPositions = new ArrayList<RunStepRef>();
+                    if (command.steps().stream()
+                            .anyMatch(step -> step.status() == DurableTypes.StepStatus.COMPLETED))
+                        r.consecutiveLostRuns = 0;
                     for (var call : command.tools())
                         if (!r.tools.containsKey(executionId(lease.thread(), r.id, call.callId())))
                             effectPositions.add(call.origin());
@@ -2454,7 +2510,9 @@ public final class TransactionalSessionBackend implements SessionBackend {
                     }
                     TurnStatus previousStatus = r.status;
                     r.revision++;
-                    r.waiting = command.waiting();
+                    if (!cancellationRepair
+                            || command.journal() == null
+                            || !command.consumedSignals().isEmpty()) r.waiting = command.waiting();
                     if (r.cancel)
                         next = next.terminal() ? TurnStatus.CANCELLED : TurnStatus.CANCELLING;
                     r.output = DurableJson.copy(r.cancel ? null : command.output());
@@ -3396,7 +3454,16 @@ public final class TransactionalSessionBackend implements SessionBackend {
     }
 
     @Override
+    public void acceptResult(Lease lease, String id, ExecutionResult result) {
+        acceptResult(lease.thread(), lease, id, result);
+    }
+
+    @Override
     public void acceptResult(ThreadKey key, String id, ExecutionResult result) {
+        acceptResult(key, null, id, result);
+    }
+
+    private void acceptResult(ThreadKey key, Lease lease, String id, ExecutionResult result) {
         Objects.requireNonNull(result);
         if (result.state() == ExecutionState.NOT_FOUND)
             throw error(DurableException.Code.INVALID, "NOT_FOUND is not an accepted outcome");
@@ -3406,7 +3473,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
                     String turnId = s.executions.get(id);
                     if (turnId == null)
                         throw error(DurableException.Code.NOT_FOUND, "Execution not found");
-                    TurnData r = requireTurn(s, turnId);
+                    TurnData r = lease == null ? requireTurn(s, turnId) : owned(s, lease, n);
                     ToolData t = requireTool(r, id);
                     acceptResult(s, r, t, id, result);
                     return null;
@@ -4012,6 +4079,50 @@ public final class TransactionalSessionBackend implements SessionBackend {
                                         wait.matches(signal.key())
                                                 && !turn.consumed.contains(signal.id())
                                                 && !turn.withdrawn.contains(signal.id()));
+    }
+
+    /** A cancelling Turn can park for, and then commit, verified native tool evidence. */
+    private static boolean nativeCancellationRepair(TurnData turn, Commit command) {
+        if (!command.tools().isEmpty()
+                || !command.output().isNull()
+                || command.error() != null
+                || command.run() != null
+                || !command.steps().isEmpty()
+                || !command.appliedResults().isEmpty()
+                || command.events().stream()
+                        .anyMatch(event -> !"tool.call.updated".equals(event.type()))) return false;
+        if (command.journal() == null) {
+            return command.status() == TurnStatus.WAITING
+                    && command.waiting() != null
+                    && WaitCondition.NATIVE_TOOL_RECONCILIATION.equals(command.waiting().key());
+        }
+        if (command.status() != TurnStatus.RUNNING) return false;
+        var entries = command.journal().entries();
+        if (command.consumedSignals().isEmpty()) {
+            return entries.size() == 1
+                    && "durable/tool_normalized".equals(entries.get(0).path("type").asText());
+        }
+        return awaitingNativeToolReconciliation(turn)
+                && command.consumedSignals().stream()
+                        .allMatch(
+                                id -> {
+                                    Signal signal = turn.signals.get(id);
+                                    return signal != null
+                                            && WaitCondition.NATIVE_TOOL_RECONCILIATION.equals(
+                                                    signal.key())
+                                            && !turn.consumed.contains(id)
+                                            && !turn.withdrawn.contains(id);
+                                })
+                && entries.stream()
+                        .anyMatch(entry -> "recovery/applied".equals(entry.path("type").asText()))
+                && entries.stream()
+                        .allMatch(
+                                entry ->
+                                        Set.of(
+                                                        "tool/result",
+                                                        "recovery/applied",
+                                                        "state/checkpoint")
+                                                .contains(entry.path("type").asText()));
     }
 
     private static boolean awaitingNativeToolReconciliation(TurnData turn) {

@@ -31,6 +31,7 @@ import io.agentscope.durable.DurableTypes.HarnessSelector;
 import io.agentscope.durable.DurableTypes.JobCommand;
 import io.agentscope.durable.DurableTypes.Lease;
 import io.agentscope.durable.DurableTypes.PreviewIdentity;
+import io.agentscope.durable.DurableTypes.RecoveryPolicy;
 import io.agentscope.durable.DurableTypes.Restoration;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.SessionSpec;
@@ -188,7 +189,10 @@ public final class SessionBackendHandler {
                             backend.claimOutcome(
                                     thread,
                                     text(p, "owner"),
-                                    Duration.ofMillis(p.path("duration").asLong()));
+                                    Duration.ofMillis(p.path("duration").asLong()),
+                                    p.hasNonNull("policy")
+                                            ? get(p, "policy", RecoveryPolicy.class)
+                                            : null);
             case "leaseControl" -> result = backend.leaseControl(lease);
             case "pendingInputs" -> result = backend.pendingInputs(lease);
             case "renew" ->
@@ -282,8 +286,16 @@ public final class SessionBackendHandler {
                 result = null;
             }
             case "acceptResult" -> {
-                backend.acceptResult(
-                        thread, text(p, "executionId"), get(p, "result", ExecutionResult.class));
+                String executionId = text(p, "executionId");
+                var observation = get(p, "result", ExecutionResult.class);
+                if (lease == null) {
+                    backend.acceptResult(thread, executionId, observation);
+                } else {
+                    if (!thread.equals(lease.thread()))
+                        throw new DurableException(
+                                DurableException.Code.INVALID, "Execution lease scope differs");
+                    backend.acceptResult(lease, executionId, observation);
+                }
                 result = null;
             }
             case "signal" -> {
