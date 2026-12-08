@@ -12,7 +12,7 @@
 - **Hands**：独立 `hands.db`、持久化 `SandboxBindings`、`LocalSandboxClient`、
   `RocketMqWorker` 或 `SseHandsWorker`（内部管理 `WorkerRuntime`）；不构造 Brain backend、agent 或 model。
 - `SandboxTool` 仅共享冻结工具契约、常量与参数：`sandbox.exec`，版本 `v1`，路由 `hands`，
-  target 为 `{"operation":"sandbox.exec"}`。Hands 接纳**每条**命令（含控制命令）前验证业务
+  target 为 `{"kind":"sandbox","operation":"sandbox.exec"}`。Hands 接纳**每条**命令（含控制命令）前验证业务
   namespace、session、工具摘要及固定 command/timeout。
 - 资源 binding 为 `(namespace, sessionId, v1, {})`，保存于 Hands 数据库。重启保留原 Hands
   目录与 binding，恢复连接原 Sandbox，不能创建替代资源。
@@ -50,10 +50,10 @@ Hands 在 Brain 启动后自动连入。Brain 输出两条 `tool-in-sandbox brai
 （默认 `localhost:8081`，不是 NameServer 地址）。从仓库根目录执行，按部署环境配置
 Broker ACL 与认证；这不是生产凭据配置。
 
-两个应用默认使用 `mq-namespace=durable-sandbox`，与 echo 工具场景隔离。
+两个应用默认使用 `mq-namespace=durable-sandbox`，与 MCP 工具场景隔离。
 可用 `durable.brain-hands-tool-in-sandbox.receive-wait` 配置 Brain 的 dispatch 长轮询
 等待时间，默认值为 `1s`。按
-[Durable LiteTopic 配置](../../../../docs/dev/zh/docs/harness/durable.md) 创建以下 Topic。
+[Durable LiteTopic 配置](../../../../docs/dev/zh/docs/durable/index.md) 创建以下 Topic。
 
 - `durable-sandbox-turn-ready`（NORMAL）
 - `durable-sandbox-turn-signal`
@@ -117,7 +117,7 @@ Brain 等待超时 `60s`、MQ namespace `durable-sandbox`。未指定 `data-dire
 两侧同时配置并预建派生 Topic。
 
 ```sh
-mvn -B -ntp -T1 -f agentscope-durable/pom.xml -Pdurable-standalone \
+mvn -B -ntp -T1C \
   -pl :agentscope-durable-example-brain-hands-tool-in-sandbox -am test \
   -Dtest=SandboxToolExampleTest,SandboxRoundTripTest -Dsurefire.failIfNoSpecifiedTests=false
 ```
