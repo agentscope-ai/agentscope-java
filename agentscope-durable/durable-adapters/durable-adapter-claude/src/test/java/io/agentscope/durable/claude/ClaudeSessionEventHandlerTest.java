@@ -74,6 +74,14 @@ class ClaudeSessionEventHandlerTest {
     private HttpClient client;
     private URI base;
 
+    /**
+     * Streams stay open for 6s: each stream test opens one, submits, claims or commits, and reads
+     * its frames inside that window. The former 2s left no margin on Windows, where {@link
+     * #reportsBlockingApprovalWithTheSameStatusInTheStreamAndHistory()} takes 0.44-2.63s when
+     * green against at most 0.90s on ubuntu: the main run of #4666 (2026-12-07, windows-latest)
+     * lost its stream at 5.35s. The window only bounds the stream; every test closes it once its
+     * frames are read.
+     */
     @BeforeEach
     void open() throws Exception {
         backend = LocalBackend.open(directory);
@@ -101,7 +109,7 @@ class ClaudeSessionEventHandlerTest {
                                 return new SessionKey("other", sessionId);
                             throw new SecurityException();
                         },
-                        Duration.ofSeconds(2),
+                        Duration.ofSeconds(6),
                         Duration.ofMillis(5)));
         server.start();
         base = URI.create("http://127.0.0.1:" + server.getAddress().getPort());

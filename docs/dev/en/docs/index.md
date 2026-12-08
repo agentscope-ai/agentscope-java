@@ -1,5 +1,6 @@
 ---
-title: What's AgentScope 2.0?
+title: AgentScope Harness Overview
+sidebarTitle: Overview
 description: Build agents that keep working with Harness, then connect them to business applications, execution environments, and service APIs.
 zh_link: /dev/zh/docs/index
 ---
@@ -31,7 +32,7 @@ The ReAct loop—reason, execute tools, observe results—is the foundation of A
 
 For code repairs, research, and other multi-step work, enable Todo to track progress. Add Plan Mode to investigate and write a plan before obtaining user confirmation to execute it. Independent work can run in subagents, synchronously or in the background. Plans, todos, and subtasks retain their state so later execution can follow up on unfinished work. When acceptance criteria matter, the application can also record task requirements and actual verification results to inform the next step.
 
-Native Thread journals retain messages, tool facts and checkpoints. [Durable](/dev/en/docs/harness/durable) admits, queues and recovers persistent tasks; frontends observe its public snapshots and events.
+Native Thread journals retain messages, tool facts and checkpoints. [Durable](/dev/en/docs/durable/index) admits, queues and recovers persistent tasks; frontends observe its public snapshots and events.
 
 ### Manage context and control what the model sees
 
