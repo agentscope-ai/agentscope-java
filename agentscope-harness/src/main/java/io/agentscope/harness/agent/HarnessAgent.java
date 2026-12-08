@@ -25,11 +25,17 @@ import io.agentscope.core.agent.CapabilitySurface;
 import io.agentscope.core.agent.Event;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.agent.StreamOptions;
+import io.agentscope.core.agent.ThreadKey;
 import io.agentscope.core.agent.config.FailoverListener;
 import io.agentscope.core.agent.config.ModelConfig;
 import io.agentscope.core.agent.config.ReactConfig;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.hook.Hook;
+import io.agentscope.core.journal.JournalProjection;
+import io.agentscope.core.journal.ThreadHistory;
+import io.agentscope.core.journal.ThreadJournal;
+import io.agentscope.core.journal.ThreadJournalStore;
+import io.agentscope.core.journal.ThreadRecovery;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.UserMessage;
@@ -40,13 +46,6 @@ import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ModelRegistry;
 import io.agentscope.core.permission.PermissionContextState;
-import io.agentscope.core.session.SessionHistoryMode;
-import io.agentscope.core.session.SessionKey;
-import io.agentscope.core.session.SessionLog;
-import io.agentscope.core.session.SessionLogStore;
-import io.agentscope.core.session.SessionProjection;
-import io.agentscope.core.session.SessionRecovery;
-import io.agentscope.core.session.SessionViews;
 import io.agentscope.core.shutdown.GracefulShutdownMiddleware;
 import io.agentscope.core.skill.repository.AgentSkillRepository;
 import io.agentscope.core.state.AgentState;
@@ -55,6 +54,7 @@ import io.agentscope.core.state.ConflictPolicy;
 import io.agentscope.core.state.InMemoryAgentStateStore;
 import io.agentscope.core.state.JsonFileAgentStateStore;
 import io.agentscope.core.tool.AgentTool;
+import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.ToolExecutionContext;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.tool.builtin.RequirementTools;
@@ -65,6 +65,7 @@ import io.agentscope.harness.agent.context.ContextSource;
 import io.agentscope.harness.agent.context.ContextSourceOptions;
 import io.agentscope.harness.agent.context.ContextSources;
 import io.agentscope.harness.agent.context.HarnessContextBuilder;
+import io.agentscope.harness.agent.context.LearnedContextWindows;
 import io.agentscope.harness.agent.context.TaskContextOptions;
 import io.agentscope.harness.agent.coordination.LocalPeriodicGate;
 import io.agentscope.harness.agent.coordination.PeriodicGate;
@@ -80,14 +81,16 @@ import io.agentscope.harness.agent.filesystem.sandbox.SandboxBackedFilesystem;
 import io.agentscope.harness.agent.filesystem.spec.LocalFilesystemSpec;
 import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
 import io.agentscope.harness.agent.filesystem.spec.SandboxFilesystemSpec;
+import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
 import io.agentscope.harness.agent.gateway.HarnessGateway;
 import io.agentscope.harness.agent.gateway.SubagentGatewayBridge;
 import io.agentscope.harness.agent.gateway.channel.Channel;
+import io.agentscope.harness.agent.gateway.channel.OutboundAddress;
+import io.agentscope.harness.agent.journal.WorkspaceThreadJournalStore;
 import io.agentscope.harness.agent.memory.MemoryConfig;
 import io.agentscope.harness.agent.memory.MemoryConsolidator;
 import io.agentscope.harness.agent.memory.MemoryFlushManager;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
-import io.agentscope.harness.agent.memory.compaction.ConversationCompactor;
 import io.agentscope.harness.agent.memory.compaction.ToolResultEvictionConfig;
 import io.agentscope.harness.agent.middleware.AgentTraceMiddleware;
 import io.agentscope.harness.agent.middleware.AsyncToolMiddleware;
@@ -111,8 +114,6 @@ import io.agentscope.harness.agent.sandbox.SandboxContext;
 import io.agentscope.harness.agent.sandbox.SandboxExecutionGuard;
 import io.agentscope.harness.agent.sandbox.SandboxManager;
 import io.agentscope.harness.agent.sandbox.SessionSandboxStateStore;
-import io.agentscope.harness.agent.session.AgentSession;
-import io.agentscope.harness.agent.session.WorkspaceSessionLogStore;
 import io.agentscope.harness.agent.skill.WorkspaceSkillRepository;
 import io.agentscope.harness.agent.skill.curator.RejectAllGate;
 import io.agentscope.harness.agent.skill.curator.SkillAuditLog;
@@ -123,9 +124,13 @@ import io.agentscope.harness.agent.skill.curator.SkillPromotionGate;
 import io.agentscope.harness.agent.skill.curator.SkillUsageStore;
 import io.agentscope.harness.agent.skill.curator.SkillVisibilityFilter;
 import io.agentscope.harness.agent.skill.runtime.ShellPathPolicy;
+import io.agentscope.harness.agent.subagent.AsyncSubagent;
+import io.agentscope.harness.agent.subagent.DefaultAgentManager;
 import io.agentscope.harness.agent.subagent.SubagentDeclaration;
+import io.agentscope.harness.agent.subagent.SubagentExecution;
 import io.agentscope.harness.agent.subagent.SubagentFactory;
 import io.agentscope.harness.agent.subagent.task.TaskRepository;
+import io.agentscope.harness.agent.subagent.task.WorkspaceTaskRepository;
 import io.agentscope.harness.agent.tool.ArtifactDeliveryTool;
 import io.agentscope.harness.agent.tool.FilesystemTool;
 import io.agentscope.harness.agent.tool.MemoryGetTool;
@@ -133,10 +138,10 @@ import io.agentscope.harness.agent.tool.MemorySaveTool;
 import io.agentscope.harness.agent.tool.MemorySearchTool;
 import io.agentscope.harness.agent.tool.PlanModeTools;
 import io.agentscope.harness.agent.tool.ProposeSkillTool;
-import io.agentscope.harness.agent.tool.SessionSearchTool;
 import io.agentscope.harness.agent.tool.ShellExecuteTool;
 import io.agentscope.harness.agent.tool.SkillManageConfig;
 import io.agentscope.harness.agent.tool.SkillManageTool;
+import io.agentscope.harness.agent.tool.ThreadHistoryTool;
 import io.agentscope.harness.agent.tool.WebTools;
 import io.agentscope.harness.agent.tools.McpServerRegistrar;
 import io.agentscope.harness.agent.tools.McpServerRegistrationListener;
@@ -152,22 +157,20 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
-import reactor.core.scheduler.Schedulers;
 
 /**
  * HarnessAgent is the user-facing harness API that wraps a {@link ReActAgent} with workspace /
@@ -208,6 +211,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
     }
 
     private final ReActAgent delegate;
+    private final String namespaceAgentId;
     private final WorkspaceManager workspaceManager;
     private final BiFunction<String, String, WorkspaceManager> workspaceFactory;
     private final WorkspaceIndex ownedWorkspaceIndex;
@@ -225,7 +229,6 @@ public class HarnessAgent implements Agent, AutoCloseable {
     private final SkillUsageStore skillUsageStore;
     private final SkillCurator skillCurator;
     private final SkillAuditLog skillAuditLog;
-    private final MemoryConfig memoryConfig;
     private final Toolkit ownedMcpToolkit;
 
     /** The subagent middleware (either SubagentsMiddleware or DynamicSubagentsMiddleware). */
@@ -245,6 +248,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
 
     private HarnessAgent(
             ReActAgent delegate,
+            String namespaceAgentId,
             WorkspaceManager workspaceManager,
             BiFunction<String, String, WorkspaceManager> workspaceFactory,
             WorkspaceIndex ownedWorkspaceIndex,
@@ -258,12 +262,12 @@ public class HarnessAgent implements Agent, AutoCloseable {
             SkillUsageStore skillUsageStore,
             SkillCurator skillCurator,
             SkillAuditLog skillAuditLog,
-            MemoryConfig memoryConfig,
             Object subagentMiddleware,
             DistributedStore distributedStore,
             WorkspacePathNormalizer pathNormalizer,
             Toolkit ownedMcpToolkit) {
         this.delegate = delegate;
+        this.namespaceAgentId = namespaceAgentId;
         this.ownedMcpToolkit = ownedMcpToolkit;
         this.workspaceManager = workspaceManager;
         this.workspaceFactory = workspaceFactory;
@@ -279,41 +283,30 @@ public class HarnessAgent implements Agent, AutoCloseable {
         this.skillUsageStore = skillUsageStore;
         this.skillCurator = skillCurator;
         this.skillAuditLog = skillAuditLog;
-        this.memoryConfig = memoryConfig != null ? memoryConfig : MemoryConfig.defaults();
         this.subagentMiddleware = subagentMiddleware;
         this.distributedStore = distributedStore;
         this.pathNormalizer = pathNormalizer;
     }
 
-    private final Map<SessionKey, AgentSession> sessions = new ConcurrentHashMap<>();
-
-    /** Bind a conversation's commands and read views. Obtaining this handle never starts inference. */
-    public AgentSession session(RuntimeContext context) {
-        RuntimeContext effective =
-                ensureSessionDefaults(context == null ? RuntimeContext.empty() : context);
-        return sessions.computeIfAbsent(
-                sessionKey(effective), ignored -> new AgentSession(this, effective));
+    public ThreadKey threadKey(RuntimeContext context) {
+        return delegate.threadKey(ensureSessionDefaults(context));
     }
 
-    public SessionKey sessionKey(RuntimeContext context) {
-        return delegate.sessionKey(ensureSessionDefaults(context));
+    public ThreadJournal threadJournal(RuntimeContext context) {
+        return delegate.threadJournal(ensureSessionDefaults(context));
     }
 
-    public SessionLog sessionLog(RuntimeContext context) {
-        return delegate.sessionLog(ensureSessionDefaults(context));
+    public JournalProjection inspectThread(RuntimeContext context) {
+        return JournalProjection.read(threadJournal(context));
     }
 
-    public SessionProjection inspectSession(RuntimeContext context) {
-        return SessionProjection.read(sessionLog(context));
-    }
-
-    public SessionViews.Transcript sessionTranscript(RuntimeContext context) {
-        return SessionViews.transcript(sessionLog(context));
+    public ThreadHistory.Transcript threadTranscript(RuntimeContext context) {
+        return ThreadHistory.transcript(threadJournal(context));
     }
 
     public void reconcileToolOutcomes(
             RuntimeContext context, Map<String, ToolResultBlock> outcomes, String reason) {
-        SessionRecovery.reconcile(sessionLog(context), outcomes, reason);
+        ThreadRecovery.reconcile(threadJournal(context), outcomes, reason);
     }
 
     /** Returns the workspace manager bound to this agent, or {@code null} if not configured. */
@@ -399,17 +392,31 @@ public class HarnessAgent implements Agent, AutoCloseable {
      * The change is persisted so the next {@code call} on that session sees it.
      */
     public void enterPlanMode(RuntimeContext ctx) {
-        enterPlanMode(ctx.getUserId(), ctx.getSessionId());
+        delegate.updateAgentState(
+                ensureSessionDefaults(ctx),
+                "plan_mode_entered",
+                state -> {
+                    if (planModeManager != null) planModeManager.enter(state);
+                    else state.getPlanModeContext().setPlanActive(true);
+                });
     }
 
     /** Exits plan mode for the session identified by the given {@link RuntimeContext}. */
     public void exitPlanMode(RuntimeContext ctx) {
-        exitPlanMode(ctx.getUserId(), ctx.getSessionId());
+        delegate.updateAgentState(
+                ensureSessionDefaults(ctx),
+                "plan_mode_exited",
+                state -> {
+                    if (planModeManager != null) planModeManager.exit(state);
+                    else state.getPlanModeContext().setPlanActive(false);
+                });
     }
 
     /** @return whether plan mode is active for the session identified by the given {@link RuntimeContext}. */
     public boolean isPlanModeActive(RuntimeContext ctx) {
-        return isPlanModeActive(ctx.getUserId(), ctx.getSessionId());
+        return delegate.getAgentState(ensureSessionDefaults(ctx))
+                .getPlanModeContext()
+                .isPlanActive();
     }
 
     /**
@@ -472,24 +479,12 @@ public class HarnessAgent implements Agent, AutoCloseable {
      * it.
      */
     public void enterPlanMode(String userId, String sessionId) {
-        AgentState s = delegate.getAgentState(userId, sessionId);
-        if (planModeManager != null) {
-            planModeManager.enter(s);
-        } else {
-            s.getPlanModeContext().setPlanActive(true);
-        }
-        delegate.saveAgentState(userId, sessionId);
+        enterPlanMode(RuntimeContext.builder().userId(userId).sessionId(sessionId).build());
     }
 
     /** Exits plan mode for the given {@code (userId, sessionId)} session and persists the change. */
     public void exitPlanMode(String userId, String sessionId) {
-        AgentState s = delegate.getAgentState(userId, sessionId);
-        if (planModeManager != null) {
-            planModeManager.exit(s);
-        } else {
-            s.getPlanModeContext().setPlanActive(false);
-        }
-        delegate.saveAgentState(userId, sessionId);
+        exitPlanMode(RuntimeContext.builder().userId(userId).sessionId(sessionId).build());
     }
 
     /** @return whether plan mode is active for the given {@code (userId, sessionId)} session. */
@@ -537,12 +532,15 @@ public class HarnessAgent implements Agent, AutoCloseable {
     @Override
     public void close() {
         try {
-            sessions.values().forEach(AgentSession::close);
             // Drain fire-and-forget memory flush/maintenance so async memory/*.md writes do not
             // race with resource cleanup (e.g., temp workspace deletion in tests).
             io.agentscope.harness.agent.memory.MemoryBackgroundTasks.awaitQuiescence(
                     5, java.util.concurrent.TimeUnit.SECONDS);
-            shutdownTaskRepository();
+            try {
+                shutdownTaskRepository();
+            } finally {
+                closeOwnedAgentSpawnTool();
+            }
         } finally {
             try {
                 if (ownedWorkspaceIndex != null) {
@@ -564,6 +562,14 @@ public class HarnessAgent implements Agent, AutoCloseable {
         }
         if (taskRepo != null) {
             taskRepo.shutdown();
+        }
+    }
+
+    private void closeOwnedAgentSpawnTool() {
+        if (subagentMiddleware instanceof SubagentsMiddleware sm) {
+            sm.closeOwnedAgentSpawnTool();
+        } else if (subagentMiddleware instanceof DynamicSubagentsMiddleware dsm) {
+            dsm.closeOwnedAgentSpawnTool();
         }
     }
 
@@ -615,6 +621,13 @@ public class HarnessAgent implements Agent, AutoCloseable {
         return null;
     }
 
+    /** Reloads dynamic declarations in the target parent Session before host-owned recovery. */
+    public DefaultAgentManager getSubagentAgentManager(RuntimeContext context) {
+        if (subagentMiddleware instanceof DynamicSubagentsMiddleware dynamic)
+            return dynamic.refreshAgentManager(ensureSessionDefaults(context));
+        return getSubagentAgentManager();
+    }
+
     /**
      * Background subagent {@link TaskRepository} owned by the subagent middleware, or {@code null}
      * when subagents are not configured.
@@ -652,6 +665,16 @@ public class HarnessAgent implements Agent, AutoCloseable {
     @Override
     public String getAgentId() {
         return delegate.getAgentId();
+    }
+
+    /**
+     * Returns the resolved agent id used by Harness storage and background wakeups.
+     *
+     * <p>This is the configured {@link Builder#agentId(String)}, or the agent name when unset. It
+     * can differ from {@link #getAgentId()}, which may be a generated UUID.
+     */
+    public String getNamespaceAgentId() {
+        return namespaceAgentId;
     }
 
     @Override
@@ -751,9 +774,37 @@ public class HarnessAgent implements Agent, AutoCloseable {
         gw.bindMainAgent(this);
 
         SubagentGatewayBridge bridge =
-                (agentId, sessionId, agent, replyTo) -> {
-                    String subagentId = gw.exposeSubagent(agentId, sessionId, agent, replyTo);
-                    return new SubagentGatewayBridge.ExposeResult(subagentId);
+                new SubagentGatewayBridge() {
+                    @Override
+                    public ExposeResult expose(
+                            String agentId,
+                            String sessionId,
+                            Agent agent,
+                            OutboundAddress replyTo) {
+                        return expose(agentId, sessionId, agent, replyTo, null);
+                    }
+
+                    @Override
+                    public ExposeResult expose(
+                            String agentId,
+                            String sessionId,
+                            Agent agent,
+                            OutboundAddress replyTo,
+                            RuntimeContext context) {
+                        String subagentId =
+                                gw.exposeSubagent(
+                                        agentId,
+                                        sessionId,
+                                        agent,
+                                        replyTo,
+                                        context != null ? context.getUserId() : null);
+                        return new ExposeResult(subagentId);
+                    }
+
+                    @Override
+                    public boolean revokeBySessionId(String sessionId) {
+                        return gw.revokeSubagentsBySession(sessionId);
+                    }
                 };
         io.agentscope.harness.agent.subagent.DefaultAgentManager agentManager = null;
         if (subagentMiddleware instanceof SubagentsMiddleware sm) {
@@ -768,8 +819,11 @@ public class HarnessAgent implements Agent, AutoCloseable {
         // durable registry (when a distributed store is present) makes the subagentId resolvable
         // beyond this process. Without these, exposure stays in-process (legacy behaviour).
         if (agentManager != null) {
-            final io.agentscope.harness.agent.subagent.DefaultAgentManager am = agentManager;
-            gw.setSubagentMaterializer(am::createAgentIfPresent);
+            gw.setSubagentMaterializer(
+                    (agentId, rc) -> {
+                        DefaultAgentManager scoped = getSubagentAgentManager(rc);
+                        return scoped.createAgentIfPresent(agentId, rc);
+                    });
         }
         if (distributedStore != null) {
             gw.setSubagentRegistry(
@@ -792,7 +846,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
     @Deprecated(since = "2.2.0")
     @Override
     public Mono<Msg> call(List<Msg> msgs) {
-        return wrappedCall(msgs, RuntimeContext.empty(), eff -> delegate.call(msgs, eff));
+        return wrappedCall(RuntimeContext.empty(), eff -> delegate.call(msgs, eff));
     }
 
     /**
@@ -802,7 +856,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
     @Override
     public Mono<Msg> call(List<Msg> msgs, Class<?> structuredModel) {
         return wrappedCall(
-                msgs, RuntimeContext.empty(), eff -> delegate.call(msgs, structuredModel, eff));
+                RuntimeContext.empty(), eff -> delegate.call(msgs, structuredModel, eff));
     }
 
     /**
@@ -811,7 +865,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
     @Deprecated(since = "2.2.0")
     @Override
     public Mono<Msg> call(List<Msg> msgs, JsonNode schema) {
-        return wrappedCall(msgs, RuntimeContext.empty(), eff -> delegate.call(msgs, schema, eff));
+        return wrappedCall(RuntimeContext.empty(), eff -> delegate.call(msgs, schema, eff));
     }
 
     public Mono<Msg> call(Msg msg, RuntimeContext ctx) {
@@ -829,22 +883,48 @@ public class HarnessAgent implements Agent, AutoCloseable {
         return call(new UserMessage(text), ctx);
     }
 
+    /**
+     * Calls the agent with a plain text input, structured output class, and per-call
+     * {@link RuntimeContext}.
+     *
+     * @param text           input text (wrapped into a {@link UserMessage})
+     * @param structuredModel class defining the expected structure
+     * @param ctx             runtime context to propagate into the call
+     * @return response message with structured data in metadata
+     */
+    public Mono<Msg> call(String text, Class<?> structuredModel, RuntimeContext ctx) {
+        return call(List.of(new UserMessage(text)), structuredModel, ctx);
+    }
+
+    /**
+     * Calls the agent with a plain text input, structured output JSON schema, and per-call
+     * {@link RuntimeContext}.
+     *
+     * @param text  input text (wrapped into a {@link UserMessage})
+     * @param schema JSON schema defining the expected structure
+     * @param ctx   runtime context to propagate into the call
+     * @return response message with structured data in metadata
+     */
+    public Mono<Msg> call(String text, JsonNode schema, RuntimeContext ctx) {
+        return call(List.of(new UserMessage(text)), schema, ctx);
+    }
+
     public Mono<Msg> call(List<Msg> msgs, RuntimeContext ctx) {
         RuntimeContext effective =
                 ensureSessionDefaults(ctx != null ? ctx : RuntimeContext.empty());
-        return wrappedCall(msgs, effective, eff -> delegate.call(msgs, eff));
+        return wrappedCall(effective, eff -> delegate.call(msgs, eff));
     }
 
     public Mono<Msg> call(List<Msg> msgs, Class<?> structuredModel, RuntimeContext ctx) {
         RuntimeContext effective =
                 ensureSessionDefaults(ctx != null ? ctx : RuntimeContext.empty());
-        return wrappedCall(msgs, effective, eff -> delegate.call(msgs, structuredModel, eff));
+        return wrappedCall(effective, eff -> delegate.call(msgs, structuredModel, eff));
     }
 
     public Mono<Msg> call(List<Msg> msgs, JsonNode schema, RuntimeContext ctx) {
         RuntimeContext effective =
                 ensureSessionDefaults(ctx != null ? ctx : RuntimeContext.empty());
-        return wrappedCall(msgs, effective, eff -> delegate.call(msgs, schema, eff));
+        return wrappedCall(effective, eff -> delegate.call(msgs, schema, eff));
     }
 
     /**
@@ -931,9 +1011,9 @@ public class HarnessAgent implements Agent, AutoCloseable {
 
     /**
      * Prepare a cancellable execution covering the complete harness/sandbox lifecycle. Adopts the
-     * context's runId ({@code run.runId() == ctx.getRunId()}); {@code ensureSessionDefaults}
-     * still runs at subscribe time and never alters it. A null context uses a fresh {@link
-     * RuntimeContext#empty()} so derived defaults inherit this runId.
+     * context's runId when supplied; otherwise allocates an identity for the handle. The invocation
+     * context receives that identity when execution starts. A null context uses an empty request
+     * context with the default Thread.
      */
     public AgentRun<AgentEvent> prepareRun(List<Msg> msgs, RuntimeContext ctx) {
         RuntimeContext source = ctx != null ? ctx : RuntimeContext.empty();
@@ -942,10 +1022,9 @@ public class HarnessAgent implements Agent, AutoCloseable {
 
     /**
      * Prepare a cancellable reply execution covering the complete harness/sandbox lifecycle.
-     * Adopts the context's runId ({@code run.runId() == ctx.getRunId()});
-     * {@code ensureSessionDefaults} still runs at subscribe time and never alters it. A null
-     * context uses a fresh {@link RuntimeContext#empty()} so derived defaults inherit this
-     * runId.
+     * Adopts the context's runId when supplied; otherwise allocates an identity for the handle.
+     * The invocation context receives it when execution starts. A null context uses an empty
+     * request context with the default Thread.
      */
     public AgentRun<Msg> prepareCall(List<Msg> msgs, RuntimeContext ctx) {
         RuntimeContext source = ctx != null ? ctx : RuntimeContext.empty();
@@ -983,6 +1062,36 @@ public class HarnessAgent implements Agent, AutoCloseable {
     }
 
     /**
+     * Stream fine-grained {@link AgentEvent}s for a single message with structured output
+     * (class-driven) and a caller-supplied {@link RuntimeContext}. Mirrors
+     * {@code ReActAgent#streamEvents(Msg, Class, RuntimeContext)} with the same
+     * sandbox-lifecycle acquire/release semantics.
+     *
+     * @param msg input message
+     * @param structuredModel class defining the expected structure
+     * @param ctx runtime context to propagate into the call
+     * @return event stream covering the full agent invocation lifecycle
+     */
+    public Flux<AgentEvent> streamEvents(Msg msg, Class<?> structuredModel, RuntimeContext ctx) {
+        return streamEvents(List.of(msg), structuredModel, ctx);
+    }
+
+    /**
+     * Stream fine-grained {@link AgentEvent}s for a single message with structured output
+     * (JSON-schema-driven) and a caller-supplied {@link RuntimeContext}. Mirrors
+     * {@code ReActAgent#streamEvents(Msg, JsonNode, RuntimeContext)} with the same
+     * sandbox-lifecycle acquire/release semantics.
+     *
+     * @param msg input message
+     * @param schema JSON schema defining the expected structure
+     * @param ctx runtime context to propagate into the call
+     * @return event stream covering the full agent invocation lifecycle
+     */
+    public Flux<AgentEvent> streamEvents(Msg msg, JsonNode schema, RuntimeContext ctx) {
+        return streamEvents(List.of(msg), schema, ctx);
+    }
+
+    /**
      * @deprecated Use {@link #streamEvents(String, RuntimeContext)} with explicit runtime context.
      */
     @Deprecated(since = "2.2.0")
@@ -1000,6 +1109,37 @@ public class HarnessAgent implements Agent, AutoCloseable {
      */
     public Flux<AgentEvent> streamEvents(String text, RuntimeContext ctx) {
         return streamEvents(new UserMessage(text), ctx);
+    }
+
+    /**
+     * Stream fine-grained {@link AgentEvent}s for a plain text input with structured output
+     * (class-driven) and a caller-supplied {@link RuntimeContext}. Mirrors
+     * {@code ReActAgent#streamEvents(String, Class, RuntimeContext)} with the same
+     * sandbox-lifecycle acquire/release semantics.
+     *
+     * @param text input text (wrapped into a {@link UserMessage})
+     * @param structuredModel class defining the expected structure
+     * @param ctx runtime context to propagate into the call
+     * @return event stream covering the full agent invocation lifecycle
+     */
+    public Flux<AgentEvent> streamEvents(
+            String text, Class<?> structuredModel, RuntimeContext ctx) {
+        return streamEvents(new UserMessage(text), structuredModel, ctx);
+    }
+
+    /**
+     * Stream fine-grained {@link AgentEvent}s for a plain text input with structured output
+     * (JSON-schema-driven) and a caller-supplied {@link RuntimeContext}. Mirrors
+     * {@code ReActAgent#streamEvents(String, JsonNode, RuntimeContext)} with the same
+     * sandbox-lifecycle acquire/release semantics.
+     *
+     * @param text input text (wrapped into a {@link UserMessage})
+     * @param schema JSON schema defining the expected structure
+     * @param ctx runtime context to propagate into the call
+     * @return event stream covering the full agent invocation lifecycle
+     */
+    public Flux<AgentEvent> streamEvents(String text, JsonNode schema, RuntimeContext ctx) {
+        return streamEvents(new UserMessage(text), schema, ctx);
     }
 
     /**
@@ -1023,6 +1163,40 @@ public class HarnessAgent implements Agent, AutoCloseable {
         return wrappedStreamEvents(effective, eff -> delegate.streamEvents(msgs, eff));
     }
 
+    /**
+     * Stream fine-grained {@link AgentEvent}s with structured output (class-driven) and a
+     * caller-supplied {@link RuntimeContext}. Mirrors {@code ReActAgent#streamEvents(List, Class,
+     * RuntimeContext)} with the same sandbox-lifecycle acquire/release semantics.
+     *
+     * @param msgs input messages
+     * @param structuredModel class defining the expected structure
+     * @param ctx runtime context to propagate into the call
+     * @return event stream covering the full agent invocation lifecycle
+     */
+    public Flux<AgentEvent> streamEvents(
+            List<Msg> msgs, Class<?> structuredModel, RuntimeContext ctx) {
+        RuntimeContext effective =
+                ensureSessionDefaults(ctx != null ? ctx : RuntimeContext.empty());
+        return wrappedStreamEvents(
+                effective, eff -> delegate.streamEvents(msgs, structuredModel, eff));
+    }
+
+    /**
+     * Stream fine-grained {@link AgentEvent}s with structured output (JSON-schema-driven) and a
+     * caller-supplied {@link RuntimeContext}. Mirrors {@code ReActAgent#streamEvents(List, JsonNode,
+     * RuntimeContext)} with the same sandbox-lifecycle acquire/release semantics.
+     *
+     * @param msgs input messages
+     * @param schema JSON schema defining the expected structure
+     * @param ctx runtime context to propagate into the call
+     * @return event stream covering the full agent invocation lifecycle
+     */
+    public Flux<AgentEvent> streamEvents(List<Msg> msgs, JsonNode schema, RuntimeContext ctx) {
+        RuntimeContext effective =
+                ensureSessionDefaults(ctx != null ? ctx : RuntimeContext.empty());
+        return wrappedStreamEvents(effective, eff -> delegate.streamEvents(msgs, schema, eff));
+    }
+
     @Override
     public Mono<Void> observe(Msg msg) {
         return delegate.observe(msg);
@@ -1040,9 +1214,32 @@ public class HarnessAgent implements Agent, AutoCloseable {
     // ==================== Call/stream wrappers ====================
 
     private Mono<Msg> wrappedCall(
-            List<Msg> msgs, RuntimeContext effective, Function<RuntimeContext, Mono<Msg>> inner) {
-        Mono<Msg> base =
-                Mono.using(
+            RuntimeContext effective, Function<RuntimeContext, Mono<Msg>> inner) {
+        return Mono.using(
+                        () -> {
+                            RuntimeContext eff = prepareCapabilitySurface(effective);
+                            if (sandboxLifecycleMw != null) {
+                                sandboxLifecycleMw.acquireForCall(eff);
+                            }
+                            return eff;
+                        },
+                        inner,
+                        eff -> {
+                            if (sandboxLifecycleMw != null) {
+                                sandboxLifecycleMw.releaseForCall(eff);
+                            }
+                        })
+                .contextWrite(InboxMiddleware::retainSubagentTaskHints);
+    }
+
+    /**
+     * @deprecated since 2.0.0, for removal alongside the {@link #stream(List, StreamOptions)}
+     *     family. Replaced by {@link #wrappedStreamEvents(RuntimeContext, Function)}.
+     */
+    @Deprecated(since = "2.0.0", forRemoval = true)
+    private Flux<Event> wrappedStream(
+            RuntimeContext effective, Function<RuntimeContext, Flux<Event>> inner) {
+        return Flux.using(
                         () -> {
                             RuntimeContext eff = prepareCapabilitySurface(effective);
                             if (sandboxLifecycleMw != null) {
@@ -1055,58 +1252,27 @@ public class HarnessAgent implements Agent, AutoCloseable {
                             if (sandboxLifecycleMw != null) {
                                 sandboxLifecycleMw.releaseForCall(eff);
                             }
-                        });
-        if (compactionHook != null && !delegate.sessionLogEnabled()) {
-            return base.onErrorResume(
-                    e -> {
-                        if (CompactionMiddleware.isContextOverflowError(e)) {
-                            return recoverFromOverflow(msgs, effective);
-                        }
-                        return Mono.error(e);
-                    });
-        }
-        return base;
-    }
-
-    /**
-     * @deprecated since 2.0.0, for removal alongside the {@link #stream(List, StreamOptions)}
-     *     family. Replaced by {@link #wrappedStreamEvents(RuntimeContext, Function)}.
-     */
-    @Deprecated(since = "2.0.0", forRemoval = true)
-    private Flux<Event> wrappedStream(
-            RuntimeContext effective, Function<RuntimeContext, Flux<Event>> inner) {
-        return Flux.using(
-                () -> {
-                    RuntimeContext eff = prepareCapabilitySurface(effective);
-                    if (sandboxLifecycleMw != null) {
-                        sandboxLifecycleMw.acquireForCall(eff);
-                    }
-                    return eff;
-                },
-                eff -> inner.apply(eff),
-                eff -> {
-                    if (sandboxLifecycleMw != null) {
-                        sandboxLifecycleMw.releaseForCall(eff);
-                    }
-                });
+                        })
+                .contextWrite(InboxMiddleware::retainSubagentTaskHints);
     }
 
     private Flux<AgentEvent> wrappedStreamEvents(
             RuntimeContext effective, Function<RuntimeContext, Flux<AgentEvent>> inner) {
         return Flux.using(
-                () -> {
-                    RuntimeContext eff = prepareCapabilitySurface(effective);
-                    if (sandboxLifecycleMw != null) {
-                        sandboxLifecycleMw.acquireForCall(eff);
-                    }
-                    return eff;
-                },
-                eff -> inner.apply(eff),
-                eff -> {
-                    if (sandboxLifecycleMw != null) {
-                        sandboxLifecycleMw.releaseForCall(eff);
-                    }
-                });
+                        () -> {
+                            RuntimeContext eff = prepareCapabilitySurface(effective);
+                            if (sandboxLifecycleMw != null) {
+                                sandboxLifecycleMw.acquireForCall(eff);
+                            }
+                            return eff;
+                        },
+                        eff -> inner.apply(eff),
+                        eff -> {
+                            if (sandboxLifecycleMw != null) {
+                                sandboxLifecycleMw.releaseForCall(eff);
+                            }
+                        })
+                .contextWrite(InboxMiddleware::retainSubagentTaskHints);
     }
 
     /**
@@ -1158,6 +1324,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
      */
     private RuntimeContext ensureSessionDefaults(RuntimeContext ctx) {
         RuntimeContext source = ctx != null ? ctx : RuntimeContext.empty();
+        boolean hostedChild = source.get(SubagentExecution.class) != null;
         String ctxSessionId = source.getSessionId();
         if (ctxSessionId == null || ctxSessionId.isBlank()) {
             ctxSessionId = getName();
@@ -1171,10 +1338,13 @@ public class HarnessAgent implements Agent, AutoCloseable {
 
         if (ctxSessionId.equals(source.getSessionId())
                 && sandboxCtx == source.get(SandboxContext.class)
-                && (fs == null || sourceFs != null)) {
+                && (fs == null || sourceFs != null)
+                && (!hostedChild
+                        || Boolean.TRUE.equals(source.get(ToolCallParam.CALL_CONTEXT_KEY)))) {
             return source;
         }
         RuntimeContext.Builder b = RuntimeContext.builder(source).sessionId(ctxSessionId);
+        if (hostedChild) b.put(ToolCallParam.CALL_CONTEXT_KEY, true);
         b.put(SandboxContext.class, sandboxCtx);
         if (sourceFs == null && fs != null) {
             b.put(AbstractFilesystem.class, fs);
@@ -1188,100 +1358,26 @@ public class HarnessAgent implements Agent, AutoCloseable {
         return b.build();
     }
 
-    private Mono<Msg> recoverFromOverflow(List<Msg> msgs, RuntimeContext effective) {
-        if (compactionHook != null) {
-            log.warn(
-                    "Context overflow detected, triggering emergency compaction via"
-                            + " CompactionMiddleware");
-            return forceCompactAndRetry(msgs, effective);
-        }
-        return Mono.error(
-                new RuntimeException(
-                        "Context overflow: no compaction configured, unable to recover"));
+    /** Describes a versioned Harness without constructing an Agent or opening a workspace. */
+    public static Definition definition(String name, String version, Supplier<Builder> factory) {
+        return new Definition(name, version, factory, List.of());
     }
 
-    /**
-     * Compacts the failed call's context, persists the result and retries once.
-     *
-     * <p>A failed call persists the state it accumulated, including this turn's input, and the
-     * retry reloads the session from the state store. The compacted context is therefore persisted
-     * before retrying (otherwise the reload restores the original, oversized context), and when
-     * the input is already in the context the retry continues from it with an empty input instead
-     * of appending the input a second time.
-     */
-    private Mono<Msg> forceCompactAndRetry(List<Msg> msgs, RuntimeContext effective) {
-        RuntimeContext ctx = effective != null ? effective : RuntimeContext.empty();
-        AgentState state = RuntimeContext.resolveAgentState(effective, delegate);
-        List<Msg> allMsgs = state.contextMutable();
-        if (allMsgs.isEmpty()) {
-            return Mono.error(
-                    new RuntimeException("Context overflow: context is empty, cannot compact"));
+    /** Immutable deployment definition. Each invocation receives a fresh builder from the factory. */
+    public record Definition(
+            String name, String version, Supplier<Builder> factory, List<AsyncSubagent> subagents) {
+        public Definition {
+            if (name == null || name.isBlank() || version == null || version.isBlank())
+                throw new IllegalArgumentException("A Harness definition needs a name and version");
+            Objects.requireNonNull(factory, "factory");
+            subagents = List.copyOf(subagents);
+            if (subagents.stream().map(AsyncSubagent::name).distinct().count() != subagents.size())
+                throw new IllegalArgumentException("Duplicate async subagent name in " + name);
         }
-        // Decide before compaction, which may fold the input into the summary.
-        List<Msg> retryInput = isInContext(msgs, allMsgs) ? List.of() : msgs;
-        String agentId = getName();
-        String sessionId =
-                effective != null && effective.getSessionId() != null
-                        ? effective.getSessionId()
-                        : "default";
 
-        CompactionConfig forceConfig = CompactionConfig.builder().triggerMessages(1).build();
-        String effectiveFlushPrompt =
-                memoryConfig.flushPrompt() != null
-                        ? memoryConfig.flushPrompt()
-                        : MemoryFlushManager.DEFAULT_FLUSH_PROMPT;
-        // Overflow recovery summarizes through the agent's build-time default model, never the
-        // per-call model that just overflowed (same rule as CompactionMiddleware#overflowRecovery).
-        MemoryFlushManager fm =
-                new MemoryFlushManager(workspaceManager, getModel(), effectiveFlushPrompt);
-        ConversationCompactor compactor = new ConversationCompactor(getModel(), fm);
-
-        return compactor
-                .compactIfNeeded(ctx, allMsgs, forceConfig, agentId, sessionId)
-                .flatMap(
-                        opt -> {
-                            if (opt.isEmpty()) {
-                                return Mono.error(
-                                        new RuntimeException(
-                                                "Context overflow: emergency compaction yielded no"
-                                                        + " result"));
-                            }
-                            List<Msg> compacted = opt.get();
-                            // Re-prepare: the retry must carry the grant surface too (the
-                            // wrapped resource phase is not re-entered on this path).
-                            return Mono.fromRunnable(
-                                            () ->
-                                                    delegate.updateAgentState(
-                                                            ctx,
-                                                            "overflow_compaction",
-                                                            s -> {
-                                                                s.contextMutable().clear();
-                                                                s.contextMutable()
-                                                                        .addAll(compacted);
-                                                            }))
-                                    .subscribeOn(Schedulers.boundedElastic())
-                                    .then(
-                                            Mono.defer(
-                                                    () ->
-                                                            delegate.call(
-                                                                    retryInput,
-                                                                    prepareCapabilitySurface(
-                                                                            ctx))));
-                        });
-    }
-
-    /** Whether every message of {@code input} is already present in {@code context}, by id. */
-    private static boolean isInContext(List<Msg> input, List<Msg> context) {
-        if (input == null || input.isEmpty()) {
-            return false;
+        public Definition subagents(List<AsyncSubagent> children) {
+            return new Definition(name, version, factory, children);
         }
-        Set<String> contextIds = new HashSet<>();
-        for (Msg msg : context) {
-            if (msg.getId() != null) {
-                contextIds.add(msg.getId());
-            }
-        }
-        return input.stream().allMatch(m -> m.getId() != null && contextIds.contains(m.getId()));
     }
 
     public static Builder builder() {
@@ -1361,38 +1457,28 @@ public class HarnessAgent implements Agent, AutoCloseable {
      * sandbox + hooks/middlewares + tools + skills + subagents + tools.json + plan-mode.
      */
     public static class Builder {
-        private SessionLogStore sessionLogStore;
-        private boolean legacySessionHistory;
-        private SessionHistoryMode historyMode = SessionHistoryMode.EVENT_LOG;
+        private ThreadJournalStore threadJournalStore;
+        private boolean journalEnabled = true;
 
-        java.util.function.Consumer<Builder> sessionHistoryConfigurer() {
-            var mode = historyMode;
-            var store = sessionLogStore;
+        java.util.function.Consumer<Builder> journalConfigurer() {
+            boolean enabled = journalEnabled;
+            var store = threadJournalStore;
             return child -> {
-                child.sessionHistoryMode(mode);
-                if (store != null) child.sessionLogStore(store);
+                child.journalEnabled(enabled);
+                if (store != null) child.threadJournalStore(store);
             };
         }
 
-        public Builder sessionHistoryMode(SessionHistoryMode mode) {
-            this.legacySessionHistory = mode == SessionHistoryMode.LEGACY;
-            this.historyMode = mode;
-            inner.sessionHistoryMode(mode);
+        /** Use native Thread journals, or state-store snapshots when disabled. */
+        public Builder journalEnabled(boolean enabled) {
+            this.journalEnabled = enabled;
+            inner.journalEnabled(enabled);
             return this;
         }
 
         /** Override native history storage while preserving runtime commit semantics. */
-        public Builder sessionLogStore(SessionLogStore store) {
-            this.sessionLogStore = Objects.requireNonNull(store);
-            return this;
-        }
-
-        /** Explicit compatibility mode for existing applications/backends without atomic storage. */
-        public Builder legacySessionHistory(boolean legacy) {
-            this.legacySessionHistory = legacy;
-            this.historyMode = legacy ? SessionHistoryMode.LEGACY : SessionHistoryMode.EVENT_LOG;
-            inner.sessionHistoryMode(
-                    legacy ? SessionHistoryMode.LEGACY : SessionHistoryMode.EVENT_LOG);
+        public Builder threadJournalStore(ThreadJournalStore store) {
+            this.threadJournalStore = Objects.requireNonNull(store);
             return this;
         }
 
@@ -1475,6 +1561,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
         }
 
         boolean disableToolResultEviction = false;
+        boolean disableRepeatedFailureGuard = false;
 
         final List<SubagentDeclaration> subagentDeclarations = new ArrayList<>();
         final List<HarnessAgentBuilderSupport.SubagentFactoryEntry> customSubagentFactories =
@@ -1495,9 +1582,17 @@ public class HarnessAgent implements Agent, AutoCloseable {
         /** Optional caller-supplied client used by the built-in web tools; {@code null} = default. */
         HttpClient webHttpClient;
 
+        /**
+         * Harness-owned long-term memory is opt-in: no memory tools, flush/consolidation, or
+         * {@code MEMORY.md} injection unless the application enables it.
+         */
+        boolean enableLongTermMemory = false;
+
+        /** Explicit {@code memory(MemoryConfig)} also opts in; see {@code memory()}. */
+        boolean memoryConfigured = false;
+
         boolean disableMemoryTools = false;
         boolean disableMemoryHooks = false;
-        boolean disableSessionPersistence = false;
         boolean disableWorkspaceContext = false;
         boolean disableAtPathExpansion = false;
         boolean disableSubagents = false;
@@ -1530,13 +1625,14 @@ public class HarnessAgent implements Agent, AutoCloseable {
         final Map<String, AbstractFilesystem> filesystemRoutes = new LinkedHashMap<>();
 
         // Legacy state persistence and sandbox infrastructure slots. Native conversation
-        // recovery always uses SessionLogStore, independently of this optional backend.
+        // recovery always uses ThreadJournalStore, independently of this optional backend.
         AgentStateStore stateStoreOverride;
 
         DistributedStore distributedStore;
 
         io.agentscope.harness.agent.bus.MessageBus messageBus;
         java.time.Duration asyncToolTimeout;
+        boolean executionHostHandlesAsyncWork;
         io.agentscope.harness.agent.bus.AsyncToolRegistry asyncToolRegistry;
 
         io.agentscope.harness.agent.team.TeamClient teamsModeClient;
@@ -1548,8 +1644,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
         /**
          * Enables AgentTeams mode: attaches {@link
          * io.agentscope.harness.agent.middleware.TeamsMiddleware} and registers the role-clipped
-         * {@code team} tool. Used for both Managed resolve({@code teamContext}) and Entry-B lead
-         * sessions that declare a roster template.
+         * {@code team} tool for the supplied team context.
          */
         public Builder teamsMode(
                 io.agentscope.harness.agent.team.TeamClient teamClient,
@@ -1560,7 +1655,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
         /**
          * Same as {@link #teamsMode(io.agentscope.harness.agent.team.TeamClient,
          * io.agentscope.harness.agent.team.TeamContext)} but also binds the middleware to {@code
-         * sessionId} so control-plane TeamEvents addressed at that session reach this agent.
+         * sessionId} so team wakeups addressed at that session reach this agent.
          */
         public Builder teamsMode(
                 io.agentscope.harness.agent.team.TeamClient teamClient,
@@ -1712,6 +1807,9 @@ public class HarnessAgent implements Agent, AutoCloseable {
             } else {
                 b.toolkit(agent.getToolkit().copyExcludingTools(frameworkTools));
             }
+            // Long-term memory is opt-in; preserve it only when the source actually exposed it
+            // (the toolkit is the observable signal, the builder flag is not).
+            b.enableLongTermMemory = agent.getToolkit().getTool("memory_search") != null;
             // Persistence.
             AgentStateStore srcSession = agent.getStateStore();
             if (srcSession != null) {
@@ -1937,8 +2035,9 @@ public class HarnessAgent implements Agent, AutoCloseable {
                     .anyMatch(TaskReminderMiddleware::todoEnabled);
         }
 
-        /** Legacy snapshot backend and sandbox metadata storage. Native conversation recovery
-         * uses {@link #sessionLogStore(SessionLogStore)} and never imports this backend implicitly.
+        /**
+         * Snapshot backend and sandbox metadata storage. An empty main Thread imports a compatible
+         * AgentScope 2.0 {@code agent_state} entry from this backend once.
          */
         public Builder stateStore(AgentStateStore stateStore) {
             this.stateStoreOverride = stateStore;
@@ -2246,14 +2345,19 @@ public class HarnessAgent implements Agent, AutoCloseable {
 
         /**
          * Overrides the long-term memory pipeline configuration (flush + consolidation +
-         * maintenance). When not called, {@link MemoryConfig#defaults()} is used and behaviour
-         * matches the harness's historical defaults.
+         * maintenance). When not called, {@link MemoryConfig#defaults()} is used.
+         *
+         * <p>Calling this method also enables long-term memory, exactly like
+         * {@link #enableLongTermMemory()}: supplying a memory configuration is treated as an
+         * explicit opt-in. Use {@code disableMemoryTools()} / {@code disableMemoryHooks()} to
+         * narrow the enabled pipeline afterwards.
          *
          * <p>For the compaction (in-context summarization) pipeline, see
          * {@link #compaction(CompactionConfig)}.
          */
         public Builder memory(MemoryConfig config) {
             this.memoryConfig = config != null ? config : MemoryConfig.defaults();
+            this.memoryConfigured = true;
             return this;
         }
 
@@ -2272,6 +2376,17 @@ public class HarnessAgent implements Agent, AutoCloseable {
         /** Disables the {@link ToolResultEvictionMiddleware} entirely. */
         public Builder disableToolResultEviction() {
             this.disableToolResultEviction = true;
+            return this;
+        }
+
+        /**
+         * Disables the {@link io.agentscope.harness.agent.middleware.RepeatedFailureGuard}, which
+         * by default adds a short reminder to the next model request after the model repeats the
+         * same failing tool call. The guard only ever adds context; disabling it restores the
+         * previous behaviour of letting the model observe repeated failures unaided.
+         */
+        public Builder disableRepeatedFailureGuard() {
+            this.disableRepeatedFailureGuard = true;
             return this;
         }
 
@@ -2362,6 +2477,15 @@ public class HarnessAgent implements Agent, AutoCloseable {
         /** Sets a custom {@link TaskRepository} for background subagent execution. */
         public Builder taskRepository(TaskRepository taskRepository) {
             this.taskRepository = taskRepository;
+            return this;
+        }
+
+        /**
+         * Uses the execution host's inbox and tool/delegation lifecycle. The Harness then skips
+         * local background tooling and its workspace bus. Register the host's tools explicitly.
+         */
+        public Builder executionHostHandlesAsyncWork() {
+            this.executionHostHandlesAsyncWork = true;
             return this;
         }
 
@@ -2662,9 +2786,26 @@ public class HarnessAgent implements Agent, AutoCloseable {
         }
 
         /**
+         * Enables Harness-owned long-term memory: registers {@code memory_search} /
+         * {@code memory_get} / {@code memory_save}, runs the memory flush and background
+         * consolidation, and injects {@code MEMORY.md} plus Memory Recall / Persistence guidance
+         * into the workspace context.
+         *
+         * <p>Long-term memory is off by default. Applications opt in explicitly; the native
+         * Thread journal ({@code thread_search} / {@code thread_history} / {@code thread_list})
+         * is independent of this switch and stays available while journaling is enabled.
+         */
+        public Builder enableLongTermMemory() {
+            this.enableLongTermMemory = true;
+            return this;
+        }
+
+        /**
          * Skips registration of {@code memory_search} / {@code memory_get} / {@code memory_save} /
-         * {@code session_search}, and omits matching Memory Recall / tool-based Persistence
-         * guidance from the workspace system prompt.
+         * {@code thread_search}, and omits matching Memory Recall / tool-based Persistence
+         * guidance from the workspace system prompt. Only meaningful together with {@link
+         * #enableLongTermMemory()}; the Thread tools remain opt-out even when long-term memory is
+         * disabled.
          */
         public Builder disableMemoryTools() {
             this.disableMemoryTools = true;
@@ -2675,24 +2816,23 @@ public class HarnessAgent implements Agent, AutoCloseable {
          * Disables memory flush + background consolidation, and removes the "automatically
          * extracted" Persistence line from the workspace system prompt. Combined with {@link
          * #disableMemoryTools()}, also skips {@code MEMORY.md} injection into
-         * the reference materials in {@code HARNESS_CONTEXT}.
+         * the reference materials in {@code HARNESS_CONTEXT}. Only meaningful together with {@link
+         * #enableLongTermMemory()}.
          */
         public Builder disableMemoryHooks() {
             this.disableMemoryHooks = true;
             return this;
         }
 
-        /** The duplicate transcript writer has been removed; native session logging stays enabled.
-         * @deprecated No configuration is required to disable duplicate transcript files.
-         */
+        /** @deprecated Transcript persistence is part of the native journal. */
         @Deprecated
         public Builder disableTranscript() {
             return this;
         }
 
-        /** No-op since 2.0; session persistence is owned by ReActAgent itself. */
+        /** @deprecated Session persistence remains enabled; this method is retained as a no-op. */
+        @Deprecated
         public Builder disableSessionPersistence() {
-            this.disableSessionPersistence = true;
             return this;
         }
 
@@ -2739,42 +2879,6 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 Path resolvedWorkspace, SandboxBackedFilesystem sandboxFs) {
             return HarnessAgentBuilderSupport.buildSubagentEntries(
                     this, resolvedWorkspace, sandboxFs);
-        }
-
-        private static void wireTaskRepositoryMessageBus(
-                io.agentscope.harness.agent.subagent.task.TaskRepository repo,
-                io.agentscope.harness.agent.bus.MessageBus bus,
-                String agentId) {
-            repo.setCompletionCallback(
-                    (rc, taskId, subAgentId, sessionId, result) -> {
-                        String userId = rc != null ? rc.getUserId() : null;
-                        String hintContent =
-                                String.format(
-                                        "<system-reminder>Background subagent task '%s'"
-                                                + " (agent=%s) has completed.\n\nResult:\n\n%s"
-                                                + "</system-reminder>",
-                                        taskId,
-                                        subAgentId,
-                                        result != null ? result : "(no output)");
-                        String hintId = java.util.UUID.randomUUID().toString().replace("-", "");
-                        bus.inboxPush(
-                                        sessionId,
-                                        java.util.Map.of(
-                                                "type",
-                                                "hint",
-                                                "id",
-                                                hintId,
-                                                "hint",
-                                                hintContent,
-                                                "source",
-                                                "subagent_task"))
-                                .subscribe();
-                        bus.enqueueWakeup(
-                                        userId != null ? userId : "",
-                                        sessionId,
-                                        agentId != null ? agentId : "")
-                                .subscribe();
-                    });
         }
 
         /**
@@ -2831,6 +2935,9 @@ public class HarnessAgent implements Agent, AutoCloseable {
         }
 
         private HarnessAgent buildInstance(ReActAgent.Builder inner) {
+            // Shared by the compaction trigger and the final request compiler; learns from
+            // provider overflow errors when a model reports no window.
+            LearnedContextWindows learnedWindows = new LearnedContextWindows();
             // Toolkit deep-copy: each agent gets its own toolkit so harness-registered tools and
             // user-registered tools never bleed across builds.
             Toolkit agentToolkit = this.toolkit.copy();
@@ -2864,8 +2971,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
             // distributedStore provides storage components; filesystem mode is user's choice.
             // Priority: explicit builder methods > distributedStore > workspace defaults
             if (distributedStore != null) {
-                if (stateStoreOverride == null
-                        && (legacySessionHistory || sandboxFilesystemSpec != null)) {
+                if (stateStoreOverride == null) {
                     stateStoreOverride = distributedStore.agentStateStore();
                 }
                 if (remoteFilesystemSpec != null) {
@@ -2888,6 +2994,17 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 }
             }
 
+            if (executionHostHandlesAsyncWork
+                    && (messageBus != null
+                            || asyncToolTimeout != null
+                            || asyncToolRegistry != null
+                            || teamsModeClient != null
+                            || taskRepository != null
+                            || !subagentDeclarations.isEmpty()
+                            || !customSubagentFactories.isEmpty()))
+                throw new IllegalArgumentException(
+                        "Register asynchronous tools and subagents with the execution host");
+
             PeriodicGate periodicGate =
                     distributedStore != null
                             ? new StoreBackedPeriodicGate(distributedStore.baseStore())
@@ -2905,15 +3022,14 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 fsIsolationScope = localFilesystemSpec.getIsolationScope();
             }
             NamespaceFactory nsFactory = fsIsolationScope.toNamespaceFactory();
-            // Native sessions restore only from their journal. A separate state store is needed
-            // only for explicit legacy mode or sandbox infrastructure metadata.
-            if (effectiveSession == null
-                    && (legacySessionHistory || sandboxFilesystemSpec != null)) {
+            // Keep the 2.0 state location available while a main Thread is empty. ReActAgent reads
+            // it once and commits the imported baseline into the Thread journal.
+            if (effectiveSession == null) {
                 effectiveSession = new JsonFileAgentStateStore(defaultStateDir(resolvedAgentId));
             }
-            if (legacySessionHistory) inner.stateStore(effectiveSession);
+            inner.stateStore(effectiveSession);
 
-            if (legacySessionHistory
+            if (!journalEnabled
                     && remoteFilesystemSpec != null
                     && isLocalSession(effectiveSession)) {
                 throw new IllegalStateException(
@@ -2926,7 +3042,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
             }
             WorkspaceIndex workspaceIndex =
                     remoteFilesystemSpec != null ? WorkspaceIndex.open(resolvedWorkspace) : null;
-            if (legacySessionHistory)
+            if (!journalEnabled)
                 inner.actionObserver(new StateStoreActionObserver(effectiveSession));
             AbstractFilesystem filesystem =
                     HarnessAgentBuilderSupport.resolveFilesystem(
@@ -2937,6 +3053,16 @@ public class HarnessAgent implements Agent, AutoCloseable {
             SandboxContext defaultSandboxContext = null;
             SandboxBackedFilesystem capturedSandboxFs = null;
             if (sandboxFilesystemSpec != null) {
+                if (sandboxFilesystemSpec.getIsolationScope() == IsolationScope.GLOBAL
+                        && !leafSubagent
+                        && !disableSubagents
+                        && model != null) {
+                    throw new IllegalStateException(
+                            "GLOBAL sandbox isolation cannot be combined with subagents: a child"
+                                    + " spawned inside the parent call would block on the lease the"
+                                    + " parent already holds. Use USER/SESSION/AGENT isolation or"
+                                    + " disableSubagents()");
+                }
                 capturedSandboxFs = new SandboxBackedFilesystem();
                 filesystem =
                         filesystemRoutes.isEmpty()
@@ -2969,7 +3095,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 sandboxLifecycleMw =
                         new SandboxLifecycleMiddleware(sandboxManager, capturedSandboxFs);
             } else if (!filesystemRoutes.isEmpty()) {
-                filesystem = new CompositeFilesystem(filesystem, filesystemRoutes);
+                filesystem = withFilesystemRoutes(filesystem, filesystemRoutes);
             }
             WorkspaceManager wsManager =
                     new WorkspaceManager(resolvedWorkspace, filesystem, workspaceIndex, nsFactory);
@@ -2993,16 +3119,23 @@ public class HarnessAgent implements Agent, AutoCloseable {
             // ---- MessageBus / AsyncToolRegistry: workspace defaults ----
             // If not set explicitly or via DistributedStore, fall back to workspace-backed
             // implementations that use the same AbstractFilesystem as the rest of the agent.
-            if (messageBus == null && filesystem != null) {
+            if (!executionHostHandlesAsyncWork && messageBus == null && filesystem != null) {
                 messageBus =
                         new io.agentscope.harness.agent.bus.WorkspaceMessageBus(
                                 filesystem, ".agentscope/bus");
             }
-            if (asyncToolRegistry == null && filesystem != null) {
+            if (!executionHostHandlesAsyncWork && asyncToolRegistry == null && filesystem != null) {
                 asyncToolRegistry =
                         new io.agentscope.harness.agent.bus.WorkspaceAsyncToolRegistry(
                                 filesystem, ".agentscope/bus/async-tools");
             }
+
+            // Long-term memory is opt-in. Fold the opt-in into the existing disable flags so the
+            // middleware, hooks, and tool registration all read one effective state. Supplying an
+            // explicit MemoryConfig counts as opting in.
+            boolean memoryEnabled = enableLongTermMemory || memoryConfigured;
+            boolean effectiveDisableMemoryTools = !memoryEnabled || disableMemoryTools;
+            boolean effectiveDisableMemoryHooks = !memoryEnabled || disableMemoryHooks;
 
             // ---- Middlewares ----
             inner.middleware(new ContextConventionsMiddleware());
@@ -3021,8 +3154,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                 name != null ? name : "ReActAgent",
                                 environmentMemory,
                                 maxContextTokens,
-                                disableMemoryTools,
-                                disableMemoryHooks);
+                                effectiveDisableMemoryTools,
+                                effectiveDisableMemoryHooks);
                 markdownMw.setAdditionalContextFiles(additionalContextFiles);
                 markdownMw.setArtifactDeliveryEnabled(artifactDeliveryEnabled);
                 inner.middleware(markdownMw);
@@ -3030,15 +3163,15 @@ public class HarnessAgent implements Agent, AutoCloseable {
             if (!disableAtPathExpansion) {
                 inner.middleware(new AtPathExpansionMiddleware(wsManager));
             }
-            if (!legacySessionHistory) {
-                inner.sessionLogAgentId(resolvedAgentId);
-                inner.sessionLogStore(
-                        sessionLogStore != null
-                                ? sessionLogStore
-                                : new WorkspaceSessionLogStore(wsManager));
+            if (journalEnabled) {
+                inner.journalAgentId(resolvedAgentId);
+                inner.threadJournalStore(
+                        threadJournalStore != null
+                                ? threadJournalStore
+                                : new WorkspaceThreadJournalStore(wsManager));
             }
             Model memoryModel = memoryConfig.model() != null ? memoryConfig.model() : model;
-            if (memoryModel != null && !disableMemoryHooks) {
+            if (memoryModel != null && !effectiveDisableMemoryHooks) {
                 // Flush middleware gets the dedicated config model only (may be null): without
                 // one it resolves the executing agent's per-call model at flush time. The
                 // consolidator below still uses the resolved memoryModel.
@@ -3087,7 +3220,11 @@ public class HarnessAgent implements Agent, AutoCloseable {
                     // time. The gate above still requires a dedicated or default model to exist.
                     compactionHook =
                             new CompactionMiddleware(
-                                    wsManager, compactionConfig.getModel(), compactionConfig);
+                                    wsManager,
+                                    compactionConfig.getModel(),
+                                    compactionConfig,
+                                    learnedWindows,
+                                    memoryEnabled);
                     inner.middleware(compactionHook.overflowRecovery());
                 }
             }
@@ -3095,6 +3232,9 @@ public class HarnessAgent implements Agent, AutoCloseable {
                     !disableToolResultEviction && toolResultEvictionConfig != null
                             ? new ToolResultEvictionMiddleware(filesystem, toolResultEvictionConfig)
                             : null;
+            if (!disableRepeatedFailureGuard) {
+                inner.middleware(new io.agentscope.harness.agent.middleware.RepeatedFailureGuard());
+            }
             inner.enableTaskRequirements(contextSources.taskContext().requirementProposals());
             inner.modelRequestPreparer(
                     new HarnessContextBuilder(
@@ -3102,9 +3242,12 @@ public class HarnessAgent implements Agent, AutoCloseable {
                             compactionHook,
                             contextEviction,
                             contextSources,
-                            contextSelectionPolicy));
+                            contextSelectionPolicy,
+                            learnedWindows));
+            InboxMiddleware inboxMw = null;
             if (messageBus != null) {
-                inner.middleware(new InboxMiddleware(messageBus, 100, asyncToolRegistry, null));
+                inboxMw = new InboxMiddleware(messageBus, 100, asyncToolRegistry, null);
+                inner.middleware(inboxMw);
             }
 
             TeamsMiddleware capturedTeamsMw = null;
@@ -3122,14 +3265,19 @@ public class HarnessAgent implements Agent, AutoCloseable {
             }
 
             Object capturedSubagentMw = null;
-            if (!leafSubagent && !disableSubagents && model != null) {
+            boolean localSubagents =
+                    !executionHostHandlesAsyncWork
+                            && !leafSubagent
+                            && !disableSubagents
+                            && model != null;
+            if (localSubagents) {
                 if (filesystem != null && !disableDynamicSubagents) {
                     DynamicSubagentsMiddleware dynMw =
                             HarnessAgentBuilderSupport.buildDynamicSubagentsMiddleware(
                                     this, wsManager, resolvedWorkspace, capturedSandboxFs);
                     if (dynMw != null) {
                         if (messageBus != null) {
-                            wireTaskRepositoryMessageBus(
+                            SubagentsMiddleware.wireMessageBus(
                                     dynMw.getTaskRepository(), messageBus, resolvedAgentId);
                         }
                         inner.middleware(dynMw);
@@ -3159,12 +3307,15 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 inner.middleware(
                         new AsyncToolMiddleware(messageBus, asyncToolTimeout, asyncToolRegistry));
             }
-            if (messageBus != null) {
+            if (inboxMw != null) {
                 TaskRepository waitTaskRepo = null;
                 if (capturedSubagentMw instanceof SubagentsMiddleware sm) {
                     waitTaskRepo = sm.getTaskRepository();
                 } else if (capturedSubagentMw instanceof DynamicSubagentsMiddleware dsm) {
                     waitTaskRepo = dsm.getTaskRepository();
+                }
+                if (waitTaskRepo instanceof WorkspaceTaskRepository) {
+                    inboxMw.deferSubagentTaskHints();
                 }
                 io.agentscope.harness.agent.tool.WaitAsyncResultsTool waitTool =
                         new io.agentscope.harness.agent.tool.WaitAsyncResultsTool(
@@ -3177,17 +3328,19 @@ public class HarnessAgent implements Agent, AutoCloseable {
             }
 
             // ---- Toolkit (memory / filesystem / shell tools) ----
-            if (!disableMemoryTools) {
+            if (!effectiveDisableMemoryTools) {
                 agentToolkit.registerTool(new MemorySearchTool(wsManager));
                 agentToolkit.registerTool(new MemoryGetTool(wsManager));
                 agentToolkit.registerTool(new MemorySaveTool(wsManager));
-                if (!legacySessionHistory) {
-                    agentToolkit.registerTool(
-                            new SessionSearchTool(
-                                    sessionLogStore != null
-                                            ? sessionLogStore
-                                            : new WorkspaceSessionLogStore(wsManager)));
-                }
+            }
+            // Thread tools expose the native journal, not long-term memory; they stay available
+            // unless explicitly opted out.
+            if (journalEnabled && !disableMemoryTools) {
+                agentToolkit.registerTool(
+                        new ThreadHistoryTool(
+                                threadJournalStore != null
+                                        ? threadJournalStore
+                                        : new WorkspaceThreadJournalStore(wsManager)));
             }
             WorkspacePathNormalizer pathNormalizer;
             if (filesystem instanceof OverlayFilesystem ov
@@ -3204,7 +3357,10 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                 resolvedWorkspace.toAbsolutePath().toString(), nsFactory);
             } else if (filesystem instanceof AbstractSandboxFilesystem) {
                 pathNormalizer =
-                        WorkspacePathNormalizer.of(ShellPathPolicy.SANDBOX_WORKSPACE_PREFIX);
+                        WorkspacePathNormalizer.forSandbox(
+                                defaultSandboxContext != null
+                                        ? defaultSandboxContext.getWorkspaceSpec().getRoot()
+                                        : ShellPathPolicy.SANDBOX_WORKSPACE_PREFIX);
             } else {
                 pathNormalizer =
                         WorkspacePathNormalizer.of(resolvedWorkspace.toAbsolutePath().toString());
@@ -3218,7 +3374,9 @@ public class HarnessAgent implements Agent, AutoCloseable {
                         new ArtifactDeliveryTool(
                                 filesystem, pathNormalizer, artifactDeliveryTarget));
             }
-            if (!disableShellTool && filesystem instanceof AbstractSandboxFilesystem sandbox) {
+            if (!disableShellTool
+                    && FilesystemUtils.primaryBackend(filesystem)
+                            instanceof AbstractSandboxFilesystem sandbox) {
                 agentToolkit.registerTool(new ShellExecuteTool(sandbox));
             }
             if (!disableWebTools) {
@@ -3367,38 +3525,14 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                         resolvedWorkspace)
                                 : null;
 
-                io.agentscope.harness.agent.skill.runtime.ShellPathPolicy shellPolicy;
                 boolean shellToolAvailable =
                         !disableShellTool
                                 && ToolFilter.isAllowed(ShellExecuteTool.NAME, resolvedToolsConfig);
-                if (!shellToolAvailable) {
-                    shellPolicy =
-                            io.agentscope.harness.agent.skill.runtime.ShellPathPolicy.noShell();
-                } else if (filesystem instanceof LocalFilesystemWithShell) {
-                    shellPolicy =
-                            io.agentscope.harness.agent.skill.runtime.ShellPathPolicy
-                                    .localWithShell(resolvedWorkspace);
-                } else if (filesystem instanceof OverlayFilesystem ov
-                        && ov.getUpper() instanceof LocalFilesystemWithShell) {
-                    shellPolicy =
-                            io.agentscope.harness.agent.skill.runtime.ShellPathPolicy
-                                    .localWithShell(resolvedWorkspace);
-                } else if (filesystem instanceof SandboxBackedFilesystem
-                        || (filesystem instanceof RoutedSandboxFilesystem routed
-                                && routed.primary() instanceof SandboxBackedFilesystem)) {
-                    String wsPrefix =
-                            defaultSandboxContext != null
-                                            && defaultSandboxContext.getClientOptions() != null
-                                    ? defaultSandboxContext.getClientOptions().getWorkspaceRoot()
-                                    : io.agentscope.harness.agent.skill.runtime.ShellPathPolicy
-                                            .SANDBOX_WORKSPACE_PREFIX;
-                    shellPolicy =
-                            io.agentscope.harness.agent.skill.runtime.ShellPathPolicy.sandbox(
-                                    wsPrefix);
-                } else {
-                    shellPolicy =
-                            io.agentscope.harness.agent.skill.runtime.ShellPathPolicy.noShell();
-                }
+                ShellPathPolicy shellPolicy =
+                        shellToolAvailable
+                                ? skillShellPolicy(
+                                        filesystem, defaultSandboxContext, resolvedWorkspace)
+                                : ShellPathPolicy.noShell();
 
                 HarnessSkillMiddleware skillMiddleware =
                         disableDynamicSkills
@@ -3456,7 +3590,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
                     name,
                     resolvedWorkspace,
                     filesystem.getClass().getSimpleName(),
-                    !leafSubagent && !disableSubagents && model != null);
+                    localSubagents);
 
             // ---- Build inner ReActAgent ----
             inner.middleware(
@@ -3475,6 +3609,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
 
             return new HarnessAgent(
                     delegate,
+                    resolvedAgentId,
                     wsManager,
                     workspaceFactoryFn,
                     workspaceIndex,
@@ -3488,11 +3623,47 @@ public class HarnessAgent implements Agent, AutoCloseable {
                     pendingSkillUsageStore,
                     pendingSkillCurator,
                     pendingSkillAuditLog,
-                    memoryConfig,
                     capturedSubagentMw,
                     distributedStore,
                     pathNormalizer,
                     agentToolkit);
         }
+    }
+
+    /** Applies {@code routes} to a builder-resolved primary, keeping its shell when it has one. */
+    static AbstractFilesystem withFilesystemRoutes(
+            AbstractFilesystem primary, Map<String, AbstractFilesystem> routes) {
+        if (primary instanceof AbstractSandboxFilesystem sandbox && !runsOnHostShell(primary)) {
+            return new RoutedSandboxFilesystem(sandbox, routes);
+        }
+        return new CompositeFilesystem(primary, routes);
+    }
+
+    /** Shell mode the skill runtime advertises for the backend that serves the workspace. */
+    static ShellPathPolicy skillShellPolicy(
+            AbstractFilesystem filesystem, SandboxContext sandboxContext, Path workspace) {
+        AbstractFilesystem backend = FilesystemUtils.primaryBackend(filesystem);
+        if (runsOnHostShell(backend)) {
+            return ShellPathPolicy.localWithShell(workspace);
+        }
+        if (backend instanceof AbstractSandboxFilesystem) {
+            String workspacePrefix =
+                    sandboxContext != null && sandboxContext.getClientOptions() != null
+                            ? sandboxContext.getClientOptions().getWorkspaceRoot()
+                            : ShellPathPolicy.SANDBOX_WORKSPACE_PREFIX;
+            return ShellPathPolicy.sandbox(workspacePrefix);
+        }
+        return ShellPathPolicy.noShell();
+    }
+
+    /**
+     * True when commands run on the host. {@link LocalFilesystemWithShell} also implements
+     * {@link AbstractSandboxFilesystem}, so it must not be routed as a sandbox.
+     */
+    private static boolean runsOnHostShell(AbstractFilesystem filesystem) {
+        AbstractFilesystem backend = FilesystemUtils.primaryBackend(filesystem);
+        return backend instanceof LocalFilesystemWithShell
+                || (backend instanceof OverlayFilesystem overlay
+                        && overlay.getUpper() instanceof LocalFilesystemWithShell);
     }
 }

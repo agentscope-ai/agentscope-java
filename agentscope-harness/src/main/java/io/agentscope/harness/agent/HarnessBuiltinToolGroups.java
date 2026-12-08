@@ -47,6 +47,7 @@ final class HarnessBuiltinToolGroups {
                             Set.of(
                                     "agent_spawn",
                                     "agent_send",
+                                    "agent_release",
                                     "agent_list",
                                     "agent_generate",
                                     "sessions_spawn",
@@ -78,9 +79,9 @@ final class HarnessBuiltinToolGroups {
                                     "rejectPlan",
                                     "completeTeam")),
                     new GroupDefinition(
-                            "session_history",
-                            "Search, list, and read prior sessions.",
-                            Set.of("session_search", "session_list", "session_history")),
+                            "thread_history",
+                            "Search, list, and read prior thread history.",
+                            Set.of("thread_search", "thread_list", "thread_history")),
                     new GroupDefinition(
                             "web",
                             "Search the web and fetch web pages.",

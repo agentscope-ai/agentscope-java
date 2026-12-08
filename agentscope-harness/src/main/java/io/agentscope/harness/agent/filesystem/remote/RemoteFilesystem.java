@@ -46,6 +46,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * {@link AbstractFilesystem} backed by a {@link BaseStore} (persistent, cross-thread).
@@ -62,6 +63,11 @@ import java.util.Set;
  * }</pre>
  */
 public class RemoteFilesystem implements AbstractFilesystem {
+
+    @Override
+    public <T> T readSnapshot(Supplier<T> read) {
+        return store.readSnapshot(read);
+    }
 
     private final BaseStore store;
     private final NamespaceFactory namespaceFactory;
@@ -144,13 +150,13 @@ public class RemoteFilesystem implements AbstractFilesystem {
     }
 
     @Override
-    public io.agentscope.core.session.AtomicSessionStorage sessionStorage(RuntimeContext rc) {
-        return new io.agentscope.harness.agent.session.StoreSessionStorage(store, getNamespace(rc));
+    public io.agentscope.core.journal.AtomicJournalStorage journalStorage(RuntimeContext rc) {
+        return new io.agentscope.harness.agent.journal.StoreJournalStorage(store, getNamespace(rc));
     }
 
     /** Whether this backend supports compare-and-swap file updates across nodes. */
     public boolean supportsAtomicUpdates() {
-        return store.supportsAtomicSessionStorage();
+        return store.supportsAtomicJournalStorage();
     }
 
     /**

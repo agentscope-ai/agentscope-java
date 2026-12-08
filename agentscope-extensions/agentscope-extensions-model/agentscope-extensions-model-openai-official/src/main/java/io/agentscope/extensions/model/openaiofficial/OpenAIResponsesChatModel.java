@@ -32,6 +32,7 @@ import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ModelContextWindows;
 import io.agentscope.core.model.ModelHttpException;
 import io.agentscope.core.model.ModelProviderSupport;
+import io.agentscope.core.model.ModelSchedulers;
 import io.agentscope.core.model.ModelUtils;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.model.transport.ProxyConfig;
@@ -48,7 +49,6 @@ import java.util.function.Predicate;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
-import reactor.core.scheduler.Schedulers;
 
 /**
  * OpenAI Responses chat model using the official OpenAI Java SDK.
@@ -95,6 +95,11 @@ public class OpenAIResponsesChatModel extends ChatModelBase {
     void applyNativeStructuredOutputDefaults() {
         setNativeStructuredOutput(true);
         setNativeStructuredOutputWithTools(true);
+    }
+
+    @Override
+    public boolean observesProviderAttempts() {
+        return true;
     }
 
     @Override
@@ -153,7 +158,7 @@ public class OpenAIResponsesChatModel extends ChatModelBase {
                                     ? buildStreamingFlux(params, modelName)
                                     : buildNonStreamingFlux(params, modelName);
                         })
-                .subscribeOn(Schedulers.boundedElastic());
+                .subscribeOn(ModelSchedulers.requests());
     }
 
     private Flux<ChatResponse> buildNonStreamingFlux(
@@ -169,7 +174,7 @@ public class OpenAIResponsesChatModel extends ChatModelBase {
                                 return Flux.error(OpenAIErrorTranslator.translate(e, modelName));
                             }
                         })
-                .subscribeOn(Schedulers.boundedElastic());
+                .subscribeOn(ModelSchedulers.requests());
     }
 
     private Flux<ChatResponse> buildStreamingFlux(ResponseCreateParams params, String modelName) {
@@ -188,7 +193,8 @@ public class OpenAIResponsesChatModel extends ChatModelBase {
                                 return Flux.error(OpenAIErrorTranslator.translate(e, modelName));
                             }
                         })
-                .subscribeOn(Schedulers.boundedElastic());
+                .subscribeOn(ModelSchedulers.streams())
+                .publishOn(ModelSchedulers.responses(), 32);
     }
 
     private void validateConnectionFields(GenerateOptions effectiveOptions) {
@@ -417,7 +423,7 @@ public class OpenAIResponsesChatModel extends ChatModelBase {
             model.setContextWindowSize(
                     contextWindowSize >= 0
                             ? contextWindowSize
-                            : ModelContextWindows.lookup(modelName, ModelContextWindows.OPENAI));
+                            : ModelContextWindows.resolve(modelName, ModelContextWindows.OPENAI));
 
             model.applyNativeStructuredOutputDefaults();
 

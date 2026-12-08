@@ -31,6 +31,7 @@ import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolSchema;
+import io.agentscope.core.state.InMemoryAgentStateStore;
 import io.agentscope.core.tool.AgentTool;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.Toolkit;
@@ -59,6 +60,7 @@ class HarnessAgentProgressiveToolLoadingTest {
 
             assertTrue(toolNames(toolkit).contains("read_file"));
             assertTrue(toolNames(toolkit).contains("web_search"));
+            assertTrue(toolNames(toolkit).contains("thread_search"));
             assertNull(toolkit.getToolGroup("workspace_files"));
             assertNull(toolkit.getTool("reset_equipped_tools"));
         }
@@ -67,25 +69,31 @@ class HarnessAgentProgressiveToolLoadingTest {
     @Test
     void progressiveLoadingGroupsAndInitiallyHidesOptionalBuiltins() {
         try (HarnessAgent agent =
-                buildAgent(HarnessAgent.builder().enableProgressiveToolLoading())) {
+                buildAgent(
+                        HarnessAgent.builder()
+                                .enableLongTermMemory()
+                                .enableProgressiveToolLoading())) {
             Toolkit toolkit = agent.getToolkit();
             Set<String> visible = toolNames(toolkit);
 
             assertNotNull(toolkit.getToolGroup("workspace_files"));
             assertNotNull(toolkit.getToolGroup("subagents"));
-            assertNotNull(toolkit.getToolGroup("session_history"));
+            assertNotNull(toolkit.getToolGroup("thread_history"));
             assertNotNull(toolkit.getToolGroup("web"));
             assertFalse(visible.contains("read_file"));
             assertFalse(visible.contains("agent_spawn"));
-            assertFalse(visible.contains("session_search"));
+            assertFalse(visible.contains("thread_search"));
+            assertFalse(visible.contains("thread_list"));
+            assertFalse(visible.contains("thread_history"));
             assertFalse(visible.contains("web_search"));
             assertTrue(visible.contains("memory_search"));
             assertTrue(visible.contains("reset_equipped_tools"));
 
             assertTrue(toolkit.getToolGroup("workspace_files").getTools().contains("read_file"));
             assertTrue(toolkit.getToolGroup("subagents").getTools().contains("agent_spawn"));
-            assertTrue(
-                    toolkit.getToolGroup("session_history").getTools().contains("session_search"));
+            assertEquals(
+                    Set.of("thread_search", "thread_list", "thread_history"),
+                    toolkit.getToolGroup("thread_history").getTools());
             assertEquals(Set.of("web_fetch", "web_search"), toolkit.getToolGroup("web").getTools());
         }
     }
@@ -121,9 +129,9 @@ class HarnessAgentProgressiveToolLoadingTest {
             assertNull(toolkit.getToolGroup("workspace_files"));
             assertNull(toolkit.getToolGroup("subagents"));
             assertNull(toolkit.getToolGroup("web"));
-            assertNotNull(toolkit.getToolGroup("session_history"));
+            assertNotNull(toolkit.getToolGroup("thread_history"));
             assertEquals(
-                    Set.of("session_history"),
+                    Set.of("thread_history"),
                     metaGroupEnum(toolkit.getTool("reset_equipped_tools").getParameters()));
         }
     }
@@ -138,7 +146,7 @@ class HarnessAgentProgressiveToolLoadingTest {
             assertTrue(toolNames(toolkit).contains("web_search"));
             assertNull(toolkit.getToolGroup("workspace_files"));
             assertNull(toolkit.getToolGroup("subagents"));
-            assertNull(toolkit.getToolGroup("session_history"));
+            assertNull(toolkit.getToolGroup("thread_history"));
             assertNull(toolkit.getToolGroup("web"));
             assertNull(toolkit.getTool("reset_equipped_tools"));
         }
@@ -147,7 +155,10 @@ class HarnessAgentProgressiveToolLoadingTest {
     @Test
     void fromAgentPreservesProgressiveLoadingWhenFilteringBuiltins() {
         try (HarnessAgent source =
-                        buildAgent(HarnessAgent.builder().enableProgressiveToolLoading());
+                        buildAgent(
+                                HarnessAgent.builder()
+                                        .enableLongTermMemory()
+                                        .enableProgressiveToolLoading());
                 HarnessAgent copied =
                         buildAgent(
                                 HarnessAgent.Builder.fromAgent(source.getDelegate())
@@ -156,10 +167,11 @@ class HarnessAgentProgressiveToolLoadingTest {
 
             assertNotNull(toolkit.getToolGroup("workspace_files"));
             assertNotNull(toolkit.getToolGroup("subagents"));
-            assertNotNull(toolkit.getToolGroup("session_history"));
+            assertNotNull(toolkit.getToolGroup("thread_history"));
             assertNull(toolkit.getToolGroup("web"));
             assertFalse(toolNames(toolkit).contains("read_file"));
             assertFalse(toolNames(toolkit).contains("web_search"));
+            assertTrue(toolNames(toolkit).contains("memory_search"));
             assertNotNull(toolkit.getTool("reset_equipped_tools"));
         }
     }
@@ -249,7 +261,7 @@ class HarnessAgentProgressiveToolLoadingTest {
         assertEquals(Set.of("memory_search"), toolkit.getToolGroup("memory").getTools());
         assertNull(toolkit.getToolGroup("workspace_files"));
         assertNull(toolkit.getToolGroup("subagents"));
-        assertNull(toolkit.getToolGroup("session_history"));
+        assertNull(toolkit.getToolGroup("thread_history"));
         assertNull(toolkit.getToolGroup("web"));
     }
 
@@ -295,10 +307,11 @@ class HarnessAgentProgressiveToolLoadingTest {
                         stop(),
                         stop());
         try (HarnessAgent agent = runtimeAgent(HarnessAgent.builder(), model)) {
+            assertEquals(List.of(), agent.getToolkit().getActiveGroups());
             run(agent, "A");
             assertHidden(schemas.get(0), "read_file", "web_fetch");
             assertTrue(names(schemas.get(1)).contains("read_file"));
-            assertHidden(schemas.get(1), "web_fetch", "agent_spawn", "session_search");
+            assertHidden(schemas.get(1), "web_fetch", "agent_spawn", "thread_search");
             assertTrue(
                     observed.stream()
                             .flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream())
@@ -379,6 +392,7 @@ class HarnessAgentProgressiveToolLoadingTest {
                             .abstractFilesystem(new LocalFilesystem(workspace))
                             .disableWebTools()
                             .enableProgressiveToolLoading()
+                            .stateStore(new InMemoryAgentStateStore())
                             .subagent(declaration)
                             .buildSubagentEntries(workspace);
             try (HarnessAgent child =
@@ -414,6 +428,7 @@ class HarnessAgentProgressiveToolLoadingTest {
                 .model(model)
                 .workspace(workspace)
                 .abstractFilesystem(new LocalFilesystem(workspace))
+                .stateStore(new InMemoryAgentStateStore())
                 .enableProgressiveToolLoading()
                 .build();
     }
@@ -442,7 +457,9 @@ class HarnessAgentProgressiveToolLoadingTest {
     }
 
     private static void assertHidden(List<ToolSchema> schemas, String... tools) {
-        for (String tool : tools) assertFalse(names(schemas).contains(tool), tool);
+        Set<String> visible = names(schemas);
+        for (String tool : tools)
+            assertFalse(visible.contains(tool), tool + " visible in " + visible);
     }
 
     private static ChatResponse activate(String... groups) {

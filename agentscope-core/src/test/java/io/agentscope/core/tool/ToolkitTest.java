@@ -28,6 +28,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.Agent;
+import io.agentscope.core.agent.CapabilitySurface;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
@@ -43,6 +44,7 @@ import io.agentscope.core.util.JsonUtils;
 import io.modelcontextprotocol.spec.McpSchema;
 import java.lang.reflect.Type;
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -99,6 +101,22 @@ class ToolkitTest {
                 .map(block -> ((TextBlock) block).getText())
                 .findFirst()
                 .orElse("");
+    }
+
+    @Test
+    void externalRoutingPreservesTheRegistrationAndIsolatesBrainFromHands() {
+        toolkit.registerTool(sampleTools);
+        var brain = toolkit.copy();
+        var tool = brain.getTool("add");
+        brain.routeExternally("add");
+        var call =
+                ToolUseBlock.builder().id("call").name("add").input(Map.of("a", 2, "b", 3)).build();
+        var param = ToolCallParam.builder().toolUseBlock(call).input(call.getInput()).build();
+
+        assertSame(tool, brain.getTool("add"));
+        assertTrue(brain.copy().callTool(param).block().isSuspended());
+        assertEquals("5", getResultText(toolkit.callTool(param).block()));
+        assertThrows(IllegalArgumentException.class, () -> brain.routeExternally("missing"));
     }
 
     @Test
@@ -1740,5 +1758,116 @@ class ToolkitTest {
                 @ToolParam(name = "delayMs", description = "Delay in milliseconds") long delayMs) {
             return Mono.delay(Duration.ofMillis(delayMs)).thenReturn("done");
         }
+    }
+
+    private static SchemaOnlyTool schemaTool(String name, String description) {
+        return new SchemaOnlyTool(
+                ToolSchema.builder()
+                        .name(name)
+                        .description(description)
+                        .parameters(Map.of("type", "object", "properties", Map.of()))
+                        .build());
+    }
+
+    @Test
+    @DisplayName(
+            "Should return ToolSchemas in deterministic lexicographical order across registration,"
+                    + " removal, and copy")
+    void testGetToolSchemasDeterministicOrderAcrossRegistrationRemovalAndCopy() {
+        Toolkit toolkitA = new Toolkit();
+        toolkitA.createToolGroup("g1", "group 1", true);
+        for (String name : List.of("zeta", "alpha", "mid")) {
+            toolkitA.registerAgentTool(schemaTool(name, "desc-" + name));
+        }
+        for (String name : List.of("grp_z", "grp_a")) {
+            toolkitA.registration().agentTool(schemaTool(name, "desc-" + name)).group("g1").apply();
+        }
+
+        Toolkit toolkitB = new Toolkit();
+        toolkitB.createToolGroup("g1", "group 1", true);
+        for (String name : List.of("mid", "zeta", "alpha")) {
+            toolkitB.registerAgentTool(schemaTool(name, "desc-" + name));
+        }
+        for (String name : List.of("grp_a", "grp_z")) {
+            toolkitB.registration().agentTool(schemaTool(name, "desc-" + name)).group("g1").apply();
+        }
+
+        List<String> expectedAll = List.of("alpha", "grp_a", "grp_z", "mid", "zeta");
+        List<String> expectedUngrouped = List.of("alpha", "mid", "zeta");
+
+        assertEquals(
+                expectedAll, toolkitA.getToolSchemas().stream().map(ToolSchema::getName).toList());
+        assertEquals(
+                expectedAll, toolkitB.getToolSchemas().stream().map(ToolSchema::getName).toList());
+        assertEquals(
+                expectedAll,
+                toolkitA.getToolSchemas(List.of("g1")).stream().map(ToolSchema::getName).toList());
+        assertEquals(
+                expectedAll,
+                toolkitB.getToolSchemas(List.of("g1")).stream().map(ToolSchema::getName).toList());
+        assertEquals(
+                expectedUngrouped,
+                toolkitA.getToolSchemas(List.of()).stream().map(ToolSchema::getName).toList());
+        assertEquals(
+                expectedUngrouped,
+                toolkitB.getToolSchemas(List.of()).stream().map(ToolSchema::getName).toList());
+
+        // Dynamic removal and re-registration in reverse order
+        toolkitA.removeTool("alpha");
+        toolkitA.removeTool("mid");
+        toolkitA.removeTool("zeta");
+        for (String name : List.of("mid", "zeta", "alpha")) {
+            toolkitA.registerAgentTool(schemaTool(name, "desc-" + name));
+        }
+        assertEquals(
+                expectedAll, toolkitA.getToolSchemas().stream().map(ToolSchema::getName).toList());
+
+        // Toolkit.copy() preserves deterministic order
+        Toolkit copied = toolkitA.copy();
+        assertEquals(
+                expectedAll, copied.getToolSchemas().stream().map(ToolSchema::getName).toList());
+        assertEquals(
+                expectedAll,
+                copied.getToolSchemas(List.of("g1")).stream().map(ToolSchema::getName).toList());
+    }
+
+    @Test
+    @DisplayName(
+            "Should sort backend tools and preserve external tool insertion order after backend")
+    void testGetToolSchemasWithRequestConfigPreservesExternalToolOrderAfterSortedBackend() {
+        Toolkit requestToolkit = new Toolkit();
+        for (String name : List.of("zeta", "alpha", "mid", "override_me")) {
+            requestToolkit.registerAgentTool(schemaTool(name, "backend-" + name));
+        }
+
+        LinkedHashMap<String, SchemaOnlyTool> externalTools = new LinkedHashMap<>();
+        externalTools.put("ext_z", schemaTool("ext_z", "external-ext_z"));
+        externalTools.put("override_me", schemaTool("override_me", "external-override_me"));
+        externalTools.put("ext_a", schemaTool("ext_a", "external-ext_a"));
+
+        ToolRequestConfig config =
+                new ToolRequestConfig(externalTools, ToolMergeMode.MERGE_EXTERNAL_PRIORITY);
+
+        List<String> expectedOrder =
+                List.of("alpha", "mid", "zeta", "ext_z", "override_me", "ext_a");
+
+        List<ToolSchema> withoutSurface = requestToolkit.getToolSchemas(List.of(), config, null);
+        assertEquals(expectedOrder, withoutSurface.stream().map(ToolSchema::getName).toList());
+        ToolSchema overriddenWithoutSurface =
+                withoutSurface.stream()
+                        .filter(s -> "override_me".equals(s.getName()))
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals("external-override_me", overriddenWithoutSurface.getDescription());
+
+        List<ToolSchema> withAllowAll =
+                requestToolkit.getToolSchemas(List.of(), config, CapabilitySurface.ALLOW_ALL);
+        assertEquals(expectedOrder, withAllowAll.stream().map(ToolSchema::getName).toList());
+        ToolSchema overriddenWithSurface =
+                withAllowAll.stream()
+                        .filter(s -> "override_me".equals(s.getName()))
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals("external-override_me", overriddenWithSurface.getDescription());
     }
 }

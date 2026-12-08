@@ -186,16 +186,12 @@ class AnthropicChatFormatterTest extends AnthropicFormatterTestBase {
                         .model("claude-3-5-sonnet-20241022")
                         .maxTokens(1024)
                         .addMessage(
-                                MessageParam.builder()
-                                        .role(MessageParam.Role.USER)
-                                        .content(
-                                                MessageParam.Content.ofBlockParams(
-                                                        List.of(
-                                                                ContentBlockParam.ofText(
-                                                                        TextBlockParam.builder()
-                                                                                .text("test")
-                                                                                .build()))))
-                                        .build())
+                                MessageParam.ofUserOfContentBlockParams(
+                                        List.of(
+                                                ContentBlockParam.ofText(
+                                                        TextBlockParam.builder()
+                                                                .text("test")
+                                                                .build()))))
                         .build();
 
         // System message should be present in params
@@ -223,16 +219,12 @@ class AnthropicChatFormatterTest extends AnthropicFormatterTestBase {
                         .model("claude-3-5-sonnet-20241022")
                         .maxTokens(1024)
                         .addMessage(
-                                MessageParam.builder()
-                                        .role(MessageParam.Role.USER)
-                                        .content(
-                                                MessageParam.Content.ofBlockParams(
-                                                        List.of(
-                                                                ContentBlockParam.ofText(
-                                                                        TextBlockParam.builder()
-                                                                                .text("test")
-                                                                                .build()))))
-                                        .build())
+                                MessageParam.ofUserOfContentBlockParams(
+                                        List.of(
+                                                ContentBlockParam.ofText(
+                                                        TextBlockParam.builder()
+                                                                .text("test")
+                                                                .build()))))
                         .build();
 
         assertNotNull(params);
@@ -250,16 +242,12 @@ class AnthropicChatFormatterTest extends AnthropicFormatterTestBase {
                         .model("claude-3-5-sonnet-20241022")
                         .maxTokens(1024)
                         .addMessage(
-                                MessageParam.builder()
-                                        .role(MessageParam.Role.USER)
-                                        .content(
-                                                MessageParam.Content.ofBlockParams(
-                                                        List.of(
-                                                                ContentBlockParam.ofText(
-                                                                        TextBlockParam.builder()
-                                                                                .text("test")
-                                                                                .build()))))
-                                        .build())
+                                MessageParam.ofUserOfContentBlockParams(
+                                        List.of(
+                                                ContentBlockParam.ofText(
+                                                        TextBlockParam.builder()
+                                                                .text("test")
+                                                                .build()))))
                         .build();
 
         assertNotNull(params);
@@ -270,7 +258,12 @@ class AnthropicChatFormatterTest extends AnthropicFormatterTestBase {
         MessageCreateParams.Builder paramsBuilder = MessageCreateParams.builder();
 
         GenerateOptions options =
-                GenerateOptions.builder().temperature(0.7).maxTokens(2000).topP(0.9).build();
+                GenerateOptions.builder()
+                        .additionalHeader("anthropic-version", "2023-06-01")
+                        .temperature(0.7)
+                        .maxTokens(2000)
+                        .topP(0.9)
+                        .build();
 
         GenerateOptions defaultOptions = GenerateOptions.builder().build();
 
@@ -281,16 +274,12 @@ class AnthropicChatFormatterTest extends AnthropicFormatterTestBase {
                 paramsBuilder
                         .model("claude-3-5-sonnet-20241022")
                         .addMessage(
-                                MessageParam.builder()
-                                        .role(MessageParam.Role.USER)
-                                        .content(
-                                                MessageParam.Content.ofBlockParams(
-                                                        List.of(
-                                                                ContentBlockParam.ofText(
-                                                                        TextBlockParam.builder()
-                                                                                .text("test")
-                                                                                .build()))))
-                                        .build())
+                                MessageParam.ofUserOfContentBlockParams(
+                                        List.of(
+                                                ContentBlockParam.ofText(
+                                                        TextBlockParam.builder()
+                                                                .text("test")
+                                                                .build()))))
                         .build();
 
         assertNotNull(params);
@@ -301,7 +290,11 @@ class AnthropicChatFormatterTest extends AnthropicFormatterTestBase {
         MessageCreateParams.Builder paramsBuilder = MessageCreateParams.builder();
 
         GenerateOptions defaultOptions =
-                GenerateOptions.builder().temperature(0.5).maxTokens(1024).build();
+                GenerateOptions.builder()
+                        .additionalHeader("anthropic-version", "2023-06-01")
+                        .temperature(0.5)
+                        .maxTokens(1024)
+                        .build();
 
         formatter.applyOptions(paramsBuilder, null, defaultOptions);
 
@@ -310,16 +303,12 @@ class AnthropicChatFormatterTest extends AnthropicFormatterTestBase {
                 paramsBuilder
                         .model("claude-3-5-sonnet-20241022")
                         .addMessage(
-                                MessageParam.builder()
-                                        .role(MessageParam.Role.USER)
-                                        .content(
-                                                MessageParam.Content.ofBlockParams(
-                                                        List.of(
-                                                                ContentBlockParam.ofText(
-                                                                        TextBlockParam.builder()
-                                                                                .text("test")
-                                                                                .build()))))
-                                        .build())
+                                MessageParam.ofUserOfContentBlockParams(
+                                        List.of(
+                                                ContentBlockParam.ofText(
+                                                        TextBlockParam.builder()
+                                                                .text("test")
+                                                                .build()))))
                         .build();
 
         assertNotNull(params);
@@ -349,16 +338,12 @@ class AnthropicChatFormatterTest extends AnthropicFormatterTestBase {
                         .model("claude-3-5-sonnet-20241022")
                         .maxTokens(1024)
                         .addMessage(
-                                MessageParam.builder()
-                                        .role(MessageParam.Role.USER)
-                                        .content(
-                                                MessageParam.Content.ofBlockParams(
-                                                        List.of(
-                                                                ContentBlockParam.ofText(
-                                                                        TextBlockParam.builder()
-                                                                                .text("test")
-                                                                                .build()))))
-                                        .build())
+                                MessageParam.ofUserOfContentBlockParams(
+                                        List.of(
+                                                ContentBlockParam.ofText(
+                                                        TextBlockParam.builder()
+                                                                .text("test")
+                                                                .build()))))
                         .build();
 
         assertNotNull(params);
@@ -386,16 +371,12 @@ class AnthropicChatFormatterTest extends AnthropicFormatterTestBase {
                         .model("claude-3-5-sonnet-20241022")
                         .maxTokens(1024)
                         .addMessage(
-                                MessageParam.builder()
-                                        .role(MessageParam.Role.USER)
-                                        .content(
-                                                MessageParam.Content.ofBlockParams(
-                                                        List.of(
-                                                                ContentBlockParam.ofText(
-                                                                        TextBlockParam.builder()
-                                                                                .text("test")
-                                                                                .build()))))
-                                        .build())
+                                MessageParam.ofUserOfContentBlockParams(
+                                        List.of(
+                                                ContentBlockParam.ofText(
+                                                        TextBlockParam.builder()
+                                                                .text("test")
+                                                                .build()))))
                         .build();
 
         assertTrue(params.toolChoice().isPresent());
@@ -418,16 +399,12 @@ class AnthropicChatFormatterTest extends AnthropicFormatterTestBase {
                         .model("claude-3-5-sonnet-20241022")
                         .maxTokens(1024)
                         .addMessage(
-                                MessageParam.builder()
-                                        .role(MessageParam.Role.USER)
-                                        .content(
-                                                MessageParam.Content.ofBlockParams(
-                                                        List.of(
-                                                                ContentBlockParam.ofText(
-                                                                        TextBlockParam.builder()
-                                                                                .text("test")
-                                                                                .build()))))
-                                        .build())
+                                MessageParam.ofUserOfContentBlockParams(
+                                        List.of(
+                                                ContentBlockParam.ofText(
+                                                        TextBlockParam.builder()
+                                                                .text("test")
+                                                                .build()))))
                         .build();
 
         assertNotNull(params);
@@ -447,16 +424,12 @@ class AnthropicChatFormatterTest extends AnthropicFormatterTestBase {
                         .model("claude-3-5-sonnet-20241022")
                         .maxTokens(1024)
                         .addMessage(
-                                MessageParam.builder()
-                                        .role(MessageParam.Role.USER)
-                                        .content(
-                                                MessageParam.Content.ofBlockParams(
-                                                        List.of(
-                                                                ContentBlockParam.ofText(
-                                                                        TextBlockParam.builder()
-                                                                                .text("test")
-                                                                                .build()))))
-                                        .build())
+                                MessageParam.ofUserOfContentBlockParams(
+                                        List.of(
+                                                ContentBlockParam.ofText(
+                                                        TextBlockParam.builder()
+                                                                .text("test")
+                                                                .build()))))
                         .build();
 
         assertNotNull(params);
@@ -521,7 +494,7 @@ class AnthropicChatFormatterTest extends AnthropicFormatterTestBase {
 
         List<MessageParam> result = formatter.format(List.of(msg));
 
-        ContentBlockParam document = result.get(0).content().asBlockParams().get(0);
+        ContentBlockParam document = result.get(0).content().asContentBlockParams().get(0);
         assertTrue(document.isDocument());
         assertTrue(document.asDocument().citations().orElseThrow().enabled().orElseThrow());
     }
@@ -543,7 +516,7 @@ class AnthropicChatFormatterTest extends AnthropicFormatterTestBase {
                         .build();
 
         ContentBlockParam document =
-                formatter.format(List.of(msg)).get(0).content().asBlockParams().get(0);
+                formatter.format(List.of(msg)).get(0).content().asContentBlockParams().get(0);
 
         assertTrue(document.isDocument());
         assertEquals("file-abc", document.asDocument().source().asFile().fileId());
@@ -558,12 +531,7 @@ class AnthropicChatFormatterTest extends AnthropicFormatterTestBase {
                 MessageCreateParams.builder()
                         .model("claude-test")
                         .maxTokens(32)
-                        .messages(
-                                List.of(
-                                        MessageParam.builder()
-                                                .role(MessageParam.Role.USER)
-                                                .content("hello")
-                                                .build()));
+                        .messages(List.of(MessageParam.ofUser("hello")));
         formatter.applySystemMessage(params, List.of(system));
         assertEquals("first\nsecond\n\nthird", params.build().system().orElseThrow().asString());
     }
@@ -586,7 +554,7 @@ class AnthropicChatFormatterTest extends AnthropicFormatterTestBase {
                         .format(List.of(error))
                         .get(0)
                         .content()
-                        .asBlockParams()
+                        .asContentBlockParams()
                         .get(0)
                         .asToolResult();
         assertEquals("failed-call", result.toolUseId());
@@ -626,7 +594,7 @@ class AnthropicChatFormatterTest extends AnthropicFormatterTestBase {
         assertTrue(
                 enabled.get(0)
                         .content()
-                        .asBlockParams()
+                        .asContentBlockParams()
                         .get(0)
                         .asDocument()
                         .citations()
@@ -636,7 +604,7 @@ class AnthropicChatFormatterTest extends AnthropicFormatterTestBase {
         assertTrue(
                 enabled.get(1)
                         .content()
-                        .asBlockParams()
+                        .asContentBlockParams()
                         .get(0)
                         .asToolResult()
                         .content()
@@ -652,7 +620,7 @@ class AnthropicChatFormatterTest extends AnthropicFormatterTestBase {
         assertTrue(
                 enabled.get(0)
                         .content()
-                        .asBlockParams()
+                        .asContentBlockParams()
                         .get(0)
                         .asDocument()
                         .citations()
@@ -663,7 +631,7 @@ class AnthropicChatFormatterTest extends AnthropicFormatterTestBase {
         assertTrue(
                 cached.get(0)
                         .content()
-                        .asBlockParams()
+                        .asContentBlockParams()
                         .get(0)
                         .asDocument()
                         .cacheControl()
@@ -671,7 +639,7 @@ class AnthropicChatFormatterTest extends AnthropicFormatterTestBase {
         assertTrue(
                 cached.get(0)
                         .content()
-                        .asBlockParams()
+                        .asContentBlockParams()
                         .get(0)
                         .asDocument()
                         .citations()

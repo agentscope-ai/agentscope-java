@@ -18,6 +18,7 @@ package io.agentscope.extensions.sandbox.e2b;
 import io.agentscope.harness.agent.filesystem.spec.SandboxFilesystemSpec;
 import io.agentscope.harness.agent.sandbox.SandboxClient;
 import io.agentscope.harness.agent.sandbox.SandboxClientOptions;
+import io.agentscope.harness.agent.sandbox.SandboxReleasePolicy;
 import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
 import io.agentscope.harness.agent.sandbox.snapshot.NoopSnapshotSpec;
 import io.agentscope.harness.agent.sandbox.snapshot.SandboxSnapshotSpec;
@@ -30,7 +31,14 @@ public class E2bFilesystemSpec extends SandboxFilesystemSpec {
     private SandboxClient<?> client;
     private final E2bSandboxClientOptions options = new E2bSandboxClientOptions();
     private SandboxSnapshotSpec snapshotSpec = new NoopSnapshotSpec();
-    private WorkspaceSpec defaultWorkspaceSpec = new WorkspaceSpec();
+    private WorkspaceSpec defaultWorkspaceSpec;
+    private boolean explicitWorkspaceRoot;
+
+    @Override
+    public E2bFilesystemSpec releasePolicy(SandboxReleasePolicy policy) {
+        super.releasePolicy(policy);
+        return this;
+    }
 
     public E2bFilesystemSpec client(SandboxClient<?> client) {
         this.client = client;
@@ -71,9 +79,16 @@ public class E2bFilesystemSpec extends SandboxFilesystemSpec {
         return this;
     }
 
+    /**
+     * Sets the execution and filesystem root (default {@code /home/user}). If a workspace
+     * specification also has an explicitly set root, it must match when the context is built.
+     *
+     * @param workspaceRoot absolute sandbox directory
+     * @return this spec
+     */
     public E2bFilesystemSpec workspaceRoot(String workspaceRoot) {
         options.setWorkspaceRoot(workspaceRoot);
-        defaultWorkspaceSpec.setRoot(workspaceRoot);
+        explicitWorkspaceRoot = true;
         return this;
     }
 
@@ -152,7 +167,7 @@ public class E2bFilesystemSpec extends SandboxFilesystemSpec {
     }
 
     /**
-     * Maximum number of snapshots created by this session that are kept on shutdown; {@code <= 0}
+     * Target number of snapshots created by this session kept after release; {@code <= 0}
      * disables pruning. Defaults to {@code 0} (disabled), matching the historical no-pruning
      * behaviour. See {@link E2bSandboxClientOptions#setSnapshotRetention(int)} for the full
      * contract.
@@ -167,6 +182,14 @@ public class E2bFilesystemSpec extends SandboxFilesystemSpec {
         return this;
     }
 
+    /**
+     * Supplies workspace layout and environment. An explicitly set root also sets the execution
+     * directory unless an explicit, matching {@link #workspaceRoot(String)} is supplied.
+     * An untouched default root inherits the execution directory.
+     *
+     * @param workspaceSpec workspace configuration, copied when building the context
+     * @return this spec
+     */
     public E2bFilesystemSpec workspaceSpec(WorkspaceSpec workspaceSpec) {
         this.defaultWorkspaceSpec = workspaceSpec;
         return this;
@@ -174,6 +197,7 @@ public class E2bFilesystemSpec extends SandboxFilesystemSpec {
 
     @Override
     protected SandboxClient<?> createClient() {
+        options.setWorkspaceRoot(resolveWorkspaceRoot());
         return client != null ? client : options.createClient();
     }
 
@@ -189,6 +213,31 @@ public class E2bFilesystemSpec extends SandboxFilesystemSpec {
 
     @Override
     protected WorkspaceSpec workspaceSpec() {
-        return defaultWorkspaceSpec;
+        WorkspaceSpec effective =
+                defaultWorkspaceSpec != null ? defaultWorkspaceSpec.copy() : new WorkspaceSpec();
+        effective.setRoot(resolveWorkspaceRoot());
+        return effective;
+    }
+
+    private String resolveWorkspaceRoot() {
+        String optionRoot = normalizeRoot(options.getWorkspaceRoot());
+        String specRoot =
+                defaultWorkspaceSpec != null && defaultWorkspaceSpec.isRootExplicitlySet()
+                        ? normalizeRoot(defaultWorkspaceSpec.getRoot())
+                        : null;
+        if (explicitWorkspaceRoot && specRoot != null && !optionRoot.equals(specRoot)) {
+            throw new IllegalArgumentException("workspaceRoot and workspaceSpec.root must match");
+        }
+        return specRoot != null ? specRoot : optionRoot;
+    }
+
+    private static String normalizeRoot(String root) {
+        if (root == null || root.isBlank() || !root.startsWith("/")) {
+            throw new IllegalArgumentException("E2B workspace root must be an absolute path");
+        }
+        while (root.length() > 1 && root.endsWith("/")) {
+            root = root.substring(0, root.length() - 1);
+        }
+        return root;
     }
 }
