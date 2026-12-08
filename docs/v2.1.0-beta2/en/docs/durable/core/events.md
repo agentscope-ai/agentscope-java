@@ -130,8 +130,8 @@ Durable stores two event classes internally and exposes one typed SDK stream:
 
 Applications consume the sealed `SessionStreamEvent` union: `Committed` wraps a `PublicEvent`,
 `PreviewStarted` announces a preview, `EventDelta` carries an opted-in increment, and
-`SnapshotReset` replaces local durable state after resynchronization. Only `Committed` contains a
-Durable cursor. `EventStreamOptions.deltas(...)` enables message, thinking or tool-argument previews for one
+`SnapshotReset` replaces local durable state after resynchronization. `Committed` and
+`SnapshotReset` carry a Durable cursor. Previews and deltas do not. `EventStreamOptions.deltas(...)` enables message, thinking or tool-argument previews for one
 stream connection; the default delivers durable facts only.
 
 ```java
@@ -241,8 +241,11 @@ least once. `SessionEventClient` remains available for hosts needing manual poll
 or an externally managed executor.
 
 `turn.subscribeEvents(options, listener)` delivers committed events and opted-in deltas on the same
-serialized observer worker. Only a `Committed` item advances `subscription.cursor()`; deltas are
-not retried after disconnect and must not update a durable projection. A final
+serialized observer worker. Committed events, snapshot resets and the scan progress of a filtered stream can all advance
+`subscription.cursor()`: after the callback handled a `Committed` or `SnapshotReset` item the cursor
+moves to its position, and a filtered subscription moves its cursor after scanning a page of events
+even when none of them matched. Live deltas do not advance the durable cursor, are not replayed after
+a disconnect and must not update a durable projection. A final
 `message.completed` remains authoritative if a client missed some or all previews.
 
 Rehydrate the Session with `runtime.getSession(sessionKey)`, then use

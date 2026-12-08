@@ -130,7 +130,7 @@ Durable 内部区分两类事件存储语义，对 SDK 用户提供一条强类�
 
 应用统一消费 sealed `SessionStreamEvent`：`Committed` 包装持久 `PublicEvent`，
 `PreviewStarted` 表示预览开始，`EventDelta` 携带显式订阅的增量，`SnapshotReset` 用于游标
-失效后的状态替换。只有 `Committed` 包含 Durable cursor。每条连接通过
+失效后的状态替换。`Committed` 和 `SnapshotReset` 带有 Durable cursor，预览和 delta 没有。每条连接通过
 `EventStreamOptions.deltas(...)` 显式启用消息、thinking 或工具参数预览，默认只交付持久事实。
 
 ```java
@@ -228,8 +228,10 @@ Run 快照仍带所属 Turn 的逻辑状态，投影只保留当前关联该 Run
 需要自行管理轮询或执行器的高级宿主仍可使用 `SessionEventClient`。
 
 `turn.subscribeEvents(options, listener)` 会在同一串行观察线程交付持久事件和显式订阅的 delta。
-只有 `Committed` 会推进 `subscription.cursor()`；delta 断线后不重试，也不能用于更新持久
-投影。客户端即使遗漏部分或全部预览，最终 `message.completed` 仍是权威结果。
+已提交事件、快照重建和过滤流的扫描进度都可能推进 `subscription.cursor()`：回调处理完一个
+`Committed` 或 `SnapshotReset` 后游标移到它的位置，带过滤条件的订阅扫描完一页事件后，
+即使其中没有匹配的事件，游标也会前进。实时 delta 不推进持久游标，断线后不会重放，也不能
+用于更新持久投影。客户端即使遗漏部分或全部预览，最终 `message.completed` 仍是权威结果。
 
 通过 `runtime.getSession(sessionKey)` 重新取得会话句柄，再使用
 `mainThread().getTurn(turnId)` 获取主 Thread 的任务；查询、历史和事件均不认领或执行任务。
