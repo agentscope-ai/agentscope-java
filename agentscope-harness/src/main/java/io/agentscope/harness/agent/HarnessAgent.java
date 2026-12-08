@@ -1616,6 +1616,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
         String planFileDir = PlanModeManager.DEFAULT_PLAN_DIR;
 
         ToolsConfig toolsConfigOverride;
+
         McpServerRegistrationListener mcpServerRegistrationListener;
 
         SandboxFilesystemSpec sandboxFilesystemSpec;
@@ -3551,6 +3552,11 @@ public class HarnessAgent implements Agent, AutoCloseable {
             // ---- Build inner ReActAgent ----
             inner.middleware(new HarnessToolBindings(Collections.unmodifiableMap(frameworkTools)));
             inner.toolkit(agentToolkit);
+            // Filter hook contributions before installation so no agent path can re-enable a
+            // tool the effective policy removed: root agent, general-purpose, and declared
+            // children all share one predicate. A null config allows every contribution.
+            ToolsConfig hookToolPolicy = resolvedToolsConfig;
+            inner.hookToolFilter(toolName -> ToolFilter.isAllowed(toolName, hookToolPolicy));
             ReActAgent delegate = inner.build();
             // Core adds tools during build; finish ownership before exposing the agent.
             captureFrameworkTools(delegate.getToolkit(), coreInheritedNames, frameworkTools);
