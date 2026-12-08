@@ -103,6 +103,16 @@ public class OpenSandboxClient implements SandboxClient<OpenSandboxClientOptions
         }
     }
 
+    /**
+     * OpenSandbox supports reusing live instances between SDK-managed calls. {@code start()}
+     * refreshes the provider timeout on every resume, {@code stop()} only closes the connection,
+     * and {@code shutdown()}/{@code delete()} remain destructive.
+     */
+    @Override
+    public boolean supportsRetention() {
+        return true;
+    }
+
     @Override
     public String serializeState(SandboxState state) {
         try {
@@ -167,6 +177,9 @@ public class OpenSandboxClient implements SandboxClient<OpenSandboxClientOptions
         }
         if (call.isRequestTimeoutSecondsSet()) {
             merged.setRequestTimeoutSeconds(call.getRequestTimeoutSeconds());
+        }
+        if (call.isRenewalExtendSecondsSet()) {
+            merged.setRenewalExtendSeconds(call.getRenewalExtendSeconds());
         }
         if (call.isUseServerProxySet()) {
             merged.setUseServerProxy(call.isUseServerProxy());

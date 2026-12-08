@@ -67,6 +67,11 @@ class OpenSandboxClientTest {
     }
 
     @Test
+    void supportsRetentionForReusingLiveSandboxes() {
+        assertTrue(new OpenSandboxClient().supportsRetention());
+    }
+
+    @Test
     void resumeRejectsAnotherProviderState() {
         OpenSandboxClient client = new OpenSandboxClient();
 
@@ -89,6 +94,7 @@ class OpenSandboxClientTest {
         call.setSandboxTimeoutSeconds(901);
         call.setReadyTimeoutSeconds(41);
         call.setRequestTimeoutSeconds(42);
+        call.setRenewalExtendSeconds(600);
         call.setUseServerProxy(true);
         SandboxSnapshot snapshot = mock(SandboxSnapshot.class);
 
@@ -106,6 +112,7 @@ class OpenSandboxClientTest {
         assertEquals("call-key", sdk.lastOptions.getApiKey());
         assertEquals(41, sdk.lastOptions.getReadyTimeoutSeconds());
         assertEquals(42, sdk.lastOptions.getRequestTimeoutSeconds());
+        assertEquals(600, sdk.lastOptions.getRenewalExtendSeconds());
         assertTrue(sdk.lastOptions.isUseServerProxy());
     }
 
@@ -115,6 +122,7 @@ class OpenSandboxClientTest {
         defaults.setEndpoint("https://sandbox.example.com:8443");
         defaults.setApiKey("default-key");
         defaults.setImage("ubuntu:24.04");
+        defaults.setRenewalExtendSeconds(300);
         defaults.setUseServerProxy(true);
         RecordingSdk sdk = new RecordingSdk();
         OpenSandboxClient client = new OpenSandboxClient(defaults, null, sdk);
@@ -127,7 +135,23 @@ class OpenSandboxClientTest {
         assertEquals("https://sandbox.example.com:8443", sdk.lastOptions.getEndpoint());
         assertEquals("call-key", sdk.lastOptions.getApiKey());
         assertEquals("ubuntu:24.04", sdk.lastOptions.getImage());
+        assertEquals(300, sdk.lastOptions.getRenewalExtendSeconds());
         assertTrue(sdk.lastOptions.isUseServerProxy());
+    }
+
+    @Test
+    void explicitZeroRenewalDisablesConfiguredDefault() throws Exception {
+        OpenSandboxClientOptions defaults = new OpenSandboxClientOptions();
+        defaults.setRenewalExtendSeconds(600);
+        RecordingSdk sdk = new RecordingSdk();
+        OpenSandboxClient client = new OpenSandboxClient(defaults, null, sdk);
+        OpenSandboxClientOptions call = new OpenSandboxClientOptions();
+        call.setRenewalExtendSeconds(0);
+
+        OpenSandbox sandbox = (OpenSandbox) client.create(workspace("/workspace"), null, call);
+        sandbox.start();
+
+        assertEquals(0, sdk.lastOptions.getRenewalExtendSeconds());
     }
 
     @Test
@@ -295,6 +319,9 @@ class OpenSandboxClientTest {
 
                 @Override
                 public void write(String absolutePath, byte[] content) {}
+
+                @Override
+                public void renew(java.time.Duration timeout) {}
 
                 @Override
                 public void close() {}

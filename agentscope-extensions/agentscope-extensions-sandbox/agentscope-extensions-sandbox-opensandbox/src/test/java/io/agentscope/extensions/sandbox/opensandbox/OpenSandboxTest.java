@@ -18,6 +18,7 @@ package io.agentscope.extensions.sandbox.opensandbox;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -28,6 +29,7 @@ import io.agentscope.harness.agent.sandbox.layout.BindMountEntry;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -66,6 +68,65 @@ class OpenSandboxTest {
 
         assertEquals(1, fixture.sdk.handle.closeCalls);
         assertFalse(fixture.state.isWorkspaceRootReady());
+    }
+
+    @Test
+    void ownedResumeRenewsProviderTimeout() throws Exception {
+        Fixture fixture = fixture();
+        fixture.state.setSandboxId("retained");
+        fixture.state.setSandboxTimeoutSeconds(900);
+
+        fixture.sandbox.start();
+
+        assertEquals(1, fixture.sdk.connectCalls);
+        assertEquals(List.of(Duration.ofSeconds(900)), fixture.sdk.handle.renewedTimeouts);
+    }
+
+    @Test
+    void nonOwnedResumeDoesNotRenewProviderTimeout() throws Exception {
+        Fixture fixture = fixture();
+        fixture.state.setSandboxId("external");
+        fixture.state.setSandboxOwned(false);
+
+        fixture.sandbox.start();
+
+        assertEquals(1, fixture.sdk.connectCalls);
+        assertTrue(fixture.sdk.handle.renewedTimeouts.isEmpty());
+    }
+
+    @Test
+    void createDoesNotRenewProviderTimeout() throws Exception {
+        Fixture fixture = fixture();
+
+        fixture.sandbox.start();
+
+        assertEquals(1, fixture.sdk.createCalls);
+        assertTrue(fixture.sdk.handle.renewedTimeouts.isEmpty());
+    }
+
+    @Test
+    void renewFailureClosesConnectedHandle() {
+        Fixture fixture = fixture();
+        fixture.state.setSandboxId("retained");
+        fixture.sdk.handle.renewFailure = new IOException("renew failed");
+
+        assertThrows(IOException.class, fixture.sandbox::start);
+
+        assertEquals(1, fixture.sdk.handle.closeCalls);
+        assertEquals(0, fixture.sdk.createCalls);
+    }
+
+    @Test
+    void notFoundFromRenewDoesNotRecreateSandbox() {
+        Fixture fixture = fixture();
+        fixture.state.setSandboxId("retained");
+        fixture.sdk.handle.renewFailure = new NotFoundException();
+
+        assertThrows(NotFoundException.class, fixture.sandbox::start);
+
+        assertEquals(1, fixture.sdk.connectCalls);
+        assertEquals(0, fixture.sdk.createCalls);
+        assertEquals("retained", fixture.state.getSandboxId());
     }
 
     @Test
@@ -112,6 +173,8 @@ class OpenSandboxTest {
 
         assertEquals(1, fixture.sdk.handle.closeCalls);
         assertEquals(List.of("created-id"), fixture.sdk.killedIds);
+        assertNull(fixture.state.getSandboxId());
+        assertFalse(fixture.state.isWorkspaceRootReady());
     }
 
     @Test
@@ -444,8 +507,10 @@ class OpenSandboxTest {
         private ExecResult nextResult = new ExecResult(0, "", "", false);
         private String failCommandContains;
         private Exception closeFailure;
+        private Exception renewFailure;
         private ThrowingRunnable readCloseAction;
         private int closeCalls;
+        private final List<Duration> renewedTimeouts = new ArrayList<>();
 
         @Override
         public String id() {
@@ -489,6 +554,12 @@ class OpenSandboxTest {
         @Override
         public void write(String absolutePath, byte[] content) {
             files.put(absolutePath, content.clone());
+        }
+
+        @Override
+        public void renew(Duration timeout) throws Exception {
+            if (renewFailure != null) throw renewFailure;
+            renewedTimeouts.add(timeout);
         }
 
         @Override

@@ -93,6 +93,7 @@ class OpenSandboxClientOptionsTest {
         assertEquals(600, options.getSandboxTimeoutSeconds());
         assertEquals(30, options.getReadyTimeoutSeconds());
         assertEquals(30, options.getRequestTimeoutSeconds());
+        assertEquals(0, options.getRenewalExtendSeconds());
     }
 
     @Test
@@ -148,6 +149,23 @@ class OpenSandboxClientOptionsTest {
     }
 
     @Test
+    void renewalExtendSecondsAcceptsOnlyZeroOrServerBounds() {
+        OpenSandboxClientOptions options = new OpenSandboxClientOptions();
+
+        options.setRenewalExtendSeconds(0);
+        assertEquals(0, options.getRenewalExtendSeconds());
+        options.setRenewalExtendSeconds(300);
+        assertEquals(300, options.getRenewalExtendSeconds());
+        options.setRenewalExtendSeconds(86400);
+        assertEquals(86400, options.getRenewalExtendSeconds());
+
+        assertThrows(IllegalArgumentException.class, () -> options.setRenewalExtendSeconds(1));
+        assertThrows(IllegalArgumentException.class, () -> options.setRenewalExtendSeconds(299));
+        assertThrows(IllegalArgumentException.class, () -> options.setRenewalExtendSeconds(86401));
+        assertThrows(IllegalArgumentException.class, () -> options.setRenewalExtendSeconds(-1));
+    }
+
+    @Test
     void createClientReturnsOpenSandboxClient() {
         assertInstanceOf(OpenSandboxClient.class, new OpenSandboxClientOptions().createClient());
     }
@@ -163,6 +181,7 @@ class OpenSandboxClientOptionsTest {
         source.setSandboxTimeoutSeconds(901);
         source.setReadyTimeoutSeconds(41);
         source.setRequestTimeoutSeconds(42);
+        source.setRenewalExtendSeconds(600);
         source.setUseServerProxy(true);
 
         OpenSandboxClientOptions copy = OpenSandboxClientOptions.copyOf(source);
@@ -176,6 +195,7 @@ class OpenSandboxClientOptionsTest {
         assertEquals(901, copy.getSandboxTimeoutSeconds());
         assertEquals(41, copy.getReadyTimeoutSeconds());
         assertEquals(42, copy.getRequestTimeoutSeconds());
+        assertEquals(600, copy.getRenewalExtendSeconds());
         assertTrue(copy.isUseServerProxy());
     }
 
@@ -195,6 +215,7 @@ class OpenSandboxClientOptionsTest {
         assertFalse(copy.isSandboxTimeoutSecondsSet());
         assertFalse(copy.isReadyTimeoutSecondsSet());
         assertFalse(copy.isRequestTimeoutSecondsSet());
+        assertFalse(copy.isRenewalExtendSecondsSet());
         assertFalse(copy.isUseServerProxySet());
     }
 }

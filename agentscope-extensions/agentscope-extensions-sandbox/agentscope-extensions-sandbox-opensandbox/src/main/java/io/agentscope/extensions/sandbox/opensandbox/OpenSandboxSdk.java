@@ -17,6 +17,7 @@ package io.agentscope.extensions.sandbox.opensandbox;
 
 import io.agentscope.harness.agent.sandbox.ExecResult;
 import java.io.InputStream;
+import java.time.Duration;
 
 /** Package-private boundary that keeps the provider testable without a remote service. */
 interface OpenSandboxSdk {
@@ -38,5 +39,8 @@ interface OpenSandboxSdk {
         InputStream read(String absolutePath) throws Exception;
 
         void write(String absolutePath, byte[] content) throws Exception;
+
+        /** Moves the sandbox expiration to at least {@code timeout} from now. */
+        void renew(Duration timeout) throws Exception;
     }
 }

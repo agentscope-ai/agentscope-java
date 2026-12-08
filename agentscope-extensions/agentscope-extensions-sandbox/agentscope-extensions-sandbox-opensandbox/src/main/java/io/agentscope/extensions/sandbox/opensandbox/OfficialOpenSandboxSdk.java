@@ -23,6 +23,8 @@ import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.Execution;
 import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.OutputMessage;
 import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.RunCommandRequest;
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.WriteEntry;
+import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.RenewalPolicy;
+import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxLifecycle;
 import io.agentscope.harness.agent.sandbox.ExecResult;
 import java.io.InputStream;
 import java.time.Duration;
@@ -43,16 +45,24 @@ final class OfficialOpenSandboxSdk implements OpenSandboxSdk {
 
     @Override
     public Handle create(OpenSandboxState state, OpenSandboxClientOptions options) {
-        Sandbox sandbox =
+        Sandbox.Builder builder =
                 Sandbox.builder()
                         .image(state.getImage())
                         .entrypoint(state.getEntrypoint())
                         .resource(state.getResourceLimits())
                         .timeout(Duration.ofSeconds(state.getSandboxTimeoutSeconds()))
                         .readyTimeout(Duration.ofSeconds(options.getReadyTimeoutSeconds()))
-                        .connectionConfig(config(options))
-                        .build();
-        return new HandleImpl(sandbox);
+                        .connectionConfig(config(options));
+        if (options.getRenewalExtendSeconds() > 0) {
+            builder.lifecycle(
+                    SandboxLifecycle.builder()
+                            .renewalPolicy(
+                                    RenewalPolicy.builder()
+                                            .extendSeconds(options.getRenewalExtendSeconds())
+                                            .build())
+                            .build());
+        }
+        return new HandleImpl(builder.build());
     }
 
     @Override
@@ -134,6 +144,11 @@ final class OfficialOpenSandboxSdk implements OpenSandboxSdk {
         public void write(String absolutePath, byte[] content) {
             sandbox.files()
                     .writeFile(WriteEntry.builder().path(absolutePath).data(content).build());
+        }
+
+        @Override
+        public void renew(Duration timeout) {
+            sandbox.renew(timeout);
         }
 
         @Override

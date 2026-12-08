@@ -24,6 +24,7 @@ import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -35,6 +36,7 @@ import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.Execution;
 import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.ExecutionLogs;
 import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.OutputMessage;
 import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.RunCommandRequest;
+import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxLifecycle;
 import com.alibaba.opensandbox.sandbox.domain.services.Commands;
 import com.alibaba.opensandbox.sandbox.domain.services.Filesystem;
 import io.agentscope.harness.agent.sandbox.ExecResult;
@@ -45,6 +47,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 
 class OfficialOpenSandboxSdkTest {
@@ -85,6 +88,53 @@ class OfficialOpenSandboxSdkTest {
                                                             .equals(config.getRequestTimeout())
                                                     && config.getUseServerProxy()));
         }
+    }
+
+    @Test
+    void createDeclaresRenewalPolicyOnlyWhenConfigured() {
+        OpenSandboxState state = new OpenSandboxState();
+        Sandbox.Builder builder = mock(Sandbox.Builder.class, RETURNS_SELF);
+        Sandbox official = mock(Sandbox.class);
+        when(builder.build()).thenReturn(official);
+        OpenSandboxClientOptions enabled = options();
+        enabled.setRenewalExtendSeconds(600);
+
+        try (MockedStatic<Sandbox> sandboxClass = mockStatic(Sandbox.class)) {
+            sandboxClass.when(Sandbox::builder).thenReturn(builder);
+
+            new OfficialOpenSandboxSdk().create(state, enabled);
+
+            ArgumentCaptor<SandboxLifecycle> lifecycle =
+                    ArgumentCaptor.forClass(SandboxLifecycle.class);
+            verify(builder).lifecycle(lifecycle.capture());
+            assertEquals(600, lifecycle.getValue().getRenewalPolicy().getExtendSeconds());
+        }
+    }
+
+    @Test
+    void createOmitsLifecycleWhenRenewalPolicyIsDisabled() {
+        OpenSandboxState state = new OpenSandboxState();
+        Sandbox.Builder builder = mock(Sandbox.Builder.class, RETURNS_SELF);
+        Sandbox official = mock(Sandbox.class);
+        when(builder.build()).thenReturn(official);
+
+        try (MockedStatic<Sandbox> sandboxClass = mockStatic(Sandbox.class)) {
+            sandboxClass.when(Sandbox::builder).thenReturn(builder);
+
+            new OfficialOpenSandboxSdk().create(state, options());
+
+            verify(builder, never()).lifecycle(any(SandboxLifecycle.class));
+        }
+    }
+
+    @Test
+    void handleRenewMovesSandboxExpiration() throws Exception {
+        Sandbox official = mock(Sandbox.class);
+        OpenSandboxSdk.Handle handle = newHandle(official);
+
+        handle.renew(Duration.ofSeconds(900));
+
+        verify(official).renew(Duration.ofSeconds(900));
     }
 
     @Test
