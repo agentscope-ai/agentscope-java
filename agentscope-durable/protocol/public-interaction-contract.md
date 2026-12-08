@@ -3,7 +3,7 @@
 [English](public-interaction-contract.en.md)
 
 机器可执行格式见 [schema.json](schema.json)，应用接入见
-[Java 使用指南](../../docs/dev/zh/docs/harness/durable.md)。只支持当前契约，不保留旧入口、
+[Java 使用指南](../../docs/dev/zh/docs/durable/index.md)。只支持当前契约，不保留旧入口、
 格式转换、双协议或兼容分支。版本不匹配明确拒绝；幂等、fencing 与恢复保证不因此削弱。
 
 ## 1. 统一概念与生命周期
@@ -66,7 +66,6 @@ Java 是它的绑定；其他语言可使用自己的 Future/Promise、回调或
 | snapshot | session、可选 filter | 与 sequence/cursor 一致且按范围过滤的 Snapshot |
 | events | session、cursor、limit、可选 filter | EventPage 包含 events、cursor、highWatermark、scannedSequence 和 highWatermarkSequence |
 | eventsBefore | session、cursor、limit | 最新事件优先，严格早于 cursor。cursor 为 null 时从最新保留事件开始 |
-| toolOutput | session、threadId、turnId、executionId、offset | 指定字节边界的已受理输出页 |
 | getToolExecution | session、threadId、turnId、callId 或 executionId（两者选一） | 已提交的工具执行视图 |
 | checkpoints | session、threadId、after、limit | CheckpointMetadata 列表；after 是 Thread checkpoint 位置，非事件游标 |
 | restore | session、threadId、position、expectedPosition、requestId | CommitReceipt |
@@ -173,14 +172,14 @@ AgentScope 的公开文本取自 middleware 处理后的原生 presentation/text
 工具调用视图统一放在 snapshot.projection.tools，键为 `tool:` + hash([threadId, turnId, callId])，
 hash 使用同一 DurableJson 规范摘要。本地和 Hands 工具采用同一调用视图；只有真实外部执行
 携带 executionId。视图保留 threadId、turnId、关联 Run/Step、首次 sequence 和合并后的 data。
-data 中 name/arguments 是公开工具请求，content 是结果，progress 是已提交的进度内容；
+data 中 name/arguments 是公开工具请求，content 是结果；
 不从原生执行参数中暴露宿主注入的凭据或配置。结果已接收与 applied 仍然分开。
 
 Hands 的 `ExecutionRequest.call.origin` 是最初提交工具意图的 `{runId, stepId}`；
 独立于调用记录的自定义执行可以显式为 null，辅助操作的 stepId 可以为 null。
 AgentScope adapter 从每条原生交互事实取得来源，同批多个 Step 的工具不会被归到最后一个 Step。
 来源参与完整请求摘要，重投、接管、批处理和 Sandbox 路由均保留该来源；同一 executionId 改变来源会被拒绝。
-`tool.requested/dispatching/progress/result.accepted/output` 的事件关联指向原始位置。
+`tool.requested/dispatching/result.accepted` 的事件关联指向原始位置。
 
 提交结果应用使用 `appliedResults: [{executionId, appliedAt: {runId, stepId}}]`，
 与 checkpoint 同事务保存；活跃 Agent 调用必须提交应用位置。宿主在调用结束后结清结果时
@@ -192,18 +191,17 @@ appliedAt 为 null，不虚构 Run/Step。
 | 调用事件 | 载荷与作用 |
 | --- | --- |
 | tool.call.updated | callId、status；可附 name、arguments、messageId、content、reason。状态为 REQUESTED/RUNNING/WAITING/SUCCEEDED/FAILED/CANCELLED/DENIED/UNKNOWN |
-| tool.call.progress | callId、content；追加公开进度，不作为模型工具结果；终态后的迟到进度不重新打开调用 |
 
-tool.requested/dispatching/progress/result.accepted/result.applied/output 记录外部执行链路，
+tool.requested/dispatching/result.accepted/result.applied 记录外部执行链路，
 并按 callId 合入同一视图。UNKNOWN 表示执行结果不确定，不能解释为可安全重试或已取消。
 
 核心事件族：session.created/closed；thread.created/closed；turn.*；run.prepared/started/ended/lost；step.started/phase_changed/ended；signal.accepted/applied/withdrawn；interaction.requested/resolved；
-message.completed；tool.call.updated/progress；tool.requested/dispatching/progress/result.accepted/result.applied；
-tool.output/output.gap；artifact.published；checkpoint.restored；turn.recovery。
+message.completed；tool.call.updated；tool.requested/dispatching/progress/result.accepted/result.applied；
+artifact.published；checkpoint.restored；turn.recovery。
 
-持久输出事件记录封闭范围或缺口。客户端用带作用域的 executionId 调用 `toolOutput`，
-从零开始按 `nextOffset` 读取已受理的输出页。按需订阅的 `tool.output.delta` 预览
-携带 Base64 字节、调用身份、attempt、revision 和偏移。实时帧无事件游标。
+Hands 将展示用的输出和进度直接发给订阅了 `tool.output.delta` 和 `tool.progress.delta` 的客户端。
+输出包含 Base64 字节和偏移。executionId、workerGeneration 和 previewSequence 标识实时流。
+重连后客户端按持久游标恢复决策事件。预览帧没有恢复游标；需要保留的输出可在最终结果中返回制品引用。
 应用扩展使用 `x.<namespace>.<name>`，不能替代核心生命周期事实。
 
 Session/Thread 创建与关闭在资源事务中产生对应事件；创建 Session 同时产生主 Thread 的

@@ -293,42 +293,32 @@ public final class EventProjection {
                         ? (ObjectNode) DurableJson.value(Map.of())
                         : (ObjectNode) previous.path("data").deepCopy();
         String oldStatus = data.path("status").asText();
-        if (event.type().equals("tool.call.progress")) {
-            if (terminalTool(oldStatus)) return;
-            data.put("callId", incoming.path("callId").asText());
-            data.set("progress", incoming.path("content").deepCopy());
-            data.put("status", "RUNNING");
-        } else {
-            var oldContent = data.get("content");
-            data.setAll((ObjectNode) incoming);
-            if (incoming.has("arguments"))
-                data.put("argumentsText", incoming.path("arguments").toString());
-            if (event.type().equals("tool.requested")) {
-                var call = incoming.path("call");
-                for (String field : List.of("callId", "name", "arguments", "origin"))
-                    data.set(field, call.path(field).deepCopy());
-                data.put("status", "REQUESTED");
-            } else if (event.type().equals("tool.dispatching")) data.put("status", "DISPATCHED");
-            else if (event.type().equals("tool.progress")) {
-                var result = incoming.path("result");
-                String state = result.path("state").asText();
-                data.put("status", "PENDING".equals(state) ? "DISPATCHED" : state);
-                if (result.hasNonNull("result"))
-                    data.set("providerProgress", result.path("result").deepCopy());
-            } else if (event.type().equals("tool.result.accepted"))
-                data.put("status", incoming.path("result").path("state").asText());
-            else if (event.type().equals("tool.result.applied")) data.put("applied", true);
-            if (!data.has("origin")
-                    && "REQUESTED".equals(incoming.path("status").asText())
-                    && event.runId() != null)
-                data.set(
-                        "origin", DurableJson.value(new RunStepRef(event.runId(), event.stepId())));
-            String status = data.path("status").asText();
-            if (terminalTool(oldStatus) && !terminalTool(status)
-                    || "REQUESTED".equals(status) && !oldStatus.isEmpty()) {
-                data.put("status", oldStatus);
-                if (oldContent != null) data.set("content", oldContent);
-            }
+        var oldContent = data.get("content");
+        data.setAll((ObjectNode) incoming);
+        if (incoming.has("arguments"))
+            data.put("argumentsText", incoming.path("arguments").toString());
+        if (event.type().equals("tool.requested")) {
+            var call = incoming.path("call");
+            for (String field : List.of("callId", "name", "arguments", "origin"))
+                data.set(field, call.path(field).deepCopy());
+            data.put("status", "REQUESTED");
+        } else if (event.type().equals("tool.dispatching")) data.put("status", "DISPATCHED");
+        else if (event.type().equals("tool.progress")) {
+            var result = incoming.path("result");
+            String state = result.path("state").asText();
+            data.put("status", "PENDING".equals(state) ? "DISPATCHED" : state);
+        } else if (event.type().equals("tool.result.accepted"))
+            data.put("status", incoming.path("result").path("state").asText());
+        else if (event.type().equals("tool.result.applied")) data.put("applied", true);
+        if (!data.has("origin")
+                && "REQUESTED".equals(incoming.path("status").asText())
+                && event.runId() != null)
+            data.set("origin", DurableJson.value(new RunStepRef(event.runId(), event.stepId())));
+        String status = data.path("status").asText();
+        if (terminalTool(oldStatus) && !terminalTool(status)
+                || "REQUESTED".equals(status) && !oldStatus.isEmpty()) {
+            data.put("status", oldStatus);
+            if (oldContent != null) data.set("content", oldContent);
         }
         var value =
                 (ObjectNode)

@@ -29,6 +29,7 @@ import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.codec.ServerSentEvent;
@@ -36,6 +37,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.server.ResponseStatusException;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
@@ -194,7 +196,7 @@ public class ChatCompletionsController {
                             });
         } catch (IllegalArgumentException e) {
             log.error("Invalid request: requestId={}", requestId, e);
-            return Mono.error(e);
+            throw badRequest(e);
         } catch (Exception e) {
             log.error("Error creating agent or processing request: requestId={}", requestId, e);
             return Mono.error(new RuntimeException("Failed to process request", e));
@@ -281,7 +283,7 @@ public class ChatCompletionsController {
                             });
         } catch (IllegalArgumentException e) {
             log.error("Invalid streaming request: requestId={}", requestId, e);
-            return Flux.error(e);
+            throw badRequest(e);
         } catch (Exception e) {
             log.error(
                     "Error creating agent or processing streaming request: requestId={}",
@@ -289,5 +291,16 @@ public class ChatCompletionsController {
                     e);
             return Flux.error(new RuntimeException("Failed to process streaming request", e));
         }
+    }
+
+    /**
+     * Wraps a request conversion failure as HTTP 400. It is thrown before any publisher is returned
+     * so that the status is not committed as 200 by the async or SSE response handling.
+     *
+     * @param cause The conversion failure
+     * @return An exception that Spring MVC maps to HTTP 400
+     */
+    private static ResponseStatusException badRequest(IllegalArgumentException cause) {
+        return new ResponseStatusException(HttpStatus.BAD_REQUEST, cause.getMessage(), cause);
     }
 }

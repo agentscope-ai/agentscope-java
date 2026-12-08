@@ -18,6 +18,7 @@ package io.agentscope.durable.agentscope;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import io.agentscope.core.ReActAgent;
+import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.AgentExecutionHost;
 import io.agentscope.core.agent.RunOutcome;
 import io.agentscope.core.agent.RuntimeContext;
@@ -40,7 +41,6 @@ import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.UserMessage;
 import io.agentscope.core.model.ExecutionConfig;
 import io.agentscope.core.state.AgentState;
-import io.agentscope.core.tool.ToolBase;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.util.JsonUtils;
@@ -82,12 +82,11 @@ import java.util.UUID;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import reactor.core.publisher.Flux;
-import reactor.core.publisher.Mono;
 
 /**
  * Embeds the native AgentScope loop. Factories return a fresh Agent builder; the adapter installs
- * invocation-scoped persistence before building the Agent. Register externally executed tools as
- * schema-only tools; native permission checks still turn first.
+ * invocation-scoped persistence before building the Agent. Routed tools pass native permission checks before dispatch.
+ * Their schemas can come from a frozen binding or a registered Toolkit tool.
  */
 public final class AgentScopeAdapter implements HarnessAdapter {
 
@@ -101,10 +100,29 @@ public final class AgentScopeAdapter implements HarnessAdapter {
 
         ThreadJournal log(RuntimeContext context);
 
+        ToolResultBlock replay(ToolUseBlock call, RuntimeContext context);
+
         Flux<AgentEvent> stream(List<Msg> input, RuntimeContext context);
 
         @Override
         void close();
+    }
+
+    private static ToolResultBlock replayNative(
+            Toolkit toolkit, Agent agent, ToolUseBlock call, RuntimeContext context) {
+        if (toolkit.getTool(call.getName()) == null || toolkit.isExternalTool(call.getName())) {
+            return null;
+        }
+        return toolkit.callTool(
+                        ToolCallParam.builder()
+                                .toolUseBlock(call)
+                                .input(call.getInput())
+                                .agent(agent)
+                                .runtimeContext(context)
+                                .propagateErrors(true)
+                                .build())
+                .map(result -> result.withState(result.completedState()))
+                .block();
     }
 
     @Override
@@ -121,6 +139,8 @@ public final class AgentScopeAdapter implements HarnessAdapter {
     private final Function<InvocationBinding, NativeAgent> factory;
     private final Map<String, String> executors;
     private final Map<String, ToolBinding> bindings;
+    private final Map<String, NativeToolRecovery.Replay> replay;
+    private final NativeToolRecovery.ModelCheck modelCheck;
     private final ModelExecutions modelExecutions;
     private final String modelRoute;
     private final Duration replyTimeout;
@@ -138,7 +158,9 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 null,
                 ExecutionConfig.MODEL_DEFAULTS.getTimeout(),
                 AgentScopeToolHooks.NONE,
-                ThinkingPolicy.DISABLED);
+                ThinkingPolicy.DISABLED,
+                Map.of(),
+                null);
     }
 
     private AgentScopeAdapter(
@@ -149,7 +171,11 @@ public final class AgentScopeAdapter implements HarnessAdapter {
             String modelRoute,
             Duration replyTimeout,
             AgentScopeToolHooks toolHooks,
-            ThinkingPolicy thinking) {
+            ThinkingPolicy thinking,
+            Map<String, NativeToolRecovery.Replay> replay,
+            NativeToolRecovery.ModelCheck modelCheck) {
+        this.replay = Map.copyOf(replay);
+        this.modelCheck = modelCheck;
         this.thinking = Objects.requireNonNull(thinking);
         this.replyTimeout = replyTimeout;
         this.modelExecutions = modelExecutions;
@@ -170,7 +196,9 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 modelRoute,
                 replyTimeout,
                 hooks,
-                thinking);
+                thinking,
+                replay,
+                modelCheck);
     }
 
     public AgentScopeAdapter withThinking(ThinkingPolicy policy) {
@@ -182,7 +210,27 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 modelRoute,
                 replyTimeout,
                 toolHooks,
-                policy);
+                policy,
+                replay,
+                modelCheck);
+    }
+
+    /** Configure native dispatches by tool name. Unlisted tools default to NEVER. */
+    public AgentScopeAdapter withNativeToolRecovery(
+            Map<String, NativeToolRecovery.Replay> policies, NativeToolRecovery.ModelCheck check) {
+        if (policies.keySet().stream().anyMatch(executors::containsKey))
+            throw new IllegalArgumentException("Replay policies apply only to native tools");
+        return new AgentScopeAdapter(
+                factory,
+                executors,
+                bindings,
+                modelExecutions,
+                modelRoute,
+                replyTimeout,
+                toolHooks,
+                thinking,
+                policies,
+                check);
     }
 
     /** Hand off reasoning to a lease-based Model Worker. */
@@ -202,7 +250,9 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 DurableJson.text(route, "model route"),
                 replyTimeout,
                 toolHooks,
-                thinking);
+                thinking,
+                replay,
+                modelCheck);
     }
 
     /** Registers schemas from the same immutable definitions used by the remote worker. */
@@ -314,6 +364,10 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                             return agent.threadJournal(context);
                         }
 
+                        public ToolResultBlock replay(ToolUseBlock call, RuntimeContext context) {
+                            return replayNative(agent.getToolkit(), agent, call, context);
+                        }
+
                         public Flux<AgentEvent> stream(List<Msg> input, RuntimeContext context) {
                             return agent.streamEvents(input, context);
                         }
@@ -369,6 +423,10 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                             return agent.threadJournal(context);
                         }
 
+                        public ToolResultBlock replay(ToolUseBlock call, RuntimeContext context) {
+                            return replayNative(agent.getToolkit(), agent, call, context);
+                        }
+
                         public Flux<AgentEvent> stream(List<Msg> input, RuntimeContext context) {
                             return agent.streamEvents(input, context);
                         }
@@ -389,37 +447,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 throw new DurableException(
                         DurableException.Code.INCOMPATIBLE,
                         "Missing schema for routed tool: " + name);
-            if (toolkit.isExternalTool(name)) continue;
-            toolkit.replaceAgentTool(
-                    new ToolBase(
-                            ToolBase.builder()
-                                    .name(tool.getName())
-                                    .description(tool.getDescription())
-                                    .inputSchema(tool.getParameters())
-                                    .externalTool(true)
-                                    .readOnly(tool.isReadOnly())
-                                    .returnDirect(tool.isReturnDirect())
-                                    .concurrencySafe(true)) {
-                        @Override
-                        public Boolean getStrict() {
-                            return tool.getStrict();
-                        }
-
-                        @Override
-                        public Boolean getDeferLoading() {
-                            return tool.getDeferLoading();
-                        }
-
-                        @Override
-                        public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
-                            return Mono.just(ToolResultBlock.suspended(param.getToolUseBlock()));
-                        }
-
-                        @Override
-                        public Map<String, Object> getOutputSchema() {
-                            return tool.getOutputSchema();
-                        }
-                    });
+            toolkit.routeExternally(name);
         }
     }
 
@@ -441,11 +469,36 @@ public final class AgentScopeAdapter implements HarnessAdapter {
         var turnId = context.lease().turnId();
         BackendThreadJournal log;
         try (var timing = PreparationTiming.start("journal.restore", turnId)) {
-            log = new BackendThreadJournal(context, executors, bindings, thinking);
+            log = new BackendThreadJournal(context, executors, bindings, thinking, replay);
         }
-        if (log.hasUnsettledNativeTools(turnId)
-                && resolveNativeToolOutcomes(context, log, JournalProjection.read(log)) == null)
-            return;
+        var nativeCalls = new HashSet<String>();
+        var dispatches = new ArrayList<NativeToolRecovery.Dispatch>();
+        if (log.hasUnsettledNativeTools(turnId)) {
+            var projection = JournalProjection.read(log);
+            if (frame.signals().stream()
+                    .anyMatch(
+                            signal ->
+                                    WaitCondition.NATIVE_TOOL_RECONCILIATION.equals(
+                                            signal.key()))) {
+                if (resolveNativeToolOutcomes(context, log, projection) == null) return;
+            } else {
+                nativeCalls.addAll(projection.uncertainToolCalls());
+                frame.tools().forEach(tool -> nativeCalls.remove(tool.request().call().callId()));
+                for (var event : log.scan(log.recoveryPosition(), log.head().seq())) {
+                    if ("tool/dispatch".equals(event.type())
+                            && turnId.equals(event.turnId())
+                            && nativeCalls.contains(event.data().get("toolCallId"))) {
+                        var dispatch = NativeToolRecovery.dispatch(frame.definition().key(), event);
+                        if (dispatch.replay() == NativeToolRecovery.Replay.SAFE
+                                || modelCheck != null) dispatches.add(dispatch);
+                    }
+                }
+                if (!nativeCalls.isEmpty() && dispatches.isEmpty()) {
+                    parkNativeToolOutcomes(context, nativeCalls);
+                    return;
+                }
+            }
+        }
         var hooks =
                 new ToolHookJournal(toolHooks, frame.definition(), context.lease().turnId(), log);
         var host =
@@ -592,6 +645,53 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                         DurableException.Code.INCOMPATIBLE,
                         "Adapter did not install the invocation journal");
             host.toolkit(agent.toolkit());
+            if (!nativeCalls.isEmpty()) {
+                for (var dispatch : dispatches) {
+                    if (!nativeCalls.contains(dispatch.call().getId())) continue;
+                    if (pauseIfRequested(context)
+                            || context.draining()
+                            || context.frame().turn().cancellationRequested()) return;
+                    runtimeContext.setAgentState(JournalProjection.read(log).restore());
+                    ToolResultBlock result;
+                    String reason;
+                    if (dispatch.replay() == NativeToolRecovery.Replay.SAFE) {
+                        result = agent.replay(dispatch.call(), runtimeContext);
+                        reason = "safe replay " + dispatch.actionId();
+                    } else {
+                        var verified = modelCheck.check(dispatch);
+                        if (verified.isEmpty()) continue;
+                        result = verified.get().result();
+                        reason =
+                                "verified "
+                                        + dispatch.actionId()
+                                        + " "
+                                        + verified.get().evidenceRef();
+                    }
+                    if (!NativeToolRecovery.terminal(result)) continue;
+                    if (!dispatch.call().getId().equals(result.getId())
+                            || !dispatch.call().getName().equals(result.getName()))
+                        throw new DurableException(
+                                DurableException.Code.CONFLICT,
+                                "Native recovery result identity differs");
+                    var call = dispatch.call();
+                    var normalized =
+                            normalizeExternalResult(
+                                    log,
+                                    hooks,
+                                    frame.turn().turnId(),
+                                    TransactionalSessionBackend.executionId(
+                                            frame.definition().key(),
+                                            frame.turn().turnId(),
+                                            call.getId()),
+                                    call,
+                                    result,
+                                    DurableJson.hash(result));
+                    ThreadRecovery.reconcileOne(log, normalized, reason);
+                    nativeCalls.remove(dispatch.call().getId());
+                }
+                if (!nativeCalls.isEmpty()) parkNativeToolOutcomes(context, nativeCalls);
+                return;
+            }
             // A view fixed by the claim can recover without a separate native start commit.
             host.deferInvocationStart(workspace.pinInvocationWorkspace());
             agent.stream(List.copyOf(input), runtimeContext).blockLast();
@@ -983,7 +1083,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
             throw new DurableException(
                     DurableException.Code.CONFLICT,
                     "External tool outcome requires reconciliation");
-        var log = new BackendThreadJournal(context, executors, bindings, thinking);
+        var log = new BackendThreadJournal(context, executors, bindings, thinking, replay);
         var projection = JournalProjection.read(log);
         String turnId = context.lease().turnId();
         var thread = context.lease().thread();

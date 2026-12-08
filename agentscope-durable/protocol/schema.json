@@ -1364,41 +1364,6 @@
           "properties": {
             "type": {
               "enum": [
-                "tool.output",
-                "tool.output.gap"
-              ]
-            },
-            "data": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": [
-                "executionId",
-                "callId",
-                "sourceSequence",
-                "output"
-              ],
-              "properties": {
-                "executionId": {
-                  "type": "string"
-                },
-                "callId": {
-                  "type": "string"
-                },
-                "sourceSequence": {
-                  "type": "integer",
-                  "minimum": 1
-                },
-                "output": {
-                  "$ref": "#/$defs/outputRange"
-                }
-              }
-            }
-          }
-        },
-        {
-          "properties": {
-            "type": {
-              "enum": [
                 "interaction.requested",
                 "interaction.resolved"
               ]
@@ -1462,16 +1427,6 @@
             },
             "data": {
               "$ref": "#/$defs/toolCallUpdate"
-            }
-          }
-        },
-        {
-          "properties": {
-            "type": {
-              "const": "tool.call.progress"
-            },
-            "data": {
-              "$ref": "#/$defs/toolCallProgress"
             }
           }
         },
@@ -2530,41 +2485,6 @@
           "properties": {
             "type": {
               "enum": [
-                "tool.output",
-                "tool.output.gap"
-              ]
-            },
-            "data": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": [
-                "executionId",
-                "callId",
-                "sourceSequence",
-                "output"
-              ],
-              "properties": {
-                "executionId": {
-                  "type": "string"
-                },
-                "callId": {
-                  "type": "string"
-                },
-                "sourceSequence": {
-                  "type": "integer",
-                  "minimum": 1
-                },
-                "output": {
-                  "$ref": "#/$defs/outputRange"
-                }
-              }
-            }
-          }
-        },
-        {
-          "properties": {
-            "type": {
-              "enum": [
                 "interaction.requested",
                 "interaction.resolved"
               ]
@@ -2628,16 +2548,6 @@
             },
             "data": {
               "$ref": "#/$defs/toolCallUpdate"
-            }
-          }
-        },
-        {
-          "properties": {
-            "type": {
-              "const": "tool.call.progress"
-            },
-            "data": {
-              "$ref": "#/$defs/toolCallProgress"
             }
           }
         },
@@ -3954,6 +3864,16 @@
             },
             "thread": {
               "$ref": "#/$defs/thread"
+            },
+            "policy": {
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "$ref": "#/$defs/recoveryPolicy"
+                }
+              ]
             }
           }
         }
@@ -4406,6 +4326,9 @@
               "minLength": 1,
               "maxLength": 256
             },
+            "lease": {
+              "$ref": "#/$defs/lease"
+            },
             "result": {
               "$ref": "#/$defs/executionResult"
             },
@@ -4846,9 +4769,6 @@
         },
         {
           "$ref": "#/$defs/backend_restoreRequest"
-        },
-        {
-          "$ref": "#/$defs/backend_toolOutputRequest"
         },
         {
           "$ref": "#/$defs/backend_getToolExecutionRequest"
@@ -5573,43 +5493,13 @@
     "executionCommand": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "version",
-        "requestDigest",
-        "request",
-        "commandId",
-        "kind",
-        "afterSequence"
-      ],
+      "required": ["version", "requestDigest", "request", "commandId", "kind"],
       "properties": {
-        "version": {
-          "const": "durable.v1"
-        },
-        "requestDigest": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 256
-        },
-        "request": {
-          "$ref": "#/$defs/executionRequest"
-        },
-        "commandId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 256
-        },
-        "kind": {
-          "enum": [
-            "EXECUTE",
-            "CANCEL",
-            "QUERY"
-          ]
-        },
-        "afterSequence": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 9007199254740991
-        }
+        "version": { "const": "durable.v1" },
+        "requestDigest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "request": { "$ref": "#/$defs/executionRequest" },
+        "commandId": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "kind": { "enum": ["EXECUTE", "CANCEL"] }
       }
     },
     "executionEvent": {
@@ -5621,8 +5511,7 @@
         "request",
         "eventId",
         "sequence",
-        "result",
-        "output"
+        "result"
       ],
       "properties": {
         "version": {
@@ -5647,61 +5536,9 @@
           "maximum": 9007199254740991
         },
         "result": {
-          "anyOf": [
-            {
-              "allOf": [
-                {
-                  "$ref": "#/$defs/executionResult"
-                },
-                {
-                  "not": {
-                    "properties": {
-                      "state": {
-                        "const": "NOT_FOUND"
-                      }
-                    }
-                  }
-                }
-              ]
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "output": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/outputPage"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "allOf": [{"$ref": "#/$defs/executionResult"}, {"properties": {"state": {"enum": ["UNKNOWN", "SUCCEEDED", "FAILED", "CANCELLED", "DENIED"]}}}]
         }
-      },
-      "oneOf": [
-        {
-          "properties": {
-            "result": {
-              "type": "object"
-            },
-            "output": {
-              "type": "null"
-            }
-          }
-        },
-        {
-          "properties": {
-            "result": {
-              "type": "null"
-            },
-            "output": {
-              "type": "object"
-            }
-          }
-        }
-      ]
+      }
     },
     "threadResultDelivery": {
       "type": "object",
@@ -6536,9 +6373,7 @@
         "appliedAt",
         "reason",
         "updatedAt",
-        "executorCapabilities",
-        "progress",
-        "output"
+        "executorCapabilities"
       ],
       "properties": {
         "callId": {
@@ -6630,39 +6465,6 @@
               "type": "null"
             }
           ]
-        },
-        "progress": {},
-        "output": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/toolOutputView"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      }
-    },
-    "toolOutputView": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "nextOffset",
-        "sealed",
-        "hasGaps"
-      ],
-      "properties": {
-        "nextOffset": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 9007199254740991
-        },
-        "sealed": {
-          "type": "boolean"
-        },
-        "hasGaps": {
-          "type": "boolean"
         }
       }
     },
@@ -6802,69 +6604,6 @@
         },
         "result": {
           "$ref": "#/$defs/toolExecutionView"
-        }
-      }
-    },
-    "backend_toolOutputRequest": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "version",
-        "operation",
-        "payload"
-      ],
-      "properties": {
-        "version": {
-          "const": "durable.v1"
-        },
-        "operation": {
-          "const": "toolOutput"
-        },
-        "payload": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "thread",
-            "turnId",
-            "executionId",
-            "offset"
-          ],
-          "properties": {
-            "thread": {
-              "$ref": "#/$defs/thread"
-            },
-            "turnId": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 256
-            },
-            "executionId": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 256
-            },
-            "offset": {
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 9007199254740991
-            }
-          }
-        }
-      }
-    },
-    "backend_toolOutputResponse": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "version",
-        "result"
-      ],
-      "properties": {
-        "version": {
-          "const": "durable.v1"
-        },
-        "result": {
-          "$ref": "#/$defs/outputPage"
         }
       }
     },
@@ -8706,75 +8445,6 @@
         }
       }
     },
-    "user_toolOutputRequest": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "version",
-        "operation",
-        "payload"
-      ],
-      "properties": {
-        "version": {
-          "const": "durable.v1"
-        },
-        "operation": {
-          "const": "toolOutput"
-        },
-        "payload": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "session",
-            "threadId",
-            "turnId",
-            "executionId",
-            "offset"
-          ],
-          "properties": {
-            "session": {
-              "$ref": "#/$defs/session"
-            },
-            "threadId": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 256
-            },
-            "turnId": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 256
-            },
-            "executionId": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 256
-            },
-            "offset": {
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 9007199254740991
-            }
-          }
-        }
-      }
-    },
-    "user_toolOutputResponse": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "version",
-        "result"
-      ],
-      "properties": {
-        "version": {
-          "const": "durable.v1"
-        },
-        "result": {
-          "$ref": "#/$defs/outputPage"
-        }
-      }
-    },
     "user_historyRequest": {
       "type": "object",
       "additionalProperties": false,
@@ -9615,9 +9285,6 @@
         },
         {
           "$ref": "#/$defs/user_listTurnsRequest"
-        },
-        {
-          "$ref": "#/$defs/user_toolOutputRequest"
         },
         {
           "$ref": "#/$defs/user_getToolExecutionRequest"
