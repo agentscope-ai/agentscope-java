@@ -219,8 +219,10 @@ public class SandboxLifecycleMiddleware implements HarnessRuntimeMiddleware {
             SandboxAcquireResult result = sandboxManager.acquire(sandboxContext, ctx);
             Sandbox sandbox = result.getSandbox();
             PinnedSandboxFilesystem.markSandboxAcquired(sandbox);
+            boolean started = false;
             try {
                 sandbox.start();
+                started = true;
                 // Bind the acquired sandbox per-call on this invocation's RuntimeContext rather
                 // than only on a shared agent-level slot. Distinct (userId, sessionId) sessions
                 // run in parallel on the same agent bean, so a shared slot lets concurrent calls
@@ -237,13 +239,22 @@ public class SandboxLifecycleMiddleware implements HarnessRuntimeMiddleware {
                 filesystemProxy.clearSandboxIfCurrent(sandbox);
                 try {
                     markMirrorSandboxReleased(result);
-                    if (result.getReleasePolicy() == SandboxReleasePolicy.RETAIN) {
-                        sandboxManager.discard(result);
-                        // Persist invalidation flags before another acquire reloads stale
-                        // ready/projection metadata from the state store.
-                        sandboxManager.persistState(result, sandboxContext, ctx);
-                    } else {
+                    if (started) {
                         sandboxManager.release(result);
+                    } else {
+                        // Reclaim this start's allocations before applying the policy.
+                        try {
+                            sandboxManager.discard(result);
+                        } catch (Exception cleanupFailure) {
+                            e.addSuppressed(cleanupFailure);
+                        }
+                        if (result.getReleasePolicy() == SandboxReleasePolicy.RETAIN) {
+                            // Persist invalidation flags before another acquire reloads stale
+                            // ready/projection metadata from the state store.
+                            sandboxManager.persistState(result, sandboxContext, ctx);
+                        } else {
+                            sandboxManager.release(result);
+                        }
                     }
                 } catch (Exception releaseErr) {
                     log.warn(
@@ -373,6 +384,7 @@ public class SandboxLifecycleMiddleware implements HarnessRuntimeMiddleware {
                 .externalSandbox(original.getExternalSandbox())
                 .externalSandboxState(original.getExternalSandboxState())
                 .isolationScope(original.getIsolationScope())
+                .releasePolicy(original.getReleasePolicy())
                 .build();
     }
 
