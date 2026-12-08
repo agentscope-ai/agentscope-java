@@ -6,6 +6,45 @@ zh_link: /dev/zh/docs/durable/recovery
 
 Retain the original `requestId`, `SessionKey` and `turnId`. If a submission receipt is missing, retry the same ID and input. Once you have a Turn ID, query `turn.status()` and `turn.progress()`. The latter distinguishes a blocked queue head, pause, approval, outstanding execution or retry deadline. Execution takeover and client reconnection can happen independently.
 
+## What survives, by phase
+
+Durable continues a task from what was committed to the Backend. The table lists, for each phase of a Turn, what is on record, who can continue and what may happen a second time.
+
+| The Turn stopped while | On record | Continues through | May be repeated | You need to |
+| --- | --- | --- | --- | --- |
+| **Submitted**, not started | The Turn, its input and the receipt | Any compatible Brain | Nothing | Nothing. Retry `submit` with the same request ID if the response was lost |
+| **Running**, before a model reply was committed | Input, context and the last checkpoint | A new Run, after the previous owner's lease expired | The model request. The new reply can differ from the text that was being streamed | Wait. Treat streamed text as provisional until `message.completed` |
+| **Running**, model reply committed | The reply, including its tool calls | A new Run that reads the reply | Nothing. The reply is reused without another model request | Wait |
+| **Tool pending** on Hands | The tool intent with its execution ID, committed together with the checkpoint | Hands looks the command up by execution ID. The Brain applies the result | Not the tool, when it can be queried or its start is idempotent. Otherwise the outcome is `UNKNOWN` | Verify an `UNKNOWN` outcome against the external system and record it |
+| **Tool running inside the Brain** (a native tool) | The intent. A result only if it was committed | A new Run reuses a committed result | Only a tool you declared safe to replay. Without a result, any other tool makes the Turn wait for reconciliation | Declare which tools may be replayed, or let a model check the outcome, with `withNativeToolRecovery`, see [Recover native tools](/dev/en/docs/durable/core/async-tools#recover-native-tools). Otherwise check the original call and supply its outcome, see [Retries and reconciliation](/dev/en/docs/durable/core/retry) |
+| **Waiting for an approval or external input** | The interaction and the wait condition | Any API host accepts the answer, then any Brain continues | Nothing | Answer the original interaction |
+| **Paused** | The status and its revision | `resume` with the observed revision, then any Brain | Nothing | Resume when ready |
+| **Delegated**, a child job is running | The parent call, the child Thread and Turn, and their mapping | Parent and child are recovered independently. The result is delivered through the parent's inbox | Not the delegation. A retried parent finds the same child | Nothing |
+| **Finished**, client missed it | The final status, messages and events | Nothing needs to continue | Nothing | Query the Turn, or reconnect to the stream |
+
+Three limits apply to every row.
+
+- **Takeover needs a second Brain that can reach the Backend** and has the same agent definition, tool bindings and workspace. With SQLite there is one host, and the work continues when that host starts again.
+- **Takeover is not immediate.** A replacement claims the Turn after the previous lease has expired, 30 seconds by default, and when it has capacity.
+- **Durable does not promise that an external action happens exactly once.** It avoids repeating a tool by asking for the original execution, and it reports `UNKNOWN` when it cannot find out. Events are delivered at least once, so consumers apply them by event ID.
+
+## What each deployment can recover
+
+The three arrangements differ in who can take over and in what has to be running.
+
+| | Embedded, SQLite | Shared PostgreSQL, SSE and HTTP | Shared PostgreSQL, RocketMQ |
+| --- | --- | --- | --- |
+| Hosts that can run a Turn | One | Several Brains | Several Brains |
+| After the host or a Brain stops | Work continues when the same host starts again on the same directory | Another Brain claims the Turn after the lease expires | Another Brain claims the Turn after the lease expires |
+| How a ready Turn is found | The scheduler polls the local database | Brains poll PostgreSQL | A message announces it. The claim is still made in PostgreSQL |
+| Tool execution | In the process, directly or through an embedded Hands worker | Hands opens a command stream to the Brain and posts results over HTTP | Commands, controls and results travel over topics |
+| A lost command or result | Not applicable in one process | Redelivered over the stream. Hands recognizes the execution ID | Redelivered by the broker. Both sides recognize duplicates |
+| Extra infrastructure | None | PostgreSQL. Redis for live previews across hosts | PostgreSQL, RocketMQ. Redis for live previews across hosts |
+| If the storage is lost | The tasks are lost. Back up the data directory | The tasks are lost. Use your database's backup and failover | The same. A broker outage delays work and does not lose accepted Turns |
+| Fits | Development, a single-node service, an agent embedded in a desktop or batch application | Services that need failover and tools inside a private network that can only connect outward | Larger deployments that scale Brains and Hands separately and already run RocketMQ |
+
+[Deployment topologies](/dev/en/docs/durable/deployment) describes how each arrangement is wired.
+
 ## Recovery by deployment and dependency
 
 | Interruption | What Durable does | Application or operator action |

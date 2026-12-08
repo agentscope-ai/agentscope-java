@@ -174,27 +174,40 @@
                     "group": "Getting started",
                     "pages": [
                       "dev/en/docs/durable/index",
-                      "dev/en/docs/durable/quickstart"
+                      "dev/en/docs/durable/quickstart",
+                      "dev/en/docs/durable/concepts"
                     ]
                   },
                   {
-                    "group": "Core features",
+                    "group": "Core concepts",
                     "pages": [
                       "dev/en/docs/durable/core/execution-model",
+                      "dev/en/docs/durable/core/public-api"
+                    ]
+                  },
+                  {
+                    "group": "Task management",
+                    "pages": [
                       "dev/en/docs/durable/core/turn-controls",
                       "dev/en/docs/durable/core/interactions",
-                      "dev/en/docs/durable/core/events",
+                      "dev/en/docs/durable/core/events"
+                    ]
+                  },
+                  {
+                    "group": "Durable execution",
+                    "pages": [
+                      "dev/en/docs/durable/core/model-execution",
                       "dev/en/docs/durable/core/async-tools",
                       "dev/en/docs/durable/core/tool-bindings",
                       "dev/en/docs/durable/core/checkpoints",
-                      "dev/en/docs/durable/core/model-execution",
-                      "dev/en/docs/durable/core/public-api",
                       "dev/en/docs/durable/core/retry"
                     ]
                   },
                   {
                     "group": "Super Agent",
                     "pages": [
+                      "dev/en/docs/durable/super-agent/index",
+                      "dev/en/docs/durable/examples/support-ticket",
                       "dev/en/docs/durable/super-agent/orchestration",
                       "dev/en/docs/durable/super-agent/jobs",
                       "dev/en/docs/durable/super-agent/remote-workers"
@@ -218,9 +231,8 @@
                     ]
                   },
                   {
-                    "group": "Example applications",
+                    "group": "Examples and reference",
                     "pages": [
-                      "dev/en/docs/durable/examples/support-ticket",
                       "dev/en/docs/durable/examples/catalog"
                     ]
                   }
@@ -3767,27 +3779,40 @@
                     "group": "入门",
                     "pages": [
                       "dev/zh/docs/durable/index",
-                      "dev/zh/docs/durable/quickstart"
+                      "dev/zh/docs/durable/quickstart",
+                      "dev/zh/docs/durable/concepts"
                     ]
                   },
                   {
-                    "group": "核心功能",
+                    "group": "核心概念",
                     "pages": [
                       "dev/zh/docs/durable/core/execution-model",
+                      "dev/zh/docs/durable/core/public-api"
+                    ]
+                  },
+                  {
+                    "group": "任务管理",
+                    "pages": [
                       "dev/zh/docs/durable/core/turn-controls",
                       "dev/zh/docs/durable/core/interactions",
-                      "dev/zh/docs/durable/core/events",
+                      "dev/zh/docs/durable/core/events"
+                    ]
+                  },
+                  {
+                    "group": "持久执行",
+                    "pages": [
+                      "dev/zh/docs/durable/core/model-execution",
                       "dev/zh/docs/durable/core/async-tools",
                       "dev/zh/docs/durable/core/tool-bindings",
                       "dev/zh/docs/durable/core/checkpoints",
-                      "dev/zh/docs/durable/core/model-execution",
-                      "dev/zh/docs/durable/core/public-api",
                       "dev/zh/docs/durable/core/retry"
                     ]
                   },
                   {
                     "group": "Super Agent",
                     "pages": [
+                      "dev/zh/docs/durable/super-agent/index",
+                      "dev/zh/docs/durable/examples/support-ticket",
                       "dev/zh/docs/durable/super-agent/orchestration",
                       "dev/zh/docs/durable/super-agent/jobs",
                       "dev/zh/docs/durable/super-agent/remote-workers"
@@ -3811,9 +3836,8 @@
                     ]
                   },
                   {
-                    "group": "示例应用",
+                    "group": "示例与参考",
                     "pages": [
-                      "dev/zh/docs/durable/examples/support-ticket",
                       "dev/zh/docs/durable/examples/catalog"
                     ]
                   }

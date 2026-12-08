@@ -21,9 +21,21 @@ Agent 查一笔订单，可能几秒就能给出答复。调查一笔重复扣�
 
 已有工作流引擎如果负责排队、唤醒、恢复和交付结果，可以继续用它调用 Agent Loop 或 Harness。聊天历史能告诉 Agent 客户说过什么。一笔在途退款还需要原工具执行 ID、接收结果的 Turn，以及继续执行的条件。需要管理这些状态时，就适合引入 Durable。[Agent Loop](/dev/zh/docs/building-blocks/agent) · [Harness 架构](/dev/zh/docs/harness/architecture) · [快速开始](/dev/zh/docs/durable/quickstart)
 
+## 从哪里开始
+
+| 你想 | 阅读 |
+| --- | --- |
+| 不用模型 Key 先看它跑起来 | [快速开始](/dev/zh/docs/durable/quickstart)：两次离线运行，然后接入自己的 Agent |
+| 理解其中的对象和进程 | [Durable 的组成](/dev/zh/docs/durable/concepts) |
+| 对任务排队、插话、暂停、答复和取消 | [任务队列与运行控制](/dev/zh/docs/durable/core/turn-controls) |
+| 做一个能跟进任务并重连的前端 | [事件流与 SSE](/dev/zh/docs/durable/core/events#做一个跟进任务的前端) |
+| 让一个 Agent 把工作委派给其他 Agent | [Super Agent](/dev/zh/docs/durable/super-agent/index) |
+| 了解故障后哪些会继续、哪些需要你核实 | [中断场景与故障恢复](/dev/zh/docs/durable/recovery#各个阶段留下了什么) |
+| 选择部署方式 | [部署拓扑](/dev/zh/docs/durable/deployment) |
+
 ## 核心架构
 
-通过 `AgentScopeAdapter.forReAct(...)` 或 `forHarness(...)` 接入已有 Agent，沿用它的模型、指令、工具和权限。API 把受理的任务写入 **SessionBackend**。**Brain** 认领就绪的 Turn 并驱动 Agent 推理，**Hands** 在所需的环境中执行分配给它的工具。应用可以先把这些角色放在同一进程、用 SQLite 存储，再按需将 Brain 接入共享 PostgreSQL，把 Hands 部署到专用网络或计算节点。[部署架构](/dev/zh/docs/durable/deployment)
+通过 `AgentScopeAdapter.forReAct(...)` 或 `forHarness(...)` 接入已有 Agent，沿用它的模型、指令、工具和权限。API 把受理的任务写入 **SessionBackend**。**Brain** 认领就绪的 Turn 并驱动 Agent 推理，**Hands** 在所需的环境中执行分配给它的工具。应用可以先把这些角色放在同一进程、用 SQLite 存储，再按需将 Brain 接入共享 PostgreSQL，把 Hands 部署到专用网络或计算节点。[Durable 的组成](/dev/zh/docs/durable/concepts) · [部署架构](/dev/zh/docs/durable/deployment)
 
 ```mermaid
 flowchart LR

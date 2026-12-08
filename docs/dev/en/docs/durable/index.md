@@ -19,9 +19,21 @@ Ask **who will finish the task after the request ends or the process exits**. A 
 
 An existing workflow engine can continue to drive Agent Loop or Harness if it owns the queue, wakeups, recovery and result delivery. Chat history helps an agent recall what a customer said. A refund in flight also needs an execution ID, a Turn to receive its result and a condition for resuming. Choose Durable when your application needs to track that work. [Agent Loop](/dev/en/docs/building-blocks/agent) · [Harness architecture](/dev/en/docs/harness/architecture) · [Quick Start](/dev/en/docs/durable/quickstart)
 
+## Where to start
+
+| You want to | Read |
+| --- | --- |
+| See it work without a model key | [Quick Start](/dev/en/docs/durable/quickstart): two offline runs, then your own agent |
+| Understand the objects and the processes | [How Durable fits together](/dev/en/docs/durable/concepts) |
+| Queue, steer, pause, answer and cancel tasks | [Turn queues and controls](/dev/en/docs/durable/core/turn-controls) |
+| Build a frontend that follows a task and reconnects | [Event streams and SSE](/dev/en/docs/durable/core/events#build-a-frontend-that-follows-a-task) |
+| Let one agent delegate to others | [Super Agent](/dev/en/docs/durable/super-agent/index) |
+| Know what continues after a failure, and what you must verify | [Interruptions and recovery](/dev/en/docs/durable/recovery#what-survives-by-phase) |
+| Choose a deployment | [Deployment topologies](/dev/en/docs/durable/deployment) |
+
 ## Core architecture
 
-Register an existing agent with `AgentScopeAdapter.forReAct(...)` or `forHarness(...)` to keep its model, instructions, tools and permissions. The API records accepted work in the **SessionBackend**. A **Brain** claims a ready Turn and drives the agent. **Hands** executes tools routed to it where their resources live. Start with these roles embedded in one process and SQLite for storage. Brains can share PostgreSQL when you need failover, and Hands can run in a private network or on dedicated compute. [Deployment architectures](/dev/en/docs/durable/deployment)
+Register an existing agent with `AgentScopeAdapter.forReAct(...)` or `forHarness(...)` to keep its model, instructions, tools and permissions. The API records accepted work in the **SessionBackend**. A **Brain** claims a ready Turn and drives the agent. **Hands** executes tools routed to it where their resources live. Start with these roles embedded in one process and SQLite for storage. Brains can share PostgreSQL when you need failover, and Hands can run in a private network or on dedicated compute. [How Durable fits together](/dev/en/docs/durable/concepts) · [Deployment architectures](/dev/en/docs/durable/deployment)
 
 ```mermaid
 flowchart LR

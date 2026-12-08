@@ -6,6 +6,73 @@ en_link: /dev/en/docs/durable/core/events
 
 前端、审计消费者和其他服务都可以观察既有任务。SDK 提供 `subscribeEvents`，HTTP 客户端订阅宿主挂载的 SSE 端点。公共流提供面向应用的消息、工具与任务状态。Agent 自己的原生日志用于恢复执行。
 
+## 做一个跟进任务的前端
+
+聊天页面需要展示一个可能在页面打开之前就已经开始的任务，在它运行期间跟上进度，并且在连接断开后恢复。下面的流程用一份快照和一条事件流做到这些。
+
+```mermaid
+sequenceDiagram
+    participant UI as 前端
+    participant S as 服务端（API）
+    UI->>S: 1 从快照开始打开事件流
+    S-->>UI: SnapshotReset：Turn、消息、工具、游标
+    Note over UI: 用快照渲染页面
+    UI->>S: 2 submit(requestId, input)
+    S-->>UI: Committed turn.queued、turn.started
+    S-->>UI: 3 EventDelta message.delta ……（预览）
+    S-->>UI: 4 Committed message.completed
+    Note over UI: 用已提交的消息替换预览，<br/>保存游标
+    S--xUI: 连接断开
+    UI->>S: 5 从保存的游标之后重连
+    S-->>UI: 该游标之后的 Committed 事件
+    UI->>S: 6 用一个过旧的游标重连
+    S-->>UI: SnapshotReset
+    Note over UI: 丢弃本地状态，用快照渲染
+```
+
+| 步骤 | 前端做什么 | API |
+| --- | --- | --- |
+| 1. 加载 | 在提交任何内容之前，先从快照开始打开事件流。第一项是 `SnapshotReset`，带有 Turn、已提交的消息和工具视图，以及一个游标。用它渲染页面 | `EventStreamOptions.builder().fromSnapshot()`，或者先 `session.snapshot()`，再从它的游标之后打开事件流 |
+| 2. 提交 | 发送用户的输入，请求 ID 由客户端生成并保留用于重试。新的 Turn 以 `turn.queued` 出现在事件流里 | `session.submit(requestId, input)` |
+| 3. 预览 | 文本一边生成一边展示。预览需要每个连接单独开启。它们不被保存，没有游标，重连后不会重发 | `.deltas(EventDeltaType.MESSAGE)`，类型为 `EventDelta` 的项 |
+| 4. 提交完成 | `message.completed` 到达时，用它替换预览。已提交的消息才是历史记录和其他客户端会看到的内容。每应用完一个已提交的项，保存它的游标 | 类型为 `Committed` 的项，`subscription.cursor()` |
+| 5. 重连 | 从保存的游标之后打开事件流。此后已提交的事件按顺序送达。连接断开时正在预览的文本会重新开始，或者被完成的消息替换 | `EventStreamOptions.builder().after(savedCursor)`。HTTP 下使用 `Last-Event-ID` 请求头 |
+| 6. 游标过期 | 服务端已经不再保留你的游标之后的事件时，你会收到一份新的快照。丢弃本地状态，用它重新渲染。任务本身没有任何变化 | SDK 里是 `SnapshotReset`。HTTP 下，连接时返回状态码 410，或在流中收到 `resync` 帧 |
+
+```java
+import io.agentscope.durable.EventProjection;
+import io.agentscope.durable.EventStreamOptions;
+import io.agentscope.durable.EventStreamOptions.EventDeltaType;
+import io.agentscope.durable.SessionStreamEvent;
+
+var projection = new EventProjection(sessionKey);
+var options = savedCursor == null
+        ? EventStreamOptions.builder().fromSnapshot().deltas(EventDeltaType.MESSAGE).build()
+        : EventStreamOptions.builder().after(savedCursor).deltas(EventDeltaType.MESSAGE).build();
+
+var subscription = runtime.getSession(sessionKey).subscribeEvents(options, event -> {
+    if (event instanceof SessionStreamEvent.SnapshotReset reset) {
+        projection.reset(reset.snapshot());        // 第 1、6 步：整体替换
+        renderAll(projection);
+    } else if (event instanceof SessionStreamEvent.Committed committed) {
+        projection.accept(committed.event());      // 第 4 步：已保存的事实
+        renderCommitted(committed.event());
+    } else if (event instanceof SessionStreamEvent.EventDelta delta) {
+        renderPreview(delta);                      // 第 3 步：临时展示
+    }
+});
+```
+
+`renderAll`、`renderCommitted` 和 `renderPreview` 代表你自己的 UI 代码。`EventProjection` 把已提交的事件应用到快照上，所以不论页面状态是重放得到的还是直接加载的，结果都一样。
+
+三条规则可以保证页面正确。
+
+- 已提交的事件至少送达一次。按 `eventId` 应用它们，或者交给 `EventProjection` 处理，这样重复的事件不会改变任何东西。
+- 预览永远不更新已保存的状态。一个错过了所有预览的客户端，最后的页面仍然是对的，因为 `message.completed` 带有完整的消息。
+- 关闭页面、等待超时和事件流断开都不会取消 Turn。取消是一个显式操作，见[任务队列与运行控制](/dev/zh/docs/durable/core/turn-controls)。
+
+本页其余部分是帧格式、SDK 类型和按范围订阅的参考。
+
 ## HTTP 帧格式
 
 以挂载到 `/events` 的服务为例，请求 `GET /events?namespace=demo&sessionId=ticket-42&threadId=main`，接受 `text/event-stream`。下面是一条受理事件，示例中的 ID 和游标均为示意值。实际续读时原样传回服务返回的游标。

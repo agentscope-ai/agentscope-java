@@ -13,6 +13,61 @@ queued.cancel("cancel-report-2");
 
 ## Turn states and available actions
 
+A Turn is in exactly one state. Six states are active, and four are final.
+
+```mermaid
+stateDiagram-v2
+    [*] --> QUEUED: submit
+    QUEUED --> RUNNING: a Brain claims the Thread
+    RUNNING --> WAITING: approval, external tool, retry delay
+    WAITING --> RUNNING: answer or result arrives
+    RUNNING --> PAUSING: pause
+    WAITING --> PAUSING: pause
+    QUEUED --> PAUSING: pause
+    PAUSING --> PAUSED: safe boundary reached
+    PAUSED --> RUNNING: resume
+    PAUSED --> WAITING: resume
+    PAUSED --> QUEUED: resume
+    RUNNING --> SUCCEEDED
+    RUNNING --> FAILED
+    QUEUED --> CANCELLED: cancel
+    QUEUED --> CONVERTED: convertQueuedToSteer
+    RUNNING --> CANCELLING: cancel
+    WAITING --> CANCELLING: cancel
+    PAUSED --> CANCELLING: cancel
+    CANCELLING --> CANCELLED: outstanding work settled
+    SUCCEEDED --> [*]
+    FAILED --> [*]
+    CANCELLED --> [*]
+    CONVERTED --> [*]
+```
+
+`PAUSING` and `CANCELLING` exist because a request to stop is not the same as having stopped. The Brain must reach a point where its progress is recorded, and a tool that was already dispatched must report what it did. A Turn that nobody is executing moves from `PAUSING` to `PAUSED` at once. `resume` returns a paused Turn to the state it would otherwise be in.
+
+### Operations and where they apply
+
+Every operation takes a request ID of its own. The value returned is a receipt: it confirms that the operation was recorded, not that it has taken effect. The last column says what to observe for the effect.
+
+| Operation | Accepted when the Turn is | Effect | How to confirm |
+| --- | --- | --- | --- |
+| `session.submit(requestId, input)` | Any. It creates a new Turn | A Turn in `QUEUED`, behind the Turns already on the Thread | The returned Turn handle, event `turn.queued` |
+| `turn.steer(requestId, text)`, `turn.inject(...)` | Active, and not being cancelled | Input is added at the next point where the agent accepts it. A model request in flight is not interrupted | Event `signal.applied` |
+| `turn.withdraw(...)` | Active, and the input is not applied yet | The pending input is removed | Event `signal.withdrawn` |
+| `thread.editQueuedInput(requestId, turnId, inputRevision, input)` | `QUEUED` | Replaces the input, keeping its message ID and position | The new `inputRevision` in the result |
+| `thread.convertQueuedToSteer(requestId, sourceTurnId, targetTurnId, inputRevision)` | Source `QUEUED`, target active | The queued input becomes guidance for the target Turn. The source ends as `CONVERTED` | Event `turn.converted` |
+| `turn.respond(requestId, interactionId, answer)` | `WAITING`, `PAUSING` or `PAUSED`, with that interaction pending | Records the answer to an approval or question | Event `interaction.resolved` |
+| `turn.respondTool(...)` | Waiting for a result the client supplies | Records the tool result | Event `tool.result.accepted` |
+| `turn.pause(requestId)` | Active | `PAUSING`, then `PAUSED` at a safe boundary. Dispatched tools keep running | Status `PAUSED`, event `turn.paused` |
+| `turn.resume(requestId, expectedRevision)` | `PAUSED`, and the revision is the one you observed | The Turn continues. Pending approvals and running tools still apply | Event `turn.resumed` |
+| `turn.cancel(requestId)` | Any active state | `QUEUED` ends as `CANCELLED` at once. Otherwise `CANCELLING` until outstanding tools are settled | Status `CANCELLED`, event `turn.cancelled` |
+| `turn.await(timeout)` | Any | Waits for a final state. A timeout ends the wait and leaves the Turn unchanged | The returned `TurnView` |
+
+An operation that does not apply fails with `DurableException` and a code. `CONFLICT` covers a Turn that is already final, a revision that is no longer current, and a request ID reused with different content. `NOT_FOUND` means the Session, Thread or Turn does not exist. Sending the same request ID with the same content again returns the original receipt, which makes a retry after a lost response safe.
+
+Controls can race with completion. If a `steer` is accepted just as the Turn finishes, the receipt exists and the input is never applied. Read the Turn again instead of assuming the effect.
+
+### What to do in each state
+
 | Observed state | Application action |
 | --- | --- |
 | `QUEUED` | Wait for the head Turn, or edit or cancel an input that has not started. |
