@@ -303,7 +303,7 @@ HarnessAgent agent = HarnessAgent.builder()
 
 ## How runtime data and memory are stored
 
-In default journal mode mode, AgentState checkpoints and execution facts live in native history; file artifacts and long-term memory keep their own lifecycles.
+In default journal mode, AgentState checkpoints and execution facts live in native history; file artifacts and long-term memory keep their own lifecycles.
 
 | Data | Storage and recovery |
 | --- | --- |

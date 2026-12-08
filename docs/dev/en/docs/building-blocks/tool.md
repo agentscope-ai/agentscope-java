@@ -696,3 +696,25 @@ External tools contain schemas only. Execution suspends for the caller to execut
 `Toolkit.callTool` and `callTools` also read configuration from their explicit RuntimeContext. `getTool(name)` inspects the underlying registry; use `getTool(name, config)` for the request view. Activation groups live in the session's `ToolContextState`; streaming tool callbacks belong to each invocation.
 
 Repositories with user- or session-dependent visibility implement `io.agentscope.core.skill.repository.RuntimeContextSkillRepository` in Core. Both Core and Harness pass the current context to the repository. Dynamic Skill views are cached by content signature. Concurrent cache misses share one completed materialization; rebuilding an evicted view uses a fresh directory so active executions keep their files. Cache eviction bounds retained boxes, not disk usage: generated directories remain until JVM shutdown. Callers own cleanup of explicitly supplied working directories; do not remove resources while executions still reference them.
+
+## Repeated tool failures
+
+`HarnessAgent` reminds the model when it keeps repeating a tool call that fails in the same way or returns the same result. This section describes how failures are classified, when a reminder is added, and how custom tools take part. A plain `ReActAgent` classifies failures in the same way but does not install the reminder.
+
+Built-in tools classify failures in `ToolResultBlock.metadata`:
+
+- `agentscope_error_kind` — a `ToolErrorKind` value such as `not_found`, `invalid_argument`, `permission_denied` or `timeout`.
+- `agentscope_error_scope` — the failed object: a workspace-relative path, host, thread id, and so on.
+- `agentscope_retriable` — whether repeating the identical call may succeed; absence means unknown.
+
+Core also classifies tool lookup, availability and argument-validation failures, using the tool name as scope. Missing and ungranted tools share `not_found` text and metadata so tool existence is not disclosed; inactive tools use `permission_denied`, and malformed or schema-invalid arguments use `invalid_argument`. These control-plane fields reach `ToolResultEndEvent` without changing the model-visible error text.
+
+Custom tools can opt in with `ToolErrorMetadata.of(kind, scope)` when building an error result.
+
+`HarnessAgent` installs a `RepeatedFailureGuard` that observes tool events at the single producer-side `onAgentEvent` notification point, including malformed-argument failures rejected before execution. Observation does not depend on `ON_AGENT` stream-consumer demand. The parent guard filters forwarded child sources; each child's own guard observes its local events before forwarding attaches the source tag. The last eight classified failures are counted by tool, kind and scope: three occurrences trigger a short reminder in the next model request (five for retriable failures). Success clears failures for the same arguments, or a matching scope when arguments are unavailable, not every failure of that tool. `command_failed` reminders direct the model to inspect exit codes and diagnostic output before changing the command.
+
+Reminders do not distinguish a missing tool from an ungranted tool of the same name, or add a tool catalog to the model's input. When an actual result reports `permission_denied`, the reminder tells the model to stop the current operation rather than change tools, identity or paths to bypass the denial. Continuing that operation requires authorization through the application's permission flow, not another route to the same effect.
+
+A separate eight-result window fingerprints identical arguments and streamed output, including `SUCCESS` / exit 0 and unclassified errors. Three repetitions (five when marked retriable) produce a neutral reminder that does not imply failure; changed results reset that call's repetition history. For shell results with `agentscope_output_sha256` metadata, comparison uses the digest of the captured raw streams, so random archive paths and display notices do not hide repeated output. Without that digest, comparison retains exact result hashing. Fingerprints retain hashes, not raw inputs or output. Both paths share a maximum of two reminders per turn, with three further occurrences before a second reminder for a signature. Reminders are not saved to conversation history; a new turn or call completion resets both windows. The guard never retries, rewrites arguments or stops the run, and does not parse business errors out of text. Call `.disableRepeatedFailureGuard()` to turn it off, or register middleware for another policy.
+
+The built-in context conventions also require checking current state before retrying side-effectful actions with uncertain outcomes and retrieving the original source before quoting it verbatim. These are model guidance, not runtime idempotency enforcement or permission grants.

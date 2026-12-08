@@ -34,6 +34,86 @@ agent_spawn agent_id="reviewer" task="review every change in this PR" reusable=f
 
 No registration step.
 
+## One delegation from start to finish
+
+A request to the parent agent, "review this PR and tell me the risks", can lead to several different outcomes depending on how long the review takes and how the application is wired. Following one task through them shows what the parent, the user and the application each see.
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant P as Parent agent
+    participant C as reviewer (child)
+    participant R as Task records
+    U->>P: review this PR
+    P->>C: agent_spawn (wait up to 30 s)
+    alt child finishes in time
+        C-->>P: result, as the tool result
+        P-->>U: answer with the review
+    else wait expires, or timeout_seconds=0
+        P->>R: record task, status RUNNING
+        P-->>U: answer: the review is running
+        C->>R: result, status COMPLETED
+        Note over P,R: later
+        U->>P: next message
+        R-->>P: result attached to this model request
+        P-->>U: answer with the review
+    end
+```
+
+| Situation | What triggers it | What the parent's model sees | When the user gets the result |
+| --- | --- | --- | --- |
+| **Synchronous** | `agent_spawn` with a positive `timeout_seconds`, default 30, maximum 600, and the child finishes in time | The child's answer as the tool result | In the same reply |
+| **Wait expired, moved to background** | The child is still running when the wait ends | `status: timeout_promoted` with a `task_id` and a note not to start the same task again. The child keeps running. It is not restarted | In a later turn |
+| **Started in the background** | `agent_spawn` with `timeout_seconds=0` | `status: accepted` with a `task_id`, immediately | In a later turn |
+| **Query** | The model calls `task_output(task_id)` or `task_list` | Current status, and the result once the task is finished | When the model asks |
+| **Cancel** | The model calls `task_cancel(task_id)` | Confirmation. The task ends as `CANCELLED` | Not applicable |
+| **Result delivered on the next turn** | The task finished, and the parent runs another reasoning step in the same session, for any reason | A reminder with the result is attached to that model request, then kept in the conversation | In the reply to the user's next message |
+| **Wait inside the turn** | The model calls `wait_async_results` with `task_ids` or `wait_all=true` | The results, in the tool result | In the same reply, after the wait |
+| **Wakeup while idle** | The task finished, nobody is talking to the parent, and the application runs a wakeup dispatcher | A new turn starts on the parent with the result | Without the user sending anything, through whatever channel the application uses to push output |
+
+A background task has one of five statuses: `PENDING`, `RUNNING`, `COMPLETED`, `FAILED` or `CANCELLED`.
+
+A task that ends as `FAILED` or `CANCELLED` is reported to the parent as well, so the parent learns about it on its next reasoning step without having to poll.
+
+### What the application has to provide
+
+Delivery on the next turn needs no wiring. Harness checks the task records at every reasoning step of the parent and attaches finished results that have not been delivered yet.
+
+A wakeup while idle is different, because something has to start a turn that no request asked for. Harness does not do this by itself. The application runs a `WakeupDispatcher` connected to the same message bus as the agent and to a gateway that can start a turn for the session:
+
+```java
+MessageBus bus = new WorkspaceMessageBus(new LocalFilesystem(workspaceDir, true, 10), "/bus");
+
+HarnessAgent agent = HarnessAgent.builder()
+        .name("orchestrator")
+        .model("dashscope:qwen-plus")
+        .messageBus(bus)
+        .build();
+
+HarnessGateway gateway = HarnessGateway.create();
+gateway.bindMainAgent(agent);
+
+WakeupDispatcher dispatcher = new WakeupDispatcher(bus, gateway);
+dispatcher.start();
+// ... dispatcher.close() on shutdown
+```
+
+The output of a woken turn has no waiting HTTP request to return to. Send it to the user through your own push path, for example a [Channel](/dev/en/docs/harness/channel). The complete program is `AsyncSubagentExample` in [`agentscope-examples/documentation`](https://github.com/agentscope-ai/agentscope-java/tree/main/agentscope-examples/documentation/src/main/java/io/agentscope/examples/documentation2/harness/async), and it needs a model key.
+
+If a task has finished and the parent "did not answer again", check which of the two cases applies. Without a dispatcher, the result is waiting in the task records and appears on the next turn of that session. `task_list` or `task_output` shows it at any time.
+
+### After a restart: three different guarantees
+
+"The subagent survives a restart" can mean three things, and they hold to different degrees.
+
+| Guarantee | Holds? | Condition |
+| --- | --- | --- |
+| **The task's status and result can be read** | Yes | The records are files in the workspace, at `agents/<agentId>/tasks/<sessionId>.json`. Any process that sees the same workspace files reads them. A finished result that was not delivered yet is delivered on the parent's next reasoning step in the same session |
+| **The child agent can be addressed again** | Partly | A reusable child is recorded in the parent's state, and `agent_send` recreates it. Its own conversation continues only when it was declared with a persistent session. A one-shot child cannot be addressed after it returns |
+| **A running task continues in another process** | No, for local children | The execution lives in the process that started it. If that process stops, the work is lost. The record stays `RUNNING` until the task has reported no heartbeat for 10 minutes, then a sweep marks it `FAILED` with `executor lost`. Nothing restarts it. A remote child keeps running on its own server, and polling resumes from the stored address |
+
+When delegated work has to continue through a restart, be taken over by another node, or wait for hours, the task itself must be a durable record that a scheduler owns. That is what a Durable Job is. Declare the workers with `SubagentDeclaration.async(...)` on a `HarnessAgent.definition(...)` and run the agent under Durable, as described in [Durable Jobs](/dev/en/docs/durable/super-agent/jobs#detached-jobs). Under Durable the Job tools replace the local task tools on this page.
+
 ## Three ways to declare
 
 Declarations come from three sources:

@@ -110,6 +110,8 @@ HarnessAgent agent = HarnessAgent.builder()
 
 适合"代码会执行不可信操作、或要隔离生产环境"。所有文件操作和 shell 命令都发到沙箱里执行，宿主完全不受影响。
 
+会话的执行日志是例外：沙箱存不了它。下面每一种沙箱配置都还需要在 Agent 的 builder 上设置 `.threadJournalStore(...)`，否则第一次调用会以 `Filesystem does not support durable session storage` 失败。见[沙箱的最小例子](/dev/zh/docs/harness/sandbox#一个最小例子)。
+
 #### Docker 沙箱
 
 ```java
@@ -390,7 +392,7 @@ agent 可以读写 `/Users/alice/my-project` 和 `/Users/alice/.config` 下的�
 
 ## IsolationScope —— 多用户与多副本怎么分桶
 
-模式 1（共享存储）和模式 2（沙箱）都用同一个 `IsolationScope` 概念，决定**谁和谁共享同一份状态**：
+三种模式都用同一个 `IsolationScope` 概念，决定**谁和谁共享同一批文件**。下表列出的是共享存储里的命名空间键。本地工作区用目录来区分：`USER` 下是 `<workspace>/<userId>/`，`SESSION` 下是 `<workspace>/<sessionId>/`，`AGENT` 和 `GLOBAL` 下是工作区根目录。
 
 | Scope | 含义 | 命名空间键 | 典型场景 |
 |-------|------|-----------|---------|
@@ -438,6 +440,44 @@ agent 可以读写 `/Users/alice/my-project` 和 `/Users/alice/.config` 下的�
 
 ---
 
+## 两个用户，两个会话
+
+默认范围是 `USER`，三种模式都是如此，本地模式也不例外。用两个用户、每人两个会话的例子可以说明它的含义。Alice 和 Bob 都在和同一个 Agent 对话，各自有会话 `s1` 和会话 `s2`。
+
+| | Alice `s1` | Alice `s2` | Bob `s1` |
+| --- | --- | --- | --- |
+| 会话历史 | 自己的 | 自己的 | 自己的 |
+| Agent 写入的文件，例如 `notes/talk.md` | Alice 的目录 | Alice 的目录，同一个文件 | Bob 的目录 |
+| 长期记忆，`MEMORY.md` 和 `memory/` | Alice 的 | Alice 的，与 `s1` 共用 | Bob 的 |
+| 卸载的大工具结果 | Alice 的目录 | Alice 的目录 | Bob 的目录 |
+| `AGENTS.md`、共享技能、`knowledge/` | 所有人共用 | 所有人共用 | 所有人共用 |
+
+会话始终按 session 分开，因为 Thread 的身份里包含 `sessionId`。文件按隔离范围分开，在 `USER` 下，Alice 的两个会话读写的是同一批文件。在 `s1` 里保存的笔记在 `s2` 里看得到，在 `s2` 里覆盖的文件对 `s1` 也变了。[教程](/dev/zh/docs/harness/tutorial)运行的正是这个例子。
+
+更换范围改变的是文件那几行，不改变历史那一行。
+
+| 范围 | Alice `s1` 和 Alice `s2` | Alice 和 Bob |
+| --- | --- | --- |
+| `SESSION` | 文件各自独立 | 文件各自独立 |
+| `USER`（默认） | 同一批文件 | 文件各自独立 |
+| `AGENT`、`GLOBAL` | 同一批文件 | 同一批文件 |
+
+共用文件有两个需要提前考虑的后果。同时运行的会话可能覆盖彼此的文件，因为不同会话的写入之间没有任何顺序保证。另外，在 `AGENT` 或 `GLOBAL` 下，一个用户的 Agent 写入的任何内容，包括长期记忆，都可能被读进另一个用户的会话。这两个范围只用于本来就打算公用的材料。
+
+范围在文件系统的 spec 上设置，例如 `new LocalFilesystemSpec().isolationScope(IsolationScope.SESSION)`。更换范围时，已有文件不会被移动。
+
+### 文件隔离不是执行边界
+
+隔离范围决定一个路径解析到哪个目录或命名空间。它约束的是文件工具，不约束一条命令能做什么。
+
+| 模式 | 文件工具 | 命令（`execute`） |
+| --- | --- | --- |
+| 本地（默认） | 路径必须留在工作区、工程目录或你添加的根目录之内。其他用户的目录和 `.agentscope-runtime/` 会被拒绝 | 通过系统 shell 在宿主机上运行，权限与应用进程相同。路径规则管不到命令读写的内容 |
+| 共享存储 | 路径解析到存储里该用户的命名空间之内 | 不提供 |
+| 沙箱 | 路径解析到沙箱之内 | 在沙箱里运行。文件、网络和资源限制由沙箱后端设定 |
+
+在本地模式下，`cat ../bob/notes/talk.md` 这样的命令不会被文件隔离拦住。带 shell 工具的本地模式适合开发者自己的机器和可信的单用户工具。对于代表多个用户执行命令的服务，要么用 `.disableShellTool()` 去掉这个工具，要么使用[沙箱](/dev/zh/docs/harness/sandbox)。[权限系统](/dev/zh/docs/building-blocks/permission-system)可以在这两种选择之上，为每次工具调用增加允许、拒绝和询问规则，它是一层策略，不是操作系统级的边界。
+
 ## 多用户隔离怎么实现
 
 `RuntimeContext.userId` 是切多用户的钥匙：
@@ -448,7 +488,7 @@ agent 可以读写 `/Users/alice/my-project` 和 `/Users/alice/.config` 下的�
 | 共享存储 | 作为 KV 命名空间前缀 `agents/<agentId>/users/<userId>/...` | KV 键前缀 |
 | 沙箱 | 作为沙箱快照 slot key（搭配 `IsolationScope.USER`） | 沙箱实例隔离 |
 
-`userId` 不传的情况下走单租户默认，所有人共享一个根。
+不传 `userId` 时，`USER` 范围改按 `sessionId` 区分。两者都不传时，所有调用方共享一个根。
 
 ### 运行时数据 vs 静态资产
 

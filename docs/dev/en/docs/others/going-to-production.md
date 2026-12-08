@@ -1,8 +1,8 @@
 ---
 title: Going to Production
-description: 'From single-node prototype to multi-replica deployment: component selection
-  and configuration for the Agent State Store, Filesystem, Skill, Sandbox, Snapshot,
-  and Observability'
+description: 'From single-node prototype to multi-replica deployment: where conversations,
+  files and sandboxes must be stored, how to order requests for one session, and how
+  to troubleshoot missing history, mixed sessions and lost sandboxes'
 zh_link: /dev/zh/docs/others/going-to-production
 ---
 
@@ -21,6 +21,39 @@ HarnessAgent.builder()
     .build();
 ```
 
+`distributedStore(...)` supplies storage components. It does not choose the filesystem mode, and the conversation journal follows the filesystem. Without a `.filesystem(...)` call the workspace stays on each replica's local disk, and so does the journal. Start with the decision table below.
+
+## Decide what to share
+
+A deployment moves from one machine to several replicas by sharing three things, one after the other. Each row adds a requirement to the row above it.
+
+| Deployment | Conversations (Thread journal) | Files and long-term memory | Commands | Configuration |
+| --- | --- | --- | --- | --- |
+| One machine, development | Local disk, in the workspace | Local disk | Host shell | Defaults. `.workspace(path)` only |
+| One machine, restarts must keep conversations | Local disk on a persistent volume | Same volume | Host shell, or disable it | Mount the workspace directory on storage that survives the restart |
+| Several replicas, no command execution | Shared store | Shared store | Not available | `.distributedStore(store)` and `.filesystem(new RemoteFilesystemSpec())` |
+| Several replicas with command execution | Shared store, set explicitly | Inside the sandbox, restored from snapshots | Sandbox | `.distributedStore(store)`, a sandbox filesystem spec, and `.threadJournalStore(...)` |
+
+Two details decide whether the last two rows work.
+
+The store that holds the journal must support atomic writes. The Redis, JDBC, MySQL, PostgreSQL and MongoDB stores do. The OSS store does not, so an `OssDistributedStore` can hold files and sandbox snapshots but not the journal. Combine it with Redis or JDBC through `DistributedStore.builder()`.
+
+A sandbox filesystem cannot hold the journal either, and with a sandbox spec alone the first call fails with `Filesystem does not support durable session storage`. Give the journal its own store:
+
+```java
+import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
+import io.agentscope.harness.agent.journal.WorkspaceThreadJournalStore;
+
+HarnessAgent.builder()
+    .distributedStore(store)
+    .filesystem(new DockerFilesystemSpec().image("python:3.12-slim"))
+    .threadJournalStore(new WorkspaceThreadJournalStore(
+            new RemoteFilesystem(store.baseStore(), IsolationScope.USER.toNamespaceFactory())))
+    .build();
+```
+
+[State and recovery](/dev/en/docs/harness/state) lists every kind of state with its location and scope.
+
 Mixed stores (e.g. JDBC for state + Redis for sandbox locks) are also supported:
 
 ```java
@@ -37,7 +70,8 @@ DistributedStore store = DistributedStore.builder()
 | Dimension | Single-node default (dev / demo) | Distributed production swap |
 |-----------|----------------------------------|-----------------------------|
 | **One-line config** | not needed | **`.distributedStore(RedisDistributedStore.fromJedis(jedis))`** |
-| `AgentStateStore` | `JsonFileAgentStateStore` (local JSON) | auto-wired by `distributedStore` |
+| Thread journal (conversations, checkpoints) | Local disk under `<workspace>/<userId>/.agentscope-runtime/` | The shared store, through `RemoteFilesystemSpec` or an explicit `.threadJournalStore(...)` |
+| `AgentStateStore` (end-of-call state copy, sandbox bookkeeping) | `JsonFileAgentStateStore` (local JSON) | auto-wired by `distributedStore` |
 | Filesystem | `LocalFilesystemSpec` (no call) | `RemoteFilesystemSpec` or `SandboxFilesystemSpec` (`baseStore` auto-injected from store) |
 | Sandbox snapshots | `NoopSnapshotSpec` / `LocalSnapshotSpec` | auto-wired by `distributedStore` |
 | Sandbox exec serialization | none needed in-process | auto-wired by `distributedStore` |
@@ -55,22 +89,25 @@ DistributedStore store = DistributedStore.builder()
 
 Each component solves a different production problem:
 
-- `AgentStateStore`: persists the agent's runtime session state, including conversation history, compaction summaries, permission rules, Plan Mode state, and tool state. This is what lets another replica, or a restarted process, continue the same `(userId, sessionId)`.
-- `BaseStore`: provides shared KV-backed workspace storage for `RemoteFilesystemSpec`, carrying paths such as `MEMORY.md`, `memory/`, `skills/`, and `sessions/`. In multi-replica deployments, it lets different pods see the same long-term memory and shared files.
+- `AgentStateStore`: holds a copy of the latest working state, written at the end of each call, and the record of which sandbox belongs to which user or session. With the journal enabled, which is the default, it is not what another replica continues a conversation from. It is the only carrier of the conversation when you turn the journal off with `.journalEnabled(false)`.
+- `BaseStore`: provides shared KV-backed workspace storage for `RemoteFilesystemSpec`, carrying the Thread journal and paths such as `MEMORY.md`, `memory/`, `skills/`, and task records. In multi-replica deployments, it is what lets another pod, or a restarted one, continue the same conversation and see the same long-term memory and files.
 - `SandboxSnapshotSpec`: persists sandbox workspace snapshots. When a sandbox container is destroyed, a pod restarts, or the next request lands on a new node, it restores the previous workspace instead of losing `pip install` output, generated files, or temporary project state.
 - `SandboxExecutionGuard`: serializes command execution for the same sandbox slot across nodes. With shared scopes such as `AGENT` or `GLOBAL`, multiple replicas may try to execute against the same sandbox at once; the guard uses Redis/JDBC locking to avoid concurrent workspace writes and sandbox start/stop races.
 
 > OSS does not provide a `SandboxExecutionGuard` — object storage is unsuitable for distributed locking. OSS users who need sandbox concurrency control can mix in a Redis guard via `DistributedStore.builder()`.
 
-**The key validation chain:**
-- `filesystem(RemoteFilesystemSpec)` without `stateStore(...)` or `distributedStore(...)` → `build()` throws `IllegalStateException`.
-- `filesystem(SandboxFilesystemSpec)` with a local `AgentStateStore` → `build()` logs a **warning**; in production always supply a `distributedStore`.
+**What `build()` checks, and what it does not:**
+- `filesystem(SandboxFilesystemSpec)` with a local `AgentStateStore` → `build()` logs a **warning**, because the sandbox record would not survive a restart. In production always supply a `distributedStore`.
+- `.journalEnabled(false)` with `filesystem(RemoteFilesystemSpec)` and a local `AgentStateStore` → `build()` throws `IllegalStateException`, because the state store would be the only carrier of the conversation.
+- A shared state store combined with the default local filesystem builds without a warning, and replicas then keep separate journals. `build()` cannot detect this. See [History is missing after switching replicas](#history-is-missing-after-switching-replicas).
 
-## 1. State store: put `AgentState` somewhere durable first
+## 1. State store: the end-of-call copy and sandbox bookkeeping
 
 > **Recommended**: use `distributedStore(...)` for one-line setup. The detailed table below is for advanced users who need individual control over `AgentStateStore`.
 
-`AgentState` (conversation context, compaction summary, permission rules, Plan Mode state, tool state) only survives across processes through an [`AgentStateStore`](/dev/en/integration/session/index).
+With the journal enabled, `AgentState` (conversation context, compaction summary, permission rules, Plan Mode state, tool state) is restored from the Thread journal, and the journal is what must be shared for another process to continue a conversation. The [`AgentStateStore`](/dev/en/integration/session/index) still has three jobs. It receives a copy of the working state at the end of each call. A `main` Thread that has no journal yet starts from that copy, which is how conversations saved by earlier versions are picked up. And sandbox mode records in it which sandbox belongs to which user or session, so a sandbox deployment needs it shared.
+
+With `.journalEnabled(false)` the state store is the only place the conversation is kept, and the choice below decides whether it survives a restart or reaches another replica.
 
 | Implementation | Module | When to use |
 |----------------|--------|-------------|
@@ -391,7 +428,9 @@ Pulling the single-component picks above into one table:
 
 | Concern | Recommended combo |
 |---------|-------------------|
-| Sessions / `AgentState` | `RedisDistributedStore` or a mixed `DistributedStore` injecting `AgentStateStore`; `(userId, sessionId)` carries tenant/user/agent dimensions |
+| Conversations (Thread journal) | `RemoteFilesystemSpec` over a `BaseStore` with atomic writes (Redis, JDBC, MySQL, PostgreSQL, MongoDB), or an explicit `.threadJournalStore(...)` in sandbox mode; stable `agentId`, and `(userId, sessionId)` carrying tenant and user dimensions |
+| State copy and sandbox bookkeeping | `RedisDistributedStore` or a mixed `DistributedStore` injecting `AgentStateStore` |
+| Requests for the same session | Ordered by the application or a Channel; a second concurrent call on one Thread is rejected, see [Concurrency within one session](#concurrency-within-one-session) |
 | Workspace files | `BaseStore` injected by `distributedStore(...)` + `RemoteFilesystemSpec` + `WorkspaceIndex` + `IsolationScope.USER` |
 | Large objects / snapshots | Use `OssDistributedStore.sandboxSnapshotSpec()` in a mixed `DistributedStore` (do not write large snapshots to Redis) |
 | Cross-node sandbox sharing | AgentRun + NAS mount, or self-managed K8s + `SandboxExecutionGuard` injected by `distributedStore(...)` |
@@ -415,8 +454,10 @@ import io.agentscope.harness.agent.DistributedStore;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.IsolationScope;
 import io.agentscope.harness.agent.sandbox.impl.docker.DockerFilesystemSpec;
-import io.agentscope.core.memory.compaction.CompactionConfig;
-import io.agentscope.core.memory.compaction.ToolResultEvictionConfig;
+import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
+import io.agentscope.harness.agent.journal.WorkspaceThreadJournalStore;
+import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
+import io.agentscope.harness.agent.memory.compaction.ToolResultEvictionConfig;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.List;
@@ -437,6 +478,9 @@ HarnessAgent.Builder agentBuilder = HarnessAgent.builder()
         .filesystem(new DockerFilesystemSpec()
                 .image("python:3.12-slim")
                 .isolationScope(IsolationScope.USER))
+        // A sandbox cannot hold the Thread journal; keep it in the shared store.
+        .threadJournalStore(new WorkspaceThreadJournalStore(
+                new RemoteFilesystem(store.baseStore(), IsolationScope.USER.toNamespaceFactory())))
         .compaction(CompactionConfig.builder()
                 .triggerMessages(50)
                 .keepMessages(20)
@@ -468,12 +512,68 @@ try (HarnessAgent agent = agentBuilder.build()) {
 - **`java.nio.Files` for workspace writes** — under sandbox / Remote mode this lands in the wrong place. Always go through `agent.getWorkspaceManager()`. **Exception**: builder-time seed files (`initWorkspaceIfAbsent`-style code) — no runtime context yet, `java.nio.Files` is correct because you're seeding the local template.
 - **`tools.json`'s `allow` filters built-in tools too** — when whitelisting, keep `read_file` / `memory_search` / `agent_spawn` and friends in the list, or every built-in gets stripped.
 - **`IsolationScope` changes do not migrate existing data** — pin it before launch. Changing it post-launch is equivalent to switching to a new namespace.
-- **Local `AgentStateStore` single-machine constraint**: a K8s multi-replica build that pairs a distributed filesystem with a local `JsonFileAgentStateStore` throws `IllegalStateException` on the very first `build()`. **This is intentional** — you can't park agent state on one pod's local disk.
+- **A shared state store alone does not share conversations** — `.distributedStore(redis)` with the default local filesystem builds and runs, and each replica keeps its own journal. Choose `RemoteFilesystemSpec`, or set `.threadJournalStore(...)`, so that the journal is in the shared store.
+- **Local `AgentStateStore` with the journal turned off**: `.journalEnabled(false)` together with `RemoteFilesystemSpec` and a local `JsonFileAgentStateStore` throws `IllegalStateException` at `build()`. In that mode the state store is the only copy of the conversation, and it cannot live on one pod's local disk.
+- **Sandbox mode without a journal store** — the first call fails with `Filesystem does not support durable session storage`. Set `.threadJournalStore(...)` as in the template above.
 - **`NacosSkillRepository` not closed** — subscriptions leak; at fleet scale Nacos complains. Use Spring `@PreDestroy` or `destroyMethod="close"`.
 - **OSS / NAS without IAM** — `OssSnapshotSpec` takes platform AK/SK; RAM Role + STS temporary credentials is more robust.
 - **Local `AgentStateStore` with sandbox mode is dev-only** — the build-time warning is intentional; don't ignore it in production.
 
+## Concurrency within one session
+
+One conversation accepts one running call at a time. A call holds a writer lease on its Thread journal, valid for two minutes and renewed every 30 seconds while the call runs. A second call for the same `agentId`, `userId`, `sessionId` and `threadId` fails with `Thread already has an active writer`, whether it comes from the same replica or another one that shares the journal. It is not queued, and it is not merged into the running call.
+
+| Requirement | Approach |
+| --- | --- |
+| Users may send a second message while the first is running | Queue per session in the application, or use a [Channel](/dev/en/docs/harness/channel), which orders messages per session |
+| Several replicas receive requests for the same session | Route a session to one replica, or use a distributed per-session lock or queue in front of the agent |
+| The second message should steer the running work, or wait in a queue that survives a restart | [Durable](/dev/en/docs/durable/index), which keeps a persistent queue per Thread and accepts guidance for a running task |
+| A replica died in the middle of a call | Its lease expires within two minutes. A call made earlier gets the active-writer error; retry after the lease has expired. What the next call continues is described in [State and recovery](/dev/en/docs/harness/state#continue-a-call-that-did-not-finish) |
+
+Different sessions run in parallel without coordination. Sessions of the same user share files under the default `USER` scope, so two of them can overwrite each other's files even though their conversations are separate.
+
+## Troubleshooting
+
+### Two users see each other's conversation
+
+A conversation is selected by `agentId`, `userId`, `sessionId` and `threadId`. Mixed conversations mean two requests resolved to the same four values.
+
+1. Check that every call passes a `RuntimeContext` with both `userId` and `sessionId`. Without a `sessionId`, the agent name is used and all such calls share one conversation.
+2. Check that `userId` comes from the authenticated identity and not from a request parameter that a client can set to another user's value.
+3. Check that the `RuntimeContext` is built per request. A context stored in a field of a shared object is reused by concurrent requests.
+4. If only files are shared and conversations are separate, look at the isolation scope. `AGENT` and `GLOBAL` share files across users by design, and `USER` shares them across one user's sessions. See [Filesystem](/dev/en/docs/harness/filesystem#two-users-two-sessions).
+
+### History is missing after switching replicas
+
+The second replica is not reading the journal that the first one wrote.
+
+1. Find where the journal actually is. With the default local filesystem it is on each replica's disk under `<workspace>/<userId>/.agentscope-runtime/`, whatever state store is configured. A Redis or JDBC state store alone does not move it.
+2. If the agent still seemed to know recent context but `threadTranscript` on the second replica is nearly empty, that is the state store copy being imported into a fresh local journal. It confirms that the journals are separate.
+3. Configure `.filesystem(new RemoteFilesystemSpec())` with the shared store, or an explicit `.threadJournalStore(...)`, and check that the store supports atomic writes. The OSS store does not.
+4. Compare the identity between replicas: the same `agentId`, the same isolation scope, and the same `userId`, `sessionId` and `threadId`. A different agent name on one replica, without an explicit `agentId`, is a different conversation.
+5. Conversations written before the change stay in the old location. They are not migrated.
+
+### The sandbox starts empty
+
+Files written in a sandbox are restored on the next call only from a snapshot.
+
+1. Check the snapshot spec. The default keeps no snapshot, so every new container starts from the workspace projection only. Configure a shared `SandboxSnapshotSpec`, directly or through `distributedStore(...)`.
+2. Check the state store. It records which snapshot belongs to which user or session. A local state store loses that record on restart and does not share it between replicas, and `build()` warns about this combination.
+3. Check the isolation scope and the identity. A snapshot saved under `USER` scope for `alice` is not restored for a request without a `userId`, which falls back to the session.
+4. With concurrent calls on one scope key, the last snapshot written wins. Use a `SandboxExecutionGuard` where callers share a key.
+
+[Sandbox](/dev/en/docs/harness/sandbox) describes the lifecycle in detail.
+
+### A background result does not show up
+
+1. Ask where the result is. `task_list` and `task_output` read the task records, and a `COMPLETED` task there means the work is done and waiting to be delivered.
+2. A finished result is attached to the parent's next reasoning step in the same session. If nobody sends another message, nothing triggers that step. Starting a turn without a request needs a `WakeupDispatcher` wired by the application, see [Subagent](/dev/en/docs/harness/subagent#what-the-application-has-to-provide).
+3. Check that the next request uses the same `agentId`, `sessionId` and file isolation directory as the one that started the task. Records are stored per parent agent and session.
+4. A task that stays `RUNNING` after the replica that ran it was restarted has lost its executor. It is marked `FAILED` after about ten minutes without a heartbeat and is not restarted. Work that must continue through restarts belongs in a [Durable Job](/dev/en/docs/durable/super-agent/jobs#detached-jobs).
+
 ## Related pages
+
+- [State and recovery](/dev/en/docs/harness/state) — every kind of state, its location and scope, and what continues after a restart
 
 - [Quickstart](/dev/en/docs/quickstart) — end-to-end first `HarnessAgent`
 - [Harness Architecture](/dev/en/docs/harness/architecture) — how capabilities cooperate

@@ -1,7 +1,7 @@
 ---
 title: 上生产（Going to Production）
-description: 从单机原型到多副本分布式部署：AgentStateStore / Filesystem / Skill / Sandbox / 快照 /
-  观测的组件选型与配置清单
+description: 从单机原型到多副本部署：会话、文件和沙箱必须存在哪里，怎样为同一会话的请求排序，
+  以及怎样排查历史丢失、会话串台和沙箱变空
 en_link: /dev/en/docs/others/going-to-production
 ---
 
@@ -31,12 +31,46 @@ DistributedStore store = DistributedStore.builder()
     .build();
 ```
 
+`distributedStore(...)` 提供的是存储组件。它不替你选择文件系统模式，而会话的执行日志跟着文件系统走。不调用 `.filesystem(...)` 时，工作区留在每个副本的本地磁盘上，执行日志也是。请先看下面的决策表。
+
+## 决定哪些要共享
+
+一个部署从一台机器走到多个副本，要依次共享三样东西。下表每一行都在上一行的基础上多一项要求。
+
+| 部署形态 | 会话（Thread 执行日志） | 文件和长期记忆 | 命令 | 配置 |
+| --- | --- | --- | --- | --- |
+| 一台机器，开发 | 本地磁盘，在工作区里 | 本地磁盘 | 宿主机 shell | 默认配置，只需 `.workspace(path)` |
+| 一台机器，重启后要保留会话 | 持久卷上的本地磁盘 | 同一个卷 | 宿主机 shell，或者关闭它 | 把工作区目录挂载到重启后仍然存在的存储上 |
+| 多个副本，不执行命令 | 共享存储 | 共享存储 | 不提供 | `.distributedStore(store)` 加 `.filesystem(new RemoteFilesystemSpec())` |
+| 多个副本，并且要执行命令 | 共享存储，需要显式设置 | 在沙箱里，从快照恢复 | 沙箱 | `.distributedStore(store)`、一个沙箱文件系统 spec，再加 `.threadJournalStore(...)` |
+
+最后两行能不能工作，取决于两个细节。
+
+保存执行日志的存储必须支持原子写入。Redis、JDBC、MySQL、PostgreSQL 和 MongoDB 的存储都支持。OSS 的存储不支持，所以 `OssDistributedStore` 可以保存文件和沙箱快照，但不能保存执行日志。请通过 `DistributedStore.builder()` 把它和 Redis 或 JDBC 组合起来。
+
+沙箱文件系统同样存不了执行日志，只配置沙箱 spec 时，第一次调用会以 `Filesystem does not support durable session storage` 失败。需要给日志单独指定存储：
+
+```java
+import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
+import io.agentscope.harness.agent.journal.WorkspaceThreadJournalStore;
+
+HarnessAgent.builder()
+    .distributedStore(store)
+    .filesystem(new DockerFilesystemSpec().image("python:3.12-slim"))
+    .threadJournalStore(new WorkspaceThreadJournalStore(
+            new RemoteFilesystem(store.baseStore(), IsolationScope.USER.toNamespaceFactory())))
+    .build();
+```
+
+[状态与恢复](/dev/zh/docs/harness/state)列出了每一类状态的位置和作用范围。
+
 ## 一图速览：单机默认 vs 分布式生产
 
 | 维度 | 单机默认（开发 / demo） | 分布式生产替换 |
 |------|----------------------|----------------|
 | **一键配置** | 不需要 | **`.distributedStore(RedisDistributedStore.fromJedis(jedis))`** |
-| `AgentStateStore` | `JsonFileAgentStateStore`（本地 JSON） | 自动由 `distributedStore` 注入 |
+| Thread 执行日志（会话、检查点） | 本地磁盘，位于 `<workspace>/<userId>/.agentscope-runtime/` | 共享存储，通过 `RemoteFilesystemSpec` 或显式的 `.threadJournalStore(...)` |
+| `AgentStateStore`（调用结束时的状态副本、沙箱登记信息） | `JsonFileAgentStateStore`（本地 JSON） | 自动由 `distributedStore` 注入 |
 | Filesystem | `LocalFilesystemSpec`（不配 = 此项） | `RemoteFilesystemSpec` 或 `SandboxFilesystemSpec`（`baseStore` 自动由 store 注入） |
 | Sandbox 快照 | `NoopSnapshotSpec` / `LocalSnapshotSpec` | 自动由 `distributedStore` 注入 |
 | 沙箱执行串行化 | 单进程内即可 | 自动由 `distributedStore` 注入 |
@@ -54,22 +88,25 @@ DistributedStore store = DistributedStore.builder()
 
 这些组件分别解决不同的生产问题：
 
-- `AgentStateStore`：保存 Agent 的运行时会话状态，包括对话历史、压缩摘要、权限规则、Plan Mode 状态和 tool state。它决定一个请求落到另一台机器、或进程重启后，Agent 能不能继续同一个 `(userId, sessionId)`。
-- `BaseStore`：给 `RemoteFilesystemSpec` 提供共享 KV 文件存储，用来承载 `MEMORY.md`、`memory/`、`skills/`、`sessions/` 等 workspace 路径。多副本部署时，它让不同 pod 看到同一份长期记忆和共享文件。
+- `AgentStateStore`：保存最新工作状态的一份副本，在每次调用结束时写入，另外还记录哪个沙箱属于哪个用户或会话。执行日志开启时（这是默认情况），另一个副本并不是靠它来继续会话的。只有用 `.journalEnabled(false)` 关闭执行日志时，它才是会话的唯一载体。
+- `BaseStore`：给 `RemoteFilesystemSpec` 提供共享 KV 文件存储，用来承载 Thread 执行日志，以及 `MEMORY.md`、`memory/`、`skills/`、任务记录等 workspace 路径。多副本部署时，正是它让另一个 pod 或重启后的 pod 能继续同一段会话，并看到同一份长期记忆和文件。
 - `SandboxSnapshotSpec`：保存沙箱 workspace 快照。沙箱容器销毁、pod 重启、下一次请求落到新节点时，它负责把上一次的工作区恢复回来，避免 `pip install`、生成文件、临时项目状态全部丢失。
 - `SandboxExecutionGuard`：对同一个 sandbox slot 的命令执行做跨节点串行化。`AGENT` / `GLOBAL` 等共享 scope 下，多个副本可能同时对同一个沙箱执行命令；guard 用 Redis/JDBC 锁避免并发写 workspace、并发启动/停止 sandbox 等竞态。
 
 > OSS 不提供 `SandboxExecutionGuard`——对象存储不适合做分布式锁。需要 sandbox 并发控制的 OSS 用户，用 `DistributedStore.builder()` 混入 Redis 的 guard 即可。
 
-**核心校验链路：**
-- `filesystem(RemoteFilesystemSpec)` + 没换 `stateStore(...)` 也没配 `distributedStore(...)` → `build()` 抛 `IllegalStateException`。
-- `filesystem(SandboxFilesystemSpec)` + 本地 `AgentStateStore` → `build()` 正常通过但打一条 **warning** 日志，提醒你沙箱状态不能跨 JVM 恢复；生产环境务必配 `distributedStore`。
+**`build()` 检查什么，不检查什么：**
+- `filesystem(SandboxFilesystemSpec)` + 本地 `AgentStateStore` → `build()` 正常通过但打一条 **warning** 日志，因为沙箱的登记信息扛不过重启；生产环境务必配 `distributedStore`。
+- `.journalEnabled(false)` + `filesystem(RemoteFilesystemSpec)` + 本地 `AgentStateStore` → `build()` 抛 `IllegalStateException`，因为这时状态存储是会话的唯一载体。
+- 共享的状态存储搭配默认的本地文件系统，可以正常构建，也没有警告，之后各副本各写各的执行日志。`build()` 发现不了这种情况。见[切换副本后历史丢失](#切换副本后历史丢失)。
 
-## 1. 状态存储：先把 `AgentState` 放对地方
+## 1. 状态存储：调用结束时的副本与沙箱登记
 
 > **推荐**：直接用 `distributedStore(...)` 一键配置，不需要手动设置 `stateStore`。下面的详细表格供需要单独控制 `AgentStateStore` 的高级用户参考。
 
-`AgentState`（对话上下文、压缩摘要、权限规则、Plan Mode 状态、tool state）跨进程恢复的唯一通路就是 [`AgentStateStore`](/dev/zh/integration/session/index)。
+执行日志开启时，`AgentState`（对话上下文、压缩摘要、权限规则、Plan Mode 状态、tool state）从 Thread 执行日志恢复，另一个进程要继续一段会话，需要共享的是执行日志。[`AgentStateStore`](/dev/zh/integration/session/index) 仍然有三个用途。每次调用结束时，它收到工作状态的一份副本。还没有执行日志的 `main` Thread 会从这份副本起步，更早版本保存的会话就是这样被接上的。沙箱模式还在它里面记录哪个沙箱属于哪个用户或会话，所以沙箱部署需要共享它。
+
+使用 `.journalEnabled(false)` 时，状态存储是保存会话的唯一位置，下面的选型决定了会话能否扛过重启、能否到达另一个副本。
 
 | 实现 | 模块 | 何时使用 |
 |------|------|---------|
@@ -392,7 +429,9 @@ HarnessAgent.builder()
 
 | 关注点 | 推荐组合 |
 |-------|----------|
-| 会话 / `AgentState` | `RedisDistributedStore` 或混合 `DistributedStore` 注入 `AgentStateStore`；`(userId, sessionId)` 承载租户/用户/agent 维度 |
+| 会话（Thread 执行日志） | `RemoteFilesystemSpec` 加一个支持原子写入的 `BaseStore`（Redis、JDBC、MySQL、PostgreSQL、MongoDB），沙箱模式下用显式的 `.threadJournalStore(...)`；`agentId` 保持稳定，`(userId, sessionId)` 承载租户和用户维度 |
+| 状态副本与沙箱登记 | `RedisDistributedStore` 或混合 `DistributedStore` 注入 `AgentStateStore` |
+| 同一会话的请求 | 由应用或 Channel 排序；同一个 Thread 上的第二个并发调用会被拒绝，见[同一会话内的并发](#同一会话内的并发) |
 | 工作区文件 | `distributedStore(...)` 注入 `BaseStore` + `RemoteFilesystemSpec` + `WorkspaceIndex` + `IsolationScope.USER` |
 | 大对象 / 快照 | 混合 `DistributedStore` 中使用 `OssDistributedStore.sandboxSnapshotSpec()`（不要把大快照写 Redis） |
 | 跨节点 sandbox 共享 | AgentRun + NAS mount，或自管 K8s + `distributedStore(...)` 注入的 `SandboxExecutionGuard` |
@@ -416,8 +455,10 @@ import io.agentscope.harness.agent.DistributedStore;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.IsolationScope;
 import io.agentscope.harness.agent.sandbox.impl.docker.DockerFilesystemSpec;
-import io.agentscope.core.memory.compaction.CompactionConfig;
-import io.agentscope.core.memory.compaction.ToolResultEvictionConfig;
+import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
+import io.agentscope.harness.agent.journal.WorkspaceThreadJournalStore;
+import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
+import io.agentscope.harness.agent.memory.compaction.ToolResultEvictionConfig;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.List;
@@ -438,6 +479,9 @@ HarnessAgent.Builder agentBuilder = HarnessAgent.builder()
         .filesystem(new DockerFilesystemSpec()
                 .image("python:3.12-slim")
                 .isolationScope(IsolationScope.USER))
+        // 沙箱存不了 Thread 执行日志，把它放进共享存储。
+        .threadJournalStore(new WorkspaceThreadJournalStore(
+                new RemoteFilesystem(store.baseStore(), IsolationScope.USER.toNamespaceFactory())))
         .compaction(CompactionConfig.builder()
                 .triggerMessages(50)
                 .keepMessages(20)
@@ -469,13 +513,68 @@ try (HarnessAgent agent = agentBuilder.build()) {
 - **`java.nio.Files` 写工作区**——在沙箱 / Remote 模式下落到错的位置。永远走 `agent.getWorkspaceManager()`。**例外**：builder 装配时的种子文件（`initWorkspaceIfAbsent` 之类）那时还没有运行时上下文，用 `java.nio.Files` 是 OK 的。
 - **`tools.json` 的 `allow` 会过滤内置工具**——用白名单时务必把 `read_file` / `memory_search` / `agent_spawn` 这些保留下来，否则整套内置工具一起被砍。
 - **`IsolationScope` 改了，旧数据不会自动迁移**——上线前定下来，别上线后改。改了等同于"换了一个命名空间"。
-- **本地 `AgentStateStore` 单机限制**：K8s 多副本部署里如果把分布式文件系统和本地 `JsonFileAgentStateStore` 搭配，第一次 build 就抛 `IllegalStateException`，**这是设计如此**——告诉你别把 agent 状态留在某个 pod 的本地磁盘上。
+- **只共享状态存储，并不会共享会话**——`.distributedStore(redis)` 搭配默认的本地文件系统可以构建、可以运行，但每个副本各有一份执行日志。请选择 `RemoteFilesystemSpec`，或设置 `.threadJournalStore(...)`，让执行日志进入共享存储。
+- **关闭执行日志时使用本地 `AgentStateStore`**：`.journalEnabled(false)` 加 `RemoteFilesystemSpec` 再加本地 `JsonFileAgentStateStore`，会在 `build()` 时抛 `IllegalStateException`。这个模式下状态存储是会话的唯一副本，不能留在某个 pod 的本地磁盘上。
+- **沙箱模式没有配置执行日志的存储**——第一次调用以 `Filesystem does not support durable session storage` 失败。按上面模板的写法设置 `.threadJournalStore(...)`。
 - **`NacosSkillRepository` 不关闭**——会泄露订阅，集群规模大了 Nacos 会喊。Spring 注入用 `@PreDestroy` 或 `destroyMethod="close"`。
 - **OSS / NAS 走完 IAM 再上线**——`OssSnapshotSpec` 的 AK/SK 是平台凭证；用 RAM Role + STS 临时凭证更稳。
 - **本地 `AgentStateStore` + 沙箱模式仅用于开发**——构建时的 warning 日志是故意的，生产环境别忽略。
 
+## 同一会话内的并发
+
+一段会话同一时间只接受一个正在运行的调用。调用持有它的 Thread 执行日志上的写入租约，有效期两分钟，运行期间每 30 秒续期一次。针对同一组 `agentId`、`userId`、`sessionId` 和 `threadId` 的第二个调用，会以 `Thread already has an active writer` 失败，不论它来自同一个副本，还是来自共享这份日志的另一个副本。它不会排队，也不会被并入正在运行的调用。
+
+| 需求 | 做法 |
+| --- | --- |
+| 第一条消息还在处理时，用户可以再发第二条 | 在应用里按会话排队，或使用 [Channel](/dev/zh/docs/harness/channel)，它按会话为消息排序 |
+| 多个副本都会收到同一会话的请求 | 把一个会话路由到一个副本，或在 Agent 前面加一个分布式的按会话的锁或队列 |
+| 第二条消息要引导正在进行的工作，或者要在重启后仍然存在的队列里等待 | [Durable](/dev/zh/docs/durable/index)，它为每个 Thread 保留持久队列，并接受对运行中任务的补充要求 |
+| 某个副本在调用中途挂掉 | 它的租约在两分钟内过期。在此之前发起的调用会遇到写入方冲突的错误，等租约过期后重试。下一次调用从哪里继续，见[状态与恢复](/dev/zh/docs/harness/state#续接一次没有跑完的调用) |
+
+不同会话可以并行运行，不需要协调。在默认的 `USER` 范围下，同一个用户的各个会话共用文件，所以即使它们的对话是分开的，其中两个也可能覆盖彼此的文件。
+
+## 排障
+
+### 两个用户看到了彼此的会话
+
+一段会话由 `agentId`、`userId`、`sessionId` 和 `threadId` 确定。会话串台说明两个请求解析出了同样的四个值。
+
+1. 检查每次调用是否都传入了带 `userId` 和 `sessionId` 的 `RuntimeContext`。没有 `sessionId` 时会使用 Agent 的名称，所有这样的调用共用一段会话。
+2. 检查 `userId` 是否来自已认证的身份，而不是客户端可以改成别人的值的请求参数。
+3. 检查 `RuntimeContext` 是否按请求构建。存放在共享对象字段里的 context 会被并发请求复用。
+4. 如果只是文件被共用、对话是分开的，查看隔离范围。`AGENT` 和 `GLOBAL` 按设计就在用户之间共享文件，`USER` 在一个用户的各个会话之间共享文件。见[文件系统](/dev/zh/docs/harness/filesystem#两个用户两个会话)。
+
+### 切换副本后历史丢失
+
+第二个副本读到的不是第一个副本写的那份执行日志。
+
+1. 找到执行日志实际所在的位置。使用默认的本地文件系统时，不论配置了什么状态存储，它都在每个副本磁盘上的 `<workspace>/<userId>/.agentscope-runtime/` 下。只配置 Redis 或 JDBC 的状态存储并不会把它搬走。
+2. 如果 Agent 看起来仍然知道最近的上下文，但第二个副本上的 `threadTranscript` 几乎是空的，那是状态存储副本被导入了一份新的本地日志。这正说明各副本的日志是分开的。
+3. 配置 `.filesystem(new RemoteFilesystemSpec())` 加共享存储，或者显式的 `.threadJournalStore(...)`，并确认这个存储支持原子写入。OSS 的存储不支持。
+4. 对比各副本的身份：相同的 `agentId`、相同的隔离范围，以及相同的 `userId`、`sessionId` 和 `threadId`。某个副本上 Agent 名称不同、又没有显式设置 `agentId`，就是另一段会话。
+5. 变更之前写入的会话留在旧位置，不会被迁移。
+
+### 沙箱启动后是空的
+
+在沙箱里写入的文件，只能通过快照在下一次调用时恢复。
+
+1. 检查快照 spec。默认配置不保留快照，所以每个新容器都只从工作区投影起步。请配置共享的 `SandboxSnapshotSpec`，可以直接配置，也可以通过 `distributedStore(...)`。
+2. 检查状态存储。它记录哪个快照属于哪个用户或会话。本地状态存储在重启后会丢失这条记录，也无法在副本之间共享，`build()` 会对这种组合给出警告。
+3. 检查隔离范围和身份。在 `USER` 范围下为 `alice` 保存的快照，不会为一个没有 `userId` 的请求恢复，后者会退回到按会话区分。
+4. 同一个范围键上有并发调用时，最后写入的快照生效。调用方共用一个键时，使用 `SandboxExecutionGuard`。
+
+[沙箱](/dev/zh/docs/harness/sandbox)详细说明了它的生命周期。
+
+### 后台结果没有出现
+
+1. 先确认结果在哪里。`task_list` 和 `task_output` 读取任务记录，那里显示 `COMPLETED` 的任务说明工作已经完成，正在等待送达。
+2. 已完成的结果会附在父 Agent 在同一会话里的下一个推理步骤上。如果没有人再发消息，就没有东西触发这一步。在没有请求的情况下启动一轮执行，需要应用接好 `WakeupDispatcher`，见[子 Agent](/dev/zh/docs/harness/subagent#应用需要提供什么)。
+3. 检查下一次请求使用的 `agentId`、`sessionId` 和文件隔离目录，是否与启动任务的那次请求相同。记录按父 Agent 和会话保存。
+4. 运行任务的副本重启之后，仍然停在 `RUNNING` 的任务已经失去了执行者。它会在大约十分钟没有心跳后被标记为 `FAILED`，并且不会被重新启动。必须扛过重启继续进行的工作，应当放进 [Durable Job](/dev/zh/docs/durable/super-agent/jobs#独立运行的-job)。
+
 ## 相关文档
 
+- [状态与恢复](/dev/zh/docs/harness/state) —— 每一类状态、它的位置和作用范围，以及重启后哪些能继续
 - [Quickstart](/dev/zh/docs/quickstart) —— 端到端跑通第一个 `HarnessAgent`
 - [Harness 架构](/dev/zh/docs/harness/architecture) —— 各能力如何协作
 - [上下文与 AgentState](/dev/zh/docs/building-blocks/context) —— `AgentState` / `AgentStateStore` / 跨节点恢复
