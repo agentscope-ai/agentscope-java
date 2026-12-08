@@ -18,14 +18,18 @@ package io.agentscope.core.chat.completions.converter;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.agentscope.core.chat.completions.model.ChatContentPart;
 import io.agentscope.core.chat.completions.model.ChatMessage;
 import io.agentscope.core.chat.completions.model.ToolCall;
+import io.agentscope.core.message.Base64Source;
 import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.message.URLSource;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -44,14 +48,39 @@ import org.slf4j.LoggerFactory;
  * <p>Extended support for:
  *
  * <ul>
+ *   <li>Content given as an array of text and image parts
  *   <li>Tool calls in assistant messages (tool_calls field)
  *   <li>Tool results in tool messages (tool_call_id field)
  * </ul>
+ *
+ * <p>Remote image URL security: By default, remote HTTP(S) image URLs are rejected to prevent
+ * server-side request forgery (SSRF) risks. Enable {@code allowRemoteImageUrls} only when the
+ * endpoint is not exposed to untrusted clients, or when outbound network access is restricted by
+ * infrastructure controls.
  */
 public class ChatMessageConverter {
 
     private static final Logger log = LoggerFactory.getLogger(ChatMessageConverter.class);
     private static final ObjectMapper objectMapper = new ObjectMapper();
+
+    private final boolean allowRemoteImageUrls;
+
+    /**
+     * Creates a converter with default security settings (remote image URLs disabled).
+     */
+    public ChatMessageConverter() {
+        this(false);
+    }
+
+    /**
+     * Creates a converter with explicit remote image URL policy.
+     *
+     * @param allowRemoteImageUrls Whether to accept remote HTTP(S) image URLs. When false
+     *     (default), only inline base64 data URLs are accepted to prevent SSRF risks.
+     */
+    public ChatMessageConverter(boolean allowRemoteImageUrls) {
+        this.allowRemoteImageUrls = allowRemoteImageUrls;
+    }
 
     /**
      * Converts a list of {@link ChatMessage} DTOs to framework internal {@link Msg} objects,
@@ -106,6 +135,13 @@ public class ChatMessageConverter {
         }
 
         // Regular message conversion
+        if (chatMsg.getContentParts() != null) {
+            return Msg.builder()
+                    .role(role)
+                    .content(toContentBlocks(chatMsg.getContentParts()))
+                    .build();
+        }
+
         String content = chatMsg.getContent();
         if (content == null) {
             log.warn("Message with null content, using empty string");
@@ -124,8 +160,10 @@ public class ChatMessageConverter {
     private Msg convertAssistantWithToolCalls(ChatMessage chatMsg) {
         List<ContentBlock> contentBlocks = new ArrayList<>();
 
-        // Add text content if present
-        if (chatMsg.getContent() != null && !chatMsg.getContent().isEmpty()) {
+        // Add the message content if present
+        if (chatMsg.getContentParts() != null) {
+            contentBlocks.addAll(toContentBlocks(chatMsg.getContentParts()));
+        } else if (chatMsg.getContent() != null && !chatMsg.getContent().isEmpty()) {
             contentBlocks.add(TextBlock.builder().text(chatMsg.getContent()).build());
         }
 
@@ -157,11 +195,44 @@ public class ChatMessageConverter {
         String name = chatMsg.getName();
         String content = chatMsg.getContent() != null ? chatMsg.getContent() : "";
 
-        // ToolResultBlock.output is List<ContentBlock>, so wrap the text in a TextBlock
-        ToolResultBlock resultBlock =
-                new ToolResultBlock(toolCallId, name, TextBlock.builder().text(content).build());
+        // ToolResultBlock.output is List<ContentBlock>: map the content parts, or wrap the text in
+        // a TextBlock
+        List<ContentBlock> output =
+                chatMsg.getContentParts() != null
+                        ? toContentBlocks(chatMsg.getContentParts())
+                        : List.of(TextBlock.builder().text(content).build());
+        ToolResultBlock resultBlock = new ToolResultBlock(toolCallId, name, output);
 
         return Msg.builder().role(MsgRole.TOOL).content(resultBlock).build();
+    }
+
+    /**
+     * Convert the parts of an array content to content blocks, keeping their order. The parts were
+     * validated when the request was deserialized.
+     *
+     * @param parts The content parts of a message
+     * @return One content block per part
+     */
+    private List<ContentBlock> toContentBlocks(List<ChatContentPart> parts) {
+        return parts.stream().map(this::toContentBlock).toList();
+    }
+
+    private ContentBlock toContentBlock(ChatContentPart part) {
+        if (part instanceof ChatContentPart.Text text) {
+            return TextBlock.builder().text(text.text()).build();
+        }
+        if (part instanceof ChatContentPart.RemoteImage image) {
+            if (!allowRemoteImageUrls) {
+                throw new IllegalArgumentException(
+                        "Remote image URLs are disabled by default to prevent SSRF. Enable"
+                            + " allowRemoteImageUrls explicitly or use inline base64 data URLs.");
+            }
+            return new ImageBlock(new URLSource(image.url()));
+        }
+        if (part instanceof ChatContentPart.InlineImage image) {
+            return new ImageBlock(new Base64Source(image.mediaType(), image.data()));
+        }
+        throw new IllegalStateException("Unhandled content part type: " + part.getClass());
     }
 
     /**

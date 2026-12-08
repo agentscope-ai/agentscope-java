@@ -40,6 +40,15 @@ final class LivePreviewState {
                 remember("turn:" + turn.turnId());
         }
         snapshot.projection()
+                .path("tools")
+                .fields()
+                .forEachRemaining(
+                        entry -> {
+                            if (TERMINAL_TOOLS.contains(
+                                    entry.getValue().path("data").path("status").asText()))
+                                remember("output:" + entry.getKey());
+                        });
+        snapshot.projection()
                 .path("messages")
                 .forEach(
                         message -> {
@@ -88,7 +97,7 @@ final class LivePreviewState {
                                                                     event.turnId(),
                                                                     data.path("toolCallId")
                                                                             .asText())));
-                    case "tool.output.delta" ->
+                    case "tool.output.delta", "tool.progress.delta" ->
                             !completed.contains(
                                     "output:"
                                             + EventProjection.toolId(
@@ -100,11 +109,18 @@ final class LivePreviewState {
             return visible;
         var key =
                 remote
-                        ? List.of(event.threadId(), event.turnId(), data.path("messageId").asText())
+                        ? List.of(
+                                event.threadId(),
+                                event.turnId(),
+                                data.hasNonNull("executionId")
+                                        ? "tool:" + data.get("executionId").asText()
+                                        : data.path("messageId").asText())
                         : List.of(event.threadId(), event.turnId());
         var current =
                 new Preview(
-                        remote ? data.path("attempt").asLong() : 0,
+                        remote && !data.hasNonNull("executionId")
+                                ? data.path("attempt").asLong()
+                                : 0,
                         data.path(remote ? "workerGeneration" : "ownerEpoch").asLong(),
                         data.path("previewSequence").asLong());
         var previous = previews.get(key);

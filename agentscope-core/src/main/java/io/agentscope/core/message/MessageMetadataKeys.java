@@ -171,4 +171,38 @@ public final class MessageMetadataKeys {
      * blocks})
      */
     public static final String SYSTEM_CACHE_PREFIX_BLOCKS = "_system_cache_prefix_blocks";
+
+    /**
+     * Metadata key recording the model provider transport that produced an assistant message
+     * (e.g. {@code "openai"}, {@code "anthropic"}, {@code "gemini"}).
+     *
+     * <p><b>Type:</b> String
+     */
+    public static final String MODEL_PROVIDER = "_model_provider";
+
+    /**
+     * Metadata key recording the requested model name that produced an assistant message.
+     *
+     * <p><b>Type:</b> String
+     */
+    public static final String MODEL_NAME = "_model_name";
+
+    /**
+     * Metadata key recording an opaque fingerprint of the normalized model endpoint URL
+     * ({@code scheme://host[:port]/path}, excluding credentials and query parameters) that
+     * produced an assistant message.
+     *
+     * <p><b>Type:</b> String
+     */
+    public static final String MODEL_ENDPOINT = "_model_endpoint";
+
+    /**
+     * Metadata key marking an assistant message produced after a one-shot request-local repair
+     * retry stripped rejected model-bound reasoning metadata. Subsequent requests strip
+     * model-bound reasoning metadata from messages before the latest marked assistant message
+     * without mutating canonical history.
+     *
+     * <p><b>Type:</b> Boolean
+     */
+    public static final String REASONING_REPLAY_RESET = "_reasoning_replay_reset";
 }
