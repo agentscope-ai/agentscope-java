@@ -134,18 +134,20 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
                 sink -> {
                     AtomicBoolean completed = new AtomicBoolean(false);
                     AtomicBoolean timedOut = new AtomicBoolean(false);
-                    // Reactive onNext/onComplete signals are serialized. Retain text from before
-                    // the timeout too, so an archived result includes its streamed prefix.
+                    // Reactive onNext/onComplete signals are serialized. Retain the streamed
+                    // prefix only for archiving; without eviction, keep just the background suffix.
                     List<AgentEvent> backgroundBuffer = new ArrayList<>();
 
                     Disposable sub =
                             next.apply(input)
                                     .subscribe(
                                             event -> {
-                                                if (event instanceof ToolResultTextDeltaEvent) {
+                                                boolean background = timedOut.get();
+                                                if (event instanceof ToolResultTextDeltaEvent
+                                                        && (resultEviction != null || background)) {
                                                     backgroundBuffer.add(event);
                                                 }
-                                                if (!timedOut.get()) {
+                                                if (!background) {
                                                     sink.next(event);
                                                 }
                                             },

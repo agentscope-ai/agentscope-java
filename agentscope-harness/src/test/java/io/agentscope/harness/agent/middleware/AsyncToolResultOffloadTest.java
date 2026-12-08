@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.same;
@@ -46,6 +47,8 @@ import io.agentscope.core.tool.AgentTool;
 import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.harness.agent.HarnessAgent;
+import io.agentscope.harness.agent.bus.AsyncToolRecord;
+import io.agentscope.harness.agent.bus.AsyncToolRegistry;
 import io.agentscope.harness.agent.bus.BusEntry;
 import io.agentscope.harness.agent.bus.MessageBus;
 import io.agentscope.harness.agent.bus.WorkspaceMessageBus;
@@ -173,6 +176,56 @@ class AsyncToolResultOffloadTest {
                         + "</system-reminder>",
                 awaitHint(ctx));
         verifyNoInteractions(storage);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"2, suffix", "3, suffix", "4, suffix", "2, ''", "3, ''", "4, ''"})
+    void disabledEvictionRetainsOnlyPostTimeoutOutput(int constructorArity, String suffix)
+            throws Exception {
+        AsyncToolRegistry registry = mock(AsyncToolRegistry.class);
+        String expected = suffix.isEmpty() ? "(no output)" : suffix;
+        if (constructorArity != 2) {
+            when(registry.register(any(AsyncToolRecord.class))).thenReturn(Mono.empty());
+            when(registry.complete(eq("a"), anyString())).thenReturn(Mono.empty());
+        }
+        var middleware =
+                switch (constructorArity) {
+                    case 2 -> new AsyncToolMiddleware(bus, Duration.ofMillis(10));
+                    case 3 -> new AsyncToolMiddleware(bus, Duration.ofMillis(10), registry);
+                    default -> new AsyncToolMiddleware(bus, Duration.ofMillis(10), registry, null);
+                };
+        Sinks.Many<AgentEvent> tail = Sinks.many().unicast().onBackpressureBuffer();
+        List<AgentEvent> foreground =
+                middleware
+                        .onActing(
+                                agent,
+                                ctx,
+                                new ActingInput(List.of(call("a", "execute"))),
+                                ignored ->
+                                        Flux.<AgentEvent>just(delta("a", "prefix"))
+                                                .concatWith(tail.asFlux()))
+                        .collectList()
+                        .block(WAIT);
+        assertEquals(
+                1,
+                foreground.stream()
+                        .filter(
+                                event ->
+                                        event instanceof ToolResultTextDeltaEvent delta
+                                                && delta.getDelta().equals("prefix"))
+                        .count());
+        if (!suffix.isEmpty()) tail.tryEmitNext(delta("a", suffix)).orThrow();
+        tail.tryEmitComplete().orThrow();
+        assertEquals(
+                "<system-reminder>Tool 'execute' running in background has completed.\n\n"
+                        + "Result:\n\n"
+                        + expected
+                        + "</system-reminder>",
+                awaitHint(ctx));
+        if (constructorArity == 2) verifyNoInteractions(registry);
+        else verify(registry).complete("a", expected);
+        assertFalse(fs.exists(ctx, "large_tool_results"));
+        awaitWakeup();
     }
 
     @ParameterizedTest
