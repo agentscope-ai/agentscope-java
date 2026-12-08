@@ -460,6 +460,7 @@
                     "pages": [
                       "v2.1.0-beta2/en/docs/building-blocks/context",
                       "v2.1.0-beta2/en/docs/harness/context",
+                      "v2.1.0-beta2/en/docs/harness/context-tutorial",
                       "v2.1.0-beta2/en/docs/harness/memory"
                     ]
                   },
@@ -4075,6 +4076,7 @@
                     "pages": [
                       "v2.1.0-beta2/zh/docs/building-blocks/context",
                       "v2.1.0-beta2/zh/docs/harness/context",
+                      "v2.1.0-beta2/zh/docs/harness/context-tutorial",
                       "v2.1.0-beta2/zh/docs/harness/memory"
                     ]
                   },

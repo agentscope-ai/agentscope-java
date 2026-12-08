@@ -21,13 +21,62 @@ flowchart TD
     F -- no --> H[Return reply; retain committed state for the next call]
 ```
 
-### Bounded material views
+## What the model sees at one reasoning step
 
-Small skill catalogs keep their complete view. Large default skill catalogs use a compact index (12,000-character target), shortening descriptions and deferring files-root details to `load_skill_through_path`. Use `load_skill_through_path(query="", offset=...)` to continue the index, or search names, IDs and descriptions with `query`. Discovery and loading use the same per-call catalog and skill grants. Code-execution guidance (including custom instructions) is retained in the compact index. If the per-call skill loader is hidden or replaced by an external tool, the complete catalog is retained. Explicit `exposeAllMetadata=true` retains the full metadata view.
+The model does not receive "the conversation". Before every model request, Harness builds the request again from several sources and sends them in a fixed order.
 
-Default content-hash revisions stay in the manifest and internal state rather than model-facing tags. Explicit semantic revisions remain visible. Message roles and ordering are unchanged.
+```mermaid
+flowchart TB
+    subgraph R["One model request"]
+        direction TB
+        S["1 System message<br/>sysPrompt, instruction(...), framework guidance, AGENTS.md<br/>then session facts and subagent status"]
+        K["2 Skill catalog<br/>name and description of each available skill"]
+        H["3 Conversation<br/>summary of the earlier part, if there is one<br/>user and assistant messages, tool calls and results"]
+        T["4 Current state<br/>results of finished background tasks, runtime blocks<br/>task list, PLAN or BUILD mode"]
+        M["5 Reference material<br/>MEMORY.md, knowledge, additional files, reference blocks"]
+        S --> K --> H --> T --> M
+    end
+    X["Tool schemas<br/>a separate field of the request,<br/>counted in the same budget"]
+```
 
-Pre-compaction memory extraction requires long-term memory to be enabled, both for ordinary compaction and context-overflow recovery. `flushBeforeCompact=false` disables this extraction without disabling conversation summaries. `disableMemoryTools()` controls tool visibility independently and is inherited by general-purpose and declared subagents even when long-term memory is off.
+| Part | Comes from | Read | When the request is too large |
+| --- | --- | --- | --- |
+| System message | `sysPrompt`, `instruction(...)`, `AGENTS.md`, framework guidance | Once per call | Never dropped |
+| Skill catalog | The skill directories and repositories | Once per call | Never dropped. A large catalog is rendered as a compact index |
+| Conversation | The working conversation of the Thread | Grows with every step | Large tool results are offloaded, then older messages are summarized |
+| Current state | Task list, plan mode, `ContextBlock.runtime` blocks, finished background tasks | Before every model request | Blocks from a `contextSource` can be dropped unless marked `required()` |
+| Reference material | `MEMORY.md` when long-term memory is on, `knowledge/`, additional files, `ContextBlock.reference` blocks | Workspace files once per call, `contextSource` blocks before every request | Dropped first: memory, then knowledge, then the rest. Additional files are required and stay |
+| Tool schemas | The tools registered for this call | Before every model request | Never dropped |
+
+"Once per call" means once for each `call()` or `streamEvents()`. A call usually contains several model requests, one for each reasoning step, and the parts read once per call stay the same across them. That is why an edit to `AGENTS.md` shows up on the next call and a `contextSource` shows up on the next step.
+
+### Three things that are easy to mix up
+
+- **The model input** is what the table describes. It is rebuilt for every request and has to fit a budget, so it is the shortest of the three.
+- **The Thread history** is everything that happened in the conversation, kept in the Thread journal. It is not sent to the model. Shortening the model input does not shorten it. The agent can look into it with `thread_history` and `thread_search`.
+- **Long-term memory** is off by default. When it is on, facts extracted from conversations are written to `MEMORY.md`, which arrives as reference material in later calls and other sessions. It is not a copy of any conversation.
+
+### How the budget is spent
+
+The input limit is the model's window minus room for the reply and a safety margin. For a model with a 131,072-token window:
+
+```text
+window                         131,072
+reply reserve  min(4,096, window / 8)    - 4,096
+safety margin  window / 50               - 2,621
+input limit                            = 124,355
+```
+
+Sizes are estimated at 2.5 characters per token, plus a fixed amount for each message and tool schema. The system message and the tool schemas come out of the limit first. In the [tutorial](/v2.1.0-beta2/en/docs/harness/context-tutorial) they take about 9,000 tokens before the conversation holds anything. The conversation and the optional material share what remains.
+
+When a request does not fit, Harness works through four measures in this order and stops as soon as it fits:
+
+1. Offload tool results over 80,000 characters to files.
+2. Drop optional reference material: memory, then knowledge, then other optional blocks.
+3. Summarize the older part of the conversation and keep the recent part.
+4. Fail the request with `ContextBudgetExceededException`. Nothing required is discarded silently.
+
+Compaction also runs without budget pressure once the conversation reaches 50 messages. [Tutorial: watch the model input change](/v2.1.0-beta2/en/docs/harness/context-tutorial) runs one conversation through measures 1 and 3 and prints the numbers.
 
 ## Where one large tool result ends up
 
@@ -35,11 +84,11 @@ A concrete case separates the stores that are often confused. Suppose the agent 
 
 | Place | What it holds for this log | Default | How to get the full text |
 | --- | --- | --- | --- |
-| **Thread journal**, the committed history | The complete result, recorded when the tool finished | On | `agent.threadTranscript(ctx)` from your code. The agent itself can use `thread_history` with the message id |
+| **Thread journal**, the committed history | The tool call and its result as part of the conversation. For an offloaded result this can be the shortened notice instead of the full text | On | Do not rely on it for the full text of an offloaded result. Use the file |
 | **Working conversation**, the list the next model input is built from | A notice with the file path, plus the first and last 2,000 characters | On for results over 80,000 characters | Not from here. This is the shortened view |
 | **Model input** of each later step | The same notice and preview, until compaction summarizes that part of the conversation | On | The model calls `read_file` on the path in the notice |
 | **Offloaded file** in the workspace | The complete text at `large_tool_results/<agent name>/<tool call id>-<hash>` | On for results over 80,000 characters | `read_file`, or read it through the workspace from your code |
-| **Compaction summary** | Whatever the summarizer judged worth keeping, usually a sentence about the finding | On. Runs when the conversation reaches 50 messages or the token budget | Not recoverable from the summary. Go back to the journal or the file |
+| **Compaction summary** | Whatever the summarizer judged worth keeping, usually a sentence about the finding | On. Runs when the conversation reaches 50 messages or the token budget | Not recoverable from the summary. Go back to the file |
 | **Long-term memory** | Facts extracted for later sessions, if any | Off | `MEMORY.md` and the `memory_search` tool, once enabled |
 
 The notice the model sees in place of the log reads as follows, followed by the two previews:
@@ -53,7 +102,7 @@ Preview (first and last 2,000 chars):
 
 Three consequences follow from the table.
 
-Shortening the model's input never removes history. Offloading and compaction change the working conversation, and the journal keeps every message as it was committed. When the model "forgot" something, the question is which of the shortened views it was looking at, and the journal or the offloaded file still has the original.
+Shortening the model's input never removes history. Compaction changes the working conversation, and the journal keeps the messages that were summarized. When the model "forgot" something, the question is which of the shortened views it was looking at. For a message that was summarized, the journal has the original. For an offloaded tool result, the file is the complete copy.
 
 The offloaded file belongs to the workspace, so it follows the file isolation rules, by default one directory per user. The journal belongs to the Thread. A different session of the same user can read the file but has a different history.
 
@@ -176,6 +225,14 @@ Framework origin does not by itself make a message transient. Persisted subagent
 Persisted notifications are recognized by message ID, including after copying or deserialization. This does not make request-only content or metadata edits durable: a compacted model view replaces working history only when that view still matches the canonical conversation.
 
 Tags such as `TASK_STATE`, `RUNTIME_STATE`, and `HARNESS_CONTEXT` identify purpose and origin. They help the model interpret content, but do not authorize an action or isolate untrusted instructions. Tool schemas describe callable tools; [permissions](/v2.1.0-beta2/en/docs/building-blocks/permission-system) separately decide whether execution may proceed. Filtering tools or omitting a source from the current request does not erase information already present in conversation history.
+
+### Bounded material views
+
+Small skill catalogs keep their complete view. Large default skill catalogs use a compact index (12,000-character target), shortening descriptions and deferring files-root details to `load_skill_through_path`. Use `load_skill_through_path(query="", offset=...)` to continue the index, or search names, IDs and descriptions with `query`. Discovery and loading use the same per-call catalog and skill grants. Code-execution guidance (including custom instructions) is retained in the compact index. If the per-call skill loader is hidden or replaced by an external tool, the complete catalog is retained. Explicit `exposeAllMetadata=true` retains the full metadata view.
+
+Default content-hash revisions stay in the manifest and internal state rather than model-facing tags. Explicit semantic revisions remain visible. Message roles and ordering are unchanged.
+
+Pre-compaction memory extraction requires long-term memory to be enabled, both for ordinary compaction and context-overflow recovery. `flushBeforeCompact=false` disables this extraction without disabling conversation summaries. `disableMemoryTools()` controls tool visibility independently and is inherited by general-purpose and declared subagents even when long-term memory is off.
 
 ## Keep the task visible during long work
 
