@@ -53,9 +53,33 @@ agent.call(msg, RuntimeContext.builder()
     .isolationScope(IsolationScope.SESSION))
 ```
 
-`SESSION` 是天然并发安全（每个 session 自己一份）；`USER` / `AGENT` / `GLOBAL` 多副本部署时建议配并发互斥（见下面的"并发控制"）。
+不同 `SESSION` 使用不同的状态槽，但同一隔离键的并发调用仍需要串行化。此要求适用于所有隔离范围，尤其是保留运行中的沙箱时；请使用 execution guard 或外部协调（见下面的“并发控制”）。
 
 **USER 降级逻辑：** 当 `IsolationScope.USER` 生效（不管是默认还是显式设置），但 `RuntimeContext.userId` 缺失时，框架自动降级为按 `sessionId` 隔离。不需要额外处理 userId 为空的情况——沙箱会优雅降级。
+
+## 跨调用保留沙箱
+
+默认策略为 `SandboxReleasePolicy.DELETE`：每次框架管理的调用保存已配置的快照后销毁沙箱。支持保留的后端（例如 E2B 和 AgentRun）可以显式选择 `RETAIN`，跨调用复用仍在运行的远端实例。以 AgentRun 为例：
+
+```java
+AgentRunFilesystemSpec spec = new AgentRunFilesystemSpec()
+    .apiKey(System.getenv("AGENTRUN_API_KEY"))
+    .accountId("your-account-id")
+    .region("cn-hangzhou")
+    .templateName("python3.12")
+    .sandboxIdleTimeoutSeconds(600)
+    .releasePolicy(SandboxReleasePolicy.RETAIN)
+    .snapshotSpec(new LocalSnapshotSpec("./sandbox-snapshots"));
+spec.isolationScope(IsolationScope.SESSION);
+```
+
+启用 `RETAIN` 后，每次调用结束仍会执行 `stop()` 并保存已配置的快照（在 AgentRun 挂载 NAS 工作区时执行 `sync` 刷盘），关闭本次调用建立的本地传输通道（例如 AgentRun 的 MCP 连接），仅跳过销毁远端实例。下一次调用使用持久化的沙箱 ID 重新连接；在 AgentRun 上，如果远端实例已过期（HTTP `404`），下次启动会按确定性沙箱 ID 和既有的 NAS/OSS 挂载配置重新创建，并从快照恢复工作区（或直接复用持久化 NAS/OSS 目录）。显式调用 `sandbox.close()`、`sandbox.shutdown()` 或 `client.delete(sandbox)` 仍会销毁自有实例。
+
+- 同一隔离键只允许一个写入者，包括同一 `SESSION`；请配置 `executionGuard(...)` 或在外部串行化。
+- 使用持久化状态存储，并为后端配置有限的空闲超时（如 AgentRun 的 `sandboxIdleTimeoutSeconds`）。状态记录丢失或隔离键变更时，SDK 不会自动发现或回收遗留实例；请在移除状态记录前显式删除不再使用的沙箱。
+- 实例过期后的文件恢复仍依赖快照（除非工作区位于持久化 NAS/OSS 挂载目录），`NoopSnapshotSpec` 无法恢复临时工作区文件。
+- 启动失败只清理本轮新分配的资源并关闭本地传输通道；既有已保留实例会保留以供重试，框架会持久化失效后的工作区元数据。
+- 显式传入 `externalSandboxState` 且没有隔离键时，调用方必须自行串行化调用、保存更新后的状态并负责显式删除。
 
 ## 跨调用恢复 = 快照
 
@@ -151,7 +175,7 @@ mySandbox.start();
 
 SandboxContext callCtx = SandboxContext.builder()
     .client(dockerClient)
-    .externalSandbox(mySandbox)       // 框架在 call 结束时只 stop()，不 shutdown()
+    .externalSandbox(mySandbox)       // stop/快照保存与 shutdown 均由调用方负责
     .build();
 
 agent.call(msgs, RuntimeContext.builder()
@@ -234,7 +258,7 @@ agent-sandbox 后端不通过 `kubectl exec` 进容器，而是访问运行时�
 
 `Sandbox` 抽象的主数据面入口是 `exec(command)`。这是刻意的——`edit_file` / `grep_files` 这类工具的语义（正则、字符串替换、glob）不可能靠有限的文件 API 端点表达，靠镜像内的标准工具链执行 shell 脚本是唯一通用解。文件 API（upload/download）只承担"纯字节搬运"：工作区快照和单文件上传下载走它（后端通过实现 `SandboxFileTransfer` 可选接口声明该能力），其余一切走 `execute`。这也意味着：**镜像契约本身就是沙箱接口的一部分**，换镜像前先跑上面的自检。
 
-**从模型视角跨越边界。** 上面的文件 API（upload/download）是内部机制——对 LLM 不可见，`FilesystemTool` 不暴露任何传输工具。沙箱中的 agent 把自己产出的产物交给沙箱外目标的受支持方式是通用 **`deliver_artifact`** 工具。只有当你通过 `HarnessAgent.builder().artifactDeliveryTarget(...)` 配置了 `ArtifactDeliveryTarget` 时它才会被注册。该 SPI 保持业务无关——`deliver(RuntimeContext, ArtifactDeliveryRequest) -> ArtifactDeliveryResult`——目标逻辑（例如 WebDAV 上传）由你的应用实现。工具会从沙箱工作区下载文件字节，并把传输委托给 target。未配置 target 时，沙箱工作区提示语会明确说明文件无法离开容器。
+**从模型视角跨越边界。** 上面的文件 API（upload/download）是内部机制——对 LLM 不可见，`FilesystemTool` 不暴露任何传输工具。沙箱中的 agent 把自己产出的产物交给沙箱外目标的受支持方式是通用 **`deliver_artifact`** 工具。只有当你通过 `HarnessAgent.builder().artifactDeliveryTarget(...)` 配置了 `ArtifactDeliveryTarget` 时它才会被注册。该 SPI 保持业务无关——`deliver(RuntimeContext, ArtifactDeliveryRequest) -> ArtifactDeliveryResult`——目标逻辑（例如 WebDAV 上传）由你的应用实现。工具会从沙箱工作区下载文件字节，并把传输委托给 target。未配置 target 时，沙箱工作区提示语不会指明任何交付工具，只说明：除非工具列表中包含交付或上传工具（例如宿主应用自行注册的工具），否则文件仍留在执行后端。
 
 ## Kubernetes 后端的状态保存：PVC 是第一层
 

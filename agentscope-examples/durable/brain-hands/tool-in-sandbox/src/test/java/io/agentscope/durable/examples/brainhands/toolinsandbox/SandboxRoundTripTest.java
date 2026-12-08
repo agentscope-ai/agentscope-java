@@ -23,11 +23,12 @@ import io.agentscope.durable.DurableTypes.ExecutionState;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.DurableTypes.TurnStatus;
+import io.agentscope.durable.ExecutionMessages;
 import io.agentscope.durable.ExecutionMessages.Command;
 import io.agentscope.durable.ExecutionMessages.Event;
 import io.agentscope.durable.ExecutionMessages.Kind;
+import io.agentscope.durable.QueuedExecutor;
 import io.agentscope.durable.SessionBackend;
-import io.agentscope.durable.worker.QueuedExecutor;
 import io.agentscope.durable.worker.TransactionalExecutionStore;
 import io.agentscope.durable.worker.WorkerRuntime;
 import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
@@ -155,7 +156,8 @@ class SandboxRoundTripTest {
                     () -> fixture.pump(false));
             assertThat(turn.status().status()).isEqualTo(TurnStatus.WAITING);
             assertThat(fixture.events).isEmpty(); // The result exists only on the Hands side.
-            assertThat(fixture.hands.pendingEvent(fixture.hands.keys(null, 10).get(0))).isPresent();
+            assertThat(fixture.hands.pendingEvents(fixture.hands.keys(null, 10).get(0), 1))
+                    .isNotEmpty();
             turnId = turn.turnId();
             resourceId = fixture.bindings.status(fixture.example.resourceBinding()).resourceId();
             var originalResult =
@@ -276,7 +278,18 @@ class SandboxRoundTripTest {
                             "hands",
                             backend.localStorage().orElseThrow().records(),
                             backend,
+                            publication ->
+                                    publication
+                                            .batch()
+                                            .requests()
+                                            .forEach(
+                                                    request ->
+                                                            pending.add(
+                                                                    ExecutionMessages.command(
+                                                                            Kind.EXECUTE,
+                                                                            request))),
                             pending::add,
+                            Duration.ofMillis(10),
                             Duration.ofMillis(10));
             runtime = SandboxBrainExample.runtime(backend, queue);
         }
@@ -308,13 +321,13 @@ class SandboxRoundTripTest {
             worker.tick();
             if (publish) {
                 for (var execution : hands.keys(null, 100)) {
-                    while (hands.pendingEvent(execution).isPresent()) {
-                        var event = hands.pendingEvent(execution).orElseThrow();
+                    var batch = hands.pendingEvents(execution, 100);
+                    for (var event : batch) {
                         events.add(event);
                         queue.receive(event);
                         queue.receive(event); // Duplicate event after a lost acknowledgement.
-                        hands.published(event);
                     }
+                    hands.published(batch);
                 }
             }
         }

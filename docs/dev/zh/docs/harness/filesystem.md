@@ -236,8 +236,9 @@ HarnessAgent agent = HarnessAgent.builder()
 | 方法 | 说明 | 默认值 |
 |------|------|-------|
 | `isolationScope(IsolationScope)` | 隔离维度 | 后端默认（默认 `USER`） |
+| `releasePolicy(SandboxReleasePolicy)` | 调用结束后的释放策略（`DELETE` 每次调用后销毁；`RETAIN` 在 E2B、AgentRun 等支持保留的后端上跨调用复用运行中实例） | `DELETE` |
 | `snapshotSpec(SandboxSnapshotSpec)` | 快照策略 | `NoopSnapshotSpec` |
-| `executionGuard(SandboxExecutionGuard)` | AGENT/GLOBAL scope 下的并发串行化守卫 | 无 |
+| `executionGuard(SandboxExecutionGuard)` | 共享隔离键的并发串行化守卫，包括同键 `RETAIN` 调用 | 无 |
 | `workspaceProjectionEnabled(boolean)` | 是否从宿主投影静态资产到沙箱 | `true` |
 | `workspaceProjectionRoots(List)` | 投影的根路径列表 | `AGENTS.md`, `skills`, `subagents`, `knowledge`, `.skills-cache` |
 
@@ -311,7 +312,7 @@ HarnessAgent agent = HarnessAgent.builder()
 ```java
 .filesystem(new LocalFilesystemSpec()
     .executeTimeoutSeconds(120)       // shell 命令超时
-    .maxOutputBytes(100_000)          // 单条命令最大输出字节
+    .maxOutputBytes(100_000)          // 保留的输出预览预算
     .env("MY_VAR", "value")          // 额外环境变量
     .inheritEnv(true)                // 是否继承父进程环境
     .mode(LocalFsMode.ROOTED)        // 路径策略
@@ -322,7 +323,7 @@ HarnessAgent agent = HarnessAgent.builder()
 | 方法 | 说明 | 默认值 |
 |------|------|-------|
 | `executeTimeoutSeconds(int)` | 单条 shell 命令超时（秒） | 120 |
-| `maxOutputBytes(int)` | 单条命令最大捕获输出字节数 | 100,000 |
+| `maxOutputBytes(int)` | 单条命令保留的输出预览字节预算 | 100,000 |
 | `env(String, String)` | 添加 shell 环境变量 | 无 |
 | `inheritEnv(boolean)` | 是否继承父进程环境 | `false` |
 | `mode(LocalFsMode)` | 路径解析策略 | `ROOTED` |
@@ -346,7 +347,7 @@ HarnessAgent agent = HarnessAgent.builder()
 - **上层**（读写）：`LocalFilesystemWithShell`，根在 `workspace`，提供 shell；
 - **下层**（只读）：`LocalFilesystem`，根在 `project`。
 
-读取时先看 workspace，没有再退到 project（copy-on-write 语义）。shell 的 `pwd` 是 project 目录，所以 agent 执行 `ls` 看到的是项目文件。
+读取时先看 workspace，没有再退到 project（copy-on-write 语义）。多用户且 workspace 是 project 的子目录时，project 层看不到 workspace 子树：`ls`/`grep`/`glob` 不列出它，直接拼物理路径也读不到。shell 的 `pwd` 是 project 目录，所以 agent 执行 `ls` 看到的是项目文件；shell 与硬链接不受这层边界约束。
 
 #### 项目可写模式（`projectWritable`）
 
@@ -365,7 +366,7 @@ HarnessAgent agent = HarnessAgent.builder()
     .inheritEnv(true))
 ```
 
-读取行为不变——仍然是 workspace 优先、project 兜底。
+读链是 workspace → 项目写层 → 共享项目。上层已有同名副本时它会遮蔽项目写层，所以 `write`/`edit`/`upload`/`move` 会拒绝并报出该副本的时间戳与大小。
 
 #### 示例场景：本地开发助手
 
@@ -406,7 +407,7 @@ agent 可以读写 `/Users/alice/my-project` 和 `/Users/alice/.config` 下的�
 
 ### 沙箱模式下的并发行为
 
-`IsolationScope` 在沙箱模式下是**顺序复用**的共享，不是实时的实例共享。同一 scope key 的并发调用各自启动独立容器；每次调用结束时，最后写入的快照胜出。对 `AGENT` / `GLOBAL` 这种多用户共享 scope，如果需要串行化，使用 `executionGuard(SandboxExecutionGuard)` 做并发守卫。
+`IsolationScope` 在沙箱模式下是**顺序复用**的共享，不是实时的实例共享。同一 scope key 的并发调用各自启动独立容器；每次调用结束时，最后写入的快照胜出。只要并发调用可能共享同一个 scope key，就应使用 `executionGuard(SandboxExecutionGuard)`：同键 `RETAIN` 必须配置；`AGENT` / `GLOBAL` 的跨调用共享状态也通常需要配置。
 
 ### 示例：用 Scope 组合实现不同业务需求
 
@@ -495,6 +496,14 @@ Harness 把仓库中当前可见的技能渲染成仅供本轮请求使用的 `<
 | 本机 | ✅ | 宿主 `sh -c`，cwd 为 `project` 目录 |
 | 共享存储 | ❌ | 不提供 shell |
 | 沙箱 | ✅ | 沙箱容器内 |
+
+本地 Shell 输出超过 `maxOutputBytes` 时，保留 UTF-8 字符完整的头部和尾部，明确标注省略字节数。字节预算只约束保留的正文，不含省略和读取提示。捕获使用有界内存，并将输出流式写入归档，不再把全文累积在内存中。完整已捕获输出通过本地文件系统既有路径策略和 namespace 保存到工具结果卸载目录，只有保存成功后才返回 `read_file` 引用。需要查看省略的诊断内容时，应读取返回的真实路径。保存失败会说明限制，不改变命令退出码，也不重跑命令。超时结果保留已有输出并标明是部分内容。
+
+`ExecuteResponse.outputDigest` 是已捕获原始 stdout/stderr 流的可选 SHA-256 指纹。摘要可用时，Shell 工具结果通过 `agentscope_output_sha256` 元数据提供它；摘要不包含展示提示和归档路径，因此保存路径变化时仍可识别相同的已捕获输出。缺少摘要表示不可用，不表示输出为空。
+
+取消或超时时，本地执行会尽力清理父子进程、流和临时文件，但逃逸进程仍可能存活，预览预算也不是磁盘配额。需要更强隔离或存储限制时，应使用沙箱和部署层资源控制。
+
+其他执行后端若已丢失被截内容且未提供引用，工具无法重建，也不会编造读取路径。退出码 0 即使正文包含业务错误文本，仍然表示执行成功。失败 scope 跳过简单 `cd`、环境变量赋值及启动器前缀，只保留可执行文件名，不含参数；歧义 Shell 语法不提供 scope。这是尽力分类，不是完整 Shell 解析器或权限边界。
 
 ### tools.json / MCP 服务器
 
