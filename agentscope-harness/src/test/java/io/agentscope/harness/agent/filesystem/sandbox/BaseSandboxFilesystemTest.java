@@ -27,6 +27,7 @@ import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
 import io.agentscope.harness.agent.filesystem.model.FileInfo;
 import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
+import io.agentscope.harness.agent.filesystem.model.GrepMatch;
 import io.agentscope.harness.agent.filesystem.model.GrepResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
@@ -51,6 +52,48 @@ import org.junit.jupiter.api.io.TempDir;
 class BaseSandboxFilesystemTest {
 
     private static final RuntimeContext RT = RuntimeContext.empty();
+
+    @Test
+    @EnabledOnOs({OS.LINUX, OS.MAC})
+    void searchSkipsHiddenSubdirectoriesButAllowsAnExplicitHiddenRoot(@TempDir Path tmp)
+            throws IOException {
+        for (String dir : List.of("src", ".github", ".github/.nested", ".agentscope-runtime")) {
+            Files.writeString(
+                    Files.createDirectories(tmp.resolve(dir)).resolve("example.txt"), "needle");
+        }
+        Files.writeString(tmp.resolve("src/other.md"), "needle");
+
+        BaseSandboxFilesystem fs = new LocalShellSandboxFilesystem();
+        String visible = tmp.resolve("src/example.txt").toString();
+        String hiddenRoot = tmp.resolve(".github").toString();
+        String hiddenFile = tmp.resolve(".github/example.txt").toString();
+
+        assertEquals(
+                List.of(visible),
+                fs.grep(RT, "needle", tmp.toString(), "*.txt").matches().stream()
+                        .map(GrepMatch::path)
+                        .toList());
+        assertEquals(
+                List.of(visible),
+                fs.glob(RT, "**/*.txt", tmp.toString()).matches().stream()
+                        .map(FileInfo::path)
+                        .toList());
+        assertEquals(
+                List.of(hiddenFile),
+                fs.grep(RT, "needle", hiddenRoot, "*.txt").matches().stream()
+                        .map(GrepMatch::path)
+                        .toList());
+        assertEquals(
+                List.of(hiddenFile),
+                fs.glob(RT, "**/*.txt", hiddenRoot).matches().stream()
+                        .map(FileInfo::path)
+                        .toList());
+        assertEquals(
+                List.of(hiddenFile),
+                fs.grep(RT, "needle", hiddenFile, null).matches().stream()
+                        .map(GrepMatch::path)
+                        .toList());
+    }
 
     /** Mirrors how {@code edit()} hands user content to the sandbox. */
     private static String base64(String value) {
