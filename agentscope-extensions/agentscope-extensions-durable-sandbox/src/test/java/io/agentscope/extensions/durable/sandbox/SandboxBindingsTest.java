@@ -66,13 +66,7 @@ class SandboxBindingsTest {
             new SandboxBindings.Binding(
                     "tenant", "workspace", "v1", DurableJson.value(Map.of("provider", "fixture")));
     final ToolBinding tool =
-            new ToolBinding(
-                    "shell",
-                    "v1",
-                    "hands",
-                    DurableJson.value(
-                            Map.of("name", "shell", "parameters", Map.of("type", "object"))),
-                    DurableJson.value(Map.of("operation", "sandbox.exec")));
+            SandboxOperation.EXEC.bind("shell", "v1", "hands", "Execute a command");
 
     ExecutionRequest request(String id, String command) {
         return new ExecutionRequest(

@@ -1,0 +1,17 @@
+{
+  "name": "get_service_status",
+  "description": "Look up the current status of a service.",
+  "inputSchema": {
+    "properties": {
+      "service": {
+        "title": "Service",
+        "type": "string"
+      }
+    },
+    "required": [
+      "service"
+    ],
+    "title": "get_service_statusArguments",
+    "type": "object"
+  }
+}

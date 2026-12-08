@@ -65,7 +65,7 @@ try (HarnessAgent agent = builder.build()) {
 }
 ```
 
-后续示例均在应用启动、第一次 build 之前配置 builder。上下文管理可用于普通直接调用；后台排队、运行中补充要求和暂停恢复使用 [Durable](/dev/zh/docs/harness/durable)。
+后续示例均在应用启动、第一次 build 之前配置 builder。上下文管理可用于普通直接调用；后台排队、运行中补充要求和暂停恢复使用 [Durable](/dev/zh/docs/durable/index)。
 
 <span id="材料与稳定指令" />
 
@@ -189,7 +189,7 @@ builder.contextSource("related-notes", request -> Mono.just(List.of(
 builder.enableTaskList();
 ```
 
-Todo 保存在结构化任务状态中。最新的完整 Todo 工具回执仍在历史里时，Harness 会避免重复展示同一份列表；旧回执被裁剪或摘要后，会从当前任务状态重新生成 `TASK_STATE`。这样，即使早期对话不再逐字发送，模型仍能看到当前进度。
+Todo 保存在结构化任务状态中。`todo_write` 更新状态后返回不可变的短回执，回执中记录版本号和本次接受的参数摘要，历史中的回执原样保留，便于复用请求前缀。版本号是最新的、且最新调用的参数仍能与回执中的摘要对上时，Harness 会直接使用它们。如果调用缺失或参数与摘要对不上、回执缺失或丢失了跟踪用的 metadata、回执过期，Harness 会从当前状态重新生成 `<TASK_STATE>`。只替换回执文本（例如卸载大结果时）不会触发重建。即使对话被压缩，模型也能看到当前进度。
 
 如果工作需要先确定方案再执行，可以结合 [Plan Mode](/dev/zh/docs/harness/plan-mode)：计划文件保存较完整的方案，Todo 跟踪正在做的步骤，当前模式和计划文件路径帮助模型知道接下来应如何行动。框架不会自动把 `PLAN.md` 中的段落同步成 Todo，二者需要由 Agent 的工具操作或应用明确维护。
 
