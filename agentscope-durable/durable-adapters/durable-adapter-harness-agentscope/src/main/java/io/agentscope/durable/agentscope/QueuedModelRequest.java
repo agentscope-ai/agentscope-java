@@ -18,6 +18,7 @@ package io.agentscope.durable.agentscope;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.model.ExecutionConfig;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
@@ -25,6 +26,7 @@ import io.agentscope.core.util.JsonUtils;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.ModelExecutions;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 
@@ -75,11 +77,77 @@ public record QueuedModelRequest(
     }
 
     /**
-     * Encode generation options with the AgentScope codec, which understands the {@code
-     * java.time} values carried by {@code ExecutionConfig}; the plain durable mapper does not.
+     * Options the plain durable mapper already accepts keep its representation exactly, so
+     * request hashes recorded before this fix still match. {@code ExecutionConfig} only needs
+     * help when it carries {@code java.time} values: a config holding just numbers and a
+     * {@code Predicate} (which the mapper already drops) serializes on its own, and rewriting it
+     * would change hashes already stored in turn journals.
      */
     static JsonNode nativeOptions(GenerateOptions options) {
-        return DurableJson.parse(JsonUtils.getJsonCodec().toJson(options));
+        // 辅助模型调用（如记忆摘要）不带 options；保持 DurableJson.value(null) 原有的 null 表示。
+        var executionConfig = options == null ? null : options.getExecutionConfig();
+        if (executionConfig == null || !carriesDuration(executionConfig))
+            return DurableJson.value(options);
+        // mergeOptions 无法把 executionConfig 置空：ExecutionConfig.mergeConfigs 在 fallback
+        // 为 null 时直接返回 primary，所以这里逐字段重建一份不含 executionConfig 的副本。
+        var without =
+                GenerateOptions.builder()
+                        .apiKey(options.getApiKey())
+                        .baseUrl(options.getBaseUrl())
+                        .endpointPath(options.getEndpointPath())
+                        .modelName(options.getModelName())
+                        .stream(options.getStream())
+                        .temperature(options.getTemperature())
+                        .topP(options.getTopP())
+                        .maxTokens(options.getMaxTokens())
+                        .maxCompletionTokens(options.getMaxCompletionTokens())
+                        .frequencyPenalty(options.getFrequencyPenalty())
+                        .presencePenalty(options.getPresencePenalty())
+                        .thinkingBudget(options.getThinkingBudget())
+                        .reasoningEffort(options.getReasoningEffort())
+                        .includeThoughts(options.getIncludeThoughts())
+                        .toolChoice(options.getToolChoice())
+                        .topK(options.getTopK())
+                        .seed(options.getSeed())
+                        .cacheControl(options.getCacheControl())
+                        .parallelToolCalls(options.getParallelToolCalls())
+                        .responseFormat(options.getResponseFormat())
+                        .additionalHeaders(options.getAdditionalHeaders())
+                        .additionalBodyParams(options.getAdditionalBodyParams())
+                        .additionalQueryParams(options.getAdditionalQueryParams())
+                        .build();
+        var fields = (ObjectNode) DurableJson.value(without);
+        fields.set("executionConfig", encodeExecutionConfig(executionConfig));
+        return fields;
+    }
+
+    private static boolean carriesDuration(ExecutionConfig config) {
+        return config.getTimeout() != null
+                || config.getInitialBackoff() != null
+                || config.getMaxBackoff() != null;
+    }
+
+    /** Fixed layout for the only options field the durable mapper cannot encode. */
+    private static JsonNode encodeExecutionConfig(ExecutionConfig config) {
+        return DurableJson.value(
+                Map.of(
+                        "timeout", duration(config.getTimeout()),
+                        "maxAttempts", value(config.getMaxAttempts()),
+                        "initialBackoff", duration(config.getInitialBackoff()),
+                        "maxBackoff", duration(config.getMaxBackoff()),
+                        "backoffMultiplier", value(config.getBackoffMultiplier()),
+                        "retryOn",
+                                config.getRetryOn() == ExecutionConfig.RETRYABLE_ERRORS
+                                        ? "retryable-errors"
+                                        : config.getRetryOn() != null ? "custom" : "none"));
+    }
+
+    private static Object duration(Duration value) {
+        return value == null ? "none" : value.toString();
+    }
+
+    private static Object value(Object value) {
+        return value == null ? "none" : value;
     }
 
     QueuedModelRequest withPreview(PreviewTarget target) {

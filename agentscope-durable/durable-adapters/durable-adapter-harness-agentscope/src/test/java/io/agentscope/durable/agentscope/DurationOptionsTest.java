@@ -19,11 +19,17 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.model.ExecutionConfig;
 import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.ToolChoice;
+import io.agentscope.core.util.JacksonJsonCodec;
+import io.agentscope.core.util.JsonUtils;
+import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
@@ -74,5 +80,78 @@ class DurationOptionsTest {
         var decoded = request.decodeOptions();
         assertEquals(0.5, decoded.getTemperature());
         assertEquals(null, decoded.getExecutionConfig());
+    }
+
+    /**
+     * Options without a Duration already serialize, and their digest is compared against hashes
+     * recorded in existing turn journals, so the representation must stay exactly the plain
+     * durable mapper's.
+     */
+    @Test
+    void ordinaryOptionsKeepThePlainDurableRepresentation() {
+        var options =
+                GenerateOptions.builder()
+                        .temperature(0.5)
+                        .topP(0.9)
+                        .maxTokens(256)
+                        .toolChoice(new ToolChoice.Auto())
+                        .build();
+        var data = new LinkedHashMap<String, Object>();
+        data.put("model", "m");
+        data.put("purpose", "p");
+        data.put("messages", List.of());
+        data.put("tools", List.of());
+        data.put("options", options);
+        assertEquals(
+                DurableJson.hash(data),
+                AgentScopeExecutionHost.requestHash("m", "p", List.of(), List.of(), options));
+    }
+
+    /**
+     * ReActAgent layers a retry budget ({@code maxAttempts} only) under every call; that config
+     * already serialized, so its hash must not change either.
+     */
+    @Test
+    void retryBudgetOnlyConfigKeepsThePlainDurableRepresentation() {
+        var options =
+                GenerateOptions.builder()
+                        .temperature(0.5)
+                        .executionConfig(ExecutionConfig.builder().maxAttempts(3).build())
+                        .build();
+        assertEquals(DurableJson.value(options), QueuedModelRequest.nativeOptions(options));
+    }
+
+    /** Auxiliary model calls pass no options; they must keep hashing as before. */
+    @Test
+    void absentOptionsKeepThePlainDurableRepresentation() {
+        assertEquals(DurableJson.value(null), QueuedModelRequest.nativeOptions(null));
+    }
+
+    /** A codec without a java.time module must not bring the original failure back. */
+    @Test
+    void durationHashDoesNotDependOnTheProcessWideCodec() {
+        var previous = JsonUtils.getJsonCodec();
+        JsonUtils.setJsonCodec(new JacksonJsonCodec(new ObjectMapper()));
+        try {
+            String standard =
+                    AgentScopeExecutionHost.requestHash(
+                            "m", "p", List.of(), List.of(), options(Duration.ofSeconds(30)));
+            String custom =
+                    AgentScopeExecutionHost.requestHash(
+                            "m",
+                            "p",
+                            List.of(),
+                            List.of(),
+                            GenerateOptions.builder()
+                                    .executionConfig(
+                                            ExecutionConfig.builder()
+                                                    .timeout(Duration.ofSeconds(30))
+                                                    .retryOn(error -> false)
+                                                    .build())
+                                    .build());
+            assertNotEquals(standard, custom);
+        } finally {
+            JsonUtils.setJsonCodec(previous);
+        }
     }
 }
