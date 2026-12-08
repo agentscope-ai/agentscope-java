@@ -34,8 +34,10 @@ import io.agentscope.durable.DurableTypes.ToolCall;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executors;
@@ -280,5 +282,38 @@ class DirectSandboxExecutorTest {
         }
         assertEquals("original", Files.readString(directory.resolve(".durable-sandbox-identity")));
         assertFalse(Files.exists(directory.resolve(".durable-executions/private")));
+    }
+
+    @Test
+    void artifactPublishExportsRegularFileWithBase64SizeAndSha256() throws Exception {
+        byte[] content = "hello artifact\n".getBytes(StandardCharsets.UTF_8);
+        Path artifact = directory.resolve("reports").resolve("summary.txt");
+        Files.createDirectories(artifact.getParent());
+        Files.write(artifact, content);
+
+        var request =
+                new ExecutionRequest(
+                        "publish-artifact",
+                        new ThreadKey(new SessionKey("tenant", "session"), "main"),
+                        "turn",
+                        new ToolCall(
+                                "call",
+                                "sandbox",
+                                "artifact.publish",
+                                DurableJson.value(Map.of("path", "reports/summary.txt"))));
+
+        var executor = executor();
+        executor.startExecution(request);
+        ExecutionResult outcome = await(executor, request);
+
+        assertEquals(
+                ExecutionState.SUCCEEDED, outcome.state(), () -> String.valueOf(outcome.result()));
+        assertEquals(
+                Base64.getEncoder().encodeToString(content),
+                outcome.result().path("content").asText());
+        assertEquals(content.length, outcome.result().path("size").asInt());
+        assertEquals(
+                HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(content)),
+                outcome.result().path("sha256").asText());
     }
 }

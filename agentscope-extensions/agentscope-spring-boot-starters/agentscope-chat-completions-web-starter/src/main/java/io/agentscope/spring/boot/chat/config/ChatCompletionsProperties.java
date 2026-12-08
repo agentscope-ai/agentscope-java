@@ -27,6 +27,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  *   chat-completions:
  *     enabled: true
  *     base-path: /v1/chat/completions
+ *     allow-remote-image-urls: false  # Enable only when SSRF risk is mitigated
  *     session-manager:
  *       type: in-memory  # Options: in-memory, redis, mysql (future)
  * }</pre>
@@ -39,6 +40,20 @@ public class ChatCompletionsProperties {
 
     /** Base path for the chat completions endpoint. */
     private String basePath = "/v1/chat/completions";
+
+    /**
+     * Whether to allow remote HTTP(S) image URLs in message content.
+     *
+     * <p>When false (default), only inline base64 data URLs are accepted to prevent server-side
+     * request forgery (SSRF) attacks. Enable this only when:
+     *
+     * <ul>
+     *   <li>The endpoint is not exposed to untrusted clients, or
+     *   <li>Outbound network access is restricted by infrastructure controls (firewall, egress
+     *       proxy)
+     * </ul>
+     */
+    private boolean allowRemoteImageUrls = false;
 
     public boolean isEnabled() {
         return enabled;
@@ -54,5 +69,13 @@ public class ChatCompletionsProperties {
 
     public void setBasePath(String basePath) {
         this.basePath = basePath;
+    }
+
+    public boolean isAllowRemoteImageUrls() {
+        return allowRemoteImageUrls;
+    }
+
+    public void setAllowRemoteImageUrls(boolean allowRemoteImageUrls) {
+        this.allowRemoteImageUrls = allowRemoteImageUrls;
     }
 }

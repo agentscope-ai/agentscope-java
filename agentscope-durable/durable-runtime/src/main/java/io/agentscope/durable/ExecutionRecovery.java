@@ -90,7 +90,10 @@ public final class ExecutionRecovery {
                             retainHandle(
                                     recovered.orElseGet(() -> executor.query(request, handle)),
                                     observed);
+                    // A previously issued provider handle is evidence of admission. A
+                    // different Hands may have a weaker view; never replace that operation.
                     if (observed.state() == ExecutionState.NOT_FOUND
+                            && previous.handle() == null
                             && capabilities.idempotentStart())
                         observed =
                                 retainHandle(
