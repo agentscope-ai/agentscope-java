@@ -291,7 +291,8 @@ class ReActAgentPerSessionStateTest {
     }
 
     @Test
-    @DisplayName("evictStateCacheAfterCall keeps the cache when no store is configured")
+    @DisplayName(
+            "evictStateCacheAfterCall keeps the caches when neither a store nor a journal is set")
     void evictStateCacheAfterCallKeepsCacheWithoutStore() throws Exception {
         ReActAgent agent =
                 ReActAgent.builder()
@@ -303,8 +304,12 @@ class ReActAgentPerSessionStateTest {
         RuntimeContext ctx = RuntimeContext.builder().userId("u1").sessionId("sessA").build();
 
         agent.call(List.of(userMsg("hello")), ctx).block(Duration.ofSeconds(5));
+        AgentState cached = agent.getAgentState(ctx);
+        agent.call(List.of(userMsg("again")), ctx).block(Duration.ofSeconds(5));
 
-        assertEquals(1, stateCacheSize(agent), "without a store the cache is the state holder");
+        assertSame(cached, agent.getAgentState(ctx), "the next call reuses the cached state");
+        assertEquals(1, permissionEngineCacheSize(agent), "the cached engine is kept as well");
+        assertTrue(allText(cached).contains("again"), "the kept state still accumulates turns");
     }
 
     @Test
@@ -318,6 +323,28 @@ class ReActAgentPerSessionStateTest {
                         .sysPrompt("hi")
                         .model(new NoopModel())
                         .stateStore(store)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
+                        .evictStateCacheAfterCall(true)
+                        .build();
+        RuntimeContext ctx = RuntimeContext.builder().userId("u1").sessionId("sessA").build();
+
+        agent.call(List.of(userMsg("hello")), ctx).block(Duration.ofSeconds(5));
+
+        assertEquals(0, permissionEngineCacheSize(agent), "the per-call engine goes with its slot");
+        List<String> history = allText(agent.getAgentState("u1", "sessA"));
+        assertTrue(history.contains("hello"), "the journalled turn is still readable");
+    }
+
+    @Test
+    @DisplayName(
+            "evictStateCacheAfterCall with only a Thread journal drops the per-call permission"
+                    + " engine")
+    void evictStateCacheAfterCallWithJournalOnlyDropsPermissionEngine() throws Exception {
+        ReActAgent agent =
+                ReActAgent.builder()
+                        .name("asst")
+                        .sysPrompt("hi")
+                        .model(new NoopModel())
                         .threadJournalStore(new InMemoryThreadJournalStore())
                         .evictStateCacheAfterCall(true)
                         .build();

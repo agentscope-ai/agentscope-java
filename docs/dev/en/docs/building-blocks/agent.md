@@ -184,7 +184,7 @@ The `ModelRegistry` string form (`<provider>:<model>`) requires the matching mod
 | `toolkit` | `Toolkit` | `new Toolkit()` | Manages tools, MCP clients, skills, and tool groups |
 | `middlewares` | `List<? extends MiddlewareBase>` | `List.of()` | Applied to agent / reasoning / acting / model call / system prompt hooks |
 | `stateStore` | `AgentStateStore` | `null` (no persistence) | When set, agent automatically loads/saves `AgentState` on every `call`, keyed by the `(userId, sessionId)` of the call's `RuntimeContext` |
-| `evictStateCacheAfterCall` | `boolean` | `false` | With a `stateStore` and no Thread journal, drops the session's in-memory state, version and permission engine once its `call` ends, so a long-lived agent serving many sessions does not keep every session in the heap. With a `stateStore` and a Thread journal only the permission engine is dropped. No effect without a `stateStore` |
+| `evictStateCacheAfterCall` | `boolean` | `false` | Drops the session's in-memory state, version and permission engine once its `call` ends, so a long-lived agent serving many sessions does not keep every session in the heap. With a Thread journal, with or without a `stateStore`, only the permission engine is dropped. No effect without a `stateStore` and without a Thread journal, where the cache is the only state holder |
 | `defaultSessionId` | `String` | agent `name` | Fallback `sessionId` used when a call's `RuntimeContext` carries none |
 | `permissionContext` | `PermissionContextState` | `DEFAULT` mode | Fine-grained tool execution rules, see [Permission System](/dev/en/docs/building-blocks/permission-system) |
 | `maxIters` | `int` | `10` | Max iterations of the ReAct main loop |

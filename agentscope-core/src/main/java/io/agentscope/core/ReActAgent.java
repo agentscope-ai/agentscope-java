@@ -1116,9 +1116,11 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
     /**
      * Drops the slot this call activated from the per-slot caches. Identity-checked so a slot
      * that a later call has already re-activated (or an APPEND_MERGE baseline) keeps its entry.
+     * Skipped when neither a store nor a Thread journal is configured: then the caches are the
+     * only state holder.
      */
     private void evictStateCache(CallExecution ce) {
-        if (!evictStateCacheAfterCall || stateStore == null) {
+        if (!evictStateCacheAfterCall || (stateStore == null && !journalEnabled())) {
             return;
         }
         if (stateCache.remove(ce.cacheKey, ce.state)) {
@@ -7287,9 +7289,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * {@link #stateStore(AgentStateStore)} every call reloads the session, so the entry is not
          * needed between calls, and a long-lived agent serving many sessions would otherwise keep
          * all of them in memory. Off by default: {@code getAgentState} after a call re-reads the
-         * store instead of returning the cached instance. Without a store the cache is the only
-         * state holder and is kept; with a Thread journal only the permission engine is dropped,
-         * as the journal does not route state through the cache.
+         * store instead of returning the cached instance. With a Thread journal, with or without a
+         * store, only the permission engine is dropped, as the journal does not route state through
+         * the cache. Without either the cache is the only state holder and is kept.
          */
         public Builder evictStateCacheAfterCall(boolean evict) {
             this.evictStateCacheAfterCall = evict;
