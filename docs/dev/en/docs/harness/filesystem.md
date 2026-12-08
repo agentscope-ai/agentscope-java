@@ -369,6 +369,46 @@ Enable `projectWritable(true)` and the framework routes writes by path:
 
 Reads go workspace, then the project write layer, then the shared project. A workspace copy of the same key shadows the project write, so `write`/`edit`/`upload`/`move` refuse and report its timestamp and size.
 
+#### Separate user files from the internal workspace
+
+`toolFilesystem(AbstractFilesystem)` optionally gives the built-in file tools a separate backend. Without it, file tools continue to use the workspace filesystem, including the existing overlay behavior. With it, `read_file`, `write_file`, `edit_file`, `list_files`, `grep_files`, `glob_files`, user `@path` attachments, and `deliver_artifact` use the supplied backend. Paths go to that backend unchanged; Harness does not strip an internal workspace prefix or fall back to the workspace on a failed read.
+
+Keep the internal workspace outside every tool-accessible root. For example, a local multi-user service can use a dedicated user-files tree with an authenticated per-call namespace:
+
+```java
+import io.agentscope.harness.agent.HarnessAgent;
+import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
+import io.agentscope.harness.agent.workspace.LocalFsMode;
+import io.agentscope.harness.agent.workspace.PathPolicy;
+import java.nio.file.Path;
+import java.util.List;
+
+NamespaceFactory userNamespace = rc -> {
+    String userId = rc.getUserId(); // supplied by the authenticated host application
+    if (userId == null || !userId.matches("[A-Za-z0-9_-]+")) {
+        throw new SecurityException("Authenticated user ID required");
+    }
+    return List.of(userId);
+};
+LocalFilesystem userFiles = new LocalFilesystem(
+        Path.of("/srv/user-files"), LocalFsMode.ROOTED,
+        PathPolicy.empty(), 10, userNamespace).namespaceBoundary(true);
+
+HarnessAgent agent = HarnessAgent.builder()
+        .model(model)
+        .workspace(Path.of("/srv/agent-runtime"))
+        .toolFilesystem(userFiles)
+        .disableShellTool()
+        .build();
+```
+
+For `userId=alice`, relative file paths resolve below `/srv/user-files/alice`. The backend enforces absolute-path and namespace boundaries, including symbolic links; hard links and concurrent host-side path replacement are outside this path model. Do not put runtime data inside a user's allowed directory. A custom backend must enforce its own access policy and resolve identity from each operation's `RuntimeContext`; the same instance is inherited by built-in and declared subagents.
+
+Memory, session journals, skill repositories and other internal services keep the workspace filesystem. Skills still load their instructions and references through `load_skill_through_path`. Oversized tool-result text is saved in the tool filesystem instead, so the returned `read_file` path remains usable without reopening workspace access. Existing workspace archive pointers are not migrated when this setting is changed.
+
+This setting restricts only the configured file-access surfaces. Shell execution keeps its original backend; disable it as above or configure an independently isolated command environment. Memory tools remain opt-in, and workspace context injection keeps its existing configuration, so preventing arbitrary workspace file access does not hide deliberately supplied memory or skill content from the model. Custom tools remain responsible for their own file access.
+
 #### Example: local development assistant
 
 ```java

@@ -220,7 +220,7 @@ HarnessAgent.builder()
 
 ## 大工具结果卸载
 
-工具结果卸载与对话摘要独立，Harness 默认已启用。在准备模型输入时，如果历史中的某条工具结果超过阈值，全文会写入工作区，上下文中只保留首尾预览和文件位置；agent 需要原文时可通过 `read_file` 按需读取。下面展示默认配置，调整阈值和更多说明见[上下文管理](/dev/zh/docs/harness/context)：
+工具结果卸载与对话摘要独立，Harness 默认已启用。在准备模型输入时，如果历史中的某条工具结果超过阈值，全文会写入工具文件系统（配置的 `toolFilesystem(...)`，默认则是工作区），上下文中只保留首尾预览和文件位置；agent 需要原文时可通过 `read_file` 按需读取。下面展示默认配置，调整阈值和更多说明见[上下文管理](/dev/zh/docs/harness/context)：
 
 ```java
 HarnessAgent.builder()

@@ -220,7 +220,7 @@ System instructions and `required()` materials are not directly evicted. If the 
 
 An export diagnostic may produce a huge log in a single tool result. Harness's default offloading pass runs **before the next model reasoning call**. It writes oversized text to workspace storage, then replaces it in working context with a head/tail preview and a path the Agent can read on demand. A failed write does not replace the original with a broken pointer.
 
-Only text is offloaded. Images, audio, and other non-text blocks stay in the tool result in their original order, with retained text on the same side of each block. The preview allowance applies across all text blocks in that result; the saved file contains the complete text. Storage still uses the configured Workspace Filesystem, including remote backends.
+Only text is offloaded. Images, audio, and other non-text blocks stay in the tool result in their original order, with retained text on the same side of each block. The preview allowance applies across all text blocks in that result; the saved file contains the complete text. By default, storage uses the configured Workspace Filesystem, including remote backends. When `toolFilesystem(...)` is configured, archives use that tool backend so `read_file` can retrieve them without accessing the internal workspace.
 
 ```java
 import io.agentscope.harness.agent.memory.compaction.ToolResultEvictionConfig;

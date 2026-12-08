@@ -336,6 +336,7 @@ final class HarnessAgentBuilderSupport {
         final List<AgentSkillRepository> capturedSkillRepos = List.copyOf(b.skillRepositories);
         final Path capturedProjectGlobalSkillsDir = b.projectGlobalSkillsDir;
         final boolean capturedDisableFilesystemTools = b.disableFilesystemTools;
+        final AbstractFilesystem capturedToolFilesystem = b.toolFilesystem;
         final int capturedReadFileMaxChars = b.readFileMaxChars;
         final boolean capturedDisableShellTool = b.disableShellTool;
         final boolean capturedDisableWebTools = b.disableWebTools;
@@ -400,6 +401,7 @@ final class HarnessAgentBuilderSupport {
                 sub.filesystem(capturedSandboxSpec);
 
             if (capturedDisableFilesystemTools) sub.disableFilesystemTools();
+            sub.toolFilesystem(capturedToolFilesystem);
             if (capturedDisableShellTool) sub.disableShellTool();
             if (capturedDisableWebTools) sub.disableWebTools();
             // Thread tools are independent of long-term memory; inherit their disable flag too.
@@ -469,6 +471,7 @@ final class HarnessAgentBuilderSupport {
         final MemoryConfig capturedMemoryConfig = b.memoryConfig;
         final var capturedContextPolicy = b.contextPolicy;
         final boolean capturedDisableFilesystemTools = b.disableFilesystemTools;
+        final AbstractFilesystem capturedToolFilesystem = b.toolFilesystem;
         final int capturedReadFileMaxChars = b.readFileMaxChars;
         final boolean capturedDisableShellTool = b.disableShellTool;
         final boolean capturedDisableWebTools = b.disableWebTools;
@@ -593,6 +596,7 @@ final class HarnessAgentBuilderSupport {
 
             sub.readFileMaxChars(capturedReadFileMaxChars);
             if (capturedDisableFilesystemTools) sub.disableFilesystemTools();
+            sub.toolFilesystem(capturedToolFilesystem);
             if (capturedDisableShellTool) sub.disableShellTool();
             if (capturedDisableWebTools) sub.disableWebTools();
             if (capturedDisableRepeatedFailureGuard) sub.disableRepeatedFailureGuard();
