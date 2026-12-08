@@ -27,13 +27,13 @@ flowchart LR
     D --> E
 ```
 
-| 步骤 | 运行着什么 | 什么时候走到这一步 | 需要增加什么 | 它不提供什么 |
-| --- | --- | --- | --- | --- |
-| **1 单进程，SQLite** | API、Brain 和工具在同一个 JVM 里，使用 `LocalBackend` | 开发阶段，或者一个节点就够用 | 不需要 | 由另一台主机接管。数据库文件属于一台主机，要等进程在这台主机上再次启动，工作才会继续 |
-| **2 多实例，PostgreSQL** | 同一个应用部署在多个节点上，使用 `PostgresBackend` | 一个节点故障不能让运行中的任务停下来，或者一个节点扛不住负载 | PostgreSQL。用 `PostgresBackend.initializeSchema(dataSource)` 建一次表 | 工具隔离。每个实例仍然执行所有工具 |
-| **3 分离 Hands** | Brain 运行 Agent，Hands 在自己的环境里执行工具 | 工具需要的凭据、网络区域或算力不应该给 Agent 服务 | 一个 `WorkerRuntime` 服务，以及到它的传输通道：SSE 加 HTTP，或者 RocketMQ | 另一套 Turn 队列。Brain 仍然从 PostgreSQL 里找工作 |
-| **4 多 Brain 多 Hands，RocketMQ** | Brain 和 Hands 各自扩容，通过消息交换 | 靠轮询数据库找就绪的 Turn、为每个 Hands 保持一条流已经撑不住，或者你本来就在运维 RocketMQ | RocketMQ 5 和相应的 Topic | 第二个事实来源。Turn 仍然在 PostgreSQL 里认领 |
-| **5 API 主机与 Brain 分开** | API 主机受理请求、提供事件流，不运行 Agent | 客户端连接和 Agent 执行需要各自独立的容量 | Redis，前提是客户端要看到另一台主机上的 Brain 产生的实时文本 | 如果每台主机同时也是 Brain，而且客户端只需要已提交的事件，这一步没有任何收益 |
+| 步骤 | 什么时候走到这一步 | 需要增加什么 | 它不提供什么 |
+| --- | --- | --- | --- |
+| **1 单进程，SQLite**<br/>API、Brain 和工具在同一个 JVM 里，使用 `LocalBackend` | 开发阶段，或者一个节点就够用 | 不需要 | 由另一台主机接管。数据库文件属于一台主机，要等进程在这台主机上再次启动，工作才会继续 |
+| **2 多实例，PostgreSQL**<br/>同一个应用部署在多个节点上，使用 `PostgresBackend` | 一个节点故障不能让运行中的任务停下来，或者一个节点扛不住负载 | PostgreSQL。用 `PostgresBackend.initializeSchema(dataSource)` 建一次表 | 工具隔离。每个实例仍然执行所有工具 |
+| **3 分离 Hands**<br/>Brain 运行 Agent，Hands 在自己的环境里执行工具 | 工具需要的凭据、网络区域或算力不应该给 Agent 服务 | 一个 `WorkerRuntime` 服务，以及到它的传输通道：SSE 加 HTTP，或者 RocketMQ | 另一套 Turn 队列。Brain 仍然从 PostgreSQL 里找工作 |
+| **4 多 Brain 多 Hands，RocketMQ**<br/>Brain 和 Hands 各自扩容，通过消息交换 | 靠轮询数据库找就绪的 Turn、为每个 Hands 保持一条流已经撑不住，或者你本来就在运维 RocketMQ | RocketMQ 5 和相应的 Topic | 第二个事实来源。Turn 仍然在 PostgreSQL 里认领 |
+| **5 API 主机与 Brain 分开**<br/>API 主机受理请求、提供事件流，不运行 Agent | 客户端连接和 Agent 执行需要各自独立的容量 | Redis，前提是客户端要看到另一台主机上的 Brain 产生的实时文本 | 如果每台主机同时也是 Brain，而且客户端只需要已提交的事件，这一步没有任何收益 |
 
 第 3、4 步解决的是工具的问题，第 5 步解决的是客户端的问题，两者互不依赖。很多服务只需要走到第 2 步。
 

@@ -27,13 +27,13 @@ flowchart LR
     D --> E
 ```
 
-| Step | What runs | Move here when | What you add | What it does not give you |
-| --- | --- | --- | --- | --- |
-| **1 One process, SQLite** | API, Brain and tools in one JVM, `LocalBackend` | You are developing, or one node is enough | Nothing | Takeover by another host. The database file belongs to one host, and work continues when a process starts on it again |
-| **2 Several instances, PostgreSQL** | The same application on several nodes, `PostgresBackend` | A node failure must not stop running tasks, or one node cannot carry the load | PostgreSQL. Create the schema once with `PostgresBackend.initializeSchema(dataSource)` | Isolation for tools. Every instance still runs every tool |
-| **3 Hands separated** | Brains run the agent, Hands run tools in their own environment | Tools need credentials, a network zone or compute that the agent service must not have | A `WorkerRuntime` service and a transport to it: SSE and HTTP, or RocketMQ | A different queue for Turns. Brains still find work in PostgreSQL |
-| **4 Many Brains and Hands, RocketMQ** | Brains and Hands scale separately and exchange messages | Polling the database for ready Turns and holding a stream per Hands no longer scales, or you already operate RocketMQ | RocketMQ 5 and its topics | A second source of truth. A Turn is still claimed in PostgreSQL |
-| **5 API hosts apart from Brains** | API hosts accept requests and serve event streams. They run no agent | Client connections and agent execution need independent capacity | Redis, if clients should see live text from a Brain on another host | A benefit when every host is also a Brain and clients need only committed events |
+| Step | Move here when | What you add | What it does not give you |
+| --- | --- | --- | --- |
+| **1 One process, SQLite**<br/>API, Brain and tools in one JVM, `LocalBackend` | You are developing, or one node is enough | Nothing | Takeover by another host. The database file belongs to one host, and work continues when a process starts on it again |
+| **2 Several instances, PostgreSQL**<br/>The same application on several nodes, `PostgresBackend` | A node failure must not stop running tasks, or one node cannot carry the load | PostgreSQL. Create the schema once with `PostgresBackend.initializeSchema(dataSource)` | Isolation for tools. Every instance still runs every tool |
+| **3 Hands separated**<br/>Brains run the agent, Hands run tools in their own environment | Tools need credentials, a network zone or compute that the agent service must not have | A `WorkerRuntime` service and a transport to it: SSE and HTTP, or RocketMQ | A different queue for Turns. Brains still find work in PostgreSQL |
+| **4 Many Brains and Hands, RocketMQ**<br/>Brains and Hands scale separately and exchange messages | Polling the database for ready Turns and holding a stream per Hands no longer scales, or you already operate RocketMQ | RocketMQ 5 and its topics | A second source of truth. A Turn is still claimed in PostgreSQL |
+| **5 API hosts apart from Brains**<br/>API hosts accept requests and serve event streams. They run no agent | Client connections and agent execution need independent capacity | Redis, if clients should see live text from a Brain on another host | A benefit when every host is also a Brain and clients need only committed events |
 
 Steps 3 and 4 concern tools, and step 5 concerns clients. They are independent of each other, and many services need only step 2.
 
