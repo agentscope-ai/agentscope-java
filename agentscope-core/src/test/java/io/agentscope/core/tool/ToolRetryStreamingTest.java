@@ -21,14 +21,14 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.agent.ThreadKey;
+import io.agentscope.core.journal.InMemoryThreadJournalStore;
+import io.agentscope.core.journal.InvocationRecorder;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ExecutionConfig;
-import io.agentscope.core.session.InMemorySessionLogStore;
-import io.agentscope.core.session.SessionKey;
-import io.agentscope.core.session.SessionRecorder;
 import io.agentscope.core.state.AgentState;
 import java.time.Duration;
 import java.util.HashSet;
@@ -157,15 +157,15 @@ class ToolRetryStreamingTest {
                 });
 
         var log =
-                new InMemorySessionLogStore()
-                        .open(new SessionKey("u", "agent", "s"), RuntimeContext.empty());
-        SessionRecorder recorder = new SessionRecorder(log, "turn");
+                new InMemoryThreadJournalStore()
+                        .open(new ThreadKey("u", "agent", "s", "main"), RuntimeContext.empty());
+        InvocationRecorder recorder = new InvocationRecorder(log, "turn");
         RuntimeContext context =
                 RuntimeContext.builder()
                         .userId("u")
                         .sessionId("s")
                         .agentState(AgentState.builder().build())
-                        .put(SessionRecorder.CONTEXT_KEY, recorder)
+                        .put(InvocationRecorder.CONTEXT_KEY, recorder)
                         .build();
         try {
             ToolResultBlock result =

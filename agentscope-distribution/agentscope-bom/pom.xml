@@ -92,6 +92,58 @@
                 <version>${project.version}</version>
             </dependency>
 
+            <!-- Durable: neutral runtime, native adapter and optional providers -->
+            <dependency>
+                <groupId>io.agentscope</groupId>
+                <artifactId>agentscope-durable-adapter-harness-agentscope</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.agentscope</groupId>
+                <artifactId>agentscope-durable-adapter-claude</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.agentscope</groupId>
+                <artifactId>agentscope-durable-adapter-agui</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.agentscope</groupId>
+                <artifactId>agentscope-durable-worker</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.agentscope</groupId>
+                <artifactId>agentscope-extensions-durable-sandbox</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.agentscope</groupId>
+                <artifactId>agentscope-extensions-durable-rocketmq</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.agentscope</groupId>
+                <artifactId>agentscope-extensions-durable-objects</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.agentscope</groupId>
+                <artifactId>agentscope-extensions-durable-mcp</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.agentscope</groupId>
+                <artifactId>agentscope-durable-runtime</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.agentscope</groupId>
+                <artifactId>agentscope-extensions-durable-jdbc</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+
             <!-- AgentScope All -->
             <dependency>
                 <groupId>io.agentscope</groupId>
@@ -303,13 +355,6 @@
                 <version>${project.version}</version>
             </dependency>
 
-            <!-- AgentScope controlplane BYO data-plane SDK -->
-            <dependency>
-                <groupId>io.agentscope</groupId>
-                <artifactId>agentscope-extensions-controlplane</artifactId>
-                <version>${project.version}</version>
-            </dependency>
-
             <!-- AgentScope Channel Extensions -->
             <dependency>
                 <groupId>io.agentscope</groupId>
@@ -461,6 +506,16 @@
             </dependency>
 
             <!-- AgentScope AGUI Spring Boot Starter -->
+            <dependency>
+                <groupId>io.agentscope</groupId>
+                <artifactId>agentscope-durable-webflux-spring-boot-starter</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.agentscope</groupId>
+                <artifactId>agentscope-durable-webmvc-spring-boot-starter</artifactId>
+                <version>${project.version}</version>
+            </dependency>
             <dependency>
                 <groupId>io.agentscope</groupId>
                 <artifactId>agentscope-agui-spring-boot-starter</artifactId>

@@ -16,14 +16,17 @@
 package io.agentscope.core.tool;
 
 import io.agentscope.core.agent.Agent;
+import io.agentscope.core.agent.CapabilitySurface;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.journal.InvocationRecorder;
+import io.agentscope.core.journal.JournalException;
+import io.agentscope.core.message.ToolErrorKind;
+import io.agentscope.core.message.ToolErrorMetadata;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ExecutionConfig;
 import io.agentscope.core.observation.ActionObservationException;
 import io.agentscope.core.observation.ActionObservations;
-import io.agentscope.core.session.SessionLogException;
-import io.agentscope.core.session.SessionRecorder;
 import io.agentscope.core.shutdown.GracefulShutdownManager;
 import io.agentscope.core.tracing.TracerRegistry;
 import io.agentscope.core.util.ExceptionUtils;
@@ -139,13 +142,18 @@ class ToolExecutor {
     }
 
     private BiConsumer<ToolUseBlock, ToolResultBlock> getProgressCallback(
-            ToolExecutionCallback executionCallback) {
-        if (executionCallback == null && userChunkCallback == null) {
+            ToolExecutionCallback executionCallback, ToolEmitter callerEmitter) {
+        boolean hasCallerEmitter = callerEmitter != NoOpToolEmitter.INSTANCE;
+        if (executionCallback == null && userChunkCallback == null && !hasCallerEmitter) {
             return null;
         }
         return (use, chunk) -> {
             if (executionCallback != null) {
                 invokeChunkCallback("internal", executionCallback::onProgress, use, chunk);
+            }
+            if (hasCallerEmitter) {
+                invokeChunkCallback(
+                        "caller", (ignored, value) -> callerEmitter.emit(value), use, chunk);
             }
             var callback = userChunkCallback;
             if (callback != null) {
@@ -209,7 +217,7 @@ class ToolExecutor {
                         executeUnobserved(
                                 param,
                                 requestConfig,
-                                getProgressCallback(executionCallback),
+                                getProgressCallback(executionCallback, param.getEmitter()),
                                 false));
     }
 
@@ -223,6 +231,48 @@ class ToolExecutor {
                         this.toolkit,
                         param,
                         () -> executeCore(param, requestConfig, chunkCallback, useExecutionPath));
+    }
+
+    /**
+     * Grant gate (E1): backend tools must pass the call's capability surface. External tools
+     * (request-config overrides) are caller-controlled and skip the gate. A missing surface
+     * means this execution never entered an agent {@code call()} (whose funnel always writes
+     * one): treat it as unrestricted — direct execution is trusted assembler code (threat
+     * model: end user vs. capability surface).
+     *
+     * @return the denial result, or {@code null} when the call proceeds
+     */
+    private Mono<ToolResultBlock> requireToolGranted(
+            ToolCallParam param, AgentTool tool, boolean fromRequestConfig) {
+        if (fromRequestConfig) {
+            return null;
+        }
+        RuntimeContext gateRc = param.getRuntimeContext();
+        CapabilitySurface surface = gateRc != null ? gateRc.get(CapabilitySurface.class) : null;
+        if (surface == null) {
+            surface = CapabilitySurface.ALLOW_ALL;
+        }
+        String toolName = param.getToolUseBlock().getName();
+        if (surface.allowsTool(tool, groupManager.getGroupsOfTool(toolName))) {
+            return null;
+        }
+        logger.warn(
+                "Denied ungranted tool call (grant): tool='{}', userId='{}', sessionId='{}',"
+                        + " agentId='{}'",
+                toolName,
+                gateRc != null ? gateRc.getUserId() : null,
+                gateRc != null ? gateRc.getSessionId() : null,
+                param.getAgent() != null ? param.getAgent().getAgentId() : "unknown");
+        // Byte-identical to the resolveTool not-found result (text and metadata): do not reveal
+        // existence (the model-facing channel must not distinguish "exists but ungranted" from
+        // "missing").
+        return Mono.just(toolNotFound(toolName));
+    }
+
+    /** The single not-found result, shared by the missing-tool and ungranted-tool branches. */
+    private static ToolResultBlock toolNotFound(String toolName) {
+        return ToolResultBlock.error("Tool not found: " + toolName)
+                .withMetadata(ToolErrorMetadata.of(ToolErrorKind.NOT_FOUND, toolName));
     }
 
     /**
@@ -247,17 +297,41 @@ class ToolExecutor {
             requestConfig = ToolRequestConfig.NONE;
         }
         ToolUseBlock toolCall = param.getToolUseBlock();
+
+        // A malformed-arguments marker means the raw streamed arguments were truncated or
+        // corrupt. The agent loop refuses these calls before execution; this is the single
+        // funnel for direct Toolkit/executor paths too, and the merged input beside the
+        // marker can coincidentally look complete, so refuse here instead of executing it.
+        if (toolCall.hasMalformedArguments()) {
+            String errorMsg =
+                    "Tool call not executed: its arguments were marked malformed (truncated"
+                            + " or corrupt). Reissue the call with corrected JSON object"
+                            + " arguments.";
+            logger.warn(errorMsg);
+            return Mono.just(
+                    ToolResultBlock.error(errorMsg)
+                            .withMetadata(
+                                    ToolErrorMetadata.of(
+                                            ToolErrorKind.INVALID_ARGUMENT, toolCall.getName())));
+        }
+
         AgentTool tool = resolveTool(toolCall.getName(), requestConfig);
 
         if (tool == null) {
-            return Mono.just(ToolResultBlock.error("Tool not found: " + toolCall.getName()));
+            return Mono.just(toolNotFound(toolCall.getName()));
+        }
+
+        boolean fromRequestConfig = requestConfig.overrides(toolCall.getName());
+        Mono<ToolResultBlock> denial = requireToolGranted(param, tool, fromRequestConfig);
+        if (denial != null) {
+            return denial;
         }
 
         // Check tool activation. This gate only applies to backend tools: an external tool injected
         // via the request config is ungrouped and always callable, so a same-named-but-inactive
         // backend tool must not reject it (the model was shown the external override and the call
-        // must be honoured).
-        boolean fromRequestConfig = requestConfig.overrides(toolCall.getName());
+        // must be honoured). The activation gate is orthogonal to the grant gate above: both must
+        // pass for a backend tool.
         RegisteredToolFunction registered = toolRegistry.getRegisteredTool(toolCall.getName());
         if (!fromRequestConfig
                 && registered != null
@@ -266,7 +340,11 @@ class ToolExecutor {
                     String.format(
                             "Unauthorized tool call: '%s' is not available", toolCall.getName());
             logger.warn(errorMsg);
-            return Mono.just(ToolResultBlock.error(errorMsg));
+            return Mono.just(
+                    ToolResultBlock.error(errorMsg)
+                            .withMetadata(
+                                    ToolErrorMetadata.of(
+                                            ToolErrorKind.PERMISSION_DENIED, toolCall.getName())));
         }
 
         // Validate input against schema. Resolve the effective arguments the same way the
@@ -282,13 +360,17 @@ class ToolExecutor {
                                     + "Please correct the parameters and try again.",
                             toolCall.getName(), validationError);
             logger.debug(errorMsg);
-            return Mono.just(ToolResultBlock.error(errorMsg));
+            return Mono.just(
+                    ToolResultBlock.error(errorMsg)
+                            .withMetadata(
+                                    ToolErrorMetadata.of(
+                                            ToolErrorKind.INVALID_ARGUMENT, toolCall.getName())));
         }
 
         // External tool short-circuit: once availability and schema are validated, surface the call
         // without preset injection or local invocation. SchemaOnlyTool and any
         // @Tool(externalTool=true) method end up here.
-        if (tool instanceof ToolBase tb && tb.isExternalTool()) {
+        if (toolRegistry.isExternal(tool)) {
             if (config.getBeforeToolCall() == null) {
                 return Mono.just(ToolResultBlock.suspended(toolCall));
             }
@@ -299,7 +381,8 @@ class ToolExecutor {
                                         return ToolResultBlock.suspended(toolCall);
                                     }),
                             toolCall,
-                            false)
+                            false,
+                            param.isPropagateErrors())
                     .map(result -> result.withIdAndName(toolCall.getId(), toolCall.getName()));
         }
 
@@ -318,15 +401,18 @@ class ToolExecutor {
         }
         final RuntimeContext effectiveRuntimeContext = runtimeContext;
 
-        SessionRecorder recorder = SessionRecorder.from(runtimeContext);
-        String actionId = recorder == null ? null : recorder.actionId(toolCall.getId());
-        // Create emitter for streaming
+        // Caller-supplied emitter output is routed through chunkCallback (see
+        // getProgressCallback) so retry attempts can buffer it with the other callbacks.
+        InvocationRecorder chunkRecorder = InvocationRecorder.from(param.getRuntimeContext());
+        // Pin this attempt's action id: a retry registers a new one for the same tool call, so
+        // late emissions from an abandoned attempt must not be attributed to the later attempt.
+        String actionId = chunkRecorder == null ? null : chunkRecorder.actionId(toolCall.getId());
         ToolEmitter toolEmitter =
                 new DefaultToolEmitter(
                         toolCall,
                         (use, chunk) -> {
-                            if (recorder != null)
-                                recorder.append(
+                            if (chunkRecorder != null)
+                                chunkRecorder.observation(
                                         "tool/chunk",
                                         Map.of(
                                                 "toolCallId",
@@ -350,6 +436,14 @@ class ToolExecutor {
             mergedInput.putAll(registered.getPresetParameters());
         }
 
+        // Hosts needing durable call identity opt in; ordinary tools keep their shared context.
+        if (runtimeContext != null
+                && Boolean.TRUE.equals(runtimeContext.get(ToolCallParam.CALL_CONTEXT_KEY)))
+            runtimeContext =
+                    RuntimeContext.builder(runtimeContext)
+                            .put(ToolUseBlock.class, toolCall)
+                            .build();
+
         // Build final execution param
         ToolCallParam executionParam =
                 ToolCallParam.builder()
@@ -358,15 +452,30 @@ class ToolExecutor {
                         .agent(param.getAgent())
                         .runtimeContext(runtimeContext)
                         .emitter(toolEmitter)
+                        .propagateErrors(param.isPropagateErrors())
                         .build();
+
+        InvocationRecorder recorder = InvocationRecorder.from(runtimeContext);
 
         // Without interceptors, retain the dispatch path with an optional final check.
         if (interceptors.isEmpty()) {
             return applyResultErrorMapping(
-                    dispatchRecord(recorder, executionParam, toolCall, mergedInput)
-                            .then(invokeTool(tool, executionParam, useExecutionPath)),
+                    dispatchRecord(
+                                    recorder,
+                                    executionParam,
+                                    toolCall,
+                                    mergedInput,
+                                    tool.isReturnDirect())
+                            .then(
+                                    Mono.defer(
+                                            () ->
+                                                    invokeTool(
+                                                            tool,
+                                                            executionParam,
+                                                            useExecutionPath))),
                     toolCall,
-                    useExecutionPath);
+                    useExecutionPath,
+                    param.isPropagateErrors());
         }
 
         // The interceptor chain wraps dispatch logging + real execution: the dispatch record
@@ -378,14 +487,22 @@ class ToolExecutor {
         String agentName = callingAgent != null ? callingAgent.getName() : null;
         Function<ToolInvocation, Mono<ToolResultBlock>> terminal =
                 iv ->
-                        dispatchRecord(recorder, executionParam, toolCall, iv.input())
+                        dispatchRecord(
+                                        recorder,
+                                        executionParam,
+                                        toolCall,
+                                        iv.input(),
+                                        tool.isReturnDirect())
                                 .then(
-                                        invokeTool(
-                                                tool,
-                                                ToolCallParam.builder(executionParam)
-                                                        .input(iv.input())
-                                                        .build(),
-                                                useExecutionPath));
+                                        Mono.defer(
+                                                () ->
+                                                        invokeTool(
+                                                                tool,
+                                                                ToolCallParam.builder(
+                                                                                executionParam)
+                                                                        .input(iv.input())
+                                                                        .build(),
+                                                                useExecutionPath)));
         return applyResultErrorMapping(
                         Mono.defer(
                                 () ->
@@ -400,7 +517,8 @@ class ToolExecutor {
                                                         agentName),
                                                 terminal)),
                         toolCall,
-                        useExecutionPath)
+                        useExecutionPath,
+                        param.isPropagateErrors())
                 // Interceptor-produced results (e.g. denials) carry no id/name — backfill them;
                 // tool results already carry theirs. Error/empty-synthesized results also gain
                 // id/name here (direct path only; normalized on the batch path).
@@ -417,10 +535,11 @@ class ToolExecutor {
      * recorder.
      */
     private static Mono<Void> dispatchRecord(
-            SessionRecorder recorder,
+            InvocationRecorder recorder,
             ToolCallParam executionParam,
             ToolUseBlock toolCall,
-            Map<String, Object> arguments) {
+            Map<String, Object> arguments,
+            boolean returnDirect) {
         if (recorder == null) {
             return Mono.empty();
         }
@@ -442,6 +561,8 @@ class ToolExecutor {
                                     recorder.actionId(toolCall.getId()),
                                     "name",
                                     toolCall.getName(),
+                                    "returnDirect",
+                                    returnDirect,
                                     "arguments",
                                     arguments));
                 });
@@ -458,7 +579,7 @@ class ToolExecutor {
      *
      * <p>Errors are deliberately not attributed per layer: in an onion chain an error signal
      * cannot be reliably attributed to one layer, so they propagate as-is and are mapped by the
-     * caller's {@link #applyResultErrorMapping(Mono, ToolUseBlock, boolean)}. Interceptors that need
+     * caller's {@link #applyResultErrorMapping(Mono, ToolUseBlock, boolean, boolean)}. Interceptors that need
      * attribution should encode their identity in exception messages.
      *
      * @param interceptors interceptors sorted by {@code order()} descending
@@ -491,7 +612,7 @@ class ToolExecutor {
                                     // A rejected dispatch is final even with an explicit retry
                                     // predicate.
                                     return applyResultErrorMapping(
-                                            Mono.error(e), param.getToolUseBlock(), false);
+                                            Mono.error(e), param.getToolUseBlock(), false, false);
                                 }
                             }
                             return useExecutionPath
@@ -509,12 +630,15 @@ class ToolExecutor {
      * failures always propagate.
      */
     private Mono<ToolResultBlock> applyResultErrorMapping(
-            Mono<ToolResultBlock> execution, ToolUseBlock toolCall, boolean useExecutionPath) {
+            Mono<ToolResultBlock> execution,
+            ToolUseBlock toolCall,
+            boolean useExecutionPath,
+            boolean propagateErrors) {
         return execution
                 .onErrorResume(
                         e -> {
                             if (ActionObservationException.causedBy(e)
-                                    || SessionLogException.causedBy(e)) return Mono.error(e);
+                                    || JournalException.causedBy(e)) return Mono.error(e);
                             ToolSuspendException suspended =
                                     ToolSuspendException.findInCauseChain(e);
                             if (suspended != null) {
@@ -531,16 +655,18 @@ class ToolExecutor {
                                         suspended.getReason());
                                 return Mono.just(ToolResultBlock.suspended(toolCall, suspended));
                             }
-                            if (useExecutionPath) return Mono.error(e);
+                            if (useExecutionPath || propagateErrors) return Mono.error(e);
                             String errorMsg = ExceptionUtils.getErrorMessage(e);
                             return Mono.just(
                                     ToolResultBlock.error("Tool execution failed: " + errorMsg));
                         })
                 .switchIfEmpty(
-                        Mono.just(
-                                ToolResultBlock.error(
-                                        "Tool execution failed: Tool completed without returning a"
-                                                + " result")));
+                        propagateErrors
+                                ? Mono.empty()
+                                : Mono.just(
+                                        ToolResultBlock.error(
+                                                "Tool execution failed: Tool completed without"
+                                                        + " returning a result")));
     }
 
     /**
@@ -743,7 +869,7 @@ class ToolExecutor {
                 Mono.defer(
                         () -> {
                             BiConsumer<ToolUseBlock, ToolResultBlock> callback =
-                                    getProgressCallback(executionCallback);
+                                    getProgressCallback(executionCallback, param.getEmitter());
                             AttemptChunks chunks =
                                     bufferChunks && callback != null
                                             ? new AttemptChunks(callback)
@@ -779,8 +905,9 @@ class ToolExecutor {
                 .map(result -> result.withIdAndName(toolCall.getId(), toolCall.getName()))
                 .onErrorResume(
                         e -> {
-                            if (ActionObservationException.causedBy(e)
-                                    || SessionLogException.causedBy(e)) return Mono.error(e);
+                            if (param.isPropagateErrors()
+                                    || ActionObservationException.causedBy(e)
+                                    || JournalException.causedBy(e)) return Mono.error(e);
                             logger.warn("Tool call failed: {}", toolCall.getName(), e);
                             String errorMsg = ExceptionUtils.getErrorMessage(e);
                             return Mono.just(
@@ -875,7 +1002,7 @@ class ToolExecutor {
                         .filter(
                                 error ->
                                         !ActionObservationException.causedBy(error)
-                                                && !SessionLogException.causedBy(error)
+                                                && !JournalException.causedBy(error)
                                                 && retryOn.test(error))
                         .onRetryExhaustedThrow((spec, signal) -> signal.failure())
                         .doBeforeRetry(

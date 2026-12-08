@@ -24,14 +24,15 @@ import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ModelContextWindows;
 import io.agentscope.core.model.ModelException;
+import io.agentscope.core.model.ModelSchedulers;
 import io.agentscope.core.model.ModelUtils;
 import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.model.transport.HttpTransport;
 import io.agentscope.core.model.transport.HttpTransportConfig;
 import io.agentscope.core.model.transport.HttpTransportFactory;
-import io.agentscope.core.model.transport.OkHttpTransport;
 import io.agentscope.core.model.transport.ProxyConfig;
+import io.agentscope.core.model.transport.ReactorNettyHttpTransport;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeMessage;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeRequest;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeResponse;
@@ -46,7 +47,6 @@ import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
-import reactor.core.scheduler.Schedulers;
 
 /**
  * DashScope Chat Model using native HTTP API.
@@ -80,6 +80,11 @@ public class DashScopeChatModel extends ChatModelBase {
 
     // HTTP client for API calls
     private final DashScopeHttpClient httpClient;
+
+    @Override
+    public boolean observesProviderAttempts() {
+        return true;
+    }
 
     @Override
     public boolean supportsToolChoiceSpecific() {
@@ -378,7 +383,7 @@ public class DashScopeChatModel extends ChatModelBase {
                                                     e));
                                 }
                             })
-                    .subscribeOn(Schedulers.boundedElastic());
+                    .subscribeOn(ModelSchedulers.requests());
         }
     }
 
@@ -697,7 +702,7 @@ public class DashScopeChatModel extends ChatModelBase {
          * determined as follows:
          *
          * <ul>
-         *   <li>If only {@code proxy()} is called: the default {@link OkHttpTransport}
+         *   <li>If only {@code proxy()} is called: the default {@link ReactorNettyHttpTransport}
          *       is used with the specified proxy configuration applied.
          *   <li>If only {@code httpTransport()} is called: the provided transport is
          *       used as-is (proxy must be configured within the transport's own
@@ -873,7 +878,8 @@ public class DashScopeChatModel extends ChatModelBase {
             model.setContextWindowSize(
                     contextWindowSize >= 0
                             ? contextWindowSize
-                            : ModelContextWindows.lookup(modelName, ModelContextWindows.DASHSCOPE));
+                            : ModelContextWindows.resolve(
+                                    modelName, ModelContextWindows.DASHSCOPE));
             if (nativeStructuredOutput != null) {
                 model.setNativeStructuredOutput(nativeStructuredOutput);
             }
@@ -909,9 +915,11 @@ public class DashScopeChatModel extends ChatModelBase {
 
             if (proxyConfig != null) {
                 // Only proxy() called → use default transport with proxy
-                return OkHttpTransport.builder()
-                        .config(HttpTransportConfig.builder().proxy(proxyConfig).build())
-                        .build();
+                var transport =
+                        new ReactorNettyHttpTransport(
+                                HttpTransportConfig.builder().proxy(proxyConfig).build());
+                HttpTransportFactory.register(transport);
+                return transport;
             }
 
             // Neither called → use factory default
