@@ -143,13 +143,11 @@ func translateNativeValue(value any, mapping map[string]string) any {
 	}
 }
 
-// managedProjection carries the per-pass native session context. The mapping
-// only grows, so building it once per projection pass instead of once per Turn
-// keeps a pass O(Turns) rather than O(Turns²).
+// managedProjection carries stable per-pass native session routing. ID mappings
+// are refreshed after each native page arrives, before any event is committed.
 type managedProjection struct {
-	owner   string
-	native  string
-	mapping map[string]string
+	owner  string
+	native string
 }
 
 func (s *Server) prepareManagedProjection(ctx context.Context, v *sessionapi.Session, c *serviceapi.Contract) (*managedProjection, error) {
@@ -165,11 +163,7 @@ func (s *Server) prepareManagedProjection(ctx context.Context, v *sessionapi.Ses
 	if err != nil {
 		return nil, err
 	}
-	mapping, err := s.nativeSessionMapping(ctx, v, native)
-	if err != nil {
-		return nil, err
-	}
-	return &managedProjection{owner: owner, native: native, mapping: mapping}, nil
+	return &managedProjection{owner: owner, native: native}, nil
 }
 
 func (s *Server) projectPublicManagedEvents(ctx context.Context, v *sessionapi.Session, mp *managedProjection) error {
@@ -199,13 +193,20 @@ func (s *Server) projectPublicManagedEvents(ctx context.Context, v *sessionapi.S
 			return e
 		}
 		batch := make([]serviceapi.BatchEvent, 0, len(page.Data))
+		var mapping map[string]string
 		for _, event := range page.Data {
 			// Public lifecycle is projected from the durable Turn record. Replaying
 			// the native lifecycle too would regress an already completed Turn.
 			if strings.HasPrefix(event.Type, "turn.") {
 				continue
 			}
-			data := translateNativeValue(event.Data, mp.mapping).(map[string]any)
+			if mapping == nil {
+				mapping, e = s.nativeSessionMapping(ctx, v, mp.native)
+				if e != nil {
+					return e
+				}
+			}
+			data := translateNativeValue(event.Data, mapping).(map[string]any)
 			batch = append(batch, serviceapi.BatchEvent{Source: "managed:" + event.ID, Type: event.Type, Data: data})
 		}
 		if _, e = s.sessionJournal(v).AppendBatch(ctx, batch); e != nil {

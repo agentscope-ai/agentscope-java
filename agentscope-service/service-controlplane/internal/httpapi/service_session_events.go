@@ -45,8 +45,8 @@ func (s *Server) projectPublicSession(ctx context.Context, v *sessionapi.Session
 			return err
 		}
 		managed := s.publicSessionIsManaged(contract)
-		// The native mapping only grows, so one snapshot per pass is enough for
-		// every per-Turn projection below instead of rebuilding it per Turn.
+		// Native routing is stable within a pass. ID mappings are refreshed after
+		// each native event page so concurrent Turn and file creation is visible.
 		var projection *managedProjection
 		managedReady := false
 		prepareManaged := func() (*managedProjection, error) {

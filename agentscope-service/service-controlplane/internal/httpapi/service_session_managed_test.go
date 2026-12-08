@@ -27,7 +27,9 @@ import (
 	"testing"
 
 	"github.com/agentscope-ai/agentscope-java/agentscope-service/service-controlplane/v2/internal/artifact"
+	serviceapi "github.com/agentscope-ai/agentscope-java/agentscope-service/service-controlplane/v2/internal/invocation"
 	"github.com/agentscope-ai/agentscope-java/agentscope-service/service-controlplane/v2/internal/product"
+	"github.com/agentscope-ai/agentscope-java/agentscope-service/service-controlplane/v2/internal/sessionapi"
 	"github.com/agentscope-ai/agentscope-java/agentscope-service/service-controlplane/v2/internal/store"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -43,6 +45,7 @@ func TestPublicManagedSessionAccountFilesAndNativeBridge(t *testing.T) {
 	}
 	user := "session-user-" + uuid.NewString()[:8]
 	submitted := false
+	lateTurnSubmitted := false
 	var uploaded []byte
 	runtime := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Builder-Internal-User") != user || r.Header.Get("X-Builder-Internal-Token") != "session-internal" {
@@ -57,15 +60,24 @@ func TestPublicManagedSessionAccountFilesAndNativeBridge(t *testing.T) {
 			io.WriteString(w, `{"file_id":"native-file"}`)
 		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/turns"):
 			raw, _ := io.ReadAll(r.Body)
-			if !strings.Contains(string(raw), `"file_id":"native-file"`) {
+			if !submitted && !strings.Contains(string(raw), `"file_id":"native-file"`) {
 				t.Error("public file was not materialized", string(raw))
+			}
+			turnID := "native-turn"
+			if submitted {
+				turnID = "native-turn-late"
+				lateTurnSubmitted = true
 			}
 			submitted = true
 			w.WriteHeader(202)
-			io.WriteString(w, `{"id":"native-turn","status":"queued"}`)
+			io.WriteString(w, `{"id":"`+turnID+`","status":"queued"}`)
 		case strings.HasSuffix(r.URL.Path, "/turns/native-turn"):
 			io.WriteString(w, `{"id":"native-turn","status":"completed"}`)
 		case strings.HasSuffix(r.URL.Path, "/events"):
+			if lateTurnSubmitted && r.URL.Query().Get("after") == "native-cursor" {
+				io.WriteString(w, `{"data":[{"id":"native-late-event","type":"item.completed","data":{"turn_id":"native-turn-late","item_id":"late-answer","item":{"role":"ASSISTANT","content":[{"type":"text","text":"late"}]}}}],"next_cursor":"native-cursor-late","has_more":false}`)
+				return
+			}
 			io.WriteString(w, `{"data":[{"id":"native-item-event","type":"item.completed","data":{"turn_id":"native-turn","item_id":"answer","item":{"role":"ASSISTANT","content":[{"type":"text","text":"done"}]}}},{"id":"native-end-event","type":"turn.completed","data":{"turn_id":"native-turn","status":"completed"}}],"next_cursor":"native-cursor","has_more":false}`)
 		case strings.HasSuffix(r.URL.Path, "/snapshot"):
 			io.WriteString(w, `{"items":[{"type":"item.completed","data":{"turn_id":"native-turn","item_id":"answer","item":{"role":"ASSISTANT","content":[{"type":"text","text":"done"}]}}}],"turns":[{"type":"turn.completed","data":{"turn_id":"native-turn","status":"completed"}}],"runs":[],"tools":[],"required_actions":[],"artifacts":[],"usage":{}}`)
@@ -174,6 +186,40 @@ func TestPublicManagedSessionAccountFilesAndNativeBridge(t *testing.T) {
 	}
 	if itemIndex < 0 || terminalIndex < itemIndex {
 		t.Fatal("completion overtook committed output", page)
+	}
+
+	contract, err := serviceapi.ReadContract(conversation.Contract)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := sessionapi.Get(t.Context(), st, contract.Endpoint.Tenant, uuid.MustParse(v["id"].(string)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	projection, err := s.prepareManagedProjection(t.Context(), session, contract)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lateTurn := decodeSessionTest(t, call("POST", base+"/turns", `{"message":"late"}`, "late-turn", ""), 202)
+	if err = s.projectPublicManagedEvents(t.Context(), session, projection); err != nil {
+		t.Fatal(err)
+	}
+	events, _, _, err := s.sessionJournal(session).Events(t.Context(), "", 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lateEventFound := false
+	for _, event := range events {
+		if event.Data["item_id"] != "late-answer" {
+			continue
+		}
+		lateEventFound = true
+		if event.Data["turn_id"] != lateTurn["id"] {
+			t.Fatalf("late native Turn ID leaked after mapping changed: %+v", event)
+		}
+	}
+	if !lateEventFound {
+		t.Fatal("late managed event was not projected")
 	}
 
 	if v["target"].(map[string]any)["version"] != float64(1) {
