@@ -19,6 +19,8 @@ package invocation
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/agentscope-ai/agentscope-java/agentscope-service/service-controlplane/v2/internal/store"
@@ -95,5 +97,57 @@ func TestSchemasSupportNestedConstraintsAndBlockRemoteReferences(t *testing.T) {
 	}
 	if err := CheckSchema(json.RawMessage(`{"$ref":"https://example.invalid/schema"}`)); err == nil {
 		t.Fatal("remote schema allowed")
+	}
+}
+func TestAppendBatchMatchesSingleAppendSemantics(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, store.Config{Driver: store.DriverMemory})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	j := Journal{Store: st, Tenant: "t", InvocationID: uuid.New()}
+	batch := make([]BatchEvent, 0, checkpointInterval+6)
+	for n := 0; n < checkpointInterval+6; n++ {
+		batch = append(batch, BatchEvent{Source: fmt.Sprint(n), Type: "item.delta", Data: map[string]any{"execution_id": "a", "item_id": "m", "content": []any{map[string]any{"type": "text", "text": "x"}}}})
+	}
+	events, err := j.AppendBatch(ctx, batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, event := range events {
+		if event.Sequence != int64(i+1) {
+			t.Fatalf("event %d sequence %d", i, event.Sequence)
+		}
+	}
+	// Replaying the same sources mixed with new ones dedups and only appends the tail.
+	again, err := j.AppendBatch(ctx, append(append([]BatchEvent{}, batch...), BatchEvent{Source: "tail", Type: "step.updated", Data: map[string]any{"step_id": "s"}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again[len(again)-1].Sequence != checkpointInterval+7 || again[0].Sequence != 1 {
+		t.Fatalf("dedup replay got %+v ... %+v", again[0], again[len(again)-1])
+	}
+	// The checkpoint crossed inside the batch keeps Snapshot replay bounded and correct.
+	row, err := st.KV().Get(ctx, "t", j.path(), "snapshot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var checkpoint snapshotCheckpoint
+	if err = json.Unmarshal(row.Value, &checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	if checkpoint.Sequence != checkpointInterval {
+		t.Fatalf("checkpoint at %d", checkpoint.Sequence)
+	}
+	snapshot, err := j.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := field(object(blocks(object(snapshot.Items["m"]["item"])["content"])[0]), "text"); got != strings.Repeat("x", checkpointInterval+6) {
+		t.Fatalf("snapshot text length %d", len(got))
+	}
+	if _, _, more, err := j.Events(ctx, snapshot.AsOf, 10); err != nil || more {
+		t.Fatalf("caught-up replay more=%v err=%v", more, err)
 	}
 }

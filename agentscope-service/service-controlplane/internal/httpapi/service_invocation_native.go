@@ -223,7 +223,7 @@ func (s *Server) nativeServiceAction(ctx context.Context, ep *model.Endpoint, in
 	return errNativeActionNotPending
 }
 
-func (s *Server) projectNativeServiceEvents(ctx context.Context, ep *model.Endpoint, inv *model.EndpointInvocation, j serviceapi.Journal, turn serviceNativeTurn) error {
+func (s *Server) projectNativeServiceEvents(ctx context.Context, ep *model.Endpoint, inv *model.EndpointInvocation, out *serviceapi.Emitter, turn serviceNativeTurn) error {
 	cursor := ""
 	path := "service-api/native-cursors"
 	if item, err := s.store.KV().Get(ctx, ep.Tenant, path, inv.ID.String()); err == nil {
@@ -274,12 +274,13 @@ func (s *Server) projectNativeServiceEvents(ctx context.Context, ep *model.Endpo
 					data["request_id"] = "native:" + id
 				}
 			}
-			if _, err = j.Append(ctx, "native:"+event.ID, kind, data); err != nil {
-				return err
-			}
+			out.Emit("native:"+event.ID, kind, data)
 		}
 		if page.Next == "" || page.More && page.Next == cursor {
 			return fmt.Errorf("managed event cursor did not advance")
+		}
+		if err = out.Flush(ctx); err != nil {
+			return err
 		}
 		cursor = page.Next
 		raw, _ = json.Marshal(cursor)

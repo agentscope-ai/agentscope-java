@@ -152,62 +152,96 @@ func (j Journal) Snapshot(ctx context.Context) (Snapshot, error) {
 	})
 	return snapshot, err
 }
+
+// BatchEvent is one journal append request. Source is the idempotency key.
+type BatchEvent struct {
+	Source string
+	Type   string
+	Data   map[string]any
+}
+
+// appendLocked applies one event while the caller holds the journal lock and
+// advances h only when a new event is committed.
+func (j Journal) appendLocked(ctx context.Context, h *head, source, eventType string, data map[string]any) (*PublicEvent, error) {
+	id := uuid.NewSHA1(j.InvocationID, []byte(source)).String()
+	indexKey := "source/" + id
+	if item, err := j.Store.KV().Get(ctx, j.Tenant, j.path(), indexKey); err == nil {
+		var receipt sourceReceipt
+		if json.Unmarshal(item.Value, &receipt) == nil && receipt.Sequence <= h.Sequence {
+			n := receipt.Sequence
+			if n <= h.Floor && receipt.Pruned {
+				return &PublicEvent{SchemaVersion: 1, ID: id, Type: eventType, InvocationID: j.InvocationID.String(), Cursor: Cursor(j.InvocationID, n), Sequence: n}, nil
+			}
+			result, err := j.event(ctx, n)
+			if err != nil && !(errors.Is(err, store.ErrNotFound) && n <= h.Floor) {
+				return nil, err
+			}
+			if result != nil && result.ID == id {
+				return result, nil
+			}
+		}
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
+	n := h.Sequence + 1
+	result := &PublicEvent{SchemaVersion: 1, ID: id, Type: eventType, InvocationID: j.InvocationID.String(), CreatedAt: time.Now().UnixMilli(), Cursor: Cursor(j.InvocationID, n), Data: data, Sequence: n}
+	raw, err := json.Marshal(result)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = j.Store.KV().Put(ctx, j.Tenant, j.path()+"/events", fmt.Sprintf("%020d", n), raw); err != nil {
+		return nil, err
+	}
+	raw, _ = json.Marshal(sourceReceipt{Sequence: n})
+	if _, err = j.Store.KV().Put(ctx, j.Tenant, j.path(), indexKey, raw); err != nil {
+		return nil, err
+	}
+	h.Sequence = n
+	return result, nil
+}
+
 func (j Journal) Append(ctx context.Context, source, eventType string, data map[string]any) (*PublicEvent, error) {
-	var result *PublicEvent
+	events, err := j.AppendBatch(ctx, []BatchEvent{{Source: source, Type: eventType, Data: data}})
+	if len(events) == 0 {
+		return nil, err
+	}
+	return events[0], err
+}
+
+// AppendBatch commits events in order under a single journal lock, so a
+// projection pass pays one lock acquisition instead of one per event.
+func (j Journal) AppendBatch(ctx context.Context, batch []BatchEvent) ([]*PublicEvent, error) {
+	if len(batch) == 0 {
+		return nil, nil
+	}
+	results := make([]*PublicEvent, len(batch))
 	err := j.Store.WithSessionLock(ctx, "service-journal:"+j.InvocationID.String(), func(ctx context.Context) error {
 		h, err := j.load(ctx)
 		if err != nil {
 			return err
 		}
-		id := uuid.NewSHA1(j.InvocationID, []byte(source)).String()
-		indexKey := "source/" + id
-		if item, err := j.Store.KV().Get(ctx, j.Tenant, j.path(), indexKey); err == nil {
-			var receipt sourceReceipt
-			if json.Unmarshal(item.Value, &receipt) == nil && receipt.Sequence <= h.Sequence {
-				n := receipt.Sequence
-				if n <= h.Floor && receipt.Pruned {
-					result = &PublicEvent{SchemaVersion: 1, ID: uuid.NewSHA1(j.InvocationID, []byte(source)).String(), Type: eventType, InvocationID: j.InvocationID.String(), Cursor: Cursor(j.InvocationID, n), Sequence: n}
-					return nil
-				}
-				result, err = j.event(ctx, n)
-				if err != nil && !(errors.Is(err, store.ErrNotFound) && n <= h.Floor) {
-					return err
-				}
-				if result != nil && result.ID == id {
-					return nil
-				}
+		start := h.Sequence
+		for i, item := range batch {
+			if results[i], err = j.appendLocked(ctx, h, item.Source, item.Type, item.Data); err != nil {
+				return err
 			}
-		} else if !errors.Is(err, store.ErrNotFound) {
-			return err
 		}
-		n := h.Sequence + 1
-		result = &PublicEvent{SchemaVersion: 1, ID: uuid.NewSHA1(j.InvocationID, []byte(source)).String(), Type: eventType, InvocationID: j.InvocationID.String(), CreatedAt: time.Now().UnixMilli(), Cursor: Cursor(j.InvocationID, n), Data: data, Sequence: n}
-		raw, err := json.Marshal(result)
-		if err != nil {
-			return err
+		if h.Sequence == start {
+			return nil
 		}
-		if _, err = j.Store.KV().Put(ctx, j.Tenant, j.path()+"/events", fmt.Sprintf("%020d", n), raw); err != nil {
-			return err
-		}
-		raw, _ = json.Marshal(sourceReceipt{Sequence: n})
-		if _, err = j.Store.KV().Put(ctx, j.Tenant, j.path(), indexKey, raw); err != nil {
-			return err
-		}
-		h.Sequence = n
-
-		raw, err = json.Marshal(h)
+		raw, err := json.Marshal(h)
 		if err != nil {
 			return err
 		}
 		if _, err = j.Store.KV().Put(ctx, j.Tenant, j.path(), "head", raw); err != nil {
 			return err
 		}
-		if n%checkpointInterval == 0 {
-			snapshot, err := j.snapshotAt(ctx, n)
+		if cp := h.Sequence / checkpointInterval * checkpointInterval; cp > start {
+			snapshot, err := j.snapshotAt(ctx, cp)
 			if err != nil {
 				return err
 			}
-			raw, err = json.Marshal(snapshotCheckpoint{Sequence: n, Snapshot: snapshot})
+			raw, err = json.Marshal(snapshotCheckpoint{Sequence: cp, Snapshot: snapshot})
 			if err != nil {
 				return err
 			}
@@ -217,7 +251,35 @@ func (j Journal) Append(ctx context.Context, source, eventType string, data map[
 		}
 		return nil
 	})
-	return result, err
+	if err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+// Emitter buffers journal events so one Flush commits them under a single
+// lock. Callers must Flush before advancing any source cursor, preserving the
+// append-before-cursor ordering that makes projection retries safe.
+type Emitter struct {
+	journal Journal
+	pending []BatchEvent
+}
+
+func NewEmitter(j Journal) *Emitter { return &Emitter{journal: j} }
+
+func (e *Emitter) Emit(source, eventType string, data map[string]any) {
+	e.pending = append(e.pending, BatchEvent{Source: source, Type: eventType, Data: data})
+}
+
+func (e *Emitter) Flush(ctx context.Context) error {
+	if len(e.pending) == 0 {
+		return nil
+	}
+	if _, err := e.journal.AppendBatch(ctx, e.pending); err != nil {
+		return err
+	}
+	e.pending = nil
+	return nil
 }
 func (j Journal) event(ctx context.Context, n int64) (*PublicEvent, error) {
 	item, err := j.Store.KV().Get(ctx, j.Tenant, j.path()+"/events", fmt.Sprintf("%020d", n))

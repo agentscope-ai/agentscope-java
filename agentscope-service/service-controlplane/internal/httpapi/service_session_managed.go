@@ -142,22 +142,33 @@ func translateNativeValue(value any, mapping map[string]string) any {
 		return value
 	}
 }
-func (s *Server) projectPublicManagedEvents(ctx context.Context, v *sessionapi.Session, c *serviceapi.Contract) error {
+
+// managedProjection carries stable per-pass native session routing. ID mappings
+// are refreshed after each native page arrives, before any event is committed.
+type managedProjection struct {
+	owner  string
+	native string
+}
+
+func (s *Server) prepareManagedProjection(ctx context.Context, v *sessionapi.Session, c *serviceapi.Contract) (*managedProjection, error) {
 	conv, err := s.store.Endpoints().GetConversation(ctx, v.ID)
 	if errors.Is(err, store.ErrNotFound) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return err
-	}
-	owner, native, err := s.publicNativeSession(ctx, v, c)
-	if err != nil {
-		return err
+		return nil, err
 	}
 	_ = conv
-	mapping, err := s.nativeSessionMapping(ctx, v, native)
+	owner, native, err := s.publicNativeSession(ctx, v, c)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	return &managedProjection{owner: owner, native: native}, nil
+}
+
+func (s *Server) projectPublicManagedEvents(ctx context.Context, v *sessionapi.Session, mp *managedProjection) error {
+	if mp == nil {
+		return nil
 	}
 	path := "service-session-native-cursors"
 	after := ""
@@ -169,7 +180,7 @@ func (s *Server) projectPublicManagedEvents(ctx context.Context, v *sessionapi.S
 		return e
 	}
 	for {
-		raw, e := s.product.ManagedServiceRequest(ctx, owner, native, "GET", "/events?limit=500&after="+url.QueryEscape(after), "", nil)
+		raw, e := s.product.ManagedServiceRequest(ctx, mp.owner, mp.native, "GET", "/events?limit=500&after="+url.QueryEscape(after), "", nil)
 		if e != nil {
 			return e
 		}
@@ -181,16 +192,25 @@ func (s *Server) projectPublicManagedEvents(ctx context.Context, v *sessionapi.S
 		if e = json.Unmarshal(raw, &page); e != nil {
 			return e
 		}
+		batch := make([]serviceapi.BatchEvent, 0, len(page.Data))
+		var mapping map[string]string
 		for _, event := range page.Data {
 			// Public lifecycle is projected from the durable Turn record. Replaying
 			// the native lifecycle too would regress an already completed Turn.
 			if strings.HasPrefix(event.Type, "turn.") {
 				continue
 			}
-			data := translateNativeValue(event.Data, mapping).(map[string]any)
-			if _, e = s.sessionJournal(v).Append(ctx, "managed:"+event.ID, event.Type, data); e != nil {
-				return e
+			if mapping == nil {
+				mapping, e = s.nativeSessionMapping(ctx, v, mp.native)
+				if e != nil {
+					return e
+				}
 			}
+			data := translateNativeValue(event.Data, mapping).(map[string]any)
+			batch = append(batch, serviceapi.BatchEvent{Source: "managed:" + event.ID, Type: event.Type, Data: data})
+		}
+		if _, e = s.sessionJournal(v).AppendBatch(ctx, batch); e != nil {
+			return e
 		}
 		if page.Next == "" || page.More && page.Next == after {
 			return store.ErrConflict
