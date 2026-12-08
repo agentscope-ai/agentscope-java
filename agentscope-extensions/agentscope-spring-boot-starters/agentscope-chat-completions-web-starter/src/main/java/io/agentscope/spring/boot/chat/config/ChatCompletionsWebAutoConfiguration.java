@@ -63,13 +63,14 @@ public class ChatCompletionsWebAutoConfiguration {
     /**
      * Create the message converter bean.
      *
+     * @param properties Configuration properties for chat completions
      * @return A new {@link ChatMessageConverter} instance for converting HTTP DTOs to framework
      *     messages
      */
     @Bean
     @ConditionalOnMissingBean
-    public ChatMessageConverter chatMessageConverter() {
-        return new ChatMessageConverter();
+    public ChatMessageConverter chatMessageConverter(ChatCompletionsProperties properties) {
+        return new ChatMessageConverter(properties.isAllowRemoteImageUrls());
     }
 
     /**
