@@ -66,6 +66,8 @@ tool-in-sandbox verified phase=RESUME turn=turn_a0e5cd3a-… turnStatus=SUCCEEDE
 
 The command writes the word `once` to a file named `count` when it completes, and the file does not exist yet when the first process exits. The example fails unless the file contains exactly one `once` at the end. The second process did not start the command again. It reconnected to the one that was already there.
 
+Keep in mind what this run does and does not cover. The first process shuts down in an orderly way and the second one runs on the same machine with the same data directory. That is a restart. A process that is killed, and a different node taking over, add a wait for the earlier owner's lease to expire and need a Backend both nodes can reach. Those cases are described in [Interruptions and recovery](/dev/en/docs/durable/recovery) and are not exercised by this example.
+
 That is the property Step 1 could not show: a Turn that was in the middle of its work continues in another process, from the last recorded point, and the tool is not executed a second time. It holds here because the sandbox can be asked about a command by its execution ID. [Interruptions and recovery](/dev/en/docs/durable/recovery) lists what happens at every other point where a process can stop, including the cases that need a decision from you.
 
 ## Step 3: connect your own agent

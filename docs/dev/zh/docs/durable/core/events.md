@@ -8,68 +8,96 @@ en_link: /dev/en/docs/durable/core/events
 
 ## 做一个跟进任务的前端
 
-聊天页面需要展示一个可能在页面打开之前就已经开始的任务，在它运行期间跟上进度，并且在连接断开后恢复。下面的流程用一份快照和一条事件流做到这些。
+聊天页面要展示一个可能在页面打开之前就已经开始的任务，在它运行期间跟上进度，并且在连接断开或页面刷新之后恢复。这些都靠两样东西完成：快照，也就是某个位置上的完整状态；以及这个位置之后的事件流。
 
 ```mermaid
 sequenceDiagram
     participant UI as 前端
     participant S as 服务端（API）
-    UI->>S: 1 从快照开始打开事件流
+    UI->>S: 从快照开始打开事件流
     S-->>UI: SnapshotReset：Turn、消息、工具、游标
     Note over UI: 用快照渲染页面
-    UI->>S: 2 submit(requestId, input)
+    UI->>S: submit(requestId, input)
     S-->>UI: Committed turn.queued、turn.started
-    S-->>UI: 3 EventDelta message.delta ……（预览）
-    S-->>UI: 4 Committed message.completed
-    Note over UI: 用已提交的消息替换预览，<br/>保存游标
-    S--xUI: 连接断开
-    UI->>S: 5 从保存的游标之后重连
+    S-->>UI: EventDelta message.delta ……（预览）
+    S-->>UI: Committed message.completed
+    Note over UI: 用已提交的消息替换预览，<br/>然后保存游标
+    S--xUI: 连接断开，页面状态还在
+    UI->>S: 从页面状态对应的游标之后续读
     S-->>UI: 该游标之后的 Committed 事件
-    UI->>S: 6 用一个过旧的游标重连
+    Note over UI: 页面刷新，状态没了
+    UI->>S: 重新从快照开始打开事件流
     S-->>UI: SnapshotReset
-    Note over UI: 丢弃本地状态，用快照渲染
 ```
 
-| 步骤 | 前端做什么 | API |
-| --- | --- | --- |
-| 1. 加载 | 在提交任何内容之前，先从快照开始打开事件流。第一项是 `SnapshotReset`，带有 Turn、已提交的消息和工具视图，以及一个游标。用它渲染页面 | `EventStreamOptions.builder().fromSnapshot()`，或者先 `session.snapshot()`，再从它的游标之后打开事件流 |
-| 2. 提交 | 发送用户的输入，请求 ID 由客户端生成并保留用于重试。新的 Turn 以 `turn.queued` 出现在事件流里 | `session.submit(requestId, input)` |
-| 3. 预览 | 文本一边生成一边展示。预览需要每个连接单独开启。它们不被保存，没有游标，重连后不会重发 | `.deltas(EventDeltaType.MESSAGE)`，类型为 `EventDelta` 的项 |
-| 4. 提交完成 | `message.completed` 到达时，用它替换预览。已提交的消息才是历史记录和其他客户端会看到的内容。每应用完一个已提交的项，保存它的游标 | 类型为 `Committed` 的项，`subscription.cursor()` |
-| 5. 重连 | 从保存的游标之后打开事件流。此后已提交的事件按顺序送达。连接断开时正在预览的文本会重新开始，或者被完成的消息替换 | `EventStreamOptions.builder().after(savedCursor)`。HTTP 下使用 `Last-Event-ID` 请求头 |
-| 6. 游标过期 | 服务端已经不再保留你的游标之后的事件时，你会收到一份新的快照。丢弃本地状态，用它重新渲染。任务本身没有任何变化 | SDK 里是 `SnapshotReset`。HTTP 下，连接时返回状态码 410，或在流中收到 `resync` 帧 |
+### 打开事件流的三种方式
+
+用哪一种，取决于页面手里还剩什么。游标只说明从哪里接着读。它要和读到这个位置为止建立起来的状态配套使用，单独拿着没有用。
+
+| 情况 | 页面手里有 | 这样打开事件流 | 收到的第一项 |
+| --- | --- | --- | --- |
+| **首次加载** | 什么都没有 | `EventStreamOptions.builder().fromSnapshot()` | 一个 `SnapshotReset`，带有 Turn、已提交的消息和工具视图，以及一个游标 |
+| **连接断开**，页面还开着 | 页面状态，以及与它对应的游标 | `EventStreamOptions.builder().after(cursor)`。HTTP 下使用 `Last-Event-ID` 请求头 | 该游标之后已提交的事件，按顺序送达 |
+| **页面刷新**，或者状态因为其他原因丢了 | 最多只有一个存在别处的游标 | 再用一次 `fromSnapshot()` | 一个 `SnapshotReset` |
+
+第三行最容易写错。新建的空 `EventProjection` 从位置零开始。如果从保存的游标之后打开事件流，再把事件喂给这个空投影，第一个事件就不是投影期待的下一个，`accept` 会以 `CURSOR_EXPIRED: Event gap requires a snapshot` 失败。订阅不会自己从这个错误里恢复，因为错误出自你的回调，不是服务端。这种情况应当重新读取快照。
+
+刷新之后想不读快照直接续读，只有一种做法：你把自己的页面状态和游标在同一次写入里保存了下来，并且把两者一起恢复。这时事件要应用到你自己的状态上。`EventProjection` 无法只凭一个游标重建。
+
+游标对服务端来说也可能太旧。它之后的事件已经不再保留时，SDK 送来的是一个 `SnapshotReset` 而不是事件，用它替换页面状态即可。HTTP 下表现为连接时返回状态码 410，或在流中收到 `resync` 帧。任务本身没有任何变化。
+
+### 订阅代码
 
 ```java
 import io.agentscope.durable.EventProjection;
 import io.agentscope.durable.EventStreamOptions;
 import io.agentscope.durable.EventStreamOptions.EventDeltaType;
 import io.agentscope.durable.SessionStreamEvent;
+import java.util.Objects;
 
+// 每个打开的页面一个投影。页面状态还在，就一直留着它。
 var projection = new EventProjection(sessionKey);
-var options = savedCursor == null
-        ? EventStreamOptions.builder().fromSnapshot().deltas(EventDeltaType.MESSAGE).build()
-        : EventStreamOptions.builder().after(savedCursor).deltas(EventDeltaType.MESSAGE).build();
+
+// 首次加载，以及每次页面状态丢失之后：从快照开始。
+var options = EventStreamOptions.builder()
+        .fromSnapshot().deltas(EventDeltaType.MESSAGE).build();
 
 var subscription = runtime.getSession(sessionKey).subscribeEvents(options, event -> {
     if (event instanceof SessionStreamEvent.SnapshotReset reset) {
-        projection.reset(reset.snapshot());        // 第 1、6 步：整体替换
-        renderAll(projection);
+        projection.reset(reset.snapshot());          // 整体替换
+        renderAll(projection.value());
     } else if (event instanceof SessionStreamEvent.Committed committed) {
-        projection.accept(committed.event());      // 第 4 步：已保存的事实
-        renderCommitted(committed.event());
+        String before = projection.cursor();
+        projection.accept(committed.event());        // 已经应用过的事件会被忽略
+        if (!Objects.equals(before, projection.cursor())) {
+            renderCommitted(committed.event());      // 每个事件只执行一次
+        }
     } else if (event instanceof SessionStreamEvent.EventDelta delta) {
-        renderPreview(delta);                      // 第 3 步：临时展示
+        renderPreview(delta);                        // 临时展示，从不保存
     }
 });
 ```
 
-`renderAll`、`renderCommitted` 和 `renderPreview` 代表你自己的 UI 代码。`EventProjection` 把已提交的事件应用到快照上，所以不论页面状态是重放得到的还是直接加载的，结果都一样。
+`renderAll`、`renderCommitted` 和 `renderPreview` 代表你自己的 UI 代码。连接断开后要续读，就保留 `projection`，用 `EventStreamOptions.builder().after(projection.cursor())` 打开一个新的订阅。仍然开着的订阅什么都不用做：读取失败时它会自己重试，并从自己的位置继续。
 
-三条规则可以保证页面正确。
+### 已提交的事件可能送达两次
 
-- 已提交的事件至少送达一次。按 `eventId` 应用它们，或者交给 `EventProjection` 处理，这样重复的事件不会改变任何东西。
-- 预览永远不更新已保存的状态。一个错过了所有预览的客户端，最后的页面仍然是对的，因为 `message.completed` 带有完整的消息。
-- 关闭页面、等待超时和事件流断开都不会取消 Turn。取消是一个显式操作，见[任务队列与运行控制](/dev/zh/docs/durable/core/turn-controls)。
+事件至少送达一次。重连之后，或者回调失败后重试时，同一个已提交的事件可能再次交给你的回调。如果回调每收到一个 `message.completed` 就追加一个聊天气泡，用户就会看到两条一样的消息。
+
+- `EventProjection.accept` 会忽略位置已经越过的事件。上面的代码利用了这一点：只有投影的游标向前移动了才渲染。
+- 自己维护状态时，每个元素都按标识存放：消息按 `messageId`，工具视图按调用 ID，Turn 按 `turnId`。同一个事件再应用一次，就是覆盖原来的元素，不会多出一个。某个副作用不能发生两次时（例如发通知），用 `eventId` 识别重复的事件。
+- 预览不是已提交的事件。`message.completed` 到达时，替换这条消息的预览。一个错过了所有预览的客户端，最后的页面仍然是对的。
+
+### 什么时候保存游标
+
+先把事件应用完，再保存它的游标，顺序不能反。先保存游标，紧接着崩溃，这个事件就永远被跳过了。保存得晚，后果只是事件再送达一次，按上面的规则处理就没有影响。
+
+- 只在内存里的话，投影已经替你做了：`accept` 或 `reset` 完成之后，`projection.cursor()` 才会移动。
+- 状态要落盘的话，把状态和游标写在同一个事务里。
+- 只有回调正常返回，订阅才会推进它自己的位置。抛出异常时这个事件不算确认，之后会再次送达。
+- 只有已提交的事件和快照带游标。预览从不移动游标。
+
+关闭页面、等待超时和事件流断开都不会取消 Turn。取消是一个显式操作，见[任务队列与运行控制](/dev/zh/docs/durable/core/turn-controls)。
 
 本页其余部分是帧格式、SDK 类型和按范围订阅的参考。
 

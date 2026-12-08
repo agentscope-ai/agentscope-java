@@ -8,68 +8,96 @@ Frontends, audit consumers and other services can observe an existing task. Use 
 
 ## Build a frontend that follows a task
 
-A chat page has to show a task that may have started before the page was opened, keep up with it while it runs, and survive a dropped connection. The flow below does this with one snapshot and one stream.
+A chat page has to show a task that may have started before the page was opened, keep up with it while it runs, and survive a dropped connection or a refresh. All of this is done with two things: a snapshot, which is the complete state at one position, and a stream of events after that position.
 
 ```mermaid
 sequenceDiagram
     participant UI as Frontend
     participant S as Server (API)
-    UI->>S: 1 open the stream from a snapshot
+    UI->>S: open the stream from a snapshot
     S-->>UI: SnapshotReset: Turns, messages, tools, cursor
     Note over UI: render the page from the snapshot
-    UI->>S: 2 submit(requestId, input)
+    UI->>S: submit(requestId, input)
     S-->>UI: Committed turn.queued, turn.started
-    S-->>UI: 3 EventDelta message.delta ... (preview)
-    S-->>UI: 4 Committed message.completed
-    Note over UI: replace the preview with the committed message,<br/>store the cursor
-    S--xUI: connection lost
-    UI->>S: 5 reconnect after the stored cursor
+    S-->>UI: EventDelta message.delta ... (preview)
+    S-->>UI: Committed message.completed
+    Note over UI: replace the preview with the committed message,<br/>then store the cursor
+    S--xUI: connection lost, page state kept
+    UI->>S: continue after the cursor of the page state
     S-->>UI: Committed events since that cursor
-    UI->>S: 6 reconnect with a cursor that is too old
+    Note over UI: page refreshed, state gone
+    UI->>S: open the stream from a snapshot again
     S-->>UI: SnapshotReset
-    Note over UI: discard local state, render from the snapshot
 ```
 
-| Step | What the frontend does | API |
-| --- | --- | --- |
-| 1. Load | Open the stream from a snapshot before submitting anything. The first item is a `SnapshotReset` with the Turns, the committed messages and tool views, and a cursor. Render the page from it | `EventStreamOptions.builder().fromSnapshot()`, or `session.snapshot()` followed by a stream after its cursor |
-| 2. Submit | Send the user's input with a request ID generated on the client and kept for retries. The new Turn arrives on the stream as `turn.queued` | `session.submit(requestId, input)` |
-| 3. Preview | Show text as it is generated. Previews are opt-in per connection. They are not stored, carry no cursor and are not sent again after a reconnect | `.deltas(EventDeltaType.MESSAGE)`, items of type `EventDelta` |
-| 4. Commit | When `message.completed` arrives, replace the preview with it. The committed message is the one that history and other clients will show. Store the cursor of each committed item after you have applied it | Items of type `Committed`, `subscription.cursor()` |
-| 5. Reconnect | Open the stream after the stored cursor. Committed events since then are delivered in order. Text that was being previewed when the connection dropped restarts or is replaced by the completed message | `EventStreamOptions.builder().after(savedCursor)`. Over HTTP, the `Last-Event-ID` header |
-| 6. Cursor expired | When the server no longer keeps the events after your cursor, you get a new snapshot instead. Discard the local state and render from it. Nothing about the task itself changed | `SnapshotReset` in the SDK. Over HTTP, status 410 on connect or a `resync` frame during the stream |
+### Three ways to open the stream
+
+Which one applies depends on what the page still has. A cursor only says where to continue. It is useful together with the state that was built up to that position, and not without it.
+
+| Situation | The page has | Open the stream with | First item delivered |
+| --- | --- | --- | --- |
+| **First load** | Nothing | `EventStreamOptions.builder().fromSnapshot()` | A `SnapshotReset` with the Turns, the committed messages and tool views, and a cursor |
+| **Connection dropped**, the page is still open | Its state and the cursor that belongs to it | `EventStreamOptions.builder().after(cursor)`. Over HTTP, the `Last-Event-ID` header | The committed events after that cursor, in order |
+| **Page refreshed**, or the state was lost in any other way | At most a cursor saved somewhere | `fromSnapshot()` again | A `SnapshotReset` |
+
+The third row is the one that is easy to get wrong. A new, empty `EventProjection` starts at position zero. If you open the stream after a saved cursor and feed its events into that empty projection, the first event is not the next one the projection expects, and `accept` fails with `CURSOR_EXPIRED: Event gap requires a snapshot`. The subscription does not recover from this by itself, because the error comes from your callback and not from the server. Load a snapshot instead.
+
+Continuing after a refresh without a snapshot is possible only if you stored your own page state and the cursor together, in one write, and restore both. In that case apply the events to your own state. `EventProjection` cannot be rebuilt from a cursor.
+
+A cursor can also be too old for the server. When the events after it are no longer kept, the SDK delivers a `SnapshotReset` instead of events, and you replace the page state with it. Over HTTP this is status 410 when connecting, or a `resync` frame during the stream. Nothing about the task itself has changed.
+
+### The subscription
 
 ```java
 import io.agentscope.durable.EventProjection;
 import io.agentscope.durable.EventStreamOptions;
 import io.agentscope.durable.EventStreamOptions.EventDeltaType;
 import io.agentscope.durable.SessionStreamEvent;
+import java.util.Objects;
 
+// One projection per open page. Keep it for as long as the page keeps its state.
 var projection = new EventProjection(sessionKey);
-var options = savedCursor == null
-        ? EventStreamOptions.builder().fromSnapshot().deltas(EventDeltaType.MESSAGE).build()
-        : EventStreamOptions.builder().after(savedCursor).deltas(EventDeltaType.MESSAGE).build();
+
+// First load, and every time the page state was lost: start from a snapshot.
+var options = EventStreamOptions.builder()
+        .fromSnapshot().deltas(EventDeltaType.MESSAGE).build();
 
 var subscription = runtime.getSession(sessionKey).subscribeEvents(options, event -> {
     if (event instanceof SessionStreamEvent.SnapshotReset reset) {
-        projection.reset(reset.snapshot());        // steps 1 and 6: replace everything
-        renderAll(projection);
+        projection.reset(reset.snapshot());          // replace everything
+        renderAll(projection.value());
     } else if (event instanceof SessionStreamEvent.Committed committed) {
-        projection.accept(committed.event());      // step 4: the stored fact
-        renderCommitted(committed.event());
+        String before = projection.cursor();
+        projection.accept(committed.event());        // ignores an event it has already applied
+        if (!Objects.equals(before, projection.cursor())) {
+            renderCommitted(committed.event());      // runs once per event
+        }
     } else if (event instanceof SessionStreamEvent.EventDelta delta) {
-        renderPreview(delta);                      // step 3: provisional
+        renderPreview(delta);                        // provisional, never stored
     }
 });
 ```
 
-`renderAll`, `renderCommitted` and `renderPreview` stand for your own UI code. `EventProjection` applies committed events to a snapshot, so the page state is the same whether it was reached by replay or loaded directly.
+`renderAll`, `renderCommitted` and `renderPreview` stand for your own UI code. To continue after a dropped connection, keep `projection` and open a new subscription with `EventStreamOptions.builder().after(projection.cursor())`. A subscription that is still open needs nothing: it retries failed reads by itself and continues from its own position.
 
-Three rules keep the page correct.
+### Committed events can arrive twice
 
-- Committed events are delivered at least once. Apply them by `eventId`, or let `EventProjection` do it, so that a repeated event changes nothing.
-- Previews never update stored state. A client that missed every preview still ends with the right page, because `message.completed` carries the full message.
-- Closing the page, a wait that times out and a dropped stream do not cancel the Turn. Cancelling is an explicit operation, see [Turn queues and controls](/dev/en/docs/durable/core/turn-controls).
+Delivery is at least once. After a reconnect, or when a callback failed and is retried, the same committed event can be handed to your callback again. If the callback appends a chat bubble for every `message.completed` it receives, the user sees the message twice.
+
+- `EventProjection.accept` ignores an event whose position it has already passed. The code above uses that: it renders only when the projection's cursor moved.
+- If you keep your own state, key every element by its identifier: a message by `messageId`, a tool view by its call ID, a Turn by `turnId`. Applying the same event again then overwrites the element instead of adding one. Use `eventId` to recognize a repeated event where a side effect must not happen twice, such as a notification.
+- Previews are not committed events. When `message.completed` arrives, replace the preview for that message. A client that missed every preview still ends with the right page.
+
+### When to save the cursor
+
+Save the cursor after you have applied the event it belongs to, never before. A cursor saved first and a crash right after it would skip that event for good. Saving it late only means the event is delivered again, which the rules above make harmless.
+
+- In memory, the projection already does this: `projection.cursor()` moves when `accept` or `reset` has finished.
+- If you persist state, write the state and the cursor in the same transaction.
+- The subscription advances its own position only when your callback returns normally. An exception leaves the event unacknowledged, and it is delivered again.
+- Only a committed event or a snapshot has a cursor. A preview never moves it.
+
+Closing the page, a wait that times out and a dropped stream do not cancel the Turn. Cancelling is an explicit operation, see [Turn queues and controls](/dev/en/docs/durable/core/turn-controls).
 
 The rest of this page is the reference for the frames, the SDK types and scoped subscriptions.
 
