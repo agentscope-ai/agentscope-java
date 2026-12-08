@@ -26,13 +26,11 @@ import io.agentscope.core.model.spi.ModelProvider;
 import io.agentscope.extensions.model.openai.OpenAIChatModel;
 import io.agentscope.extensions.model.openai.formatter.OpenAIChatFormatter;
 import java.util.function.Function;
-import java.util.regex.Pattern;
 
 /** xAI provider registered through {@link java.util.ServiceLoader}. */
 public final class XAIModelProvider implements ModelProvider {
 
     private static final String PREFIX = "xai:";
-    private static final Pattern MODEL_ID = Pattern.compile("xai:.+");
     public static final String DEFAULT_BASE_URL = "https://api.x.ai/v1";
 
     @Override
@@ -42,7 +40,9 @@ public final class XAIModelProvider implements ModelProvider {
 
     @Override
     public boolean supports(String modelId) {
-        return modelId != null && MODEL_ID.matcher(modelId).matches();
+        return modelId != null
+                && modelId.startsWith(PREFIX)
+                && !modelId.substring(PREFIX.length()).isBlank();
     }
 
     @Override
@@ -67,17 +67,20 @@ public final class XAIModelProvider implements ModelProvider {
                             + modelId);
         }
         String modelName = trimToNull(modelId.substring(PREFIX.length()));
+        if (modelName == null) {
+            throw new IllegalArgumentException("Unsupported xAI model id: " + modelId);
+        }
         String baseUrl = firstNonBlank(context.getBaseUrl(), DEFAULT_BASE_URL);
         String endpointPath = trimToNull(context.getEndpointPath());
         boolean stream = context.getStream() != null ? context.getStream() : true;
-        boolean officialEndpoint = DEFAULT_BASE_URL.equals(baseUrl);
+        boolean officialEndpoint = isOfficialEndpoint(baseUrl);
 
         OpenAIChatModel.Builder builder =
                 OpenAIChatModel.builder().apiKey(apiKey).modelName(modelName).stream(stream)
                         .baseUrl(baseUrl)
                         .endpointPath(endpointPath)
                         .formatter(new OpenAIChatFormatter())
-                        .nativeStructuredOutput(true)
+                        .nativeStructuredOutput(officialEndpoint)
                         .supportsToolChoiceSpecific(officialEndpoint);
 
         GenerateOptions userOptions = context.component(GenerateOptions.class);
@@ -88,5 +91,16 @@ public final class XAIModelProvider implements ModelProvider {
     static String resolveApiKey(ModelCreationContext context, Function<String, String> env) {
         String apiKey = trimToNull(context.getApiKey());
         return apiKey != null ? apiKey : trimToNull(env.apply("XAI_API_KEY"));
+    }
+
+    private static boolean isOfficialEndpoint(String baseUrl) {
+        if (baseUrl == null) {
+            return false;
+        }
+        String normalized = baseUrl;
+        while (normalized.endsWith("/")) {
+            normalized = normalized.substring(0, normalized.length() - 1);
+        }
+        return DEFAULT_BASE_URL.equals(normalized);
     }
 }

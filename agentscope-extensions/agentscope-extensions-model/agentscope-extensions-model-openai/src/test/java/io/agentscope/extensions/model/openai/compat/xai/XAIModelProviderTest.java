@@ -85,7 +85,11 @@ class XAIModelProviderTest {
         assertTrue(provider.supports("xai:grok-4.7"));
         assertTrue(provider.supports("xai:grok-4.3"));
         assertTrue(provider.supports("xai:grok-3-mini"));
+        assertFalse(provider.supports(""));
+        assertFalse(provider.supports("   "));
         assertFalse(provider.supports("xai:"));
+        assertFalse(provider.supports("xai:   "));
+        assertFalse(provider.supports("xai:\t"));
         assertFalse(provider.supports("openai:gpt-4o"));
         assertFalse(provider.supports("deepseek:deepseek-chat"));
         assertFalse(provider.supports(null));
@@ -94,9 +98,15 @@ class XAIModelProviderTest {
     @Test
     void createRejectsUnsupportedModelIds() {
         XAIModelProvider provider = new XAIModelProvider();
-        assertThrows(IllegalArgumentException.class, () -> provider.create("xai:"));
-        assertThrows(IllegalArgumentException.class, () -> provider.create("grok-4.7"));
+        ModelCreationContext context = ModelCreationContext.builder().apiKey(TEST_KEY).build();
+        for (String unsupported :
+                List.of("", "   ", "xai:", "xai:   ", "xai:\t", "grok-4.7", "openai:gpt-4o")) {
+            assertThrows(IllegalArgumentException.class, () -> provider.create(unsupported));
+            assertThrows(
+                    IllegalArgumentException.class, () -> provider.create(unsupported, context));
+        }
         assertThrows(IllegalArgumentException.class, () -> provider.create(null));
+        assertThrows(IllegalArgumentException.class, () -> provider.create(null, context));
     }
 
     // --- apiKey resolution ---
@@ -249,13 +259,26 @@ class XAIModelProviderTest {
     }
 
     @Test
+    void nativeStructuredOutputCanBeEnabledOnCustomBaseUrlByOption() {
+        ModelCreationContext context =
+                ModelCreationContext.builder()
+                        .apiKey(TEST_KEY)
+                        .baseUrl("https://proxy.example.com/v1")
+                        .option("nativeStructuredOutput", true)
+                        .build();
+        Model model = new XAIModelProvider().create("xai:grok-4.7", context);
+        assertTrue(model.supportsNativeStructuredOutput());
+        assertFalse(model.supportsToolChoiceSpecific());
+    }
+
+    @Test
     void supportsToolChoiceSpecificTrueForOfficialEndpoint() {
         Model model = createDefault("xai:grok-4.7");
         assertTrue(model.supportsToolChoiceSpecific());
     }
 
     @Test
-    void supportsToolChoiceSpecificFalseForCustomBaseUrl() {
+    void officialCapabilitiesDefaultToFalseForCustomBaseUrl() {
         ModelCreationContext context =
                 ModelCreationContext.builder()
                         .apiKey(TEST_KEY)
@@ -263,6 +286,18 @@ class XAIModelProviderTest {
                         .build();
         Model model = new XAIModelProvider().create("xai:grok-4.7", context);
         assertFalse(model.supportsToolChoiceSpecific());
+        assertFalse(model.supportsNativeStructuredOutput());
+    }
+
+    @Test
+    void officialBaseUrlWithTrailingSlashEnablesBothCapabilities() {
+        ModelCreationContext context =
+                ModelCreationContext.builder()
+                        .apiKey(TEST_KEY)
+                        .baseUrl("https://api.x.ai/v1/")
+                        .build();
+        Model model = new XAIModelProvider().create("xai:grok-4.7", context);
+        assertTrue(model.supportsToolChoiceSpecific());
         assertTrue(model.supportsNativeStructuredOutput());
     }
 
