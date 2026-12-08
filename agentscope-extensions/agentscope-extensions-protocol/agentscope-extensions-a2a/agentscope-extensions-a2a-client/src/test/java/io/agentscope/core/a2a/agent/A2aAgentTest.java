@@ -18,67 +18,94 @@ package io.agentscope.core.a2a.agent;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import io.a2a.A2A;
-import io.a2a.client.Client;
-import io.a2a.client.ClientEvent;
-import io.a2a.client.MessageEvent;
-import io.a2a.client.TaskEvent;
-import io.a2a.client.TaskUpdateEvent;
-import io.a2a.client.transport.spi.ClientTransport;
-import io.a2a.client.transport.spi.ClientTransportConfig;
-import io.a2a.client.transport.spi.ClientTransportProvider;
-import io.a2a.spec.A2AClientException;
-import io.a2a.spec.AgentCard;
-import io.a2a.spec.AgentInterface;
-import io.a2a.spec.Artifact;
-import io.a2a.spec.Message;
-import io.a2a.spec.Task;
-import io.a2a.spec.TaskArtifactUpdateEvent;
-import io.a2a.spec.TaskIdParams;
-import io.a2a.spec.TaskState;
-import io.a2a.spec.TaskStatus;
-import io.a2a.spec.TaskStatusUpdateEvent;
-import io.a2a.spec.TextPart;
+import io.agentscope.core.a2a.agent.card.AgentCardResolver;
+import io.agentscope.core.a2a.agent.message.MessageConstants;
+import io.agentscope.core.a2a.agent.message.MetadataUtil;
+import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.Event;
+import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.event.AgentEndEvent;
+import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.event.AgentResultEvent;
+import io.agentscope.core.event.AgentStartEvent;
+import io.agentscope.core.event.TextBlockDeltaEvent;
+import io.agentscope.core.event.ThinkingBlockDeltaEvent;
 import io.agentscope.core.hook.Hook;
 import io.agentscope.core.hook.HookEvent;
 import io.agentscope.core.hook.PostReasoningEvent;
 import io.agentscope.core.hook.PreReasoningEvent;
 import io.agentscope.core.hook.ReasoningChunkEvent;
+import io.agentscope.core.memory.InMemoryMemory;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.middleware.AgentInput;
+import io.agentscope.core.middleware.MiddlewareBase;
+import io.agentscope.core.middleware.ReasoningInput;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Function;
+import org.a2aproject.sdk.A2A;
+import org.a2aproject.sdk.client.Client;
+import org.a2aproject.sdk.client.ClientEvent;
+import org.a2aproject.sdk.client.MessageEvent;
+import org.a2aproject.sdk.client.TaskEvent;
+import org.a2aproject.sdk.client.TaskUpdateEvent;
+import org.a2aproject.sdk.client.transport.spi.ClientTransport;
+import org.a2aproject.sdk.client.transport.spi.ClientTransportConfig;
+import org.a2aproject.sdk.client.transport.spi.ClientTransportProvider;
+import org.a2aproject.sdk.spec.A2AClientException;
+import org.a2aproject.sdk.spec.AgentCapabilities;
+import org.a2aproject.sdk.spec.AgentCard;
+import org.a2aproject.sdk.spec.AgentInterface;
+import org.a2aproject.sdk.spec.Artifact;
+import org.a2aproject.sdk.spec.CancelTaskParams;
+import org.a2aproject.sdk.spec.Message;
+import org.a2aproject.sdk.spec.Part;
+import org.a2aproject.sdk.spec.Task;
+import org.a2aproject.sdk.spec.TaskArtifactUpdateEvent;
+import org.a2aproject.sdk.spec.TaskState;
+import org.a2aproject.sdk.spec.TaskStatus;
+import org.a2aproject.sdk.spec.TaskStatusUpdateEvent;
+import org.a2aproject.sdk.spec.TextPart;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.CsvSource;
-import org.junit.jupiter.params.provider.EnumSource;
+import org.mockito.ArgumentCaptor;
 import org.mockito.stubbing.Answer;
+import reactor.core.Disposable;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 /**
@@ -109,15 +136,14 @@ public class A2aAgentTest {
 
         lenient().when(a2aAgentConfig.clientTransports()).thenReturn(new HashMap<>());
         lenient().when(a2aAgentConfig.clientConfig()).thenReturn(null);
+        // The mocked client delivers events like a streaming one, so the card supports streaming.
         lenient()
                 .when(agentCard.capabilities())
-                .thenReturn(new io.a2a.spec.AgentCapabilities.Builder().streaming(true).build());
-        lenient().when(agentCard.preferredTransport()).thenReturn("JSONRPC");
-        lenient().when(agentCard.url()).thenReturn("http://localhost:8080");
+                .thenReturn(new AgentCapabilities(true, false, false, null));
         AgentInterface defaultInterface = new AgentInterface("JSONRPC", "http://localhost:8080");
         AgentInterface customInterface = new AgentInterface("CUSTOM", "http://localhost:8080");
         lenient()
-                .when(agentCard.additionalInterfaces())
+                .when(agentCard.supportedInterfaces())
                 .thenReturn(List.of(defaultInterface, customInterface));
     }
 
@@ -139,6 +165,370 @@ public class A2aAgentTest {
         assertNotNull(result);
         assertEquals("mock success.", result.getTextContent());
         assertEquals(2, agent.getMemory().getMessages().size());
+        verify(a2aClient).close();
+    }
+
+    @Test
+    @DisplayName("Should send the user and session id of the call on the wire")
+    void testSendCallIdentityOnWire() {
+        A2aAgent agent =
+                A2aAgent.builder()
+                        .name("test-agent")
+                        .agentCard(agentCard)
+                        .clientReplacer(this::useMockClient)
+                        .build();
+
+        doAnswer(mockSuccessMessage())
+                .when(a2aClient)
+                .sendMessage(any(Message.class), anyList(), any());
+
+        RuntimeContext context =
+                RuntimeContext.builder().userId("alice").sessionId("session-1").build();
+        Msg result =
+                agent.call(List.of(Msg.builder().textContent("test").build()), context).block();
+
+        assertNotNull(result);
+        ArgumentCaptor<Message> sent = ArgumentCaptor.forClass(Message.class);
+        verify(a2aClient).sendMessage(sent.capture(), anyList(), any());
+        assertEquals("session-1", sent.getValue().contextId());
+        assertEquals(
+                "alice", sent.getValue().metadata().get(MessageConstants.USER_ID_METADATA_KEY));
+    }
+
+    @Test
+    @DisplayName("Should prefer artifacts over the status message of a completed task")
+    void testCompletedTaskPrefersArtifacts() {
+        A2aAgent agent =
+                A2aAgent.builder()
+                        .name("test-agent")
+                        .agentCard(agentCard)
+                        .clientReplacer(this::useMockClient)
+                        .build();
+        doAnswer(mockFinalTask(TaskState.TASK_STATE_COMPLETED, "done", "actual result"))
+                .when(a2aClient)
+                .sendMessage(any(Message.class), anyList(), any());
+
+        Msg result = agent.call(Msg.builder().textContent("test").build()).block();
+
+        assertNotNull(result);
+        assertEquals("actual result", result.getTextContent());
+        verify(a2aClient).close();
+    }
+
+    @Test
+    @DisplayName("Should use the status message when a completed task has no artifacts")
+    void testCompletedTaskFallsBackToStatusMessage() {
+        A2aAgent agent =
+                A2aAgent.builder()
+                        .name("test-agent")
+                        .agentCard(agentCard)
+                        .clientReplacer(this::useMockClient)
+                        .build();
+        doAnswer(mockFinalTask(TaskState.TASK_STATE_COMPLETED, "done", null))
+                .when(a2aClient)
+                .sendMessage(any(Message.class), anyList(), any());
+
+        Msg result = agent.call(Msg.builder().textContent("test").build()).block();
+
+        assertNotNull(result);
+        assertEquals("done", result.getTextContent());
+        verify(a2aClient).close();
+    }
+
+    @Test
+    @DisplayName("Should retain a completed task update's status message when artifacts are empty")
+    void testCompletedTaskUpdateFallsBackToStatusMessage() {
+        A2aAgent agent =
+                A2aAgent.builder()
+                        .name("test-agent")
+                        .agentCard(agentCard)
+                        .clientReplacer(this::useMockClient)
+                        .build();
+        doAnswer(mockCompletedTaskUpdate("status-only answer", null))
+                .when(a2aClient)
+                .sendMessage(any(Message.class), anyList(), any());
+
+        Msg result = agent.call(Msg.builder().textContent("test").build()).block();
+
+        assertNotNull(result);
+        assertEquals("status-only answer", result.getTextContent());
+        assertEquals("test-agent", result.getName());
+
+        Msg streamedResult =
+                agent.streamEvents(Msg.builder().textContent("test again").build())
+                        .ofType(AgentResultEvent.class)
+                        .map(AgentResultEvent::getResult)
+                        .single()
+                        .block();
+        assertNotNull(streamedResult);
+        assertEquals("status-only answer", streamedResult.getTextContent());
+        verify(a2aClient, times(2)).close();
+    }
+
+    @Test
+    @DisplayName("Should prefer artifacts over a completed task update's status message")
+    void testCompletedTaskUpdatePrefersArtifacts() {
+        A2aAgent agent =
+                A2aAgent.builder()
+                        .name("test-agent")
+                        .agentCard(agentCard)
+                        .clientReplacer(this::useMockClient)
+                        .build();
+        doAnswer(mockCompletedTaskUpdate("done", "actual result"))
+                .when(a2aClient)
+                .sendMessage(any(Message.class), anyList(), any());
+
+        Msg result = agent.call(Msg.builder().textContent("test").build()).block();
+
+        assertNotNull(result);
+        assertEquals("actual result", result.getTextContent());
+        verify(a2aClient).close();
+    }
+
+    @Test
+    @DisplayName("Should complete when a task update has neither artifacts nor a status message")
+    void testCompletedTaskUpdateWithoutOutput() {
+        A2aAgent agent =
+                A2aAgent.builder()
+                        .name("test-agent")
+                        .agentCard(agentCard)
+                        .clientReplacer(this::useMockClient)
+                        .build();
+        doAnswer(mockCompletedTaskUpdate(null, null))
+                .when(a2aClient)
+                .sendMessage(any(Message.class), anyList(), any());
+
+        Msg result = agent.call(Msg.builder().textContent("test").build()).block();
+
+        assertNotNull(result);
+        assertEquals("", result.getTextContent());
+        verify(a2aClient).close();
+    }
+
+    @Test
+    @DisplayName("Should keep the status message of a failed task")
+    void testFailedTaskKeepsStatusMessage() {
+        A2aAgent agent =
+                A2aAgent.builder()
+                        .name("test-agent")
+                        .agentCard(agentCard)
+                        .clientReplacer(this::useMockClient)
+                        .build();
+        doAnswer(mockFinalTask(TaskState.TASK_STATE_FAILED, "failed", "partial result"))
+                .when(a2aClient)
+                .sendMessage(any(Message.class), anyList(), any());
+
+        Msg result = agent.call(Msg.builder().textContent("test").build()).block();
+
+        assertNotNull(result);
+        assertEquals("failed", result.getTextContent());
+        verify(a2aClient).close();
+    }
+
+    @Test
+    @DisplayName("Should reply with the question of a task that requires input")
+    void testNonStreamingInputRequiredTaskReturnsQuestion() {
+        when(agentCard.capabilities()).thenReturn(new AgentCapabilities(false, false, false, null));
+        A2aAgent agent =
+                A2aAgent.builder()
+                        .name("test-agent")
+                        .agentCard(agentCard)
+                        .clientReplacer(this::useMockClient)
+                        .build();
+        doAnswer(mockFinalTask(TaskState.TASK_STATE_INPUT_REQUIRED, "Which city?", null))
+                .when(a2aClient)
+                .sendMessage(any(Message.class), anyList(), any());
+
+        Msg result =
+                agent.call(Msg.builder().textContent("weather").build())
+                        .block(Duration.ofSeconds(5));
+
+        assertNotNull(result);
+        assertEquals("Which city?", result.getTextContent());
+        assertEquals("taskId", result.getMetadata().get(MessageConstants.TASK_ID_METADATA_KEY));
+        assertEquals(
+                TaskState.TASK_STATE_INPUT_REQUIRED.name(),
+                result.getMetadata().get(MessageConstants.TASK_STATE_METADATA_KEY));
+        verify(a2aClient).close();
+    }
+
+    @Test
+    @DisplayName("Should fail instead of waiting when a non-streaming reply is an unfinished task")
+    void testNonStreamingWorkingTaskFails() {
+        when(agentCard.capabilities()).thenReturn(new AgentCapabilities(false, false, false, null));
+        A2aAgent agent =
+                A2aAgent.builder()
+                        .name("test-agent")
+                        .agentCard(agentCard)
+                        .clientReplacer(this::useMockClient)
+                        .build();
+        doAnswer(mockFinalTask(TaskState.TASK_STATE_WORKING, "working", null))
+                .when(a2aClient)
+                .sendMessage(any(Message.class), anyList(), any());
+
+        IllegalStateException error =
+                assertThrows(
+                        IllegalStateException.class,
+                        () ->
+                                agent.call(Msg.builder().textContent("test").build())
+                                        .block(Duration.ofSeconds(5)));
+
+        assertTrue(error.getMessage().contains("taskId"), error.getMessage());
+        assertTrue(error.getMessage().contains("TASK_STATE_WORKING"), error.getMessage());
+        verify(a2aClient).close();
+    }
+
+    @Test
+    @DisplayName("Should reply with the question when a streamed task requires input")
+    void testStreamingInputRequiredUpdateReturnsQuestion() {
+        A2aAgent agent =
+                A2aAgent.builder()
+                        .name("test-agent")
+                        .agentCard(agentCard)
+                        .clientReplacer(this::useMockClient)
+                        .build();
+        // The stream stays open, as an A2A server keeps it while the task waits for input.
+        doAnswer(mockTaskStatusUpdate(TaskState.TASK_STATE_INPUT_REQUIRED, "Which city?"))
+                .when(a2aClient)
+                .sendMessage(any(Message.class), anyList(), any());
+
+        Msg result =
+                agent.call(Msg.builder().textContent("weather").build())
+                        .block(Duration.ofSeconds(5));
+
+        assertNotNull(result);
+        assertEquals("Which city?", result.getTextContent());
+        assertEquals("taskId", result.getMetadata().get(MessageConstants.TASK_ID_METADATA_KEY));
+        assertEquals(
+                TaskState.TASK_STATE_INPUT_REQUIRED.name(),
+                result.getMetadata().get(MessageConstants.TASK_STATE_METADATA_KEY));
+        verify(a2aClient).close();
+    }
+
+    @Test
+    @DisplayName("Should say what a streamed task waits for when it sends no message")
+    void testStreamingAuthRequiredUpdateWithoutMessage() {
+        A2aAgent agent =
+                A2aAgent.builder()
+                        .name("test-agent")
+                        .agentCard(agentCard)
+                        .clientReplacer(this::useMockClient)
+                        .build();
+        doAnswer(mockTaskStatusUpdate(TaskState.TASK_STATE_AUTH_REQUIRED, null))
+                .when(a2aClient)
+                .sendMessage(any(Message.class), anyList(), any());
+
+        Msg result =
+                agent.call(Msg.builder().textContent("test").build()).block(Duration.ofSeconds(5));
+
+        assertNotNull(result);
+        assertTrue(
+                result.getTextContent().contains("TASK_STATE_AUTH_REQUIRED"),
+                result.getTextContent());
+        assertEquals(
+                TaskState.TASK_STATE_AUTH_REQUIRED.name(),
+                result.getMetadata().get(MessageConstants.TASK_STATE_METADATA_KEY));
+    }
+
+    @Test
+    @DisplayName("Should resolve the agent card once for each call and stream")
+    void testResolveAgentCardOncePerExecution() {
+        AgentCardResolver resolver = mock(AgentCardResolver.class);
+        when(resolver.getAgentCard("test-agent")).thenReturn(agentCard);
+        A2aAgent agent =
+                A2aAgent.builder()
+                        .name("test-agent")
+                        .agentCardResolver(resolver)
+                        .clientReplacer(this::useMockClient)
+                        .build();
+        // Building the agent also resolves its description from the card.
+        clearInvocations(resolver);
+        doAnswer(mockSuccessMessage())
+                .when(a2aClient)
+                .sendMessage(any(Message.class), anyList(), any());
+
+        Msg result = agent.call(Msg.builder().textContent("call").build()).block();
+        assertNotNull(result);
+        assertEquals("mock success.", result.getTextContent());
+        verify(resolver).getAgentCard("test-agent");
+        verify(a2aClient).close();
+
+        List<AgentEvent> events =
+                agent.streamEvents(Msg.builder().textContent("stream").build())
+                        .collectList()
+                        .block();
+        assertNotNull(events);
+        assertTrue(events.stream().anyMatch(AgentResultEvent.class::isInstance));
+        verify(resolver, times(2)).getAgentCard("test-agent");
+        verify(a2aClient, times(2)).close();
+    }
+
+    @Test
+    @DisplayName("Should report a missing agent card instead of failing inside the SDK")
+    void testMissingAgentCardFailsWithClearMessage() {
+        AgentCardResolver resolver = mock(AgentCardResolver.class);
+        when(resolver.getAgentCard("test-agent")).thenReturn(null);
+        AtomicInteger clientsBuilt = new AtomicInteger();
+        A2aAgent agent =
+                A2aAgent.builder()
+                        .name("test-agent")
+                        .agentCardResolver(resolver)
+                        .clientReplacer(
+                                built -> {
+                                    clientsBuilt.incrementAndGet();
+                                    return useMockClient(built);
+                                })
+                        .build();
+
+        IllegalStateException failure =
+                assertThrows(
+                        IllegalStateException.class,
+                        () -> agent.call(Msg.builder().textContent("call").build()).block());
+
+        assertTrue(failure.getMessage().contains("No AgentCard found"));
+        assertTrue(failure.getMessage().contains("'test-agent'"));
+        assertEquals(0, clientsBuilt.get());
+        verify(a2aClient, never()).sendMessage(any(Message.class), anyList(), any());
+    }
+
+    @Test
+    @DisplayName("Should finish the current call before resolving the card for the next call")
+    void testAgentCardResolutionFailureOnNextCall() {
+        AgentCardResolver resolver = mock(AgentCardResolver.class);
+        RuntimeException failure = new RuntimeException("Agent card discovery failed");
+        when(resolver.getAgentCard("test-agent")).thenReturn(agentCard);
+        AtomicInteger clientsBuilt = new AtomicInteger();
+        A2aAgent agent =
+                A2aAgent.builder()
+                        .name("test-agent")
+                        .agentCardResolver(resolver)
+                        .clientReplacer(
+                                built -> {
+                                    clientsBuilt.incrementAndGet();
+                                    return useMockClient(built);
+                                })
+                        .build();
+        clearInvocations(resolver);
+        when(resolver.getAgentCard("test-agent")).thenReturn(agentCard).thenThrow(failure);
+        doAnswer(mockSuccessMessage())
+                .when(a2aClient)
+                .sendMessage(any(Message.class), anyList(), any());
+
+        Msg result = agent.call(Msg.builder().textContent("first").build()).block();
+        assertNotNull(result);
+        assertEquals("mock success.", result.getTextContent());
+        verify(resolver).getAgentCard("test-agent");
+        verify(a2aClient).close();
+
+        assertSame(
+                failure,
+                assertThrows(
+                        RuntimeException.class,
+                        () -> agent.call(Msg.builder().textContent("next").build()).block()));
+        verify(resolver, times(2)).getAgentCard("test-agent");
+        assertEquals(1, clientsBuilt.get());
+        verify(a2aClient).sendMessage(any(Message.class), anyList(), any());
+        verify(a2aClient).close();
     }
 
     @Test
@@ -216,6 +606,505 @@ public class A2aAgentTest {
     }
 
     @Test
+    @DisplayName("Should stream the text and thinking of the remote agent, then the call result")
+    void testStreamEvents() {
+        A2aAgent agent =
+                A2aAgent.builder()
+                        .name("test-agent")
+                        .agentCard(agentCard)
+                        .clientReplacer(this::useMockClient)
+                        .build();
+        doAnswer(
+                        mockStreamedTask(
+                                new TextPart(
+                                        "let me think",
+                                        MetadataUtil.buildTypeMetadata(
+                                                MessageConstants.BlockContent.TYPE_THINKING)),
+                                new TextPart("Hello, "),
+                                new TextPart("world")))
+                .when(a2aClient)
+                .sendMessage(any(Message.class), anyList(), any());
+
+        List<AgentEvent> events =
+                agent.streamEvents(Msg.builder().textContent("test").build()).collectList().block();
+        Msg result = agent.call(Msg.builder().textContent("test").build()).block();
+
+        assertNotNull(events);
+        AgentStartEvent start = assertInstanceOf(AgentStartEvent.class, events.get(0));
+        assertEquals("test-agent", start.getName());
+        assertEquals(
+                List.of("let me think"),
+                events.stream()
+                        .filter(ThinkingBlockDeltaEvent.class::isInstance)
+                        .map(event -> ((ThinkingBlockDeltaEvent) event).getDelta())
+                        .toList());
+        List<TextBlockDeltaEvent> texts =
+                events.stream()
+                        .filter(TextBlockDeltaEvent.class::isInstance)
+                        .map(TextBlockDeltaEvent.class::cast)
+                        .toList();
+        assertEquals(
+                List.of("Hello, ", "world"),
+                texts.stream().map(TextBlockDeltaEvent::getDelta).toList());
+        texts.forEach(text -> assertEquals(start.getReplyId(), text.getReplyId()));
+        AgentResultEvent resultEvent =
+                assertInstanceOf(AgentResultEvent.class, events.get(events.size() - 2));
+        assertInstanceOf(AgentEndEvent.class, events.get(events.size() - 1));
+        assertNotNull(result);
+        assertEquals(result.getTextContent(), resultEvent.getResult().getTextContent());
+    }
+
+    @Test
+    @DisplayName("Should start the event stream with the session of the call")
+    void testStreamEventsWithContext() {
+        A2aAgent agent =
+                A2aAgent.builder()
+                        .name("test-agent")
+                        .agentCard(agentCard)
+                        .clientReplacer(this::useMockClient)
+                        .build();
+        doAnswer(mockSuccessMessage())
+                .when(a2aClient)
+                .sendMessage(any(Message.class), anyList(), any());
+
+        List<AgentEvent> events =
+                agent.streamEvents(
+                                List.of(Msg.builder().textContent("test").build()),
+                                RuntimeContext.builder().sessionId("session-1").build())
+                        .collectList()
+                        .block();
+
+        assertNotNull(events);
+        assertEquals(
+                "session-1", assertInstanceOf(AgentStartEvent.class, events.get(0)).getSessionId());
+        assertEquals(
+                "mock success.",
+                assertInstanceOf(AgentResultEvent.class, events.get(events.size() - 2))
+                        .getResult()
+                        .getTextContent());
+    }
+
+    @Test
+    @DisplayName("Should end the event stream with the error of a failed call")
+    void testStreamEventsWithError() {
+        A2aAgent agent =
+                A2aAgent.builder()
+                        .name("test-agent")
+                        .agentCard(agentCard)
+                        .clientReplacer(this::useMockClient)
+                        .build();
+        doThrow(new RuntimeException("mock exception."))
+                .when(a2aClient)
+                .sendMessage(any(Message.class), anyList(), any());
+        List<AgentEvent> events = new ArrayList<>();
+
+        RuntimeException error =
+                assertThrows(
+                        RuntimeException.class,
+                        () ->
+                                agent.streamEvents(Msg.builder().textContent("test").build())
+                                        .doOnNext(events::add)
+                                        .blockLast());
+
+        assertEquals("mock exception.", error.getMessage());
+        assertInstanceOf(AgentStartEvent.class, events.get(0));
+        assertTrue(events.stream().noneMatch(AgentResultEvent.class::isInstance));
+        verify(a2aClient).close();
+    }
+
+    @Test
+    @DisplayName("Should close the client when the call is cancelled")
+    void testCloseClientWhenCallIsCancelled() throws InterruptedException {
+        A2aAgent agent =
+                A2aAgent.builder()
+                        .name("test-agent")
+                        .agentCard(agentCard)
+                        .clientReplacer(this::useMockClient)
+                        .build();
+        CountDownLatch sent = new CountDownLatch(1);
+        doAnswer(
+                        invocationOnMock -> {
+                            sent.countDown();
+                            return null;
+                        })
+                .when(a2aClient)
+                .sendMessage(any(Message.class), anyList(), any());
+
+        Disposable call = agent.call(Msg.builder().textContent("test").build()).subscribe();
+        assertTrue(sent.await(5, TimeUnit.SECONDS));
+        call.dispose();
+
+        verify(a2aClient, timeout(5000)).close();
+    }
+
+    @Test
+    @DisplayName("Should cancel the remote task when the call is cancelled")
+    void testCancelRemoteTaskWhenCallIsCancelled() throws InterruptedException {
+        A2aAgent agent =
+                A2aAgent.builder()
+                        .name("test-agent")
+                        .agentCard(agentCard)
+                        .clientReplacer(this::useMockClient)
+                        .build();
+        AtomicReference<List<BiConsumer<ClientEvent, AgentCard>>> consumers =
+                new AtomicReference<>();
+        CountDownLatch sent = new CountDownLatch(1);
+        doAnswer(captureConsumers(consumers, sent))
+                .when(a2aClient)
+                .sendMessage(any(Message.class), anyList(), any());
+
+        Disposable call = agent.call(Msg.builder().textContent("test").build()).subscribe();
+        assertTrue(sent.await(5, TimeUnit.SECONDS));
+        deliver(consumers.get(), new TaskEvent(workingTask()));
+        call.dispose();
+
+        ArgumentCaptor<CancelTaskParams> cancelled =
+                ArgumentCaptor.forClass(CancelTaskParams.class);
+        verify(a2aClient, timeout(5000)).cancelTask(cancelled.capture(), eq(null));
+        assertEquals("taskId", cancelled.getValue().id());
+    }
+
+    @Test
+    @DisplayName("Should still close the client when cancelling the remote task fails")
+    void testCloseClientWhenCancelTaskFails() throws InterruptedException {
+        A2aAgent agent =
+                A2aAgent.builder()
+                        .name("test-agent")
+                        .agentCard(agentCard)
+                        .clientReplacer(this::useMockClient)
+                        .build();
+        AtomicReference<List<BiConsumer<ClientEvent, AgentCard>>> consumers =
+                new AtomicReference<>();
+        CountDownLatch sent = new CountDownLatch(1);
+        doAnswer(captureConsumers(consumers, sent))
+                .when(a2aClient)
+                .sendMessage(any(Message.class), anyList(), any());
+        doThrow(new A2AClientException("cancel not supported"))
+                .when(a2aClient)
+                .cancelTask(any(CancelTaskParams.class), any());
+
+        Disposable call = agent.call(Msg.builder().textContent("test").build()).subscribe();
+        assertTrue(sent.await(5, TimeUnit.SECONDS));
+        deliver(consumers.get(), new TaskEvent(workingTask()));
+        call.dispose();
+
+        verify(a2aClient, timeout(5000)).cancelTask(any(CancelTaskParams.class), any());
+        verify(a2aClient, timeout(5000)).close();
+    }
+
+    @Test
+    @DisplayName("Should drop the events that arrive after the call is cancelled")
+    void testIgnoreEventsAfterCallIsCancelled() throws InterruptedException {
+        AtomicInteger chunks = new AtomicInteger();
+        A2aAgent agent =
+                A2aAgent.builder()
+                        .name("test-agent")
+                        .agentCard(agentCard)
+                        .clientReplacer(this::useMockClient)
+                        .hook(
+                                new Hook() {
+                                    @Override
+                                    public <T extends HookEvent> Mono<T> onEvent(T event) {
+                                        if (event instanceof ReasoningChunkEvent) {
+                                            chunks.incrementAndGet();
+                                        }
+                                        return Mono.just(event);
+                                    }
+                                })
+                        .build();
+        AtomicReference<List<BiConsumer<ClientEvent, AgentCard>>> consumers =
+                new AtomicReference<>();
+        CountDownLatch sent = new CountDownLatch(1);
+        doAnswer(captureConsumers(consumers, sent))
+                .when(a2aClient)
+                .sendMessage(any(Message.class), anyList(), any());
+
+        Disposable call = agent.call(Msg.builder().textContent("test").build()).subscribe();
+        assertTrue(sent.await(5, TimeUnit.SECONDS));
+        deliver(consumers.get(), workingUpdate("before"));
+        assertEquals(1, chunks.get());
+        call.dispose();
+
+        deliver(consumers.get(), workingUpdate("after"));
+
+        assertEquals(1, chunks.get());
+    }
+
+    @Test
+    @DisplayName("Should not cancel the remote task of a call that completed")
+    void testDoNotCancelRemoteTaskOfCompletedCall() {
+        A2aAgent agent =
+                A2aAgent.builder()
+                        .name("test-agent")
+                        .agentCard(agentCard)
+                        .clientReplacer(this::useMockClient)
+                        .build();
+        doAnswer(mockFinalTask(TaskState.TASK_STATE_COMPLETED, "done", null))
+                .when(a2aClient)
+                .sendMessage(any(Message.class), anyList(), any());
+
+        Msg result = agent.call(Msg.builder().textContent("test").build()).block();
+
+        assertEquals("done", result.getTextContent());
+        verify(a2aClient).close();
+        verify(a2aClient, never()).cancelTask(any(CancelTaskParams.class), any());
+    }
+
+    @Test
+    @DisplayName("Should run the onAgent middlewares around the call, outermost first")
+    void testOnAgentMiddlewares() {
+        List<String> entered = new ArrayList<>();
+        A2aAgent agent =
+                A2aAgent.builder()
+                        .name("test-agent")
+                        .agentCard(agentCard)
+                        .clientReplacer(this::useMockClient)
+                        .middleware(onAgent("inner", 1, entered, null))
+                        .middleware(onAgent("outer", 2, entered, "changed"))
+                        .build();
+        doAnswer(mockSuccessMessage())
+                .when(a2aClient)
+                .sendMessage(any(Message.class), anyList(), any());
+
+        Msg result = agent.call(Msg.builder().textContent("test").build()).block();
+
+        assertEquals(List.of("outer", "inner"), entered);
+        assertNotNull(result);
+        assertEquals("changed", result.getTextContent());
+    }
+
+    @Test
+    @DisplayName("Should run the onReasoning middlewares around the exchange with the remote agent")
+    void testOnReasoningMiddlewares() {
+        List<String> deltas = new ArrayList<>();
+        MiddlewareBase rewriteInput =
+                new MiddlewareBase() {
+                    @Override
+                    public Flux<AgentEvent> onReasoning(
+                            Agent agent,
+                            RuntimeContext ctx,
+                            ReasoningInput input,
+                            Function<ReasoningInput, Flux<AgentEvent>> next) {
+                        assertEquals("test", input.messages().get(0).getTextContent());
+                        return next.apply(
+                                        new ReasoningInput(
+                                                List.of(
+                                                        Msg.builder()
+                                                                .textContent("rewritten")
+                                                                .build()),
+                                                input.tools(),
+                                                input.options()))
+                                .doOnNext(
+                                        event -> {
+                                            if (event instanceof TextBlockDeltaEvent delta) {
+                                                deltas.add(delta.getDelta());
+                                            }
+                                        });
+                    }
+                };
+        A2aAgent agent =
+                A2aAgent.builder()
+                        .name("test-agent")
+                        .agentCard(agentCard)
+                        .clientReplacer(this::useMockClient)
+                        .middleware(rewriteInput)
+                        .build();
+        doAnswer(mockStreamedTask(new TextPart("Hello, "), new TextPart("world")))
+                .when(a2aClient)
+                .sendMessage(any(Message.class), anyList(), any());
+
+        List<AgentEvent> events =
+                agent.streamEvents(Msg.builder().textContent("test").build()).collectList().block();
+
+        ArgumentCaptor<Message> sent = ArgumentCaptor.forClass(Message.class);
+        verify(a2aClient).sendMessage(sent.capture(), anyList(), any());
+        assertEquals("rewritten", ((TextPart) sent.getValue().parts().get(0)).text());
+        assertEquals(List.of("Hello, ", "world"), deltas);
+        assertNotNull(events);
+        assertEquals(
+                List.of("Hello, ", "world"),
+                events.stream()
+                        .filter(TextBlockDeltaEvent.class::isInstance)
+                        .map(event -> ((TextBlockDeltaEvent) event).getDelta())
+                        .toList());
+    }
+
+    @Test
+    @DisplayName("Should keep the history of each session apart")
+    void testSessionsKeepSeparateHistories() {
+        A2aAgent agent =
+                A2aAgent.builder()
+                        .name("test-agent")
+                        .agentCard(agentCard)
+                        .clientReplacer(this::useMockClient)
+                        .build();
+        doAnswer(mockSuccessMessage())
+                .when(a2aClient)
+                .sendMessage(any(Message.class), anyList(), any());
+        RuntimeContext sessionA = RuntimeContext.builder().sessionId("a").build();
+        RuntimeContext sessionB = RuntimeContext.builder().sessionId("b").build();
+
+        agent.call(List.of(Msg.builder().textContent("a1").build()), sessionA).block();
+        agent.call(List.of(Msg.builder().textContent("b1").build()), sessionB).block();
+        agent.call(List.of(Msg.builder().textContent("a2").build()), sessionA).block();
+
+        ArgumentCaptor<Message> sent = ArgumentCaptor.forClass(Message.class);
+        verify(a2aClient, times(3)).sendMessage(sent.capture(), anyList(), any());
+        assertEquals(List.of("a1", "mock success.", "a2"), texts(sent.getAllValues().get(2)));
+        assertEquals(
+                List.of("a1", "mock success.", "a2", "mock success."),
+                agent.getAgentState(sessionA).getContext().stream()
+                        .map(Msg::getTextContent)
+                        .toList());
+        assertEquals(
+                List.of("b1", "mock success."),
+                agent.getAgentState(sessionB).getContext().stream()
+                        .map(Msg::getTextContent)
+                        .toList());
+    }
+
+    @Test
+    @DisplayName("Should share a memory given to the builder between all sessions")
+    @SuppressWarnings("deprecation")
+    void testBuilderMemoryIsSharedBetweenSessions() {
+        InMemoryMemory memory = new InMemoryMemory();
+        A2aAgent agent =
+                A2aAgent.builder()
+                        .name("test-agent")
+                        .agentCard(agentCard)
+                        .clientReplacer(this::useMockClient)
+                        .memory(memory)
+                        .build();
+        doAnswer(mockSuccessMessage())
+                .when(a2aClient)
+                .sendMessage(any(Message.class), anyList(), any());
+
+        agent.call(
+                        List.of(Msg.builder().textContent("a1").build()),
+                        RuntimeContext.builder().sessionId("a").build())
+                .block();
+        agent.call(
+                        List.of(Msg.builder().textContent("b1").build()),
+                        RuntimeContext.builder().sessionId("b").build())
+                .block();
+
+        assertEquals(4, memory.getMessages().size());
+        assertEquals(memory, agent.getMemory());
+    }
+
+    @Test
+    @DisplayName("Should see the history of the default session through getMemory")
+    @SuppressWarnings("deprecation")
+    void testGetMemoryIsTheDefaultSession() {
+        A2aAgent agent =
+                A2aAgent.builder()
+                        .name("test-agent")
+                        .agentCard(agentCard)
+                        .clientReplacer(this::useMockClient)
+                        .build();
+
+        agent.observe(Msg.builder().textContent("first").build()).block();
+        agent.getMemory().addMessage(Msg.builder().textContent("second").build());
+
+        assertEquals(
+                List.of("first", "second"),
+                agent.getAgentState(null).getContext().stream().map(Msg::getTextContent).toList());
+        agent.getMemory().deleteMessage(0);
+        assertEquals(1, agent.getAgentState(null).getContext().size());
+        agent.getMemory().clear();
+        assertTrue(agent.getAgentState(null).getContext().isEmpty());
+        assertThrows(
+                UnsupportedOperationException.class,
+                () -> agent.getMemory().saveTo(null, null, null));
+        assertThrows(
+                UnsupportedOperationException.class,
+                () -> agent.getMemory().loadFrom(null, null, null));
+    }
+
+    @Test
+    @DisplayName("Should cancel only the remote task of the interrupted session")
+    void testInterruptCancelsOnlyItsSession() throws InterruptedException {
+        A2aAgent agent =
+                A2aAgent.builder()
+                        .name("test-agent")
+                        .agentCard(agentCard)
+                        .clientReplacer(this::useMockClient)
+                        .build();
+        CountDownLatch sent = new CountDownLatch(2);
+        doAnswer(
+                        invocationOnMock -> {
+                            @SuppressWarnings("unchecked")
+                            List<BiConsumer<ClientEvent, AgentCard>> consumers =
+                                    invocationOnMock.getArgument(1, List.class);
+                            Message message = invocationOnMock.getArgument(0, Message.class);
+                            Task task =
+                                    Task.builder()
+                                            .id("task-" + texts(message).get(0))
+                                            .contextId("contextId")
+                                            .status(new TaskStatus(TaskState.TASK_STATE_WORKING))
+                                            .build();
+                            consumers.forEach(
+                                    consumer -> consumer.accept(new TaskEvent(task), agentCard));
+                            sent.countDown();
+                            return null;
+                        })
+                .when(a2aClient)
+                .sendMessage(any(Message.class), anyList(), any());
+        RuntimeContext sessionA = RuntimeContext.builder().sessionId("a").build();
+        RuntimeContext sessionB = RuntimeContext.builder().sessionId("b").build();
+
+        Disposable callA =
+                agent.call(List.of(Msg.builder().textContent("a").build()), sessionA).subscribe();
+        Disposable callB =
+                agent.call(List.of(Msg.builder().textContent("b").build()), sessionB).subscribe();
+        try {
+            assertTrue(sent.await(5, TimeUnit.SECONDS));
+            agent.interrupt(sessionA);
+
+            ArgumentCaptor<CancelTaskParams> cancelled =
+                    ArgumentCaptor.forClass(CancelTaskParams.class);
+            verify(a2aClient).cancelTask(cancelled.capture(), eq(null));
+            assertEquals("task-a", cancelled.getValue().id());
+        } finally {
+            callA.dispose();
+            callB.dispose();
+        }
+    }
+
+    @Test
+    @DisplayName("Should do nothing when interrupted without a call in progress")
+    void testInterruptWithoutCall() {
+        A2aAgent agent =
+                A2aAgent.builder()
+                        .name("test-agent")
+                        .agentCard(agentCard)
+                        .clientReplacer(this::useMockClient)
+                        .build();
+
+        agent.interrupt();
+        agent.interrupt(RuntimeContext.builder().sessionId("a").build());
+
+        verify(a2aClient, never()).cancelTask(any(CancelTaskParams.class), any());
+    }
+
+    @Test
+    @DisplayName("Should keep only the hooks it is given")
+    void testHooksAreTheGivenOnes() {
+        Hook hook =
+                new Hook() {
+                    @Override
+                    public <T extends HookEvent> Mono<T> onEvent(T event) {
+                        return Mono.just(event);
+                    }
+                };
+
+        A2aAgent agent =
+                A2aAgent.builder().name("test-agent").agentCard(agentCard).hook(hook).build();
+
+        assertEquals(List.of(hook), agent.getHooks());
+    }
+
+    @Test
     @DisplayName("Should do call with non-exist transport failed")
     @SuppressWarnings({"rawtypes"})
     void testCallAgentWithNonExistTransport() {
@@ -256,10 +1145,10 @@ public class A2aAgentTest {
                             invocationOnMock.getArgument(1, List.class);
                     // Mock Task
                     Task task =
-                            new Task.Builder()
+                            Task.builder()
                                     .id("taskId")
                                     .contextId("contextId")
-                                    .status(new TaskStatus(TaskState.WORKING))
+                                    .status(new TaskStatus(TaskState.TASK_STATE_WORKING))
                                     .build();
 
                     // Mock First Task Event
@@ -268,22 +1157,22 @@ public class A2aAgentTest {
 
                     // Mock Task Artifact Update Event
                     TaskArtifactUpdateEvent artifactUpdateEvent =
-                            new TaskArtifactUpdateEvent.Builder()
+                            TaskArtifactUpdateEvent.builder()
                                     .taskId("taskId")
                                     .contextId("contextId")
                                     .artifact(
-                                            new Artifact.Builder()
+                                            Artifact.builder()
                                                     .artifactId("artifactId")
                                                     .name("mockArtifact")
                                                     .parts(new TextPart("mock artifact."))
                                                     .build())
                                     .build();
                     task =
-                            new Task.Builder()
+                            Task.builder()
                                     .id("taskId")
                                     .contextId("contextId")
-                                    .status(new TaskStatus(TaskState.WORKING))
-                                    .artifacts(List.of(artifactUpdateEvent.getArtifact()))
+                                    .status(new TaskStatus(TaskState.TASK_STATE_WORKING))
+                                    .artifacts(List.of(artifactUpdateEvent.artifact()))
                                     .build();
                     TaskUpdateEvent artifactTaskUpdateEvent =
                             new TaskUpdateEvent(task, artifactUpdateEvent);
@@ -292,18 +1181,17 @@ public class A2aAgentTest {
 
                     // Mock Task Complete Event
                     task =
-                            new Task.Builder()
+                            Task.builder()
                                     .id("taskId")
                                     .contextId("contextId")
-                                    .status(new TaskStatus(TaskState.COMPLETED))
-                                    .artifacts(List.of(artifactUpdateEvent.getArtifact()))
+                                    .status(new TaskStatus(TaskState.TASK_STATE_COMPLETED))
+                                    .artifacts(List.of(artifactUpdateEvent.artifact()))
                                     .build();
                     TaskStatusUpdateEvent statusUpdateEvent =
                             new TaskStatusUpdateEvent(
                                     "taskId",
-                                    new TaskStatus(TaskState.COMPLETED),
+                                    new TaskStatus(TaskState.TASK_STATE_COMPLETED),
                                     "contextId",
-                                    true,
                                     Map.of());
                     TaskUpdateEvent completedTaskUpdateEvent =
                             new TaskUpdateEvent(task, statusUpdateEvent);
@@ -339,7 +1227,7 @@ public class A2aAgentTest {
         doAnswer(mockWaitingStopAnswer(stopFlag))
                 .when(a2aClient)
                 .sendMessage(any(Message.class), anyList(), any());
-        when(a2aClient.cancelTask(any(TaskIdParams.class), eq(null)))
+        when(a2aClient.cancelTask(any(CancelTaskParams.class), eq(null)))
                 .then(
                         (Answer<Task>)
                                 invocationOnMock -> {
@@ -378,7 +1266,7 @@ public class A2aAgentTest {
         doAnswer(mockWaitingStopAnswer(stopFlag))
                 .when(a2aClient)
                 .sendMessage(any(Message.class), anyList(), any());
-        when(a2aClient.cancelTask(any(TaskIdParams.class), eq(null)))
+        when(a2aClient.cancelTask(any(CancelTaskParams.class), eq(null)))
                 .thenThrow(new A2AClientException("Server not support cancel task."));
 
         CompletableFuture<Void> future =
@@ -417,7 +1305,7 @@ public class A2aAgentTest {
         doAnswer(mockWaitingStopAnswer(stopFlag))
                 .when(a2aClient)
                 .sendMessage(any(Message.class), anyList(), any());
-        when(a2aClient.cancelTask(any(TaskIdParams.class), eq(null)))
+        when(a2aClient.cancelTask(any(CancelTaskParams.class), eq(null)))
                 .then(
                         (Answer<Task>)
                                 invocationOnMock -> {
@@ -509,49 +1397,48 @@ public class A2aAgentTest {
 
                     // Task creation
                     Task initialTask =
-                            new Task.Builder()
+                            Task.builder()
                                     .id("t1")
                                     .contextId("c1")
-                                    .status(new TaskStatus(TaskState.WORKING))
+                                    .status(new TaskStatus(TaskState.TASK_STATE_WORKING))
                                     .build();
                     a2aEventConsumer.forEach(c -> c.accept(new TaskEvent(initialTask), agentCard));
 
                     // Stream output a piece of text (Artifact Update)
                     TaskArtifactUpdateEvent chunkEvent =
-                            new TaskArtifactUpdateEvent.Builder()
+                            TaskArtifactUpdateEvent.builder()
                                     .taskId("t1")
                                     .contextId("c1")
                                     .artifact(
-                                            new Artifact.Builder()
+                                            Artifact.builder()
                                                     .artifactId("a1")
                                                     .name("mockArtifact")
                                                     .parts(new TextPart("Hello A2A"))
                                                     .build())
                                     .build();
                     Task workingTask =
-                            new Task.Builder()
+                            Task.builder()
                                     .id("t1")
                                     .contextId("c1")
-                                    .status(new TaskStatus(TaskState.WORKING))
-                                    .artifacts(List.of(chunkEvent.getArtifact()))
+                                    .status(new TaskStatus(TaskState.TASK_STATE_WORKING))
+                                    .artifacts(List.of(chunkEvent.artifact()))
                                     .build();
                     a2aEventConsumer.forEach(
                             c -> c.accept(new TaskUpdateEvent(workingTask, chunkEvent), agentCard));
 
                     // Task complete (Status Update - COMPLETED)
                     Task completedTask =
-                            new Task.Builder()
+                            Task.builder()
                                     .id("t1")
                                     .contextId("c1")
-                                    .status(new TaskStatus(TaskState.COMPLETED))
-                                    .artifacts(List.of(chunkEvent.getArtifact()))
+                                    .status(new TaskStatus(TaskState.TASK_STATE_COMPLETED))
+                                    .artifacts(List.of(chunkEvent.artifact()))
                                     .build();
                     TaskStatusUpdateEvent completeEvent =
                             new TaskStatusUpdateEvent(
                                     "t1",
-                                    new TaskStatus(TaskState.COMPLETED),
+                                    new TaskStatus(TaskState.TASK_STATE_COMPLETED),
                                     "c1",
-                                    true,
                                     Map.of());
                     a2aEventConsumer.forEach(
                             c ->
@@ -585,6 +1472,213 @@ public class A2aAgentTest {
         };
     }
 
+    private Answer<Void> mockCompletedTaskUpdate(String statusText, String artifactText) {
+        return invocationOnMock -> {
+            @SuppressWarnings("unchecked")
+            List<BiConsumer<ClientEvent, AgentCard>> consumers =
+                    invocationOnMock.getArgument(1, List.class);
+            TaskStatus status =
+                    new TaskStatus(
+                            TaskState.TASK_STATE_COMPLETED,
+                            statusText != null ? A2A.toAgentMessage(statusText) : null,
+                            null);
+            Task task =
+                    Task.builder()
+                            .id("taskId")
+                            .contextId("contextId")
+                            .status(status)
+                            .artifacts(
+                                    artifactText != null
+                                            ? List.of(
+                                                    Artifact.builder()
+                                                            .artifactId("artifactId")
+                                                            .parts(new TextPart(artifactText))
+                                                            .build())
+                                            : List.of())
+                            .build();
+            TaskStatusUpdateEvent update =
+                    new TaskStatusUpdateEvent("taskId", status, "contextId", Map.of());
+            consumers.forEach(
+                    consumer -> consumer.accept(new TaskUpdateEvent(task, update), agentCard));
+            return null;
+        };
+    }
+
+    /** Sends a working task, then a status update to {@code state}, and keeps the stream open. */
+    private Answer<Void> mockTaskStatusUpdate(TaskState state, String statusText) {
+        return invocationOnMock -> {
+            @SuppressWarnings("unchecked")
+            List<BiConsumer<ClientEvent, AgentCard>> consumers =
+                    invocationOnMock.getArgument(1, List.class);
+            Task working =
+                    Task.builder()
+                            .id("taskId")
+                            .contextId("contextId")
+                            .status(new TaskStatus(TaskState.TASK_STATE_WORKING))
+                            .build();
+            consumers.forEach(consumer -> consumer.accept(new TaskEvent(working), agentCard));
+            TaskStatus status =
+                    new TaskStatus(
+                            state,
+                            statusText != null ? A2A.toAgentMessage(statusText) : null,
+                            null);
+            Task task = Task.builder().id("taskId").contextId("contextId").status(status).build();
+            TaskStatusUpdateEvent update =
+                    new TaskStatusUpdateEvent("taskId", status, "contextId", Map.of());
+            consumers.forEach(
+                    consumer -> consumer.accept(new TaskUpdateEvent(task, update), agentCard));
+            return null;
+        };
+    }
+
+    private Answer<Void> mockFinalTask(TaskState state, String statusText, String artifactText) {
+        return invocationOnMock -> {
+            @SuppressWarnings("unchecked")
+            List<BiConsumer<ClientEvent, AgentCard>> a2aEventConsumer =
+                    invocationOnMock.getArgument(1, List.class);
+            Task.Builder taskBuilder =
+                    Task.builder()
+                            .id("taskId")
+                            .contextId("contextId")
+                            .status(new TaskStatus(state, A2A.toAgentMessage(statusText), null));
+            if (artifactText != null) {
+                taskBuilder.artifacts(
+                        List.of(
+                                Artifact.builder()
+                                        .artifactId("artifactId")
+                                        .parts(new TextPart(artifactText))
+                                        .build()));
+            }
+            TaskEvent taskEvent = new TaskEvent(taskBuilder.build());
+            a2aEventConsumer.forEach(consumer -> consumer.accept(taskEvent, agentCard));
+            return null;
+        };
+    }
+
+    /**
+     * An onAgent middleware that records its name when it is entered, and replaces the result
+     * with {@code result} unless it is {@code null}.
+     */
+    private static MiddlewareBase onAgent(
+            String name, int order, List<String> entered, String result) {
+        return new MiddlewareBase() {
+            @Override
+            public int order() {
+                return order;
+            }
+
+            @Override
+            public Flux<AgentEvent> onAgent(
+                    Agent agent,
+                    RuntimeContext ctx,
+                    AgentInput input,
+                    Function<AgentInput, Flux<AgentEvent>> next) {
+                entered.add(name);
+                return next.apply(input)
+                        .map(
+                                event ->
+                                        null != result && event instanceof AgentResultEvent
+                                                ? new AgentResultEvent(
+                                                        Msg.builder().textContent(result).build())
+                                                : event);
+            }
+        };
+    }
+
+    /** The texts of the parts of {@code message}. */
+    private static List<String> texts(Message message) {
+        return message.parts().stream()
+                .filter(TextPart.class::isInstance)
+                .map(part -> ((TextPart) part).text())
+                .toList();
+    }
+
+    /** A task that streams each part in its own artifact, then completes. */
+    private Answer<Void> mockStreamedTask(Part<?>... parts) {
+        return invocationOnMock -> {
+            @SuppressWarnings("unchecked")
+            List<BiConsumer<ClientEvent, AgentCard>> a2aEventConsumer =
+                    invocationOnMock.getArgument(1, List.class);
+            List<Artifact> artifacts = new ArrayList<>();
+            Task task =
+                    Task.builder()
+                            .id("taskId")
+                            .contextId("contextId")
+                            .status(new TaskStatus(TaskState.TASK_STATE_WORKING))
+                            .build();
+            a2aEventConsumer.forEach(consumer -> consumer.accept(new TaskEvent(task), agentCard));
+            for (Part<?> part : parts) {
+                Artifact artifact =
+                        Artifact.builder()
+                                .artifactId("artifact-" + artifacts.size())
+                                .parts(part)
+                                .build();
+                artifacts.add(artifact);
+                TaskArtifactUpdateEvent update =
+                        TaskArtifactUpdateEvent.builder()
+                                .taskId("taskId")
+                                .contextId("contextId")
+                                .artifact(artifact)
+                                .build();
+                Task updated = Task.builder(task).artifacts(List.copyOf(artifacts)).build();
+                a2aEventConsumer.forEach(
+                        consumer ->
+                                consumer.accept(new TaskUpdateEvent(updated, update), agentCard));
+            }
+            Task completed =
+                    Task.builder(task)
+                            .status(new TaskStatus(TaskState.TASK_STATE_COMPLETED))
+                            .artifacts(List.copyOf(artifacts))
+                            .build();
+            TaskStatusUpdateEvent done =
+                    new TaskStatusUpdateEvent(
+                            "taskId",
+                            new TaskStatus(TaskState.TASK_STATE_COMPLETED),
+                            "contextId",
+                            Map.of());
+            a2aEventConsumer.forEach(
+                    consumer -> consumer.accept(new TaskUpdateEvent(completed, done), agentCard));
+            return null;
+        };
+    }
+
+    /** Keeps the consumers of the call and leaves the stream open, as a streaming client does. */
+    private static Answer<Void> captureConsumers(
+            AtomicReference<List<BiConsumer<ClientEvent, AgentCard>>> consumers,
+            CountDownLatch sent) {
+        return invocationOnMock -> {
+            @SuppressWarnings("unchecked")
+            List<BiConsumer<ClientEvent, AgentCard>> captured =
+                    invocationOnMock.getArgument(1, List.class);
+            consumers.set(captured);
+            sent.countDown();
+            return null;
+        };
+    }
+
+    private void deliver(List<BiConsumer<ClientEvent, AgentCard>> consumers, ClientEvent event) {
+        consumers.forEach(consumer -> consumer.accept(event, agentCard));
+    }
+
+    private static Task workingTask() {
+        return Task.builder()
+                .id("taskId")
+                .contextId("contextId")
+                .status(new TaskStatus(TaskState.TASK_STATE_WORKING))
+                .build();
+    }
+
+    private static TaskUpdateEvent workingUpdate(String text) {
+        TaskStatusUpdateEvent update =
+                new TaskStatusUpdateEvent(
+                        "taskId",
+                        new TaskStatus(
+                                TaskState.TASK_STATE_WORKING, A2A.toAgentMessage(text), null),
+                        "contextId",
+                        Map.of());
+        return new TaskUpdateEvent(workingTask(), update);
+    }
+
     private Answer<Void> mockWaitingStopAnswer(final AtomicBoolean stopFlag) {
         return invocationOnMock -> {
             @SuppressWarnings("unchecked")
@@ -592,18 +1686,17 @@ public class A2aAgentTest {
                     invocationOnMock.getArgument(1, List.class);
             // Mock Task
             Task task =
-                    new Task.Builder()
+                    Task.builder()
                             .id("taskId")
                             .contextId("contextId")
-                            .status(new TaskStatus(TaskState.WORKING))
+                            .status(new TaskStatus(TaskState.TASK_STATE_WORKING))
                             .build();
             Message message = A2A.toAgentMessage("mock task working.");
             TaskStatusUpdateEvent statusUpdateEvent =
                     new TaskStatusUpdateEvent(
                             "taskId",
-                            new TaskStatus(TaskState.WORKING, message, null),
+                            new TaskStatus(TaskState.TASK_STATE_WORKING, message, null),
                             "contextId",
-                            false,
                             Map.of());
             TaskUpdateEvent workingStatusUpdateEvent = new TaskUpdateEvent(task, statusUpdateEvent);
             a2aEventConsumer.forEach(
@@ -619,18 +1712,17 @@ public class A2aAgentTest {
 
             // Mock Task Cancel Event
             task =
-                    new Task.Builder()
+                    Task.builder()
                             .id("taskId")
                             .contextId("contextId")
-                            .status(new TaskStatus(TaskState.CANCELED))
+                            .status(new TaskStatus(TaskState.TASK_STATE_CANCELED))
                             .artifacts(List.of())
                             .build();
             statusUpdateEvent =
                     new TaskStatusUpdateEvent(
                             "taskId",
-                            new TaskStatus(TaskState.CANCELED),
+                            new TaskStatus(TaskState.TASK_STATE_CANCELED),
                             "contextId",
-                            true,
                             Map.of());
             TaskUpdateEvent cancelStatusUpdateEvent = new TaskUpdateEvent(task, statusUpdateEvent);
             a2aEventConsumer.forEach(
@@ -658,7 +1750,9 @@ public class A2aAgentTest {
 
         @Override
         public ClientTransport create(
-                ClientTransportConfig clientTransportConfig, AgentCard agentCard, String agentUrl)
+                ClientTransportConfig clientTransportConfig,
+                AgentCard agentCard,
+                AgentInterface agentInterface)
                 throws A2AClientException {
             return mock(ClientTransport.class);
         }
@@ -674,673 +1768,9 @@ public class A2aAgentTest {
         }
     }
 
-    @Test
-    void testResolveAgentCardOncePerExecution() {
-        io.agentscope.core.a2a.agent.card.AgentCardResolver resolver =
-                mock(io.agentscope.core.a2a.agent.card.AgentCardResolver.class);
-        when(resolver.getAgentCard("test-agent")).thenReturn(agentCard);
-        A2aAgent agent =
-                A2aAgent.builder()
-                        .name("test-agent")
-                        .agentCardResolver(resolver)
-                        .clientReplacer(this::useMockClient)
-                        .build();
-        org.mockito.Mockito.clearInvocations(resolver);
-        doAnswer(mockSuccessMessage())
-                .when(a2aClient)
-                .sendMessage(any(Message.class), anyList(), any());
-        assertEquals(
-                "mock success.",
-                agent.call(Msg.builder().textContent("call").build()).block().getTextContent());
-        verify(resolver).getAgentCard("test-agent");
-        assertNotNull(
-                agent.stream(Msg.builder().textContent("stream").build()).collectList().block());
-        verify(resolver, org.mockito.Mockito.times(2)).getAgentCard("test-agent");
-        verify(a2aClient, org.mockito.Mockito.times(2)).close();
-    }
-
-    @Test
-    void testAgentCardResolutionFailureOnNextCall() {
-        io.agentscope.core.a2a.agent.card.AgentCardResolver resolver =
-                mock(io.agentscope.core.a2a.agent.card.AgentCardResolver.class);
-        when(resolver.getAgentCard("test-agent")).thenReturn(agentCard);
-        A2aAgent agent =
-                A2aAgent.builder()
-                        .name("test-agent")
-                        .agentCardResolver(resolver)
-                        .clientReplacer(this::useMockClient)
-                        .build();
-        org.mockito.Mockito.clearInvocations(resolver);
-        RuntimeException failure = new RuntimeException("discovery failed");
-        when(resolver.getAgentCard("test-agent")).thenReturn(agentCard).thenThrow(failure);
-        doAnswer(mockSuccessMessage())
-                .when(a2aClient)
-                .sendMessage(any(Message.class), anyList(), any());
-        assertEquals(
-                "mock success.",
-                agent.call(Msg.builder().textContent("first").build()).block().getTextContent());
-        org.junit.jupiter.api.Assertions.assertSame(
-                failure,
-                assertThrows(
-                        RuntimeException.class,
-                        () -> agent.call(Msg.builder().textContent("next").build()).block()));
-        verify(resolver, org.mockito.Mockito.times(2)).getAgentCard("test-agent");
-        verify(a2aClient).close();
-        verify(a2aClient).sendMessage(any(Message.class), anyList(), any());
-    }
-
-    @Test
-    void testMissingAgentCardFailsWithClearMessage() {
-        io.agentscope.core.a2a.agent.card.AgentCardResolver resolver =
-                mock(io.agentscope.core.a2a.agent.card.AgentCardResolver.class);
-        A2aAgent agent =
-                A2aAgent.builder()
-                        .name("test-agent")
-                        .agentCardResolver(resolver)
-                        .clientReplacer(this::useMockClient)
-                        .build();
-        IllegalStateException failure =
-                assertThrows(
-                        IllegalStateException.class,
-                        () -> agent.call(Msg.builder().textContent("call").build()).block());
-        assertTrue(failure.getMessage().contains("No AgentCard found"));
-        assertTrue(failure.getMessage().contains("'test-agent'"));
-        assertTrue(failure.getMessage().contains(resolver.getClass().getSimpleName()));
-        verify(a2aClient, never()).sendMessage(any(Message.class), anyList(), any());
-        verify(a2aClient, never()).close();
-    }
-
-    @Test
-    void testCompletedTaskArtifactsAndStatusPriority() {
-        assertTaskResult(TaskState.COMPLETED, true, "artifact answer");
-        org.mockito.Mockito.clearInvocations(a2aClient);
-        assertTaskResult(TaskState.COMPLETED, false, "status answer");
-        org.mockito.Mockito.clearInvocations(a2aClient);
-        assertTaskResult(TaskState.FAILED, true, "status answer");
-    }
-
-    private void assertTaskResult(TaskState state, boolean artifacts, String expected) {
-        Task task =
-                new Task.Builder()
-                        .id("taskId")
-                        .contextId("contextId")
-                        .status(new TaskStatus(state, A2A.toAgentMessage("status answer"), null))
-                        .artifacts(
-                                artifacts
-                                        ? List.of(
-                                                new Artifact.Builder()
-                                                        .artifactId("a1")
-                                                        .parts(new TextPart("artifact answer"))
-                                                        .build())
-                                        : List.of())
-                        .build();
-        doAnswer(
-                        invocation -> {
-                            List<BiConsumer<ClientEvent, AgentCard>> consumers =
-                                    invocation.getArgument(1);
-                            consumers.forEach(c -> c.accept(new TaskEvent(task), agentCard));
-                            return null;
-                        })
-                .when(a2aClient)
-                .sendMessage(any(Message.class), anyList(), any());
-        A2aAgent agent =
-                A2aAgent.builder()
-                        .name("test-agent")
-                        .agentCard(agentCard)
-                        .clientReplacer(this::useMockClient)
-                        .build();
-        assertEquals(
-                expected,
-                agent.call(Msg.builder().textContent("test").build()).block().getTextContent());
-        verify(a2aClient).close();
-    }
-
-    @Test
-    void testCompletedStatusUpdateFallbackAndStreamResult() {
-        assertCompletedUpdate(false, true, "status answer");
-        org.mockito.Mockito.clearInvocations(a2aClient);
-        assertCompletedUpdate(true, true, "artifact answer");
-        org.mockito.Mockito.clearInvocations(a2aClient);
-        assertCompletedUpdate(false, false, "");
-    }
-
-    private void assertCompletedUpdate(boolean artifacts, boolean message, String expected) {
-        TaskStatus status =
-                new TaskStatus(
-                        TaskState.COMPLETED,
-                        message ? A2A.toAgentMessage("status answer") : null,
-                        null);
-        Task task =
-                new Task.Builder()
-                        .id("taskId")
-                        .contextId("contextId")
-                        .status(status)
-                        .artifacts(
-                                artifacts
-                                        ? List.of(
-                                                new Artifact.Builder()
-                                                        .artifactId("a1")
-                                                        .parts(new TextPart("artifact answer"))
-                                                        .build())
-                                        : List.of())
-                        .build();
-        TaskStatusUpdateEvent update =
-                new TaskStatusUpdateEvent("taskId", status, "contextId", true, Map.of());
-        doAnswer(
-                        invocation -> {
-                            List<BiConsumer<ClientEvent, AgentCard>> consumers =
-                                    invocation.getArgument(1);
-                            consumers.forEach(
-                                    c -> c.accept(new TaskUpdateEvent(task, update), agentCard));
-                            return null;
-                        })
-                .when(a2aClient)
-                .sendMessage(any(Message.class), anyList(), any());
-        A2aAgent agent =
-                A2aAgent.builder()
-                        .name("test-agent")
-                        .agentCard(agentCard)
-                        .clientReplacer(this::useMockClient)
-                        .build();
-        assertEquals(
-                expected,
-                agent.call(Msg.builder().textContent("test").build()).block().getTextContent());
-        List<Event> events =
-                agent.stream(Msg.builder().textContent("stream").build()).collectList().block();
-        assertNotNull(events);
-        assertEquals(expected, events.get(events.size() - 1).getMessage().getTextContent());
-        verify(a2aClient, org.mockito.Mockito.times(2)).close();
-    }
-
-    @Test
-    void testNonStreamingPendingTasksFailWithoutPolling() {
-        for (TaskState state : List.of(TaskState.SUBMITTED, TaskState.WORKING)) {
-            for (boolean cardStreaming : List.of(false, true)) {
-                when(agentCard.capabilities())
-                        .thenReturn(
-                                new io.a2a.spec.AgentCapabilities.Builder()
-                                        .streaming(cardStreaming)
-                                        .build());
-                A2aAgentConfig config =
-                        A2aAgentConfig.builder()
-                                .clientConfig(
-                                        io.a2a.client.config.ClientConfig.builder()
-                                                .setStreaming(!cardStreaming)
-                                                .build())
-                                .build();
-                Task task =
-                        new Task.Builder()
-                                .id("pending-task")
-                                .contextId("c1")
-                                .status(new TaskStatus(state))
-                                .build();
-                doAnswer(
-                                invocation -> {
-                                    List<BiConsumer<ClientEvent, AgentCard>> consumers =
-                                            invocation.getArgument(1);
-                                    consumers.forEach(
-                                            c -> c.accept(new TaskEvent(task), agentCard));
-                                    return null;
-                                })
-                        .when(a2aClient)
-                        .sendMessage(any(Message.class), anyList(), any());
-                A2aAgent agent =
-                        A2aAgent.builder()
-                                .name("test-agent")
-                                .agentCard(agentCard)
-                                .a2aAgentConfig(config)
-                                .clientReplacer(this::useMockClient)
-                                .build();
-                IllegalStateException failure =
-                        assertThrows(
-                                IllegalStateException.class,
-                                () ->
-                                        agent.call(Msg.builder().textContent("test").build())
-                                                .block(java.time.Duration.ofSeconds(3)));
-                assertTrue(failure.getMessage().contains("pending-task"));
-                assertTrue(failure.getMessage().contains(state.name()));
-                assertTrue(failure.getMessage().contains("does not poll"));
-                verify(a2aClient).close();
-                org.mockito.Mockito.clearInvocations(a2aClient);
-            }
-        }
-    }
-
-    @Test
-    void testWaitingTaskAndUpdateReturnStatusMetadata() {
-        for (TaskState state : List.of(TaskState.INPUT_REQUIRED, TaskState.AUTH_REQUIRED)) {
-            for (boolean update : List.of(false, true)) {
-                for (boolean message : List.of(false, true)) {
-                    TaskStatus status =
-                            new TaskStatus(
-                                    state,
-                                    message ? A2A.toAgentMessage("please respond") : null,
-                                    null);
-                    Task task =
-                            new Task.Builder()
-                                    .id("waiting-task")
-                                    .contextId("c1")
-                                    .status(status)
-                                    .build();
-                    ClientEvent event =
-                            update
-                                    ? new TaskUpdateEvent(
-                                            task,
-                                            new TaskStatusUpdateEvent(
-                                                    "waiting-task", status, "c1", false, Map.of()))
-                                    : new TaskEvent(task);
-                    doAnswer(
-                                    invocation -> {
-                                        List<BiConsumer<ClientEvent, AgentCard>> consumers =
-                                                invocation.getArgument(1);
-                                        consumers.forEach(c -> c.accept(event, agentCard));
-                                        return null;
-                                    })
-                            .when(a2aClient)
-                            .sendMessage(any(Message.class), anyList(), any());
-                    A2aAgent agent =
-                            A2aAgent.builder()
-                                    .name("test-agent")
-                                    .agentCard(agentCard)
-                                    .clientReplacer(this::useMockClient)
-                                    .build();
-                    Msg result =
-                            agent.call(Msg.builder().textContent("test").build())
-                                    .block(java.time.Duration.ofSeconds(3));
-                    assertNotNull(result);
-                    assertEquals(
-                            "waiting-task",
-                            result.getMetadata()
-                                    .get(
-                                            io.agentscope.core.a2a.agent.message.MessageConstants
-                                                    .TASK_ID_METADATA_KEY));
-                    assertEquals(
-                            state.name(),
-                            result.getMetadata()
-                                    .get(
-                                            io.agentscope.core.a2a.agent.message.MessageConstants
-                                                    .TASK_STATE_METADATA_KEY));
-                    assertTrue(
-                            message
-                                    ? result.getTextContent().equals("please respond")
-                                    : result.getTextContent().contains(state.name()));
-                    verify(a2aClient, never()).cancelTask(any(TaskIdParams.class), any());
-                    verify(a2aClient).close();
-                    org.mockito.Mockito.clearInvocations(a2aClient);
-                }
-            }
-        }
-    }
-
-    @ParameterizedTest
-    @CsvSource({
-        "INPUT_REQUIRED, false, false",
-        "INPUT_REQUIRED, false, true",
-        "INPUT_REQUIRED, true, false",
-        "INPUT_REQUIRED, true, true",
-        "AUTH_REQUIRED, false, false",
-        "AUTH_REQUIRED, false, true",
-        "AUTH_REQUIRED, true, false",
-        "AUTH_REQUIRED, true, true"
-    })
-    void testWaitingUpdatesWithEitherFinalFlag(
-            TaskState state, boolean isFinal, boolean hasMessage) {
-        TaskStatus status =
-                new TaskStatus(
-                        state, hasMessage ? A2A.toAgentMessage("please respond") : null, null);
-        Task task = new Task.Builder().id("waiting-task").contextId("c1").status(status).build();
-        TaskUpdateEvent event =
-                new TaskUpdateEvent(
-                        task,
-                        new TaskStatusUpdateEvent("waiting-task", status, "c1", isFinal, Map.of()));
-        doAnswer(
-                        invocation -> {
-                            List<BiConsumer<ClientEvent, AgentCard>> consumers =
-                                    invocation.getArgument(1);
-                            consumers.forEach(c -> c.accept(event, agentCard));
-                            // Duplicate terminal updates must not publish a second PostReasoning.
-                            consumers.forEach(c -> c.accept(event, agentCard));
-                            return null;
-                        })
-                .when(a2aClient)
-                .sendMessage(any(Message.class), anyList(), any());
-        AtomicInteger posts = new AtomicInteger();
-        A2aAgent agent =
-                A2aAgent.builder()
-                        .name("test-agent")
-                        .agentCard(agentCard)
-                        .clientReplacer(this::useMockClient)
-                        .hook(
-                                new Hook() {
-                                    @Override
-                                    public <T extends HookEvent> Mono<T> onEvent(T event) {
-                                        if (event instanceof PostReasoningEvent post) {
-                                            posts.incrementAndGet();
-                                            assertWaitingResult(
-                                                    post.getReasoningMessage(), state, hasMessage);
-                                        }
-                                        return Mono.just(event);
-                                    }
-                                })
-                        .build();
-        Msg result =
-                agent.call(Msg.builder().textContent("test").build())
-                        .block(java.time.Duration.ofSeconds(3));
-        assertWaitingResult(result, state, hasMessage);
-        assertEquals(1, posts.get());
-        List<Event> events =
-                agent.stream(Msg.builder().textContent("stream").build())
-                        .collectList()
-                        .block(java.time.Duration.ofSeconds(3));
-        assertNotNull(events);
-        assertEquals(2, events.size());
-        assertEquals(io.agentscope.core.agent.EventType.REASONING, events.get(0).getType());
-        assertEquals(io.agentscope.core.agent.EventType.AGENT_RESULT, events.get(1).getType());
-        for (Event projected : events) {
-            assertTrue(projected.isLast());
-            assertWaitingResult(projected.getMessage(), state, hasMessage);
-        }
-        assertEquals(2, posts.get());
-        verify(a2aClient, never()).cancelTask(any(TaskIdParams.class), any());
-        verify(a2aClient, org.mockito.Mockito.times(2)).close();
-    }
-
-    private void assertWaitingResult(Msg result, TaskState state, boolean hasMessage) {
-        assertNotNull(result);
-        assertEquals("test-agent", result.getName());
-        assertEquals(io.agentscope.core.message.MsgRole.ASSISTANT, result.getRole());
-        assertEquals(
-                hasMessage
-                        ? "please respond"
-                        : "A2A task waiting-task is waiting in state " + state + ".",
-                result.getTextContent());
-        assertEquals("waiting-task", result.getMetadata().get("_agentscope_a2a_task_id"));
-        assertEquals(state.name(), result.getMetadata().get("_agentscope_a2a_task_state"));
-    }
-
-    @ParameterizedTest
-    @EnumSource(
-            value = TaskState.class,
-            names = {"FAILED", "CANCELED", "REJECTED", "WORKING", "SUBMITTED"})
-    void testOtherFinalUpdatesKeepLegacyFailure(TaskState state) {
-        TaskStatus status = new TaskStatus(state);
-        Task task = new Task.Builder().id("taskId").contextId("c1").status(status).build();
-        TaskUpdateEvent event =
-                new TaskUpdateEvent(
-                        task, new TaskStatusUpdateEvent("taskId", status, "c1", true, Map.of()));
-        doAnswer(
-                        invocation -> {
-                            List<BiConsumer<ClientEvent, AgentCard>> consumers =
-                                    invocation.getArgument(1);
-                            consumers.forEach(c -> c.accept(event, agentCard));
-                            return null;
-                        })
-                .when(a2aClient)
-                .sendMessage(any(Message.class), anyList(), any());
-        A2aAgent agent =
-                A2aAgent.builder()
-                        .name("test-agent")
-                        .agentCard(agentCard)
-                        .clientReplacer(this::useMockClient)
-                        .build();
-        assertEquals(
-                "A2A task ended with state: " + state,
-                agent.call(Msg.builder().textContent("test").build()).block().getTextContent());
-        verify(a2aClient).close();
-    }
-
-    @Test
-    void testCancelledCallsCancelKnownTaskOffThreadAndCloseOnFailure() {
-        for (boolean failCancel : List.of(false, true)) {
-            java.util.concurrent.atomic.AtomicReference<List<BiConsumer<ClientEvent, AgentCard>>>
-                    consumers = new java.util.concurrent.atomic.AtomicReference<>();
-            java.util.concurrent.atomic.AtomicReference<String> cancelThread =
-                    new java.util.concurrent.atomic.AtomicReference<>();
-            doAnswer(
-                            invocation -> {
-                                consumers.set(invocation.getArgument(1));
-                                return null;
-                            })
-                    .when(a2aClient)
-                    .sendMessage(any(Message.class), anyList(), any());
-            when(a2aClient.cancelTask(any(TaskIdParams.class), any()))
-                    .thenAnswer(
-                            invocation -> {
-                                cancelThread.set(Thread.currentThread().getName());
-                                TaskIdParams params = invocation.getArgument(0);
-                                assertEquals("taskId", params.id());
-                                if (failCancel) {
-                                    throw new A2AClientException("cancel not supported");
-                                }
-                                return null;
-                            });
-            AtomicInteger chunks = new AtomicInteger();
-            A2aAgent agent =
-                    A2aAgent.builder()
-                            .name("test-agent")
-                            .agentCard(agentCard)
-                            .clientReplacer(this::useMockClient)
-                            .hook(
-                                    new Hook() {
-                                        @Override
-                                        public <T extends HookEvent> Mono<T> onEvent(T event) {
-                                            if (event instanceof ReasoningChunkEvent) {
-                                                chunks.incrementAndGet();
-                                            }
-                                            return Mono.just(event);
-                                        }
-                                    })
-                            .build();
-            reactor.core.Disposable call =
-                    agent.call(Msg.builder().textContent("test").build()).subscribe();
-            Task task =
-                    new Task.Builder()
-                            .id("taskId")
-                            .contextId("c1")
-                            .status(new TaskStatus(TaskState.WORKING))
-                            .build();
-            TaskStatusUpdateEvent update =
-                    new TaskStatusUpdateEvent(
-                            "taskId",
-                            new TaskStatus(TaskState.WORKING, A2A.toAgentMessage("chunk"), null),
-                            "c1",
-                            false,
-                            Map.of());
-            consumers.get().forEach(c -> c.accept(new TaskUpdateEvent(task, update), agentCard));
-            assertEquals(1, chunks.get());
-            call.dispose();
-            verify(a2aClient, org.mockito.Mockito.timeout(5000)).close();
-            verify(a2aClient).cancelTask(any(TaskIdParams.class), any());
-            assertTrue(cancelThread.get().contains("boundedElastic"));
-            consumers.get().forEach(c -> c.accept(new TaskUpdateEvent(task, update), agentCard));
-            assertEquals(1, chunks.get());
-            assertEquals(1, agent.getMemory().getMessages().size());
-            org.mockito.Mockito.clearInvocations(a2aClient);
-        }
-    }
-
-    @Test
-    void testTimeoutCancelsKnownTaskAndClosesClient() {
-        doAnswer(
-                        invocation -> {
-                            List<BiConsumer<ClientEvent, AgentCard>> consumers =
-                                    invocation.getArgument(1);
-                            Task task =
-                                    new Task.Builder()
-                                            .id("taskId")
-                                            .contextId("c1")
-                                            .status(new TaskStatus(TaskState.WORKING))
-                                            .build();
-                            consumers.forEach(c -> c.accept(new TaskEvent(task), agentCard));
-                            return null;
-                        })
-                .when(a2aClient)
-                .sendMessage(any(Message.class), anyList(), any());
-        A2aAgent agent =
-                A2aAgent.builder()
-                        .name("test-agent")
-                        .agentCard(agentCard)
-                        .clientReplacer(this::useMockClient)
-                        .build();
-        reactor.test.StepVerifier.create(
-                        agent.call(Msg.builder().textContent("test").build())
-                                .timeout(java.time.Duration.ofMillis(100)))
-                .expectError(TimeoutException.class)
-                .verify(java.time.Duration.ofSeconds(5));
-        verify(a2aClient, org.mockito.Mockito.timeout(5000)).close();
-        verify(a2aClient).cancelTask(any(TaskIdParams.class), any());
-    }
-
-    @Test
-    void testBudgetClosesClientEvenWhenCustomCancellationCompletesLate() throws Exception {
-        var interrupted = new java.util.concurrent.CountDownLatch(1);
-        var release = new java.util.concurrent.CountDownLatch(1);
-        var entered = new java.util.concurrent.CountDownLatch(1);
-        var scheduler =
-                reactor.core.scheduler.Schedulers.newBoundedElastic(1, 10, "cancel-budget-test");
-        mockKnownWorkingTask();
-        when(a2aClient.cancelTask(any(TaskIdParams.class), any()))
-                .thenAnswer(
-                        invocation -> {
-                            entered.countDown();
-                            try {
-                                release.await();
-                            } catch (InterruptedException e) {
-                                interrupted.countDown();
-                                // A caller-owned transport may ignore interruption and complete
-                                // late.
-                                release.await();
-                            }
-                            return null;
-                        });
-        A2aAgent agent =
-                org.mockito.Mockito.spy(
-                        A2aAgent.builder()
-                                .name("test-agent")
-                                .agentCard(agentCard)
-                                .clientReplacer(this::useMockClient)
-                                .build());
-        org.mockito.Mockito.doReturn(scheduler).when(agent).cancellationScheduler();
-        reactor.core.Disposable call =
-                agent.call(Msg.builder().textContent("test").build()).subscribe();
-        try {
-            long cancelledAt = System.nanoTime();
-            call.dispose();
-            assertTrue(entered.await(1, TimeUnit.SECONDS));
-            assertTrue(
-                    interrupted.await(3, TimeUnit.SECONDS),
-                    "budget must interrupt cancellation worker");
-            verify(a2aClient, org.mockito.Mockito.timeout(1000)).close();
-            assertTrue(System.nanoTime() - cancelledAt < TimeUnit.SECONDS.toNanos(3));
-            assertEquals(1, release.getCount(), "close must not depend on remote completion");
-            doAnswer(mockSuccessMessage())
-                    .when(a2aClient)
-                    .sendMessage(any(Message.class), anyList(), any());
-            assertEquals(
-                    "mock success.",
-                    agent.call(Msg.builder().textContent("next").build())
-                            .block(java.time.Duration.ofSeconds(1))
-                            .getTextContent());
-            verify(a2aClient, org.mockito.Mockito.times(2)).close();
-            release.countDown();
-            var drained = new java.util.concurrent.CountDownLatch(1);
-            scheduler.schedule(drained::countDown);
-            assertTrue(drained.await(3, TimeUnit.SECONDS));
-            verify(a2aClient, org.mockito.Mockito.times(2)).close();
-            verify(a2aClient).cancelTask(any(TaskIdParams.class), any());
-        } finally {
-            call.dispose();
-            release.countDown();
-            scheduler.dispose();
-        }
-    }
-
-    @Test
-    void testRejectedCancellationSchedulingStillClosesClient() {
-        mockKnownWorkingTask();
-        var scheduler =
-                reactor.core.scheduler.Schedulers.newBoundedElastic(1, 10, "rejected-cancel-test");
-        scheduler.dispose();
-        A2aAgent agent =
-                org.mockito.Mockito.spy(
-                        A2aAgent.builder()
-                                .name("test-agent")
-                                .agentCard(agentCard)
-                                .clientReplacer(this::useMockClient)
-                                .build());
-        org.mockito.Mockito.doReturn(scheduler).when(agent).cancellationScheduler();
-        reactor.core.Disposable call =
-                agent.call(Msg.builder().textContent("test").build()).subscribe();
-        call.dispose();
-        verify(a2aClient).close();
-        verify(a2aClient, never()).cancelTask(any(TaskIdParams.class), any());
-    }
-
-    private void mockKnownWorkingTask() {
-        doAnswer(
-                        invocation -> {
-                            List<BiConsumer<ClientEvent, AgentCard>> consumers =
-                                    invocation.getArgument(1);
-                            Task task =
-                                    new Task.Builder()
-                                            .id("taskId")
-                                            .contextId("c1")
-                                            .status(new TaskStatus(TaskState.WORKING))
-                                            .build();
-                            consumers.forEach(c -> c.accept(new TaskEvent(task), agentCard));
-                            return null;
-                        })
-                .when(a2aClient)
-                .sendMessage(any(Message.class), anyList(), any());
-    }
-
-    @Test
-    void testCompletedCallDoesNotCancelRemoteTask() {
-        doAnswer(mockSuccessMessage())
-                .when(a2aClient)
-                .sendMessage(any(Message.class), anyList(), any());
-        A2aAgent agent =
-                A2aAgent.builder()
-                        .name("test-agent")
-                        .agentCard(agentCard)
-                        .clientReplacer(this::useMockClient)
-                        .build();
-        assertNotNull(agent.call(Msg.builder().textContent("test").build()).block());
-        verify(a2aClient).close();
-        verify(a2aClient, never()).cancelTask(any(TaskIdParams.class), any());
-    }
-
+    /** Uses the mock client instead of the one the agent built for the call. */
     private Client useMockClient(Client built) {
         built.close();
         return a2aClient;
-    }
-
-    @Test
-    void testCloseClientWhenCallIsCancelled() {
-        A2aAgent agent =
-                A2aAgent.builder()
-                        .name("test-agent")
-                        .agentCard(agentCard)
-                        .clientReplacer(this::useMockClient)
-                        .build();
-        reactor.core.Disposable call =
-                agent.call(Msg.builder().textContent("test").build()).subscribe();
-        verify(a2aClient).sendMessage(any(Message.class), anyList(), any());
-        call.dispose();
-        verify(a2aClient).close();
-    }
-
-    @Test
-    void testHooksAreTheGivenOnes() {
-        Hook hook =
-                new Hook() {
-                    @Override
-                    public <T extends HookEvent> Mono<T> onEvent(T event) {
-                        return Mono.just(event);
-                    }
-                };
-        A2aAgent agent =
-                A2aAgent.builder().name("test-agent").agentCard(agentCard).hook(hook).build();
-        assertEquals(List.of(hook), agent.getHooks());
     }
 }

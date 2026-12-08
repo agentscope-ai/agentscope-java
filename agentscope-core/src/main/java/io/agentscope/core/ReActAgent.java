@@ -2051,6 +2051,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     for (Object o : list) {
                         if (o instanceof ConfirmResult cr) {
                             collected.add(cr);
+                        } else if (o instanceof Map<?, ?>) {
+                            collected.add(
+                                    JsonUtils.getJsonCodec().convertValue(o, ConfirmResult.class));
                         }
                     }
                 }

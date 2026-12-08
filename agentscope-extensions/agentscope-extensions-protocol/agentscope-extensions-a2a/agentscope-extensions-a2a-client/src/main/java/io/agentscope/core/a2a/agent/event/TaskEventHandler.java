@@ -16,10 +16,6 @@
 
 package io.agentscope.core.a2a.agent.event;
 
-import io.a2a.client.TaskEvent;
-import io.a2a.spec.Task;
-import io.a2a.spec.TaskState;
-import io.a2a.spec.TaskStatus;
 import io.agentscope.core.a2a.agent.message.MessageConstants;
 import io.agentscope.core.a2a.agent.utils.LoggerUtil;
 import io.agentscope.core.a2a.agent.utils.MessageConvertUtil;
@@ -27,6 +23,10 @@ import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import java.util.HashMap;
 import java.util.Map;
+import org.a2aproject.sdk.client.TaskEvent;
+import org.a2aproject.sdk.spec.Task;
+import org.a2aproject.sdk.spec.TaskState;
+import org.a2aproject.sdk.spec.TaskStatus;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -50,20 +50,20 @@ public class TaskEventHandler implements ClientEventHandler<TaskEvent> {
                 log,
                 "[{}] A2A Task {} with status {}",
                 context.getCurrentRequestId(),
-                task.getId(),
-                task.getStatus());
+                task.id(),
+                task.status());
 
         context.publishPreReasoning();
 
         boolean isFinal =
-                task.getStatus() != null
-                        && task.getStatus().state() != null
-                        && task.getStatus().state().isFinal();
+                task.status() != null
+                        && task.status().state() != null
+                        && task.status().state().isFinal();
         if (!isFinal) {
-            if (task.getStatus() != null
-                    && (task.getStatus().state() == TaskState.INPUT_REQUIRED
-                            || task.getStatus().state() == TaskState.AUTH_REQUIRED)) {
-                completeWaiting(task.getId(), task.getStatus(), context);
+            if (task.status() != null
+                    && task.status().state() != null
+                    && task.status().state().isInterrupted()) {
+                completeWaiting(task.id(), task.status(), context);
                 return;
             }
             LoggerUtil.debug(
@@ -71,24 +71,24 @@ public class TaskEventHandler implements ClientEventHandler<TaskEvent> {
                     "[{}] TaskEventHandler: task state {} is not terminal, waiting for more"
                             + " events.",
                     context.getCurrentRequestId(),
-                    task.getStatus() != null ? task.getStatus().state() : "null");
+                    task.status() != null ? task.status().state() : "null");
             return;
         }
 
         Msg msg;
-        boolean hasArtifacts = task.getArtifacts() != null && !task.getArtifacts().isEmpty();
-        if (TaskState.COMPLETED == task.getStatus().state() && hasArtifacts) {
+        boolean hasArtifacts = task.artifacts() != null && !task.artifacts().isEmpty();
+        if (TaskState.TASK_STATE_COMPLETED.equals(task.status().state()) && hasArtifacts) {
             msg =
                     MessageConvertUtil.convertFromArtifact(
-                            task.getArtifacts(), context.getAgent().getName());
-        } else if (task.getStatus() != null && task.getStatus().message() != null) {
+                            task.artifacts(), context.getAgent().getName());
+        } else if (task.status().message() != null) {
             msg =
                     MessageConvertUtil.convertFromMessage(
-                            task.getStatus().message(), context.getAgent().getName());
+                            task.status().message(), context.getAgent().getName());
         } else {
             msg =
                     MessageConvertUtil.convertFromArtifact(
-                            task.getArtifacts(), context.getAgent().getName());
+                            task.artifacts(), context.getAgent().getName());
         }
         msg = context.publishPostReasoning(msg);
         if (!context.complete(msg)) {
@@ -99,11 +99,14 @@ public class TaskEventHandler implements ClientEventHandler<TaskEvent> {
         }
     }
 
-    /** Ends the call while leaving the remote task waiting for the caller. */
+    /**
+     * Ends the call with what a task that waits for the caller (input or authorization required)
+     * asks for. The task stays open on the remote agent; the reply carries its id and state.
+     */
     static void completeWaiting(String taskId, TaskStatus status, ClientEventContext context) {
         String agentName = context.getAgent().getName();
         Msg question =
-                status.message() != null
+                null != status.message()
                         ? MessageConvertUtil.convertFromMessage(status.message(), agentName)
                         : Msg.builder()
                                 .name(agentName)
@@ -116,7 +119,7 @@ public class TaskEventHandler implements ClientEventHandler<TaskEvent> {
                                                 + ".")
                                 .build();
         Map<String, Object> metadata = new HashMap<>();
-        if (question.getMetadata() != null) {
+        if (null != question.getMetadata()) {
             metadata.putAll(question.getMetadata());
         }
         metadata.put(MessageConstants.TASK_ID_METADATA_KEY, taskId);
@@ -127,6 +130,13 @@ public class TaskEventHandler implements ClientEventHandler<TaskEvent> {
                     log,
                     "[{}] TaskEventHandler: duplicate terminal event ignored.",
                     context.getCurrentRequestId());
+            return;
         }
+        LoggerUtil.info(
+                log,
+                "[{}] A2aAgent task {} waits in state {}.",
+                context.getCurrentRequestId(),
+                taskId,
+                status.state());
     }
 }
