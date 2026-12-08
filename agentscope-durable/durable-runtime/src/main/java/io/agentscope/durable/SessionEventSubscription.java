@@ -19,12 +19,9 @@ package io.agentscope.durable;
 import io.agentscope.durable.DurableTypes.EventFilter;
 import io.agentscope.durable.DurableTypes.LiveEvent;
 import io.agentscope.durable.DurableTypes.PublicEvent;
-import io.agentscope.durable.DurableTypes.Snapshot;
 import java.time.Duration;
 import java.util.Objects;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -41,13 +38,13 @@ public final class SessionEventSubscription implements AutoCloseable {
     private final DurableSession session;
     private final EventFilter filter;
     private final String initialCursor;
-    private final Consumer<Snapshot> snapshots;
-    private final Consumer<PublicEvent> events;
-    private final Consumer<LiveEvent> liveEvents;
+    private final EventStreamOptions options;
+    private final Consumer<SessionStreamEvent> events;
     private final Consumer<Throwable> errors;
     private final Consumer<SessionEventSubscription> removed;
     private final ScheduledExecutorService scheduler;
     private final long pollMillis;
+    private final long retryMillis;
     private final Object lifecycle = new Object();
     private volatile SessionEventClient reader;
     private volatile Throwable lastFailure;
@@ -59,47 +56,48 @@ public final class SessionEventSubscription implements AutoCloseable {
     private long generation;
     private long retryAfter;
     private ScheduledFuture<?> scheduled;
-    private final ConcurrentLinkedQueue<LiveEvent> live = new ConcurrentLinkedQueue<>();
-    private final Set<String> completedMessages = ConcurrentHashMap.newKeySet();
-    private final Set<String> completedToolCalls = ConcurrentHashMap.newKeySet();
+    private final ArrayBlockingQueue<LiveEvent> live =
+            new ArrayBlockingQueue<>(EventStreamOptions.LIVE_BUFFER_CAPACITY);
+    private final LivePreviewState previews = new LivePreviewState();
     private AutoCloseable liveSubscription;
 
     SessionEventSubscription(
             DurableSession session,
             EventFilter filter,
-            String cursor,
-            boolean initialSnapshot,
-            Consumer<Snapshot> snapshots,
-            Consumer<PublicEvent> events,
-            Consumer<LiveEvent> liveEvents,
+            EventStreamOptions options,
+            Consumer<SessionStreamEvent> events,
             Consumer<Throwable> errors,
             ScheduledExecutorService scheduler,
             Duration pollInterval,
+            Duration retryInterval,
             Consumer<SessionEventSubscription> removed) {
         this.session = Objects.requireNonNull(session);
         this.filter = Objects.requireNonNull(filter);
-        this.initialCursor = cursor;
-        this.snapshotPending = initialSnapshot;
-        this.snapshots = Objects.requireNonNull(snapshots);
+        this.options = Objects.requireNonNull(options);
+        this.initialCursor = options.cursor();
+        this.snapshotPending = options.startsFromSnapshot();
         this.events = Objects.requireNonNull(events);
-        this.liveEvents = liveEvents;
         this.errors = Objects.requireNonNull(errors);
         this.scheduler = Objects.requireNonNull(scheduler);
         this.pollMillis = pollInterval.toMillis();
+        this.retryMillis = retryInterval.toMillis();
         this.removed = Objects.requireNonNull(removed);
     }
 
     void start() {
         synchronized (lifecycle) {
             if (closed) return;
-            if (liveEvents != null) {
+            if (!options.deltas().isEmpty()) {
                 try {
                     liveSubscription =
                             session.liveEvents()
                                     .subscribe(
                                             event -> {
-                                                if (filter.matches(event)) {
-                                                    live.add(event);
+                                                if (!closed
+                                                        && session.key().equals(event.session())
+                                                        && filter.matches(event)
+                                                        && options.accepts(event)
+                                                        && live.offer(event)) {
                                                     changed();
                                                 }
                                             });
@@ -152,7 +150,11 @@ public final class SessionEventSubscription implements AutoCloseable {
                                 session,
                                 filter,
                                 initialCursor,
-                                snapshots,
+                                snapshot -> {
+                                    live.clear();
+                                    if (!options.deltas().isEmpty()) previews.seed(snapshot);
+                                    events.accept(new SessionStreamEvent.SnapshotReset(snapshot));
+                                },
                                 this::durable,
                                 this::changed);
                 if (closed) {
@@ -165,7 +167,8 @@ public final class SessionEventSubscription implements AutoCloseable {
                 snapshotPending = false;
             }
             if (closed) return;
-            if (reader.poll() > 0) delay = 0;
+            String before = reader.cursor();
+            if (reader.poll() > 0 || !Objects.equals(before, reader.cursor())) delay = 0;
             if (reader.replayCaughtUp() && drainLive() > 0) delay = 0;
             lastFailure = null;
         } catch (RuntimeException error) {
@@ -180,9 +183,9 @@ public final class SessionEventSubscription implements AutoCloseable {
                 if (!closed) {
                     retryAfter =
                             failed
-                                    ? System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(pollMillis)
+                                    ? System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(retryMillis)
                                     : 0;
-                    schedule(failed ? pollMillis : signalled ? 0 : delay);
+                    schedule(failed ? retryMillis : signalled ? 0 : delay);
                 }
             }
         }
@@ -190,23 +193,19 @@ public final class SessionEventSubscription implements AutoCloseable {
 
     private int drainLive() {
         int delivered = 0;
-        for (LiveEvent event; (event = live.poll()) != null; ) {
-            String messageId = event.data().path("messageId").asText(null);
-            if (messageId != null && completedMessages.contains(messageId)) continue;
-            String toolCallId = event.data().path("toolCallId").asText(null);
-            if (toolCallId != null && completedToolCalls.contains(toolCallId)) continue;
-            liveEvents.accept(event);
+        for (int i = 0; i < EventStreamOptions.LIVE_BUFFER_CAPACITY; i++) {
+            LiveEvent event = live.poll();
+            if (event == null || closed) break;
+            if (!previews.accepts(event)) continue;
+            events.accept(SessionStreamEvent.from(event));
             delivered++;
         }
         return delivered;
     }
 
     private void durable(PublicEvent event) {
-        if ("message.completed".equals(event.type()))
-            completedMessages.add(event.data().path("messageId").asText());
-        if ("tool.call.updated".equals(event.type()))
-            completedToolCalls.add(event.data().path("callId").asText());
-        events.accept(event);
+        previews.committed(event);
+        events.accept(new SessionStreamEvent.Committed(event));
     }
 
     /** Last successfully acknowledged cursor; persist event/snapshot cursors inside callbacks. */
@@ -237,6 +236,7 @@ public final class SessionEventSubscription implements AutoCloseable {
             if (current != null) current.close();
         } finally {
             closeLiveSubscription();
+            live.clear();
             removed.accept(this);
         }
     }

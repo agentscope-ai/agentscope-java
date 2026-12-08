@@ -17,9 +17,17 @@ package io.agentscope.harness.agent.subagent.task;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.harness.agent.bus.WorkspaceMessageBus;
+import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.middleware.SubagentsMiddleware;
 import io.agentscope.harness.agent.subagent.protocol.RemoteAgentEvent;
 import io.agentscope.harness.agent.subagent.protocol.RemoteConfirmDecision;
 import io.agentscope.harness.agent.subagent.protocol.RemotePendingConfirm;
@@ -29,7 +37,9 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -37,6 +47,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 /**
  * Remote polling + HITL awaiting_confirm toggle for {@link WorkspaceTaskRepository}, using a fake
@@ -60,6 +72,36 @@ class WorkspaceTaskRepositoryRemoteStreamingTest {
         if (repo != null) {
             repo.shutdown();
         }
+    }
+
+    @Test
+    void remoteFailureDeliversStatusAndError() throws Exception {
+        RemoteSubagentTransport transport = mock(RemoteSubagentTransport.class);
+        when(transport.getStatus(any(), anyString()))
+                .thenReturn(new RemoteTaskStatus("failed", "remote execution error"));
+        repo.setTransport(transport);
+        CompletableFuture<TaskDelivery> callback = new CompletableFuture<>();
+        repo.setCompletionCallback(
+                (TaskRepository.TaskSettledCallback)
+                        (rc, taskId, agentId, sessionId, status, result, error, wake) ->
+                                callback.complete(
+                                        new TaskDelivery(
+                                                taskId, agentId, status, result, error, null)));
+        repo.putTask(
+                RuntimeContext.empty(),
+                "remote-failure",
+                "remote-worker",
+                "remote-session",
+                new TaskRunSpec.RemoteTaskRunSpec(
+                        "http://remote.test",
+                        Map.of(),
+                        "remote-worker",
+                        "do work",
+                        RemoteSubmitContext.empty()));
+        TaskDelivery delivery = callback.get(5, TimeUnit.SECONDS);
+        assertEquals(TaskStatus.FAILED, delivery.status());
+        assertEquals("remote execution error", delivery.errorMessage());
+        assertNull(delivery.result());
     }
 
     @Test
@@ -170,6 +212,40 @@ class WorkspaceTaskRepositoryRemoteStreamingTest {
                 throw new AssertionError("Condition not met within 10 seconds");
             }
             Thread.sleep(50);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"inherit, false, 1", "true, false, 1", "false, false, 0", "true, true, 0"})
+    void resumedRemoteTaskHonorsPersistedCompletionPolicy(
+            String policy, boolean suppressed, int expectedWakeups) throws Exception {
+        RuntimeContext context = RuntimeContext.empty();
+        String session = "sess-resumed";
+        String taskId = "task-resumed";
+        var record = new TaskRecord(taskId, "worker", "test-agent", session, null);
+        record.setStatus(TaskStatus.RUNNING);
+        record.setTransportType("agent-protocol");
+        record.setRemoteBaseUrl("http://remote.test");
+        if (!policy.equals("inherit")) record.setWakeOnCompletion(Boolean.valueOf(policy));
+        if (suppressed) record.setCompletionCallbackSuppressed(true);
+        workspaceManager.writeTaskRecord(context, "test-agent", session, record);
+
+        FakeTransport transport = new FakeTransport(new AtomicInteger(), 0);
+        repo.setTransport(transport);
+        try (var bus = new WorkspaceMessageBus(new LocalFilesystem(tempDir, true, 10), "/bus")) {
+            SubagentsMiddleware.wireMessageBus(repo, bus, "test-agent");
+            BackgroundTask resumed = repo.getTask(context, session, taskId);
+            assertTrue(resumed.waitForCompletion(5000));
+            assertEquals("remote-ok", resumed.getResult());
+            assertFalse(transport.submitCalled);
+            if (!suppressed)
+                awaitCondition(
+                        () -> !bus.backgroundCompletions(null, session, 10).block().isEmpty());
+            assertEquals(expectedWakeups, bus.backgroundWakeups().block().size());
+            assertEquals(
+                    suppressed ? 0 : 1,
+                    bus.backgroundCompletions(null, session, 10).block().size());
+            assertEquals("remote-ok", repo.findPendingDeliveries(context, session).get(0).result());
         }
     }
 

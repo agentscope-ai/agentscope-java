@@ -139,11 +139,11 @@ Take `userId` from the authenticated identity and authorize access to `sessionId
 
 Use `call` / `streamEvents` for ordinary conversations, workflow steps and streaming interfaces whose execution belongs to the current request. Returning the execution stream directly as an HTTP response can allow a client disconnect to cancel that execution.
 
-Use [Durable](/dev/en/docs/harness/durable) when work must continue after page closure, queue durably, accept guidance or continue after pause. Runtime assembles execution, Client admits Turns, and frontends independently observe public snapshots and events.
+Use [Durable](/dev/en/docs/durable/index#when-to-use-durable) when work must continue after page closure, queue durably, accept guidance or continue after pause. Runtime assembles execution, Client admits Turns, and frontends independently observe public snapshots and events.
 
 For background work, the application session manager or task worker owns the Agent until its work stops or the application shuts down. Do not close it when the submission HTTP request returns: its lifetime covers background execution, not just admission.
 
-Continue with [Session operations, events and recovery](/dev/en/docs/harness/session-log), or run the [recoverable chat example](/v2/en/blogs/best-practices/session-chat).
+Continue with [Session operations, events and recovery](/dev/en/docs/harness/session-log), or run the [recoverable chat example](/dev/en/blogs/best-practices/session-chat).
 
 ## Next steps
 

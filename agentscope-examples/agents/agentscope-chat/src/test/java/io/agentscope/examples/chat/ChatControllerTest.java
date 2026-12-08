@@ -16,7 +16,9 @@
 package io.agentscope.examples.chat;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.durable.DurableJson;
@@ -28,6 +30,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -61,7 +64,7 @@ class ChatControllerTest {
                 new ChatSessions(
                         workspace,
                         new DemoChatModel(Duration.ofMillis(2), Duration.ofMillis(10)))) {
-            var web = WebTestClient.bindToController(new ChatController(sessions)).build();
+            var web = webClient(new ChatController(sessions));
             web.get().uri("/api/sessions/conversation").exchange().expectStatus().isNotFound();
             assertTrue(sessions.list().isEmpty());
             web.post().uri("/api/sessions/conversation").exchange().expectStatus().isOk();
@@ -185,7 +188,7 @@ class ChatControllerTest {
             assertEquals(turn, payload.path("turnId").asText());
             ChatSessionsTest.await(
                     sessions, s -> ChatSessionsTest.status(s, turn) == TurnStatus.SUCCEEDED);
-            var web = WebTestClient.bindToController(controller).build();
+            var web = webClient(controller);
             web.get()
                     .uri("/api/sessions/conversation/events?after=invalid")
                     .accept(MediaType.APPLICATION_JSON)
@@ -193,5 +196,43 @@ class ChatControllerTest {
                     .expectStatus()
                     .isBadRequest();
         }
+    }
+
+    @Test
+    void toolOutputPreviewIsDeliveredWithoutAdvancingTheSessionCursor() throws Exception {
+        try (var sessions =
+                new ChatSessions(
+                        workspace.resolve("preview"),
+                        new DemoChatModel(Duration.ofMillis(3), Duration.ofMillis(150)))) {
+            sessions.create("conversation");
+            String cursor = sessions.snapshot("conversation").cursor();
+            var controller = new ChatController(sessions);
+            var preview =
+                    controller.stream("conversation", cursor, null)
+                            .filter(event -> "tool-output".equals(event.event()))
+                            .next()
+                            .toFuture();
+            var turn = sessions.submit("conversation", "submit", "/slow stream");
+            var event = preview.get(10, TimeUnit.SECONDS);
+            var delta = DurableJson.parse(event.data());
+            assertNull(event.id());
+            assertEquals(turn.turnId(), delta.path("turnId").asText());
+            assertEquals("TOOL_OUTPUT", delta.path("deltaType").asText());
+            assertFalse(delta.path("data").path("data").asText().isBlank());
+        }
+    }
+
+    /**
+     * Every exchange that reaches the store borrows a SQLite connection with {@code
+     * busy_timeout}=10s and commits its writes durably, so WebTestClient's default 5s response
+     * timeout is below the store's own budget: #4481 (2026-11-28, windows-latest) crossed it on the
+     * idempotent replay, 6.61s for the test against 1.45-6.00s when green on windows-latest
+     * (0.45-2.30s on ubuntu).
+     */
+    private static WebTestClient webClient(ChatController controller) {
+        return WebTestClient.bindToController(controller)
+                .configureClient()
+                .responseTimeout(Duration.ofSeconds(15))
+                .build();
     }
 }

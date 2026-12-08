@@ -130,8 +130,7 @@ public class ProxyConfig {
     /**
      * Create a SOCKS5 proxy configuration with authentication.
      *
-     * <p><b>Note:</b> SOCKS5 authentication is only supported when using OkHttp-based
-     * transport implementations. JDK HttpClient does not support SOCKS5 authentication.
+     * <p>Reactor Netty and OkHttp transports support SOCKS5 authentication.
      *
      * @param host proxy server hostname or IP address
      * @param port proxy server port
