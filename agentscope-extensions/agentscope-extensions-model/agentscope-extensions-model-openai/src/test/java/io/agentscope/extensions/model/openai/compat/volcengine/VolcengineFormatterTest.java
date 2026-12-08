@@ -41,9 +41,13 @@ import io.agentscope.core.util.JsonUtils;
 import io.agentscope.extensions.model.openai.dto.OpenAIContentPart;
 import io.agentscope.extensions.model.openai.dto.OpenAIMessage;
 import io.agentscope.extensions.model.openai.formatter.OpenAIChatFormatter;
+import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
@@ -197,6 +201,32 @@ class VolcengineFormatterTest {
         UncheckedIOException error =
                 assertThrows(UncheckedIOException.class, () -> formatter.format(List.of(msg)));
         assertEquals("Failed to read local Ark audio", error.getMessage());
+    }
+
+    @Test
+    void oversizeLocalAudioFailsBeforeReading(@TempDir Path tempDir) throws Exception {
+        Path file = tempDir.resolve("too-large.wav");
+        long maxBytes = 50L * 1024 * 1024;
+        try (FileChannel channel =
+                FileChannel.open(file, StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
+            channel.write(ByteBuffer.wrap(new byte[] {0}), maxBytes);
+        }
+        Msg msg = user(new AudioBlock(new URLSource(file.toUri().toString(), "audio/wav")));
+        UncheckedIOException error =
+                assertThrows(UncheckedIOException.class, () -> formatter.format(List.of(msg)));
+        assertEquals("Failed to read local Ark audio", error.getMessage());
+        IOException cause = assertInstanceOf(IOException.class, error.getCause());
+        assertTrue(cause.getMessage().contains("File too large"));
+    }
+
+    @Test
+    void directoryFileUriFailsClearly(@TempDir Path tempDir) {
+        Msg msg = user(new AudioBlock(new URLSource(tempDir.toUri().toString(), "audio/wav")));
+        UncheckedIOException error =
+                assertThrows(UncheckedIOException.class, () -> formatter.format(List.of(msg)));
+        assertEquals("Failed to read local Ark audio", error.getMessage());
+        IOException cause = assertInstanceOf(IOException.class, error.getCause());
+        assertTrue(cause.getMessage().contains("not a regular file"));
     }
 
     @Test

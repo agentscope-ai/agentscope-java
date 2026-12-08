@@ -35,7 +35,6 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
@@ -206,8 +205,11 @@ public class VolcengineFormatter extends OpenAIChatFormatter {
             uri = URI.create("file://" + uri.getRawPath());
         }
         try {
-            byte[] bytes = Files.readAllBytes(Path.of(uri));
-            return Base64.getEncoder().encodeToString(bytes);
+            Path path = Path.of(uri);
+            if (Files.exists(path) && !Files.isRegularFile(path)) {
+                throw new IOException("Local Ark audio is not a regular file: " + path);
+            }
+            return MediaUtils.fileToBase64(path.toString());
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to read local Ark audio", e);
         }
