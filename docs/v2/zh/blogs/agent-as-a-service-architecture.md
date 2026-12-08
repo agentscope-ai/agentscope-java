@@ -14,7 +14,7 @@ author: "刘军"
 本文以 AgentScope 为基础，围绕 Sandbox as Tool 展开这条建设路径：将 Harness 托管为远端服务，将 Context、Memory 与恢复状态接入云端状态服务，通过执行权交接支持本地与远端续做，再通过 Brain／Hands 分离连接不同位置的工具执行端。沿着这些边界，把持久的任务状态、按需运行的计算和可切换的执行环境组织为完整的任务交付链路。
 
 <Note>
-本文介绍在 AgentScope Java 之上构建服务的参考架构。运行时的单进程与分布式接入方式见 [Durable 部署指南](/dev/zh/docs/harness/durable-deployment)。
+本文介绍在 AgentScope Java 之上构建服务的参考架构。运行时的单进程与分布式接入方式见 [Durable 部署指南](/dev/zh/docs/durable/deployment)。
 </Note>
 
 ## 从 Personal Agent 到企业智能体的共同需求

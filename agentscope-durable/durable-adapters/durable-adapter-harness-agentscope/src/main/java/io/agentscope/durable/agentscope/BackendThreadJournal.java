@@ -102,6 +102,7 @@ final class BackendThreadJournal implements ThreadJournal {
         completedRemoteStep = step;
     }
 
+    private final Map<String, NativeToolRecovery.Replay> replay;
     private final Map<String, ModelCapture> captures = new LinkedHashMap<>();
     private ObjectNode cached;
     private final long recoveryPosition;
@@ -118,6 +119,16 @@ final class BackendThreadJournal implements ThreadJournal {
             Map<String, String> executors,
             Map<String, ToolBinding> bindings,
             AgentScopeAdapter.ThinkingPolicy thinking) {
+        this(context, executors, bindings, thinking, Map.of());
+    }
+
+    BackendThreadJournal(
+            HarnessContext context,
+            Map<String, String> executors,
+            Map<String, ToolBinding> bindings,
+            AgentScopeAdapter.ThinkingPolicy thinking,
+            Map<String, NativeToolRecovery.Replay> replay) {
+        this.replay = replay;
         thinkingPreviews = thinking.preview();
         saveThinking = thinking.save();
         previews = new AgentScopeMessageEvents(thinking.save());
@@ -262,20 +273,48 @@ final class BackendThreadJournal implements ThreadJournal {
         captures.put(id, capture);
     }
 
+    synchronized String providerKey(String id) {
+        return captures.get(id).providerKey;
+    }
+
     synchronized void modelChunk(String id, ChatResponse chunk) {
         captures.get(id).accept(chunk);
     }
 
     private JournalEvent capture(JournalEvent event) {
+        if ("tool/dispatch".equals(event.type())
+                && event.data().get("name") instanceof String name
+                && !executors.containsKey(name)) {
+            var data = new LinkedHashMap<>(event.data());
+            data.put(
+                    "replay",
+                    replay.getOrDefault(name, NativeToolRecovery.Replay.NEVER)
+                            .name()
+                            .toLowerCase(Locale.ROOT));
+            return new JournalEvent(
+                    event.schemaVersion(),
+                    event.eventId(),
+                    event.seq(),
+                    event.occurredAt(),
+                    event.type(),
+                    event.executionRunId(),
+                    event.turnId(),
+                    event.required(),
+                    JsonUtils.getJsonCodec().toJson(data));
+        }
         if ("model/request_started".equals(event.type())) {
             var capture = captures.get(String.valueOf(event.data().get("modelCallId")));
             if (capture != null) capture.nextAttempt();
         }
-        if (!"model/end".equals(event.type())) return event;
+        boolean prepared = "request/prepared".equals(event.type());
+        if (!prepared && !"model/end".equals(event.type())) return event;
         var capture = captures.get(String.valueOf(event.data().get("modelCallId")));
         if (capture == null) return event;
         var data = new LinkedHashMap<String, Object>(event.data());
-        data.put(ModelCapture.OUTCOME, capture.freeze(String.valueOf(data.get("status"))));
+        if (prepared) {
+            data.put("durableRequestHash", capture.replayHash);
+            data.put("durableProviderKey", capture.providerKey);
+        } else data.put(ModelCapture.OUTCOME, capture.freeze(String.valueOf(data.get("status"))));
         return new JournalEvent(
                 event.schemaVersion(),
                 event.eventId(),

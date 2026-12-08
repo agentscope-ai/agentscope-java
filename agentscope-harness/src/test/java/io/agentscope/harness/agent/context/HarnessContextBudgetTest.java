@@ -169,7 +169,7 @@ class HarnessContextBudgetTest {
         Msg receipt = todoReceipt("task".repeat(1000));
         List<Msg> history = new ArrayList<>();
         if (visibleReceipt) {
-            history.add(toolCall("todo", "todo_write"));
+            history.add(todoCall("todo", "task".repeat(1000)));
             history.add(receipt);
         }
         history.addAll(readHistory("older", "recent"));
@@ -221,7 +221,7 @@ class HarnessContextBudgetTest {
         List<Msg> history =
                 List.of(
                         message("x".repeat(10_000)),
-                        toolCall("todo", "todo_write"),
+                        todoCall("todo", "<".repeat(400)),
                         todoReceipt("<".repeat(400)),
                         message("follow-up one"),
                         message("follow-up two"),
@@ -606,6 +606,24 @@ class HarnessContextBudgetTest {
         }
         history.add(message("continue"));
         return history;
+    }
+
+    private static Msg todoCall(String id, String subject) {
+        return Msg.builder()
+                .role(MsgRole.ASSISTANT)
+                .content(
+                        ToolUseBlock.builder()
+                                .id(id)
+                                .name("todo_write")
+                                .input(
+                                        Map.of(
+                                                "todos",
+                                                List.of(
+                                                        Map.of(
+                                                                "content", subject, "status",
+                                                                "pending"))))
+                                .build())
+                .build();
     }
 
     private Msg todoReceipt(String subject) {

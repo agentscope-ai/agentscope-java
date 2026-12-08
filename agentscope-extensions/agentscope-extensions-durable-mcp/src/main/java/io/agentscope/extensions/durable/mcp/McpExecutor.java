@@ -106,6 +106,23 @@ public final class McpExecutor implements Executor {
         }
     }
 
+    /** Invoke the bound MCP tool with the original arguments on a host-selected connection. */
+    @SuppressWarnings("unchecked")
+    public static McpExecutor pooled(
+            ToolBinding binding,
+            Function<ExecutionRequest, McpConnections.Lease> connections,
+            Duration timeout) {
+        String remoteTool = binding.target().required("tool").asText();
+        return new McpExecutor(
+                binding,
+                request -> {
+                    Map<String, Object> arguments =
+                            DurableJson.convert(request.call().arguments(), Map.class);
+                    return Target.leased(connections.apply(request), remoteTool, arguments);
+                },
+                timeout);
+    }
+
     /** Freeze discovery once; credentials in server should be references resolved by the host. */
     public static ToolBinding binding(
             String alias,
@@ -164,16 +181,20 @@ public final class McpExecutor implements Executor {
 
     @Override
     public void validateStart(ExecutionRequest request) {
-        try (var target = resolver.apply(request)) {
+        try (var target = resolve(request)) {
             verify(request, target, null);
         }
+    }
+
+    private Target resolve(ExecutionRequest request) {
+        if (binding != null) binding.verify(request);
+        return resolver.apply(request);
     }
 
     @SuppressWarnings("unchecked")
     private void verify(ExecutionRequest request, Target target, String control) {
         if (!target.client().isInitialized()) target.client().initialize().block(timeout);
         if (binding == null) return;
-        binding.verify(request);
         var frozen = binding.target();
         if (!frozen.required("tool").asText().equals(target.tool())
                 || !DurableJson.hash(target.arguments())
@@ -224,7 +245,7 @@ public final class McpExecutor implements Executor {
     }
 
     public ExecutionResult startExecution(ExecutionRequest request) {
-        try (var target = resolver.apply(request)) {
+        try (var target = resolve(request)) {
             verify(request, target, null);
             var meta =
                     target.client().isPropagateMeta()
@@ -262,7 +283,7 @@ public final class McpExecutor implements Executor {
     private ExecutionResult control(ExecutionRequest request, String handle, String operation) {
         if (handle != null && !ExecutionMessages.identity(request).equals(handle))
             throw incompatible("Original MCP operation identity changed");
-        try (var target = resolver.apply(request)) {
+        try (var target = resolve(request)) {
             verify(request, target, operation);
             var result =
                     target.client()

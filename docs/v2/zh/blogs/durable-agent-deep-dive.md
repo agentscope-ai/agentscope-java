@@ -11,7 +11,7 @@ author: "刘军"
 本文使用一个具体的用户任务示例 “向五位客户发送通知邮件”，解释为什么保存聊天记录还不够，再以 AgentScope 构建的 Agent 为例，展开任务状态、持久提交和故障恢复的通用设计，最后结合阿里云 AgentCore 已有的 Harness 托管与节点恢复能力，讨论共享状态、可靠调度及 Brain / Hands 分离如何支撑更完整的长期托管服务。
 
 <Note>
-本文以发送客户通知为例讲解持久执行的架构原理。文中的会话记录、任务状态机和平台演进属于设计示例。AgentScope Java 的接入方式见 [Durable 指南](/dev/zh/docs/harness/durable)，开源实现概览见 [AgentScope Durable](/v2/zh/blogs/agentscope-durable)。
+本文以发送客户通知为例讲解持久执行的架构原理。文中的会话记录、任务状态机和平台演进属于设计示例。AgentScope Java 的接入方式见 [Durable 指南](/dev/zh/docs/durable/index)，开源实现概览见 [AgentScope Durable](/v2/zh/blogs/agentscope-durable)。
 </Note>
 
 ## 一、Durable 是什么：让任务跨越进程的生命周期
