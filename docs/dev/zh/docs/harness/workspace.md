@@ -474,8 +474,8 @@ knowledge/
 
 加载时：
 
-- `KNOWLEDGE.md` 全文进 `<domain_knowledge_context>`；
-- 同目录下其它文件（任意深度）只列**路径清单**进 prompt，让 agent 用 `read_file` / `grep_files` / `glob_files` 按需读取。
+- `KNOWLEDGE.md` 全文与 `knowledge/` 下其它文件（任意深度）按字典序排列后的路径清单会一起渲染成仅供本轮请求使用的 `HARNESS_CONTEXT` 参考 User 消息（`source="workspace:knowledge"`），通常位于技能目录之后、对话历史之前；细节文件由 agent 用 `read_file` / `grep_files` / `glob_files` 按需读取。
+- 工作区知识仍属于持久历史之外的可选参考材料，输入预算紧张时按策略参与淘汰。
 
 这种"目录里全是细节，prompt 里只放索引"的模式，避免把整个知识库塞进 token 预算。
 
