@@ -35,7 +35,8 @@ public interface ContextTokenEstimator {
      * per-request overhead is differenced out, so the result is the marginal cost of the messages
      * and does not grow with the number of tools the request carries. Use it whenever a single
      * message or a candidate history has to be priced inside a loop; {@link #estimate} stays the
-     * entry point for charging a complete request.
+     * entry point for charging a complete request. Callers price one message at a time and reuse
+     * the number per message instance, so keep the per-call overhead low.
      */
     default long estimateMessages(ModelCallInput input) {
         return Math.max(

@@ -52,6 +52,8 @@ import io.agentscope.harness.agent.workspace.PathPolicy;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -249,10 +251,11 @@ class HarnessContextBudgetTest {
 
     private int toolSchemaCharges(int messageCount) {
         AtomicInteger charges = new AtomicInteger();
+        ContextTokenEstimator approximate = ContextTokenEstimator.approximate();
         ContextTokenEstimator estimator =
                 request -> {
                     if (!request.tools().isEmpty()) charges.incrementAndGet();
-                    return ContextTokenEstimator.approximate().estimate(request);
+                    return approximate.estimate(request);
                 };
         state.contextMutable().clear();
         List<Msg> history = new ArrayList<>();
@@ -265,6 +268,42 @@ class HarnessContextBudgetTest {
                         original.messages(), List.of(tool("read", "Read files")), null, primary));
 
         return charges.get();
+    }
+
+    @Test
+    void candidateProbesPriceEachProjectedMessageOncePerPass() {
+        Set<Msg> priced = Collections.newSetFromMap(new IdentityHashMap<>());
+        AtomicInteger repeated = new AtomicInteger();
+        AtomicInteger listPrices = new AtomicInteger();
+        ContextTokenEstimator approximate = ContextTokenEstimator.approximate();
+        ContextTokenEstimator estimator =
+                new ContextTokenEstimator() {
+                    @Override
+                    public ContextTokenEstimator.Estimate estimate(ModelCallInput request) {
+                        return approximate.estimate(request);
+                    }
+
+                    @Override
+                    public long estimateMessages(ModelCallInput request) {
+                        if (request.messages().size() > 1) listPrices.incrementAndGet();
+                        for (Msg message : request.messages())
+                            if (!priced.add(message)) repeated.incrementAndGet();
+                        return approximate.estimateMessages(request);
+                    }
+                };
+        state.contextMutable().clear();
+        List<Msg> history = new ArrayList<>();
+        for (int i = 0; i < 24; i++) history.add(message("x".repeat(2500)));
+        ModelCallInput original = input(history);
+
+        prepare(
+                builder(2000, estimator, 400),
+                new ModelCallInput(
+                        original.messages(), List.of(tool("read", "Read files")), null, primary));
+
+        assertTrue(priced.size() >= history.size(), "the pass priced the whole history");
+        assertEquals(0, listPrices.get(), "probes price one message at a time");
+        assertEquals(0, repeated.get(), "a projected message is priced once per pass");
     }
 
     @Test
@@ -296,8 +335,7 @@ class HarnessContextBudgetTest {
                 request -> {
                     assertSame(primary, request.model());
                     assertSame(options, request.options());
-                    // Message-level probes pass no tools; a request estimate never sees a
-                    // truncated tool list.
+                    // No call sees a truncated tool list.
                     if (!request.tools().isEmpty()) assertEquals(tools, request.tools());
                     return new ContextTokenEstimator.Estimate(
                             200 + 150L * request.tools().size() + 100L * request.messages().size(),

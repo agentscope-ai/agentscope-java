@@ -37,9 +37,11 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.ConcurrentModificationException;
 import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -319,7 +321,8 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                         .toList();
         Mono<CompactionMiddleware.Candidate> compiled;
         if (reducible && compaction != null) {
-            long fixedMessageTokens = policy.estimator().estimateMessages(copy(current, fixed));
+            MessagePrices prices = new MessagePrices(policy.estimator(), before);
+            long fixedMessageTokens = prices.price(fixed);
             compiled =
                     compaction.prepareCandidate(
                             agent,
@@ -337,13 +340,9 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                                                 canonical);
                                 // Measure the candidate's messages, charging fixed inputs once.
                                 return Math.max(
-                                        0,
-                                        policy.estimator().estimateMessages(request)
-                                                - fixedMessageTokens);
+                                        0, prices.price(request.messages()) - fixedMessageTokens);
                             },
-                            message ->
-                                    policy.estimator()
-                                            .estimateMessages(copy(before, List.of(message))));
+                            prices::price);
         } else {
             compiled = Mono.just(new CompactionMiddleware.Candidate(current, history));
         }
@@ -711,6 +710,34 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                         : window > 0 ? Math.max(1, window / 50) : 1024;
         long limit = window > 0 ? Math.max(0, window - output - safety) : FALLBACK_INPUT_TOKENS;
         return policy.maxInputTokens() > 0 ? Math.min(limit, policy.maxInputTokens()) : limit;
+    }
+
+    /**
+     * Prices single messages for one preparation pass, keyed by identity: the projected instance is
+     * what was priced, so probes that reuse it share the number and a message a projection rewrote
+     * is priced again. Totals stay the same for additive estimators.
+     */
+    private static final class MessagePrices {
+
+        private final Map<Msg, Long> prices = Collections.synchronizedMap(new IdentityHashMap<>());
+        private final ContextTokenEstimator estimator;
+        private final ModelCallInput context;
+
+        MessagePrices(ContextTokenEstimator estimator, ModelCallInput context) {
+            this.estimator = estimator;
+            this.context = context;
+        }
+
+        long price(Msg message) {
+            return prices.computeIfAbsent(
+                    message, msg -> estimator.estimateMessages(copy(context, List.of(msg))));
+        }
+
+        long price(List<Msg> messages) {
+            long total = 0;
+            for (Msg message : messages) total += price(message);
+            return total;
+        }
     }
 
     private static ModelCallInput copy(ModelCallInput input, List<Msg> messages) {
