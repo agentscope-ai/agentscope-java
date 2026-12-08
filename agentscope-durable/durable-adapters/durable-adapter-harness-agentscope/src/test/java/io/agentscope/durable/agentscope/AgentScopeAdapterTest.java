@@ -50,6 +50,7 @@ import io.agentscope.core.message.AssistantMessage;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolExecutionDetails;
@@ -130,6 +131,7 @@ import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
 import io.agentscope.extensions.durable.jdbc.LocalBackend;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
+import io.agentscope.harness.agent.subagent.SubagentDeclaration;
 import java.math.BigInteger;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -207,6 +209,58 @@ class AgentScopeAdapterTest {
                                             : List.of(TextBlock.builder().text("done").build()))
                             .build());
         }
+    }
+
+    @Test
+    void nativeEvidenceCheckRequiresMatchingIndependentEvidence() {
+        var original = ToolUseBlock.builder().id("call").name("charge").input(Map.of()).build();
+        var dispatch =
+                new NativeToolRecovery.Dispatch(
+                        new ThreadKey(new SessionKey("app", "session"), "thread"),
+                        "turn",
+                        "action",
+                        original,
+                        NativeToolRecovery.Replay.NEVER);
+        var check =
+                new NativeToolRecovery.ModelCheck(
+                        new ScriptedModel(false),
+                        (operation, hint) -> {
+                            throw new AssertionError(
+                                    "A prose response must not trigger evidence lookup");
+                        });
+        assertTrue(check.check(dispatch).isEmpty());
+
+        var model = org.mockito.Mockito.mock(Model.class);
+        var query =
+                ToolUseBlock.builder()
+                        .id("lookup")
+                        .name("verify_outcome")
+                        .input(Map.of("hint", "receipt"))
+                        .build();
+        doReturn(Flux.just(ChatResponse.builder().content(List.of(query)).build()))
+                .when(model)
+                .stream(any(), any(), any());
+        var wrongReceipt =
+                new NativeToolRecovery.Evidence(
+                        "receipt-1",
+                        ToolResultBlock.success("ok").withIdAndName("another-call", "charge"));
+        var lookups = new AtomicInteger();
+        check =
+                new NativeToolRecovery.ModelCheck(
+                        model,
+                        (operation, hint) -> {
+                            assertEquals(dispatch, operation);
+                            assertEquals("receipt", hint);
+                            lookups.incrementAndGet();
+                            return java.util.Optional.of(wrongReceipt);
+                        });
+        assertTrue(check.check(dispatch).isEmpty());
+        assertEquals(1, lookups.get());
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        new NativeToolRecovery.Evidence(
+                                "receipt-1", ToolResultBlock.text("still running")));
     }
 
     AgentScopeAdapter adapter(Model model, PermissionMode mode, Map<String, String> bindings) {
@@ -525,6 +579,60 @@ class AgentScopeAdapterTest {
     }
 
     @Test
+    void inFlightModelReusesProviderKeyAcrossTakeover() throws Exception {
+        var calls = new CopyOnWriteArrayList<String>();
+        Model model =
+                new Model() {
+                    public String getModelName() {
+                        return "counting";
+                    }
+
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        calls.add(options.getAdditionalHeaders().get("Idempotency-Key"));
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .content(List.of(TextBlock.builder().text("done").build()))
+                                        .build());
+                    }
+                };
+        var thread = new ThreadKey(key, "main");
+        try (var storage = LocalBackend.open(directory.resolve("in-flight-model"))) {
+            var interrupted = spy(storage);
+            doAnswer(
+                            invocation -> {
+                                if (!calls.isEmpty())
+                                    throw new DurableException(
+                                            DurableException.Code.UNAVAILABLE,
+                                            "Interrupted after provider admission");
+                                return invocation.callRealMethod();
+                            })
+                    .when(interrupted)
+                    .commit(any(), any());
+            String turn;
+            try (var runtime =
+                    runtime(interrupted, adapter(model, PermissionMode.BYPASS, Map.of()), null)) {
+                turn = runtime.createSession(key, "agent").submit("one", "hello").turnId();
+                runtime.tick(thread);
+                assertEquals(1, calls.size());
+            }
+            Thread.sleep(5);
+            try (var runtime =
+                    runtime(storage, adapter(model, PermissionMode.BYPASS, Map.of()), null)) {
+                runtime.tick(thread);
+                assertEquals(TurnStatus.SUCCEEDED, storage.turn(thread, turn).status());
+                assertEquals(2, calls.size());
+                assertNotNull(calls.get(0));
+                assertEquals(calls.get(0), calls.get(1));
+                runtime.getSession(key).submit("two", "hello");
+                runtime.tick(thread);
+                assertEquals(3, calls.size());
+                assertFalse(calls.get(0).equals(calls.get(2)));
+            }
+        }
+    }
+
+    @Test
     void receivedInputIsRetriedIfTheFirstHostStopsBeforeApplyingIt() {
         var model = new ScriptedModel(false);
         var adapter = adapter(model, PermissionMode.BYPASS, Map.of());
@@ -593,8 +701,9 @@ class AgentScopeAdapterTest {
         }
     }
 
-    @Test
-    void completedModelSurvivesCrashBeforeStateApplication() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void completedModelSurvivesCrashBeforeFinalization(boolean checkpointAnswer) throws Exception {
         var model = new ScriptedModel(false);
         var crash = new AtomicBoolean();
         var armed = new AtomicBoolean();
@@ -613,8 +722,20 @@ class AgentScopeAdapterTest {
                                                                             JournalEvent.class))
                                                     .anyMatch(
                                                             event ->
-                                                                    event.type()
-                                                                            .equals("model/end"));
+                                                                    checkpointAnswer
+                                                                            ? "state/checkpoint"
+                                                                                            .equals(
+                                                                                                    event
+                                                                                                            .type())
+                                                                                    && "state_save"
+                                                                                            .equals(
+                                                                                                    event.data()
+                                                                                                            .get(
+                                                                                                                    "reason"))
+                                                                            : "model/end"
+                                                                                    .equals(
+                                                                                            event
+                                                                                                    .type()));
                                     if (armed.get()) {
                                         crash.set(true);
                                         throw new DurableException(
@@ -666,7 +787,9 @@ class AgentScopeAdapterTest {
                 assertEquals("done", answer.path("text").asText());
                 assertEquals(1, answer.path("attempt").asLong());
                 assertEquals(
-                        1, answer.path("revision").asLong(), "Replay replaces the partial stream");
+                        checkpointAnswer ? 0 : 1,
+                        answer.path("revision").asLong(),
+                        "A completed answer keeps its revision while replay replaces a preview");
                 var projection = new EventProjection(key);
                 for (var event : storage.events(key, null, 1000).events()) projection.accept(event);
                 assertEquals(
@@ -2324,14 +2447,31 @@ class AgentScopeAdapterTest {
         }
         var reopened = new TransactionalSessionBackend(JdbcRecordStore.sqlite(file));
         var model = new ScriptedModel(false);
+        var reads = new CopyOnWriteArrayList<Long>();
+        var observed =
+                (SessionBackend)
+                        java.lang.reflect.Proxy.newProxyInstance(
+                                SessionBackend.class.getClassLoader(),
+                                new Class<?>[] {SessionBackend.class},
+                                (proxy, method, args) -> {
+                                    if ("replayJournal".equals(method.getName()))
+                                        reads.add((Long) args[2]);
+                                    try {
+                                        return method.invoke(reopened, args);
+                                    } catch (java.lang.reflect.InvocationTargetException error) {
+                                        throw error.getCause();
+                                    }
+                                });
         try (var runtime =
-                runtime(reopened, adapter(model, PermissionMode.BYPASS, Map.of()), null)) {
+                runtime(observed, adapter(model, PermissionMode.BYPASS, Map.of()), null)) {
             var turn = runtime.getSession(key).submit("two", "continue");
             runtime.tick(new ThreadKey(key, "main"));
             assertNull(runtime.lastFailure(new ThreadKey(key, "main")));
             assertEquals(
                     TurnStatus.SUCCEEDED,
                     reopened.turn(new ThreadKey(key, "main"), turn.turnId()).status());
+            assertFalse(reads.isEmpty());
+            assertTrue(reads.stream().allMatch(after -> after > 0), reads.toString());
             assertTrue(
                     model.inputs.get(0).stream()
                             .anyMatch(m -> m.getTextContent().contains("remember this")));
@@ -2783,6 +2923,166 @@ class AgentScopeAdapterTest {
     }
 
     @Test
+    void mixedRegistrationOrderSelectsTheDefaultForNewSessions() {
+        var router = HarnessAgent.definition("orders", "v1", HarnessAgent::builder);
+        var module = AgentScopeAdapter.forHarness(router);
+        var adapter = AgentScopeAdapter.forHarness(ignored -> HarnessAgent.builder(), List.of());
+        try (var backend = LocalBackend.open(directory.resolve("registry"));
+                var newer =
+                        DurableRuntime.builder()
+                                .backend(backend)
+                                .harness(module)
+                                .harness("orders", "v2", adapter)
+                                .build();
+                var older =
+                        DurableRuntime.builder()
+                                .backend(backend)
+                                .harness("orders", "v2", adapter)
+                                .harness(module)
+                                .build()) {
+            assertEquals(
+                    "v2",
+                    newer.createSession(new SessionKey("orders", "newer"), "orders")
+                            .mainThread()
+                            .view()
+                            .definition()
+                            .definitionVersion());
+            assertEquals(
+                    "v1",
+                    older.createSession(new SessionKey("orders", "older"), "orders")
+                            .mainThread()
+                            .view()
+                            .definition()
+                            .definitionVersion());
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () ->
+                            DurableRuntime.builder()
+                                    .backend(backend)
+                                    .harness(module)
+                                    .harness("orders", "v1", adapter)
+                                    .build());
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () ->
+                            DurableRuntime.builder()
+                                    .backend(backend)
+                                    .harness("orders", "v1", adapter)
+                                    .harness(module)
+                                    .build());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,true,true", "false,true,false", "true,false,false"})
+    void declaredWorkerRecoversWithItsRootVersion(
+            boolean wake, boolean hostAllows, boolean expectTurn) {
+        var calls = new AtomicInteger();
+        var builds = new AtomicInteger();
+        var model =
+                new Model() {
+                    public String getModelName() {
+                        return "router";
+                    }
+
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        if (calls.getAndIncrement() == 0)
+                            return jobCall(
+                                    "dispatch",
+                                    DelegatedJobExecutor.START,
+                                    Map.of("agent", "fix", "task", "repair"));
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .content(List.of(TextBlock.builder().text("ok").build()))
+                                        .build());
+                    }
+                };
+        var worker = new ScriptedModel(false);
+        var fix =
+                SubagentDeclaration.async(
+                        "fix",
+                        "Repair the CSV",
+                        () -> {
+                            builds.incrementAndGet();
+                            return declaredHarness("fix", worker);
+                        });
+        var configured = wake ? fix : fix.wakeOnCompletion(false);
+        var router =
+                HarnessAgent.definition("orders", "v1", () -> declaredHarness("orders", model))
+                        .subagents(List.of(configured.includeParentContext(wake)));
+        var v2 =
+                HarnessAgent.definition(
+                                "orders",
+                                "v2",
+                                () -> {
+                                    throw new AssertionError("v2 parent");
+                                })
+                        .subagents(
+                                List.of(
+                                        SubagentDeclaration.async(
+                                                "fix",
+                                                "v2 repair",
+                                                () -> {
+                                                    throw new AssertionError("v2 worker");
+                                                })));
+        try (var backend = LocalBackend.open(directory.resolve("declarative"))) {
+            var builder =
+                    DurableRuntime.builder()
+                            .harness(AgentScopeAdapter.forHarness(router))
+                            .allowCompletionWakeups(hostAllows)
+                            .backend(backend);
+            var main = new ThreadKey(key, "main");
+            try (var original = builder.build()) {
+                var turn =
+                        original.createSession(key, "orders")
+                                .submit("request", "context-marker-317");
+                original.tick(main);
+                original.tick(main);
+                assertEquals(TurnStatus.SUCCEEDED, turn.status().status());
+                assertEquals(
+                        0, builds.get(), "registration and dispatch must not construct a worker");
+            }
+            try (var replacement = builder.harness(AgentScopeAdapter.forHarness(v2)).build()) {
+                var session = replacement.getSession(key);
+                var job = session.mainThread().listJobs(null, null, 10).items().get(0);
+                var child = job.child().thread();
+                assertEquals(
+                        "v1",
+                        session.getThread(child.threadId())
+                                .view()
+                                .definition()
+                                .definitionVersion());
+                replacement.tick(child);
+                assertNull(replacement.lastFailure(child));
+                replacement.tick(main);
+                assertEquals(
+                        TurnStatus.SUCCEEDED,
+                        session.mainThread().getJob(job.jobId(), null).status());
+                assertEquals(expectTurn ? 2 : 1, session.listTurns(null, 10).items().size());
+                assertEquals(
+                        wake,
+                        worker.inputs.get(0).stream()
+                                .anyMatch(
+                                        m ->
+                                                m.getRole() == MsgRole.USER
+                                                        && m.getTextContent()
+                                                                .contains("context-marker-317")));
+            }
+        }
+    }
+
+    private HarnessAgent.Builder declaredHarness(String name, Model model) {
+        return HarnessAgent.builder()
+                .name(name)
+                .model(model)
+                .stateStore(new InMemoryAgentStateStore())
+                .workspace(directory.resolve(name))
+                .permissionContext(
+                        PermissionContextState.builder().mode(PermissionMode.BYPASS).build());
+    }
+
+    @Test
     void detachedJobReturnsAReceiptBeforeWorkAndWakesTheAwaitingReplacement() {
         var calls = new AtomicInteger();
         var jobId = new AtomicReference<String>();
@@ -2799,13 +3099,23 @@ class AgentScopeAdapterTest {
                         assertTrue(
                                 tools.stream()
                                         .noneMatch(t -> t.getName().equals("wait_async_results")));
+                        assertTrue(
+                                tools.stream()
+                                        .anyMatch(
+                                                t ->
+                                                        t.getName()
+                                                                .equals(
+                                                                        DelegatedJobExecutor
+                                                                                .UPDATE)));
                         return switch (calls.getAndIncrement()) {
                             case 0 ->
                                     jobCall(
                                             "start",
                                             DelegatedJobExecutor.START,
                                             Map.of(
-                                                    "prompt",
+                                                    "agent",
+                                                    "researcher",
+                                                    "task",
                                                     "child work",
                                                     "wake_on_completion",
                                                     true));
@@ -2859,70 +3169,48 @@ class AgentScopeAdapterTest {
                         };
                     }
                 };
-        var parent =
-                AgentScopeAdapter.forHarness(
-                        binding -> {
-                            var toolkit = new Toolkit();
-                            for (var name :
-                                    List.of(
-                                            DelegatedJobExecutor.START,
-                                            DelegatedJobExecutor.GET,
-                                            DelegatedJobExecutor.AWAIT))
-                                toolkit.registerSchema(
-                                        ToolSchema.builder()
-                                                .name(name)
-                                                .description(name)
-                                                .parameters(Map.of("type", "object"))
-                                                .build());
-                            return HarnessAgent.builder()
-                                    .name("job-parent")
-                                    .stateStore(new InMemoryAgentStateStore())
-                                    .workspace(directory.resolve("job-workspace"))
-                                    .abstractFilesystem(
-                                            new RemoteFilesystem(
-                                                    binding.workspace(), List.of("workspace")))
-                                    .model(model)
-                                    .toolkit(toolkit)
-                                    .permissionContext(
-                                            PermissionContextState.builder()
-                                                    .mode(PermissionMode.BYPASS)
-                                                    .build());
-                        },
-                        Map.of(
-                                DelegatedJobExecutor.START,
-                                "jobs",
-                                DelegatedJobExecutor.GET,
-                                "jobs",
-                                DelegatedJobExecutor.AWAIT,
-                                "jobs"));
         var childModel = new ScriptedModel(false);
         var child = adapter(childModel, PermissionMode.BYPASS, Map.of());
         var thread = new ThreadKey(key, "main");
         var scheduler = mock(TurnScheduler.class);
         try (var backend =
                 LocalBackend.open(directory.resolve("job-recovery")).withWakeups(scheduler)) {
-            var admissions = new AtomicInteger();
             var jobs =
-                    new DelegatedJobExecutor(
+                    new DurableSubagentTools(
                             backend,
-                            request -> {
-                                admissions.incrementAndGet();
-                                return new DelegationTarget(
-                                        new ThreadSpec(
-                                                DelegationExecutor.childThread(request),
-                                                new ThreadBinding(
-                                                        "child",
-                                                        "v1",
-                                                        AgentScopeCheckpointCodec.STATE_VERSION)),
-                                        request.call().arguments().path("prompt"));
-                            },
-                            true);
+                            "jobs",
+                            true,
+                            List.of(
+                                    new DurableSubagentTools.Child(
+                                            "researcher",
+                                            "Research the delegated task",
+                                            new ThreadBinding(
+                                                    "child",
+                                                    "v1",
+                                                    AgentScopeCheckpointCodec.STATE_VERSION))));
+            var parent =
+                    AgentScopeAdapter.forHarness(
+                            binding ->
+                                    HarnessAgent.builder()
+                                            .name("job-parent")
+                                            .stateStore(new InMemoryAgentStateStore())
+                                            .workspace(directory.resolve("job-workspace"))
+                                            .abstractFilesystem(
+                                                    new RemoteFilesystem(
+                                                            binding.workspace(),
+                                                            List.of("workspace")))
+                                            .model(model)
+                                            .permissionContext(
+                                                    PermissionContextState.builder()
+                                                            .mode(PermissionMode.BYPASS)
+                                                            .build()),
+                            jobs.bindings());
             var runtime =
                     DurableRuntime.builder()
                             .backend(backend)
                             .harness("parent", "v1", parent)
                             .harness("child", "v1", child)
-                            .executor("jobs", jobs)
+                            .executor("jobs", jobs.executor())
                             .releaseDelay(Duration.ZERO);
             String turnId;
             try (var first = runtime.build()) {
@@ -2935,8 +3223,12 @@ class AgentScopeAdapterTest {
                 assertEquals(TurnStatus.WAITING, turn.status().status());
                 var pending = turn.getToolCall("await");
                 assertEquals(ToolExecutionStatus.RUNNING, pending.status());
-                assertEquals(jobId.get(), pending.progress().path("jobId").asText());
-                assertTrue(pending.progress().path("deadline").asLong() > pending.updatedAt());
+                var wait =
+                        turn.progress().blockers().stream()
+                                .filter(blocker -> jobId.get().equals(blocker.targetId()))
+                                .findFirst()
+                                .orElseThrow();
+                assertTrue(wait.readyAt() > pending.updatedAt());
                 assertEquals(3, calls.get());
                 assertTrue(childModel.inputs.isEmpty());
                 assertTrue(backend.pendingDispatch(thread).isEmpty());
@@ -2958,7 +3250,7 @@ class AgentScopeAdapterTest {
                 assertTrue(turn.getToolCall("await").applied());
                 assertTrue(backend.pendingDispatch(thread).isEmpty());
             }
-            assertEquals(1, admissions.get());
+            assertEquals(1, backend.jobs(thread, null, null, 10).items().size());
             assertEquals(1, childModel.inputs.size());
             assertEquals(4, calls.get());
         }
@@ -4140,6 +4432,16 @@ class AgentScopeAdapterTest {
             assertEquals(
                     TurnStatus.CANCELLED,
                     backend.turn(new ThreadKey(key, "main"), turn.turnId()).status());
+            var thread = new ThreadKey(key, "main");
+            var checkpoints = backend.checkpoints(thread, 0, 1000);
+            long position = Long.parseLong(checkpoints.get(checkpoints.size() - 1).position());
+            var checkpoint = backend.checkpoint(thread, position);
+            assertTrue(checkpoint.settled());
+            long cursor = checkpoint.journalAnchor() - 1;
+            assertTrue(cursor > 0);
+            var first = backend.checkpointJournal(thread, position, cursor, 1).get(0);
+            assertEquals("state/checkpoint", first.required("type").asText());
+            assertEquals(turn.turnId(), first.required("turnId").asText());
         }
         var nextModel = new ScriptedModel(false);
         try (var runtime =

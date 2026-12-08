@@ -19,8 +19,10 @@ import io.agentscope.durable.ExecutionThreads;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -62,6 +64,7 @@ final class RocketMqStageConsumer implements AutoCloseable {
     }
 
     private final SimpleConsumer client;
+    private final Duration invisible;
     private final MessageListener listener;
     private final Semaphore slots;
     private final AtomicBoolean receiving = new AtomicBoolean(true);
@@ -95,6 +98,16 @@ final class RocketMqStageConsumer implements AutoCloseable {
 
     RocketMqStageConsumer(
             SimpleConsumer client, MessageListener listener, int capacity, int inFlight) {
+        this(client, listener, capacity, inFlight, INVISIBLE);
+    }
+
+    RocketMqStageConsumer(
+            SimpleConsumer client,
+            MessageListener listener,
+            int capacity,
+            int inFlight,
+            Duration invisible) {
+        this.invisible = invisible;
         this.client = client;
         this.listener = listener;
         slots = new Semaphore(inFlight);
@@ -117,7 +130,7 @@ final class RocketMqStageConsumer implements AutoCloseable {
                     timing.begin();
                 }
                 try {
-                    var received = client.receive(batch, INVISIBLE);
+                    var received = client.receive(batch, invisible);
                     if (received.size() > batch)
                         throw new IllegalStateException(
                                 "RocketMQ returned more than the reserved batch");
@@ -132,7 +145,7 @@ final class RocketMqStageConsumer implements AutoCloseable {
                         if (!receiving.get()) break;
                         var slot = ClaimSlotEvent.TYPE.isEnabled() ? new ClaimSlotEvent() : null;
                         if (slot != null) slot.begin();
-                        callbacks.execute(() -> process(message, slot));
+                        submit(message, slot);
                         remaining--;
                     }
                 } catch (Exception failure) {
@@ -150,46 +163,70 @@ final class RocketMqStageConsumer implements AutoCloseable {
         }
     }
 
-    private void process(MessageView message, ClaimSlotEvent slot) {
-        try {
-            var extending = new AtomicBoolean(true);
-            long renewalInterval = INVISIBLE.toMillis() / 3;
-            var renewal =
-                    renewals.scheduleWithFixedDelay(
-                            () -> {
-                                synchronized (message) {
-                                    if (extending.get()) extend(message);
-                                }
-                            },
-                            renewalInterval,
-                            renewalInterval,
-                            TimeUnit.MILLISECONDS);
-            ConsumeResult result;
+    private final class Delivery {
+        final MessageView message;
+        boolean stopped;
+        CompletableFuture<Void> renewal = CompletableFuture.completedFuture(null);
+
+        Delivery(MessageView message) {
+            this.message = message;
+        }
+
+        synchronized void extend() {
+            if (stopped || !renewal.isDone()) return;
             try {
-                result = listener.consume(message);
-            } finally {
-                extending.set(false);
-                renewal.cancel(false);
+                renewal =
+                        client.changeInvisibleDurationAsync(message, invisible)
+                                .exceptionally(
+                                        error -> {
+                                            if (!closed.get()) report(error);
+                                            return null;
+                                        });
+            } catch (RuntimeException error) {
+                if (!closed.get()) report(error);
             }
-            synchronized (message) {
-                if (result == ConsumeResult.SUCCESS) {
-                    client.ack(message);
-                    if (slot != null) slot.acknowledged = true;
-                }
-            }
-        } catch (Exception failure) {
-            if (!closed.get()) report(failure);
-        } finally {
-            slots.release();
-            if (slot != null) slot.commit();
+        }
+
+        synchronized CompletableFuture<Void> stop() {
+            stopped = true;
+            return renewal;
         }
     }
 
-    private void extend(MessageView message) {
+    private void submit(MessageView message, ClaimSlotEvent slot) {
+        var delivery = new Delivery(message);
+        long interval = Math.max(1, invisible.toMillis() / 3);
+        var timer =
+                renewals.scheduleWithFixedDelay(
+                        delivery::extend, interval, interval, TimeUnit.MILLISECONDS);
         try {
-            client.changeInvisibleDuration(message, INVISIBLE);
+            callbacks.execute(() -> process(delivery, slot, timer));
+        } catch (RuntimeException stopped) {
+            delivery.stop();
+            timer.cancel(false);
+            throw stopped;
+        }
+    }
+
+    private void process(Delivery delivery, ClaimSlotEvent slot, ScheduledFuture<?> timer) {
+        try {
+            var result = listener.consume(delivery.message);
+            var lastRenewal = delivery.stop();
+            if (result == ConsumeResult.SUCCESS) {
+                // The SDK can update the receipt handle after extending visibility.
+                lastRenewal.get();
+                client.ack(delivery.message);
+                if (slot != null) slot.acknowledged = true;
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
         } catch (Exception failure) {
             if (!closed.get()) report(failure);
+        } finally {
+            delivery.stop();
+            timer.cancel(false);
+            slots.release();
+            if (slot != null) slot.commit();
         }
     }
 
@@ -199,7 +236,7 @@ final class RocketMqStageConsumer implements AutoCloseable {
         return thread;
     }
 
-    private static void report(Exception failure) {
+    private static void report(Throwable failure) {
         System.getLogger(RocketMqStageConsumer.class.getName())
                 .log(System.Logger.Level.WARNING, "RocketMQ Turn delivery failed", failure);
     }

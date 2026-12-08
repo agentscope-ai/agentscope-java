@@ -18,6 +18,7 @@ package io.agentscope.extensions.model.openai.formatter;
 import io.agentscope.core.formatter.ResponseFormat;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.ModelProvenance;
 import io.agentscope.core.model.PromptCacheConfig;
 import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
@@ -55,16 +56,7 @@ public class OpenAIChatFormatter extends OpenAIBaseFormatter {
 
     @Override
     protected List<OpenAIMessage> doFormat(List<Msg> msgs) {
-        List<OpenAIMessage> result = new ArrayList<>();
-        for (Msg msg : msgs) {
-            boolean hasMedia = hasMediaContent(msg);
-            OpenAIMessage openAIMsg = convertMessage(msg, hasMedia);
-            if (openAIMsg != null) {
-                result.add(openAIMsg);
-            }
-        }
-        normalizeCacheMarkers(result, shouldUsePromptCacheBreakpoint(msgs, null));
-        return result;
+        return doFormat(msgs, null);
     }
 
     @Override
@@ -72,9 +64,13 @@ public class OpenAIChatFormatter extends OpenAIBaseFormatter {
         validateCacheOptions(options);
         List<OpenAIMessage> result = new ArrayList<>();
         List<Boolean> cacheDirectives = new ArrayList<>();
-        for (Msg msg : msgs) {
+        int resetIndex = ModelProvenance.lastReasoningReplayResetIndex(msgs);
+        for (int i = 0; i < msgs.size(); i++) {
+            Msg msg = msgs.get(i);
             OpenAIMessage openAIMsg = convertMessage(msg, hasMediaContent(msg));
             if (openAIMsg != null) {
+                OpenAIReasoningReplayPolicy.applyOutboundPolicy(
+                        msg, openAIMsg, options, i < resetIndex);
                 result.add(openAIMsg);
                 cacheDirectives.add(cacheControlDirective(msg));
             }
