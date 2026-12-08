@@ -65,10 +65,10 @@ export DASHSCOPE_API_KEY=your_api_key
 
 <span id="版本说明" />
 
-**这套文档对应哪个版本。** 开发版文档跟随 `main` 分支，`main` 上的版本号是 `2.1.0-SNAPSHOT`。示例里的 `agentscope.version` 写的是最新发布的 `2.1.0-beta2`，这样不用自己构建就能运行。[Release Notes](/dev/zh/docs/others/release-notes) 列出更新的版本时，请换成那个版本。
+**这套文档对应哪个版本。** 开发版文档跟随 `main` 分支，`main` 上的版本号是 `2.1.0-SNAPSHOT`。入门示例里的 `agentscope.version` 默认写最新发布的 `2.1.0-beta2`，方便直接运行。[Release Notes](/dev/zh/docs/others/release-notes) 列出更新的版本时，请换成那个版本。
 
-- 页面上没有特别说明的内容，在 `2.1.0-beta2` 上可以使用。
-- 只在 `main` 上存在的 API，页面会写明“需要开发版本”。使用它们之前，在仓库根目录执行 `mvn install -DskipTests`，再把 `agentscope.version` 改成根 `pom.xml` 里的版本号，目前是 `2.1.0-SNAPSHOT`。
+- 部分 API 和运行行为可能与已发布的版本不同。使用某个发布版本时，以该版本的文档为准。
+- 页面上写明“需要开发版本”的 API 只在 `main` 上存在。使用它们之前，在仓库根目录执行 `mvn install -DskipTests`，再把 `agentscope.version` 改成根 `pom.xml` 里的版本号，目前是 `2.1.0-SNAPSHOT`。这类标注没有覆盖全部差异。
 - 所有 AgentScope 模块使用同一个版本。后面的教程新增依赖时都写 `${agentscope.version}`，不要让 `2.1.0-beta2` 和 `2.1.0-SNAPSHOT` 的模块出现在同一个工程里。
 
 如果只需要 `ReActAgent` 的推理循环，并打算自己组装周边能力，改为依赖 `agentscope-core` 即可。`HarnessAgent` 多做了哪些事，见 [Harness 架构](/dev/zh/docs/harness/architecture)。

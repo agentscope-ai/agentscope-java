@@ -65,10 +65,10 @@ Create a directory, and save the following as `pom.xml` in it. `agentscope-harne
 
 <span id="versions" />
 
-**Which version these pages describe.** The development documentation tracks the `main` branch, where the version is `2.1.0-SNAPSHOT`. The examples set `agentscope.version` to `2.1.0-beta2`, the latest published release, so that they run without building anything. Replace it with a newer release when [Release Notes](/dev/en/docs/others/release-notes) lists one.
+**Which version these pages describe.** The development documentation tracks the `main` branch, where the version is `2.1.0-SNAPSHOT`. The getting-started examples set `agentscope.version` to `2.1.0-beta2`, the latest published release, so that they run without building anything. Replace it with a newer release when [Release Notes](/dev/en/docs/others/release-notes) lists one.
 
-- Anything a page does not mark otherwise works on `2.1.0-beta2`.
-- An API that exists only on `main` is marked "requires the development version" on its page. Before you use one, run `mvn install -DskipTests` in the repository root and set `agentscope.version` to the version in the root `pom.xml`, currently `2.1.0-SNAPSHOT`.
+- Some APIs and runtime behavior may differ from a published release. When you use a specific release, follow the documentation of that version.
+- An API marked "requires the development version" exists only on `main`. Before you use one, run `mvn install -DskipTests` in the repository root and set `agentscope.version` to the version in the root `pom.xml`, currently `2.1.0-SNAPSHOT`. These marks do not cover every difference.
 - All AgentScope modules use one version. Later tutorials add dependencies as `${agentscope.version}`. Do not mix `2.1.0-beta2` and `2.1.0-SNAPSHOT` modules in one project.
 
 If you only need the `ReActAgent` reasoning loop and want to assemble the surrounding capabilities yourself, depend on `agentscope-core` instead. [Harness architecture](/dev/en/docs/harness/architecture) explains what `HarnessAgent` adds.
