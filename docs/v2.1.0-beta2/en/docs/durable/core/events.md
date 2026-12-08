@@ -6,6 +6,73 @@ zh_link: /v2.1.0-beta2/zh/docs/durable/core/events
 
 Frontends, audit consumers and other services can observe an existing task. Use `subscribeEvents` in the SDK or the host's SSE endpoint over HTTP. The public stream carries application-facing messages, tool facts and task state. The Agent’s native journal supplies execution recovery.
 
+## Build a frontend that follows a task
+
+A chat page has to show a task that may have started before the page was opened, keep up with it while it runs, and survive a dropped connection. The flow below does this with one snapshot and one stream.
+
+```mermaid
+sequenceDiagram
+    participant UI as Frontend
+    participant S as Server (API)
+    UI->>S: 1 open the stream from a snapshot
+    S-->>UI: SnapshotReset: Turns, messages, tools, cursor
+    Note over UI: render the page from the snapshot
+    UI->>S: 2 submit(requestId, input)
+    S-->>UI: Committed turn.queued, turn.started
+    S-->>UI: 3 EventDelta message.delta ... (preview)
+    S-->>UI: 4 Committed message.completed
+    Note over UI: replace the preview with the committed message,<br/>store the cursor
+    S--xUI: connection lost
+    UI->>S: 5 reconnect after the stored cursor
+    S-->>UI: Committed events since that cursor
+    UI->>S: 6 reconnect with a cursor that is too old
+    S-->>UI: SnapshotReset
+    Note over UI: discard local state, render from the snapshot
+```
+
+| Step | What the frontend does | API |
+| --- | --- | --- |
+| 1. Load | Open the stream from a snapshot before submitting anything. The first item is a `SnapshotReset` with the Turns, the committed messages and tool views, and a cursor. Render the page from it | `EventStreamOptions.builder().fromSnapshot()`, or `session.snapshot()` followed by a stream after its cursor |
+| 2. Submit | Send the user's input with a request ID generated on the client and kept for retries. The new Turn arrives on the stream as `turn.queued` | `session.submit(requestId, input)` |
+| 3. Preview | Show text as it is generated. Previews are opt-in per connection. They are not stored, carry no cursor and are not sent again after a reconnect | `.deltas(EventDeltaType.MESSAGE)`, items of type `EventDelta` |
+| 4. Commit | When `message.completed` arrives, replace the preview with it. The committed message is the one that history and other clients will show. Store the cursor of each committed item after you have applied it | Items of type `Committed`, `subscription.cursor()` |
+| 5. Reconnect | Open the stream after the stored cursor. Committed events since then are delivered in order. Text that was being previewed when the connection dropped restarts or is replaced by the completed message | `EventStreamOptions.builder().after(savedCursor)`. Over HTTP, the `Last-Event-ID` header |
+| 6. Cursor expired | When the server no longer keeps the events after your cursor, you get a new snapshot instead. Discard the local state and render from it. Nothing about the task itself changed | `SnapshotReset` in the SDK. Over HTTP, status 410 on connect or a `resync` frame during the stream |
+
+```java
+import io.agentscope.durable.EventProjection;
+import io.agentscope.durable.EventStreamOptions;
+import io.agentscope.durable.EventStreamOptions.EventDeltaType;
+import io.agentscope.durable.SessionStreamEvent;
+
+var projection = new EventProjection(sessionKey);
+var options = savedCursor == null
+        ? EventStreamOptions.builder().fromSnapshot().deltas(EventDeltaType.MESSAGE).build()
+        : EventStreamOptions.builder().after(savedCursor).deltas(EventDeltaType.MESSAGE).build();
+
+var subscription = runtime.getSession(sessionKey).subscribeEvents(options, event -> {
+    if (event instanceof SessionStreamEvent.SnapshotReset reset) {
+        projection.reset(reset.snapshot());        // steps 1 and 6: replace everything
+        renderAll(projection);
+    } else if (event instanceof SessionStreamEvent.Committed committed) {
+        projection.accept(committed.event());      // step 4: the stored fact
+        renderCommitted(committed.event());
+    } else if (event instanceof SessionStreamEvent.EventDelta delta) {
+        renderPreview(delta);                      // step 3: provisional
+    }
+});
+```
+
+`renderAll`, `renderCommitted` and `renderPreview` stand for your own UI code. `EventProjection` applies committed events to a snapshot, so the page state is the same whether it was reached by replay or loaded directly.
+
+Three rules keep the page correct.
+
+- Committed events are delivered at least once. Apply them by `eventId`, or let `EventProjection` do it, so that a repeated event changes nothing.
+- Previews never update stored state. A client that missed every preview still ends with the right page, because `message.completed` carries the full message.
+- Closing the page, a wait that times out and a dropped stream do not cancel the Turn. Cancelling is an explicit operation, see [Turn queues and controls](/v2.1.0-beta2/en/docs/durable/core/turn-controls).
+
+The rest of this page is the reference for the frames, the SDK types and scoped subscriptions.
+
 ## HTTP frame format
 
 For an endpoint mounted at `/events`, request `GET /events?namespace=demo&sessionId=ticket-42&threadId=main` with `Accept: text/event-stream`. This example shows a Turn admission with illustrative IDs. Send back the exact opaque cursor returned by the server when reconnecting.

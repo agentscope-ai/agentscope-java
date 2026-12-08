@@ -13,6 +13,61 @@ queued.cancel("cancel-report-2");
 
 ## Turn 状态与可用操作
 
+一个 Turn 在任一时刻只处于一种状态。其中六种是活动状态，四种是终态。
+
+```mermaid
+stateDiagram-v2
+    [*] --> QUEUED: submit
+    QUEUED --> RUNNING: Brain 认领 Thread
+    RUNNING --> WAITING: 审批、外部工具、重试等待
+    WAITING --> RUNNING: 答复或结果到达
+    RUNNING --> PAUSING: pause
+    WAITING --> PAUSING: pause
+    QUEUED --> PAUSING: pause
+    PAUSING --> PAUSED: 到达安全边界
+    PAUSED --> RUNNING: resume
+    PAUSED --> WAITING: resume
+    PAUSED --> QUEUED: resume
+    RUNNING --> SUCCEEDED
+    RUNNING --> FAILED
+    QUEUED --> CANCELLED: cancel
+    QUEUED --> CONVERTED: convertQueuedToSteer
+    RUNNING --> CANCELLING: cancel
+    WAITING --> CANCELLING: cancel
+    PAUSED --> CANCELLING: cancel
+    CANCELLING --> CANCELLED: 未完成的工作已结清
+    SUCCEEDED --> [*]
+    FAILED --> [*]
+    CANCELLED --> [*]
+    CONVERTED --> [*]
+```
+
+之所以有 `PAUSING` 和 `CANCELLING`，是因为请求停止不等于已经停止。Brain 必须走到一个进度已被记录的位置，已经派发的工具也必须报告它做了什么。没有人在执行的 Turn 会立刻从 `PAUSING` 进入 `PAUSED`。`resume` 让暂停的 Turn 回到它本来应处的状态。
+
+### 各个操作在什么状态下可用
+
+每个操作都带一个自己的请求 ID。返回的是回执：它确认操作已被记录，不代表已经生效。最后一列说明观察什么来确认效果。
+
+| 操作 | Turn 处于什么状态时被接受 | 效果 | 怎样确认 |
+| --- | --- | --- | --- |
+| `session.submit(requestId, input)` | 任意。它创建一个新的 Turn | 一个 `QUEUED` 的 Turn，排在该 Thread 已有的 Turn 之后 | 返回的 Turn 句柄，事件 `turn.queued` |
+| `turn.steer(requestId, text)`、`turn.inject(...)` | 活动状态，且没有在取消中 | 输入在 Agent 下一次可以接收的位置加入。正在进行的模型请求不会被打断 | 事件 `signal.applied` |
+| `turn.withdraw(...)` | 活动状态，且该输入尚未被应用 | 移除等待中的输入 | 事件 `signal.withdrawn` |
+| `thread.editQueuedInput(requestId, turnId, inputRevision, input)` | `QUEUED` | 替换输入，保留它的消息 ID 和位置 | 结果里新的 `inputRevision` |
+| `thread.convertQueuedToSteer(requestId, sourceTurnId, targetTurnId, inputRevision)` | 源 Turn 为 `QUEUED`，目标 Turn 处于活动状态 | 排队中的输入变成对目标 Turn 的指导。源 Turn 以 `CONVERTED` 结束 | 事件 `turn.converted` |
+| `turn.respond(requestId, interactionId, answer)` | `WAITING`、`PAUSING` 或 `PAUSED`，且该交互待处理 | 记录对审批或提问的答复 | 事件 `interaction.resolved` |
+| `turn.respondTool(...)` | 正在等待由客户端提供的结果 | 记录工具结果 | 事件 `tool.result.accepted` |
+| `turn.pause(requestId)` | 活动状态 | 先 `PAUSING`，到达安全边界后 `PAUSED`。已派发的工具继续运行 | 状态 `PAUSED`，事件 `turn.paused` |
+| `turn.resume(requestId, expectedRevision)` | `PAUSED`，且 revision 是你观察到的那一个 | Turn 继续。待处理的审批和运行中的工具仍然有效 | 事件 `turn.resumed` |
+| `turn.cancel(requestId)` | 任意活动状态 | `QUEUED` 立刻以 `CANCELLED` 结束。其他状态先进入 `CANCELLING`，直到未完成的工具结清 | 状态 `CANCELLED`，事件 `turn.cancelled` |
+| `turn.await(timeout)` | 任意 | 等待终态。超时结束的是这次等待，Turn 不受影响 | 返回的 `TurnView` |
+
+不适用的操作会以带错误码的 `DurableException` 失败。`CONFLICT` 涵盖 Turn 已经是终态、revision 已经不是最新，以及用不同内容复用了请求 ID。`NOT_FOUND` 表示 Session、Thread 或 Turn 不存在。用相同的请求 ID 和相同的内容再发一次，返回的是原来的回执，所以响应丢失后的重试是安全的。
+
+控制操作可能和任务完成发生竞争。`steer` 恰好在 Turn 结束时被受理的话，回执存在，输入却不会被应用。请重新读取 Turn，不要假定它已经生效。
+
+### 每种状态下该做什么
+
 | 读到的状态 | 应用可以做什么 |
 | --- | --- |
 | `QUEUED` | 等待同一 Thread 的队首结清，或编辑、取消尚未开始的输入。 |
