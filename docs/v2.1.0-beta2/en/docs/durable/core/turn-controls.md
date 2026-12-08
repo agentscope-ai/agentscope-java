@@ -51,15 +51,24 @@ Whether a Turn "has started" matters more than its status name. A Turn has start
 
 ### Accepted, applied, finished
 
-Three different things happen to an operation, at three different times.
+An operation has three stages that you need to tell apart. They can be far apart in time, and they can also complete in one write.
 
 | Stage | What it means | How you see it |
 | --- | --- | --- |
-| **Accepted** | The operation was recorded in the Backend. Nothing has acted on it yet | The method returns a `CommandReceipt` with status `accepted` |
+| **Accepted** | The operation was recorded in the Backend. Whether it already had an effect depends on the operation | The method returns a `CommandReceipt` with status `accepted` |
 | **Applied** | The Turn acted on it: the input reached the agent, the pause took hold, the answer was used | An event such as `signal.applied`, `turn.paused` or `interaction.resolved`, or the Turn's status |
 | **Finished** | The Turn reached a final state | `turn.succeeded`, `turn.failed`, `turn.cancelled`, or `turn.await(...)` completing |
 
 A receipt is not proof of an effect. A `steer` can be accepted just as the Turn finishes, and then the input is never applied. A `cancel` is accepted while a dispatched tool is still running, and the Turn stays `CANCELLING` until that tool reports. Wait for the applied stage before you tell the user that something happened.
+
+Some operations are applied when they are accepted, and others still have to wait:
+
+| Accepted and applied | Operations |
+| --- | --- |
+| Applied in the transaction that records the operation. The result can be read when the receipt returns | `editQueuedInput`, `withdraw`, `cancel` on a Turn that never started, and `pause` when no Brain holds the Turn. The same holds for the source Turn of `convertQueuedToSteer` becoming `CONVERTED` |
+| Accepted first, then applied when the Brain that executes the Turn reaches a suitable point | `steer`, `inject`, and the moment the agent receives converted guidance; `pause` while a Brain holds the Turn; `cancel` on a Turn that has started |
+
+When in doubt, treat an operation as the second kind: wait for the event or status in the "applied" column of the table below.
 
 ### Operations and where they apply
 
@@ -69,9 +78,9 @@ Every control operation takes a request ID of its own, which must differ from th
 | --- | --- | --- | --- |
 | `session.submit(requestId, input)` | The Thread is open. It creates a new Turn | A Turn in `QUEUED`, behind the Turns already on the Thread | The returned Turn handle, event `turn.queued` |
 | `turn.steer(requestId, input)`, `turn.inject(requestId, input)` | The Turn is the one at the head of its Thread, has started, and is neither final nor being cancelled. A Turn still waiting in the queue is refused | The input is added at the next point where the agent takes input. A model request in flight is not interrupted | Event `signal.applied` |
-| `turn.withdraw(requestId, signalId)` | The input exists and is not being cancelled or final | Input that was not applied yet is removed | Event `signal.withdrawn` |
+| `turn.withdraw(requestId, signalId)` | The input exists and the agent has not received it yet. The Turn is not being cancelled or final. A tool-result reconciliation signal submitted by the host program cannot be withdrawn | The input is removed and the agent never receives it | Event `signal.withdrawn` |
 | `thread.editQueuedInput(requestId, turnId, inputRevision, input)` | The Turn is `QUEUED`, was submitted by a user, has not started, and the input revision is current | Replaces the input, keeping its message ID and position | The new `inputRevision` in the result |
-| `thread.convertQueuedToSteer(requestId, sourceTurnId, targetTurnId, inputRevision)` | The source has not started. The target is the started head of the Thread | The queued input becomes guidance for the target. The source ends as `CONVERTED` | Event `turn.converted` |
+| `thread.convertQueuedToSteer(requestId, sourceTurnId, targetTurnId, inputRevision)` | The source meets every condition of `editQueuedInput`: it is `QUEUED`, has not started, was submitted by a user (it is neither a delegated child task nor a wakeup after a background task), and `inputRevision` is current. The target is the started head of the Thread and is not being cancelled or final | The queued input becomes guidance for the target. The source ends as `CONVERTED` | Event `turn.converted` |
 | `turn.respond(requestId, interactionId, answer)`, `turn.respondTool(...)` | The interaction belongs to this Turn, is still pending and has no answer yet. The Turn is neither final nor being cancelled. An approval takes a boolean | Records the answer. It can be given while the Turn is paused, and is used after `resume` | Event `interaction.resolved` |
 | `turn.pause(requestId)` | The Turn is neither final nor being cancelled. On a Turn that is already pausing or paused it changes nothing | `PAUSING`, then `PAUSED`. Dispatched tools keep running | Status `PAUSED`, event `turn.paused` |
 | `turn.resume(requestId, expectedRevision)` | The status is `PAUSED` and `expectedRevision` equals the revision you read in that status | The Turn continues. Pending approvals and running tools still apply | Event `turn.resumed` |
@@ -84,9 +93,9 @@ An operation that is refused fails with `DurableException` and a code.
 
 | Code | Typical cause |
 | --- | --- |
-| `CONFLICT` | The Turn is final or being cancelled. `steer` on a Turn that is not the started head of its Thread. `resume` when the Turn is not `PAUSED` or the revision has changed. A request ID reused with different content, or already used for a `submit`. An interaction that already has an answer |
+| `CONFLICT` | The Turn is final or being cancelled. `steer` on a Turn that is not the started head of its Thread. `resume` when the Turn is not `PAUSED` or the revision has changed. A request ID reused with different content, or already used for a `submit`. An interaction that already has an answer. Withdrawing input the agent has already received. Editing or converting when the source Turn has started or `inputRevision` has changed |
 | `NOT_FOUND` | The Session, Thread, Turn, interaction or input does not exist |
-| `INVALID` | An approval answered with something other than a boolean. A custom signal whose key does not start with `x.` |
+| `INVALID` | An approval answered with something other than a boolean. A custom signal whose key does not start with `x.`. Withdrawing a tool-result reconciliation signal |
 
 Once `cancel` has been accepted, every other control on that Turn is refused, including `pause`. Read the Turn again after a refusal instead of retrying the same operation.
 

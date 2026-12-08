@@ -53,7 +53,6 @@ import io.agentscope.durable.EventProjection;
 import io.agentscope.durable.EventStreamOptions;
 import io.agentscope.durable.EventStreamOptions.EventDeltaType;
 import io.agentscope.durable.SessionStreamEvent;
-import java.util.Objects;
 
 // One projection per open page. Keep it for as long as the page keeps its state.
 var projection = new EventProjection(sessionKey);
@@ -67,25 +66,24 @@ var subscription = runtime.getSession(sessionKey).subscribeEvents(options, event
         projection.reset(reset.snapshot());          // replace everything
         renderAll(projection.value());
     } else if (event instanceof SessionStreamEvent.Committed committed) {
-        String before = projection.cursor();
         projection.accept(committed.event());        // ignores an event it has already applied
-        if (!Objects.equals(before, projection.cursor())) {
-            renderCommitted(committed.event());      // runs once per event
-        }
+        renderAll(projection.value());               // redraw from the current state, safe to repeat
     } else if (event instanceof SessionStreamEvent.EventDelta delta) {
         renderPreview(delta);                        // provisional, never stored
     }
 });
 ```
 
-`renderAll`, `renderCommitted` and `renderPreview` stand for your own UI code. To continue after a dropped connection, keep `projection` and open a new subscription with `EventStreamOptions.builder().after(projection.cursor())`. A subscription that is still open needs nothing: it retries failed reads by itself and continues from its own position.
+`renderAll` and `renderPreview` stand for your own UI code. `renderAll` draws the page from the current state of the projection every time, so the result is the same when an event arrives twice, or when rendering failed and the same event is delivered again. To continue after a dropped connection, keep `projection` and open a new subscription with `EventStreamOptions.builder().after(projection.cursor())`. A subscription that is still open needs nothing: it retries failed reads by itself and continues from its own position.
 
 ### Committed events can arrive twice
 
 Delivery is at least once. After a reconnect, or when a callback failed and is retried, the same committed event can be handed to your callback again. If the callback appends a chat bubble for every `message.completed` it receives, the user sees the message twice.
 
-- `EventProjection.accept` ignores an event whose position it has already passed. The code above uses that: it renders only when the projection's cursor moved.
+- `EventProjection.accept` ignores an event whose position it has already passed, so a repeated delivery adds nothing to the state in the projection. The code above always redraws from `projection.value()` after `accept` and does not ask whether the event is new.
+- Do not use "did the projection's cursor move" to decide whether to render. If rendering throws after `accept` succeeded, the subscription delivers the event again. By then the cursor has already moved, the check says the event is not new, rendering is skipped, and the page never shows that update.
 - If you keep your own state, key every element by its identifier: a message by `messageId`, a tool view by its call ID, a Turn by `turnId`. Applying the same event again then overwrites the element instead of adding one. Use `eventId` to recognize a repeated event where a side effect must not happen twice, such as a notification.
+- Updating only the part that changed is an optional optimization. If you do it, make the rendering overwrite by identifier, as in the previous item, or keep your own record of the position you have rendered and advance it only after rendering succeeded.
 - Previews are not committed events. When `message.completed` arrives, replace the preview for that message. A client that missed every preview still ends with the right page.
 
 ### When to save the cursor

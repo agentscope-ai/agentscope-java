@@ -5,13 +5,13 @@ description: 一个 Router 加两个 Worker，分步搭建。Router 先委派并
 en_link: /v2.1.0-beta2/en/docs/durable/super-agent/tutorial
 ---
 
-Super Agent 是一个把工作作为 Job 交给 Worker 的 Router。Router 负责和用户对话。每个 Worker 都是一个独立的 Agent，有自己的工具和自己的会话，它的工作是记录在 Durable 后端里的任务，所以既不依赖 Router 的那次请求，也不依赖某一个进程。
+Super Agent 是一个把工作作为 Job 交给 Worker 的 Router。Router 负责和用户对话。每个 Worker 都是一个独立的 Agent，有自己的工具，在自己的 Thread 里工作。默认情况下，这个 Thread 是 Router 所在 Session 下的子 Thread，不是另一个 Session。Worker 的工作是记录在 Durable 后端里的任务，所以既不依赖 Router 的那次请求，也不依赖某一个进程。
 
 本教程为一个客服团队搭一个前台，带两个 Worker：`billing` 和 `shipping`，然后运行四次。
 
 | 运行 | 发生了什么 | 说明什么 |
 | --- | --- | --- |
-| 1 | Router 委派给 `billing` 并等待 | Router 的 Turn 暂停，直到 Worker 的结果到达 |
+| 1 | Router 委派给 `billing` 并等待 | Router 的 Turn 进入 `WAITING`，等待子任务完成 |
 | 2 | Router 把任务后台委派给 `shipping`，用户接着问了别的 | Router 立刻回答并保持可用，稍后被结果唤醒 |
 | 3 | Router 委派之后，进程退出 | Job 在任何 Worker 运行之前就已经记录下来 |
 | 4 | 一个新进程在同一份数据上启动 | Worker 运行，结果唤醒 Router |
@@ -260,7 +260,7 @@ mvn -q compile exec:java -Dexec.mainClass=demo.SuperAgentTutorial -Dexec.args="w
 
 从上往下读。
 
-1. 第 2 秒，Router 的模型调用了 `start_job`。后端在记录这次调用的同一个事务里，为 `billing` 创建了一个子 Thread 和其中的一个 Turn，也就是 `worker turn.queued` 那一行。Router 的 Turn 在 Job 被记录的瞬间暂停了一下，然后继续。
+1. 第 2 秒，Router 的模型调用了 `start_job`。后端在记录这次调用的同一个事务里，为 `billing` 创建了一个子 Thread 和其中的一个 Turn，也就是 `worker turn.queued` 那一行。Router 的 Turn 在 Job 被记录时短暂进入 `WAITING`，随即继续。输出里的 `turn.resumed` 表示这次等待结束，和显式 `pause` 之后的 `PAUSED` 状态无关。
 2. 第 4 秒，Router 的模型调用了 `await_job`，Router 的 Turn 进入 `WAITING`。这时没有任何东西在为 Router 运行，也没有未结束的模型请求。
 3. 第 7 秒，Worker 完成。结果送达 Router，它的 Turn 恢复执行，在第 9 秒给出回答。
 
@@ -350,7 +350,7 @@ mvn -q compile exec:java -Dexec.mainClass=demo.SuperAgentTutorial -Dexec.args="r
 
 新进程没有提交任何东西，只是打开 Session 并调用 `runtime.start()`。Runtime 找到排队中的 Worker Turn 并运行它，结果像运行 2 那样唤醒了 Router。
 
-这是一次在干净位置上的重启：第一个进程在 Worker 开始之前就结束了。它说明已经接受的工作不会丢。它没有说明进程在 Worker 的工具执行到一半时被杀掉会怎样。那种情况取决于工具本身，见[中断与恢复](/v2.1.0-beta2/zh/docs/durable/recovery)和[故障接管实验](/v2.1.0-beta2/zh/docs/durable/failover)。
+这是一次在干净位置上的重启：第一个进程在 Worker 开始之前就结束了。它说明已经接受的工作不会丢。它没有说明进程在 Worker 的工具执行到一半时异常退出会怎样。那种情况取决于工具本身，见[中断与恢复](/v2.1.0-beta2/zh/docs/durable/recovery)和[故障接管实验](/v2.1.0-beta2/zh/docs/durable/failover)。
 
 ## 该用哪一种委派
 

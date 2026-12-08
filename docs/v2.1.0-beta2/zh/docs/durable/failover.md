@@ -1,7 +1,7 @@
 ---
-title: 故障接管实验：杀掉一个 Brain
+title: 故障接管实验：运行中的 Brain 异常退出
 sidebarTitle: 故障接管实验
-description: 把正在执行任务的进程杀掉，一次在模型请求期间，一次在工具执行期间，再看另一个进程接管。看清哪些标识不变、哪些会变，以及什么可能发生两次。
+description: 让正在执行任务的进程异常退出，一次在模型请求期间，一次在工具执行期间，再看另一个进程接管。看清哪些标识不变、哪些会变，以及什么可能发生两次。
 en_link: /v2.1.0-beta2/en/docs/durable/failover
 ---
 
@@ -10,10 +10,10 @@ en_link: /v2.1.0-beta2/en/docs/durable/failover
 | 情况 | 进程发生了什么 | 谁来继续 | 本页是否覆盖 |
 | --- | --- | --- | --- |
 | **正常重启** | 在两个步骤之间停下，比如发布，或者带 `drain` 的停机 | 同一个后端上的下一个进程 | 否。[快速开始](/v2.1.0-beta2/zh/docs/durable/quickstart)和 [Super Agent 教程](/v2.1.0-beta2/zh/docs/durable/super-agent/tutorial)演示了这种情况 |
-| **异常退出** | 在一个步骤执行到一半时死掉，来不及保存任何东西 | 同一个后端上的下一个进程，要等死掉的那个持有者的租约过期 | 是。本页在一台机器上用 SQLite 实际运行 |
+| **异常退出** | 在一个步骤执行到一半时退出，来不及保存任何东西 | 同一个后端上的下一个进程，要等原持有者的租约过期 | 是。本页在一台机器上用 SQLite 实际运行 |
 | **由另一个节点接管** | 同上，但其他主机上还有别的 Brain 在运行 | 共用同一个 PostgreSQL 后端的另一个 Brain | 本页没有运行。机制是共享数据库里的同一套租约，见[这个实验没有覆盖什么](#这个实验没有覆盖什么) |
 
-正常重启不会丢任何东西，因为每个步骤都已经走到了一个保存过的位置。异常退出不一样：正在执行的那个步骤没有留下结束记录，Durable 能做什么取决于那是一个什么步骤。这个实验在最关键的两个位置杀掉 Brain：模型请求进行中，以及工具执行中。
+正常重启不会丢任何东西，因为每个步骤都已经走到了一个保存过的位置。异常退出不一样：正在执行的那个步骤没有留下结束记录，Durable 能做什么取决于那是一个什么步骤。这个实验在最关键的两个位置让 Brain 异常退出：模型请求进行中，以及工具执行中。
 
 输出来自针对 `2.1.0-beta2`、使用 `qwen-plus` 的实际运行。
 
@@ -201,11 +201,11 @@ public class FailoverLab {
 需要注意的几处：
 
 - **`issue_refund` 会产生 Durable 之外的效果。** 它往 `effects.log` 里追加一行。不管任何记录怎么写，这个文件有几行，就是实际发生了几次退款。
-- **进程用 `Runtime.halt` 杀掉自己**，JVM 立刻结束，不执行 shutdown hook，也不调用 `close()`。效果相当于在一个精确的位置执行 `kill -9`。
+- **进程用 `Runtime.halt` 终止自己**，JVM 立刻结束，不执行 shutdown hook，也不调用 `close()`。效果相当于在一个精确的位置执行 `kill -9`。
 - **租约是 5 秒**，比默认的 30 秒短，这样实验不用等太久。持有 Turn 的 Brain 在运行期间不断续约。Brain 没了之后，在这份租约过期之前，谁都不能碰这个 Turn。
 - **程序每运行一次就是一个新的 Brain**，有新的持有者 ID。它和上一个 Brain 之间只共用数据目录。
 
-## 实验 1：Brain 在模型请求期间死掉
+## 实验 1：模型请求期间发生进程故障
 
 提交一个任务。这个进程只负责记录，不执行任何东西：
 
@@ -218,7 +218,7 @@ mvn -q compile exec:java -Dexec.mainClass=demo.FailoverLab \
 submitted turn_d497da22-afd2-490e-923d-b5aed799de1d QUEUED
 ```
 
-启动一个 Brain，它会在模型请求一开始就死掉：
+启动一个 Brain，它会在模型请求一开始就异常退出：
 
 ```bash
 mvn -q compile exec:java -Dexec.mainClass=demo.FailoverLab -Dexec.args="brain m1 model"
@@ -244,7 +244,7 @@ turn turn_d497da22 RUNNING
 refunds in effects.log: 0
 ```
 
-记录里仍然是 `RUNNING`。只看记录，没有办法知道持有者已经死了，只有不再续约的租约能说明这一点。
+记录里仍然是 `RUNNING`。只看记录，没有办法知道持有者已经不在了，只有不再续约的租约能说明这一点。
 
 启动第二个 Brain，这次不带自杀开关：
 
@@ -278,7 +278,7 @@ refunds in effects.log: 0
 
 模型请求重复一次，是这种故障的预期代价。它带来两点影响。客户端在第一次请求期间看到的流式文本，可能和最终的消息不一样，所以在 `message.completed` 之前，流式文本都应当视为临时内容。另外，如果第一次的回复在进程被杀之前已经提交，新的 Run 会直接复用它，不会再调用模型。
 
-## 实验 2：Brain 在工具执行期间死掉
+## 实验 2：工具执行期间发生进程故障
 
 ```bash
 mvn -q compile exec:java -Dexec.mainClass=demo.FailoverLab \
@@ -298,7 +298,7 @@ submitted turn_7ebb9af9-a98b-4746-b33a-3908f84e91f4 QUEUED
 [ 1s] tool.call.updated RUNNING
 ```
 
-退款已经写入，进程在工具返回之前死掉了。Durable 记录了工具已经派发，但没有拿到结果。
+退款已经写入，进程在工具返回之前退出了。Durable 记录了工具已经派发，但没有拿到结果。
 
 ```bash
 mvn -q compile exec:java -Dexec.mainClass=demo.FailoverLab -Dexec.args="brain t1"
@@ -366,7 +366,7 @@ refunds in effects.log: 1
 
 ## 什么可能重复
 
-| Brain 死在 | Durable 会重复 | Durable 不会重复 | 是否需要你介入 |
+| 进程故障发生在 | Durable 会重复 | Durable 不会重复 | 是否需要你介入 |
 | --- | --- | --- | --- |
 | 回复还没有提交的模型请求期间 | 模型请求 | 在它之前已经提交的任何内容 | 不需要 |
 | 在 Agent 内部执行的工具期间 | 什么都不重复 | 工具 | 需要，由你提供结果 |
@@ -378,7 +378,7 @@ refunds in effects.log: 1
 ## 这个实验没有覆盖什么
 
 - **跨主机接管。** 两个 Brain 是在同一台机器上、先后在同一个 SQLite 文件上运行的。SQLite 只服务一台主机。使用 PostgreSQL 时，第二个 Brain 本来就在另一个节点上运行，租约过期后由它认领 Turn，不需要有人去启动进程。认领、把 Run 标记为 `LOST` 以及隔离旧持有者，用的是同一套代码。仓库里针对后端契约测试了这条路径，本页没有实际运行。
-- **两个 Brain 同时存活。** 实验里第一个进程已经死了。一个还活着但很慢、或者和数据库断开的 Brain，会以同样的方式失去租约，它迟到的写入会被拒绝，错误码是 `FENCED`。
+- **两个 Brain 同时存活。** 实验里第一个进程已经退出。一个还活着但很慢、或者和数据库断开的 Brain，会以同样的方式失去租约，它迟到的写入会被拒绝，错误码是 `FENCED`。
 - **Hands 和 RocketMQ。** 这里的工具是在 Agent 内部执行的。
 
 ## 清理

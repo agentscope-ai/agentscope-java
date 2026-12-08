@@ -53,7 +53,6 @@ import io.agentscope.durable.EventProjection;
 import io.agentscope.durable.EventStreamOptions;
 import io.agentscope.durable.EventStreamOptions.EventDeltaType;
 import io.agentscope.durable.SessionStreamEvent;
-import java.util.Objects;
 
 // 每个打开的页面一个投影。页面状态还在，就一直留着它。
 var projection = new EventProjection(sessionKey);
@@ -67,25 +66,24 @@ var subscription = runtime.getSession(sessionKey).subscribeEvents(options, event
         projection.reset(reset.snapshot());          // 整体替换
         renderAll(projection.value());
     } else if (event instanceof SessionStreamEvent.Committed committed) {
-        String before = projection.cursor();
         projection.accept(committed.event());        // 已经应用过的事件会被忽略
-        if (!Objects.equals(before, projection.cursor())) {
-            renderCommitted(committed.event());      // 每个事件只执行一次
-        }
+        renderAll(projection.value());               // 按当前状态重画，重复执行结果不变
     } else if (event instanceof SessionStreamEvent.EventDelta delta) {
         renderPreview(delta);                        // 临时展示，从不保存
     }
 });
 ```
 
-`renderAll`、`renderCommitted` 和 `renderPreview` 代表你自己的 UI 代码。连接断开后要续读，就保留 `projection`，用 `EventStreamOptions.builder().after(projection.cursor())` 打开一个新的订阅。仍然开着的订阅什么都不用做：读取失败时它会自己重试，并从自己的位置继续。
+`renderAll` 和 `renderPreview` 代表你自己的 UI 代码。`renderAll` 每次都按投影的当前状态画出页面，所以同一个事件送达两次，或者渲染失败后同一个事件被重新送达，画出来的结果都一样。连接断开后要续读，就保留 `projection`，用 `EventStreamOptions.builder().after(projection.cursor())` 打开一个新的订阅。仍然开着的订阅什么都不用做：读取失败时它会自己重试，并从自己的位置继续。
 
 ### 已提交的事件可能送达两次
 
 事件至少送达一次。重连之后，或者回调失败后重试时，同一个已提交的事件可能再次交给你的回调。如果回调每收到一个 `message.completed` 就追加一个聊天气泡，用户就会看到两条一样的消息。
 
-- `EventProjection.accept` 会忽略位置已经越过的事件。上面的代码利用了这一点：只有投影的游标向前移动了才渲染。
+- `EventProjection.accept` 会忽略位置已经越过的事件，所以投影里的状态不会因为重复送达而多出内容。上面的代码在 `accept` 之后总是按 `projection.value()` 重画，不去判断这个事件是不是第一次到达。
+- 不要用“投影的游标有没有前进”来决定是否渲染。`accept` 成功之后，如果渲染抛出异常，订阅会重新送达这个事件。这时投影的游标已经前进，判断的结果是“不是新事件”，渲染被跳过，页面会一直缺少这次更新。
 - 自己维护状态时，每个元素都按标识存放：消息按 `messageId`，工具视图按调用 ID，Turn 按 `turnId`。同一个事件再应用一次，就是覆盖原来的元素，不会多出一个。某个副作用不能发生两次时（例如发通知），用 `eventId` 识别重复的事件。
+- 只更新变化的部分是一种可选的优化。这样做时，渲染本身要按标识覆盖（见上一条），或者由你单独记录“已经渲染到哪个位置”，并且只在渲染成功之后推进它。
 - 预览不是已提交的事件。`message.completed` 到达时，替换这条消息的预览。一个错过了所有预览的客户端，最后的页面仍然是对的。
 
 ### 什么时候保存游标
