@@ -3,7 +3,7 @@
 [English](README.en.md) | [示例总览](../../README.md)
 
 一个 Maven 模块打包**两个完全独立的 Spring Boot 应用与 runner**，不通过角色参数切换应用。
-离线模型无需 API Key。示例支持本机 SSE 及 RocketMQ 两种传输。脚本不创建基础设施或 Topic。
+离线模型无需 API Key。Brain 与 Hands 默认通过 RocketMQ 消息队列交换工具命令和结果，也可选择本机 SSE/HTTP 传输。脚本不创建基础设施或 Topic。
 
 ## 进程边界
 
@@ -12,7 +12,7 @@
 - **Hands**：独立 `hands.db`、持久化 `SandboxBindings`、`LocalSandboxClient`、
   `RocketMqWorker` 或 `SseHandsWorker`（内部管理 `WorkerRuntime`）；不构造 Brain backend、agent 或 model。
 - `SandboxTool` 仅共享冻结工具契约、常量与参数：`sandbox.exec`，版本 `v1`，路由 `hands`，
-  target 为 `{"operation":"sandbox.exec"}`。Hands 接纳**每条**命令（含控制命令）前验证业务
+  target 为 `{"kind":"sandbox","operation":"sandbox.exec"}`。Hands 接纳**每条**命令（含控制命令）前验证业务
   namespace、session、工具摘要及固定 command/timeout。
 - 资源 binding 为 `(namespace, sessionId, v1, {})`，保存于 Hands 数据库。重启保留原 Hands
   目录与 binding，恢复连接原 Sandbox，不能创建替代资源。
@@ -23,7 +23,7 @@
 失败、取消、未完成或无效结果不能伪装成功。Brain 再校验终态与最终答案，成功、失败、取消
 的终态观察均会唤醒等待。
 
-## 不使用 Broker 的双进程示例
+## 通过 SSE 和 HTTP 运行双进程示例
 
 两侧都设置 `DURABLE_TOOL_IN_SANDBOX_TRANSPORT=sse`，并使用同一回环 HTTP 地址。Hands 只建立出站连接，
 Brain 使用 SQLite 发现 Turn 和待交付命令。Brain 将用两个 Session 验证结果，
@@ -50,10 +50,10 @@ Hands 在 Brain 启动后自动连入。Brain 输出两条 `tool-in-sandbox brai
 （默认 `localhost:8081`，不是 NameServer 地址）。从仓库根目录执行，按部署环境配置
 Broker ACL 与认证；这不是生产凭据配置。
 
-两个应用默认使用 `mq-namespace=durable-sandbox`，与 echo 工具场景隔离。
+两个应用默认使用 `mq-namespace=durable-sandbox`，与 MCP 工具场景隔离。
 可用 `durable.brain-hands-tool-in-sandbox.receive-wait` 配置 Brain 的 dispatch 长轮询
 等待时间，默认值为 `1s`。按
-[Durable LiteTopic 配置](../../../../docs/dev/zh/docs/harness/durable.md) 创建以下 Topic。
+[Durable LiteTopic 配置](../../../../docs/dev/zh/docs/durable/index.md) 创建以下 Topic。
 
 - `durable-sandbox-turn-ready`（NORMAL）
 - `durable-sandbox-turn-signal`
@@ -117,7 +117,7 @@ Brain 等待超时 `60s`、MQ namespace `durable-sandbox`。未指定 `data-dire
 两侧同时配置并预建派生 Topic。
 
 ```sh
-mvn -B -ntp -T1 -f agentscope-durable/pom.xml -Pdurable-standalone \
+mvn -B -ntp -T1C \
   -pl :agentscope-durable-example-brain-hands-tool-in-sandbox -am test \
   -Dtest=SandboxToolExampleTest,SandboxRoundTripTest -Dsurefire.failIfNoSpecifiedTests=false
 ```

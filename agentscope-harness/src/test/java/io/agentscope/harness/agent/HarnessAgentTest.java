@@ -37,6 +37,7 @@ import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.AgentRun;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.journal.InMemoryThreadJournalStore;
 import io.agentscope.core.journal.InvocationRecorder;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
@@ -810,6 +811,14 @@ class HarnessAgentTest {
                         .formatted(description));
     }
 
+    /**
+     * The agent runs on an ephemeral {@link InMemoryThreadJournalStore}: the test asserts which
+     * workspace text reaches the model, not journal persistence. On windows-latest, where the
+     * default workspace journal is SQLite, it took 0.33-1.45s when green against at most 0.27s on
+     * ubuntu, and #3569 (2026-12-04) used up {@code blockLast(10s)} at 10.27s while two siblings
+     * on the default journal in the same run needed 77.54s and 81.09s. The journal is the suspected
+     * cause, not a proven one.
+     */
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void workspaceAgentsMdAndApplicabilityReachModelForCallAndStream(boolean streaming)
@@ -824,6 +833,7 @@ class HarnessAgentTest {
                         .name("t")
                         .model(model)
                         .workspace(workspace)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
                         .abstractFilesystem(new LocalFilesystem(workspace))
                         .build()) {
             var context = RuntimeContext.builder().sessionId("rules-applicability").build();

@@ -15,6 +15,7 @@
  */
 package io.agentscope.durable.agentscope;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import io.agentscope.durable.DelegatedJobExecutor;
 import io.agentscope.durable.DelegationExecutor;
 import io.agentscope.durable.DurableException;
@@ -42,9 +43,19 @@ public final class DurableSubagentTools {
             String description,
             ThreadBinding binding,
             boolean inheritPermissions,
-            boolean includeParentContext) {
+            boolean includeParentContext,
+            @JsonInclude(JsonInclude.Include.NON_DEFAULT) boolean wakeOnCompletion) {
         public Child(String name, String description, ThreadBinding binding) {
             this(name, description, binding, true, false);
+        }
+
+        public Child(
+                String name,
+                String description,
+                ThreadBinding binding,
+                boolean inheritPermissions,
+                boolean includeParentContext) {
+            this(name, description, binding, inheritPermissions, includeParentContext, false);
         }
 
         public Child {
@@ -214,7 +225,7 @@ public final class DurableSubagentTools {
                                             child.binding()),
                                     DurableJson.value(Input.text(input)),
                                     true,
-                                    false,
+                                    child.wakeOnCompletion(),
                                     frozen.policy());
                         },
                         allowCompletionWakeups);
