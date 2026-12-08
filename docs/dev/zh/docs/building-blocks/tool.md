@@ -404,6 +404,10 @@ toolkit.registerMcpClient(search).block();
 
 完整运行示例：`agentscope-examples/documentation/.../mcp/McpStdioExample.java`、`mcp/McpSseExample.java`、`mcp/McpStreamableHttpExample.java`。
 
+### MCP 资源链接
+
+成功的 MCP 工具结果包含 `resource_link` 时，AgentScope 会在原内容位置将其公开描述保留为 JSON `TextBlock`。描述包含 `type`、`name`、`uri`，以及服务端提供的 `title`、`description`、`mimeType` 和 `size`。资源链接是引用而非内嵌内容，转换过程不会访问 URI；如果 Agent 需要资源内容，应用应另行提供读取路径。非 HTTP 的资源 URI 也会原样保留为引用。服务端 `_meta` 和 annotations 不会被复制到这个模型可见的描述中；结果元数据仍按下文所述显式启用。
+
 ### MCP 工具结果元数据
 
 MCP server 可以在工具结果里附带 `_meta` 映射。AgentScope 默认不会暴露这份原始映射。如需暴露选中的字段，可以在连接上注册有序的 `resultCustomizers` 列表。AgentScope 将 customizer 累积的元数据写入工具结果的 `McpTool.METADATA_MCP_RESULT_META`（`io.agentscope/mcpResultMeta`）字段。运行时把该元数据复制到 `ToolResultEndEvent` 上，并将工具结果的 `output` 发送给模型。
