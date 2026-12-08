@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -65,6 +66,260 @@ import reactor.test.StepVerifier;
 class HarnessContextBuilderTest {
 
     @TempDir Path directory;
+
+    @Test
+    void sessionFactsUseSystemWhileBusinessDataRemainsUserAndRebuildReplacesOldFacts() {
+        RuntimeContext context = RuntimeContext.empty();
+        WorkspaceContextMaterials.register(
+                context,
+                List.of(
+                        ContextItem.runtimeState(
+                                "session_state",
+                                HarnessContextBuilder.SESSION_STATE_SOURCE_ID,
+                                false,
+                                "old-date"),
+                        ContextItem.runtimeState(
+                                "business", "business:status", true, "business data")));
+        HarnessContextBuilder builder =
+                new HarnessContextBuilder(ContextPolicy.defaults(), null, null);
+        ModelCallInput first =
+                builder.prepare(
+                                mock(Agent.class),
+                                context,
+                                input(10000, "Continue diagnosis"),
+                                "first",
+                                ModelRequestPreparer.Purpose.REASONING)
+                        .block();
+        assertEquals(MsgRole.SYSTEM, first.messages().get(0).getRole());
+        assertTrue(first.messages().get(0).getTextContent().contains("old-date"));
+        assertFalse(first.messages().get(0).getTextContent().contains("business data"));
+        assertTrue(
+                first.messages().stream()
+                        .anyMatch(
+                                message ->
+                                        message.getRole() == MsgRole.USER
+                                                && message.getTextContent()
+                                                        .contains("business data")));
+        WorkspaceContextMaterials.register(
+                context,
+                List.of(
+                        ContextItem.runtimeState(
+                                "session_state",
+                                HarnessContextBuilder.SESSION_STATE_SOURCE_ID,
+                                false,
+                                "new-date")));
+        ModelCallInput second =
+                builder.prepare(
+                                mock(Agent.class),
+                                context,
+                                first,
+                                "second",
+                                ModelRequestPreparer.Purpose.REASONING)
+                        .block();
+        ModelCallInput third =
+                builder.prepare(
+                                mock(Agent.class),
+                                context,
+                                second,
+                                "third",
+                                ModelRequestPreparer.Purpose.REASONING)
+                        .block();
+        assertFalse(second.messages().get(0).getTextContent().contains("old-date"));
+        String system = second.messages().get(0).getTextContent();
+        assertTrue(system.contains("new-date"));
+        assertEquals(system.indexOf("new-date"), system.lastIndexOf("new-date"));
+        assertEquals(system, third.messages().get(0).getTextContent());
+    }
+
+    @Test
+    void sessionFactsRemainOptionalUnderBudgetAfterTheirRoleChanges() {
+        List<ContextManifest> manifests = new ArrayList<>();
+        ContextPolicy policy =
+                new ContextPolicy(100, 20, 1, ContextTokenEstimator.approximate(), manifests::add);
+        RuntimeContext context = RuntimeContext.empty();
+        WorkspaceContextMaterials.register(
+                context,
+                List.of(
+                        ContextItem.runtimeState(
+                                "session_state",
+                                HarnessContextBuilder.SESSION_STATE_SOURCE_ID,
+                                false,
+                                "date".repeat(2000))));
+        ModelCallInput prepared =
+                new HarnessContextBuilder(policy, null, null)
+                        .prepare(
+                                mock(Agent.class),
+                                context,
+                                input(1000, "Continue diagnosis"),
+                                "budget",
+                                ModelRequestPreparer.Purpose.REASONING)
+                        .block();
+        assertEquals(1, prepared.messages().size());
+        assertEquals(MsgRole.USER, prepared.messages().get(0).getRole());
+        assertTrue(
+                manifests.get(0).transforms().contains("omitted_for_budget:harness:session-state"));
+    }
+
+    @Test
+    void sessionFactsSplitStableSystemPrefixAndClearBoundaryWhenRemovedOnRecompile() {
+        RuntimeContext context = RuntimeContext.empty();
+        WorkspaceContextMaterials.register(
+                context,
+                List.of(
+                        ContextItem.instruction("rules", "test:rules", "Stable rules."),
+                        ContextItem.runtimeState(
+                                "session_state",
+                                HarnessContextBuilder.SESSION_STATE_SOURCE_ID,
+                                false,
+                                "AgentStateStore session id: session-a\nToday's date: Monday")));
+        HarnessContextBuilder builder =
+                new HarnessContextBuilder(ContextPolicy.defaults(), null, null);
+        ModelCallInput base =
+                new ModelCallInput(
+                        List.of(
+                                Msg.builder()
+                                        .role(MsgRole.SYSTEM)
+                                        .textContent("Base prompt.")
+                                        .build(),
+                                Msg.builder().role(MsgRole.USER).textContent("Continue").build()),
+                        List.of(),
+                        null,
+                        model(10000));
+
+        ModelCallInput first =
+                builder.prepare(
+                                mock(Agent.class),
+                                context,
+                                base,
+                                "split-1",
+                                ModelRequestPreparer.Purpose.REASONING)
+                        .block();
+        Msg firstSystem = first.messages().get(0);
+        assertEquals(2, firstSystem.getContent().size());
+        assertEquals(
+                1, firstSystem.getMetadata().get(MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS));
+        String stableFirst = ((TextBlock) firstSystem.getContent().get(0)).getText();
+        String volatileFirst = ((TextBlock) firstSystem.getContent().get(1)).getText();
+        assertTrue(stableFirst.contains("Base prompt."));
+        assertTrue(stableFirst.contains("Stable rules."));
+        assertFalse(stableFirst.contains("session-a"));
+        assertTrue(volatileFirst.contains("session-a"));
+
+        // Changing session facts keeps the stable block byte-identical.
+        WorkspaceContextMaterials.register(
+                context,
+                List.of(
+                        ContextItem.instruction("rules", "test:rules", "Stable rules."),
+                        ContextItem.runtimeState(
+                                "session_state",
+                                HarnessContextBuilder.SESSION_STATE_SOURCE_ID,
+                                false,
+                                "AgentStateStore session id: session-b\nToday's date: Tuesday")));
+        ModelCallInput second =
+                builder.prepare(
+                                mock(Agent.class),
+                                context,
+                                first,
+                                "split-2",
+                                ModelRequestPreparer.Purpose.REASONING)
+                        .block();
+        Msg secondSystem = second.messages().get(0);
+        assertEquals(2, secondSystem.getContent().size());
+        assertEquals(stableFirst, ((TextBlock) secondSystem.getContent().get(0)).getText());
+        assertTrue(((TextBlock) secondSystem.getContent().get(1)).getText().contains("session-b"));
+
+        // Recompiling without volatile state collapses back to one block and clears the marker.
+        context.put(
+                WorkspaceContextMaterials.class,
+                new WorkspaceContextMaterials(
+                        List.of(ContextItem.instruction("rules", "test:rules", "Stable rules."))));
+        ModelCallInput third =
+                builder.prepare(
+                                mock(Agent.class),
+                                context,
+                                second,
+                                "split-3",
+                                ModelRequestPreparer.Purpose.REASONING)
+                        .block();
+        Msg thirdSystem = third.messages().get(0);
+        assertEquals(1, thirdSystem.getContent().size());
+        assertEquals(stableFirst, thirdSystem.getTextContent());
+        assertNull(thirdSystem.getMetadata().get(MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS));
+    }
+
+    @Test
+    void volatileOnlySystemMarksZeroCachePrefixAndStableMetadataWinsOverPrecedingVolatile() {
+        RuntimeContext volatileOnlyCtx = RuntimeContext.empty();
+        WorkspaceContextMaterials.register(
+                volatileOnlyCtx,
+                List.of(
+                        ContextItem.runtimeState(
+                                "session_state",
+                                HarnessContextBuilder.SESSION_STATE_SOURCE_ID,
+                                false,
+                                "Today's date: Monday")));
+        HarnessContextBuilder builder =
+                new HarnessContextBuilder(ContextPolicy.defaults(), null, null);
+        ModelCallInput volatileOnly =
+                builder.prepare(
+                                mock(Agent.class),
+                                volatileOnlyCtx,
+                                input(10000, "Continue"),
+                                "volatile-only",
+                                ModelRequestPreparer.Purpose.REASONING)
+                        .block();
+        Msg volatileOnlySystem = volatileOnly.messages().get(0);
+        assertEquals(1, volatileOnlySystem.getContent().size());
+        assertEquals(
+                0,
+                volatileOnlySystem
+                        .getMetadata()
+                        .get(MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS));
+
+        // Even when a synthetic volatile SYSTEM message precedes a stable SYSTEM message,
+        // the compiled system message retains metadata from the first stable source.
+        Msg leadingVolatile =
+                Msg.builder()
+                        .role(MsgRole.SYSTEM)
+                        .name("system")
+                        .textContent("<RUNTIME_STATE>\nstatus: running\n</RUNTIME_STATE>")
+                        .metadata(
+                                Map.of(
+                                        Msg.METADATA_SYNTHETIC,
+                                        true,
+                                        Msg.METADATA_REMINDER_KIND,
+                                        "subagent_state"))
+                        .build();
+        Msg trailingStable =
+                Msg.builder()
+                        .role(MsgRole.SYSTEM)
+                        .textContent("Stable prompt.")
+                        .metadata(Map.of("custom_stable_key", "keep-me"))
+                        .build();
+        ModelCallInput mixed =
+                builder.prepare(
+                                mock(Agent.class),
+                                RuntimeContext.empty(),
+                                new ModelCallInput(
+                                        List.of(
+                                                leadingVolatile,
+                                                trailingStable,
+                                                Msg.builder()
+                                                        .role(MsgRole.USER)
+                                                        .textContent("Hi")
+                                                        .build()),
+                                        List.of(),
+                                        null,
+                                        model(10000)),
+                                "preceding-volatile",
+                                ModelRequestPreparer.Purpose.REASONING)
+                        .block();
+        Msg compiled = mixed.messages().get(0);
+        assertEquals(2, compiled.getContent().size());
+        assertEquals("Stable prompt.", ((TextBlock) compiled.getContent().get(0)).getText());
+        assertEquals(1, compiled.getMetadata().get(MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS));
+        assertEquals("keep-me", compiled.getMetadata().get("custom_stable_key"));
+    }
 
     @Test
     void optionalMemoryYieldsToCurrentUserAndManifestRecordsOmission() {

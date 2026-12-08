@@ -16,7 +16,14 @@
 package io.agentscope.durable.store;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import io.agentscope.durable.DurableTypes.PublicEvent;
+import io.agentscope.durable.DurableTypes.SessionKey;
+import io.agentscope.durable.SessionEventPush;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 
 /**
@@ -29,6 +36,13 @@ public interface RecordStore extends AutoCloseable {
     /** Custom stores must explicitly declare their persistence and sharing guarantees. */
     default Capabilities capabilities() {
         return new Capabilities("custom", false, false);
+    }
+
+    /** Bound abandoned idle transactions by the shortest lease served by this store. */
+    default void boundIdleTransactionTime(java.time.Duration leaseDuration) {}
+
+    default SessionEventPush sessionEventPush() {
+        return null;
     }
 
     record Record(JsonNode value, long now) {}
@@ -47,6 +61,11 @@ public interface RecordStore extends AutoCloseable {
             throw new UnsupportedOperationException(
                     "This store does not support scoped coordination");
         }
+
+        /** Collects a public event for optional storage-side commit delivery. */
+        default void appendSessionEvent(String stream, PublicEvent event) {}
+
+        default void pruneSessionEvents(SessionKey session, String stream, long through) {}
 
         long now();
 
@@ -113,6 +132,80 @@ public interface RecordStore extends AutoCloseable {
                     tx.put("", update.value());
                     return update.result();
                 });
+    }
+
+    record InitialWork(String queue, String workId, long readyAt, JsonNode value) {}
+
+    record InitialScope(JsonNode root, List<Part> parts, List<InitialWork> work) {}
+
+    record ScopeSeed(String scope, Function<Long, InitialScope> initialize) {}
+
+    /**
+     * Create each absent scope together with its initial parts and work. Return the existing roots
+     * for conflicting scopes. An individual scope is atomic even on stores that commit separately.
+     */
+    default Map<String, JsonNode> createScopes(List<ScopeSeed> seeds, String operation) {
+        var existing = new LinkedHashMap<String, JsonNode>();
+        for (var seed : seeds) {
+            var prior =
+                    transaction(
+                            seed.scope(),
+                            operation,
+                            seed.scope(),
+                            tx -> {
+                                var old = tx.get("");
+                                if (old != null && !old.isNull()) return old;
+                                var initial = seed.initialize().apply(tx.now());
+                                tx.put("", initial.root());
+                                for (var part : initial.parts()) tx.put(part.key(), part.value());
+                                for (var item : initial.work())
+                                    tx.schedule(
+                                            item.queue(),
+                                            item.workId(),
+                                            item.readyAt(),
+                                            item.value());
+                                return null;
+                            });
+            if (prior != null) existing.put(seed.scope(), prior);
+        }
+        return existing;
+    }
+
+    /** Claim selected ready work while the corresponding scope is locked. */
+    default <T> List<T> claimReady(
+            String queue, int limit, BiFunction<Work, Transaction, T> claim) {
+        var claimed = new ArrayList<T>();
+        for (var work : ready(queue, limit)) {
+            var result =
+                    transaction(
+                            work.scope(),
+                            "work.claim-ready",
+                            work.workId(),
+                            tx -> claim.apply(work, tx));
+            if (result != null) claimed.add(result);
+        }
+        return claimed;
+    }
+
+    /**
+     * Claim ready scopes and optionally prefetch the immutable parts needed by the callback.
+     * The selector only observes the locked root. Each callback must remain correct without a cache.
+     */
+    default <T> List<T> claimReady(
+            String queue,
+            int limit,
+            Function<JsonNode, List<String>> parts,
+            BiFunction<Work, Transaction, T> claim) {
+        return claimReady(queue, limit, claim);
+    }
+
+    /** Apply independent scope mutations, acquiring scopes in the supplied order. */
+    default <T> List<T> mutateScopes(
+            List<String> scopes, String operation, BiFunction<String, Transaction, T> change) {
+        var results = new ArrayList<T>();
+        for (var scope : scopes)
+            results.add(transaction(scope, operation, scope, tx -> change.apply(scope, tx)));
+        return results;
     }
 
     /** Indexed, bounded discovery using authoritative store time; does not grant ownership. */

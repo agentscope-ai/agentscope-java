@@ -36,6 +36,9 @@ public interface TaskRepository {
     /** RuntimeContext flag for callers that retain execution ownership and collect results themselves. */
     String SUPPRESS_COMPLETION_CALLBACK = "harness.suppressTaskCompletionCallback";
 
+    /** Task ID whose legacy completion callback should deliver its result without a wakeup. */
+    String QUIET_COMPLETION_TASK_ID = "harness.quietCompletionTaskId";
+
     /**
      * Retrieve a background task by session and task ID, or {@code null} if not found.
      *
@@ -153,10 +156,15 @@ public interface TaskRepository {
     record TaskSummaryEntry(BackgroundTask task, boolean delivered) {}
 
     /**
-     * Registers a callback invoked when any task reaches a terminal state (COMPLETED or FAILED).
-     * Used by {@link io.agentscope.harness.agent.middleware.SubagentsMiddleware} to push results
-     * to the session inbox and enqueue a wakeup signal. The {@code result} argument is {@code null}
-     * for failed tasks.
+     * Registers a callback invoked when any task reaches a terminal state (COMPLETED, FAILED, or
+     * CANCELLED). Used by {@link io.agentscope.harness.agent.middleware.SubagentsMiddleware} to
+     * push results to the session inbox and enqueue a wakeup signal. The {@code result} argument is
+     * {@code null} for failed and cancelled tasks. Use {@link TaskSettledCallback} to also receive
+     * the terminal status, the error and the task's wakeup policy.
+     *
+     * <p>Through {@link TaskSettledCallback}, {@code status} is always the status on record. When
+     * a completed task's terminal state cannot be persisted, the callback reports the non-terminal
+     * status on record together with the result, so the in-memory result is not lost.
      *
      * <p>Callers retaining execution ownership can set {@link #SUPPRESS_COMPLETION_CALLBACK}
      * in their RuntimeContext to suppress inbox/wakeup callbacks while preserving durable results.
@@ -172,10 +180,7 @@ public interface TaskRepository {
         // no-op
     }
 
-    /**
-     * Callback invoked when a background task reaches a terminal state (COMPLETED or FAILED).
-     * {@code result} is {@code null} when the task failed.
-     */
+    /** Callback for completed or failed tasks; {@code result} is null on failure. */
     @FunctionalInterface
     interface TaskCompletionCallback {
         void onCompleted(
@@ -184,5 +189,94 @@ public interface TaskRepository {
                 String subAgentId,
                 String sessionId,
                 String result);
+
+        /** Receives the task's optional wakeup policy when the repository supports it. */
+        default void onCompleted(
+                RuntimeContext rc,
+                String taskId,
+                String subAgentId,
+                String sessionId,
+                String result,
+                Boolean wakeOnCompletion) {
+            onCompleted(rc, taskId, subAgentId, sessionId, result);
+        }
+
+        /**
+         * Receives the terminal status and error while forwarding the wakeup policy; repositories
+         * that only distinguish completion keep their wakeup-aware route.
+         */
+        default void onSettled(
+                RuntimeContext rc,
+                String taskId,
+                String subAgentId,
+                String sessionId,
+                TaskStatus status,
+                String result,
+                String errorMessage,
+                Boolean wakeOnCompletion) {
+            onCompleted(rc, taskId, subAgentId, sessionId, result, wakeOnCompletion);
+        }
+    }
+
+    /** A callback whose inbox delivery and wakeup can be controlled independently. */
+    @FunctionalInterface
+    interface WakeupAwareTaskCompletionCallback extends TaskCompletionCallback {
+        @Override
+        default void onCompleted(
+                RuntimeContext rc,
+                String taskId,
+                String subAgentId,
+                String sessionId,
+                String result) {
+            Boolean requested =
+                    rc != null && taskId != null && taskId.equals(rc.get(QUIET_COMPLETION_TASK_ID))
+                            ? Boolean.FALSE
+                            : null;
+            onCompleted(rc, taskId, subAgentId, sessionId, result, requested);
+        }
+
+        @Override
+        void onCompleted(
+                RuntimeContext rc,
+                String taskId,
+                String subAgentId,
+                String sessionId,
+                String result,
+                Boolean wakeOnCompletion);
+    }
+
+    /** Terminal callback; register through {@link TaskRepository#setCompletionCallback}. */
+    @FunctionalInterface
+    interface TaskSettledCallback extends WakeupAwareTaskCompletionCallback {
+        @Override
+        void onSettled(
+                RuntimeContext rc,
+                String taskId,
+                String subAgentId,
+                String sessionId,
+                TaskStatus status,
+                String result,
+                String errorMessage,
+                Boolean wakeOnCompletion);
+
+        /** Legacy repositories only distinguish failures by a null result and provide no error. */
+        @Override
+        default void onCompleted(
+                RuntimeContext rc,
+                String taskId,
+                String subAgentId,
+                String sessionId,
+                String result,
+                Boolean wakeOnCompletion) {
+            onSettled(
+                    rc,
+                    taskId,
+                    subAgentId,
+                    sessionId,
+                    result != null ? TaskStatus.COMPLETED : TaskStatus.FAILED,
+                    result,
+                    null,
+                    wakeOnCompletion);
+        }
     }
 }

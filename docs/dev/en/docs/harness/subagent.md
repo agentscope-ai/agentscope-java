@@ -126,6 +126,20 @@ The parent creates a subagent with `agent_spawn`; the key knob is `timeout_secon
 - `timeout_seconds > 0` (default 30, max 600) — **synchronous** call; the parent blocks on this step, result returns as the tool result. By default, when the wait expires the in-flight run is **promoted** to a background task (`status: timeout_promoted` + `task_id`) and keeps running.
 - `timeout_seconds = 0` — **background** call; returns a `task_id` immediately, subagent runs in the background.
 
+Both `agent_spawn` and `agent_send` accept the optional boolean `wake_on_completion` per task.
+
+- Omit it to inherit the host's behavior. Existing task records without the field do the same.
+- Set it to `true` to request a new turn for an idle parent session when the task finishes. This requires the host to allow completion callbacks and wire the `MessageBus` and `WakeupDispatcher`. If the current turn sees the result on a later reasoning step, the dispatcher skips the wakeup. If the final model call started before the result arrived, the dispatcher can start a follow-up turn once the session is idle.
+- Set it to `false` to skip the wakeup. Task status and results remain available through `task_output` and are still eligible for delivery during subsequent reasoning.
+
+When `asyncToolTimeout` offloads a call, a subagent's acceptance or timeout-promotion receipt stays available in the inbox. The subagent's terminal result owns the wakeup. Another tool in the same batch can still wake the session. Custom task repositories using the five-argument completion callback should pass back the task's submission `RuntimeContext`. Repositories restoring tasks can persist the policy and pass it to the six-argument callback.
+
+For Durable execution, list workers with `SubagentDeclaration.async(...)` on a `HarnessAgent.definition(...)` and register the root. The host installs the Job tools and can recover interrupted work. See [Durable Harness](/dev/en/docs/durable/super-agent/jobs#detached-jobs).
+
+With a shared workspace bus, upgrade the dispatchers and the Harness processes that read the completion inbox before upgrading the processes that publish completions. Existing wakeup queue entries are still drained during the upgrade.
+
+The setting also applies when a local task is promoted after a synchronous timeout, or when a remote task keeps running after the synchronous wait expires. The application's `TaskRepository.SUPPRESS_COMPLETION_CALLBACK` runtime context flag takes precedence, suppressing both the inbox hint and the wakeup while keeping the stored result available.
+
 When a local subagent returns `GenerateReason.MAX_ITERATIONS`, its result is marked `status: max_iterations` and explicitly identified as partial, preserving all text and document references. This applies to synchronous replies, background results and timeout-promoted results. The tool result remains successful and the background task lifecycle remains `COMPLETED`; these mean execution returned, not that the requested work is complete. Other replies and inherited iteration budgets are unchanged. Remote tasks without a protocol-provided generation reason are not inferred from reply text.
 
 **Force sync via `RuntimeContext`.** Application code can put `AgentSpawnTool.CTX_FORCE_SYNC = true` on the current call's `RuntimeContext` to override the LLM's async choice, and optionally `CTX_FORCE_SYNC_TIMEOUT_SECONDS` for a hard wait budget (seconds):
@@ -171,6 +185,8 @@ The message bus signals availability for idle-session wakeups and no-argument `w
 Automatic delivery and wait barriers include the full output of each result they return. Task status summaries report execution state. Retrieve the task's output when the summary alone cannot answer your question.
 
 `task_output` returns the full result of a completed task.
+
+Message-bus notifications distinguish `FAILED` tasks from successful completion and report a fixed error category (execution failure) instead of the raw exception message, which may contain sensitive data; the full error remains available through the task record via `task_output`. Cancelled tasks are announced as `CANCELLED`, matching the persisted terminal state. When the terminal state could not be persisted, no terminal status is announced: a completed result is still delivered once with a notice that it is not on record, while an unrecorded failure or cancellation is not announced. The five-argument `TaskRepository.TaskCompletionCallback` remains compatible; use `TaskRepository.TaskSettledCallback` with the same `setCompletionCallback` method to receive status, error details and the task's `wake_on_completion` policy. Custom repositories should call `onSettled` after persisting the terminal state; legacy `onCompleted` calls retain their null-result failure convention but cannot supply error details.
 
 ### Background task tools
 
@@ -374,6 +390,13 @@ Useful when "halfway through, the agent realizes it needs a new kind of helper".
 - **Streaming forwarding**: during the parent's `stream()`, intermediate events from synchronous subagents are forwarded back into the parent's `Flux` live (with source tags); see [Subagent streaming](#subagent-streaming) below.
 
 ## Remote subagent
+
+For a Standalone parent, keep the Session on the same running instance to preserve its
+in-process task handles and Gateway serialization. With a persistent workspace, a subsequent task
+lookup can resume polling an already accepted remote `/tasks` task by its saved `task_id`. This
+lookup can also recover a completed result. The parent needs an active poller for Gateway wakeup,
+and a local child executor is tied to the process that started it. For background reconciliation and
+wakeup after parent restarts, use [Durable remote subagent jobs](/dev/en/docs/durable/super-agent/remote-workers#remote-subagent-jobs).
 
 Just set `url` + optional `headers` and the subagent runs through a remote HTTP service (Agent Protocol):
 

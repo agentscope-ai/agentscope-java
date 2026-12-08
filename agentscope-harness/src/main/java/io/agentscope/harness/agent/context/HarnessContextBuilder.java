@@ -22,6 +22,7 @@ import io.agentscope.core.internal.PromptCacheMetadata;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.middleware.ModelCallInput;
@@ -56,6 +57,9 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
     /** Source id of the context item that carries the rendered skill catalog. */
     public static final String SKILL_CATALOG_SOURCE_ID = "harness:skills";
 
+    /** Source id of the context item that carries the session id and the resolved date. */
+    public static final String SESSION_STATE_SOURCE_ID = "harness:session-state";
+
     private static final String ORIGINAL_SYSTEM_INPUTS =
             "agentscope.context.original_system_inputs";
 
@@ -67,9 +71,11 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
     private static final long FALLBACK_INPUT_TOKENS = 64_000;
 
     private static final String SKILL_CATALOG = "skill_catalog";
+    private static final String SESSION_STATE = "session_state";
     private static final List<String> MATERIAL_KINDS =
             List.of(
                     "harness_instructions",
+                    SESSION_STATE,
                     "runtime_materials",
                     "workspace_materials",
                     SKILL_CATALOG);
@@ -493,7 +499,7 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                                     .filter(item -> kind.equals(materialKind(item)))
                                     .toList());
             if (text.isBlank()) continue;
-            boolean system = "harness_instructions".equals(kind);
+            boolean system = "harness_instructions".equals(kind) || SESSION_STATE.equals(kind);
             messages.add(
                     Msg.builder()
                             .id("harness:" + kind)
@@ -520,10 +526,13 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
     private static String materialKind(ContextItem item) {
         return switch (item.placement()) {
             case SYSTEM -> "harness_instructions";
-            case RUNTIME ->
-                    SKILL_CATALOG_SOURCE_ID.equals(item.sourceId())
-                            ? SKILL_CATALOG
-                            : "runtime_materials";
+            case RUNTIME -> {
+                // The session id and date are framework control state, not business runtime data.
+                if (SESSION_STATE_SOURCE_ID.equals(item.sourceId())) yield SESSION_STATE;
+                yield SKILL_CATALOG_SOURCE_ID.equals(item.sourceId())
+                        ? SKILL_CATALOG
+                        : "runtime_materials";
+            }
             case REFERENCE -> "workspace_materials";
         };
     }
@@ -546,7 +555,13 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
         return purpose == Purpose.REASONING ? project(input, snapshot) : input;
     }
 
-    /** Stable layout: system, skills, conversation, pending deliveries, state, references. */
+    /**
+     * Stable layout: system, skills, conversation, pending deliveries, state, references. Inside
+     * the system message, volatile framework state (session facts and middleware-supplied state)
+     * merges into a trailing text block after the stable instruction prefix so both automatic
+     * prefix caches and explicit system-level cache breakpoints keep the stable instructions
+     * cacheable.
+     */
     private static ModelCallInput layout(ModelCallInput input, List<Msg> canonical) {
         return layout(input, canonical, true);
     }
@@ -561,29 +576,58 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                         .equals(systems.get(0).getMetadata().get(Msg.METADATA_REMINDER_KIND))) {
             ordered.add(systems.get(0));
         } else if (!systems.isEmpty()) {
-            List<String> content = new ArrayList<>();
+            List<String> stableContent = new ArrayList<>();
+            List<String> sessionContent = new ArrayList<>();
+            List<String> middlewareContent = new ArrayList<>();
             List<Msg> originals = new ArrayList<>();
+            Msg metadataSource = null;
             for (Msg msg : systems) {
                 // SYSTEM messages are validated to text blocks only, so the text content is
                 // the whole content.
                 String text = msg.getTextContent();
-                if (!text.isEmpty()) content.add(text);
-                if (!"harness_instructions"
-                        .equals(msg.getMetadata().get(Msg.METADATA_REMINDER_KIND)))
+                Object kind = msg.getMetadata().get(Msg.METADATA_REMINDER_KIND);
+                if (sessionState(msg)) {
+                    if (!text.isEmpty()) sessionContent.add(text);
+                } else if (middlewareState(msg)) {
+                    if (!text.isEmpty()) middlewareContent.add(text);
                     originals.add(msg);
+                } else {
+                    if (metadataSource == null) metadataSource = msg;
+                    if (!text.isEmpty()) stableContent.add(text);
+                    if (!"harness_instructions".equals(kind)) originals.add(msg);
+                }
             }
-            Map<String, Object> metadata = new LinkedHashMap<>(systems.get(0).getMetadata());
+            if (metadataSource == null) metadataSource = systems.get(0);
+            List<String> volatileContent =
+                    new ArrayList<>(sessionContent.size() + middlewareContent.size());
+            volatileContent.addAll(sessionContent);
+            volatileContent.addAll(middlewareContent);
+            String stableText = String.join("\n\n", stableContent);
+            String volatileText = String.join("\n\n", volatileContent);
+            Map<String, Object> metadata = new LinkedHashMap<>(metadataSource.getMetadata());
+            metadata.remove(MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS);
             metadata.put(Msg.METADATA_SYNTHETIC, true);
             metadata.put(Msg.METADATA_REMINDER_KIND, "compiled_system");
             metadata.put(ORIGINAL_SYSTEM_INPUTS, List.copyOf(originals));
-            ordered.add(
+            Msg.Builder systemBuilder =
                     Msg.builder()
                             .id("harness:system")
                             .role(MsgRole.SYSTEM)
                             .name("system")
-                            .textContent(String.join("\n\n", content))
-                            .metadata(metadata)
-                            .build());
+                            .metadata(metadata);
+            if (!stableText.isEmpty() && !volatileText.isEmpty()) {
+                metadata.put(MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS, 1);
+                systemBuilder.content(
+                        List.of(
+                                TextBlock.builder().text(stableText).build(),
+                                TextBlock.builder().text(volatileText).build()));
+            } else if (!volatileText.isEmpty()) {
+                metadata.put(MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS, 0);
+                systemBuilder.textContent(volatileText);
+            } else {
+                systemBuilder.textContent(stableText);
+            }
+            ordered.add(systemBuilder.build());
         }
         List<Msg> deliveries = new ArrayList<>();
         List<Msg> state = new ArrayList<>();
@@ -708,6 +752,18 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
     private static boolean synthetic(Msg msg) {
         return msg.getMetadata() != null
                 && Boolean.TRUE.equals(msg.getMetadata().get(Msg.METADATA_SYNTHETIC));
+    }
+
+    /** Synthetic SYSTEM messages outside compiled/material kinds are middleware state. */
+    private static boolean middlewareState(Msg msg) {
+        if (!synthetic(msg)) return false;
+        String kind = String.valueOf(msg.getMetadata().get(Msg.METADATA_REMINDER_KIND));
+        return !"compiled_system".equals(kind) && !MATERIAL_KINDS.contains(kind);
+    }
+
+    private static boolean sessionState(Msg msg) {
+        return synthetic(msg)
+                && SESSION_STATE.equals(msg.getMetadata().get(Msg.METADATA_REMINDER_KIND));
     }
 
     private static String escape(String text) {

@@ -1,0 +1,131 @@
+<div className="agentscope-landing as-showcase" lang="en">
+
+<section className="as-hero" aria-labelledby="home-title">
+<div className="as-shell">
+<div className="as-hero-copy">
+<h1 id="home-title">Build durable agents<br /> for long-running tasks.</h1>
+<p>AgentScope lets enterprise agents execute long-running tasks across nodes and resume from a checkpoint after an interruption.</p>
+<div className="as-actions">
+<a className="as-button as-primary" href={quickStart}>Start building<span aria-hidden="true">→</span></a>
+<a className="as-button" href={overview}>Read the docs</a>
+</div>
+</div>
+</div>
+<div className="as-hero-art">
+<div className="as-architecture" role="img" aria-label="Agent apps reach Durable through the API or HTTP/SSE. Durable supports long-running tasks and async tools with a Brain-Hands architecture. Durable connects to Harness, which manages context, subagents, skills, and planning. The Agent Loop repeats three steps: reason, act, observe.">
+<span className="as-entry">Agent apps</span>
+<span className="as-access">API · HTTP/SSE</span>
+<div className="as-layer as-durable"><strong>Durable</strong><span>Long-running tasks<br />Async tools<br />Brain-Hands architecture</span></div>
+<div className="as-layer as-harness"><strong>Harness</strong><span>Context · Subagents<br />Skills · Planning</span></div>
+<div className="as-layer as-loop"><strong>Agent Loop</strong><span>Reason → Act → Observe</span></div>
+</div>
+</div>
+</section>
+
+<section className="as-features" aria-labelledby="features-title">
+<div className="as-shell as-features-heading">
+<h2 id="features-title">Three layers of an agent</h2>
+</div>
+
+<section id="durable" className="as-feature" aria-labelledby="feature-3">
+<div className="as-shell as-feature-grid">
+<div className="as-feature-copy">
+<h3 id="feature-3">Durable</h3>
+<p>With Durable Execution, a task can continue after the request ends or pause to wait for human approval or a tool result. If a worker fails, another can resume the task from a compatible checkpoint. Your application can track progress with the same task ID.</p>
+<a className="as-button" href="/v2.1.0-beta2/en/docs/durable/index">Explore durable execution<span aria-hidden="true">→</span></a>
+</div>
+<div className="as-diagram">
+<img src="/imgs/home/durable-detail.svg" alt="Brain persists task state and sends tool calls to Hands. Hands runs asynchronous tools and returns their results to Brain." width="480" height="300" loading="lazy" />
+</div>
+</div>
+</section>
+
+<section id="harness" className="as-feature" aria-labelledby="feature-2">
+<div className="as-shell as-feature-grid">
+<div className="as-feature-copy">
+<h3 id="feature-2">Harness</h3>
+<p>Harness keeps context focused on the current step and helps agents plan and track multi-step work. Agents can load Skills to reuse procedures and delegate independent tasks to specialist subagents.</p>
+<a className="as-button" href={harness}>Explore Harness<span aria-hidden="true">→</span></a>
+</div>
+<div className="as-diagram">
+<img src="/imgs/home/harness-detail.svg" alt="Context, planning, and skills guide the agent loop through Harness. Harness delegates work to subagents." width="480" height="300" loading="lazy" />
+</div>
+</div>
+</section>
+
+<section id="agent-loop" className="as-feature" aria-labelledby="feature-1">
+<div className="as-shell as-feature-grid">
+<div className="as-feature-copy">
+<h3 id="feature-1">Agent Loop</h3>
+<p>The agent reasons about the task, calls tools when needed, and observes the results. It uses what it learns to choose another tool, adjust its approach, or answer.</p>
+<a className="as-button" href={agentLoop}>Explore the agent loop<span aria-hidden="true">→</span></a>
+</div>
+<div className="as-diagram">
+<img src="/imgs/home/agent-loop-detail.svg" alt="Reason, Act, and Observe form a loop. A tool result becomes input to the next decision." width="480" height="300" loading="lazy" />
+</div>
+</div>
+</section>
+
+</section>
+
+<div className="as-shell as-resources">
+
+<div className="hs-adoption">
+
+<div className="hs-adoption__eyebrow">
+ <span className="hs-adoption__eyebrow-dot"></span>Battle-tested in Production
+</div>
+
+<div className="hs-adoption__stats">
+
+<div className="hs-stat">
+ <span className="hs-stat__val">Alibaba Group</span> <span className="hs-stat__label">in production across 13+ business units</span>
+</div>
+
+<div className="hs-stat">
+ <span className="hs-stat__val">Open Source Community</span> <span className="hs-stat__label">adopted by industry leaders across 10+ sectors via open source &amp; Alibaba Cloud</span>
+</div>
+
+</div>
+
+<div className="hs-adoption__row">
+ <span className="hs-adoption__row-label">Alibaba Group</span>
+<div className="hs-marquee">
+
+<div className="hs-marquee__track">
+ <span className="hs-marquee__group"> <span className="hs-tag">Fliggy</span><span className="hs-tag">Taobao Instant Commerce</span><span className="hs-tag">Whale Entertainment</span><span className="hs-tag">AIDC</span><span className="hs-tag">Alibaba Holding</span><span className="hs-tag">Taotian Trade</span><span className="hs-tag">Taobao App</span><span className="hs-tag">1688</span><span className="hs-tag">Qwen App</span><span className="hs-tag">Amap</span><span className="hs-tag">Alibaba Cloud</span><span className="hs-tag">Ant International</span><span className="hs-tag">Ant Global Payments</span><span className="hs-tag hs-tag--more">…</span> </span> <span className="hs-marquee__group" aria-hidden="true"> <span className="hs-tag">Fliggy</span><span className="hs-tag">Taobao Instant Commerce</span><span className="hs-tag">Whale Entertainment</span><span className="hs-tag">AIDC</span><span className="hs-tag">Alibaba Holding</span><span className="hs-tag">Taotian Trade</span><span className="hs-tag">Taobao App</span><span className="hs-tag">1688</span><span className="hs-tag">Qwen App</span><span className="hs-tag">Amap</span><span className="hs-tag">Alibaba Cloud</span><span className="hs-tag">Ant International</span><span className="hs-tag">Ant Global Payments</span><span className="hs-tag hs-tag--more">…</span> </span>
+</div>
+
+</div>
+
+</div>
+
+<div className="hs-adoption__row">
+ <span className="hs-adoption__row-label">Open Source · Cloud</span>
+<div className="hs-marquee hs-marquee--reverse">
+
+<div className="hs-marquee__track">
+ <span className="hs-marquee__group"> <span className="hs-tag">Finance</span><span className="hs-tag">Transportation &amp; Logistics</span><span className="hs-tag">Retail</span><span className="hs-tag">Manufacturing</span><span className="hs-tag">Energy</span><span className="hs-tag">Healthcare</span><span className="hs-tag">Education &amp; Gov Media</span><span className="hs-tag">Internet</span><span className="hs-tag">SaaS</span><span className="hs-tag">Consulting</span><span className="hs-tag hs-tag--more">and more industry leaders</span> </span> <span className="hs-marquee__group" aria-hidden="true"> <span className="hs-tag">Finance</span><span className="hs-tag">Transportation &amp; Logistics</span><span className="hs-tag">Retail</span><span className="hs-tag">Manufacturing</span><span className="hs-tag">Energy</span><span className="hs-tag">Healthcare</span><span className="hs-tag">Education &amp; Gov Media</span><span className="hs-tag">Internet</span><span className="hs-tag">SaaS</span><span className="hs-tag">Consulting</span><span className="hs-tag hs-tag--more">and more industry leaders</span> </span>
+</div>
+
+</div>
+
+</div>
+
+</div>
+
+<section className="hs-home-faq" aria-labelledby="faq-title">
+<h2 id="faq-title">Before you start</h2>
+<div><details className="hs-faq-item"><summary>When should I use Harness?</summary><p>Use the Agent Loop when a model and a few tools are enough. Add Harness when your agent needs to keep track of a plan, share a workspace, or delegate parts of a task to subagents.</p></details>
+<details className="hs-faq-item"><summary>What happens if a worker restarts during a tool call?</summary><p>When Durable dispatches a tool call to Hands, it records the execution ID with a checkpoint. A compatible worker can take over, use that ID to continue waiting for the result, or continue reasoning with a result already on record.</p></details>
+<details className="hs-faq-item"><summary>Can I start locally and deploy across workers later?</summary><p>Start locally with SQLite. For a distributed deployment, Brain instances share a PostgreSQL database. You can deploy Hands workers in the networks where their tools need to run.</p></details></div>
+</section>
+
+<div className="as-release">
+<span>{release}</span>
+<a href={integration}>Integration guides <span aria-hidden="true">→</span></a>
+<a href={source}>Source on GitHub <span aria-hidden="true">↗</span></a>
+</div>
+
+</div>
+</div>

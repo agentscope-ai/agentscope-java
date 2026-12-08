@@ -9,8 +9,8 @@
         <version>${revision}</version>
     </parent>
     <artifactId>agentscope-durable-worker</artifactId>
-    <name>AgentScope Durable - Reliable Tool Execution and Delivery</name>
-    <description>Caller-side persistent queue delivery and Hands execution, recovery and batching; embeddable in application hosts</description>
+    <name>AgentScope Durable - Hands Tool Execution</name>
+    <description>Hands execution, recovery and outbound SSE delivery; embeddable in application hosts</description>
     <dependencies>
         <dependency>
             <groupId>io.agentscope</groupId>

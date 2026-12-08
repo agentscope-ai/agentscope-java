@@ -15,12 +15,19 @@
  */
 package io.agentscope.extensions.sandbox.agentrun;
 
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
+import io.agentscope.harness.agent.sandbox.snapshot.SandboxSnapshot;
 import org.junit.jupiter.api.Test;
 
 class AgentRunSandboxShutdownTest {
@@ -67,5 +74,32 @@ class AgentRunSandboxShutdownTest {
 
         verify(mcp, times(1)).close();
         verify(http, times(1)).deleteSandbox("sbx-owned");
+    }
+
+    @Test
+    void closeAfterFailedStartSkipsNasSyncAndSnapshotPersistence() throws Exception {
+        AgentRunMcpChannel mcp = mock(AgentRunMcpChannel.class);
+        AgentRunDataPlaneHttp http = mock(AgentRunDataPlaneHttp.class);
+        RuntimeException connectFailure = new RuntimeException("mcp connect failed");
+        doThrow(connectFailure).when(mcp).connect();
+
+        SandboxSnapshot snapshot = mock(SandboxSnapshot.class);
+        when(snapshot.isPersistenceEnabled()).thenReturn(true);
+
+        AgentRunSandboxState state = state("sbx-nas", true);
+        state.setWorkspaceOnNas(true);
+        state.setSnapshot(snapshot);
+
+        AgentRunSandbox sandbox = new AgentRunSandbox(state, options(), http, mcp);
+
+        RuntimeException thrown = assertThrows(RuntimeException.class, sandbox::start);
+        assertSame(connectFailure, thrown);
+
+        sandbox.close();
+
+        verify(mcp, never()).exec(any(), any(), anyInt());
+        verify(snapshot, never()).persist(any());
+        verify(mcp, times(1)).close();
+        verify(http, times(1)).deleteSandbox("sbx-nas");
     }
 }

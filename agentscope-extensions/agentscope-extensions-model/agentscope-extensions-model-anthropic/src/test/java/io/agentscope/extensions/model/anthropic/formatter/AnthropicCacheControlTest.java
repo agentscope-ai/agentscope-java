@@ -295,6 +295,174 @@ class AnthropicCacheControlTest {
             assertTrue(params.system().get().isString());
             assertEquals("You are helpful.", params.system().get().asString());
         }
+
+        @Test
+        @DisplayName("should preserve stable cache breakpoint when system has volatile suffix")
+        void splitSystemPrefixCachesOnlyStableBlock() {
+            Msg running =
+                    Msg.builder()
+                            .role(MsgRole.SYSTEM)
+                            .content(
+                                    List.of(
+                                            TextBlock.builder()
+                                                    .text("Stable instructions.")
+                                                    .build(),
+                                            TextBlock.builder()
+                                                    .text(
+                                                            "<RUNTIME_STATE>\n"
+                                                                    + "status: running\n"
+                                                                    + "</RUNTIME_STATE>")
+                                                    .build()))
+                            .metadata(Map.of(MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS, 1))
+                            .build();
+            Msg completed =
+                    Msg.builder()
+                            .role(MsgRole.SYSTEM)
+                            .content(
+                                    List.of(
+                                            TextBlock.builder()
+                                                    .text("Stable instructions.")
+                                                    .build(),
+                                            TextBlock.builder()
+                                                    .text(
+                                                            "<RUNTIME_STATE>\n"
+                                                                    + "status: completed\n"
+                                                                    + "</RUNTIME_STATE>")
+                                                    .build()))
+                            .metadata(Map.of(MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS, 1))
+                            .build();
+
+            MessageCreateParams.Builder runningBuilder = createBuilder();
+            formatter.applySystemMessage(runningBuilder, List.of(running), true);
+            List<TextBlockParam> runningBlocks =
+                    runningBuilder.build().system().get().asTextBlockParams();
+
+            MessageCreateParams.Builder completedBuilder = createBuilder();
+            formatter.applySystemMessage(completedBuilder, List.of(completed), true);
+            List<TextBlockParam> completedBlocks =
+                    completedBuilder.build().system().get().asTextBlockParams();
+
+            assertEquals(2, runningBlocks.size());
+            assertEquals(2, completedBlocks.size());
+            assertEquals("Stable instructions.", runningBlocks.get(0).text());
+            assertEquals(runningBlocks.get(0), completedBlocks.get(0));
+            assertTrue(runningBlocks.get(0).cacheControl().isPresent());
+            assertFalse(runningBlocks.get(1).cacheControl().isPresent());
+            assertTrue(runningBlocks.get(1).text().contains("status: running"));
+            assertTrue(completedBlocks.get(1).text().contains("status: completed"));
+            assertFalse(completedBlocks.get(1).cacheControl().isPresent());
+        }
+
+        @Test
+        @DisplayName("should apply configured cache TTL only to the stable system prefix block")
+        void splitSystemPrefixPreservesCacheTtl() {
+            formatter.cacheTtl("1h");
+            Msg system =
+                    Msg.builder()
+                            .role(MsgRole.SYSTEM)
+                            .content(
+                                    List.of(
+                                            TextBlock.builder()
+                                                    .text("Stable instructions.")
+                                                    .build(),
+                                            TextBlock.builder().text("Volatile state.").build()))
+                            .metadata(Map.of(MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS, 1))
+                            .build();
+
+            MessageCreateParams.Builder builder = createBuilder();
+            formatter.applySystemMessage(builder, List.of(system), true);
+            List<TextBlockParam> blocks = builder.build().system().get().asTextBlockParams();
+
+            assertEquals(2, blocks.size());
+            assertEquals("1h", blocks.get(0).cacheControl().get().ttl().get().asString());
+            assertFalse(blocks.get(1).cacheControl().isPresent());
+        }
+
+        @Test
+        @DisplayName("should keep plain multi-block system as single cached block without metadata")
+        void multiBlockSystemWithoutPrefixMetadataStaysSingleCachedBlock() {
+            Msg system =
+                    Msg.builder()
+                            .role(MsgRole.SYSTEM)
+                            .content(
+                                    List.of(
+                                            TextBlock.builder().text("Part one.").build(),
+                                            TextBlock.builder().text("Part two.").build()))
+                            .build();
+
+            MessageCreateParams.Builder builder = createBuilder();
+            formatter.applySystemMessage(builder, List.of(system), true);
+            List<TextBlockParam> blocks = builder.build().system().get().asTextBlockParams();
+
+            assertEquals(1, blocks.size());
+            assertEquals("Part one.\nPart two.", blocks.get(0).text());
+            assertTrue(blocks.get(0).cacheControl().isPresent());
+        }
+
+        @Test
+        @DisplayName("should fall back to single cached block when prefix block count is invalid")
+        void invalidPrefixBlockCountFallsBackToSingleBlock() {
+            Msg system =
+                    Msg.builder()
+                            .role(MsgRole.SYSTEM)
+                            .content(
+                                    List.of(
+                                            TextBlock.builder().text("Part one.").build(),
+                                            TextBlock.builder().text("Part two.").build()))
+                            .metadata(Map.of(MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS, 2))
+                            .build();
+
+            MessageCreateParams.Builder builder = createBuilder();
+            formatter.applySystemMessage(builder, List.of(system), true);
+            List<TextBlockParam> blocks = builder.build().system().get().asTextBlockParams();
+
+            assertEquals(1, blocks.size());
+            assertEquals("Part one.\nPart two.", blocks.get(0).text());
+            assertTrue(blocks.get(0).cacheControl().isPresent());
+        }
+
+        @Test
+        @DisplayName("should omit system cache breakpoint when prefix block count is zero")
+        void zeroPrefixBlockCountSkipsSystemBreakpoint() {
+            Msg volatileOnly =
+                    Msg.builder()
+                            .role(MsgRole.SYSTEM)
+                            .textContent("<RUNTIME_STATE>\nstatus: running\n</RUNTIME_STATE>")
+                            .metadata(Map.of(MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS, 0))
+                            .build();
+
+            MessageCreateParams.Builder builder = createBuilder();
+            formatter.applySystemMessage(builder, List.of(volatileOnly), true);
+            List<TextBlockParam> blocks = builder.build().system().get().asTextBlockParams();
+
+            assertEquals(1, blocks.size());
+            assertTrue(blocks.get(0).text().contains("status: running"));
+            assertFalse(blocks.get(0).cacheControl().isPresent());
+        }
+
+        @Test
+        @DisplayName("should emit plain string when split system has cache control disabled")
+        void splitSystemPlainWhenDisabled() {
+            Msg system =
+                    Msg.builder()
+                            .role(MsgRole.SYSTEM)
+                            .content(
+                                    List.of(
+                                            TextBlock.builder()
+                                                    .text("Stable instructions.")
+                                                    .build(),
+                                            TextBlock.builder().text("Volatile state.").build()))
+                            .metadata(Map.of(MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS, 1))
+                            .build();
+
+            MessageCreateParams.Builder builder = createBuilder();
+            formatter.applySystemMessage(builder, List.of(system), false);
+
+            MessageCreateParams params = builder.build();
+            assertTrue(params.system().isPresent());
+            assertTrue(params.system().get().isString());
+            assertEquals("Stable instructions.\nVolatile state.", params.system().get().asString());
+        }
     }
 
     @Nested
@@ -542,6 +710,64 @@ class AnthropicCacheControlTest {
                             .ttl()
                             .get()
                             .asString());
+        }
+
+        @Test
+        @DisplayName("split system prefix honors explicit directives and revocable budget")
+        void splitSystemPrefixHonorsExplicitDirectivesAndBudget() {
+            Msg splitDisabled =
+                    Msg.builder()
+                            .role(MsgRole.SYSTEM)
+                            .content(
+                                    List.of(
+                                            TextBlock.builder().text("Stable").build(),
+                                            TextBlock.builder().text("Volatile").build()))
+                            .metadata(
+                                    Map.of(
+                                            MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS,
+                                            1,
+                                            MessageMetadataKeys.CACHE_CONTROL,
+                                            false))
+                            .build();
+            MessageCreateParams.Builder disabledBuilder = createBuilder();
+            formatter.applySystemMessage(disabledBuilder, List.of(splitDisabled), true);
+            assertTrue(disabledBuilder.build().system().orElseThrow().isString());
+
+            Msg splitPinned =
+                    splitDisabled.withMetadata(
+                            Map.of(
+                                    MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS,
+                                    1,
+                                    MessageMetadataKeys.CACHE_CONTROL,
+                                    true));
+            MessageCreateParams.Builder pinnedBuilder = createBuilder();
+            formatter.applySystemMessage(pinnedBuilder, List.of(splitPinned), false);
+            List<TextBlockParam> pinnedBlocks =
+                    pinnedBuilder.build().system().orElseThrow().asTextBlockParams();
+            assertEquals(2, pinnedBlocks.size());
+            assertTrue(pinnedBlocks.get(0).cacheControl().isPresent());
+            assertFalse(pinnedBlocks.get(1).cacheControl().isPresent());
+
+            Msg splitAuto =
+                    splitDisabled.withMetadata(
+                            Map.of(MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS, 1));
+            MessageCreateParams.Builder autoBuilder = createBuilder();
+            formatter.applySystemMessage(autoBuilder, List.of(splitAuto), true);
+            List<MessageParam> fourExplicitMessages =
+                    formatter.format(
+                            List.of(
+                                    msgWithCache(MsgRole.USER, "1", true),
+                                    msgWithCache(MsgRole.ASSISTANT, "2", true),
+                                    msgWithCache(MsgRole.USER, "3", true),
+                                    msgWithCache(MsgRole.ASSISTANT, "4", true)));
+            MessageCreateParams budgeted =
+                    AnthropicToolsHelper.applyCacheControlBudget(
+                            autoBuilder.build(), fourExplicitMessages, formatter);
+            List<TextBlockParam> budgetedBlocks =
+                    budgeted.system().orElseThrow().asTextBlockParams();
+            assertEquals(2, budgetedBlocks.size());
+            assertFalse(budgetedBlocks.get(0).cacheControl().isPresent());
+            assertFalse(budgetedBlocks.get(1).cacheControl().isPresent());
         }
 
         @Test

@@ -131,10 +131,13 @@ public abstract class AnthropicBaseFormatter
     /**
      * Extract and apply system message if present, optionally marking it for prompt caching.
      *
-     * <p>When {@code cacheControlEnabled} is true, the system prompt is sent as a text block
-     * carrying <code>cache_control: {"type": "ephemeral"}</code> so long system prompts can be
-     * cached by Anthropic. An explicit {@link MessageMetadataKeys#CACHE_CONTROL} boolean on the
-     * first system message overrides {@code cacheControlEnabled}.
+     * <p>When {@code cacheControlEnabled} is true, the system prompt is sent as text blocks with
+     * <code>cache_control: {"type": "ephemeral"}</code>. If the leading system message declares a
+     * stable cache prefix via {@link MessageMetadataKeys#SYSTEM_CACHE_PREFIX_BLOCKS}, the
+     * breakpoint is placed after the stable prefix block and trailing volatile blocks are emitted
+     * without a cache breakpoint so volatile updates do not invalidate the cached prefix. An
+     * explicit {@link MessageMetadataKeys#CACHE_CONTROL} boolean on the first system message
+     * overrides {@code cacheControlEnabled}.
      *
      * @param paramsBuilder Anthropic request parameters builder
      * @param messages All messages including potential system message
@@ -144,25 +147,71 @@ public abstract class AnthropicBaseFormatter
             MessageCreateParams.Builder paramsBuilder,
             List<Msg> messages,
             boolean cacheControlEnabled) {
-        String systemMessage = messageConverter.extractSystemMessage(messages);
-        if (systemMessage == null || systemMessage.isEmpty()) {
+        if (!shouldCacheSystemMessage(messages, cacheControlEnabled)) {
+            String systemMessage = messageConverter.extractSystemMessage(messages);
+            if (systemMessage == null || systemMessage.isEmpty()) {
+                return;
+            }
+            paramsBuilder.system(systemMessage);
             return;
         }
 
-        if (shouldCacheSystemMessage(messages, cacheControlEnabled)) {
-            paramsBuilder.systemOfTextBlockParams(
-                    List.of(
-                            TextBlockParam.builder()
-                                    .text(systemMessage)
-                                    .cacheControl(
-                                            Boolean.TRUE.equals(
-                                                            cacheControlDirective(messages.get(0)))
-                                                    ? buildCacheControl(this.cacheTtl)
-                                                    : automaticPrefixCacheControl)
-                                    .build()));
-        } else {
-            paramsBuilder.system(systemMessage);
+        CacheControlEphemeral systemCacheControl =
+                messages != null
+                                && !messages.isEmpty()
+                                && messages.get(0).getRole() == MsgRole.SYSTEM
+                                && Boolean.TRUE.equals(cacheControlDirective(messages.get(0)))
+                        ? buildCacheControl(this.cacheTtl)
+                        : automaticPrefixCacheControl;
+        List<TextBlockParam> systemBlocks = buildCachedSystemBlocks(messages, systemCacheControl);
+        if (!systemBlocks.isEmpty()) {
+            paramsBuilder.systemOfTextBlockParams(systemBlocks);
         }
+    }
+
+    private List<TextBlockParam> buildCachedSystemBlocks(
+            List<Msg> messages, CacheControlEphemeral systemCacheControl) {
+        List<String> textBlocks = messageConverter.extractSystemTextBlocks(messages);
+        if (textBlocks.isEmpty()) {
+            return List.of();
+        }
+        Msg first = messages.get(0);
+        Object prefixObj =
+                first.getMetadata() == null
+                        ? null
+                        : first.getMetadata().get(MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS);
+        if (prefixObj instanceof Number prefixNum) {
+            int prefixCount = prefixNum.intValue();
+            if (prefixCount == 0) {
+                String volatileOnly = String.join("\n", textBlocks);
+                return volatileOnly.isEmpty()
+                        ? List.of()
+                        : List.of(TextBlockParam.builder().text(volatileOnly).build());
+            }
+            if (prefixCount >= 1 && prefixCount < textBlocks.size()) {
+                String stablePrefix = String.join("\n", textBlocks.subList(0, prefixCount));
+                String volatileSuffix =
+                        String.join("\n", textBlocks.subList(prefixCount, textBlocks.size()));
+                if (!stablePrefix.isEmpty() && !volatileSuffix.isEmpty()) {
+                    return List.of(
+                            TextBlockParam.builder()
+                                    .text(stablePrefix)
+                                    .cacheControl(systemCacheControl)
+                                    .build(),
+                            TextBlockParam.builder().text(volatileSuffix).build());
+                }
+            }
+        }
+
+        String systemMessage = String.join("\n", textBlocks);
+        if (systemMessage.isEmpty()) {
+            return List.of();
+        }
+        return List.of(
+                TextBlockParam.builder()
+                        .text(systemMessage)
+                        .cacheControl(systemCacheControl)
+                        .build());
     }
 
     /**
