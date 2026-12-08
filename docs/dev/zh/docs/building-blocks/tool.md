@@ -62,7 +62,7 @@ AgentScope 当前提供以下内置 tool：
 
 | Tool | 说明 | 只读 |
 |------|------|------|
-| `TodoTools.todoWrite` | 维护当前会话的结构化任务列表（全列表替换语义） | 否 |
+| `TodoTools.todoWrite` | 维护当前会话的结构化任务列表（全列表替换语义；`todo_write` 返回不可变短回执，Java 兼容方法 `todoWrite(...)` 保持完整清单输出） | 否 |
 
 使用方式：
 
