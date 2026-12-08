@@ -5,18 +5,18 @@ description: One Router and two Workers, built in steps. The Router delegates an
 zh_link: /dev/zh/docs/durable/super-agent/tutorial
 ---
 
-A Super Agent is a Router that hands work to Workers as Jobs. The Router talks to the user. Each Worker is an agent of its own with its own tools and its own conversation, and its work is a task recorded in the Durable backend, so it does not depend on the Router's request or on one process.
+A Super Agent is a Router that hands work to Workers as Jobs. The Router talks to the user. Each Worker is an agent of its own with its own tools, and it works in a Thread of its own. By default that Thread is a child Thread in the Router's Session, not a separate Session. A Worker's work is a task recorded in the Durable backend, so it does not depend on the Router's request or on one process.
 
 This tutorial builds a front desk for a support team with two Workers, `billing` and `shipping`, and runs it four times.
 
 | Run | What happens | Shows |
 | --- | --- | --- |
-| 1 | The Router delegates to `billing` and waits | The Router's Turn pauses until the Worker's result is there |
+| 1 | The Router delegates to `billing` and waits | The Router's Turn goes to `WAITING` until the child task completes |
 | 2 | The Router delegates to `shipping` in the background, and the user asks something else | The Router answers at once and stays available. The result wakes it later |
 | 3 | The Router delegates, then the process exits | The Job is recorded before any Worker has run |
 | 4 | A new process starts on the same data | The Worker runs, and the result wakes the Router |
 
-The program uses a real model, and the outputs on this page are from runs against `2.1.0-beta2` with `qwen-plus`. The model words its answers differently each time. The sequence of events is what to compare.
+The program uses a real model, and the outputs on this page are from runs against `2.1.0-beta2` with `qwen-plus`. The model words its answers differently each time. The sequence of events is what to compare. The same program was also run against a build of `main` (`2.1.0-SNAPSHOT`), with the same sequence of events in all four runs.
 
 ## Prerequisites
 
@@ -260,7 +260,7 @@ mvn -q compile exec:java -Dexec.mainClass=demo.SuperAgentTutorial -Dexec.args="w
 
 Read it from the top.
 
-1. At 2 s the Router's model called `start_job`. The backend created a child Thread for `billing` and a Turn in it, in the same transaction that recorded the call. That is the `worker turn.queued` line. The Router's Turn paused for an instant while the Job was recorded and then went on.
+1. At 2 s the Router's model called `start_job`. The backend created a child Thread for `billing` and a Turn in it, in the same transaction that recorded the call. That is the `worker turn.queued` line. The Router's Turn went to `WAITING` for an instant while the Job was recorded and then went on. The `turn.resumed` line marks the end of that wait. It is unrelated to the `PAUSED` status that follows an explicit `pause`.
 2. At 4 s the Router's model called `await_job`. The Router's Turn went to `WAITING`. Nothing runs for the Router now, and no model request is open.
 3. At 7 s the Worker finished. Its result was delivered to the Router, whose Turn resumed and produced the answer at 9 s.
 

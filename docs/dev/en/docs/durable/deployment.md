@@ -50,7 +50,7 @@ Steps 3 and 4 concern tools, and step 5 concerns clients. They are independent o
 
 Two rules follow from the table. A component other than PostgreSQL can fail without losing an accepted task, and the task waits until the component is back. And adding RocketMQ or Redis changes how fast work is found and how live the stream looks, not what is recoverable.
 
-What each deployment recovers after a failure is listed in [Interruptions and recovery](/dev/en/docs/durable/recovery#what-each-deployment-can-recover). [Failover lab](/dev/en/docs/durable/failover) kills a Brain and lets another process take over.
+What each deployment recovers after a failure is listed in [Interruptions and recovery](/dev/en/docs/durable/recovery#what-each-deployment-can-recover). [Failover lab](/dev/en/docs/durable/failover) makes a running Brain exit abnormally and lets another process take over.
 
 ## Hands Workers and distributed execution
 

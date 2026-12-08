@@ -1,7 +1,7 @@
 ---
-title: 'Failover lab: kill a Brain'
+title: 'Failover lab: a running Brain exits abnormally'
 sidebarTitle: Failover lab
-description: Kill the process that runs a task, once during a model request and once inside a tool, and watch another process take over. See which identities stay, which change, and what can happen twice.
+description: Make the process that runs a task exit abnormally, once during a model request and once inside a tool, and watch another process take over. See which identities stay, which change, and what can happen twice.
 zh_link: /dev/zh/docs/durable/failover
 ---
 
@@ -10,12 +10,12 @@ zh_link: /dev/zh/docs/durable/failover
 | Situation | What happens to the process | Who continues | Covered on this page |
 | --- | --- | --- | --- |
 | **Orderly restart** | It stops between steps, for a deployment or a shutdown with `drain` | The next process on the same backend | No. The [Quickstart](/dev/en/docs/durable/quickstart) and the [Super Agent tutorial](/dev/en/docs/durable/super-agent/tutorial) show it |
-| **Abnormal exit** | It dies in the middle of a step, with no chance to save anything | The next process on the same backend, after the dead owner's lease has expired | Yes, run here with SQLite on one machine |
+| **Abnormal exit** | It exits in the middle of a step, with no chance to save anything | The next process on the same backend, after the previous owner's lease has expired | Yes, run here with SQLite on one machine |
 | **Takeover by another node** | The same, while other Brains are running on other hosts | Another Brain that shares the PostgreSQL backend | Not run here. The mechanism is the same lease in a shared database, see [the limits](#what-this-lab-does-not-show) |
 
-An orderly restart loses nothing, because every step had reached a saved point. An abnormal exit is different: the step that was running has no recorded end, and what Durable can do about it depends on what that step was. This lab kills a Brain at the two places that matter, inside a model request and inside a tool.
+An orderly restart loses nothing, because every step had reached a saved point. An abnormal exit is different: the step that was running has no recorded end, and what Durable can do about it depends on what that step was. This lab makes a Brain exit abnormally at the two places that matter, inside a model request and inside a tool.
 
-The outputs are from runs against `2.1.0-beta2` with `qwen-plus`.
+The outputs are from runs against `2.1.0-beta2` with `qwen-plus`. The same program was also run against a build of `main` (`2.1.0-SNAPSHOT`), with the same status changes in both experiments.
 
 ## The program
 
@@ -201,11 +201,11 @@ public class FailoverLab {
 The parts to notice:
 
 - **`issue_refund` has an effect outside Durable.** It appends a line to `effects.log`. The number of lines in that file is the number of refunds that really happened, whatever any record says.
-- **The process kills itself with `Runtime.halt`**, which ends the JVM at once, without shutdown hooks or `close()`. The effect is that of `kill -9`, at an exact place.
+- **The process terminates itself with `Runtime.halt`**, which ends the JVM at once, without shutdown hooks or `close()`. The effect is that of `kill -9`, at an exact place.
 - **The lease is 5 seconds**, down from the default 30, so the lab does not have to wait. A Brain that holds a Turn renews its lease while it runs. When the Brain is gone, nobody else may touch the Turn until that lease has expired.
 - **Each run of the program is a new Brain** with a new owner ID. It shares only the data directory with the one before.
 
-## Experiment 1: the Brain dies during a model request
+## Experiment 1: process failure during a model request
 
 Submit a task. This process only records it and runs nothing:
 
@@ -218,7 +218,7 @@ mvn -q compile exec:java -Dexec.mainClass=demo.FailoverLab \
 submitted turn_d497da22-afd2-490e-923d-b5aed799de1d QUEUED
 ```
 
-Start a Brain that dies as soon as the model request has started:
+Start a Brain that exits abnormally as soon as the model request has started:
 
 ```bash
 mvn -q compile exec:java -Dexec.mainClass=demo.FailoverLab -Dexec.args="brain m1 model"
@@ -244,9 +244,9 @@ turn turn_d497da22 RUNNING
 refunds in effects.log: 0
 ```
 
-The record still says `RUNNING`. Nothing can tell from the record alone that the owner is dead. Only the lease, which is no longer renewed, will show it.
+The record still says `RUNNING`. Nothing can tell from the record alone that the owner is gone. Only the lease, which is no longer renewed, will show it.
 
-Start a second Brain, without a kill switch:
+Start a second Brain, without a failure point:
 
 ```bash
 mvn -q compile exec:java -Dexec.mainClass=demo.FailoverLab -Dexec.args="brain m1"
@@ -267,18 +267,18 @@ turn turn_d497da22 SUCCEEDED
 refunds in effects.log: 0
 ```
 
-By the time the second process was up, the 5-second lease had run out, so it claimed the Turn at once. With the default lease the claim would have come up to 30 seconds after the kill.
+By the time the second process was up, the 5-second lease had run out, so it claimed the Turn at once. With the default lease the claim would have come up to 30 seconds after the failure.
 
-| | Before the kill | After the takeover |
+| | Before the failure | After the takeover |
 | --- | --- | --- |
 | Turn | `turn_d497da22` | The same Turn. The client's handle and request ID stay valid |
 | Run | `run_c85797c0`, `RUNNING` | Marked `LOST` with `ownership_lost`. A new Run `run_1b85c47e` did the work |
 | Owner and epoch | `045b1306`, epoch 1 | `877da796`, epoch 2. If the first process were still alive, its writes would now be rejected as `FENCED` |
 | Model request | Started, no reply recorded | **Sent again.** The provider was called twice and billed twice. The second reply is the one on record |
 
-A repeated model request is the expected cost of this failure. It has two consequences. Text that a client saw streaming from the first request may differ from the final message, so treat streamed text as provisional until `message.completed`. And if the first reply had been committed before the kill, the new Run would have reused it without calling the model again.
+A repeated model request is the expected cost of this failure. It has two consequences. Text that a client saw streaming from the first request may differ from the final message, so treat streamed text as provisional until `message.completed`. And if the first reply had been committed before the failure, the new Run would have reused it without calling the model again.
 
-## Experiment 2: the Brain dies inside a tool
+## Experiment 2: process failure during tool execution
 
 ```bash
 mvn -q compile exec:java -Dexec.mainClass=demo.FailoverLab \
@@ -298,7 +298,7 @@ submitted turn_7ebb9af9-a98b-4746-b33a-3908f84e91f4 QUEUED
 [ 1s] tool.call.updated RUNNING
 ```
 
-The refund was written, and the process died before the tool could return. Durable recorded that the tool was dispatched. It has no result.
+The refund was written, and the process exited before the tool could return. Durable recorded that the tool was dispatched. It has no result.
 
 ```bash
 mvn -q compile exec:java -Dexec.mainClass=demo.FailoverLab -Dexec.args="brain t1"
@@ -354,19 +354,19 @@ turn turn_7ebb9af9 SUCCEEDED
 refunds in effects.log: 1
 ```
 
-| | Before the kill | After takeover and reconciliation |
+| | Before the failure | After takeover and reconciliation |
 | --- | --- | --- |
 | Turn | `turn_7ebb9af9` | The same Turn |
 | Run | `run_b197a037` | `LOST`. A new Run finished the Turn |
 | Tool call | `call_d53030e7...`, dispatched | The same call ID. Its result is the one supplied by the operator |
 | The tool itself | Ran once | **Not run again.** One refund in `effects.log` |
-| First model reply, with the tool call | Committed before the kill | Reused. Only the final answer needed a new model request |
+| First model reply, with the tool call | Committed before the failure | Reused. Only the final answer needed a new model request |
 
 If the check had shown that the refund did not go out, the operator would supply a failed result, and the model would decide what to do next with that information.
 
 ## What may repeat
 
-| The Brain died during | Durable repeats | Durable does not repeat | You may need to act |
+| The process failed during | Durable repeats | Durable does not repeat | You may need to act |
 | --- | --- | --- | --- |
 | A model request without a committed reply | The model request | Anything committed before it | No |
 | A tool that runs inside the agent | Nothing | The tool | Yes. Supply the outcome |
@@ -375,14 +375,14 @@ If the check had shown that the refund did not go out, the operator would supply
 
 The second row is the reason to route a tool with important effects to Hands. A Hands worker keeps its own ledger of executions, so a replacement Brain can ask for the result of the original call. A tool inside the agent's process has no such ledger. [Tool bindings](/dev/en/docs/durable/core/tool-bindings) shows how to route a tool. The third row is described from the design and the repository's tests, and was not run for this page.
 
-On the development line, a tool that is safe to repeat can be declared so with `AgentScopeAdapter.withNativeToolRecovery(...)`, and the Turn then continues without an operator. The default stays as shown here: no automatic replay. See [Interruptions and recovery](/dev/en/docs/durable/recovery).
+**Requires the development version.** On `main` (not in `2.1.0-beta2`), a tool that is safe to repeat can be declared so with `AgentScopeAdapter.withNativeToolRecovery(...)`, and the Turn then continues without an operator. The default stays as shown here: no automatic replay. See [Interruptions and recovery](/dev/en/docs/durable/recovery).
 
 ## What this lab does not show
 
 - **Takeover between hosts.** Both Brains ran on one machine, one after the other, on a SQLite file. SQLite serves one host. With PostgreSQL the second Brain is already running on another node and claims the Turn when the lease expires, without anyone starting a process. The claim, the `LOST` Run and the fencing are the same code. The repository tests this path against the backend contract. It was not run for this page.
-- **Two Brains alive at once.** The first process was dead. A Brain that is alive but slow, or cut off from the database, loses its lease in the same way, and its late writes are rejected as `FENCED`.
+- **Two Brains alive at once.** The first process had exited. A Brain that is alive but slow, or cut off from the database, loses its lease in the same way, and its late writes are rejected as `FENCED`.
 - **Hands and RocketMQ.** The tool here ran inside the agent.
-- **The Docker regression.** The repository's `agentscope-durable/scripts/docker-regression/run.py` runs PostgreSQL, RocketMQ and several Brains in containers and kills one of them. It needs Docker and was not run for this page.
+- **The Docker regression.** The repository's `agentscope-durable/scripts/docker-regression/run.py` runs PostgreSQL, RocketMQ and several Brains in containers and terminates one of them. It needs Docker and was not run for this page.
 
 ## Clean up
 

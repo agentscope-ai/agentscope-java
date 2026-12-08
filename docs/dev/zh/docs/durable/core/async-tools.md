@@ -54,6 +54,8 @@ runtime.start();
 
 ## 恢复原生工具
 
+**需要开发版本。** `withNativeToolRecovery` 和 `NativeToolRecovery` 只在 `main` 上，`2.1.0-beta2` 中没有。切换版本的方法见[快速开始](/dev/zh/docs/quickstart#版本说明)。
+
 ```java
 var recovery = adapter.withNativeToolRecovery(
         Map.of("lookup", NativeToolRecovery.Replay.SAFE, "charge", NativeToolRecovery.Replay.NEVER),

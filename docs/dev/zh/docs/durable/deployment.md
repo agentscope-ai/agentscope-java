@@ -50,7 +50,7 @@ flowchart LR
 
 从这张表可以得出两条规律。PostgreSQL 之外的任何组件出故障都不会丢失已经接受的任务，任务会等到组件恢复。加上 RocketMQ 或 Redis，改变的是工作被发现得有多快、事件流看起来有多实时，不改变哪些东西可以恢复。
 
-每种部署在故障后能恢复什么，见[中断场景与故障恢复](/dev/zh/docs/durable/recovery#每种部署能恢复什么)。[故障接管实验](/dev/zh/docs/durable/failover)会杀掉一个 Brain，再让另一个进程接管。
+每种部署在故障后能恢复什么，见[中断场景与故障恢复](/dev/zh/docs/durable/recovery#每种部署能恢复什么)。[故障接管实验](/dev/zh/docs/durable/failover)让一个运行中的 Brain 异常退出，再由另一个进程接管。
 
 ## Hands Worker 与分布式执行
 

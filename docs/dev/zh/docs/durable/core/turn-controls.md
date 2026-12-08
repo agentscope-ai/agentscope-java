@@ -51,15 +51,24 @@ Turn 是否“已经开始”，比状态的名字更要紧。某个 Brain 第�
 
 ### 已受理、已生效、已结束
 
-一个操作会经历三件不同的事，发生在三个不同的时间。
+一个操作有三个要分开看的阶段。它们可以相隔很久，也可以在同一次写入里一起完成。
 
 | 阶段 | 含义 | 怎样看到 |
 | --- | --- | --- |
-| **已受理** | 操作已经记录到 Backend。还没有任何东西对它做出反应 | 方法返回一份状态为 `accepted` 的 `CommandReceipt` |
+| **已受理** | 操作已经记录到 Backend。它是否已经产生效果，要看是哪一种操作 | 方法返回一份状态为 `accepted` 的 `CommandReceipt` |
 | **已生效** | Turn 对它做出了反应：输入到达了 Agent，暂停真的停住了，答复被用上了 | `signal.applied`、`turn.paused`、`interaction.resolved` 这类事件，或者 Turn 的状态 |
 | **已结束** | Turn 进入了终态 | `turn.succeeded`、`turn.failed`、`turn.cancelled`，或者 `turn.await(...)` 完成 |
 
 回执不能证明效果。`steer` 可能恰好在 Turn 结束时被受理，那样输入永远不会被应用。`cancel` 被受理时，已经派发的工具可能还在运行，Turn 会停在 `CANCELLING`，直到这个工具报告结果。要等到“已生效”这一步，再告诉用户事情已经发生。
+
+哪些操作在受理时就已经生效，哪些还要等：
+
+| 受理和生效的关系 | 操作 |
+| --- | --- |
+| 在记录操作的同一个事务里生效，回执返回时已经能读到结果 | `editQueuedInput`、`withdraw`、对从未开始的 Turn 的 `cancel`、没有 Brain 持有 Turn 时的 `pause`。`convertQueuedToSteer` 中源 Turn 变为 `CONVERTED` 这一步也是如此 |
+| 受理之后，还要等执行这个 Turn 的 Brain 走到合适的位置 | `steer`、`inject`、转换得到的指导何时被 Agent 接收；有 Brain 持有时的 `pause`；已经开始的 Turn 的 `cancel` |
+
+拿不准属于哪一类时，按第二类处理：等下表“看到什么说明已生效”一列里的事件或状态。
 
 ### 各个操作在什么情况下可用
 
@@ -69,9 +78,9 @@ Turn 是否“已经开始”，比状态的名字更要紧。某个 Brain 第�
 | --- | --- | --- | --- |
 | `session.submit(requestId, input)` | Thread 处于打开状态。它创建一个新的 Turn | 一个 `QUEUED` 的 Turn，排在该 Thread 已有的 Turn 之后 | 返回的 Turn 句柄，事件 `turn.queued` |
 | `turn.steer(requestId, input)`、`turn.inject(requestId, input)` | 该 Turn 是所在 Thread 的队首、已经开始，并且既不是终态也没有在取消中。还在队列里等待的 Turn 会被拒绝 | 输入在 Agent 下一次接收输入的位置加入。正在进行的模型请求不会被打断 | 事件 `signal.applied` |
-| `turn.withdraw(requestId, signalId)` | 这条输入存在，且 Turn 既不是终态也没有在取消中 | 尚未被应用的输入被移除 | 事件 `signal.withdrawn` |
+| `turn.withdraw(requestId, signalId)` | 这条输入存在、尚未被 Agent 接收，且 Turn 既不是终态也没有在取消中。由宿主程序提交的工具结果核实信号不能撤回 | 这条输入被移除，Agent 不会再收到它 | 事件 `signal.withdrawn` |
 | `thread.editQueuedInput(requestId, turnId, inputRevision, input)` | 该 Turn 处于 `QUEUED`、由用户提交、尚未开始，且输入的 revision 是最新的 | 替换输入，保留它的消息 ID 和位置 | 结果里新的 `inputRevision` |
-| `thread.convertQueuedToSteer(requestId, sourceTurnId, targetTurnId, inputRevision)` | 源 Turn 尚未开始。目标 Turn 是 Thread 的队首并且已经开始 | 排队中的输入变成对目标 Turn 的指导。源 Turn 以 `CONVERTED` 结束 | 事件 `turn.converted` |
+| `thread.convertQueuedToSteer(requestId, sourceTurnId, targetTurnId, inputRevision)` | 源 Turn 满足 `editQueuedInput` 的全部条件：处于 `QUEUED`、尚未开始、由用户提交（不是委派产生的子任务，也不是后台任务完成后的唤醒），并且 `inputRevision` 是最新的。目标 Turn 是 Thread 的队首、已经开始，且既不是终态也没有在取消中 | 排队中的输入变成对目标 Turn 的指导。源 Turn 以 `CONVERTED` 结束 | 事件 `turn.converted` |
 | `turn.respond(requestId, interactionId, answer)`、`turn.respondTool(...)` | 这个交互属于该 Turn、仍然待处理、还没有答复。Turn 既不是终态也没有在取消中。审批的答复必须是布尔值 | 记录答复。Turn 暂停期间也可以答复，`resume` 之后才会用上 | 事件 `interaction.resolved` |
 | `turn.pause(requestId)` | Turn 既不是终态也没有在取消中。对已经在暂停或已暂停的 Turn 不产生任何变化 | 先 `PAUSING`，再 `PAUSED`。已派发的工具继续运行 | 状态 `PAUSED`，事件 `turn.paused` |
 | `turn.resume(requestId, expectedRevision)` | 状态是 `PAUSED`，并且 `expectedRevision` 等于你在这个状态下读到的 revision | Turn 继续。待处理的审批和运行中的工具仍然有效 | 事件 `turn.resumed` |
@@ -84,9 +93,9 @@ Turn 是否“已经开始”，比状态的名字更要紧。某个 Brain 第�
 
 | 错误码 | 常见原因 |
 | --- | --- |
-| `CONFLICT` | Turn 已经是终态或正在取消。对不是“已开始的队首”的 Turn 调用 `steer`。Turn 不是 `PAUSED` 或 revision 已变化时调用 `resume`。用不同内容复用了请求 ID，或者这个 ID 已经用于某次 `submit`。交互已经有了答复 |
+| `CONFLICT` | Turn 已经是终态或正在取消。对不是“已开始的队首”的 Turn 调用 `steer`。Turn 不是 `PAUSED` 或 revision 已变化时调用 `resume`。用不同内容复用了请求 ID，或者这个 ID 已经用于某次 `submit`。交互已经有了答复。撤回一条已经被接收的输入。编辑或转换时源 Turn 已经开始，或 `inputRevision` 已变化 |
 | `NOT_FOUND` | Session、Thread、Turn、交互或输入不存在 |
-| `INVALID` | 审批的答复不是布尔值。自定义信号的 key 不以 `x.` 开头 |
+| `INVALID` | 审批的答复不是布尔值。自定义信号的 key 不以 `x.` 开头。撤回工具结果核实信号 |
 
 `cancel` 一旦被受理，对这个 Turn 的其他控制操作都会被拒绝，包括 `pause`。操作被拒绝之后，重新读取 Turn，不要原样重试。
 

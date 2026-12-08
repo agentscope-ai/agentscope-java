@@ -7,7 +7,7 @@ en_link: /dev/en/docs/durable/integrate
 
 你已经有一个能正常工作的 Agent：请求处理代码构建它、调用它、返回回复。现在任务需要比请求活得更久：用户关掉了页面，服务重启了，或者第一条消息还在处理时第二条已经到了。本页在不重写 Agent 的前提下，把这样一个 Agent 接入 Durable。例子里用的是 `HarnessAgent`，最后一节说明 `ReActAgent` 只有一行不同。
 
-本页的程序在 `2.1.0-beta2` 上实际运行过，输出来自这些运行。
+本页的程序在 `2.1.0-beta2` 上实际运行过，输出来自这些运行。同样的程序也在 `main`（`2.1.0-SNAPSHOT`）的构建上重新运行过，结果一致。
 
 ## 起点
 
@@ -113,18 +113,18 @@ Order 1042 is shipped with DHL (tracking JD014600). I've saved your DHL preferen
 
 ## 添加依赖
 
-版本和 AgentScope 的其他模块保持一致：
+版本和 AgentScope 的其他模块保持一致，沿用工程里已有的 `agentscope.version`。本页的程序用 `2.1.0-beta2` 运行，开发版文档的版本约定见[快速开始](/dev/zh/docs/quickstart#版本说明)：
 
 ```xml
 <dependency>
     <groupId>io.agentscope</groupId>
     <artifactId>agentscope-durable-adapter-harness-agentscope</artifactId>
-    <version>2.1.0-beta2</version>
+    <version>${agentscope.version}</version>
 </dependency>
 <dependency>
     <groupId>io.agentscope</groupId>
     <artifactId>agentscope-extensions-durable-jdbc</artifactId>
-    <version>2.1.0-beta2</version>
+    <version>${agentscope.version}</version>
 </dependency>
 ```
 

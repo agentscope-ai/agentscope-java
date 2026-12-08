@@ -7,7 +7,7 @@ zh_link: /dev/zh/docs/durable/integrate
 
 You have an agent that works. A request handler builds it, calls it and returns the reply. Now a task has to survive the request: the user closes the page, the service restarts, or a second message arrives while the first is still running. This page moves one such agent to Durable without rewriting it. The agent is a `HarnessAgent`. The last section shows the one line that differs for a `ReActAgent`.
 
-The program on this page was run against `2.1.0-beta2`, and the outputs are from those runs.
+The program on this page was run against `2.1.0-beta2`, and the outputs are from those runs. The same program was also run against a build of `main` (`2.1.0-SNAPSHOT`), with the same results.
 
 ## The starting point
 
@@ -113,18 +113,18 @@ The business code is the part that does not move. What changes is the entry poin
 
 ## Add the dependencies
 
-Use the same version as the rest of AgentScope:
+Use the same version as the rest of AgentScope, through the `agentscope.version` property the project already has. The programs on this page ran on `2.1.0-beta2`. [Quickstart](/dev/en/docs/quickstart#versions) explains the version convention of the development documentation:
 
 ```xml
 <dependency>
     <groupId>io.agentscope</groupId>
     <artifactId>agentscope-durable-adapter-harness-agentscope</artifactId>
-    <version>2.1.0-beta2</version>
+    <version>${agentscope.version}</version>
 </dependency>
 <dependency>
     <groupId>io.agentscope</groupId>
     <artifactId>agentscope-extensions-durable-jdbc</artifactId>
-    <version>2.1.0-beta2</version>
+    <version>${agentscope.version}</version>
 </dependency>
 ```
 
