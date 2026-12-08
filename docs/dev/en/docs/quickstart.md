@@ -8,7 +8,7 @@ This page starts from an empty directory and ends with an agent that answers, re
 
 ## Before you start
 
-You need JDK 17 or newer and Maven 3.9 or newer. The examples call the DashScope `qwen-plus` model, so you also need a DashScope API key, and each run is a billed model request. To use another provider, replace the model extension and the model id as described in [Model](/dev/en/docs/building-blocks/model).
+You need JDK 17 or newer and Maven 3.9 or newer. The examples call the DashScope `qwen-plus` model, so you also need a DashScope API key, and every run is billed by the provider. One run makes at least one model request, and a run in which the agent uses a tool makes several. To use another provider, replace the model extension and the model id as described in [Model](/dev/en/docs/building-blocks/model).
 
 ```bash
 java -version    # 17 or newer
@@ -89,7 +89,7 @@ public class FirstAgent {
                 .agentId("quickstart-notes")
                 .sysPrompt("You are a note-taking assistant. Answer in one or two sentences.")
                 .model("dashscope:qwen-plus")
-                .workspace(Path.of("demo-workspace"));
+                .workspace(Path.of("quickstart-workspace"));
 
         RuntimeContext ctx = RuntimeContext.builder()
                 .userId("alice")
@@ -140,15 +140,15 @@ The agent answers from the first run because three things did not change: the `a
 
 | Location | Content | Created by |
 | --- | --- | --- |
-| `demo-workspace/alice/.agentscope-runtime/` | The Thread journal: every message, tool fact and checkpoint of Alice's conversations. Harness restores the conversation from here. | This example, under the directory passed to `.workspace(...)` |
+| `quickstart-workspace/alice/.agentscope-runtime/` | The Thread journal: every message, tool fact and checkpoint of Alice's conversations. Harness restores the conversation from here. | This example, under the directory passed to `.workspace(...)` |
 | `~/.agentscope/state/quickstart-notes/alice/first-session/agent_state.json` | A copy of the latest working state, written at the end of each call. | The default state store, keyed by `agentId` |
 
 The `alice` directory appears because files are separated by user by default. [State and recovery](/dev/en/docs/harness/state) describes every kind of state, where it lives and what continues after a restart.
 
-To start over, delete the two locations this example created. Both commands only touch data of the `quickstart-notes` demo.
+To start over, delete the two locations this example created. `quickstart-workspace` is used by this page only, and the second directory holds only the state of the agent ID `quickstart-notes`. Check both paths before running the commands if you changed either name.
 
 ```bash
-rm -rf demo-workspace
+rm -rf quickstart-workspace
 rm -rf ~/.agentscope/state/quickstart-notes
 ```
 
@@ -197,7 +197,7 @@ public class StreamingAgent {
                 .sysPrompt("You are a note-taking assistant. Answer in one or two sentences.")
                 .model("dashscope:qwen-plus")
                 .toolkit(toolkit)
-                .workspace(Path.of("demo-workspace"));
+                .workspace(Path.of("quickstart-workspace"));
 
         RuntimeContext ctx = RuntimeContext.builder()
                 .userId("alice")
