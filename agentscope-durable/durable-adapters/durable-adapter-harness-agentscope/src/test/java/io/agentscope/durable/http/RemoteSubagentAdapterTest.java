@@ -70,10 +70,12 @@ import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
 import io.agentscope.extensions.durable.webflux.DurableWebFlux;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.subagent.SubagentDeclaration;
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -102,6 +104,24 @@ class RemoteSubagentAdapterTest {
     private static final SessionKey PARENT = new SessionKey("tenant", "parent");
     private static final ThreadKey MAIN = new ThreadKey(PARENT, "main");
     private static final Duration POLL = Duration.ofMillis(20);
+
+    /**
+     * Deadline for the waits that depend on another process or on a started runtime. Every other
+     * wait keeps 12s through {@link #await(BooleanSupplier)}, which stays 18s under the 30s polling
+     * registration of {@link #signedWebhookWakesTheDurableWaitBeforeItsPollingDeadline(boolean)}.
+     *
+     * <p>{@link #separateParentProcessesRecoverRemoteWorkAndReportWithoutAnotherUserTurn()} boots
+     * one parent worker JVM per wait. Windows CI skips this module, and under -T1C load on
+     * ubuntu-latest that test took 24.55-32.58s in 12 green runs (8.0s in the fastest cached job)
+     * with its two waits capped at 12s each. It crossed the second one in 44 runs between
+     * 2026-12-02 and 2026-12-07 (#2655, #3569, #3570, #4302, ...) at 29.65-36.66s with the
+     * replacement worker alive at every poll. How long that wait really needs is not logged; that
+     * it finishes at all rests on those green samples. {@link
+     * #recoversLostSubmitWhenParentRestartsAndWakesTheIdleParent()} waits the same way for a
+     * started runtime and took 11.68s in total in #3569 (2026-12-07). 30s is the tier #3726
+     * introduced.
+     */
+    private static final Duration LONG_WAIT = Duration.ofSeconds(30);
 
     @TempDir Path directory;
 
@@ -206,7 +226,8 @@ class RemoteSubagentAdapterTest {
                             parent.listTurns(null, 10).items().stream()
                                             .filter(turn -> turn.status() == TurnStatus.SUCCEEDED)
                                             .count()
-                                    == 3);
+                                    == 3,
+                    LONG_WAIT);
             var child = child(local, parent);
             assertEquals(localTurnId, child.turnId());
             assertEquals("initial", text(child.result().output()));
@@ -246,9 +267,11 @@ class RemoteSubagentAdapterTest {
                                         .items()
                                         .isEmpty()
                                 && !remoteTurns().isEmpty();
-                    });
+                    },
+                    LONG_WAIT);
         } finally {
             stop(first);
+            awaitOutputReleased(directory.resolve("first-process.log"));
         }
         var remote = remoteTurns().get(0);
         remoteHost.tick(remote.threadKey());
@@ -264,7 +287,8 @@ class RemoteSubagentAdapterTest {
                                         .filter(turn -> turn.status() == TurnStatus.SUCCEEDED)
                                         .count()
                                 == 2;
-                    });
+                    },
+                    LONG_WAIT);
             var child = child(reader, parent);
             assertEquals(childId, child.turnId());
             assertEquals("initial", text(child.result().output()));
@@ -273,6 +297,7 @@ class RemoteSubagentAdapterTest {
                     remoteTurns().stream().map(DurableTurn::turnId).toList());
         } finally {
             stop(replacement);
+            awaitOutputReleased(directory.resolve("replacement-process.log"));
         }
     }
 
@@ -295,6 +320,28 @@ class RemoteSubagentAdapterTest {
     private static void stop(Process process) throws InterruptedException {
         process.destroyForcibly();
         assertTrue(process.waitFor(5, TimeUnit.SECONDS));
+    }
+
+    /**
+     * On Windows a forcibly destroyed worker can be reported dead before its redirected output file
+     * is released, so JUnit's deletion of the temp directory right after the test can fail on
+     * "replacement-process.log" after the test body passed: seen once locally on 2026-12-08 in a
+     * -T2C full build (Windows CI skips this module, so there are no CI victims). Deleting the log
+     * is refused by the same hold, so poll it instead of sleeping; the first attempt succeeds
+     * unless the hold is still open.
+     */
+    private static void awaitOutputReleased(Path log) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        while (true) {
+            try {
+                Files.deleteIfExists(log);
+                return;
+            } catch (IOException stillHeld) {
+                assertTrue(
+                        System.nanoTime() < deadline, "worker output still in use: " + stillHeld);
+                TimeUnit.MILLISECONDS.sleep(20);
+            }
+        }
     }
 
     public static final class ParentWorker {
@@ -528,6 +575,13 @@ class RemoteSubagentAdapterTest {
         return server.uri(path);
     }
 
+    /**
+     * The webhook delivery timeout is 9s. The publisher posts to an in-process sink, and in #3569
+     * (2026-12-07, ubuntu-latest under -T1C load) the delivery hit the former 3s request timeout
+     * ({@code HttpTimeoutException}, 6.19s for the test). {@code tickUntil} keeps its 12s deadline
+     * so that a webhook recorded without waking the wait still fails here instead of being rescued
+     * by the wait's own 30s poll.
+     */
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void signedWebhookWakesTheDurableWaitBeforeItsPollingDeadline(boolean explicitRegistration)
@@ -572,7 +626,7 @@ class RemoteSubagentAdapterTest {
                                 .filter(event -> "turn.succeeded".equals(event.type()))
                                 .findFirst()
                                 .orElseThrow();
-                var publisher = new DurableWebhookPublisher(uri, secret, Duration.ofSeconds(3));
+                var publisher = new DurableWebhookPublisher(uri, secret, Duration.ofSeconds(9));
                 publisher.accept(terminal);
                 publisher.accept(terminal);
                 tickUntil(
@@ -952,7 +1006,11 @@ class RemoteSubagentAdapterTest {
     }
 
     private static void await(BooleanSupplier done) throws Exception {
-        long until = System.nanoTime() + Duration.ofSeconds(12).toNanos();
+        await(done, Duration.ofSeconds(12));
+    }
+
+    private static void await(BooleanSupplier done, Duration timeout) throws Exception {
+        long until = System.nanoTime() + timeout.toNanos();
         while (System.nanoTime() < until) {
             if (done.getAsBoolean()) return;
             TimeUnit.MILLISECONDS.sleep(10);
