@@ -224,7 +224,7 @@ SandboxContext callCtx = SandboxContext.builder()
 |------|------|--------|
 | Shell | POSIX 兼容 `sh`（支持 `[ ]`、`&&`、管道、重定向、heredoc） | 所有文件工具、`execute` 工具 |
 | 核心工具 | `mkdir` `dirname` `rm` `mv` `test` `printf` `sort` | 各文件操作 |
-| 文本/查找 | `sed` `grep`（支持 `-rHnF` `--include`）`find` | `read_file` 分页、`grep_files`、`glob_files` |
+| 文本/查找 | `sed` `grep`（支持 `-HnF` `--include`）`find`（支持 `-H`、`-path`、`-prune`、`-exec … +`） | `read_file` 分页、`grep_files`、`glob_files` |
 | 元数据 | GNU 风格 `stat -c`（非 BSD `stat -f`） | `list_files`、`glob_files` |
 | 归档/编码 | `tar`、`base64`（编码 + `-d` 解码） | 快照持久化/恢复、文件上传下载 |
 | 解释器 | `python3` | `edit_file`（精确字符串替换） |

@@ -14,6 +14,14 @@ en_link: /dev/en/docs/harness/filesystem
 - 共享存储 —— 多副本 / 多 pod 共享同一份长期记忆；
 - 沙箱 —— 文件与命令都在隔离容器里执行，跨调用恢复同一份工作区。
 
+## 递归文件搜索
+
+本地和沙箱的 `grep_files`、`glob_files` 在递归搜索时跳过名称以 `.` 开头的子目录，包括 `.git` 和 `.agentscope-runtime`；文件 glob 不会覆盖这条目录过滤规则。
+
+要搜索 `.config` 等普通隐藏目录，请将搜索 `path` 显式设为该目录。此时可以搜索其中的普通子目录，但仍会跳过更深层的隐藏子目录。已有访问检查继续生效，包括本地文件系统对显式访问 `.agentscope-runtime` 的限制。
+
+这条规则不会额外统一排除 `node_modules`。使用 ripgrep 时，其已有 ignore 规则仍然生效。
+
 ## 三种声明式模式
 
 在 `HarnessAgent.Builder` 上用 `filesystem(...)` 三选一（不调就是默认模式 3）：

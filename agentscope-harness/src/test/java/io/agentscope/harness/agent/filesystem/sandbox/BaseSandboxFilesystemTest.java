@@ -31,6 +31,7 @@ import io.agentscope.harness.agent.filesystem.model.GrepResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
+import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -1324,6 +1325,172 @@ class BaseSandboxFilesystemTest {
 
     @Nested
     @EnabledOnOs({OS.LINUX, OS.MAC})
+    class LocalShellSearchIntegrationTests {
+
+        @TempDir Path tmpDir;
+
+        @Test
+        void recursiveSearchesSkipHiddenDirectoriesAndKeepNodeModules() throws IOException {
+            Path root = createSearchWorkspace();
+            LocalShellSandboxFilesystem fs = new LocalShellSandboxFilesystem();
+            Set<String> expected =
+                    Set.of(
+                            root.resolve("open.txt").toString(),
+                            root.resolve(".env.txt").toString(),
+                            root.resolve("src/code.txt").toString(),
+                            root.resolve("node_modules/dependency.txt").toString());
+            for (String glob : new String[] {null, "*.txt", "**"}) {
+                assertEquals(
+                        expected,
+                        fs.grep(RT, "search-marker", root.toString(), glob).matches().stream()
+                                .map(match -> match.path())
+                                .collect(Collectors.toSet()));
+            }
+            assertEquals(
+                    expected,
+                    fs.glob(RT, "**/*.txt", root.toString()).matches().stream()
+                            .map(FileInfo::path)
+                            .collect(Collectors.toSet()));
+        }
+
+        @Test
+        void explicitHiddenRootIsSearchableAndNestedHiddenDirectoriesArePruned()
+                throws IOException {
+            Path root = createSearchWorkspace().resolve(".hidden[1] 'config");
+            LocalShellSandboxFilesystem fs = new LocalShellSandboxFilesystem();
+            Set<String> expected =
+                    Set.of(
+                            root.resolve("config.txt").toString(),
+                            root.resolve("sub/note.txt").toString());
+            for (String suffix : List.of("", "/", "/.")) {
+                String path = root + suffix;
+                // Normalize the spelling emitted by find, which retains a trailing '/.'.
+                assertEquals(
+                        expected,
+                        fs.grep(RT, "search-marker", path, "*.txt").matches().stream()
+                                .map(match -> Path.of(match.path()).normalize().toString())
+                                .collect(Collectors.toSet()));
+                assertEquals(
+                        expected,
+                        fs.glob(RT, "**/*.txt", path).matches().stream()
+                                .map(file -> Path.of(file.path()).normalize().toString())
+                                .collect(Collectors.toSet()));
+            }
+        }
+
+        @Test
+        void grepCanStillTargetAnIndividualFile() throws IOException {
+            Path file = createSearchWorkspace().resolve(".hidden[1] 'config/config.txt");
+            GrepResult result =
+                    new LocalShellSandboxFilesystem()
+                            .grep(RT, "search-marker", file.toString(), null);
+            assertTrue(result.isSuccess());
+            assertEquals(
+                    List.of(file.toString()),
+                    result.matches().stream().map(match -> match.path()).toList());
+        }
+
+        @Test
+        void grepFollowsAnExplicitSymlinkRootButNotDiscoveredLinks() throws IOException {
+            Path root = createSearchWorkspace();
+            Path target = root.resolve(".hidden[1] 'config");
+            Path alias = root.resolve("config-link");
+            Files.createSymbolicLink(alias, target);
+            LocalShellSandboxFilesystem fs = new LocalShellSandboxFilesystem();
+            assertEquals(
+                    Set.of(
+                            alias.resolve("config.txt").toString(),
+                            alias.resolve("sub/note.txt").toString()),
+                    fs.grep(RT, "search-marker", alias.toString(), null).matches().stream()
+                            .map(match -> match.path())
+                            .collect(Collectors.toSet()));
+            assertTrue(
+                    fs.grep(RT, "search-marker", root.toString(), null).matches().stream()
+                            .noneMatch(match -> match.path().contains("config-link")));
+        }
+
+        @Test
+        void hiddenDirectoryDescendantsAreNeverVisited() throws IOException {
+            Path root = createSearchWorkspace();
+            Path trace = tmpDir.resolve("visited.txt");
+            LocalShellSandboxFilesystem fs = new LocalShellSandboxFilesystem();
+            // Record find's visited entries before evaluating the production expression. A
+            // result-only filter would still visit hidden descendants and fail this check.
+            fs.commandPrefix =
+                    "find() { search_find_flags=; if [ \"$1\" = '-H' ]; then search_find_flags=-H;"
+                        + " shift; fi; search_find_root=$1; shift; command find $search_find_flags"
+                        + " \"$search_find_root\" \\( -exec sh -c 'printf \"%s\\n"
+                        + "\" \"$1\" >> \"$2\"' sh {} "
+                            + FilesystemUtils.shellQuote(trace.toString())
+                            + " \\; -false \\) -o \\( \"$@\" \\); }; ";
+            for (boolean grep : new boolean[] {true, false}) {
+                Files.deleteIfExists(trace);
+                if (grep) {
+                    assertTrue(fs.grep(RT, "search-marker", root.toString(), null).isSuccess());
+                } else {
+                    assertTrue(fs.glob(RT, "**/*.txt", root.toString()).isSuccess());
+                }
+                List<String> visited = Files.readAllLines(trace);
+                assertTrue(visited.contains(root.resolve("src/code.txt").toString()));
+                assertTrue(visited.contains(root.resolve("src/.cache").toString()));
+                assertTrue(
+                        visited.stream()
+                                .noneMatch(
+                                        path -> path.startsWith(root.resolve("src/.cache") + "/")));
+                assertTrue(
+                        visited.stream()
+                                .noneMatch(
+                                        path ->
+                                                path.startsWith(
+                                                        root.resolve(".agentscope-runtime")
+                                                                + "/")));
+            }
+        }
+
+        @Test
+        void relativeSearchRootsCannotBeParsedAsFindExpressions() throws IOException {
+            LocalShellSandboxFilesystem fs = new LocalShellSandboxFilesystem();
+            fs.commandPrefix = "cd " + FilesystemUtils.shellQuote(tmpDir.toString()) + " && ";
+            for (String name : List.of("!", "(", ")", "-config")) {
+                Path root = Files.createDirectories(tmpDir.resolve(name));
+                Files.writeString(root.resolve("file.txt"), "search-marker\n");
+                assertEquals(
+                        Set.of(name + "/file.txt"),
+                        fs.grep(RT, "search-marker", name, null).matches().stream()
+                                .map(match -> Path.of(match.path()).normalize().toString())
+                                .collect(Collectors.toSet()));
+                assertEquals(
+                        Set.of(name + "/file.txt"),
+                        fs.glob(RT, "*.txt", name).matches().stream()
+                                .map(file -> Path.of(file.path()).normalize().toString())
+                                .collect(Collectors.toSet()));
+            }
+        }
+
+        private Path createSearchWorkspace() throws IOException {
+            Path root = Files.createDirectories(tmpDir.resolve(".workspace"));
+            for (String file :
+                    List.of(
+                            "open.txt",
+                            ".env.txt",
+                            "src/code.txt",
+                            "node_modules/dependency.txt",
+                            ".hidden[1] 'config/config.txt",
+                            ".hidden[1] 'config/sub/note.txt",
+                            ".hidden[1] 'config/.nested/secret.txt",
+                            "src/.cache/old.txt",
+                            ".git/history.txt",
+                            ".agentscope-runtime/threads/snapshot.txt")) {
+                Path target = root.resolve(file);
+                Files.createDirectories(target.getParent());
+                Files.writeString(target, "search-marker\n");
+            }
+            return root;
+        }
+    }
+
+    @Nested
+    @EnabledOnOs({OS.LINUX, OS.MAC})
     class LocalShellWriteIntegrationTests {
 
         @TempDir Path tmpDir;
@@ -1592,6 +1759,7 @@ class BaseSandboxFilesystemTest {
     private static final class LocalShellSandboxFilesystem extends BaseSandboxFilesystem {
 
         private final boolean failUploads;
+        private String commandPrefix = "";
 
         private LocalShellSandboxFilesystem() {
             this(false);
@@ -1611,7 +1779,9 @@ class BaseSandboxFilesystemTest {
                 RuntimeContext runtimeContext, String command, Integer timeoutSeconds) {
             try {
                 Process p =
-                        new ProcessBuilder("sh", "-c", command).redirectErrorStream(true).start();
+                        new ProcessBuilder("sh", "-c", commandPrefix + command)
+                                .redirectErrorStream(true)
+                                .start();
                 String output =
                         new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
                 int exitCode = p.waitFor();

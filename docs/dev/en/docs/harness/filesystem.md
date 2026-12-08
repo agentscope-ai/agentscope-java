@@ -15,6 +15,14 @@ The payoff: you can switch between three deployment modes **without changing age
 - Shared store — multiple replicas / pods share the same long-term memory;
 - Sandbox — files and commands run in an isolated container; the same workspace state is restored across calls.
 
+## Recursive file searches
+
+Local and sandbox `grep_files` and `glob_files` skip subdirectories whose names start with `.` during recursive searches. This includes `.git` and `.agentscope-runtime`; a file glob does not override this directory filter.
+
+To search an ordinary hidden directory such as `.config`, explicitly set the search `path` to that directory. Its visible descendants are searchable, while hidden subdirectories below it are still skipped. Existing access checks still apply, including the local filesystem's restriction on explicitly accessing `.agentscope-runtime`.
+
+This rule does not add a blanket exclusion for `node_modules`. Existing ripgrep ignore rules continue to apply when ripgrep is used.
+
 ## Three declarative modes
 
 Pick one with `filesystem(...)` on `HarnessAgent.Builder` (no call = mode 3 by default):
