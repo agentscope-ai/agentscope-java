@@ -77,6 +77,7 @@
                     "pages": [
                       "dev/en/docs/building-blocks/context",
                       "dev/en/docs/harness/context",
+                      "dev/en/docs/harness/context-tutorial",
                       "dev/en/docs/harness/memory"
                     ]
                   },
@@ -3693,6 +3694,7 @@
                     "pages": [
                       "dev/zh/docs/building-blocks/context",
                       "dev/zh/docs/harness/context",
+                      "dev/zh/docs/harness/context-tutorial",
                       "dev/zh/docs/harness/memory"
                     ]
                   },
