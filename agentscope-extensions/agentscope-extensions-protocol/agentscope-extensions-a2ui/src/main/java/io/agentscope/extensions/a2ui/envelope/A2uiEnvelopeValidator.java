@@ -29,6 +29,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Validates a submitted component list against the official v1.0 JSON Schemas plus the graph rules
@@ -54,11 +56,27 @@ public final class A2uiEnvelopeValidator {
     /** Keywords whose failure means "none of the alternatives matched". */
     private static final Set<String> UNION_KEYWORDS = Set.of("oneOf", "anyOf");
 
+    /** An absolute pointer interpolated into a string, as {@code formatString} takes them. */
+    private static final Pattern INTERPOLATION = Pattern.compile("\\$\\{\\s*(/[^{}]*?)\\s*\\}");
+
     private A2uiEnvelopeValidator() {}
 
     /** @return list of human-readable errors; empty when the submission is valid */
     public static List<String> validate(
             List<Map<String, Object>> components, A2uiCatalog catalog, int maxComponents) {
+        return validate(components, catalog, maxComponents, null);
+    }
+
+    /**
+     * @param dataModel the surface's initial data model, or {@code null} when there is none to check
+     *     against. Only a complete model can be checked, so a caller updating an existing surface
+     *     passes {@code null} rather than a partial one.
+     */
+    public static List<String> validate(
+            List<Map<String, Object>> components,
+            A2uiCatalog catalog,
+            int maxComponents,
+            Map<String, Object> dataModel) {
         List<String> errors = new ArrayList<>();
         if (components == null || components.isEmpty()) {
             errors.add("`components` must be a non-empty array of {id, component, ...props}.");
@@ -108,6 +126,9 @@ public final class A2uiEnvelopeValidator {
             errors.addAll(schemaErrors(component, id, name, catalog));
         }
         errors.addAll(graphErrors(byId));
+        if (dataModel != null) {
+            errors.addAll(bindingErrors(byId, dataModel));
+        }
         return capped(errors);
     }
 
@@ -271,6 +292,141 @@ public final class A2uiEnvelopeValidator {
         } else if (node instanceof Map<?, ?> map) {
             map.forEach((nestedKey, value) -> references(value, String.valueOf(nestedKey), out));
         }
+    }
+
+    /**
+     * Bindings no schema can check: a pointer only means something against the data model, and a
+     * template's subtree is scoped to one element of the array it iterates. An absolute pointer
+     * naming a root key the model does not have resolves to nothing, so the component renders blank
+     * while every schema and graph rule still passes — only catching it here reaches the render
+     * sub-agent's self-correcting loop.
+     */
+    private static List<String> bindingErrors(
+            Map<String, Map<String, Object>> byId, Map<String, Object> dataModel) {
+        List<String> errors = new ArrayList<>();
+        for (Map.Entry<String, Map<String, Object>> entry : byId.entrySet()) {
+            if (!(entry.getValue().get("children") instanceof Map<?, ?> template)) {
+                continue;
+            }
+            String templateId = stringOf(template.get("componentId"));
+            String path = stringOf(template.get("path"));
+            if (templateId == null || path == null) {
+                continue;
+            }
+            if (resolvePointer(dataModel, path) == null) {
+                errors.add(
+                        "component \""
+                                + entry.getKey()
+                                + "\" generates its children from \""
+                                + path
+                                + "\", which the data model does not contain, so the list renders"
+                                + " empty. Point `path` at an array the data model actually has.");
+            }
+            Set<String> subtree = new LinkedHashSet<>();
+            Deque<String> pending = new ArrayDeque<>();
+            pending.add(templateId);
+            while (!pending.isEmpty()) {
+                String id = pending.pop();
+                if (!subtree.add(id) || !byId.containsKey(id)) {
+                    continue;
+                }
+                Set<String> references = new LinkedHashSet<>();
+                byId.get(id)
+                        .forEach(
+                                (key, value) -> {
+                                    if (!"id".equals(key) && !"component".equals(key)) {
+                                        references(value, key, references);
+                                    }
+                                });
+                pending.addAll(references);
+            }
+            for (String id : subtree) {
+                Map<String, Object> component = byId.get(id);
+                if (component == null) {
+                    continue;
+                }
+                Set<String> pointers = new LinkedHashSet<>();
+                component.forEach(
+                        (key, value) -> {
+                            // `children` is the template declaration, whose own `path` is
+                            // root-scoped
+                            if (!"id".equals(key)
+                                    && !"component".equals(key)
+                                    && !"children".equals(key)) {
+                                absolutePointers(value, pointers);
+                            }
+                        });
+                for (String pointer : pointers) {
+                    String rootKey = pointer.substring(1).split("/", 2)[0];
+                    if (dataModel.containsKey(rootKey)) {
+                        continue;
+                    }
+                    errors.add(
+                            "component \""
+                                    + id
+                                    + "\" binds \""
+                                    + pointer
+                                    + "\", but the data model has no top-level \""
+                                    + rootKey
+                                    + "\". It sits inside the template \""
+                                    + templateId
+                                    + "\", whose scope is one element of \""
+                                    + path
+                                    + "\": bind relatively (\""
+                                    + pointer.substring(pointer.lastIndexOf('/') + 1)
+                                    + "\") or use an absolute pointer the data model really has. As"
+                                    + " written the binding resolves to nothing and renders"
+                                    + " blank.");
+                }
+            }
+        }
+        return errors;
+    }
+
+    /** Absolute pointers a value uses: {@code @path} bindings and {@code ${/…}} interpolations. */
+    private static void absolutePointers(Object node, Set<String> out) {
+        if (node instanceof String value) {
+            Matcher matcher = INTERPOLATION.matcher(value);
+            while (matcher.find()) {
+                out.add(matcher.group(1));
+            }
+        } else if (node instanceof List<?> list) {
+            for (Object item : list) {
+                absolutePointers(item, out);
+            }
+        } else if (node instanceof Map<?, ?> map) {
+            if (map.get("@path") instanceof String pointer && pointer.startsWith("/")) {
+                out.add(pointer);
+            }
+            map.forEach((key, value) -> absolutePointers(value, out));
+        }
+    }
+
+    /** @return the value a JSON pointer names, or {@code null} when any step is missing */
+    private static Object resolvePointer(Map<String, Object> root, String pointer) {
+        Object current = root;
+        for (String step : pointer.split("/")) {
+            if (step.isEmpty()) {
+                continue;
+            }
+            if (current instanceof Map<?, ?> map) {
+                current = map.get(step);
+            } else if (current instanceof List<?> list) {
+                int index;
+                try {
+                    index = Integer.parseInt(step);
+                } catch (NumberFormatException e) {
+                    return null;
+                }
+                current = index >= 0 && index < list.size() ? list.get(index) : null;
+            } else {
+                return null;
+            }
+            if (current == null) {
+                return null;
+            }
+        }
+        return current;
     }
 
     private static List<String> capped(List<String> errors) {

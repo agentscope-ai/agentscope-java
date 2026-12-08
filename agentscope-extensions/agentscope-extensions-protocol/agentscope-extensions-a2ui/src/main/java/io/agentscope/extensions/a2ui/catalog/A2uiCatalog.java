@@ -493,6 +493,16 @@ public final class A2uiCatalog {
                     + " {...}}`; bind inputs to the data model rather than hard-coding their"
                     + " values. Inside a `shape:` line, `binding` and `call` stand for those two"
                     + " objects.\n\n");
+        sb.append(
+                "A binding is a JSON pointer into the data model: with a leading `/` it is absolute"
+                    + " from the model root, without one it is relative to the current scope. A"
+                    + " template (`children: {\"componentId\": \"tpl\", \"path\": \"/items\"}`)"
+                    + " renders `tpl` once per element of that array, and inside `tpl` and its"
+                    + " descendants the scope IS one element — bind `{\"@path\": \"name\"}` or"
+                    + " `${name}`, never `/item/name`: the model has no `/item`, so the binding"
+                    + " resolves to nothing and every row renders blank. An absolute pointer is"
+                    + " still fine inside a template when it names real root data (e.g. `/title`)."
+                    + " `@index` is the element's 0-based position.\n\n");
         appendCommonProperties(sb);
         for (Map.Entry<String, JsonNode> entry : components.entrySet()) {
             appendComponent(sb, entry.getKey(), entry.getValue());

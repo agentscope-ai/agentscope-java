@@ -64,6 +64,11 @@ class A2uiInteropTest {
     }
 
     private static String submit(A2uiCatalog catalog, Object components) {
+        return submit(catalog, components, null);
+    }
+
+    private static String submit(
+            A2uiCatalog catalog, Object components, Map<String, Object> dataModel) {
         AtomicReference<String> sink = new AtomicReference<>();
         ToolResultBlock result =
                 new A2uiTreeRenderTool(renderer(catalog), sink::set)
@@ -71,7 +76,12 @@ class A2uiInteropTest {
                                 ToolCallParam.builder()
                                         .runtimeContext(
                                                 RuntimeContext.builder().sessionId("s").build())
-                                        .input(Map.of("components", components))
+                                        .input(
+                                                dataModel == null
+                                                        ? Map.of("components", components)
+                                                        : Map.of(
+                                                                "components", components,
+                                                                "dataModel", dataModel))
                                         .build())
                         .block();
         return result.getOutput().stream()
@@ -87,6 +97,13 @@ class A2uiInteropTest {
 
     private static String present(A2uiCatalog catalog, Object components) {
         String text = submit(catalog, components);
+        assertTrue(text.startsWith("{"), "submission rejected: " + text);
+        return text;
+    }
+
+    private static String present(
+            A2uiCatalog catalog, Object components, Map<String, Object> dataModel) {
+        String text = submit(catalog, components, dataModel);
         assertTrue(text.startsWith("{"), "submission rejected: " + text);
         return text;
     }
@@ -568,6 +585,96 @@ class A2uiInteropTest {
                                 A2uiConfig.defaults().catalogId())
                         .retainComponents(A2uiConfig.defaults().catalogComponents())
                         .componentNames());
+    }
+
+    @Test
+    void theGuideTeachesTheTemplateItemScope() {
+        String guide = CATALOG.guideText();
+        assertTrue(guide.contains("the scope IS one element"), guide);
+        assertTrue(guide.contains("never `/item/name`"), guide);
+        assertTrue(guide.contains("{\"@path\": \"name\"}"), guide);
+        assertTrue(guide.contains("renders blank"), guide);
+    }
+
+    @Test
+    void aTemplateBindingToAnAbsentRootKeyIsRejected() {
+        String rejection =
+                submit(
+                        CATALOG,
+                        templateTree("/item/desc", "${/item/emoji} ${/item/name}"),
+                        Map.of("abilities", ITEMS));
+        assertTrue(rejection.startsWith("Error"), rejection);
+        assertTrue(rejection.contains("skillInfo"), rejection);
+        assertTrue(rejection.contains("skillEmoji"), rejection);
+        assertTrue(rejection.contains("no top-level \"item\""), rejection);
+        assertTrue(rejection.contains("bind relatively (\"desc\")"), rejection);
+        assertTrue(rejection.contains("renders blank"), rejection);
+    }
+
+    @Test
+    void aRelativeTemplateBindingIsAccepted() {
+        String envelope =
+                present(
+                        CATALOG,
+                        templateTree("desc", "${emoji} ${name}"),
+                        Map.of("abilities", ITEMS));
+        assertTrue(envelope.contains("\"createSurface\""), envelope);
+    }
+
+    @Test
+    void anAbsolutePointerToRealRootDataInsideATemplateIsAccepted() {
+        String envelope =
+                present(
+                        CATALOG,
+                        templateTree("/title", "${/title}"),
+                        Map.of("abilities", ITEMS, "title", "Abilities"));
+        assertTrue(envelope.contains("\"createSurface\""), envelope);
+    }
+
+    @Test
+    void aTemplatePathTheDataModelDoesNotHaveIsRejected() {
+        String rejection =
+                submit(CATALOG, templateTree("desc", "${emoji}"), Map.of("other", ITEMS));
+        assertTrue(rejection.startsWith("Error"), rejection);
+        assertTrue(rejection.contains("\"/abilities\""), rejection);
+        assertTrue(rejection.contains("renders empty"), rejection);
+    }
+
+    @Test
+    void bindingsAreNotCheckedWithoutADataModel() {
+        String envelope = present(CATALOG, templateTree("/item/desc", "${/item/emoji}"));
+        assertTrue(envelope.contains("\"createSurface\""), envelope);
+    }
+
+    private static final List<Map<String, Object>> ITEMS =
+            List.of(Map.of("emoji", "E", "name", "N", "desc", "D"));
+
+    /** A List template whose row binds one Text relatively-or-absolutely and one via formatString. */
+    private static List<Map<String, Object>> templateTree(String infoPath, String emojiValue) {
+        return List.of(
+                Map.of("id", "root", "component", "Column", "children", List.of("list")),
+                Map.of(
+                        "id",
+                        "list",
+                        "component",
+                        "List",
+                        "children",
+                        Map.of("path", "/abilities", "componentId", "row")),
+                Map.of(
+                        "id",
+                        "row",
+                        "component",
+                        "Row",
+                        "children",
+                        List.of("skillEmoji", "skillInfo")),
+                Map.of(
+                        "id",
+                        "skillEmoji",
+                        "component",
+                        "Text",
+                        "text",
+                        Map.of("@call", "formatString", "args", Map.of("value", emojiValue))),
+                Map.of("id", "skillInfo", "component", "Text", "text", Map.of("@path", infoPath)));
     }
 
     private static int countOf(String text, String needle) {

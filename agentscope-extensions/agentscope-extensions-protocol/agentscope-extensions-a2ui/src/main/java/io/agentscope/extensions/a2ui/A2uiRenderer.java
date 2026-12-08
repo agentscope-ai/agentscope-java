@@ -146,8 +146,13 @@ public final class A2uiRenderer {
             RuntimeContext runtimeContext,
             List<Map<String, Object>> components,
             Map<String, Object> dataModel) {
+        // Only a fresh surface carries the whole model; an update may send just the changed part,
+        // and checking pointers against a partial model would reject legitimate bindings.
+        A2uiRunState run = A2uiRunState.of(runtimeContext);
+        Map<String, Object> checkable = run == null || run.surfaceId() == null ? dataModel : null;
         List<String> errors =
-                A2uiEnvelopeValidator.validate(components, catalog, config.maxComponents());
+                A2uiEnvelopeValidator.validate(
+                        components, catalog, config.maxComponents(), checkable);
         if (!errors.isEmpty()) {
             throw new A2uiValidationException(String.join("\n", errors));
         }
