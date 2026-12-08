@@ -98,7 +98,12 @@
                   {
                     "group": "SubAgent",
                     "pages": [
-                      "dev/en/docs/harness/subagent"
+                      "dev/en/docs/harness/subagent",
+                      "dev/en/docs/harness/subagent/define",
+                      "dev/en/docs/harness/subagent/background-tasks",
+                      "dev/en/docs/harness/subagent/reuse",
+                      "dev/en/docs/harness/subagent/remote",
+                      "dev/en/docs/harness/subagent/streaming"
                     ]
                   },
                   {
@@ -3708,7 +3713,12 @@
                   {
                     "group": "SubAgent",
                     "pages": [
-                      "dev/zh/docs/harness/subagent"
+                      "dev/zh/docs/harness/subagent",
+                      "dev/zh/docs/harness/subagent/define",
+                      "dev/zh/docs/harness/subagent/background-tasks",
+                      "dev/zh/docs/harness/subagent/reuse",
+                      "dev/zh/docs/harness/subagent/remote",
+                      "dev/zh/docs/harness/subagent/streaming"
                     ]
                   },
                   {
