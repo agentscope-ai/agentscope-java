@@ -262,13 +262,39 @@ func (j Journal) eventsLocked(ctx context.Context, after string, limit int) ([]*
 		return nil, "", false, store.ErrConflict
 	}
 	result := make([]*PublicEvent, 0)
-	for n < h.Sequence && len(result) < limit {
-		n++
-		e, err := j.event(ctx, n)
+	if n >= h.Sequence {
+		return result, Cursor(j.InvocationID, n), false, nil
+	}
+	want := limit
+	if remaining := h.Sequence - n; remaining < int64(want) {
+		want = int(remaining)
+	}
+	start := n
+	// One range read per page instead of one Get per event. Pruning only
+	// deletes keys at or below the committed floor, and n >= h.Floor here, so
+	// the range starts at a live key even while a prune is still in progress.
+	rows, err := j.Store.KV().SearchAfter(ctx, j.Tenant, j.path()+"/events", fmt.Sprintf("%020d", n), want)
+	if err != nil {
+		return nil, "", false, err
+	}
+	for _, row := range rows {
+		sequence, err := strconv.ParseInt(row.Key, 10, 64)
 		if err != nil {
+			return nil, "", false, fmt.Errorf("invalid journal event key %q: %w", row.Key, err)
+		}
+		if sequence != n+1 {
+			return nil, "", false, fmt.Errorf("journal event gap: expected sequence %d, found %d", n+1, sequence)
+		}
+		var event PublicEvent
+		if err = json.Unmarshal(row.Value, &event); err != nil {
 			return nil, "", false, err
 		}
-		result = append(result, e)
+		event.Sequence = sequence
+		n = sequence
+		result = append(result, &event)
+	}
+	if len(result) != want {
+		return nil, "", false, fmt.Errorf("journal event gap: expected %d events after sequence %d, found %d", want, start, len(result))
 	}
 	return result, Cursor(j.InvocationID, n), n < h.Sequence, nil
 }

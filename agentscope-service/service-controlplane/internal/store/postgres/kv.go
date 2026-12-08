@@ -152,3 +152,29 @@ func (r *kvRepo) Search(ctx context.Context, tenant, nsPath string, limit, offse
 	}
 	return out, rows.Err()
 }
+
+func (r *kvRepo) SearchAfter(ctx context.Context, tenant, nsPath, afterKey string, limit int) ([]*store.KVItem, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT item_key, value, version, ns_path
+		FROM dp_kv
+		WHERE tenant=$1 AND ns_path=$2 AND item_key > $3
+		ORDER BY item_key
+		LIMIT $4`,
+		tenant, nsPath, afterKey, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]*store.KVItem, 0, limit)
+	for rows.Next() {
+		item := &store.KVItem{}
+		if err := rows.Scan(&item.Key, &item.Value, &item.Version, &item.NsPath); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}

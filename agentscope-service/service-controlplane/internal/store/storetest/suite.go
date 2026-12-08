@@ -50,6 +50,54 @@ func RunSuite(t *testing.T, s store.Store) {
 	t.Run("TerminalRunEvents", func(t *testing.T) { testTerminalRunEvents(t, ctx, s) })
 	t.Run("ActiveWorkerFollowUp", func(t *testing.T) { testActiveWorkerFollowUp(t, ctx, s) })
 	t.Run("FailedTaskInputs", func(t *testing.T) { testFailedTaskInputs(t, ctx, s) })
+	t.Run("KVSearchAfter", func(t *testing.T) { testKVSearchAfter(t, ctx, s) })
+}
+
+func testKVSearchAfter(t *testing.T, ctx context.Context, s store.Store) {
+	t.Helper()
+	tenant := "kv-search-after-" + uuid.NewString()
+	ns := "workspace"
+	for _, key := range []string{"0001", "0002", "0003", "0004"} {
+		if _, err := s.KV().Put(ctx, tenant, ns, key, json.RawMessage(`{"key":"`+key+`"}`)); err != nil {
+			t.Fatalf("put %s: %v", key, err)
+		}
+	}
+	if _, err := s.KV().Put(ctx, tenant, ns+store.NamespacePathSeparator+"child", "0003", json.RawMessage(`{"key":"child"}`)); err != nil {
+		t.Fatalf("put child namespace: %v", err)
+	}
+	if _, err := s.KV().Put(ctx, tenant+"-other", ns, "0003", json.RawMessage(`{"key":"other-tenant"}`)); err != nil {
+		t.Fatalf("put other tenant: %v", err)
+	}
+
+	rows, err := s.KV().SearchAfter(ctx, tenant, ns, "0002", 2)
+	if err != nil {
+		t.Fatalf("search after 0002: %v", err)
+	}
+	assertKVKeys(t, rows, "0003", "0004")
+
+	rows, err = s.KV().SearchAfter(ctx, tenant, ns, "", 3)
+	if err != nil {
+		t.Fatalf("search after empty key: %v", err)
+	}
+	assertKVKeys(t, rows, "0001", "0002", "0003")
+
+	rows, err = s.KV().SearchAfter(ctx, tenant, ns, "0004", 2)
+	if err != nil {
+		t.Fatalf("search after last key: %v", err)
+	}
+	assertKVKeys(t, rows)
+}
+
+func assertKVKeys(t *testing.T, rows []*store.KVItem, want ...string) {
+	t.Helper()
+	if len(rows) != len(want) {
+		t.Fatalf("got %d keys, want %v", len(rows), want)
+	}
+	for i, key := range want {
+		if rows[i].Key != key {
+			t.Fatalf("row %d key = %q, want %q", i, rows[i].Key, key)
+		}
+	}
 }
 
 func testTerminalRunEvents(t *testing.T, ctx context.Context, s store.Store) {

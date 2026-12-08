@@ -19,6 +19,7 @@ package invocation
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/agentscope-ai/agentscope-java/agentscope-service/service-controlplane/v2/internal/store"
@@ -95,5 +96,89 @@ func TestSchemasSupportNestedConstraintsAndBlockRemoteReferences(t *testing.T) {
 	}
 	if err := CheckSchema(json.RawMessage(`{"$ref":"https://example.invalid/schema"}`)); err == nil {
 		t.Fatal("remote schema allowed")
+	}
+}
+
+type countingKV struct {
+	store.KVRepository
+	gets         int
+	searchAfters int
+}
+
+func (c *countingKV) Get(ctx context.Context, tenant, nsPath, key string) (*store.KVItem, error) {
+	c.gets++
+	return c.KVRepository.Get(ctx, tenant, nsPath, key)
+}
+
+func (c *countingKV) SearchAfter(ctx context.Context, tenant, nsPath, afterKey string, limit int) ([]*store.KVItem, error) {
+	c.searchAfters++
+	return c.KVRepository.SearchAfter(ctx, tenant, nsPath, afterKey, limit)
+}
+
+type countingStore struct {
+	store.Store
+	kv *countingKV
+}
+
+func (s countingStore) KV() store.KVRepository { return s.kv }
+
+func TestJournalEventsReadsPageWithOneRangeQuery(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, store.Config{Driver: store.DriverMemory})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	j := Journal{Store: st, Tenant: "t", InvocationID: uuid.New()}
+	const total = 120
+	for i := 0; i < total; i++ {
+		if _, err = j.Append(ctx, fmt.Sprintf("event-%03d", i), "item.delta", map[string]any{"n": i}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	counting := &countingKV{KVRepository: st.KV()}
+	reader := Journal{Store: countingStore{Store: st, kv: counting}, Tenant: "t", InvocationID: j.InvocationID}
+
+	events, next, more, err := reader.Events(ctx, "", 100)
+	if err != nil || len(events) != 100 || !more {
+		t.Fatalf("first page: events=%d more=%v err=%v", len(events), more, err)
+	}
+	if counting.searchAfters != 1 || counting.gets != 1 {
+		t.Fatalf("first page used %d range reads and %d gets, want 1 and 1", counting.searchAfters, counting.gets)
+	}
+
+	counting.gets, counting.searchAfters = 0, 0
+	events, _, more, err = reader.Events(ctx, next, 100)
+	if err != nil || len(events) != total-100 || more {
+		t.Fatalf("second page: events=%d more=%v err=%v", len(events), more, err)
+	}
+	if counting.searchAfters != 1 || counting.gets != 1 {
+		t.Fatalf("second page used %d range reads and %d gets, want 1 and 1", counting.searchAfters, counting.gets)
+	}
+	for i, event := range events {
+		if event.Sequence != int64(101+i) {
+			t.Fatalf("event %d sequence = %d, want %d", i, event.Sequence, 101+i)
+		}
+	}
+}
+
+func TestJournalEventsReportsMissingSequence(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, store.Config{Driver: store.DriverMemory})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	j := Journal{Store: st, Tenant: "t", InvocationID: uuid.New()}
+	for n := 1; n <= 3; n++ {
+		if _, err = j.Append(ctx, fmt.Sprintf("event-%d", n), "item.delta", map[string]any{"n": n}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = st.KV().Delete(ctx, "t", j.path()+"/events", fmt.Sprintf("%020d", 2)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err = j.Events(ctx, "", 10); err == nil {
+		t.Fatal("missing journal event was silently skipped")
 	}
 }
