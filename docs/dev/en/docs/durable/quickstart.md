@@ -162,6 +162,7 @@ The second `submit` queues a new Turn behind the active one on the same Thread. 
 
 ## Where to go next
 
+- [Add Durable to an existing agent](/dev/en/docs/durable/integrate) moves an agent you already call directly to Durable, and covers existing conversations and lifecycles.
 - [How Durable fits together](/dev/en/docs/durable/concepts) explains the objects and the roles behind the code above.
 - [Turn queues and controls](/dev/en/docs/durable/core/turn-controls) covers the Turn states and every operation on them.
 - [Event streams and SSE](/dev/en/docs/durable/core/events) shows how a frontend follows a task and reconnects.

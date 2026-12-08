@@ -7,6 +7,8 @@ zh_link: /dev/zh/docs/durable/super-agent/index
 
 A Super Agent is an application pattern, not a class. Users talk to one agent, the router. The router hands work that needs its own context, permissions or time to named worker agents, and it stays available while they work. This page explains what the pattern consists of. The [support ticket walkthrough](/dev/en/docs/durable/examples/support-ticket) runs it.
 
+New to Super Agent? [Build your first Super Agent](/dev/en/docs/durable/super-agent/tutorial) builds one Router and two Workers step by step with a real model.
+
 ## The parts
 
 Every part of the pattern is one of the Durable objects described in [How Durable fits together](/dev/en/docs/durable/concepts). Nothing new is stored.

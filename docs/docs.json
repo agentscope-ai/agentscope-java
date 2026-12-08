@@ -182,6 +182,7 @@
                     "pages": [
                       "dev/en/docs/durable/index",
                       "dev/en/docs/durable/quickstart",
+                      "dev/en/docs/durable/integrate",
                       "dev/en/docs/durable/concepts"
                     ]
                   },
@@ -214,6 +215,7 @@
                     "group": "Super Agent",
                     "pages": [
                       "dev/en/docs/durable/super-agent/index",
+                      "dev/en/docs/durable/super-agent/tutorial",
                       "dev/en/docs/durable/examples/support-ticket",
                       "dev/en/docs/durable/super-agent/orchestration",
                       "dev/en/docs/durable/super-agent/jobs",
@@ -234,7 +236,8 @@
                   {
                     "group": "Failure recovery",
                     "pages": [
-                      "dev/en/docs/durable/recovery"
+                      "dev/en/docs/durable/recovery",
+                      "dev/en/docs/durable/failover"
                     ]
                   },
                   {
@@ -3804,6 +3807,7 @@
                     "pages": [
                       "dev/zh/docs/durable/index",
                       "dev/zh/docs/durable/quickstart",
+                      "dev/zh/docs/durable/integrate",
                       "dev/zh/docs/durable/concepts"
                     ]
                   },
@@ -3836,6 +3840,7 @@
                     "group": "Super Agent",
                     "pages": [
                       "dev/zh/docs/durable/super-agent/index",
+                      "dev/zh/docs/durable/super-agent/tutorial",
                       "dev/zh/docs/durable/examples/support-ticket",
                       "dev/zh/docs/durable/super-agent/orchestration",
                       "dev/zh/docs/durable/super-agent/jobs",
@@ -3856,7 +3861,8 @@
                   {
                     "group": "故障恢复",
                     "pages": [
-                      "dev/zh/docs/durable/recovery"
+                      "dev/zh/docs/durable/recovery",
+                      "dev/zh/docs/durable/failover"
                     ]
                   },
                   {
