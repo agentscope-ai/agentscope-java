@@ -8,7 +8,7 @@ en_link: /v2.1.0-beta2/en/docs/quickstart
 
 ## 开始之前
 
-需要 JDK 17 及以上版本和 Maven 3.9 及以上版本。示例调用 DashScope 的 `qwen-plus` 模型，所以还需要一个 DashScope API Key，每次运行都会产生一次计费的模型请求。使用其他模型提供商时，按[模型](/v2.1.0-beta2/zh/docs/building-blocks/model)一文替换模型扩展和模型标识。
+需要 JDK 17 及以上版本和 Maven 3.9 及以上版本。示例调用 DashScope 的 `qwen-plus` 模型，所以还需要一个 DashScope API Key，每次运行都会由模型提供商计费。一次运行至少发起一次模型请求，Agent 用到工具时会发起好几次。使用其他模型提供商时，按[模型](/v2.1.0-beta2/zh/docs/building-blocks/model)一文替换模型扩展和模型标识。
 
 ```bash
 java -version    # 17 or newer
@@ -87,7 +87,7 @@ public class FirstAgent {
                 .agentId("quickstart-notes")
                 .sysPrompt("You are a note-taking assistant. Answer in one or two sentences.")
                 .model("dashscope:qwen-plus")
-                .workspace(Path.of("demo-workspace"));
+                .workspace(Path.of("quickstart-workspace"));
 
         RuntimeContext ctx = RuntimeContext.builder()
                 .userId("alice")
@@ -138,15 +138,15 @@ Agent 能根据第一次运行的内容作答，是因为三样东西没有变�
 
 | 位置 | 内容 | 由谁创建 |
 | --- | --- | --- |
-| `demo-workspace/alice/.agentscope-runtime/` | Thread 执行日志：Alice 各个会话的全部消息、工具事实和检查点。Harness 从这里恢复会话 | 本示例，位于传给 `.workspace(...)` 的目录下 |
+| `quickstart-workspace/alice/.agentscope-runtime/` | Thread 执行日志：Alice 各个会话的全部消息、工具事实和检查点。Harness 从这里恢复会话 | 本示例，位于传给 `.workspace(...)` 的目录下 |
 | `~/.agentscope/state/quickstart-notes/alice/first-session/agent_state.json` | 最新工作状态的一份副本，每次调用结束时写入 | 默认的状态存储，按 `agentId` 分目录 |
 
 出现 `alice` 这一层目录，是因为文件默认按用户分开存放。[状态与恢复](/v2.1.0-beta2/zh/docs/harness/state)逐项说明了每一类状态、它存在哪里，以及重启之后哪些还能继续。
 
-想从头再来，删除本示例创建的这两个位置即可。两条命令都只涉及 `quickstart-notes` 这个演示的数据。
+想从头再来，删除本示例创建的这两个位置即可。`quickstart-workspace` 只有本页在用，第二个目录里只有 agent ID 为 `quickstart-notes` 的状态。如果你改过其中任何一个名字，执行命令之前先核对这两个路径。
 
 ```bash
-rm -rf demo-workspace
+rm -rf quickstart-workspace
 rm -rf ~/.agentscope/state/quickstart-notes
 ```
 
@@ -195,7 +195,7 @@ public class StreamingAgent {
                 .sysPrompt("You are a note-taking assistant. Answer in one or two sentences.")
                 .model("dashscope:qwen-plus")
                 .toolkit(toolkit)
-                .workspace(Path.of("demo-workspace"));
+                .workspace(Path.of("quickstart-workspace"));
 
         RuntimeContext ctx = RuntimeContext.builder()
                 .userId("alice")

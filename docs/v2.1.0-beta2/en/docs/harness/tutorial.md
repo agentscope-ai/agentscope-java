@@ -16,7 +16,7 @@ This tutorial builds a notes assistant that saves Markdown files for its user. I
 
 ## Prerequisites
 
-Use the Maven project and the `DASHSCOPE_API_KEY` from the Quickstart. Each run except the history read is a billed model request. Run all commands from the project directory. The program writes to `demo-workspace/` in that directory and to `~/.agentscope/state/notes-assistant/`.
+Use the Maven project and the `DASHSCOPE_API_KEY` from the Quickstart. Every run except the history read is billed by the provider. One run usually makes several model requests, because the agent calls a tool and then answers. Run all commands from the project directory. The program writes to `notes-workspace/` in that directory and to `~/.agentscope/state/notes-assistant/`.
 
 ## The program
 
@@ -69,7 +69,7 @@ public class NotesAssistant {
                 .model("dashscope:qwen-plus")
                 .toolkit(toolkit)
                 .disableShellTool()
-                .workspace(Path.of("demo-workspace"));
+                .workspace(Path.of("notes-workspace"));
 
         RuntimeContext ctx = RuntimeContext.builder()
                 .userId(userId)
@@ -115,7 +115,7 @@ Your note “my tech talk is on Friday.” has been saved to `notes/talk.md`.
 The file now exists on disk, inside Alice's directory:
 
 ```bash
-cat demo-workspace/alice/notes/talk.md
+cat notes-workspace/alice/notes/talk.md
 ```
 
 The agent asked for `notes/talk.md`. Harness resolved that path inside the directory of the current user, which is how the default isolation works for a local workspace.
@@ -135,7 +135,7 @@ The file saved is `notes/talk.md`.
 “my tech talk is on Friday.”
 ```
 
-This is a new JVM and a new agent instance. It knows which file was "just saved" because the conversation is stored in the Thread journal under `demo-workspace/alice/.agentscope-runtime/`, and the run used the same `agentId`, `userId` and `sessionId` as run 1. The model may call `read_file` to read the file again, or answer from what the conversation already contains. Either way the previous turn is still there.
+This is a new JVM and a new agent instance. It knows which file was "just saved" because the conversation is stored in the Thread journal under `notes-workspace/alice/.agentscope-runtime/`, and the run used the same `agentId`, `userId` and `sessionId` as run 1. The model may call `read_file` to read the file again, or answer from what the conversation already contains. Either way the previous turn is still there.
 
 ## Run 3: a new session of the same user
 
@@ -165,7 +165,7 @@ mvn -q compile exec:java -Dexec.mainClass=demo.NotesAssistant \
 The `notes/` directory doesn't exist in the current workspace. ...
 ```
 
-Bob uses the same session name as Alice's first conversation and gets neither her history nor her file. His requests resolve to `demo-workspace/bob/`, and his conversation is a different Thread because the `userId` differs.
+Bob uses the same session name as Alice's first conversation and gets neither her history nor her file. His requests resolve to `notes-workspace/bob/`, and his conversation is a different Thread because the `userId` differs.
 
 ## Run 5: read the history
 
@@ -190,7 +190,7 @@ public class ShowHistory {
                 .name("notes-assistant")
                 .agentId("notes-assistant")
                 .model("dashscope:qwen-plus")
-                .workspace(Path.of("demo-workspace"))
+                .workspace(Path.of("notes-workspace"))
                 .build()) {
             var transcript = agent.threadTranscript(ctx);
             System.out.println("asOfSeq=" + transcript.asOfSeq()
@@ -225,7 +225,7 @@ This transcript holds nine messages, and the program prints the five that carry 
 ## What is on disk
 
 ```text
-demo-workspace/
+notes-workspace/
 ├── alice/
 │   ├── .agentscope-runtime/   Thread journals of alice: sessions s1 and s2
 │   └── notes/talk.md          written by the agent in run 1
@@ -254,10 +254,10 @@ These are the defaults for a local workspace. Sharing files across all users, or
 
 ## Clean up
 
-Delete only what this tutorial created.
+Delete only what this tutorial created. `notes-workspace` is separate from the directory the Quickstart uses, and the second directory holds only the state of the agent ID `notes-assistant`.
 
 ```bash
-rm -rf demo-workspace
+rm -rf notes-workspace
 rm -rf ~/.agentscope/state/notes-assistant
 ```
 

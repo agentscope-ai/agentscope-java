@@ -16,7 +16,7 @@ AgentScope Java 2.0 aims to preserve compatibility with 1.x where possible so th
 
 <Accordion title="Why does a new agent instance remember the previous conversation?">
 
-The conversation does not live in the agent instance. `HarnessAgent` records it in a Thread journal, stored with the workspace files, and finds it again through the `agentId` of the builder and the `userId`, `sessionId` and `threadId` of the `RuntimeContext`. A new instance, or a new process, that uses the same values and the same storage continues the conversation. See [State and recovery](/v2.1.0-beta2/en/docs/harness/state).
+The conversation does not live in the agent instance. By default `HarnessAgent` records it in a Thread journal, stored with the workspace files. If you turned the journal off with `.journalEnabled(false)`, the latest state is kept in the state store instead. In both modes the conversation is found again through the `agentId` of the builder and the `userId`, `sessionId` and `threadId` of the `RuntimeContext`. A new instance, or a new process, that uses the same values and the same storage continues the conversation. See [State and recovery](/v2.1.0-beta2/en/docs/harness/state).
 
 </Accordion>
 
@@ -24,7 +24,11 @@ The conversation does not live in the agent instance. `HarnessAgent` records it 
 
 <Accordion title="I configured a Redis state store, but another replica has no history. Why?">
 
-The state store is not where conversations are kept. The Thread journal follows the workspace filesystem, and with the default local filesystem every replica writes its own journal to local disk. Configure `.filesystem(new RemoteFilesystemSpec())` together with the shared store, or set `.threadJournalStore(...)` explicitly. See [Going to production](/v2.1.0-beta2/en/docs/others/going-to-production#history-is-missing-after-switching-replicas).
+It depends on the mode the agent runs in.
+
+In the default mode the journal is on, and the state store is not where conversations are kept. The Thread journal follows the workspace filesystem, and with the default local filesystem every replica writes its own journal to local disk. Configure `.filesystem(new RemoteFilesystemSpec())` together with the shared store, or set `.threadJournalStore(...)` explicitly. See [Going to production](/v2.1.0-beta2/en/docs/others/going-to-production#history-is-missing-after-switching-replicas).
+
+With `.journalEnabled(false)` the state store is the only place the conversation is kept, so a shared Redis store does carry it to another replica. That mode keeps the latest state only. `threadTranscript` and the other history APIs are not available in it, see [Turning the journal off](/v2.1.0-beta2/en/docs/harness/state#turning-the-journal-off).
 
 </Accordion>
 

@@ -16,7 +16,7 @@ en_link: /v2.1.0-beta2/en/docs/harness/tutorial
 
 ## 前置条件
 
-使用快速开始里的 Maven 工程和 `DASHSCOPE_API_KEY`。除读取历史那一次之外，每次运行都是一次计费的模型请求。所有命令都在工程目录下执行。程序会写入该目录下的 `demo-workspace/`，以及 `~/.agentscope/state/notes-assistant/`。
+使用快速开始里的 Maven 工程和 `DASHSCOPE_API_KEY`。除读取历史那一次之外，每次运行都会由模型提供商计费。一次运行通常包含好几次模型请求，因为 Agent 先调用工具，然后才回答。所有命令都在工程目录下执行。程序会写入该目录下的 `notes-workspace/`，以及 `~/.agentscope/state/notes-assistant/`。
 
 ## 程序
 
@@ -69,7 +69,7 @@ public class NotesAssistant {
                 .model("dashscope:qwen-plus")
                 .toolkit(toolkit)
                 .disableShellTool()
-                .workspace(Path.of("demo-workspace"));
+                .workspace(Path.of("notes-workspace"));
 
         RuntimeContext ctx = RuntimeContext.builder()
                 .userId(userId)
@@ -115,7 +115,7 @@ mvn -q compile exec:java -Dexec.mainClass=demo.NotesAssistant \
 文件已经落到磁盘上，位于 Alice 的目录里：
 
 ```bash
-cat demo-workspace/alice/notes/talk.md
+cat notes-workspace/alice/notes/talk.md
 ```
 
 Agent 请求写入的路径是 `notes/talk.md`。Harness 把这个路径解析到了当前用户的目录之内，这就是本地工作区默认隔离方式的效果。
@@ -133,7 +133,7 @@ mvn -q compile exec:java -Dexec.mainClass=demo.NotesAssistant \
 我的技术分享在周五。
 ```
 
-这是一个新的 JVM、一个新的 Agent 实例。它知道“刚才保存”的是哪个文件，因为会话保存在 `demo-workspace/alice/.agentscope-runtime/` 下的 Thread 执行日志里，而这次运行使用的 `agentId`、`userId` 和 `sessionId` 与运行 1 相同。模型可能调用 `read_file` 重新读一遍文件，也可能直接根据会话里已有的内容回答，两种情况都说明上一轮的内容还在。
+这是一个新的 JVM、一个新的 Agent 实例。它知道“刚才保存”的是哪个文件，因为会话保存在 `notes-workspace/alice/.agentscope-runtime/` 下的 Thread 执行日志里，而这次运行使用的 `agentId`、`userId` 和 `sessionId` 与运行 1 相同。模型可能调用 `read_file` 重新读一遍文件，也可能直接根据会话里已有的内容回答，两种情况都说明上一轮的内容还在。
 
 ## 运行 3：同一用户的新会话
 
@@ -163,7 +163,7 @@ mvn -q compile exec:java -Dexec.mainClass=demo.NotesAssistant \
 `notes/` 目录不存在，因此 `notes/talk.md` 也不存在。
 ```
 
-Bob 用的会话名和 Alice 的第一段会话相同，却既拿不到她的历史，也拿不到她的文件。他的请求被解析到 `demo-workspace/bob/`；`userId` 不同，他的会话也是另一个 Thread。
+Bob 用的会话名和 Alice 的第一段会话相同，却既拿不到她的历史，也拿不到她的文件。他的请求被解析到 `notes-workspace/bob/`；`userId` 不同，他的会话也是另一个 Thread。
 
 ## 运行 5：读取历史
 
@@ -188,7 +188,7 @@ public class ShowHistory {
                 .name("notes-assistant")
                 .agentId("notes-assistant")
                 .model("dashscope:qwen-plus")
-                .workspace(Path.of("demo-workspace"))
+                .workspace(Path.of("notes-workspace"))
                 .build()) {
             var transcript = agent.threadTranscript(ctx);
             System.out.println("asOfSeq=" + transcript.asOfSeq()
@@ -222,7 +222,7 @@ ASSISTANT: 我帮你保存了 `notes/talk.md`。   内容是：  ``` 我的技�
 ## 磁盘上有什么
 
 ```text
-demo-workspace/
+notes-workspace/
 ├── alice/
 │   ├── .agentscope-runtime/   alice 的 Thread 执行日志：会话 s1 和 s2
 │   └── notes/talk.md          运行 1 中由 Agent 写入
@@ -251,10 +251,10 @@ demo-workspace/
 
 ## 清理
 
-只删除本教程创建的内容。
+只删除本教程创建的内容。`notes-workspace` 和快速开始使用的目录是分开的，第二个目录里只有 agent ID 为 `notes-assistant` 的状态。
 
 ```bash
-rm -rf demo-workspace
+rm -rf notes-workspace
 rm -rf ~/.agentscope/state/notes-assistant
 ```
 
