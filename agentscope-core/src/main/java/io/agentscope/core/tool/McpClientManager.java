@@ -18,6 +18,7 @@ package io.agentscope.core.tool;
 import io.agentscope.core.tool.mcp.McpClientWrapper;
 import io.agentscope.core.tool.mcp.McpTool;
 import io.modelcontextprotocol.spec.McpSchema;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -26,6 +27,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
@@ -46,6 +48,9 @@ class McpClientManager {
     // OpenAI-compatible endpoints reject function names outside this character set, while MCP
     // servers commonly namespace tool names with dots (e.g. "sheet.insert_dimension").
     private static final Pattern MODEL_UNSAFE_NAME_CHARS = Pattern.compile("[^a-zA-Z0-9_-]");
+
+    // OpenAI-compatible endpoints also enforce a 64-character maximum on tool names.
+    private static final int MAX_MODEL_TOOL_NAME_LENGTH = 64;
 
     /** Tracks attempts and rollback bindings for one wrapper. */
     private static final class ClientClaim {
@@ -472,11 +477,14 @@ class McpClientManager {
 
     /**
      * Computes model-facing names for the selected tools, keyed by remote name. Already-valid
-     * names pass through unchanged and claim their exact spelling first, so a sanitized alias
-     * never shadows them regardless of {@code tools/list} order. Sanitized aliases that collide
-     * with another name in this batch or an existing binding from a different source get a
-     * deterministic {@code _2}, {@code _3}, ... suffix; re-registering the same remote tool keeps
-     * its previous alias.
+     * names within {@link #MAX_MODEL_TOOL_NAME_LENGTH} characters pass through unchanged and claim
+     * their exact spelling first, so a derived alias never shadows them regardless of {@code
+     * tools/list} order. Tools with unsupported characters or exceeding the length limit are
+     * sanitized (and, when still over the limit, truncated with a deterministic 8-hex-character
+     * hash of the unsanitized name) to fit within 64 characters. Aliases that collide with another
+     * name in this batch or an existing binding from a different source get a deterministic {@code
+     * _2}, {@code _3}, ... suffix trimmed to stay within 64 characters; re-registering the same
+     * remote tool keeps its previous bounded alias.
      */
     private Map<String, String> modelSafeToolNames(
             List<McpSchema.Tool> selected, RegistrationOptions options, McpClientWrapper wrapper) {
@@ -487,7 +495,8 @@ class McpClientManager {
             // Blank remote names pass through untouched so ToolRegistry keeps rejecting them.
             if (tool.name() == null
                     || tool.name().isBlank()
-                    || !MODEL_UNSAFE_NAME_CHARS.matcher(raw).find()) {
+                    || (!MODEL_UNSAFE_NAME_CHARS.matcher(raw).find()
+                            && raw.length() <= MAX_MODEL_TOOL_NAME_LENGTH)) {
                 names.put(tool.name(), raw);
                 used.add(raw);
             }
@@ -498,10 +507,11 @@ class McpClientManager {
                 continue;
             }
             String raw = options.toolNamePrefix() + tool.name();
-            String base = MODEL_UNSAFE_NAME_CHARS.matcher(raw).replaceAll("_");
+            String base = boundedSanitizedBase(raw);
             String previous = previousAliases.get(tool.name());
             String candidate;
             if (previous != null
+                    && previous.length() <= MAX_MODEL_TOOL_NAME_LENGTH
                     && !used.contains(previous)
                     && !occupiedByOtherSource(previous, wrapper, tool.name())) {
                 // A refresh keeps the alias this source already holds instead of migrating it.
@@ -512,13 +522,38 @@ class McpClientManager {
                         used.contains(candidate)
                                 || occupiedByOtherSource(candidate, wrapper, tool.name());
                         suffix++) {
-                    candidate = base + "_" + suffix;
+                    candidate = candidateWithSuffix(base, "_" + suffix);
                 }
             }
             names.put(tool.name(), candidate);
             used.add(candidate);
         }
         return names;
+    }
+
+    private static String boundedSanitizedBase(String raw) {
+        String sanitized = MODEL_UNSAFE_NAME_CHARS.matcher(raw).replaceAll("_");
+        if (sanitized.length() <= MAX_MODEL_TOOL_NAME_LENGTH) {
+            return sanitized;
+        }
+        String shortHash =
+                UUID.nameUUIDFromBytes(raw.getBytes(StandardCharsets.UTF_8))
+                        .toString()
+                        .replace("-", "")
+                        .substring(0, 8);
+        String hashSuffix = "_" + shortHash;
+        int maxPrefixLen = MAX_MODEL_TOOL_NAME_LENGTH - hashSuffix.length();
+        // Strip trailing underscores created by the cut so the hash separator does not double up.
+        String prefix = sanitized.substring(0, maxPrefixLen).replaceAll("_+$", "");
+        if (prefix.isEmpty()) {
+            prefix = sanitized.substring(0, maxPrefixLen);
+        }
+        return prefix + hashSuffix;
+    }
+
+    private static String candidateWithSuffix(String base, String suffixStr) {
+        int maxBaseLen = Math.max(0, MAX_MODEL_TOOL_NAME_LENGTH - suffixStr.length());
+        return base.substring(0, Math.min(base.length(), maxBaseLen)) + suffixStr;
     }
 
     private Map<String, String> previousAliasesOf(McpClientWrapper wrapper) {
