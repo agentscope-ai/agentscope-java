@@ -142,6 +142,28 @@ func (r *kvRepo) Search(_ context.Context, tenant, nsPath string, limit, offset 
 	return matched, nil
 }
 
+func (r *kvRepo) SearchAfter(_ context.Context, tenant, nsPath, afterKey string, limit int) ([]*store.KVItem, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+
+	prefix := kvKey(tenant, nsPath, "")
+	matched := make([]*store.KVItem, 0, limit)
+	for k, item := range r.s.kv {
+		if !strings.HasPrefix(k, prefix) || item.Key <= afterKey {
+			continue
+		}
+		matched = append(matched, cloneKVItem(item))
+	}
+	sort.Slice(matched, func(i, j int) bool { return matched[i].Key < matched[j].Key })
+	if len(matched) > limit {
+		matched = matched[:limit]
+	}
+	return matched, nil
+}
+
 func cloneKVItem(item *store.KVItem) *store.KVItem {
 	cp := *item
 	if item.Value != nil {

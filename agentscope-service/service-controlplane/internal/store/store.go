@@ -182,6 +182,11 @@ type KVRepository interface {
 	// Search returns items whose ns_path equals nsPath or has nsPath as a
 	// prefix (recursive into child namespaces), ordered by key, paginated.
 	Search(ctx context.Context, tenant, nsPath string, limit, offset int) ([]*KVItem, error)
+	// SearchAfter returns up to limit items stored in exactly nsPath whose key
+	// sorts after afterKey, ordered by key. It seeks straight to the key range
+	// instead of scanning and skipping offset rows, so callers that page a
+	// large namespace pay one query per page rather than one query per item.
+	SearchAfter(ctx context.Context, tenant, nsPath, afterKey string, limit int) ([]*KVItem, error)
 }
 
 // LockRepository is the hosted SandboxExecutionGuard backend (TTL leases).
