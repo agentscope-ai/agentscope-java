@@ -139,7 +139,7 @@ return Mono.using(
 
 日常问答、工作流节点以及随当前请求完成的流式界面，可以继续使用 `call` / `streamEvents`。直接把执行流作为 HTTP 响应时，客户端断连可能取消该次执行。
 
-需要关闭页面后继续、忙时排队、运行中补充要求或暂停后继续时，使用 [Durable](/dev/zh/docs/harness/durable)。Runtime 装配执行能力，Client 受理 Turn，前端独立观察公共快照与事件。
+需要关闭页面后继续、忙时排队、运行中补充要求或暂停后继续时，使用 [Durable](/dev/zh/docs/durable/index#什么时候使用-durable)。Runtime 装配执行能力，Client 受理 Turn，前端独立观察公共快照与事件。
 
 后台任务的 Agent 由应用的会话管理器或任务 worker 持有，在任务停止或应用退出后再关闭；不要在提交任务的 HTTP 请求返回时关闭它。这里的生命周期覆盖整个后台执行，不只覆盖一次提交请求。
 

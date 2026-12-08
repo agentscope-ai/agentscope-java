@@ -1010,8 +1010,8 @@ public final class DurableRuntime implements AutoCloseable {
 
     private ClaimOutcome claim(ThreadKey key, TurnDispatch dispatch, String claimId) {
         return dispatch == null
-                ? backend.claimOutcome(key, claimId, leaseDuration)
-                : backend.claimOutcome(dispatch, claimId, leaseDuration);
+                ? backend.claimOutcome(key, claimId, leaseDuration, recoveryPolicy)
+                : backend.claimOutcome(dispatch, claimId, leaseDuration, recoveryPolicy);
     }
 
     private void process(ThreadKey key, Active activeCall, TurnDispatch dispatch, Source source) {
@@ -1356,7 +1356,11 @@ public final class DurableRuntime implements AutoCloseable {
         } finally {
             endProviderCall(activeCall);
         }
-        backend.acceptResult(lease.thread(), tool.request().executionId(), result);
+        if (result.state().terminal()) {
+            backend.acceptResult(lease.thread(), tool.request().executionId(), result);
+        } else {
+            backend.acceptResult(lease, tool.request().executionId(), result);
+        }
     }
 
     private void endProviderCall(Active activeCall) {
