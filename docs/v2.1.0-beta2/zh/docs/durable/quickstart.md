@@ -162,6 +162,7 @@ followUp.cancel("cancel-summary-2");
 
 ## 接下来读什么
 
+- [把已有的 Agent 接入 Durable](/v2.1.0-beta2/zh/docs/durable/integrate)把一个原本直接调用的 Agent 接入 Durable，并说明已有会话和生命周期怎么处理。
 - [Durable 的组成](/v2.1.0-beta2/zh/docs/durable/concepts)解释上面代码背后的对象和角色。
 - [任务队列与运行控制](/v2.1.0-beta2/zh/docs/durable/core/turn-controls)覆盖 Turn 的状态和针对它的每一个操作。
 - [事件流与 SSE](/v2.1.0-beta2/zh/docs/durable/core/events)说明前端怎样跟进任务并重连。

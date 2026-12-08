@@ -7,6 +7,8 @@ en_link: /v2.1.0-beta2/en/docs/durable/super-agent/index
 
 Super Agent 是一种应用模式，不是一个类。用户只和一个 Agent 对话，也就是 Router。Router 把需要独立上下文、独立权限或较长时间的工作交给有名字的 Worker Agent，并在它们工作期间保持可用。本页说明这个模式由什么组成，[客服工单示例](/v2.1.0-beta2/zh/docs/durable/examples/support-ticket)把它运行起来。
 
+第一次接触 Super Agent 的话，先看[搭建第一个 Super Agent](/v2.1.0-beta2/zh/docs/durable/super-agent/tutorial)，它用真实的模型一步步搭出一个 Router 和两个 Worker。
+
 ## 组成部分
 
 这个模式的每个部分，都是 [Durable 的组成](/v2.1.0-beta2/zh/docs/durable/concepts)里讲过的某个 Durable 对象。没有新增任何存储。

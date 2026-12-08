@@ -567,6 +567,7 @@
                     "pages": [
                       "v2.1.0-beta2/en/docs/durable/index",
                       "v2.1.0-beta2/en/docs/durable/quickstart",
+                      "v2.1.0-beta2/en/docs/durable/integrate",
                       "v2.1.0-beta2/en/docs/durable/concepts"
                     ]
                   },
@@ -599,6 +600,7 @@
                     "group": "Super Agent",
                     "pages": [
                       "v2.1.0-beta2/en/docs/durable/super-agent/index",
+                      "v2.1.0-beta2/en/docs/durable/super-agent/tutorial",
                       "v2.1.0-beta2/en/docs/durable/examples/support-ticket",
                       "v2.1.0-beta2/en/docs/durable/super-agent/orchestration",
                       "v2.1.0-beta2/en/docs/durable/super-agent/jobs",
@@ -619,7 +621,8 @@
                   {
                     "group": "Failure recovery",
                     "pages": [
-                      "v2.1.0-beta2/en/docs/durable/recovery"
+                      "v2.1.0-beta2/en/docs/durable/recovery",
+                      "v2.1.0-beta2/en/docs/durable/failover"
                     ]
                   },
                   {
@@ -4186,6 +4189,7 @@
                     "pages": [
                       "v2.1.0-beta2/zh/docs/durable/index",
                       "v2.1.0-beta2/zh/docs/durable/quickstart",
+                      "v2.1.0-beta2/zh/docs/durable/integrate",
                       "v2.1.0-beta2/zh/docs/durable/concepts"
                     ]
                   },
@@ -4218,6 +4222,7 @@
                     "group": "Super Agent",
                     "pages": [
                       "v2.1.0-beta2/zh/docs/durable/super-agent/index",
+                      "v2.1.0-beta2/zh/docs/durable/super-agent/tutorial",
                       "v2.1.0-beta2/zh/docs/durable/examples/support-ticket",
                       "v2.1.0-beta2/zh/docs/durable/super-agent/orchestration",
                       "v2.1.0-beta2/zh/docs/durable/super-agent/jobs",
@@ -4238,7 +4243,8 @@
                   {
                     "group": "故障恢复",
                     "pages": [
-                      "v2.1.0-beta2/zh/docs/durable/recovery"
+                      "v2.1.0-beta2/zh/docs/durable/recovery",
+                      "v2.1.0-beta2/zh/docs/durable/failover"
                     ]
                   },
                   {
