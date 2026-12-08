@@ -97,7 +97,12 @@ public final class DurableWebMvc {
                                         request,
                                         payload ->
                                                 DurableHttpApi.invoke(
-                                                        runtime, request, authorizer, payload)))
+                                                        runtime,
+                                                        request,
+                                                        authorizer,
+                                                        payload,
+                                                        request.headers()
+                                                                .header("Idempotency-Key"))))
                 .build();
     }
 

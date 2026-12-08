@@ -21,6 +21,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.durable.CommittedEventOutbox;
+import io.agentscope.durable.DurableJson;
+import io.agentscope.durable.DurableMessages.Input;
 import io.agentscope.durable.DurableTypes.CommandReceipt;
 import io.agentscope.durable.DurableTypes.EventFilter;
 import io.agentscope.durable.DurableTypes.Snapshot;
@@ -34,6 +36,9 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -43,6 +48,65 @@ public class DurableUserApiTest extends UserApiContract {
 
     private String schema;
     private final String postgresUrl = System.getProperty("durable.test.jdbcUrl");
+
+    @Test
+    void concurrentSubmissionSurvivesRollbackAndReopeningSharedDatabase() throws Exception {
+        Path data = directory.resolve("submission.db");
+        var input = Input.text("process order");
+        String requestId = "order-12345";
+        String turnId;
+        try (var first = new TransactionalSessionBackend(JdbcRecordStore.sqlite(data));
+                var second = new TransactionalSessionBackend(JdbcRecordStore.sqlite(data));
+                var firstApi = connect(first);
+                var secondApi = connect(second)) {
+            var thread = firstApi.createSession(key, "agent").mainThread();
+            var other = secondApi.getSession(key).mainThread();
+            assertThrows(
+                    IllegalStateException.class,
+                    () ->
+                            first.submitUpdate(
+                                    thread.key(),
+                                    requestId,
+                                    DurableJson.value(input),
+                                    Duration.ZERO,
+                                    (tx, receipt) -> {
+                                        throw new IllegalStateException("Abort before commit");
+                                    }));
+            assertTrue(thread.listTurns(null, 10).items().isEmpty());
+            assertTrue(thread.history(null, 10).items().isEmpty());
+
+            var barrier = new CyclicBarrier(2);
+            var callers = Executors.newFixedThreadPool(2);
+            try {
+                var a =
+                        callers.submit(
+                                () -> {
+                                    barrier.await(5, TimeUnit.SECONDS);
+                                    return thread.submit(requestId, input).turnId();
+                                });
+                var b =
+                        callers.submit(
+                                () -> {
+                                    barrier.await(5, TimeUnit.SECONDS);
+                                    return other.submit(requestId, input).turnId();
+                                });
+                turnId = a.get(10, TimeUnit.SECONDS);
+                assertEquals(turnId, b.get(10, TimeUnit.SECONDS));
+            } finally {
+                callers.shutdownNow();
+            }
+            assertEquals(1, thread.listTurns(null, 10).items().size());
+        }
+
+        try (var reopened = new TransactionalSessionBackend(JdbcRecordStore.sqlite(data));
+                var reopenedApi = connect(reopened)) {
+            var thread = reopenedApi.getSession(key).mainThread();
+            assertEquals(turnId, thread.submit(requestId, input).turnId());
+            assertEquals(TurnStatus.QUEUED, thread.getTurn(turnId).status().status());
+            assertEquals(1, thread.listTurns(null, 10).items().size());
+            assertEquals(1, thread.history(null, 10).items().size());
+        }
+    }
 
     @Test
     void committedEventOutboxReusesEventIdentityAfterFailedDeliveryAndReopen() throws Exception {

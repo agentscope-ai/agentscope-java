@@ -60,6 +60,23 @@ java -jar agentscope-examples/durable/integrated/http-server/target/agentscope-d
   --durable.http-server.data-directory=./http-server-data
 ```
 
+## 重试同一次提交
+
+先在默认 namespace 创建 Session，然后用同一个键和相同输入提交两次。两次响应中的
+`result.turnId` 相同。用这个 ID 调用 `getTurn` 可查询任务状态。
+
+```sh
+curl -fsS http://127.0.0.1:8080/api -H 'Content-Type: application/json' \
+  -d '{"version":"durable.v1","operation":"createSession","payload":{"session":{"namespace":"demo","sessionId":"retry-demo"},"definition":"http-server-demo","metadata":null}}'
+
+for attempt in first retry; do
+  curl -fsS http://127.0.0.1:8080/api -H 'Content-Type: application/json' \
+    -H 'Idempotency-Key: demo-request' \
+    -d '{"version":"durable.v1","operation":"submit","payload":{"session":{"namespace":"demo","sessionId":"retry-demo"},"threadId":"main","input":{"schemaVersion":"1","content":[{"type":"text","text":"hello"}]}}}'
+  printf '\n'
+done
+```
+
 ## 验证场景
 
 ```sh

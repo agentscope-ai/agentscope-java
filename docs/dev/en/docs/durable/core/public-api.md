@@ -86,6 +86,8 @@ curl -N 'http://localhost:8080/events?namespace=demo&sessionId=ticket-42'
 
 The `submit` payload takes `session`, `threadId`, `requestId` and structured `input`. Its receipt contains `turnId`. Pass the original Session, Thread and Turn identities to `getTurn` for status or `getTurnProgress` for blockers. Supply the host’s authentication credentials in a production deployment. [Event frames and reconnection](/dev/en/docs/durable/core/events)
 
+For HTTP `submit`, you can send an `Idempotency-Key` header in place of `payload.requestId`, or send the same value in both. Supply a single non-blank, comma-free header value; an invalid header or mismatch with `payload.requestId` returns HTTP 400. Retrying with the same key, Session, Thread and input returns the original submission receipt, while changing the input under the same key in that Thread returns HTTP 409. Use a persistent backend to keep receipts across process restarts.
+
 ## Claude and AG-UI clients
 
 `agentscope-durable-adapter-claude` maps completed messages and opted-in live message deltas to the
