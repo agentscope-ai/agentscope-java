@@ -477,6 +477,7 @@
                     "group": "Skills and planning",
                     "pages": [
                       "v2.1.0-beta2/en/docs/harness/skill",
+                      "v2.1.0-beta2/en/docs/harness/skill-tutorial",
                       "v2.1.0-beta2/en/docs/harness/plan-mode"
                     ]
                   },
@@ -4094,6 +4095,7 @@
                     "group": "Skills 与规划",
                     "pages": [
                       "v2.1.0-beta2/zh/docs/harness/skill",
+                      "v2.1.0-beta2/zh/docs/harness/skill-tutorial",
                       "v2.1.0-beta2/zh/docs/harness/plan-mode"
                     ]
                   },
