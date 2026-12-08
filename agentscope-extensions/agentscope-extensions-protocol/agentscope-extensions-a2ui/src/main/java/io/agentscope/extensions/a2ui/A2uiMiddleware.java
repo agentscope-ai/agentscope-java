@@ -136,7 +136,8 @@ public final class A2uiMiddleware implements MiddlewareBase, ToolInstallingMiddl
                         new A2uiSurfaceRegistry(config, stateStore::get),
                         renderModel::get);
         installUnlessTaken(toolkit, new A2uiRenderTool(renderer));
-        installUnlessTaken(toolkit, new AskUserQuestionTool(renderer, true));
+        installUnlessTaken(
+                toolkit, new AskUserQuestionTool(renderer, config.askUserQuestionA2ui()));
     }
 
     /**

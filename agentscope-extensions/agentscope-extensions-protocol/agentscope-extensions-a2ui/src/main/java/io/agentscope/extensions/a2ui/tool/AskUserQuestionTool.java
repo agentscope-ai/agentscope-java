@@ -65,6 +65,9 @@ public class AskUserQuestionTool implements AgentTool {
     /** Data-model path holding the id → answer map the submit action sends back. */
     private static final String ANSWERS_PATH = "/answers";
 
+    private static final String MODE_A2UI = "a2ui";
+    private static final String MODE_PLAIN = "plain";
+
     private final A2uiRenderer renderer;
     private final boolean enableA2ui;
 
@@ -89,6 +92,13 @@ public class AskUserQuestionTool implements AgentTool {
 
     @Override
     public String getDescription() {
+        String modeHint =
+                renderer == null
+                        ? " Questions are rendered as a plain-text question card."
+                        : " Set `mode` to \"a2ui\" for a full A2UI form or \"plain\" for a"
+                                + " lightweight JSON question card (defaults to \""
+                                + (enableA2ui ? MODE_A2UI : MODE_PLAIN)
+                                + "\").";
         return "Ask the user one or more structured questions and wait for the answer. Use this"
                 + " instead of plain-text follow-up questions whenever input collection benefits"
                 + " from widgets. Declare each question (answer key, label, widget type, choices,"
@@ -96,102 +106,113 @@ public class AskUserQuestionTool implements AgentTool {
                 + " label; the UI is compiled from that spec, you never name components. The tool"
                 + " suspends until the user submits; the returned value is a JSON object mapping"
                 + " question id to answer (multi_select gives an array, checkbox a boolean)."
-                + (enableA2ui
-                        ? " Questions are rendered as an A2UI form."
-                        : " Questions are rendered as a plain-text question card.");
+                + modeHint;
     }
 
     @Override
     public Map<String, Object> getParameters() {
-        return Map.of(
-                "type",
-                "object",
-                "properties",
+        Map<String, Object> properties = new LinkedHashMap<>();
+        properties.put(
+                "questions",
                 Map.of(
-                        "questions",
-                        Map.of(
-                                "type",
-                                "array",
-                                "description",
-                                "Questions to ask, rendered as form fields in order.",
-                                "items",
-                                Map.of(
-                                        "type",
-                                        "object",
-                                        "properties",
-                                        Map.of(
-                                                "id",
-                                                Map.of(
-                                                        "type",
-                                                        "string",
-                                                        "description",
-                                                        "Stable answer key."),
-                                                "question",
-                                                Map.of(
-                                                        "type",
-                                                        "string",
-                                                        "description",
-                                                        "Field label / question text."),
-                                                "type",
-                                                Map.of(
-                                                        "type",
-                                                        "string",
-                                                        "enum",
-                                                        List.of(
-                                                                "text",
-                                                                "textarea",
-                                                                "select",
-                                                                "multi_select",
-                                                                "radio",
-                                                                "checkbox",
-                                                                "confirm"),
-                                                        "description",
-                                                        "Answer widget: text single line,"
-                                                                + " textarea multi-line, select"
-                                                                + " one of options, multi_select"
-                                                                + " several of options, radio"
-                                                                + " exclusive choices, checkbox"
-                                                                + " one boolean, confirm a"
-                                                                + " yes/no question."),
-                                                "options",
-                                                Map.of(
-                                                        "type",
-                                                        "array",
-                                                        "items",
-                                                        Map.of("type", "string"),
-                                                        "description",
-                                                        "Choices; required for"
-                                                                + " select/multi_select/radio."),
-                                                "placeholder",
-                                                Map.of(
-                                                        "type",
-                                                        "string",
-                                                        "description",
-                                                        "Input hint shown while empty."),
-                                                "required",
-                                                Map.of(
-                                                        "type",
-                                                        "boolean",
-                                                        "description",
-                                                        "Whether an answer is mandatory.")),
-                                        "required",
-                                        List.of("id", "question", "type"))),
-                        "title",
-                        Map.of("type", "string", "description", "Optional heading above the form."),
+                        "type",
+                        "array",
                         "description",
+                        "Questions to ask, rendered as form fields in order.",
+                        "items",
                         Map.of(
                                 "type",
-                                "string",
-                                "description",
-                                "Optional line under the title explaining why you are asking."),
-                        "submitText",
-                        Map.of(
-                                "type",
-                                "string",
-                                "description",
-                                "Optional submit button label, default \"Submit\".")),
-                "required",
-                List.of("questions"));
+                                "object",
+                                "properties",
+                                Map.of(
+                                        "id",
+                                        Map.of(
+                                                "type",
+                                                "string",
+                                                "description",
+                                                "Stable answer key."),
+                                        "question",
+                                        Map.of(
+                                                "type",
+                                                "string",
+                                                "description",
+                                                "Field label / question text."),
+                                        "type",
+                                        Map.of(
+                                                "type",
+                                                "string",
+                                                "enum",
+                                                List.of(
+                                                        "text",
+                                                        "textarea",
+                                                        "select",
+                                                        "multi_select",
+                                                        "radio",
+                                                        "checkbox",
+                                                        "confirm"),
+                                                "description",
+                                                "Answer widget: text single line,"
+                                                        + " textarea multi-line, select"
+                                                        + " one of options, multi_select"
+                                                        + " several of options, radio"
+                                                        + " exclusive choices, checkbox"
+                                                        + " one boolean, confirm a"
+                                                        + " yes/no question."),
+                                        "options",
+                                        Map.of(
+                                                "type",
+                                                "array",
+                                                "items",
+                                                Map.of("type", "string"),
+                                                "description",
+                                                "Choices; required for"
+                                                        + " select/multi_select/radio."),
+                                        "placeholder",
+                                        Map.of(
+                                                "type",
+                                                "string",
+                                                "description",
+                                                "Input hint shown while empty."),
+                                        "required",
+                                        Map.of(
+                                                "type",
+                                                "boolean",
+                                                "description",
+                                                "Whether an answer is mandatory.")),
+                                "required",
+                                List.of("id", "question", "type"))));
+        properties.put(
+                "title",
+                Map.of("type", "string", "description", "Optional heading above the form."));
+        properties.put(
+                "description",
+                Map.of(
+                        "type",
+                        "string",
+                        "description",
+                        "Optional line under the title explaining why you are asking."));
+        properties.put(
+                "submitText",
+                Map.of(
+                        "type",
+                        "string",
+                        "description",
+                        "Optional submit button label, default \"Submit\"."));
+        if (renderer != null) {
+            properties.put(
+                    "mode",
+                    Map.of(
+                            "type",
+                            "string",
+                            "enum",
+                            List.of(MODE_A2UI, MODE_PLAIN),
+                            "description",
+                            "Optional UI mode: \"a2ui\" renders an A2UI form, \"plain\" returns a"
+                                    + " lightweight JSON question card. Defaults to \""
+                                    + (enableA2ui ? MODE_A2UI : MODE_PLAIN)
+                                    + "\"."));
+        }
+        return Map.of("type", "object", "properties", properties, "required", List.of("questions"));
     }
 
     @Override
@@ -205,11 +226,17 @@ public class AskUserQuestionTool implements AgentTool {
                             if (error != null) {
                                 return ToolResultBlock.error(error);
                             }
+                            String mode = stringOf(input == null ? null : input.get("mode"));
+                            String modeError = validateMode(mode);
+                            if (modeError != null) {
+                                return ToolResultBlock.error(modeError);
+                            }
+                            boolean useA2ui = resolveUseA2ui(mode);
                             // Suspend: the payload becomes the interrupt message the frontend
                             // renders (A2UI form or plain question card); the resume payload is
                             // injected back as this call's tool result (tool is NOT replayed).
                             throw new ToolSuspendException(
-                                    enableA2ui
+                                    useA2ui
                                             ? renderer.renderEnvelope(
                                                     param.getRuntimeContext(),
                                                     toFormComponents(input, questions),
@@ -232,6 +259,32 @@ public class AskUserQuestionTool implements AgentTool {
                                     ToolResultBlock.error(
                                             "ask_user_question failed: " + e.getMessage()));
                         });
+    }
+
+    private String validateMode(String mode) {
+        if (mode == null || mode.isBlank()) {
+            return null;
+        }
+        if (!MODE_A2UI.equals(mode) && !MODE_PLAIN.equals(mode)) {
+            return "Error: `mode` must be \""
+                    + MODE_A2UI
+                    + "\" or \""
+                    + MODE_PLAIN
+                    + "\", got \""
+                    + mode
+                    + "\".";
+        }
+        if (MODE_A2UI.equals(mode) && renderer == null) {
+            return "Error: `mode=\"a2ui\"` is not available without an A2UI renderer.";
+        }
+        return null;
+    }
+
+    private boolean resolveUseA2ui(String mode) {
+        if (mode == null || mode.isBlank()) {
+            return enableA2ui;
+        }
+        return MODE_A2UI.equals(mode);
     }
 
     private static String validateQuestions(List<Map<String, Object>> questions) {

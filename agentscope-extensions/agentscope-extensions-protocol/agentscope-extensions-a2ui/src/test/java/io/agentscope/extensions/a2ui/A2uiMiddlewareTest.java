@@ -37,6 +37,7 @@ import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.tool.AgentTool;
 import io.agentscope.core.tool.ToolCallParam;
+import io.agentscope.core.tool.ToolSuspendException;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.extensions.a2ui.tool.A2uiRenderTool;
 import io.agentscope.harness.agent.HarnessAgent;
@@ -204,6 +205,106 @@ class A2uiMiddlewareTest {
                 resultText(seen.get().messages().get(3)).contains("updateComponents"),
                 "only the render tool's result is the UI envelope");
         assertEquals("show the report", seen.get().messages().get(0).getTextContent());
+    }
+
+    @Test
+    void askUserQuestionDefaultsToPlainAndSupportsA2uiOverride() throws Exception {
+        HarnessAgent agent = buildWith(new A2uiMiddleware());
+        Toolkit toolkit = agent.getDelegate().getToolkit();
+        assertInstanceOf(A2uiRenderTool.class, toolkit.getTool("a2ui_render"));
+        AgentTool ask = toolkit.getTool("ask_user_question");
+
+        ToolCallParam param =
+                ToolCallParam.builder()
+                        .runtimeContext(RuntimeContext.builder().sessionId("s").build())
+                        .input(
+                                Map.of(
+                                        "questions",
+                                        List.of(
+                                                Map.of(
+                                                        "id", "targets",
+                                                        "question", "Select environments",
+                                                        "type", "multi_select",
+                                                        "options", List.of("dev", "prod")))))
+                        .build();
+
+        ToolSuspendException suspend =
+                assertThrows(ToolSuspendException.class, () -> ask.callAsync(param).block());
+        String payload = suspend.getReason();
+        assertTrue(payload.contains("\"questions\":"), payload);
+        assertFalse(payload.contains("createSurface"), payload);
+
+        ToolCallParam a2uiOverride =
+                ToolCallParam.builder()
+                        .runtimeContext(RuntimeContext.builder().sessionId("s").build())
+                        .input(
+                                Map.of(
+                                        "mode",
+                                        "a2ui",
+                                        "questions",
+                                        List.of(
+                                                Map.of(
+                                                        "id", "targets",
+                                                        "question", "Select environments",
+                                                        "type", "multi_select",
+                                                        "options", List.of("dev", "prod")))))
+                        .build();
+        ToolSuspendException a2uiSuspend =
+                assertThrows(ToolSuspendException.class, () -> ask.callAsync(a2uiOverride).block());
+        assertTrue(
+                a2uiSuspend.getReason().contains("\"createSurface\":{"), a2uiSuspend.getReason());
+    }
+
+    @Test
+    void askUserQuestionA2uiTrueDefaultsToA2uiAndSupportsPlainOverride() throws Exception {
+        HarnessAgent agent =
+                buildWith(
+                        new A2uiMiddleware(A2uiConfig.builder().askUserQuestionA2ui(true).build()));
+        AgentTool ask = agent.getDelegate().getToolkit().getTool("ask_user_question");
+
+        ToolCallParam plainOverride =
+                ToolCallParam.builder()
+                        .runtimeContext(RuntimeContext.builder().sessionId("s").build())
+                        .input(
+                                Map.of(
+                                        "mode",
+                                        "plain",
+                                        "questions",
+                                        List.of(
+                                                Map.of(
+                                                        "id", "env",
+                                                        "question", "Pick environment",
+                                                        "type", "select",
+                                                        "options", List.of("dev", "prod")))))
+                        .build();
+        ToolSuspendException plainSuspend =
+                assertThrows(
+                        ToolSuspendException.class, () -> ask.callAsync(plainOverride).block());
+        assertTrue(plainSuspend.getReason().contains("\"questions\":"), plainSuspend.getReason());
+        assertFalse(plainSuspend.getReason().contains("createSurface"), plainSuspend.getReason());
+
+        ToolCallParam invalidMode =
+                ToolCallParam.builder()
+                        .runtimeContext(RuntimeContext.builder().sessionId("s").build())
+                        .input(
+                                Map.of(
+                                        "mode",
+                                        "unknown",
+                                        "questions",
+                                        List.of(
+                                                Map.of(
+                                                        "id", "env",
+                                                        "question", "Pick environment",
+                                                        "type", "select",
+                                                        "options", List.of("dev", "prod")))))
+                        .build();
+        ToolResultBlock errorResult = ask.callAsync(invalidMode).block();
+        String errorText =
+                errorResult.getOutput().stream()
+                        .filter(TextBlock.class::isInstance)
+                        .map(b -> ((TextBlock) b).getText())
+                        .collect(java.util.stream.Collectors.joining());
+        assertTrue(errorText.contains("mode"), errorText);
     }
 
     private static Msg toolResultMsg(String toolName, String output) {

@@ -38,6 +38,7 @@ public final class A2uiConfig {
     private final boolean catalogInPrompt;
     private final String appendPreference;
     private final Set<String> catalogComponents;
+    private final boolean askUserQuestionA2ui;
 
     private A2uiConfig(Builder builder) {
         this.catalogId = builder.catalogId;
@@ -50,6 +51,7 @@ public final class A2uiConfig {
         this.catalogInPrompt = builder.catalogInPrompt;
         this.appendPreference = builder.appendPreference;
         this.catalogComponents = builder.catalogComponents;
+        this.askUserQuestionA2ui = builder.askUserQuestionA2ui;
     }
 
     public static A2uiConfig defaults() {
@@ -128,6 +130,14 @@ public final class A2uiConfig {
     }
 
     /**
+     * Whether {@code ask_user_question} renders questions as an A2UI form envelope ({@code true})
+     * or suspends with the plain {@code {"questions":[...]}} JSON ({@code false}, default).
+     */
+    public boolean askUserQuestionA2ui() {
+        return askUserQuestionA2ui;
+    }
+
+    /**
      * Renders {@link #appendPreference()} as a prompt block, or an empty string when unset.
      * Shared by the main-agent system prompt ({@link A2uiMiddleware}) and the render sub-agent
      * system prompt ({@link A2uiRenderManager}).
@@ -155,6 +165,7 @@ public final class A2uiConfig {
         private boolean catalogInPrompt = true;
         private String appendPreference = null;
         private Set<String> catalogComponents = null;
+        private boolean askUserQuestionA2ui = false;
 
         private Builder() {}
 
@@ -248,6 +259,17 @@ public final class A2uiConfig {
          */
         public Builder appendPreference(String appendPreference) {
             this.appendPreference = appendPreference;
+            return this;
+        }
+
+        /**
+         * Controls the default payload shape of {@code ask_user_question}: {@code false} (default)
+         * suspends with the plain {@code {"questions":[...]}} JSON so a non-A2UI frontend can
+         * render a native question card while {@code a2ui_render} remains available; {@code true}
+         * compiles questions into an A2UI form envelope.
+         */
+        public Builder askUserQuestionA2ui(boolean askUserQuestionA2ui) {
+            this.askUserQuestionA2ui = askUserQuestionA2ui;
             return this;
         }
 
