@@ -212,9 +212,12 @@ func (s *Server) projectServiceInvocationLocked(ctx context.Context, id uuid.UUI
 			return nil
 		}
 	}
+	// Buffer events and commit them in batches: one journal lock per Flush
+	// instead of one per event, flushed before any source cursor advances.
+	out := serviceapi.NewEmitter(journal)
 	emit := func(source, kind string, data map[string]any) error {
-		_, err := journal.Append(ctx, source, kind, data)
-		return err
+		out.Emit(source, kind, data)
+		return nil
 	}
 	accepted := serviceInvocationView(inv)
 	accepted["status"] = "accepted"
@@ -229,7 +232,7 @@ func (s *Server) projectServiceInvocationLocked(ctx context.Context, id uuid.UUI
 			return err
 		}
 		for _, id := range ids {
-			if err = s.projectServiceRunHistory(ctx, ep, inv, journal, id); err != nil {
+			if err = s.projectServiceRunHistory(ctx, ep, inv, out, id); err != nil {
 				return err
 			}
 		}
@@ -254,7 +257,7 @@ func (s *Server) projectServiceInvocationLocked(ctx context.Context, id uuid.UUI
 					}
 				}
 				if a.SessionID != "" {
-					if err = s.projectServiceSession(ctx, ep, inv, journal, a.SessionID, a.ID.String()); err != nil {
+					if err = s.projectServiceSession(ctx, ep, inv, out, a.SessionID, a.ID.String()); err != nil {
 						return err
 					}
 				}
@@ -312,7 +315,7 @@ func (s *Server) projectServiceInvocationLocked(ctx context.Context, id uuid.UUI
 		}
 	}
 	if inv.SessionID != "" {
-		if err = s.projectServiceSession(ctx, ep, inv, journal, inv.SessionID, inv.ID.String()); err != nil {
+		if err = s.projectServiceSession(ctx, ep, inv, out, inv.SessionID, inv.ID.String()); err != nil {
 			return err
 		}
 	}
@@ -329,12 +332,15 @@ func (s *Server) projectServiceInvocationLocked(ctx context.Context, id uuid.UUI
 		}
 	}
 	data := serviceInvocationView(inv)
-	return emit("status:"+inv.UpdatedAt.UTC().Format(time.RFC3339Nano)+":"+serviceFingerprint(data), "invocation."+string(inv.Status), data)
+	if err = emit("status:"+inv.UpdatedAt.UTC().Format(time.RFC3339Nano)+":"+serviceFingerprint(data), "invocation."+string(inv.Status), data); err != nil {
+		return err
+	}
+	return out.Flush(ctx)
 }
-func (s *Server) projectServiceSession(ctx context.Context, ep *model.Endpoint, inv *model.EndpointInvocation, j serviceapi.Journal, sessionID, executionID string) error {
+func (s *Server) projectServiceSession(ctx context.Context, ep *model.Endpoint, inv *model.EndpointInvocation, out *serviceapi.Emitter, sessionID, executionID string) error {
 	if inv.RunID == nil && s.product != nil {
 		if turn, err := s.nativeServiceTurn(ctx, ep, inv); err == nil {
-			return s.projectNativeServiceEvents(ctx, ep, inv, j, turn)
+			return s.projectNativeServiceEvents(ctx, ep, inv, out, turn)
 		} else if err != store.ErrNotFound {
 			return err
 		}
@@ -439,11 +445,12 @@ func (s *Server) projectServiceSession(ctx context.Context, ep *model.Endpoint, 
 				}
 			}
 			if kind != "" {
-				if _, err = j.Append(ctx, "session:"+session.ID.String()+":"+fmt.Sprint(event.Seq), kind, data); err != nil {
-					return err
-				}
+				out.Emit("session:"+session.ID.String()+":"+fmt.Sprint(event.Seq), kind, data)
 			}
 			after = event.Seq
+		}
+		if err = out.Flush(ctx); err != nil {
+			return err
 		}
 		raw, _ := json.Marshal(after)
 		if _, err = s.store.KV().Put(ctx, ep.Tenant, ns, key, raw); err != nil {
@@ -464,7 +471,7 @@ func publicServiceRuntimeType(kind string) bool {
 
 // Replay the durable execution history as public progress facts. This preserves
 // short-lived steps even when no SSE observer was connected at execution time.
-func (s *Server) projectServiceRunHistory(ctx context.Context, ep *model.Endpoint, inv *model.EndpointInvocation, j serviceapi.Journal, id uuid.UUID) error {
+func (s *Server) projectServiceRunHistory(ctx context.Context, ep *model.Endpoint, inv *model.EndpointInvocation, out *serviceapi.Emitter, id uuid.UUID) error {
 	path := "service-api/run-cursors/" + inv.ID.String()
 	after := int64(0)
 	if row, err := s.store.KV().Get(ctx, ep.Tenant, path, id.String()); err == nil {
@@ -492,11 +499,12 @@ func (s *Server) projectServiceRunHistory(ctx context.Context, ep *model.Endpoin
 				if event.AgentTaskID != nil {
 					data["parent_step_id"] = event.AgentTaskID.String()
 				}
-				if _, err = j.Append(ctx, "run-event:"+event.ID.String(), "step.updated", data); err != nil {
-					return err
-				}
+				out.Emit("run-event:"+event.ID.String(), "step.updated", data)
 			}
 			after = event.Sequence
+		}
+		if err = out.Flush(ctx); err != nil {
+			return err
 		}
 		raw, _ := json.Marshal(after)
 		if _, err = s.store.KV().Put(ctx, ep.Tenant, path, id.String(), raw); err != nil {
