@@ -135,7 +135,7 @@ mvn -q compile exec:java -Dexec.mainClass=demo.ContextWalkthrough \
   -Dexec.args="export-1 The export on 2026-12-01 failed. Fetch the log and tell me which row broke it."
 ```
 
-下面的输出来自一次针对 `2.1.0-beta2`、使用 `qwen-plus` 的实际运行，模型自己说的话做了删节。每一步怎么走由模型决定，所以在你的机器上请求次数和 token 数字会不同。需要对照的是 `transforms` 里的内容。
+下面的输出来自一次针对 `2.1.0-beta2`、使用 `qwen-plus` 的实际运行，模型自己说的话做了删节。每一步怎么走由模型决定，所以在你的机器上请求次数和 token 数字会不同。需要对照的是 `transforms` 里的内容。同样的程序也在 `main`（`2.1.0-SNAPSHOT`）的构建上重新运行过，固定开销、上限和两种 `transforms` 都相同；那次运行里模型用的步骤更少，压缩出现在后面的一条消息上。
 
 ```text
 [input 1] purpose=REASONING tokens=9031/124355 {environment=1, instruction_rules=1, message=1, session_state=1, system_input=1, tool_schema=21} transforms=[]
@@ -222,7 +222,9 @@ flowchart TB
 
 压缩没有等到请求结束。只要在准备请求时满足触发条件，它就会运行，所以一次很长的请求可能被压缩好几次。
 
-最后一行 `[journal] messages=15` 统计的是这个 Thread 保存下来的历史消息数。模型输入最后只有 6 条。没有任何内容被删除：执行日志保留对话的原貌，模型用的是缩短后的版本。
+最后一行 `[journal] messages=15` 统计的是这个 Thread 保存下来的历史消息数。模型输入最后只有 6 条。压缩没有删除任何消息：被总结掉的消息仍然在执行日志里，模型用的是缩短后的版本。
+
+有一点要分清。这 15 条消息里，`fetch_export_log` 的那条结果是提示和预览，共 4,331 字符，不是 145,911 字符的全文。卸载发生在这条消息被记入历史之前，所以历史消息和模型看到的一致，全文在卸载文件里。两种记录的先后顺序见[卸载发生在哪一步，执行日志记下了什么](/dev/zh/docs/harness/context#卸载发生在哪一步执行日志记下了什么)。
 
 ## 运行 2：下一次请求从缩短后的对话开始
 
@@ -263,7 +265,7 @@ Export failed on 2026-12-01 at row 48213: `amount = 1e12` exceeds `NUMERIC(10,2)
 | 位置 | 内容 | 是否发给模型 |
 | --- | --- | --- |
 | 下一次请求的模型输入 | 系统消息、21 个工具 schema、摘要、最近的消息 | 是，这就是请求本身 |
-| Thread 执行日志 | 19 条消息，包括被总结掉的全部内容 | 否。Agent 可以用 `thread_history` 和 `thread_search` 读取，应用代码可以用 `agent.threadTranscript(ctx)` |
+| Thread 执行日志 | 19 条消息，包括被总结掉的那些。被卸载的日志在其中是提示和预览 | 否。Agent 可以用 `thread_history` 和 `thread_search` 读取，应用代码可以用 `agent.threadTranscript(ctx)` |
 | `large_tool_results/` 下的文件 | 完整日志，145,911 字符 | 否。Agent 用 `read_file` 或 `grep_files` 读取其中一部分 |
 | 长期记忆 | 没有内容，这个程序里没有开启 | 不适用 |
 

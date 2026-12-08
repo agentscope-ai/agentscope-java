@@ -141,7 +141,7 @@ mvn -q compile exec:java -Dexec.mainClass=demo.SkillDemo \
   -Dexec.args="alice s1 Write the release notes for 2.4.0."
 ```
 
-Output from one run against `2.1.0-beta2` with `qwen-plus`, with the model's commentary between the calls removed:
+Output from one run against `2.1.0-beta2` with `qwen-plus`, with the model's commentary between the calls removed. The same program was also run against a build of `main` (`2.1.0-SNAPSHOT`), with the same tool calls and skill IDs in all four runs:
 
 ```text
 [tool] load_skill_through_path {"skillId": "release-notes_filesystem-skills-workspace_skills", "path": "SKILL.md"}

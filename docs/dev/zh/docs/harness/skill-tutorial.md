@@ -141,7 +141,7 @@ mvn -q compile exec:java -Dexec.mainClass=demo.SkillDemo \
   -Dexec.args="alice s1 Write the release notes for 2.4.0."
 ```
 
-下面是一次针对 `2.1.0-beta2`、使用 `qwen-plus` 的实际输出，去掉了模型在两次调用之间的说明文字：
+下面是一次针对 `2.1.0-beta2`、使用 `qwen-plus` 的实际输出，去掉了模型在两次调用之间的说明文字。同样的程序也在 `main`（`2.1.0-SNAPSHOT`）的构建上重新运行过，四次运行的工具调用和技能 ID 相同：
 
 ```text
 [tool] load_skill_through_path {"skillId": "release-notes_filesystem-skills-workspace_skills", "path": "SKILL.md"}
