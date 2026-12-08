@@ -66,12 +66,25 @@ test('legacy HTML redirects preserve valid fragments', (t) => {
   assert.deepEqual(result.errors, []);
 });
 
+test('a redirect to a section overrides the incoming fragment and validates the final heading', (t) => {
+  const options = {
+    body: '[Moved page](/old#former-heading)',
+    redirects: [
+      { source: '/old', destination: '/moved#setup' },
+      { source: '/moved', destination: '/v2/en/intro' },
+    ],
+  };
+  assert.deepEqual(checkSite(fixture(t, options)).errors, []);
+  options.redirects[0].destination = '/moved#missing';
+  assert(checkSite(fixture(t, options)).errors.some((error) => error.includes('missing anchor')));
+});
+
 test('stable, future and dev versions validate links within their own translation pair', (t) => {
   const dir = fixture(t);
   const config = JSON.parse(fs.readFileSync(path.join(dir, 'docs.json'), 'utf8'));
   config.navigation.languages[0].versions[0].version = '2.0';
   config.navigation.languages.push({ language: 'zh', versions: [] });
-  for (const version of ['2.1', '3', 'dev']) {
+  for (const version of ['2.1', '2.1.0-beta2', '3', 'dev']) {
     const directory = version === 'dev' ? version : `v${version}`;
     for (const language of ['en', 'zh']) {
       const other = language === 'en' ? 'zh' : 'en';
@@ -86,7 +99,7 @@ test('stable, future and dev versions validate links within their own translatio
   fs.writeFileSync(path.join(dir, 'docs.json'), JSON.stringify(config));
   const result = checkSite(dir);
   assert.deepEqual(result.errors, []);
-  assert.equal(result.pageCount, 7);
+  assert.equal(result.pageCount, 9);
 
   fs.writeFileSync(path.join(dir, 'v2.1/en/intro.md'),
     '---\ntitle: Home\nzh_link: /v3/zh/intro\n---\n[Missing](/v2.1/en/missing)\n');

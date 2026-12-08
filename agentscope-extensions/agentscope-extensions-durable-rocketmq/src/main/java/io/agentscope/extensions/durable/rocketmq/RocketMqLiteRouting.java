@@ -38,10 +38,11 @@ final class RocketMqLiteRouting {
     }
 
     static String execution(ExecutionRequest execution) {
-        return key(
-                execution.session().namespace(),
-                execution.session().sessionId(),
-                execution.executionId());
+        return execution(execution.thread(), execution.executionId());
+    }
+
+    static String execution(ThreadKey thread, String executionId) {
+        return key(thread.session().namespace(), thread.session().sessionId(), executionId);
     }
 
     static void require(MessageView message, String route, String key) {
