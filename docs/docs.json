@@ -663,6 +663,7 @@
                           "dev/en/integration/protocol/overview",
                           "dev/en/integration/protocol/a2a",
                           "dev/en/integration/protocol/agui",
+                          "dev/en/integration/protocol/a2ui",
                           "dev/en/integration/protocol/agent-protocol"
                         ]
                       },
@@ -1510,6 +1511,7 @@
                           "dev/zh/integration/protocol/overview",
                           "dev/zh/integration/protocol/a2a",
                           "dev/zh/integration/protocol/agui",
+                          "dev/zh/integration/protocol/a2ui",
                           "dev/zh/integration/protocol/agent-protocol"
                         ]
                       },
