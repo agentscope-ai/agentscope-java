@@ -391,50 +391,72 @@
                 "tab": "Harness",
                 "groups": [
                   {
-                    "group": "Harness documentation",
+                    "group": "Getting started",
                     "pages": [
-                      "v2.1.0-beta2/en/docs/index"
+                      "v2.1.0-beta2/en/docs/index",
+                      "v2.1.0-beta2/en/docs/quickstart",
+                      "v2.1.0-beta2/en/docs/harness/tutorial",
+                      "v2.1.0-beta2/en/docs/harness/architecture"
                     ]
                   },
                   {
-                    "group": "Quick Start",
-                    "pages": [
-                      "v2.1.0-beta2/en/docs/quickstart"
-                    ]
-                  },
-                  {
-                    "group": "Building Blocks",
+                    "group": "Agent Loop",
                     "pages": [
                       "v2.1.0-beta2/en/docs/building-blocks/agent",
-                      "v2.1.0-beta2/en/docs/building-blocks/message-and-event",
-                      "v2.1.0-beta2/en/docs/building-blocks/middleware",
                       "v2.1.0-beta2/en/docs/building-blocks/model",
+                      "v2.1.0-beta2/en/docs/building-blocks/message-and-event",
+                      "v2.1.0-beta2/en/docs/building-blocks/tool",
+                      "v2.1.0-beta2/en/docs/building-blocks/middleware",
                       {
                         "group": "Permission",
                         "pages": [
                           "v2.1.0-beta2/en/docs/building-blocks/permission-system",
                           "v2.1.0-beta2/en/docs/building-blocks/capability-grant"
                         ]
-                      },
-                      "v2.1.0-beta2/en/docs/building-blocks/tool",
-                      "v2.1.0-beta2/en/docs/building-blocks/context"
+                      }
                     ]
                   },
                   {
-                    "group": "Harness",
+                    "group": "Context and memory",
                     "pages": [
-                      "v2.1.0-beta2/en/docs/harness/architecture",
+                      "v2.1.0-beta2/en/docs/building-blocks/context",
                       "v2.1.0-beta2/en/docs/harness/context",
+                      "v2.1.0-beta2/en/docs/harness/memory"
+                    ]
+                  },
+                  {
+                    "group": "Workspace and execution environment",
+                    "pages": [
                       "v2.1.0-beta2/en/docs/harness/workspace",
-                      "v2.1.0-beta2/en/docs/harness/session-log",
-                      "v2.1.0-beta2/en/docs/harness/memory",
                       "v2.1.0-beta2/en/docs/harness/filesystem",
-                      "v2.1.0-beta2/en/docs/harness/sandbox",
-                      "v2.1.0-beta2/en/docs/harness/subagent",
+                      "v2.1.0-beta2/en/docs/harness/sandbox"
+                    ]
+                  },
+                  {
+                    "group": "Skills and planning",
+                    "pages": [
                       "v2.1.0-beta2/en/docs/harness/skill",
-                      "v2.1.0-beta2/en/docs/harness/plan-mode",
+                      "v2.1.0-beta2/en/docs/harness/plan-mode"
+                    ]
+                  },
+                  {
+                    "group": "SubAgent",
+                    "pages": [
+                      "v2.1.0-beta2/en/docs/harness/subagent"
+                    ]
+                  },
+                  {
+                    "group": "Sessions and state",
+                    "pages": [
+                      "v2.1.0-beta2/en/docs/harness/state",
+                      "v2.1.0-beta2/en/docs/harness/session-log"
+                    ]
+                  },
+                  {
+                    "group": "Applications and production",
+                    "pages": [
                       "v2.1.0-beta2/en/docs/harness/channel",
-                      "v2.1.0-beta2/en/docs/harness/jev/index"
+                      "v2.1.0-beta2/en/docs/others/going-to-production"
                     ]
                   },
                   {
@@ -483,8 +505,8 @@
                     "pages": [
                       "v2.1.0-beta2/en/docs/change-log",
                       "v2.1.0-beta2/en/docs/others/release-notes",
-                      "v2.1.0-beta2/en/docs/others/going-to-production",
-                      "v2.1.0-beta2/en/docs/others/faq"
+                      "v2.1.0-beta2/en/docs/others/faq",
+                      "v2.1.0-beta2/en/docs/harness/jev/index"
                     ]
                   }
                 ]
@@ -3928,50 +3950,72 @@
                 "tab": "Harness",
                 "groups": [
                   {
-                    "group": "Harness 文档",
+                    "group": "入门",
                     "pages": [
-                      "v2.1.0-beta2/zh/docs/index"
+                      "v2.1.0-beta2/zh/docs/index",
+                      "v2.1.0-beta2/zh/docs/quickstart",
+                      "v2.1.0-beta2/zh/docs/harness/tutorial",
+                      "v2.1.0-beta2/zh/docs/harness/architecture"
                     ]
                   },
                   {
-                    "group": "快速开始",
-                    "pages": [
-                      "v2.1.0-beta2/zh/docs/quickstart"
-                    ]
-                  },
-                  {
-                    "group": "核心组件",
+                    "group": "Agent Loop",
                     "pages": [
                       "v2.1.0-beta2/zh/docs/building-blocks/agent",
-                      "v2.1.0-beta2/zh/docs/building-blocks/message-and-event",
-                      "v2.1.0-beta2/zh/docs/building-blocks/middleware",
                       "v2.1.0-beta2/zh/docs/building-blocks/model",
+                      "v2.1.0-beta2/zh/docs/building-blocks/message-and-event",
+                      "v2.1.0-beta2/zh/docs/building-blocks/tool",
+                      "v2.1.0-beta2/zh/docs/building-blocks/middleware",
                       {
                         "group": "Permission",
                         "pages": [
                           "v2.1.0-beta2/zh/docs/building-blocks/permission-system",
                           "v2.1.0-beta2/zh/docs/building-blocks/capability-grant"
                         ]
-                      },
-                      "v2.1.0-beta2/zh/docs/building-blocks/tool",
-                      "v2.1.0-beta2/zh/docs/building-blocks/context"
+                      }
                     ]
                   },
                   {
-                    "group": "Harness",
+                    "group": "上下文与记忆",
                     "pages": [
-                      "v2.1.0-beta2/zh/docs/harness/architecture",
+                      "v2.1.0-beta2/zh/docs/building-blocks/context",
                       "v2.1.0-beta2/zh/docs/harness/context",
+                      "v2.1.0-beta2/zh/docs/harness/memory"
+                    ]
+                  },
+                  {
+                    "group": "工作区与执行环境",
+                    "pages": [
                       "v2.1.0-beta2/zh/docs/harness/workspace",
-                      "v2.1.0-beta2/zh/docs/harness/session-log",
-                      "v2.1.0-beta2/zh/docs/harness/memory",
                       "v2.1.0-beta2/zh/docs/harness/filesystem",
-                      "v2.1.0-beta2/zh/docs/harness/sandbox",
-                      "v2.1.0-beta2/zh/docs/harness/subagent",
+                      "v2.1.0-beta2/zh/docs/harness/sandbox"
+                    ]
+                  },
+                  {
+                    "group": "Skills 与规划",
+                    "pages": [
                       "v2.1.0-beta2/zh/docs/harness/skill",
-                      "v2.1.0-beta2/zh/docs/harness/plan-mode",
+                      "v2.1.0-beta2/zh/docs/harness/plan-mode"
+                    ]
+                  },
+                  {
+                    "group": "SubAgent",
+                    "pages": [
+                      "v2.1.0-beta2/zh/docs/harness/subagent"
+                    ]
+                  },
+                  {
+                    "group": "会话与状态",
+                    "pages": [
+                      "v2.1.0-beta2/zh/docs/harness/state",
+                      "v2.1.0-beta2/zh/docs/harness/session-log"
+                    ]
+                  },
+                  {
+                    "group": "应用与生产",
+                    "pages": [
                       "v2.1.0-beta2/zh/docs/harness/channel",
-                      "v2.1.0-beta2/zh/docs/harness/jev/index"
+                      "v2.1.0-beta2/zh/docs/others/going-to-production"
                     ]
                   },
                   {
@@ -4020,8 +4064,8 @@
                     "pages": [
                       "v2.1.0-beta2/zh/docs/change-log",
                       "v2.1.0-beta2/zh/docs/others/release-notes",
-                      "v2.1.0-beta2/zh/docs/others/going-to-production",
-                      "v2.1.0-beta2/zh/docs/others/faq"
+                      "v2.1.0-beta2/zh/docs/others/faq",
+                      "v2.1.0-beta2/zh/docs/harness/jev/index"
                     ]
                   }
                 ]

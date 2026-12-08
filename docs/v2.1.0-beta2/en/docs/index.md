@@ -58,8 +58,13 @@ Choose the entry point closest to your current needs, then add capabilities as t
 
 | Your goal | Start here |
 | --- | --- |
-| Get a reply in a Java application, or use an Agent as a workflow step | Use `agent.call` in the [Quickstart](/v2.1.0-beta2/en/docs/quickstart) |
-| Show responses and tool progress within the current request | Use `agent.streamEvents`; see [messages and events](/v2.1.0-beta2/en/docs/building-blocks/message-and-event) |
-| Build a chat application with background work, queues, interactions, and recovery | Use Durable Session/Thread/Turn through `runtime` and run the [resumable chat example](/v2.1.0-beta2/en/blogs/best-practices/session-chat) |
+| Get a first reply from an empty Maven project, then add a second turn, live output and a tool | [Quickstart](/v2.1.0-beta2/en/docs/quickstart) |
+| Build one small application and see what each user and session can reach | [Tutorial: a notes assistant](/v2.1.0-beta2/en/docs/harness/tutorial) |
+| Understand what happens inside one request | [Harness architecture](/v2.1.0-beta2/en/docs/harness/architecture) |
+| Know what is stored where, and what continues after a restart or on another replica | [State and recovery](/v2.1.0-beta2/en/docs/harness/state) |
+| Find out why the model no longer sees an earlier result | [Model input and context management](/v2.1.0-beta2/en/docs/harness/context#where-one-large-tool-result-ends-up) |
+| Delegate work to subagents and collect background results | [Subagent](/v2.1.0-beta2/en/docs/harness/subagent#one-delegation-from-start-to-finish) |
+| Run several replicas, order requests for one session, and troubleshoot | [Going to production](/v2.1.0-beta2/en/docs/others/going-to-production) |
+| Run work as a persistent task with queues, guidance, interactions and takeover | [Durable](/v2.1.0-beta2/en/docs/durable/index), which runs a `ReActAgent` or a `HarnessAgent` |
 
 For upgrades from 1.x, read the [V1 Migration Guide](/v2.1.0-beta2/en/docs/change-log). See [Release Notes](/v2.1.0-beta2/en/docs/others/release-notes) for individual versions.

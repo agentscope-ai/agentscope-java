@@ -1,5 +1,5 @@
 ---
-title: Context & AgentState
+title: Session context and AgentState
 description: Stateless agent engine, AgentState lifecycle, state persistence, and
   RuntimeContext
 zh_link: /v2.1.0-beta2/zh/docs/building-blocks/context
@@ -145,7 +145,7 @@ HarnessAgent agent = HarnessAgent.builder()
 
 <Warning>
 
-The built-in `JsonFileAgentStateStore` / `InMemoryAgentStateStore` are single-host only. If you've already chosen `filesystem(SandboxFilesystemSpec)` or `filesystem(RemoteFilesystemSpec)` (distributed workspace), HarnessAgent in snapshot mode mode **rejects** a local state store at build time with `IllegalStateException` — sandbox state must be shared across replicas. Configure a distributed store via `.distributedStore(...)` (e.g. `RedisDistributedStore`) or `.stateStore(...)`.
+The built-in `JsonFileAgentStateStore` / `InMemoryAgentStateStore` are single-host only. If you've already chosen `filesystem(SandboxFilesystemSpec)` or `filesystem(RemoteFilesystemSpec)` (distributed workspace), HarnessAgent in snapshot mode **rejects** a local state store at build time with `IllegalStateException` for `RemoteFilesystemSpec`, and logs a warning for a sandbox spec, because sandbox state must be shared across replicas. Configure a distributed store via `.distributedStore(...)` (e.g. `RedisDistributedStore`) or `.stateStore(...)`.
 
 </Warning>
 
@@ -228,12 +228,12 @@ AgentState restored = AgentState.fromJsonString(json);
 
 ### Clearing a session's conversation context
 
-In journal mode mode, `getAgentState()` returns a detached native projection. `clearContext()`, permission changes and `saveAgentState()` commit a native checkpoint with writer leases and version checks. Existing get→mutate→save calls remain supported, but stale snapshots are rejected; prefer `updateAgentState(rc, reason, mutation)` for atomic administration. Clearing working context retains full history. Direct AgentStateStore edits do not affect native sessions.
+In journal mode, `getAgentState()` returns a detached native projection. `clearContext()`, permission changes and `saveAgentState()` commit a native checkpoint with writer leases and version checks. Existing get→mutate→save calls remain supported, but stale snapshots are rejected; prefer `updateAgentState(rc, reason, mutation)` for atomic administration. Clearing working context retains full history. Direct AgentStateStore edits do not affect native sessions.
 
 To let a user start a fresh topic without creating a new session, call `clearContext`. It keeps the
 same `(userId, sessionId)` and preserves non-conversation state such as permissions, tools, tasks,
 and Plan Mode. It clears the historical message buffer and compaction summary, then immediately
-persists a native checkpoint in journal mode mode, or saves the configured AgentStateStore in snapshot mode mode.
+persists a native checkpoint in journal mode, or saves the configured AgentStateStore in snapshot mode.
 
 ```java
 agent.clearContext("alice", "session-001");

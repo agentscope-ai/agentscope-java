@@ -1,109 +1,128 @@
 ---
-title: Harness Architecture
-description: What HarnessAgent is, how to choose an invocation style, combine capabilities and persist conversation state
+title: Harness architecture
+description: Follow one request through HarnessAgent, from identity and workspace loading to model input, tools, events and the points where state is saved.
 zh_link: /v2.1.0-beta2/zh/docs/harness/architecture
 ---
 
-`HarnessAgent` combines reasoning, tools and context management with workspace, long-term memory, skills, subagents and sandboxes. Start with a working conversation in [Quickstart](/v2.1.0-beta2/en/docs/quickstart), then add capabilities for your application.
+`HarnessAgent` runs the same reason-and-act loop as `ReActAgent` and surrounds it with the things a long-running assistant needs: a workspace that supplies instructions and files, a model input that is rebuilt and kept within budget at every step, tools for files, commands and delegation, and a journal that records what happened. This page follows a single request through those parts, then lists the capabilities you can switch on.
 
-`ReActAgent` provides the reasoning loop, tools, permissions and conversation context APIs. Harness composes these capabilities with additional defaults and integrations. Both support `call` and `streamEvents`.
+If you have not run an agent yet, start with the [Quickstart](/v2.1.0-beta2/en/docs/quickstart).
 
-Configure a shared `HarnessAgent.Builder` at startup, build a fresh instance for each direct request, and close it after execution. Stable identity and the same log backend preserve the conversation. See [Instance lifecycle](/v2.1.0-beta2/en/docs/building-blocks/agent#instance-lifecycle) for code and the shared-instance option. A Durable adapter factory creates native Agents for managed invocations; Runtime owns persistent task scheduling.
+## Follow one request
 
-## Core working principle
+Take the request from the quickstart: Alice asks what time it is and how to prepare for her talk. The application calls `agent.streamEvents(message, ctx)` with `userId=alice` and `sessionId=first-session`.
 
-An execution loads the conversation state, builds model input, calls tools as needed and saves its results. Workspace, memory and compaction capabilities take effect during these steps. Applications customize behavior through the builder, tools and middleware.
+```mermaid
+flowchart TD
+    A["Application calls<br/>call / streamEvents"] --> B["1 Resolve identity<br/>agentId · userId · sessionId · threadId"]
+    B --> C["2 Open the Thread<br/>take the writer lease, restore working state"]
+    C --> D["3 Load workspace material<br/>AGENTS.md, skills, MEMORY.md"]
+    D --> E["4 Build the model input<br/>instructions, history, state, references<br/>compact or offload if over budget"]
+    E --> F["5 Model request"]
+    F --> G{"Tool calls<br/>requested?"}
+    G -- yes --> H["6 For each tool:<br/>check permission, execute"]
+    H --> E
+    G -- no --> I["7 Final message<br/>release the lease"]
+
+    J[("Thread journal")]
+    C -. "commit: run start" .-> J
+    F -. "commit before the request<br/>and when the reply ends" .-> J
+    H -. "commit before dispatch<br/>and when the result is known" .-> J
+    I -. "commit: run end" .-> J
+
+    F == "text and tool-call events" ==> K["Application<br/>or frontend"]
+    H == "tool progress and result events" ==> K
+```
+
+Solid arrows are the control flow of the request. Dotted arrows are writes to the Thread journal. Thick arrows are events delivered to the caller while the request runs, and they exist only for `streamEvents`.
+
+1. **Resolve identity.** The `agentId` from the builder and the `userId`, `sessionId` and `threadId` from `RuntimeContext` identify one Thread, the line of conversation this request continues. The same values also select the user's directory in the workspace.
+2. **Open the Thread.** Harness takes the writer lease on the Thread journal, so no second call can write to this conversation at the same time, and restores the working state from the latest checkpoint. A Thread without a journal starts empty.
+3. **Load workspace material.** `AGENTS.md`, the skill catalog, `MEMORY.md` and other workspace files are read once for this request. An edit to `AGENTS.md` therefore takes effect on the next request, without rebuilding the agent.
+4. **Build the model input.** Before every model request, Harness assembles the system instructions, the conversation, the current task state and reference material into one request. If the conversation no longer fits the model's budget, older parts are summarized, and oversized tool results are replaced by a pointer to a file. [Context management](/v2.1.0-beta2/en/docs/harness/context) explains what the model sees and why.
+5. **Model request.** The journal is committed before the request is sent and again when the reply is complete. Text and tool-call fragments are emitted as events while the reply arrives.
+6. **Tool execution.** For each tool the model asks for, the permission system allows, denies or asks the user. An allowed call is committed to the journal before it is dispatched, and its result is committed when it is known. Then the loop returns to step 4 with the result in the conversation.
+7. **Finish.** When the model answers without asking for tools, the final message is returned, the journal records the end of the run with a last checkpoint, a copy of the working state is written to the state store, and the writer lease is released. If long-term memory is enabled, a background job then extracts facts from the conversation.
+
+### What happens once, and what repeats
+
+| Scope | Happens | Consequence |
+| --- | --- | --- |
+| Once per request | Identity resolution, writer lease, state restore, workspace loading, final save | Workspace file edits apply from the next request. One request holds the conversation exclusively |
+| Once per reasoning step | Model input build, budget check, compaction if needed, dynamic context sources, journal commit before and after the model request | The model input is always current. A long request can be compacted in the middle |
+| Once per tool call | Permission decision, journal commit before dispatch and after the result, large-result offloading | A tool whose result was recorded is not run again when the conversation continues |
+
+The request does not save only at the end. If the process stops in the middle, the journal ends at the last commit, and the next call on the same Thread continues from there. A tool that was dispatched but has no recorded result is the one case that needs a decision from you. [State and recovery](/v2.1.0-beta2/en/docs/harness/state#continue-a-call-that-did-not-finish) describes each case.
+
+<span id="core-working-principle" />
+<span id="how-state-flows" />
+
+## Builder, instance and context
+
+Three objects have three different lifetimes, and keeping them apart avoids most concurrency mistakes.
+
+| Object | Lifetime | Holds |
+| --- | --- | --- |
+| `HarnessAgent.Builder` | The application. Configure once at startup and share it | Model, instructions, tools, workspace, filesystem mode, middleware |
+| `HarnessAgent` | One request. Create with `builder.build()`, close when the execution ends | The running loop and its resources |
+| `RuntimeContext` | One request | `userId`, `sessionId`, `threadId` and per-request attributes |
+
+The conversation belongs to none of them. It lives in the Thread journal and is found again through the identity in `RuntimeContext`, which is why a new instance, or a new process, continues the same chat. [Agent](/v2.1.0-beta2/en/docs/building-blocks/agent#instance-lifecycle) shows the lifecycle in code, including the option of one long-lived instance.
 
 ## Choose an invocation style
 
-- **Get a reply or invoke an Agent within a workflow**: use `call(input, ctx)`.
-- **Display live text and tool progress within the current request**: use `streamEvents(input, ctx)`.
-- **Run persistent background tasks with queueing, guidance and recovery**: use [DurableRuntime](/v2.1.0-beta2/en/docs/durable/index).
+- **Get a reply, or use an agent as a step in a workflow**: `call(input, ctx)`.
+- **Show live text and tool progress within the current request**: `streamEvents(input, ctx)`.
+- **Run work as a persistent task that queues, accepts guidance, survives the request and can be taken over by another process**: [Durable](/v2.1.0-beta2/en/docs/durable/index).
 
-Direct calls support ongoing conversations and save state through the default Thread journal and checkpoints. Durable handles persistent admission, Thread queues and interaction association. Harness supplies the same model, tools and middleware capabilities through the AgentScope adapter; it does not own another task scheduler.
+Direct calls keep a conversation going and record it in the journal, but the execution belongs to the caller: when the caller cancels or the process stops, the work stops, and it continues only when the application calls again. Durable adds the task record, the queue and the takeover. It runs a `ReActAgent` or a `HarnessAgent` through an adapter and does not require Harness. An application that already has a workflow scheduler can keep direct calls and let that scheduler decide when to call.
 
-Ordinary calls do not create persistent Turns. Local subagents have their own Runs and execution counters, with parent Run/Step references for provenance. They do not inherit parent control objects or recovery positions. Durable manages the corresponding Thread/Turn when persistent tasks, background takeover and cross-process control are required.
+## Capabilities
 
-See [Agent](/v2.1.0-beta2/en/docs/building-blocks/agent) for direct calls and [Durable](/v2.1.0-beta2/en/docs/durable/index) for background task workflows. Applications with an existing workflow scheduler can continue using direct calls.
+Each capability is configured on the builder or by placing files in the workspace.
 
-## Core components
+| Capability | What it gives you | Configuration | Default | Details |
+| --- | --- | --- | --- | --- |
+| Workspace | Instructions, knowledge, skills, subagent specs and tool configuration as files | `.workspace(path)` | `.agentscope/workspace` under the working directory | [Workspace](/v2.1.0-beta2/en/docs/harness/workspace) |
+| Thread journal | Conversation continuity, history, checkpoints | `.threadJournalStore(...)`, `.journalEnabled(false)` | On, stored with the workspace files | [State and recovery](/v2.1.0-beta2/en/docs/harness/state) |
+| Conversation compaction | A summary replaces older messages when the input grows too large | `.compaction(...)` | On | [Context management](/v2.1.0-beta2/en/docs/harness/context) |
+| Large tool-result offloading | Results over 80,000 characters go to a file, the model gets a preview and the path | `.toolResultEviction(...)` | On | [Context management](/v2.1.0-beta2/en/docs/harness/context) |
+| Long-term memory | Facts carried across sessions in `MEMORY.md` | `.enableLongTermMemory()`, `.memory(...)` | Off | [Memory](/v2.1.0-beta2/en/docs/harness/memory) |
+| Filesystem mode | Local disk with shell, a shared store, or a sandbox | `.filesystem(...)` | Local disk with shell | [Filesystem](/v2.1.0-beta2/en/docs/harness/filesystem) |
+| Sandbox | Files and commands run in an isolated environment | `.filesystem(new DockerFilesystemSpec()...)` | Off | [Sandbox](/v2.1.0-beta2/en/docs/harness/sandbox) |
+| Subagents | Delegate work to child agents, in the foreground or background | `.subagent(...)` or a spec in `subagents/` | A `general-purpose` subagent is available | [Subagent](/v2.1.0-beta2/en/docs/harness/subagent) |
+| Skills | Reusable instructions loaded on demand | `skills/` in the workspace, `.skillRepository(...)` | Workspace skills are loaded | [Skill](/v2.1.0-beta2/en/docs/harness/skill) |
+| Plan Mode | A read-only phase that ends with a plan for the user to approve | `.enablePlanMode()` | Off | [Plan Mode](/v2.1.0-beta2/en/docs/harness/plan-mode) |
+| MCP and tool allowlist | Declared MCP servers and per-tool allow or deny | `tools.json` in the workspace | No restriction | [Workspace](/v2.1.0-beta2/en/docs/harness/workspace) |
+| Repeated-failure reminder | A short reminder when the model repeats the same failing call | `.disableRepeatedFailureGuard()` | On | [Tool](/v2.1.0-beta2/en/docs/building-blocks/tool#repeated-tool-failures) |
+| Channel | Session routing, per-session ordering and streaming for messaging entry points | `agent.channel(...)`, `GatewayBootstrap` | Off | [Channel](/v2.1.0-beta2/en/docs/harness/channel) |
+| Persistent tasks | Queueing, guidance, pause and takeover | `DurableRuntime` | Separate module | [Durable](/v2.1.0-beta2/en/docs/durable/index) |
 
-Configure capabilities and use session operations as your application needs them.
-
-| Capability | What it solves | Configuration or operation | Detail |
-|---|---|---|---|
-| Workspace-driven persona | Persona, knowledge, subagent specs, skills, MCP allowlist all live as files | `.workspace(path)` | [Workspace](/v2.1.0-beta2/en/docs/harness/workspace) |
-| State and execution history | Full facts, checkpoints, cross-request/node recovery | journal mode by default; override threadJournalStore | [Session logs](/v2.1.0-beta2/en/docs/harness/session-log) |
-| Persistent tasks | Background work, queueing, guidance and recovery | `DurableRuntime` | [Durable](/v2.1.0-beta2/en/docs/durable/index) |
-| Two-layer long-term memory | Facts in long conversations sediment into `MEMORY.md` | opt-in via `.enableLongTermMemory()`; `.memory(...)` customizes prompts / trigger policy | [Memory](/v2.1.0-beta2/en/docs/harness/memory) |
-| Conversation compaction | History bounded; force-retry on real overflow | `.compaction(...)` | [Context management](/v2.1.0-beta2/en/docs/harness/context) |
-| Large tool-result offloading | >80K-char results moved to disk + placeholder | `.toolResultEviction(...)` | [Context management](/v2.1.0-beta2/en/docs/harness/context) |
-| Repeated tool failures | One short reminder after the model repeats the same failing call | on by default; `.disableRepeatedFailureGuard()` | below |
-| Subagent orchestration | Delegate to children, sync or background, with auto push-back | `.subagent(...)` or drop spec in `workspace/subagents/` | [Subagent](/v2.1.0-beta2/en/docs/harness/subagent) |
-| Pluggable filesystem | Local + shell / shared store / sandbox without code changes | `.filesystem(...)` | [Filesystem](/v2.1.0-beta2/en/docs/harness/filesystem) |
-| Sandbox isolation | Files and commands isolated; cross-call recovery; multi-replica | `.filesystem(new DockerFilesystemSpec()...)` | [Sandbox](/v2.1.0-beta2/en/docs/harness/sandbox) |
-| Plan Mode | Read-only think-first phase with HITL exit | `.enablePlanMode()` | [Plan Mode](/v2.1.0-beta2/en/docs/harness/plan-mode) |
-| Skill composition | Skills from Git / Nacos / MySQL / classpath / workspace | `.skillRepository(...)` | [Skill](/v2.1.0-beta2/en/docs/harness/skill) |
-| MCP integration & tool allowlist | Declarative MCP servers + allow/deny per tool | `workspace/tools.json` | [Workspace](/v2.1.0-beta2/en/docs/harness/workspace) |
-| Channel routing | Session management, per-session concurrency, multi-agent routing, streaming events | `agent.channel(...)` / `GatewayBootstrap` | [Channel](/v2.1.0-beta2/en/docs/harness/channel) |
-
-## How state flows
-
-Three layers exist; the framework moves data between them automatically.
-
-- **In-call state** — `AgentState` (conversation context, permission rules, Plan Mode state, tool state) plus `RuntimeContext` (`sessionId`, `userId`, sandbox handle, extras).
-- **Cross-call state** — Default recovery uses native checkpoints and applicable facts; full history remains and JSONL is exported only on demand. snapshot mode use AgentStateStore; files, tasks and sandbox metadata retain their own backends.
-- **Long-term memory** — accumulated across sessions: `memory/YYYY-MM-DD.md` is append-only, periodically merged into `MEMORY.md` by a throttled background job; `MEMORY.md` loads once per call as reference context, not System instructions.
-
-Three invariants worth remembering:
-
-- Final requests are rebuilt each reasoning step, but workspace files load per call. Edits to AGENTS.md or MEMORY.md take effect on the next call without restarting.
-- Compaction, memory distillation, and background maintenance are throttled; they don't run every turn.
-- Core manages persistence: journal mode commits checkpoints; snapshot mode save legacy state. Harness selects the default log backend.
+<span id="core-components" />
 
 ## Repeated tool failures
 
-Built-in tools classify failures in `ToolResultBlock.metadata`:
-
-- `agentscope_error_kind` — a `ToolErrorKind` value such as `not_found`, `invalid_argument`, `permission_denied` or `timeout`.
-- `agentscope_error_scope` — the failed object: a workspace-relative path, host, thread id, and so on.
-- `agentscope_retriable` — whether repeating the identical call may succeed; absence means unknown.
-
-Core also classifies tool lookup, availability and argument-validation failures, using the tool name as scope. Missing and ungranted tools share `not_found` text and metadata so tool existence is not disclosed; inactive tools use `permission_denied`, and malformed or schema-invalid arguments use `invalid_argument`. These control-plane fields reach `ToolResultEndEvent` without changing the model-visible error text.
-
-Custom tools can opt in with `ToolErrorMetadata.of(kind, scope)` when building an error result.
-
-`HarnessAgent` installs a `RepeatedFailureGuard` that observes tool events at the single producer-side `onAgentEvent` notification point, including malformed-argument failures rejected before execution. Observation does not depend on `ON_AGENT` stream-consumer demand. The parent guard filters forwarded child sources; each child's own guard observes its local events before forwarding attaches the source tag. The last eight classified failures are counted by tool, kind and scope: three occurrences trigger a short reminder in the next model request (five for retriable failures). Success clears failures for the same arguments, or a matching scope when arguments are unavailable, not every failure of that tool. `command_failed` reminders direct the model to inspect exit codes and diagnostic output before changing the command.
-
-Reminders do not distinguish a missing tool from an ungranted tool of the same name, or add a tool catalog to the model's input. When an actual result reports `permission_denied`, the reminder tells the model to stop the current operation rather than change tools, identity or paths to bypass the denial. Continuing that operation requires authorization through the application's permission flow, not another route to the same effect.
-
-A separate eight-result window fingerprints identical arguments and streamed output, including `SUCCESS` / exit 0 and unclassified errors. Three repetitions (five when marked retriable) produce a neutral reminder that does not imply failure; changed results reset that call's repetition history. For shell results with `agentscope_output_sha256` metadata, comparison uses the digest of the captured raw streams, so random archive paths and display notices do not hide repeated output. Without that digest, comparison retains exact result hashing. Fingerprints retain hashes, not raw inputs or output. Both paths share a maximum of two reminders per turn, with three further occurrences before a second reminder for a signature. Reminders are not saved to conversation history; a new turn or call completion resets both windows. The guard never retries, rewrites arguments or stops the run, and does not parse business errors out of text. Call `.disableRepeatedFailureGuard()` to turn it off, or register middleware for another policy.
-
-The built-in context conventions also require checking current state before retrying side-effectful actions with uncertain outcomes and retrieving the original source before quoting it verbatim. These are model guidance, not runtime idempotency enforcement or permission grants.
+`HarnessAgent` watches tool results during a request. When the model repeats a call that keeps failing in the same way, or keeps getting an identical result, Harness adds one short reminder to the next model request. It never retries a tool, rewrites arguments or stops the run. Turn it off with `.disableRepeatedFailureGuard()`. The classification of failures, the thresholds and the metadata that custom tools can set are described in [Tool](/v2.1.0-beta2/en/docs/building-blocks/tool#repeated-tool-failures).
 
 ## Adding your own middleware
 
-To insert custom behaviour without bypassing Harness's plumbing:
+Middleware inserts behavior at fixed points of the loop without replacing the agent class.
 
-- Use `.middleware(...)` — your middleware runs before all Harness built-ins.
-- Read `RuntimeContext` from the agent for the current call's identity (`userId` / `sessionId`).
-- For workspace I/O, go through `harnessAgent.getWorkspaceManager()` — it routes correctly under sandbox or remote-store modes. `java.nio.Files` writes to the host disk and will land in the wrong place outside local mode.
+- Register it with `.middleware(...)`. Your middleware runs before the built-in Harness middleware.
+- Read the current identity from the `RuntimeContext` of the call, not from fields on a shared object.
+- Read and write workspace files through `harnessAgent.getWorkspaceManager()`. It resolves paths correctly for local, shared-store and sandbox modes. `java.nio.Files` always writes to the host disk, which is the wrong place outside local mode.
+
+[Middleware](/v2.1.0-beta2/en/docs/building-blocks/middleware) lists the hook points and built-in middleware.
+
+<span id="final-model-input-construction" />
 
 ## Related pages
 
-- [Session operations, events and recovery](/v2.1.0-beta2/en/docs/harness/session-log) — background tasks, queues, interaction and continuation
-- [Recoverable chat example](/v2.1.0-beta2/en/blogs/best-practices/session-chat) — a complete application from submission to frontend reconnection
-- [Workspace](/v2.1.0-beta2/en/docs/harness/workspace) — directory layout, instruction and reference sources, `tools.json`
-- [Context & AgentState](/v2.1.0-beta2/en/docs/building-blocks/context) — `AgentState`, `RuntimeContext`, `AgentStateStore` persistence, multi-user isolation
-- [Memory](/v2.1.0-beta2/en/docs/harness/memory) — two-layer memory
-- [Context management](/v2.1.0-beta2/en/docs/harness/context) — build model input, track long-running tasks, summarize history, and offload large results
-- [Filesystem](/v2.1.0-beta2/en/docs/harness/filesystem) — local + shell / shared store / sandbox
-- [Sandbox](/v2.1.0-beta2/en/docs/harness/sandbox) — isolated execution, cross-call recovery, distributed
-- [Subagent](/v2.1.0-beta2/en/docs/harness/subagent) — declarations, sync/background, streaming forwarding
-- [Skill](/v2.1.0-beta2/en/docs/harness/skill) — four-layer composition, self-learning loop
-- [Plan Mode](/v2.1.0-beta2/en/docs/harness/plan-mode) — read-only phase + HITL exit
-- [Channel](/v2.1.0-beta2/en/docs/harness/channel) — session management, multi-agent routing, streaming SSE
-
-## Final model input construction
-
-Harness organizes System instructions, the skill catalog, conversation, transient state, and references at the final model-call boundary. Supply dynamic business information through `contextSource`. See [Context management](/v2.1.0-beta2/en/docs/harness/context) for configuration, defaults and limits.
+- [State and recovery](/v2.1.0-beta2/en/docs/harness/state) — every kind of state, where it lives, and what continues after a restart
+- [Context management](/v2.1.0-beta2/en/docs/harness/context) — what the model sees at each step, compaction and offloading
+- [Workspace](/v2.1.0-beta2/en/docs/harness/workspace) — directory layout, instruction and reference files, `tools.json`
+- [Filesystem](/v2.1.0-beta2/en/docs/harness/filesystem) and [Sandbox](/v2.1.0-beta2/en/docs/harness/sandbox) — where files and commands run, and who shares them
+- [Subagent](/v2.1.0-beta2/en/docs/harness/subagent) — delegation, background tasks and result delivery
+- [Thread journals and recovery](/v2.1.0-beta2/en/docs/harness/session-log) — journal events, storage backends and recovery APIs
+- [Tutorial: a notes assistant](/v2.1.0-beta2/en/docs/harness/tutorial) — one application from the first call to two users
+- [Going to production](/v2.1.0-beta2/en/docs/others/going-to-production) — multi-replica configuration and troubleshooting

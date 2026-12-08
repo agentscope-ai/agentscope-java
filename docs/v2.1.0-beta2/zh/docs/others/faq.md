@@ -14,9 +14,33 @@ AgentScope Java 2.0 版本尽量保持了对 1.x 版本的兼容，确保大部�
 
 
 
+<Accordion title="为什么新建的 Agent 实例还记得之前的对话？">
+
+会话不保存在 Agent 实例里。`HarnessAgent` 把它记录在 Thread 执行日志里，和工作区文件存在一起，再通过 builder 上的 `agentId` 以及 `RuntimeContext` 里的 `userId`、`sessionId` 和 `threadId` 找到它。使用相同的值和相同存储的新实例或新进程，都会继续这段会话。见[状态与恢复](/v2.1.0-beta2/zh/docs/harness/state)。
+
+</Accordion>
+
+
+
+<Accordion title="我配置了 Redis 状态存储，但另一个副本上没有历史，为什么？">
+
+状态存储不是保存会话的地方。Thread 执行日志跟着工作区的文件系统走，使用默认的本地文件系统时，每个副本都把自己的日志写在本地磁盘上。请把 `.filesystem(new RemoteFilesystemSpec())` 和共享存储一起配置，或者显式设置 `.threadJournalStore(...)`。见[上生产](/v2.1.0-beta2/zh/docs/others/going-to-production#切换副本后历史丢失)。
+
+</Accordion>
+
+
+
+<Accordion title="被打断的调用在重启后会自己继续吗？">
+
+不会。Harness 记录发生过的事情，并在你的应用再次对同一段会话调用 Agent 时继续。没有任何机制盯着被打断的调用。必须被自动拾起、持久排队或由另一个节点接管的任务，应当运行在 [Durable](/v2.1.0-beta2/zh/docs/durable/index) 之下。见[状态与恢复](/v2.1.0-beta2/zh/docs/harness/state#自动接管)。
+
+</Accordion>
+
+
+
 <Accordion title="AgentScope Java 2.0 有配套的前端吗？">
 
-有。仓库中包含 `agentscope-admin` 模块，提供与 ReActAgent 协议对齐的开箱即用 Web 应用。开发者无需自行编写 UI 即可直接体验已部署的 agent，并可通过事件系统（`AgentEvent`）与权限系统的 HITL 流程无缝集成。
+有。仓库中包含 `agentscope-admin-spring-boot-starter` 模块，提供与 ReActAgent 协议对齐的开箱即用 Web 应用。开发者无需自行编写 UI 即可直接体验已部署的 agent，并可通过事件系统（`AgentEvent`）与权限系统的 HITL 流程无缝集成。
 
 </Accordion>
 

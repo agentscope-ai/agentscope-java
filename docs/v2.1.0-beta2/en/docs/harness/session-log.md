@@ -6,6 +6,8 @@ zh_link: /v2.1.0-beta2/zh/docs/harness/session-log
 
 HarnessAgent records execution facts and checkpoints in a native Thread journal by default. This supports continuous conversations, history and explicit recovery. Use [Durable](/v2.1.0-beta2/en/docs/durable/index) for background queues, pause, persistent controls and autonomous takeover. A journal does not start a task scheduler.
 
+This page is the reference for the journal: its events, storage backends and recovery APIs. For an overview of every kind of state a `HarnessAgent` keeps, which identity selects it and what continues after a restart or on another replica, start with [State and recovery](/v2.1.0-beta2/en/docs/harness/state).
+
 ## Choose the invocation model
 
 Direct `agent.call(input, ctx)` and `agent.streamEvents(input, ctx)` leave subscription and invocation lifetime to the application. Calls on the same Thread reuse context, while each new invocation gets a new Run. Native `turnId` may be absent; journaling does not create persistent tasks.

@@ -1,5 +1,6 @@
 ---
-title: Context management
+title: Model input and context management
+sidebarTitle: Model input and compaction
 zh_link: /v2.1.0-beta2/zh/docs/harness/context
 description: Follow the reasoning loop to assemble useful model input, keep task state visible, and manage long conversations
 ---
@@ -27,6 +28,38 @@ Small skill catalogs keep their complete view. Large default skill catalogs use 
 Default content-hash revisions stay in the manifest and internal state rather than model-facing tags. Explicit semantic revisions remain visible. Message roles and ordering are unchanged.
 
 Pre-compaction memory extraction requires long-term memory to be enabled, both for ordinary compaction and context-overflow recovery. `flushBeforeCompact=false` disables this extraction without disabling conversation summaries. `disableMemoryTools()` controls tool visibility independently and is inherited by general-purpose and declared subagents even when long-term memory is off.
+
+## Where one large tool result ends up
+
+A concrete case separates the stores that are often confused. Suppose the agent runs a diagnostic tool and receives a 300,000-character log. Much later in the same conversation the user asks about a line in that log, and the model says it cannot see it. The log was never deleted. It exists in several places, and the model's input is only one of them.
+
+| Place | What it holds for this log | Default | How to get the full text |
+| --- | --- | --- | --- |
+| **Thread journal**, the committed history | The complete result, recorded when the tool finished | On | `agent.threadTranscript(ctx)` from your code. The agent itself can use `thread_history` with the message id |
+| **Working conversation**, the list the next model input is built from | A notice with the file path, plus the first and last 2,000 characters | On for results over 80,000 characters | Not from here. This is the shortened view |
+| **Model input** of each later step | The same notice and preview, until compaction summarizes that part of the conversation | On | The model calls `read_file` on the path in the notice |
+| **Offloaded file** in the workspace | The complete text at `large_tool_results/<agent name>/<tool call id>-<hash>` | On for results over 80,000 characters | `read_file`, or read it through the workspace from your code |
+| **Compaction summary** | Whatever the summarizer judged worth keeping, usually a sentence about the finding | On. Runs when the conversation reaches 50 messages or the token budget | Not recoverable from the summary. Go back to the journal or the file |
+| **Long-term memory** | Facts extracted for later sessions, if any | Off | `MEMORY.md` and the `memory_search` tool, once enabled |
+
+The notice the model sees in place of the log reads as follows, followed by the two previews:
+
+```text
+Tool output was too large (300000 chars) and has been saved to `large_tool_results/...`.
+To read the full output, use `read_file` with path `large_tool_results/...`.
+
+Preview (first and last 2,000 chars):
+```
+
+Three consequences follow from the table.
+
+Shortening the model's input never removes history. Offloading and compaction change the working conversation, and the journal keeps every message as it was committed. When the model "forgot" something, the question is which of the shortened views it was looking at, and the journal or the offloaded file still has the original.
+
+The offloaded file belongs to the workspace, so it follows the file isolation rules, by default one directory per user. The journal belongs to the Thread. A different session of the same user can read the file but has a different history.
+
+Long-term memory is not a copy of the conversation. It is off by default, and when enabled it stores extracted facts that are supplied to future sessions as reference material. It does not help the model recall a detail inside the current conversation.
+
+The following sections go through the pipeline in order. [Offload a large tool result](#offload-a-large-tool-result) and [Shorten accumulated conversation](#shorten-accumulated-conversation) give the configuration for the two shortening steps.
 
 ## Start from the session's working state
 
