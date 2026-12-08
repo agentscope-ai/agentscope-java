@@ -240,6 +240,34 @@ class HarnessContextBudgetTest {
     }
 
     @Test
+    void toolSchemasAreChargedTheSameNumberOfTimesForAnyHistoryLength() {
+        assertEquals(
+                toolSchemaCharges(8),
+                toolSchemaCharges(24),
+                "candidate probes must not re-serialise tool schemas");
+    }
+
+    private int toolSchemaCharges(int messageCount) {
+        AtomicInteger charges = new AtomicInteger();
+        ContextTokenEstimator estimator =
+                request -> {
+                    if (!request.tools().isEmpty()) charges.incrementAndGet();
+                    return ContextTokenEstimator.approximate().estimate(request);
+                };
+        state.contextMutable().clear();
+        List<Msg> history = new ArrayList<>();
+        for (int i = 0; i < messageCount; i++) history.add(message("x".repeat(2500)));
+        ModelCallInput original = input(history);
+
+        prepare(
+                builder(2000, estimator, 400),
+                new ModelCallInput(
+                        original.messages(), List.of(tool("read", "Read files")), null, primary));
+
+        return charges.get();
+    }
+
+    @Test
     void tokenTailKeepsReceiptWhenRemovingItWouldIncreaseProjectedCost() {
         List<Msg> history =
                 List.of(
@@ -268,6 +296,9 @@ class HarnessContextBudgetTest {
                 request -> {
                     assertSame(primary, request.model());
                     assertSame(options, request.options());
+                    // Message-level probes pass no tools; a request estimate never sees a
+                    // truncated tool list.
+                    if (!request.tools().isEmpty()) assertEquals(tools, request.tools());
                     return new ContextTokenEstimator.Estimate(
                             200 + 150L * request.tools().size() + 100L * request.messages().size(),
                             "request-overhead",

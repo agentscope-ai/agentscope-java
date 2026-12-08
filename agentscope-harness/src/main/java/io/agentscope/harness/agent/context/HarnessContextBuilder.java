@@ -319,15 +319,7 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                         .toList();
         Mono<CompactionMiddleware.Candidate> compiled;
         if (reducible && compaction != null) {
-            long messageOverhead =
-                    policy.estimator()
-                            .estimate(
-                                    new ModelCallInput(
-                                            List.of(),
-                                            List.of(),
-                                            current.options(),
-                                            current.model()))
-                            .tokens();
+            long fixedMessageTokens = policy.estimator().estimateMessages(copy(current, fixed));
             compiled =
                     compaction.prepareCandidate(
                             agent,
@@ -343,24 +335,15 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                                                 withRequestProjections(
                                                         copy(before, assembled), snapshot, purpose),
                                                 canonical);
-                                // Measure the complete candidate, charging fixed inputs once.
+                                // Measure the candidate's messages, charging fixed inputs once.
                                 return Math.max(
                                         0,
-                                        policy.estimator().estimate(request).tokens()
-                                                - fixedTokens);
+                                        policy.estimator().estimateMessages(request)
+                                                - fixedMessageTokens);
                             },
                             message ->
-                                    Math.max(
-                                            0,
-                                            policy.estimator()
-                                                            .estimate(
-                                                                    new ModelCallInput(
-                                                                            List.of(message),
-                                                                            List.of(),
-                                                                            before.options(),
-                                                                            before.model()))
-                                                            .tokens()
-                                                    - messageOverhead));
+                                    policy.estimator()
+                                            .estimateMessages(copy(before, List.of(message))));
         } else {
             compiled = Mono.just(new CompactionMiddleware.Candidate(current, history));
         }
