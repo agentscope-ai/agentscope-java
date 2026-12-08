@@ -222,7 +222,9 @@ flowchart TB
 
 Compaction did not wait for the request to finish. It runs whenever a request is being prepared and the trigger is met, so one long request can be compacted several times.
 
-The last line, `[journal] messages=15`, counts the messages in the stored history of this Thread. The model input ended with 6. Nothing was deleted: the journal keeps the conversation as it happened, and the model works from the shortened version.
+The last line, `[journal] messages=15`, counts the messages in the stored history of this Thread. The model input ended with 6. Compaction deleted no message: the summarized messages are still in the journal, and the model works from the shortened version.
+
+One distinction matters here. Among these 15 messages, the result of `fetch_export_log` is the notice and the previews, 4,331 characters, not the full 145,911. Offload happened before the message was recorded in the history, so the history shows what the model saw, and the full text is in the offloaded file. [When offload happens, and what the journal records](/v2.1.0-beta2/en/docs/harness/context#when-offload-happens-and-what-the-journal-records) gives the order of the two records.
 
 ## Run 2: the next request starts from the shortened conversation
 
@@ -263,7 +265,7 @@ A summary keeps conclusions and drops detail. If you now ask what batch 200 of t
 | Place | Contents | Sent to the model |
 | --- | --- | --- |
 | Model input of the next request | System message, 21 tool schemas, the summary, the recent messages | Yes, this is the request |
-| Thread journal | 19 messages, including everything that was summarized | No. The agent can read it with `thread_history` and `thread_search`, your code with `agent.threadTranscript(ctx)` |
+| Thread journal | 19 messages, including the summarized ones. The offloaded log is the notice and the previews there | No. The agent can read it with `thread_history` and `thread_search`, your code with `agent.threadTranscript(ctx)` |
 | `large_tool_results/` file | The complete log, 145,911 characters | No. The agent reads parts of it with `read_file` or `grep_files` |
 | Long-term memory | Nothing. It is off in this program | Not applicable |
 

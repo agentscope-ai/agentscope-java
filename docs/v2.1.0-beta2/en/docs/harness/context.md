@@ -53,7 +53,7 @@ flowchart TB
 ### Three things that are easy to mix up
 
 - **The model input** is what the table describes. It is rebuilt for every request and has to fit a budget, so it is the shortest of the three.
-- **The Thread history** is everything that happened in the conversation, kept in the Thread journal. It is not sent to the model. Shortening the model input does not shorten it. The agent can look into it with `thread_history` and `thread_search`.
+- **The Thread history** is every message of the conversation, kept in the Thread journal. It is not sent to the model. Shortening the model input does not shorten it. The agent can look into it with `thread_history` and `thread_search`.
 - **Long-term memory** is off by default. When it is on, facts extracted from conversations are written to `MEMORY.md`, which arrives as reference material in later calls and other sessions. It is not a copy of any conversation.
 
 ### How the budget is spent
@@ -84,7 +84,7 @@ A concrete case separates the stores that are often confused. Suppose the agent 
 
 | Place | What it holds for this log | Default | How to get the full text |
 | --- | --- | --- | --- |
-| **Thread journal**, the committed history | The tool call and its result as part of the conversation. For an offloaded result this can be the shortened notice instead of the full text | On | Do not rely on it for the full text of an offloaded result. Use the file |
+| **Thread journal**, the committed history | The tool call and its result as part of the conversation. For an offloaded result the message history normally holds the shortened notice, for the reason given [below](#when-offload-happens-and-what-the-journal-records) | On | `threadTranscript()` and `thread_history` return the message history. For the full text, read the offloaded file |
 | **Working conversation**, the list the next model input is built from | A notice with the file path, plus the first and last 2,000 characters | On for results over 80,000 characters | Not from here. This is the shortened view |
 | **Model input** of each later step | The same notice and preview, until compaction summarizes that part of the conversation | On | The model calls `read_file` on the path in the notice |
 | **Offloaded file** in the workspace | The complete text at `large_tool_results/<agent name>/<tool call id>-<hash>` | On for results over 80,000 characters | `read_file`, or read it through the workspace from your code |
@@ -107,6 +107,30 @@ Shortening the model's input never removes history. Compaction changes the worki
 The offloaded file belongs to the workspace, so it follows the file isolation rules, by default one directory per user. The journal belongs to the Thread. A different session of the same user can read the file but has a different history.
 
 Long-term memory is not a copy of the conversation. It is off by default, and when enabled it stores extracted facts that are supplied to future sessions as reference material. It does not help the model recall a detail inside the current conversation.
+
+### When offload happens, and what the journal records
+
+"Does the journal have the full text" is easy to answer wrongly, because the journal writes two kinds of record for one tool result, at two different times.
+
+1. **The tool finishes.** The journal gets an execution record that carries the raw result the tool returned. This record exists for recovery: after an interruption, Harness uses it to know that the call already has a result.
+2. **The next model request is prepared.** When the result is over the threshold, Harness first writes the full text to a file. After that write succeeded, it replaces the tool result message in the working conversation with the notice and the previews. The message keeps its ID.
+3. **The conversation message is recorded.** While the same request is prepared, new messages in the working conversation are written to the journal. By then that message is normally the notice and the previews.
+
+So anything that reads the history as messages sees what the model saw:
+
+| How you read | What you get for an offloaded tool result |
+| --- | --- |
+| Your code calls `agent.threadTranscript(ctx)` | The message, containing the notice and the two previews |
+| The agent calls `thread_history` or `thread_search` | The same. They read the same message history |
+| The offloaded file named in the notice | The full text |
+
+In the run of the [tutorial](/v2.1.0-beta2/en/docs/harness/context-tutorial), the 145,911-character log is 4,331 characters in the message that `threadTranscript()` returns, and the execution record written when the tool finished is 149,531 characters and contains the full text.
+
+What you can rely on, and what you should not:
+
+- **Rely on:** an offloaded result has a complete copy in a file, and the notice that replaces it names the path. The message is replaced only after the file was written. `threadTranscript()` and `thread_history` return the message history.
+- **Do not rely on:** the execution record carrying the raw result. That is how recovery is implemented today. You can see it by scanning events with `agent.threadJournal(ctx)`, but neither its format nor its retention is promised.
+- **Do not rely on:** the message history always holding the notice. A message can also be recorded before offload, for example for a tool whose result is submitted from outside, and then the full text is what was recorded. When your application needs the full text, read the file named in the notice, and do not decide by the length of a history message.
 
 The following sections go through the pipeline in order. [Offload a large tool result](#offload-a-large-tool-result) and [Shorten accumulated conversation](#shorten-accumulated-conversation) give the configuration for the two shortening steps.
 
