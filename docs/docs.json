@@ -93,6 +93,7 @@
                     "group": "Skills and planning",
                     "pages": [
                       "dev/en/docs/harness/skill",
+                      "dev/en/docs/harness/skill-tutorial",
                       "dev/en/docs/harness/plan-mode"
                     ]
                   },
@@ -3711,6 +3712,7 @@
                     "group": "Skills 与规划",
                     "pages": [
                       "dev/zh/docs/harness/skill",
+                      "dev/zh/docs/harness/skill-tutorial",
                       "dev/zh/docs/harness/plan-mode"
                     ]
                   },
