@@ -1303,6 +1303,13 @@ public class LocalFilesystem implements AbstractFilesystem {
         if (target.isAbsolute()) {
             return target;
         }
+        // On Windows, POSIX-style leading-slash paths ("/foo/bar") have a root ("\") without a
+        // drive letter, so Path.isAbsolute() is false even though isAbsolutePathString() treats
+        // them as host-absolute paths and skips namespace prefixing. Preserve pass-through for
+        // those rooted POSIX spellings while still anchoring all truly relative paths.
+        if (target.getRoot() != null && effectiveKey.startsWith("/")) {
+            return cwd.resolve(target).normalize();
+        }
         Path anchor = relativeAnchor(rc);
         Path resolved = cwd.resolve(target).normalize();
         if (!resolved.startsWith(anchor)) {
