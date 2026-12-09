@@ -486,7 +486,10 @@ public final class TransactionalSessionBackend implements SessionBackend {
         if (turn.status == TurnStatus.PAUSED) return -1;
         if (turn.owner != null && turn.expiresAt > now) return turn.expiresAt;
         boolean waitingForNativeEvidence = awaitingNativeToolReconciliation(turn);
+        // A cancelled Turn must stay schedulable: settlement closes it, so it must not keep
+        // returning -1 while waiting for evidence that a cancel will never produce.
         if (waitingForNativeEvidence
+                && !turn.cancel
                 && !waitSatisfied(turn, turn.waiting, now)
                 && turn.tools.values().stream().allMatch(tool -> tool.result.state().terminal()))
             return -1;

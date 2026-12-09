@@ -263,6 +263,8 @@ class AgentScopeAdapterTest {
                         .checkpoints("agent", AgentScopeCheckpoints::restore)
                         .recoveryPolicy(new RecoveryPolicy(3, 1, 4))
                         .liveEvents(liveEvents)
+                        // These fixtures exercise the host-reconciliation protocol.
+                        .nativeReconciliation(true)
                         .pollInterval(Duration.ofMillis(1));
         if (executor != null) builder.executor("jobs", executor);
         return builder.build();
@@ -3754,7 +3756,7 @@ class AgentScopeAdapterTest {
     }
 
     @Test
-    void cancellingANativeUnknownOutcomeWaitsForEvidenceBeforeAdvancingTheQueue() {
+    void cancellingANativeUnknownOutcomeSettlesImmediatelyAndAdvancesTheQueue() {
         verifyNativeToolReconciliation(true);
     }
 
@@ -3831,13 +3833,25 @@ class AgentScopeAdapterTest {
                 assertEquals(1, model.inputs.size());
                 if (cancel) turn.cancel("cancel");
             }
-            assertTrue(backend.pendingDispatch(thread).isEmpty());
+            if (!cancel) assertTrue(backend.pendingDispatch(thread).isEmpty());
             try (var replacement = runtime(backend, adapter, null)) {
                 var session = replacement.getSession(key);
                 var original = session.getTurn(turnId);
                 var following = session.submit("following", "continue");
-                var parked = cancel ? TurnStatus.CANCELLING : TurnStatus.WAITING;
                 replacement.tick(thread);
+                if (cancel) {
+                    // A cancel settles immediately instead of waiting for evidence a cancelled
+                    // Turn can never produce, and the queue advances.
+                    assertNull(replacement.lastFailure(thread));
+                    assertEquals(TurnStatus.CANCELLED, original.status().status());
+                    for (int i = 0; i < 20 && following.status().status() == TurnStatus.QUEUED; i++)
+                        replacement.tick(thread);
+                    // The cancelled head released the queue: the following Turn now runs.
+                    assertFalse(following.status().status() == TurnStatus.QUEUED);
+                    assertEquals(1, calls.get());
+                    return;
+                }
+                var parked = TurnStatus.WAITING;
                 assertEquals(parked, original.status().status());
                 assertEquals(TurnStatus.QUEUED, following.status().status());
                 assertNull(original.status().recovery());
@@ -3858,13 +3872,11 @@ class AgentScopeAdapterTest {
                 confirmed.submit(backend, thread, turnId);
                 replacement.tick(thread);
                 assertNull(replacement.lastFailure(thread));
-                assertEquals(
-                        cancel ? TurnStatus.CANCELLED : TurnStatus.SUCCEEDED,
-                        original.status().status());
+                assertEquals(TurnStatus.SUCCEEDED, original.status().status());
                 assertEquals(
                         ToolExecutionStatus.SUCCEEDED, original.getToolCall("call-1").status());
                 assertTrue(original.getToolCall("call-1").applied());
-                assertEquals(cancel ? 1 : 2, model.inputs.size());
+                assertEquals(2, model.inputs.size());
                 confirmed.submit(backend, thread, turnId);
                 assertEquals(
                         1,

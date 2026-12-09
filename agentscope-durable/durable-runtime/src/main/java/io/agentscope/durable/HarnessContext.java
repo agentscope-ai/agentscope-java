@@ -54,6 +54,7 @@ public final class HarnessContext {
     private RunView invocation;
     private volatile boolean ownershipReleased;
     private final Consumer<Runnable> localAbortSink;
+    private final boolean nativeReconciliation;
 
     public HarnessContext(SessionBackend backend, Lease lease, AtomicBoolean stopped) {
         this(backend, lease, stopped, LiveEvents.none());
@@ -89,7 +90,16 @@ public final class HarnessContext {
             BooleanSupplier draining,
             Frame initialFrame,
             Supplier<LeaseControl> controls) {
-        this(backend, lease, stopped, liveEvents, draining, initialFrame, controls, abort -> {});
+        this(
+                backend,
+                lease,
+                stopped,
+                liveEvents,
+                draining,
+                initialFrame,
+                controls,
+                abort -> {},
+                true);
     }
 
     HarnessContext(
@@ -101,6 +111,28 @@ public final class HarnessContext {
             Frame initialFrame,
             Supplier<LeaseControl> controls,
             Consumer<Runnable> localAbortSink) {
+        this(
+                backend,
+                lease,
+                stopped,
+                liveEvents,
+                draining,
+                initialFrame,
+                controls,
+                localAbortSink,
+                true);
+    }
+
+    HarnessContext(
+            SessionBackend backend,
+            Lease lease,
+            AtomicBoolean stopped,
+            LiveEvents liveEvents,
+            BooleanSupplier draining,
+            Frame initialFrame,
+            Supplier<LeaseControl> controls,
+            Consumer<Runnable> localAbortSink,
+            boolean nativeReconciliation) {
         this.backend = Objects.requireNonNull(backend);
         this.lease = Objects.requireNonNull(lease);
         this.stopped = Objects.requireNonNull(stopped);
@@ -110,11 +142,20 @@ public final class HarnessContext {
         if (initialFrame != null) revision.set(initialFrame.turn().revision());
         this.controls = Objects.requireNonNull(controls);
         this.localAbortSink = Objects.requireNonNull(localAbortSink);
+        this.nativeReconciliation = nativeReconciliation;
     }
 
     /** Register the adapter's local stop hook; the runtime runs it before fencing the attempt. */
     public void registerLocalAbort(Runnable abort) {
         localAbortSink.accept(abort);
+    }
+
+    /**
+     * Whether the deployment has a host-side provider that submits native tool reconciliation
+     * evidence. Without one, parked UNKNOWN outcomes can never be resolved by the host.
+     */
+    public boolean nativeReconciliation() {
+        return nativeReconciliation;
     }
 
     /** Whether this Turn has been cancelled; adapters poll this to stop native execution. */

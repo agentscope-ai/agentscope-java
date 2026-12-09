@@ -52,6 +52,7 @@ import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableMessages.ToolResponse;
 import io.agentscope.durable.DurableTypes.Commit;
 import io.agentscope.durable.DurableTypes.EventInput;
+import io.agentscope.durable.DurableTypes.ExecutionState;
 import io.agentscope.durable.DurableTypes.JournalAppend;
 import io.agentscope.durable.DurableTypes.LiveEventInput;
 import io.agentscope.durable.DurableTypes.Signal;
@@ -950,7 +951,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
 
     private JournalProjection resolveNativeToolOutcomes(
             HarnessContext context, BackendThreadJournal log, JournalProjection projection) {
-        return resolveNativeToolOutcomes(context, log, projection, TurnStatus.SUCCEEDED);
+        return resolveNativeToolOutcomes(context, log, projection, TurnStatus.SUCCEEDED, true);
     }
 
     private JournalProjection resolveNativeToolOutcomes(
@@ -958,6 +959,15 @@ public final class AgentScopeAdapter implements HarnessAdapter {
             BackendThreadJournal log,
             JournalProjection projection,
             TurnStatus settlementStatus) {
+        return resolveNativeToolOutcomes(context, log, projection, settlementStatus, true);
+    }
+
+    private JournalProjection resolveNativeToolOutcomes(
+            HarnessContext context,
+            BackendThreadJournal log,
+            JournalProjection projection,
+            TurnStatus settlementStatus,
+            boolean parkIfUnresolved) {
         var pending = projection.uncertainToolCalls();
         if (pending.isEmpty()) return projection;
         if (escalateUnknownOutcomes(
@@ -971,6 +981,10 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                                                 signal.key()))
                         .findFirst();
         if (evidence.isEmpty()) {
+            // A normal execution parks and waits for host evidence. Settlement must not: the Turn
+            // is closing, so unresolved calls are synthesized (INTERRUPTED) further down instead
+            // of parking a CANCELLING Turn forever.
+            if (!parkIfUnresolved) return projection;
             parkNativeToolOutcomes(context, log, pending, false);
             return null;
         }
@@ -1031,10 +1045,10 @@ public final class AgentScopeAdapter implements HarnessAdapter {
     }
 
     /** Bounded UNKNOWN settlement: at most this many wakeups while native outcomes stay missing. */
-    private static final int UNKNOWN_SETTLE_ATTEMPTS = 30;
+    private static final int UNKNOWN_SETTLE_ATTEMPTS = 3;
 
     /** Absolute cap on waiting for native outcomes before settling them as UNKNOWN. */
-    private static final long UNKNOWN_SETTLE_WINDOW_MILLIS = 10L * 60 * 1000;
+    private static final long UNKNOWN_SETTLE_WINDOW_MILLIS = 60L * 1000;
 
     /** One waiting stretch between wakeups; the runtime re-invokes the host past the deadline. */
     private static final long UNKNOWN_PARK_MILLIS = 20_000;
@@ -1253,7 +1267,17 @@ public final class AgentScopeAdapter implements HarnessAdapter {
             java.util.function.Function<ToolUseBlock, ToolResultBlock> buildSynthetic,
             boolean resolveFirst) {
         var frame = context.frame();
-        if (frame.tools().stream().anyMatch(tool -> !tool.result().state().terminal()))
+        // UNKNOWN/NOT_FOUND are non-terminal by definition but are exactly what settlement
+        // resolves: settleWith synthesizes an INTERRUPTED result for them. Only genuinely pending
+        // executions (still running) must be reconciled before closing the Turn.
+        if (frame.tools().stream()
+                .anyMatch(
+                        tool -> {
+                            var state = tool.result().state();
+                            return state != ExecutionState.UNKNOWN
+                                    && state != ExecutionState.NOT_FOUND
+                                    && !state.terminal();
+                        }))
             throw new DurableException(
                     DurableException.Code.CONFLICT,
                     "External tool outcome requires reconciliation");
@@ -1270,7 +1294,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
         if (resolveFirst
                 && projection.uncertainToolCalls().stream()
                         .anyMatch(id -> !executions.containsKey(id))) {
-            projection = resolveNativeToolOutcomes(context, log, projection, status);
+            projection = resolveNativeToolOutcomes(context, log, projection, status, false);
             if (projection == null) return;
             frame = context.frame();
         }
