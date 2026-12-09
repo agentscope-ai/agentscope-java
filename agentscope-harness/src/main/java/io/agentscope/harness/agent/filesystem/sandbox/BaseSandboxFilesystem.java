@@ -88,7 +88,8 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
 
     @Override
     public LsResult ls(RuntimeContext runtimeContext, String path) {
-        String escapedPath = FilesystemUtils.shellQuote(path);
+        String targetPath = (path == null || path.isBlank()) ? "." : path;
+        String escapedPath = FilesystemUtils.shellQuote(targetPath);
         String cmd =
                 "if [ ! -e "
                         + escapedPath
@@ -111,15 +112,15 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
 
         ExecuteResponse result = execute(runtimeContext, cmd, null);
         if (!result.isSuccess()) {
-            return LsResult.fail(executeFailureMessage(result, "listing", path));
+            return LsResult.fail(executeFailureMessage(result, "listing", targetPath));
         }
         String output = result.output() != null ? result.output().strip() : "";
 
         if ("__NOT_EXISTS__".equals(output)) {
-            return LsResult.fail("Path does not exist: " + path);
+            return LsResult.fail("Path does not exist: " + targetPath);
         }
         if ("__NOT_A_DIR__".equals(output)) {
-            return LsResult.fail("Not a directory: " + path);
+            return LsResult.fail("Not a directory: " + targetPath);
         }
 
         List<FileInfo> entries = new ArrayList<>();

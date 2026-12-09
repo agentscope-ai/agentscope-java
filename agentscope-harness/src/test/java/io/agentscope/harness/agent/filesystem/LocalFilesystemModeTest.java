@@ -26,6 +26,7 @@ import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.model.EditResult;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
+import io.agentscope.harness.agent.filesystem.model.GrepResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
@@ -714,5 +715,145 @@ class LocalFilesystemModeTest {
 
         assertTrue(result.isSuccess());
         assertEquals("literal name", result.fileData().content());
+    }
+
+    // ==================== UNRESTRICTED relative anchor containment (#3378) ====================
+
+    @Test
+    void unrestricted_namespaced_lsDotDotCannotEscapeUserNamespace(@TempDir Path workspace)
+            throws IOException {
+        Files.createDirectories(workspace.resolve("user-1"));
+        Files.writeString(workspace.resolve("user-1/own.txt"), "own", StandardCharsets.UTF_8);
+        Files.createDirectories(workspace.resolve("user-2"));
+        Files.writeString(workspace.resolve("user-2/secret.txt"), "secret", StandardCharsets.UTF_8);
+
+        LocalFilesystem fs =
+                new LocalFilesystem(workspace, LocalFsMode.UNRESTRICTED, null, 10, USER_NS);
+        RuntimeContext rc = RuntimeContext.builder().userId("user-1").build();
+
+        assertThrows(SecurityException.class, () -> fs.ls(rc, ".."));
+        assertThrows(SecurityException.class, () -> fs.ls(rc, "../user-2"));
+        assertThrows(SecurityException.class, () -> fs.ls(rc, "sub/../../user-2"));
+    }
+
+    @Test
+    void unrestricted_namespaced_globDotDotCannotEscapeUserNamespace(@TempDir Path workspace)
+            throws IOException {
+        Files.createDirectories(workspace.resolve("user-1"));
+        Files.writeString(workspace.resolve("user-1/own.txt"), "own", StandardCharsets.UTF_8);
+        Files.createDirectories(workspace.resolve("user-2"));
+        Files.writeString(workspace.resolve("user-2/secret.txt"), "secret", StandardCharsets.UTF_8);
+
+        LocalFilesystem fs =
+                new LocalFilesystem(workspace, LocalFsMode.UNRESTRICTED, null, 10, USER_NS);
+        RuntimeContext rc = RuntimeContext.builder().userId("user-1").build();
+
+        assertThrows(SecurityException.class, () -> fs.glob(rc, "**", ".."));
+        assertThrows(SecurityException.class, () -> fs.glob(rc, "**", "../user-2"));
+    }
+
+    @Test
+    void unrestricted_namespaced_grepAndContentOpsCannotEscapeUserNamespace(@TempDir Path workspace)
+            throws IOException {
+        Files.createDirectories(workspace.resolve("user-1"));
+        Files.writeString(workspace.resolve("user-1/own.txt"), "own", StandardCharsets.UTF_8);
+        Files.createDirectories(workspace.resolve("user-2"));
+        Files.writeString(
+                workspace.resolve("user-2/secret.txt"), "sibling-secret", StandardCharsets.UTF_8);
+
+        LocalFilesystem fs =
+                new LocalFilesystem(workspace, LocalFsMode.UNRESTRICTED, null, 10, USER_NS);
+        RuntimeContext rc = RuntimeContext.builder().userId("user-1").build();
+
+        GrepResult grepParent = fs.grep(rc, "sibling-secret", "..", null);
+        assertTrue(grepParent.isSuccess());
+        assertTrue(grepParent.matches().isEmpty(), "grep('..') must not match sibling namespace");
+
+        GrepResult grepSibling = fs.grep(rc, "sibling-secret", "../user-2", null);
+        assertTrue(grepSibling.isSuccess());
+        assertTrue(
+                grepSibling.matches().isEmpty(),
+                "grep('../user-2') must not match sibling namespace");
+
+        assertThrows(SecurityException.class, () -> fs.read(rc, "../user-2/secret.txt", 0, 10));
+        assertThrows(
+                SecurityException.class, () -> fs.write(rc, "../user-2/injected.txt", "payload"));
+        var uploads =
+                fs.uploadFiles(
+                        rc,
+                        List.of(
+                                Map.entry(
+                                        "../user-2/uploaded.txt",
+                                        "payload".getBytes(StandardCharsets.UTF_8))));
+        assertFalse(uploads.get(0).isSuccess());
+        assertEquals("permission_denied", uploads.get(0).error());
+        assertFalse(Files.exists(workspace.resolve("user-2/uploaded.txt")));
+    }
+
+    @Test
+    void unrestricted_namespaced_dotSlashAndSubDotDotStayInNamespace(@TempDir Path workspace)
+            throws IOException {
+        Files.createDirectories(workspace.resolve("user-1/sub"));
+        Files.writeString(workspace.resolve("user-1/own.txt"), "own", StandardCharsets.UTF_8);
+        Files.createDirectories(workspace.resolve("user-2"));
+        Files.writeString(workspace.resolve("user-2/secret.txt"), "secret", StandardCharsets.UTF_8);
+
+        LocalFilesystem fs =
+                new LocalFilesystem(workspace, LocalFsMode.UNRESTRICTED, null, 10, USER_NS);
+        RuntimeContext rc = RuntimeContext.builder().userId("user-1").build();
+
+        LsResult dotSlash = fs.ls(rc, "./");
+        assertTrue(dotSlash.isSuccess(), () -> "ls('./') failed: " + dotSlash.error());
+        assertTrue(dotSlash.entries().stream().anyMatch(e -> e.path().contains("own.txt")));
+        assertFalse(dotSlash.entries().stream().anyMatch(e -> e.path().contains("user-2")));
+
+        LsResult subDotDot = fs.ls(rc, "sub/..");
+        assertTrue(subDotDot.isSuccess(), () -> "ls('sub/..') failed: " + subDotDot.error());
+        assertTrue(subDotDot.entries().stream().anyMatch(e -> e.path().contains("own.txt")));
+        assertFalse(subDotDot.entries().stream().anyMatch(e -> e.path().contains("user-2")));
+
+        GlobResult globSubDotDot = fs.glob(rc, "*.txt", "sub/..");
+        assertTrue(globSubDotDot.isSuccess());
+        assertEquals(1, globSubDotDot.matches().size());
+        assertTrue(globSubDotDot.matches().get(0).path().contains("own.txt"));
+    }
+
+    @Test
+    void unrestricted_withoutNamespace_relativeDotDotCannotEscapeWorkspaceRoot(@TempDir Path base)
+            throws IOException {
+        Path workspace = base.resolve("workspace");
+        Files.createDirectories(workspace);
+        Path outside = base.resolve("outside.txt");
+        Files.writeString(outside, "host-file", StandardCharsets.UTF_8);
+
+        LocalFilesystem fs =
+                new LocalFilesystem(workspace, LocalFsMode.UNRESTRICTED, null, 10, null);
+
+        assertThrows(SecurityException.class, () -> fs.ls(RuntimeContext.empty(), ".."));
+        assertThrows(
+                SecurityException.class,
+                () -> fs.read(RuntimeContext.empty(), "../outside.txt", 0, 10));
+
+        // Explicit absolute paths keep passing through in UNRESTRICTED mode.
+        ReadResult abs =
+                fs.read(RuntimeContext.empty(), outside.toAbsolutePath().toString(), 0, 10);
+        assertTrue(abs.isSuccess(), () -> "absolute path should still pass: " + abs.error());
+        assertEquals("host-file", abs.fileData().content());
+    }
+
+    @Test
+    void rooted_grepTraversalReturnsTypedFailureInsteadOfThrowing(@TempDir Path workspace)
+            throws IOException {
+        Files.createDirectories(workspace.resolve("user-1"));
+        Files.createDirectories(workspace.resolve("user-2"));
+        Files.writeString(workspace.resolve("user-2/secret.txt"), "secret", StandardCharsets.UTF_8);
+
+        LocalFilesystem fs =
+                new LocalFilesystem(workspace, LocalFsMode.ROOTED, PathPolicy.empty(), 10, USER_NS);
+        RuntimeContext rc = RuntimeContext.builder().userId("user-1").build();
+
+        GrepResult result = fs.grep(rc, "secret", "..", null);
+        assertFalse(result.isSuccess(), "ROOTED grep('..') should return typed failure");
+        assertNotNull(result.error());
     }
 }
