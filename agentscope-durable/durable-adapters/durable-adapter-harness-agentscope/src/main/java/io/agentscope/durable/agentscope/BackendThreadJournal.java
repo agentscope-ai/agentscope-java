@@ -374,8 +374,11 @@ final class BackendThreadJournal implements ThreadJournal {
 
     @Override
     public synchronized void renew(Writer writer, Duration lease) {
+        // Lease renewal is owned by the outer runtime. A control check here would reject the
+        // final flush after cancellation has fenced the attempt (stopped=true), which poisons
+        // the recorder and prevents the closing checkpoint from ever being written. Writer
+        // ownership is the only fencing this SPI needs.
         checkWriter(writer);
-        context.control(); // Outer runtime exclusively owns lease renewal.
     }
 
     @Override
