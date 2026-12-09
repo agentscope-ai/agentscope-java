@@ -1437,7 +1437,12 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                                 1,
                                 "reason",
                                 reason)));
-        if (!projection.activeRuns().isEmpty() || !projection.uncertainToolCalls().isEmpty())
+        if (!projection.activeRuns().isEmpty() || !projection.uncertainToolCalls().isEmpty()) {
+            // Every call this settlement closed — including native ones that only existed as
+            // uncertain dispatch records — must be reported resolved, or the projection keeps
+            // them uncertain and the next Turn parks on tools the previous Turn already settled.
+            var resolved = new java.util.LinkedHashSet<String>(executions.keySet());
+            resolved.addAll(calls.keySet());
             facts.add(
                     Map.entry(
                             "recovery/applied",
@@ -1445,9 +1450,10 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                                     "interruptedRuns",
                                     projection.activeRuns(),
                                     "resolvedToolCallIds",
-                                    executions.keySet(),
+                                    resolved,
                                     "reason",
                                     reason)));
+        }
         log.consuming(responses.values().stream().map(Signal::id).toList());
         log.append(turnId, facts, status, error, materializedRun);
     }
