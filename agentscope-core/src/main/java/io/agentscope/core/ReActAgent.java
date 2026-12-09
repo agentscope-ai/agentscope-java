@@ -3487,7 +3487,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     .onErrorResume(
                             InterruptedException.class,
                             error -> {
-                                Msg msg = context.buildFinalMessage();
+                                // An interrupted run must not persist malformed tool_use: it was
+                                // never executed, and leaving it dangling blocks cancellation.
+                                Msg msg = context.buildFinalMessage(true);
                                 if (msg != null) {
                                     boolean discard =
                                             interruption.getSource() == InterruptSource.SYSTEM
