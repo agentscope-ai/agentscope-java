@@ -470,9 +470,10 @@ public final class AgentScopeAdapter implements HarnessAdapter {
             log = new BackendThreadJournal(context, executors, bindings, thinking);
         }
         if (declineInterruptedRun(context, log)) return;
-        if (log.hasUnsettledNativeTools(turnId)
-                && resolveNativeToolOutcomes(context, log, JournalProjection.read(log)) == null)
-            return;
+        // Use the projection's uncertain set, not the in-memory unsettled map: an UNKNOWN outcome
+        // can leave a call uncertain in the projection while the unsettled map is already clear.
+        // Skipping reconciliation here lets InvocationRecorder reject the run on every claim.
+        if (resolveNativeToolOutcomes(context, log, JournalProjection.read(log)) == null) return;
         var hooks =
                 new ToolHookJournal(toolHooks, frame.definition(), context.lease().turnId(), log);
         var host =
@@ -949,10 +950,18 @@ public final class AgentScopeAdapter implements HarnessAdapter {
 
     private JournalProjection resolveNativeToolOutcomes(
             HarnessContext context, BackendThreadJournal log, JournalProjection projection) {
+        return resolveNativeToolOutcomes(context, log, projection, TurnStatus.SUCCEEDED);
+    }
+
+    private JournalProjection resolveNativeToolOutcomes(
+            HarnessContext context,
+            BackendThreadJournal log,
+            JournalProjection projection,
+            TurnStatus settlementStatus) {
         var pending = projection.uncertainToolCalls();
         if (pending.isEmpty()) return projection;
-        if (escalateUnknownOutcomes(context, log, context.lease().turnId(), projection))
-            return null;
+        if (escalateUnknownOutcomes(
+                context, log, context.lease().turnId(), projection, settlementStatus)) return null;
         var frame = context.frame();
         var evidence =
                 frame.signals().stream()
@@ -1068,7 +1077,8 @@ public final class AgentScopeAdapter implements HarnessAdapter {
             HarnessContext context,
             BackendThreadJournal log,
             String turnId,
-            JournalProjection projection) {
+            JournalProjection projection,
+            TurnStatus settlementStatus) {
         var uncertain = projection.uncertainToolCalls().stream().sorted().toList();
         if (uncertain.isEmpty()) return false;
         var wait = reconcilingWait(log, turnId);
@@ -1078,7 +1088,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 && now - wait.startedAt() < UNKNOWN_SETTLE_WINDOW_MILLIS) return false;
         // The pending set is exactly the native calls whose outcomes never arrived; frame-level
         // external executions keep their own deadlines and are not in this set.
-        settleUnknown(context, uncertain);
+        settleUnknown(context, uncertain, settlementStatus);
         return true;
     }
 
@@ -1111,10 +1121,10 @@ public final class AgentScopeAdapter implements HarnessAdapter {
         return true;
     }
 
-    private void settleUnknown(HarnessContext context, List<String> pending) {
+    private void settleUnknown(HarnessContext context, List<String> pending, TurnStatus status) {
         settleWith(
                 context,
-                TurnStatus.SUCCEEDED,
+                status,
                 null,
                 "unknown",
                 "UNKNOWN",
@@ -1260,7 +1270,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
         if (resolveFirst
                 && projection.uncertainToolCalls().stream()
                         .anyMatch(id -> !executions.containsKey(id))) {
-            projection = resolveNativeToolOutcomes(context, log, projection);
+            projection = resolveNativeToolOutcomes(context, log, projection, status);
             if (projection == null) return;
             frame = context.frame();
         }

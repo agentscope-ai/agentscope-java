@@ -4385,4 +4385,62 @@ class AgentScopeAdapterTest {
             }
         }
     }
+
+    @Test
+    void cancellingAnUnknownExternalToolSettlesCancelledAndAdvancesTheQueue() throws Exception {
+        // A native tool whose external execution reports UNKNOWN leaves the call in the
+        // projection's uncertain set while the in-memory unsettled map is empty. Cancelling such
+        // a Turn must settle it CANCELLED immediately instead of parking in CANCELLING forever
+        // and starving the queued Turn behind it.
+        Executor unknownExecutor =
+                new Executor() {
+                    public Capabilities capabilities() {
+                        return new Capabilities(true, true, true);
+                    }
+
+                    public ExecutionResult startExecution(ExecutionRequest request) {
+                        return ExecutionResult.unknown("effect unknown");
+                    }
+
+                    public ExecutionResult query(ExecutionRequest request, String handle) {
+                        return ExecutionResult.unknown("effect unknown");
+                    }
+
+                    public ExecutionResult cancel(ExecutionRequest request, String handle) {
+                        return new ExecutionResult(ExecutionState.CANCELLED, handle, null, null);
+                    }
+                };
+        var thread = new ThreadKey(key, "main");
+        var model = new ScriptedModel(true);
+        String firstTurnId;
+        try (var backend = LocalBackend.open(directory.resolve("cancel-unknown-external"));
+                var first =
+                        runtime(
+                                backend,
+                                adapter(model, PermissionMode.BYPASS, Map.of("job", "jobs")),
+                                unknownExecutor)) {
+            var turn = first.createSession(key, "agent").submit("first", "run job");
+            firstTurnId = turn.turnId();
+            first.tick(thread);
+            assertNull(first.lastFailure(thread));
+            turn.cancel("stop");
+        }
+        try (var backend = LocalBackend.open(directory.resolve("cancel-unknown-external"));
+                var second =
+                        runtime(
+                                backend,
+                                adapter(model, PermissionMode.BYPASS, Map.of("job", "jobs")),
+                                unknownExecutor)) {
+            var original = second.getSession(key).getTurn(firstTurnId);
+            var following = second.getSession(key).submit("second", "continue");
+            second.tick(thread);
+            assertNull(second.lastFailure(thread));
+            assertEquals(TurnStatus.CANCELLED, original.status().status());
+            // The cancelled Turn is terminal, so the queued Turn becomes the current head.
+            for (int i = 0; i < 10 && !following.status().status().terminal(); i++)
+                second.tick(thread);
+            assertNull(second.lastFailure(thread));
+            assertEquals(TurnStatus.SUCCEEDED, following.status().status());
+        }
+    }
 }
