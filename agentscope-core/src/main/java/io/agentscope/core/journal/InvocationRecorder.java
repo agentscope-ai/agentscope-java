@@ -145,6 +145,7 @@ public final class InvocationRecorder {
         if (runId.isBlank() || (turnId != null && turnId.isBlank()))
             throw new IllegalArgumentException("Run and turn IDs must not be blank");
         this.exporter = sink == null ? null : new JournalExporter(log, sink);
+        if (sink != null) log.registerExportSink(sink);
         this.log = log;
         this.turnId = turnId;
         this.writer = log.acquire(runId, LEASE);

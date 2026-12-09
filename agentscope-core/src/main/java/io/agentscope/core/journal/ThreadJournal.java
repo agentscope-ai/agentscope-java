@@ -84,6 +84,13 @@ public interface ThreadJournal {
         return false;
     }
 
+    /**
+     * Registers a sink that must also receive committed events written outside an invocation
+     * (settlement, recovery facts). Invocation-driven exports already reach it through the
+     * recorder; this lets a host observe the closing writes too.
+     */
+    default void registerExportSink(JournalExportSink sink) {}
+
     default long exportCursor(String sink) {
         return 0;
     }
