@@ -159,11 +159,12 @@ final class AgentScopeToolEvents {
                     boolean reconciled = Boolean.TRUE.equals(data.get("reconciled"));
                     String key = key(event, block.getId());
                     String status;
-                    if (data.get("settlement") instanceof String settlement
+                    if (!block.hasUnknownOutcome()
+                            && data.get("settlement") instanceof String settlement
                             && !"INTERRUPTED".equals(settlement)) {
-                        // CANCELLED/FAILED settlement overrides the block's truthful state;
-                        // INTERRUPTED is not a public tool status, so keep the block-derived
-                        // status (UNKNOWN for an interrupted tool result).
+                        // CANCELLED/FAILED settlement overrides a merely interrupted block.
+                        // A block with an UNKNOWN outcome means the tool may have run: the
+                        // settlement label must not hide that behind CANCELLED.
                         status = settlement;
                     } else {
                         status = status(block);

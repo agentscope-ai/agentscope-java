@@ -3849,6 +3849,20 @@ class AgentScopeAdapterTest {
                     // The cancelled head released the queue: the following Turn now runs.
                     assertFalse(following.status().status() == TurnStatus.QUEUED);
                     assertEquals(1, calls.get());
+                    // The call was dispatched before the cancel, so its side effects are
+                    // unconfirmed: settlement must close it as UNKNOWN, not "did not execute".
+                    assertEquals(
+                            ToolExecutionStatus.UNKNOWN, original.getToolCall("call-1").status());
+                    // The call was dispatched before the cancel: it must never be reported as
+                    // "did not execute" by settlement.
+                    var toolEvents =
+                            backend.events(key, null, 200).events().stream()
+                                    .filter(event -> event.type().equals("tool.call.updated"))
+                                    .map(event -> event.data().toString())
+                                    .toList();
+                    assertFalse(
+                            toolEvents.stream().anyMatch(d -> d.contains("did not execute")),
+                            () -> "settlement must not claim an unexecuted tool: " + toolEvents);
                     return;
                 }
                 var parked = TurnStatus.WAITING;

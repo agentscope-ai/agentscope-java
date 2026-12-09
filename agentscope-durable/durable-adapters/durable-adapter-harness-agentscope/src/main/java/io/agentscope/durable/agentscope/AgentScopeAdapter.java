@@ -1055,10 +1055,9 @@ public final class AgentScopeAdapter implements HarnessAdapter {
 
     /** Model-facing warning carried by every UNKNOWN-settled tool result. */
     static final String UNKNOWN_OUTCOME_WARNING =
-            "Outcome unknown: this tool call was still running when the turn stopped waiting for"
-                    + " it (30 checks over 10 minutes). Do not assume it succeeded, failed, or had"
-                    + " any particular side effect. Verify the external state before retrying"
-                    + " anything that is not idempotent.";
+            "Outcome unknown: this tool call was still running when the Turn was interrupted."
+                    + " Do not assume it succeeded, failed, or had any side effect."
+                    + " Verify the external state before retrying anything that is not idempotent.";
 
     private record ReconcilingWait(
             long startedAt, int attempt, List<String> pending, long deadline) {}
@@ -1142,17 +1141,18 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 null,
                 "unknown",
                 "UNKNOWN",
-                call ->
-                        ToolResultBlock.text(UNKNOWN_OUTCOME_WARNING)
-                                .withIdAndName(call.getId(), call.getName())
-                                .withState(ToolResultState.INTERRUPTED)
-                                .withExecutionDetails(
-                                        new ToolExecutionDetails(
-                                                "native",
-                                                ToolExecutionDetails.Outcome.UNKNOWN,
-                                                null,
-                                                false)),
+                AgentScopeAdapter::unknownOutcome,
                 false);
+    }
+
+    /** A terminal result for a call whose side effects cannot be confirmed. */
+    private static ToolResultBlock unknownOutcome(ToolUseBlock call) {
+        return ToolResultBlock.text(UNKNOWN_OUTCOME_WARNING)
+                .withIdAndName(call.getId(), call.getName())
+                .withState(ToolResultState.INTERRUPTED)
+                .withExecutionDetails(
+                        new ToolExecutionDetails(
+                                "native", ToolExecutionDetails.Outcome.UNKNOWN, null, false));
     }
 
     private static void parkNativeToolOutcomes(
@@ -1396,7 +1396,14 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                                 manualToolResult(call, response.value()),
                                 DurableJson.hash(response.value()));
             } else {
-                result = buildSynthetic.apply(call);
+                // A call that was dispatched may already have produced side effects. Settlement
+                // cannot observe them, so it must not claim "did not execute": close it as UNKNOWN
+                // and let the model verify. Only a call that never reached an executor is
+                // guaranteed not to have run.
+                boolean mayHaveExecuted =
+                        projection.uncertainToolCalls().contains(callId)
+                                || (execution != null && execution.dispatchAttempted());
+                result = mayHaveExecuted ? unknownOutcome(call) : buildSynthetic.apply(call);
             }
             var message =
                     ToolResultMessage.builder()
