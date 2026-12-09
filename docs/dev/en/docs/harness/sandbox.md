@@ -89,6 +89,8 @@ The sandbox snapshots its workspace at each `call()` end and restores at the nex
 - Container gone → reboot from snapshot, restore workspace
 - No snapshot → full init from `WorkspaceSpec` (cold start)
 
+Cold starts reapply the host workspace projection (`AGENTS.md`, skills, and other configured static assets), even when its content hash is unchanged. The default `NoopSnapshotSpec` does not preserve files generated inside a deleted container; use a persistent snapshot to recover those runtime files.
+
 Where snapshots land is decided by `snapshotSpec`:
 
 | Option | When |

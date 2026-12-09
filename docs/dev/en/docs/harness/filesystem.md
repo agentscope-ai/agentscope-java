@@ -291,7 +291,7 @@ When a sandbox starts, the framework tars the workspace's "static assets" and hy
 - `knowledge/` (knowledge base)
 - `.skills-cache/` (skill cache)
 
-Projection compares content by SHA-256; unchanged files skip hydration. Customize which paths are included via `workspaceProjectionRoots(List)`, or disable entirely with `workspaceProjectionEnabled(false)`.
+Projection compares content by SHA-256; a preserved workspace can skip hydration when the projection is unchanged. A fresh workspace without a restored snapshot always receives the projection, even when the host files have not changed. Customize which paths are included via `workspaceProjectionRoots(List)`, or disable entirely with `workspaceProjectionEnabled(false)`.
 
 ---
 

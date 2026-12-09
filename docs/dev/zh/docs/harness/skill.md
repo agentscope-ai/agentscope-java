@@ -367,7 +367,7 @@ agent 感知不到这种差异，`load_skill_through_path` 调起来都一样。
 AGENTS.md  skills/  subagents/  knowledge/  .skills-cache/
 ```
 
-所以 `workspace/skills/`（含 `<userId>/skills/`）和上一步物化出来的 `.skills-cache/` 会一起进沙箱。投影对所有被包含的文件按内容算一个整体 SHA-256，跟上次一样就跳过 hydrate，所以反复 `call()` 不会重复传一样的文件；只有内容变了才重新注入。
+所以 `workspace/skills/`（含 `<userId>/skills/`）和上一步物化出来的 `.skills-cache/` 会一起进沙箱。投影对所有被包含的文件算一个整体 SHA-256；工作区保留时，跟上次一样可跳过 hydrate。新建且未从快照恢复的工作区始终重新注入投影，即使 hash 没变，因此默认 `NoopSnapshotSpec` 下重建容器后仍可执行技能脚本。
 
 可调项（在 `DockerFilesystemSpec` / `KubernetesFilesystemSpec` 等沙箱 spec 上）：
 
