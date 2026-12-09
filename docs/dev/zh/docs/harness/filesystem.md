@@ -108,7 +108,7 @@ HarnessAgent agent = HarnessAgent.builder()
 
 ### 模式 2：沙箱（`SandboxFilesystemSpec` 系列）
 
-适合"代码会执行不可信操作、或要隔离生产环境"。所有文件操作和 shell 命令都发到沙箱里执行，宿主完全不受影响。
+适合"代码会执行不可信操作、或要隔离生产环境"。文件操作和 shell 命令在沙箱内执行；显式绑定挂载可以把宿主文件暴露给这些操作，读写挂载也允许修改宿主文件。
 
 #### Docker 沙箱
 
@@ -147,6 +147,43 @@ HarnessAgent agent = HarnessAgent.builder()
 | `executionGuard(SandboxExecutionGuard)` | 并发执行守卫（用于 AGENT / GLOBAL scope） | 无 |
 | `workspaceProjectionEnabled(boolean)` | 是否启用宿主→沙箱的静态资产投影 | `true` |
 | `workspaceProjectionRoots(List)` | 投影包含的根路径列表 | `AGENTS.md`, `skills`, `subagents`, `knowledge`, `.skills-cache` |
+
+#### 在 Docker 沙箱中访问宿主文件目录
+
+默认工作区投影会把选定的静态资产复制到沙箱，但不会提供运行时上传目录的实时视图。要在 Docker 沙箱中访问已有的宿主目录，可向 `WorkspaceSpec` 添加 `BindMountEntry`。以下示例沿用上面的 `model` 和 `workspace`，假设应用与 Docker 守护进程看到的是同一宿主文件系统，并在处理 `IOException` 的方法中运行：
+
+```java
+import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
+import io.agentscope.harness.agent.sandbox.impl.docker.DockerFilesystemSpec;
+import io.agentscope.harness.agent.sandbox.layout.BindMountEntry;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+Path hostFiles = Path.of("/srv/myapp/runtime-files");
+Files.createDirectories(hostFiles); // 在容器启动前创建。
+
+BindMountEntry files = new BindMountEntry();
+files.setHostPath(hostFiles.toString());
+files.setReadOnly(false);
+
+WorkspaceSpec spec = new WorkspaceSpec();
+spec.getEntries().put("files", files);
+
+HarnessAgent agent = HarnessAgent.builder()
+    .name("sandbox-agent")
+    .model(model)
+    .workspace(workspace)
+    .filesystem(new DockerFilesystemSpec()
+        .image("ubuntu:24.04")
+        .workspaceSpec(spec))
+    .build();
+```
+
+使用默认工作区根目录时，`files` 对应 `/workspace/files`。挂载期间两侧可见同一份文件，容器删除后文件仍保留在宿主机上。沙箱只需读取时可设置 `files.setReadOnly(true)`。绑定挂载内容不包含在工作区快照中，应单独备份。
+
+在沙箱启动前，先在 **Docker 守护进程所在宿主机**创建源目录，并确保守护进程、容器用户和应用具有预期权限。远程守护进程使用的是其所在宿主机的路径，未必是应用所在机器。Docker 可能以不适合应用使用的所有者创建不存在的源目录。
+
+挂载会把所选宿主目录暴露给 agent 及其工具。共享 agent 配置中固定的 `hostPath` 对使用该配置的所有用户或会话都指向**同一个目录**；单独设置 `IsolationScope.USER` 不会为用户选择不同的宿主路径。应将各租户路由到经过授权配置的 agent 或挂载，限制谁能选择宿主路径，并只挂载允许沙箱访问的目录。此示例适用于 Docker；云沙箱后端可能忽略 `BindMountEntry`。
 
 #### Kubernetes 沙箱（agent-sandbox）
 
