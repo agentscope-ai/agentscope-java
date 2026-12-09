@@ -26,7 +26,6 @@ import io.agentscope.durable.DurableTypes.EventPage;
 import io.agentscope.durable.DurableTypes.Interaction;
 import io.agentscope.durable.DurableTypes.ModelCallPage;
 import io.agentscope.durable.DurableTypes.ModelCallView;
-import io.agentscope.durable.DurableTypes.OutputPage;
 import io.agentscope.durable.DurableTypes.RunPage;
 import io.agentscope.durable.DurableTypes.RunView;
 import io.agentscope.durable.DurableTypes.SessionKey;
@@ -72,13 +71,6 @@ public final class DurableTurn {
         return DurableJson.convert(
                 thread.call("getToolExecution", "turnId", id, "executionId", executionId),
                 ToolExecutionView.class);
-    }
-
-    public OutputPage toolOutput(String executionId, long offset) {
-        return DurableJson.convert(
-                thread.call(
-                        "toolOutput", "turnId", id, "executionId", executionId, "offset", offset),
-                OutputPage.class);
     }
 
     public ThreadKey threadKey() {

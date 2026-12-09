@@ -61,7 +61,7 @@ try (HarnessAgent agent = agentBuilder.build()) {
 }
 ```
 
-Configure the shared builder before the first build; carry request data in a fresh RuntimeContext. Close direct-call Agents after execution. Background persistent tasks use [Durable](/dev/en/docs/harness/durable), whose Runtime owns execution-host lifetime.
+Configure the shared builder before the first build; carry request data in a fresh RuntimeContext. Close direct-call Agents after execution. Background persistent tasks use [Durable](/dev/en/docs/durable/index), whose Runtime owns execution-host lifetime.
 
 ## Prepare useful input for each reasoning step
 
@@ -142,6 +142,8 @@ Framework origin does not by itself make a message transient. Persisted subagent
 
 Persisted notifications are recognized by message ID, including after copying or deserialization. This does not make request-only content or metadata edits durable: a compacted model view replaces working history only when that view still matches the canonical conversation.
 
+Harness skips request-only projections at the end of the conversation when placing automatic prompt cache breakpoints. This includes a skill catalog moved to the end to avoid a trailing Assistant message. The request copy carries `MessageMetadataKeys.CACHE_CONTROL = false` unless the caller supplied a directive. With `GenerateOptions.cacheControl(true)`, Anthropic, DashScope, and OpenAI-compatible formatters look back to the latest eligible message. Multi-agent formatters preserve the boundary between a cached conversation prefix and these trailing projections, including when the caller marks a message explicitly.
+
 Tags such as `TASK_STATE`, `RUNTIME_STATE`, and `HARNESS_CONTEXT` identify purpose and origin. They help the model interpret content, but do not authorize an action or isolate untrusted instructions. Tool schemas describe callable tools; [permissions](/dev/en/docs/building-blocks/permission-system) separately decide whether execution may proceed. Filtering tools or omitting a source from the current request does not erase information already present in conversation history.
 
 ## Keep the task visible during long work
@@ -154,7 +156,7 @@ Enable Todo when the Agent should maintain its work list:
 agentBuilder.enableTaskList();
 ```
 
-The `todo_write` tool updates `TaskContextState`. Each reasoning request uses the current full Todo receipt if it is still visible. If that receipt is absent or shortened, Harness reconstructs the list from state. Older receipts are shortened in the model view so obsolete progress does not compete with the current list. Todo state survives conversation compaction.
+The `todo_write` tool updates `TaskContextState` and returns an immutable short receipt that records the revision and a digest of the arguments it accepted. Earlier receipts stay unchanged in conversation history so the model can reuse the request prefix. Harness uses the latest call and receipt while the revision is current and the call still hashes to the digest on its receipt. If the call is missing or its arguments no longer match that digest, if the receipt is missing or has lost its tracking metadata, or if the receipt is stale, Harness reconstructs `<TASK_STATE>` from state. Replacing only the receipt text, as eviction does, does not trigger a rebuild. Todo state survives conversation compaction.
 
 ### Optional task information
 
@@ -208,7 +210,7 @@ agentBuilder.contextPolicy(new ContextPolicy(
 
 At the final reasoning boundary, Harness first offloads oversized tool results. If the request is still too large, it removes optional memory material, then optional knowledge, then other optional sources. It computes the remaining conversation allowance after fixed material and tool schemas, runs conversation reduction, and projects current task/plan state into the result. It finally validates tool-call/result pairing and the complete request budget.
 
-The estimator configured in `ContextPolicy` also governs compaction triggers, token-based retention, and lightweight reductions. Each candidate is measured with its request materials, tools, model, and options; fixed costs are deducted once from the available input space. Images therefore participate in the compaction decision under the same estimation rules as the final check, including when you supply a custom estimator. These remain estimates rather than provider-reported usage.
+The estimator configured in `ContextPolicy` also governs compaction triggers, token-based retention, and lightweight reductions. Each candidate is measured message by message with the model and options, so tool schemas and other fixed material are charged once rather than per candidate; fixed costs are deducted once from the available input space. Images therefore participate in the compaction decision under the same estimation rules as the final check, including when you supply a custom estimator. These remain estimates rather than provider-reported usage.
 
 Tool-output protection and pruning thresholds count the individual result, excluding unrelated task projections and fixed request overhead. Keeping fewer messages can require projecting task state again, so retained suffixes are checked after projection.
 
@@ -259,7 +261,7 @@ agentBuilder.compaction(CompactionConfig.builder()
         .build());
 ```
 
-The standard summary records session intent, user preferences and corrections, every genuine user message, decisions, artifacts, commands and errors, pending tasks, and the current work with an optional next step; still-active constraints — including security-relevant rules — are kept in the user's wording, and earlier compaction summaries and framework-injected messages are never treated as user speech. The working conversation becomes the summary plus recent messages, and the summary message notes that those preserved messages are newer than the summary itself; exact tail boundaries can expand to keep tool exchanges intact. Summarization and truncation are lossy. Keep critical requirements in explicit state, store important artifacts, and retrieve original evidence when needed.
+The standard summary records session intent, user preferences and corrections, every genuine user message, decisions, artifacts, commands and errors, pending tasks, and the current work with an optional next step; still-active constraints — including security-relevant rules — are kept in the user's wording, and earlier compaction summaries and framework-injected messages are never treated as user speech. The working conversation becomes the summary plus recent messages, and the summary message notes that preserved post-cutoff messages are newer than the summary itself (while clarifying when a carried-forward latest user message was already included in the summary); exact tail boundaries can expand to keep tool exchanges intact. Summarization and truncation are lossy. Keep critical requirements in explicit state, store important artifacts, and retrieve original evidence when needed.
 
 A summary replaces the conversation only when it is complete and actually smaller. Output stopped at a provider token limit, tool-call output, or empty text is rejected; a missing finish reason is accepted so providers that do not report one keep working. The complete candidate — the summary wrapper, merged prior summaries, and the kept tail — is measured with the same configured estimator as the final request check, and a candidate that is not strictly smaller keeps the current conversation. However aggressive the keep settings are, the newest message always survives verbatim, so a request never degrades to a summary alone. A rejected summary leaves the already-applied lightweight reductions in place; model errors and cancellation still propagate unchanged.
 
