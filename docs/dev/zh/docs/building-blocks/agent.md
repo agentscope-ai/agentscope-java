@@ -186,7 +186,7 @@ ReActAgent.Builder agentBuilder =
 | `toolkit` | `Toolkit` | `new Toolkit()` | 管理工具、MCP 客户端、技能和工具组 |
 | `middlewares` | `List<? extends MiddlewareBase>` | `List.of()` | 应用于 agent / reasoning / acting / model call / system prompt 钩子 |
 | `stateStore` | `AgentStateStore` | `null`（不持久化） | 配置后 agent 在每次 `call` 后自动加载/保存 `AgentState`，按该次调用 `RuntimeContext` 的 `(userId, sessionId)` 寻址 |
-| `evictStateCacheAfterCall` | `boolean` | `false` | 每次 `call` 结束后释放该会话的内存状态、版本号与权限引擎；长驻 agent 服务大量会话时避免把所有会话历史留在堆内。启用 Thread journal 时（无论是否配置 `stateStore`）仅释放权限引擎。未配置 `stateStore` 且未启用 Thread journal 时无效，此时缓存是唯一的状态持有者 |
+| `evictStateCacheAfterCall` | `boolean` | `false` | 每次 `call` 结束后释放该会话的内存状态、版本号与权限引擎；长驻 agent 服务大量会话时避免把所有会话历史留在堆内。启用 Thread journal 时状态不经过缓存，仅释放权限引擎；若同时配置了 `stateStore`，版本号一并释放，但通过 `getAgentState` 取得的工作副本仍存在时例外。未配置 `stateStore` 且未启用 Thread journal 时无效，此时缓存是唯一的状态持有者 |
 | `defaultSessionId` | `String` | agent `name` | 当某次调用的 `RuntimeContext` 没带 `sessionId` 时的兜底值 |
 | `permissionContext` | `PermissionContextState` | 默认 `DEFAULT` 模式 | 工具执行的细粒度规则，参见 [权限系统](/dev/zh/docs/building-blocks/permission-system) |
 | `maxIters` | `int` | `10` | ReAct 主循环最大迭代次数 |

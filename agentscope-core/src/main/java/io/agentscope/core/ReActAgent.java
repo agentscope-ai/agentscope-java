@@ -1111,21 +1111,30 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         // doOnTerminate, not doFinally: doFinally runs after the terminal signal has gone
         // downstream, so the caller could observe completion while the entries are still cached.
         return ("cancelled".equals(status) ? finish.then(Mono.defer(ce::closeStateWrites)) : finish)
-                .doOnTerminate(() -> evictStateCache(ce));
+                .doOnTerminate(() -> evictStateCache(ce, recorder));
     }
 
     /**
-     * Drops the slot this call activated from the per-slot caches. Identity-checked so a slot
-     * that a later call has already re-activated (or an APPEND_MERGE baseline) keeps its entry.
-     * Skipped when neither a store nor a Thread journal is configured: then the caches are the
-     * only state holder.
+     * Drops the slot this call activated from the per-slot caches. Entries are matched against
+     * what this call put there, so a slot that a later call has already re-activated, or an
+     * APPEND_MERGE baseline, keeps its entries. The version also stays while a detached working
+     * copy from {@link #getAgentState(RuntimeContext)} exists: {@link
+     * #saveAgentState(RuntimeContext)} compares against it when mirroring that copy to the
+     * store. Skipped when neither a store nor a Thread journal is configured: then the caches
+     * are the only state holder.
      */
-    private void evictStateCache(CallExecution ce) {
+    private void evictStateCache(CallExecution ce, InvocationRecorder recorder) {
         if (!evictStateCacheAfterCall || (stateStore == null && !journalEnabled())) {
             return;
         }
         if (stateCache.remove(ce.cacheKey, ce.state)) {
             slotVersions.remove(ce.cacheKey);
+        } else if (recorder != null
+                && !stateCache.containsKey(ce.cacheKey)
+                && !nativeStateCopies.containsKey(ce.cacheKey)) {
+            // A journaled call never puts its state into stateCache, so the removal above does
+            // not tell whether the slot is still this call's: match the version by value.
+            slotVersions.remove(ce.cacheKey, ce.loadedVersion);
         }
         permissionEngineCache.remove(ce.cacheKey, ce.permissionEngine);
     }
@@ -2568,8 +2577,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         final String cacheKey;
 
         /**
-         * Store version observed when this call loaded {@link #state}. Used for CAS on save.
-         * {@link AgentStateStore#UNVERSIONED} when the backend does not version.
+         * Store version observed when this call loaded {@link #state} and advanced by each of its
+         * saves. Used for CAS on save. {@link AgentStateStore#UNVERSIONED} when the backend does
+         * not version.
          */
         long loadedVersion;
 
@@ -7333,9 +7343,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * {@link #stateStore(AgentStateStore)} every call reloads the session, so the entry is not
          * needed between calls, and a long-lived agent serving many sessions would otherwise keep
          * all of them in memory. Off by default: {@code getAgentState} after a call re-reads the
-         * store instead of returning the cached instance. With a Thread journal, with or without a
-         * store, only the permission engine is dropped, as the journal does not route state through
-         * the cache. Without either the cache is the only state holder and is kept.
+         * store instead of returning the cached instance. With a Thread journal the state is not
+         * routed through the cache: the permission engine is dropped, and so is the version when
+         * a store is configured as well, except while a working copy obtained from {@code
+         * getAgentState} exists. Without either the cache is the only state holder and is kept.
          */
         public Builder evictStateCacheAfterCall(boolean evict) {
             this.evictStateCacheAfterCall = evict;
