@@ -222,13 +222,7 @@ final class AgentScopeToolEvents {
                         ? result
                         : JsonUtils.getJsonCodec().convertValue(value, ToolResultBlock.class);
         if (chunk.getOutput() == null) return null;
-        byte[] bytes =
-                chunk.getOutput().stream()
-                        .filter(TextBlock.class::isInstance)
-                        .map(TextBlock.class::cast)
-                        .map(TextBlock::getText)
-                        .collect(Collectors.joining())
-                        .getBytes(StandardCharsets.UTF_8);
+        byte[] bytes = textBytes(chunk);
         if (bytes.length == 0) return null;
         long offset = previewOffsets.getOrDefault(key, 0L);
         long next = Math.addExact(offset, bytes.length);
@@ -248,6 +242,15 @@ final class AgentScopeToolEvents {
                                 Base64.getEncoder().encodeToString(bytes))),
                 observation.runId(),
                 (String) source.get("stepId"));
+    }
+
+    static byte[] textBytes(ToolResultBlock chunk) {
+        return chunk.getOutput().stream()
+                .filter(TextBlock.class::isInstance)
+                .map(TextBlock.class::cast)
+                .map(TextBlock::getText)
+                .collect(Collectors.joining())
+                .getBytes(StandardCharsets.UTF_8);
     }
 
     private static ObjectNode outcome(ToolResultBlock result) {

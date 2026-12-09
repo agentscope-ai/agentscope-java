@@ -134,7 +134,7 @@ Both `agent_spawn` and `agent_send` accept the optional boolean `wake_on_complet
 
 When `asyncToolTimeout` offloads a call, a subagent's acceptance or timeout-promotion receipt stays available in the inbox. The subagent's terminal result owns the wakeup. Another tool in the same batch can still wake the session. Custom task repositories using the five-argument completion callback should pass back the task's submission `RuntimeContext`. Repositories restoring tasks can persist the policy and pass it to the six-argument callback.
 
-This configuration applies to standalone Harness. When Durable owns execution, register the detached-job tools and configure their policy on `DelegatedJobExecutor`. See [Durable Harness](./durable).
+For Durable execution, list workers with `SubagentDeclaration.async(...)` on a `HarnessAgent.definition(...)` and register the root. The host installs the Job tools and can recover interrupted work. See [Durable Harness](/dev/en/docs/durable/super-agent/jobs#detached-jobs).
 
 With a shared workspace bus, upgrade the dispatchers and the Harness processes that read the completion inbox before upgrading the processes that publish completions. Existing wakeup queue entries are still drained during the upgrade.
 
@@ -185,6 +185,8 @@ The message bus signals availability for idle-session wakeups and no-argument `w
 Automatic delivery and wait barriers include the full output of each result they return. Task status summaries report execution state. Retrieve the task's output when the summary alone cannot answer your question.
 
 `task_output` returns the full result of a completed task.
+
+Message-bus notifications distinguish `FAILED` tasks from successful completion and report a fixed error category (execution failure) instead of the raw exception message, which may contain sensitive data; the full error remains available through the task record via `task_output`. Cancelled tasks are announced as `CANCELLED`, matching the persisted terminal state. When the terminal state could not be persisted, no terminal status is announced: a completed result is still delivered once with a notice that it is not on record, while an unrecorded failure or cancellation is not announced. The five-argument `TaskRepository.TaskCompletionCallback` remains compatible; use `TaskRepository.TaskSettledCallback` with the same `setCompletionCallback` method to receive status, error details and the task's `wake_on_completion` policy. Custom repositories should call `onSettled` after persisting the terminal state; legacy `onCompleted` calls retain their null-result failure convention but cannot supply error details.
 
 ### Background task tools
 
@@ -388,6 +390,13 @@ Useful when "halfway through, the agent realizes it needs a new kind of helper".
 - **Streaming forwarding**: during the parent's `stream()`, intermediate events from synchronous subagents are forwarded back into the parent's `Flux` live (with source tags); see [Subagent streaming](#subagent-streaming) below.
 
 ## Remote subagent
+
+For a Standalone parent, keep the Session on the same running instance to preserve its
+in-process task handles and Gateway serialization. With a persistent workspace, a subsequent task
+lookup can resume polling an already accepted remote `/tasks` task by its saved `task_id`. This
+lookup can also recover a completed result. The parent needs an active poller for Gateway wakeup,
+and a local child executor is tied to the process that started it. For background reconciliation and
+wakeup after parent restarts, use [Durable remote subagent jobs](/dev/en/docs/durable/super-agent/remote-workers#remote-subagent-jobs).
 
 Just set `url` + optional `headers` and the subagent runs through a remote HTTP service (Agent Protocol):
 

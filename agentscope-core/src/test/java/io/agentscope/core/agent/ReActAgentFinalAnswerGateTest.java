@@ -18,6 +18,7 @@ package io.agentscope.core.agent;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -50,6 +51,7 @@ import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultMessage;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.UserMessage;
@@ -1278,6 +1280,124 @@ class ReActAgentFinalAnswerGateTest {
                 List.of("regenerated"),
                 textDeltas(events),
                 "the retry round's certified text ships instead");
+    }
+
+    // ==== Recovered returnDirect turn under a gate ====
+
+    @Test
+    @DisplayName("recovered returnDirect turn: the closing message is certified, no model call")
+    void recoveredReturnDirectTurnIsCertifiedWithoutAModelCall() {
+        ScriptedModel model = new ScriptedModel(List.of());
+        GateRecorder gate = new GateRecorder(input -> FinalAnswerDecision.accept());
+        ReActAgent agent =
+                baseBuilder(model)
+                        .toolkit(toolkitWith(new LocalTool("direct", true)))
+                        .middleware(gate)
+                        .build();
+        RuntimeContext ctx = interruptedReturnDirectTurn(agent);
+
+        Msg recovered = agent.call(List.of(new UserMessage("hi")), ctx).block(TIMEOUT);
+
+        assertNotNull(recovered);
+        assertEquals("tool-output", recovered.getTextContent());
+        assertEquals(GenerateReason.TOOL_RETURN_DIRECT, recovered.getGenerateReason());
+        assertEquals(
+                List.of(FinishReason.RETURN_DIRECT),
+                gate.finishReasons(),
+                "the recovered closing message passes the gate like the in-framework exit");
+        assertEquals(0, model.callCount(), "the replacement Brain reasons no further");
+        List<Msg> context = agent.getAgentState(ctx).getContext();
+        assertEquals(
+                "tool-output",
+                context.get(context.size() - 1).getTextContent(),
+                "the certified closing message is what lands in memory");
+        List<String> toolTexts =
+                context.stream()
+                        .flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream())
+                        .map(
+                                result ->
+                                        result.getOutput().stream()
+                                                .filter(TextBlock.class::isInstance)
+                                                .map(TextBlock.class::cast)
+                                                .map(TextBlock::getText)
+                                                .reduce("", (a, b) -> a + b))
+                        .toList();
+        assertEquals(1, toolTexts.size(), "the recovered turn keeps its single tool result");
+        assertTrue(
+                toolTexts.get(0).startsWith("Tool call completed"),
+                "the committed result is persisted placeholder-shaped, like the in-framework"
+                        + " path");
+        assertNull(agent.getAgentState(ctx).getReturnDirectTurn(), "the marker is consumed");
+    }
+
+    @Test
+    @DisplayName("recovered returnDirect turn: a veto re-enters reasoning past maxIters")
+    void recoveredReturnDirectVetoReEntersReasoning() {
+        ScriptedModel model =
+                new ScriptedModel(List.of(() -> Flux.just(textResponse("regenerated"))));
+        GateRecorder gate =
+                new GateRecorder(
+                        input ->
+                                "tool-output".equals(input.candidate().getTextContent())
+                                        ? FinalAnswerDecision.retry(reminder("rewrite please"))
+                                        : FinalAnswerDecision.accept());
+        ReActAgent agent =
+                baseBuilder(model)
+                        .toolkit(toolkitWith(new LocalTool("direct", true)))
+                        .maxIters(1)
+                        .middleware(gate)
+                        .build();
+        RuntimeContext ctx = interruptedReturnDirectTurn(agent);
+
+        Msg result = agent.call(List.of(new UserMessage("hi")), ctx).block(TIMEOUT);
+
+        assertNotNull(result);
+        assertEquals("regenerated", result.getTextContent());
+        assertEquals(
+                List.of(FinishReason.RETURN_DIRECT, FinishReason.FINAL_ANSWER),
+                gate.finishReasons());
+        assertEquals(1, model.callCount(), "only the retry round reaches the model");
+        List<Msg> context = agent.getAgentState(ctx).getContext();
+        assertEquals(
+                List.of("tool-output", "rewrite please", "regenerated"),
+                context.subList(context.size() - 3, context.size()).stream()
+                        .map(Msg::getTextContent)
+                        .toList(),
+                "rejected closing message, then the reminder, then the certified answer");
+    }
+
+    /**
+     * Leaves the session the way a Brain failover finds a returnDirect turn whose action result
+     * was committed before its closing answer: the tool call and its result are in context, no
+     * closing message follows, and the turn is marked for returnDirect finalization — the
+     * marker the journal's recovery projection sets. Returns the context of that same turn.
+     */
+    private static RuntimeContext interruptedReturnDirectTurn(ReActAgent agent) {
+        String turnId = "turn-1";
+        RuntimeContext ctx =
+                RuntimeContext.builder().userId("u").sessionId("recovered").turnId(turnId).build();
+        List<Msg> context = agent.getAgentState(ctx).contextMutable();
+        context.add(new UserMessage("hi"));
+        context.add(
+                AssistantMessage.builder()
+                        .name("asst")
+                        .content(
+                                List.of(
+                                        ToolUseBlock.builder()
+                                                .id("t1")
+                                                .name("direct")
+                                                .input(Map.of("query", "q"))
+                                                .build()))
+                        .build());
+        // The journal's recovery projection commits the action result as a ToolResultMessage
+        // under a recovered id; finalization pairs it with the call by the result's id.
+        context.add(
+                ToolResultMessage.builder()
+                        .id("recovered_t1")
+                        .result(successResult("t1", "direct", "tool-output"))
+                        .build());
+        agent.getAgentState(ctx).setReturnDirectTurn(turnId);
+        return ctx;
     }
 
     // ==== Usage accumulation ====

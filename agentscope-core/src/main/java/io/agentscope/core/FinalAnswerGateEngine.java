@@ -539,7 +539,8 @@ final class FinalAnswerGateEngine {
         observeRejected(candidate);
         execution.state.contextMutable().add(candidate);
         execution.state.contextMutable().addAll(decision.retryMessages());
-        return roundApplied(reasoningApplied, iter, null).then(execution.reasoning(iter + 1, true));
+        return roundApplied(reasoningApplied, iter, null)
+                .then(execution.retryFromReasoning(iter + 1));
     }
 
     /**

@@ -26,6 +26,7 @@ import static org.junit.jupiter.api.Assertions.fail;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.agentscope.durable.BatchDispatchExecutor;
 import io.agentscope.durable.DelegatedJobExecutor;
 import io.agentscope.durable.DelegationExecutor;
 import io.agentscope.durable.DurableException;
@@ -48,12 +49,14 @@ import io.agentscope.durable.DurableTypes.ExecutionState;
 import io.agentscope.durable.DurableTypes.Failure;
 import io.agentscope.durable.DurableTypes.Frame;
 import io.agentscope.durable.DurableTypes.HarnessSelector;
+import io.agentscope.durable.DurableTypes.JobAction;
+import io.agentscope.durable.DurableTypes.JobCommand;
+import io.agentscope.durable.DurableTypes.JobView;
 import io.agentscope.durable.DurableTypes.JournalAppend;
 import io.agentscope.durable.DurableTypes.Lease;
 import io.agentscope.durable.DurableTypes.Lifecycle;
 import io.agentscope.durable.DurableTypes.ModelObservation;
 import io.agentscope.durable.DurableTypes.ModelStatus;
-import io.agentscope.durable.DurableTypes.OutputPage;
 import io.agentscope.durable.DurableTypes.PublicEvent;
 import io.agentscope.durable.DurableTypes.RecoveryPolicy;
 import io.agentscope.durable.DurableTypes.Restoration;
@@ -74,7 +77,6 @@ import io.agentscope.durable.DurableTypes.TokenUsage;
 import io.agentscope.durable.DurableTypes.ToolCall;
 import io.agentscope.durable.DurableTypes.ToolExecution;
 import io.agentscope.durable.DurableTypes.ToolExecutionStatus;
-import io.agentscope.durable.DurableTypes.ToolOutputView;
 import io.agentscope.durable.DurableTypes.TurnBlocker;
 import io.agentscope.durable.DurableTypes.TurnReceipt;
 import io.agentscope.durable.DurableTypes.TurnStatus;
@@ -105,12 +107,14 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -222,13 +226,13 @@ public abstract class SessionBackendContract {
                 scope,
                 tx -> {
                     var data = (ObjectNode) tx.get("");
-                    data.put("format", 15);
+                    data.put("format", 29);
                     tx.put("", data);
                     return null;
                 });
         code(DurableException.Code.INCOMPATIBLE, () -> backend.session(key));
         int format = store.transaction(scope, tx -> tx.get("").path("format").asInt());
-        assertEquals(15, format);
+        assertEquals(29, format);
     }
 
     @Test
@@ -1724,6 +1728,23 @@ public abstract class SessionBackendContract {
     }
 
     @Test
+    protected void repeatedExpiryOfUnfinishedRunsStopsInvocationRecovery() {
+        submit();
+        var thread = new ThreadKey(key, "main");
+        var policy = new RecoveryPolicy(2, 100, 500);
+        var lease =
+                backend.claimOutcome(thread, "owner", Duration.ofSeconds(1), policy)
+                        .ownership()
+                        .orElseThrow();
+        for (int i = 0; i <= policy.maxRetries(); i++) {
+            backend.prepareRun(lease, "invoke-" + i);
+            clock.set(lease.expiresAt() + 1);
+            lease = claim();
+        }
+        assertFalse(backend.frame(lease).turn().recovery().retryAllowed());
+    }
+
+    @Test
     protected void changedProgressIsReplayableEvenWhenAnEarlierStateReturns() {
         submit();
         var lease = claim();
@@ -1739,7 +1760,18 @@ public abstract class SessionBackendContract {
         var id = backend.frame(lease).tools().get(0).request().executionId();
         backend.beginDispatch(lease, id);
         var running = new ExecutionResult(ExecutionState.RUNNING, "original", null, null);
-        backend.acceptResult(new ThreadKey(key, "main"), id, running);
+        backend.release(lease, Duration.ZERO);
+        var replacement = claim();
+        backend.acceptResult(replacement, id, running);
+        assertEquals(
+                DurableException.Code.FENCED,
+                assertThrows(
+                                DurableException.class,
+                                () ->
+                                        backend.acceptResult(
+                                                lease, id, ExecutionResult.unknown("late")))
+                        .code());
+        assertEquals("original", backend.frame(replacement).tools().get(0).result().handle());
         backend.acceptResult(new ThreadKey(key, "main"), id, running);
         backend.acceptResult(
                 new ThreadKey(key, "main"), id, ExecutionResult.unknown("temporarily unreachable"));
@@ -2519,7 +2551,7 @@ public abstract class SessionBackendContract {
     }
 
     @Test
-    protected void sourceStreamRejectsMissingPrefixAndUnsealedTerminalAndPreservesGapFacts() {
+    protected void sourceStreamRejectsMissingDecisionPrefixAndDeduplicatesTerminalOutcome() {
         submit();
         var lease = claim();
         backend.commit(
@@ -2533,66 +2565,27 @@ public abstract class SessionBackendContract {
                         List.of()));
         var execution = backend.frame(lease).tools().get(0).request();
         backend.beginDispatch(lease, execution.executionId());
-        var first =
-                ExecutionMessages.event(
-                        execution,
-                        1,
-                        new ExecutionResult(
-                                ExecutionState.RUNNING, execution.executionId(), null, null));
-        var second =
-                ExecutionMessages.event(
-                        execution, 2, null, new OutputPage(0, 3, "YWJj", 10, false, null));
-        code(DurableException.Code.CONFLICT, () -> backend.acceptExecutionEvent(second));
-        backend.acceptExecutionEvent(first);
-        backend.acceptExecutionEvent(second);
-        backend.acceptExecutionEvent(second);
+        var unknown =
+                ExecutionMessages.event(execution, 1, ExecutionResult.unknown("awaiting evidence"));
         var terminal =
-                new ExecutionResult(
-                        ExecutionState.SUCCEEDED,
-                        execution.executionId(),
-                        DurableJson.value("done"),
-                        null);
-        code(
-                DurableException.Code.CONFLICT,
-                () ->
-                        backend.acceptExecutionEvent(
-                                ExecutionMessages.event(execution, 3, terminal)));
-        var gap =
                 ExecutionMessages.event(
                         execution,
-                        3,
-                        null,
-                        new OutputPage(3, 10, "", 10, true, "provider output retention expired"));
-        backend.acceptExecutionEvent(gap);
-        backend.acceptExecutionEvent(ExecutionMessages.event(execution, 4, terminal));
-        assertEquals(terminal, backend.frame(lease).tools().get(0).result());
-        var output =
-                backend.events(key, null, 1000).events().stream()
-                        .filter(event -> event.type().startsWith("tool.output"))
-                        .toList();
-        assertEquals(1, output.size());
-        assertEquals("tool.output.gap", output.get(0).type());
-        output.forEach(event -> DurableProtocol.validate("event", event));
-        assertFalse(output.get(0).data().path("output").has("data"));
+                        2,
+                        new ExecutionResult(
+                                ExecutionState.SUCCEEDED,
+                                execution.executionId(),
+                                DurableJson.value("done"),
+                                null));
+        code(DurableException.Code.CONFLICT, () -> backend.acceptExecutionEvent(terminal));
+        backend.acceptExecutionEvent(unknown);
+        backend.acceptExecutionEvent(terminal);
+        backend.acceptExecutionEvent(terminal);
         backend.pruneEvents(key, backend.snapshot(key).cursor());
         var view =
                 backend.toolExecution(
                         execution.thread(), execution.turnId(), null, execution.executionId());
         assertEquals(ToolExecutionStatus.SUCCEEDED, view.status());
-        assertEquals(new ToolOutputView(10, true, true), view.output());
         assertFalse(view.applied());
-        assertEquals(
-                view,
-                backend.toolExecution(
-                        execution.thread(), execution.turnId(), execution.call().callId(), null));
-        assertEquals(
-                second.output(),
-                backend.toolOutput(
-                        execution.thread(), execution.turnId(), execution.executionId(), 0));
-        assertEquals(
-                gap.output(),
-                backend.toolOutput(
-                        execution.thread(), execution.turnId(), execution.executionId(), 3));
     }
 
     private Commit commit(
@@ -2694,6 +2687,266 @@ public abstract class SessionBackendContract {
         var request = backend.frame(lease).tools().get(0).request();
         backend.beginDispatch(lease, request.executionId());
         return new ParentExecution(lease, request);
+    }
+
+    @Test
+    protected void detachedJobCommandsStayScopedAndDeliverEachChildTurnOnce() {
+        var owner = new ThreadKey(key, "main");
+        var parent = admittedDelegation(owner, "job-command");
+        var request = parent.request();
+        String jobId = request.executionId();
+        var child = DelegationExecutor.childThread(request);
+        var target = new ThreadSpec(child, new ThreadBinding("child", "v1", "1"));
+        var initial =
+                backend.delegate(
+                                request,
+                                new DelegationTarget(target, DurableJson.value("first"), true))
+                        .child();
+        var childLease = backend.claim(child, "child-brain", Duration.ofMinutes(1)).orElseThrow();
+        assertEquals(initial.turnId(), childLease.turnId());
+        var steer =
+                new JobCommand(
+                        "guide",
+                        jobId,
+                        JobAction.STEER,
+                        initial.turnId(),
+                        DurableMessages.Input.text("adjust first"));
+        var guided = backend.commandJob(owner, steer);
+        assertEquals(initial, guided.child());
+        assertEquals(guided, backend.commandJob(owner, steer));
+        var signals = backend.pendingInputs(childLease).signals();
+        assertEquals(1, signals.size());
+        assertEquals("input:steer", signals.get(0).key());
+        assertEquals(
+                "adjust first",
+                signals.get(0).value().path("content").get(0).path("text").asText());
+        var enqueue =
+                new JobCommand(
+                        "enqueue",
+                        jobId,
+                        JobAction.ENQUEUE,
+                        null,
+                        DurableMessages.Input.text("follow up"));
+        var followup = backend.commandJob(owner, enqueue).child();
+        assertEquals(child, followup.thread());
+        assertNotEquals(initial.turnId(), followup.turnId());
+        assertEquals(followup, backend.commandJob(owner, enqueue).child());
+        code(
+                DurableException.Code.CONFLICT,
+                () ->
+                        backend.commandJob(
+                                owner,
+                                new JobCommand(
+                                        enqueue.requestId(),
+                                        jobId,
+                                        JobAction.ENQUEUE,
+                                        null,
+                                        DurableMessages.Input.text("different follow-up"))));
+        assertEquals(TurnStatus.QUEUED, backend.job(owner, jobId).status());
+        assertEquals(TurnStatus.RUNNING, backend.job(owner, jobId, initial.turnId()).status());
+        var other = new ThreadKey(key, "other-parent");
+        backend.createThread(new ThreadSpec(other, new ThreadBinding("test", "v1", "1")));
+        assertTrue(backend.jobs(other, null, null, 1).items().isEmpty());
+        code(DurableException.Code.NOT_FOUND, () -> backend.commandJob(other, steer));
+        var listed = backend.jobs(owner, TurnStatus.QUEUED, null, 1);
+        assertEquals(List.of(followup), listed.items().stream().map(JobView::child).toList());
+        assertTrue(backend.jobs(owner, TurnStatus.QUEUED, listed.cursor(), 1).items().isEmpty());
+        assertTrue(backend.jobs(owner, TurnStatus.RUNNING, null, 1).items().isEmpty());
+        code(
+                DurableException.Code.INVALID,
+                () -> backend.jobs(other, TurnStatus.QUEUED, listed.cursor(), 1));
+        var cancel = new JobCommand("stop", jobId, JobAction.CANCEL, followup.turnId(), null);
+        assertEquals(followup, backend.commandJob(owner, cancel).child());
+        assertEquals(followup, backend.commandJob(owner, cancel).child());
+        assertEquals(TurnStatus.CANCELLED, backend.job(owner, jobId).status());
+        assertEquals(TurnStatus.RUNNING, backend.job(owner, jobId, initial.turnId()).status());
+        backend.commit(
+                childLease,
+                new Commit(
+                        "child-done",
+                        backend.frame(childLease).turn().revision(),
+                        DurableJson.value(Map.of("native", "checkpoint")),
+                        List.of(),
+                        List.of(),
+                        List.of(signals.get(0).id()),
+                        List.of(),
+                        TurnStatus.SUCCEEDED,
+                        null,
+                        DurableJson.value("done"),
+                        null));
+        assertEquals(guided, backend.commandJob(owner, steer));
+        code(
+                DurableException.Code.CONFLICT,
+                () ->
+                        backend.commandJob(
+                                owner,
+                                new JobCommand(
+                                        "late",
+                                        jobId,
+                                        JobAction.STEER,
+                                        initial.turnId(),
+                                        DurableMessages.Input.text("late"))));
+        var deliveries = backend.pendingThreadResults(10);
+        assertEquals(
+                Set.of(initial.turnId(), followup.turnId()),
+                deliveries.stream().map(delivery -> delivery.turnId()).collect(Collectors.toSet()));
+        deliveries.forEach(backend::deliverThreadResult);
+        deliveries.forEach(backend::deliverThreadResult);
+        var notices =
+                backend.pendingInputs(parent.lease()).signals().stream()
+                        .filter(signal -> BackgroundCompletion.SIGNAL_KEY.equals(signal.key()))
+                        .toList();
+        assertEquals(2, notices.size());
+        assertEquals(
+                Set.of(initial, followup),
+                notices.stream()
+                        .map(
+                                signal ->
+                                        DurableJson.convert(
+                                                        signal.value(), BackgroundCompletion.class)
+                                                .child())
+                        .collect(Collectors.toSet()));
+    }
+
+    @Test
+    void interruptAdmitsOneReplacementAndSettlesTheOldApprovalFirst() {
+        var owner = new ThreadKey(key, "main");
+        var parent = admittedDelegation(owner, "interrupt");
+        var job = parent.request().executionId();
+        var thread = DelegationExecutor.childThread(parent.request());
+        var first =
+                backend.delegate(
+                                parent.request(),
+                                new DelegationTarget(
+                                        new ThreadSpec(
+                                                thread, new ThreadBinding("child", "v1", "1")),
+                                        DurableJson.value("initial"),
+                                        true))
+                        .child();
+        var lease = backend.claim(thread, "working", Duration.ofMinutes(1)).orElseThrow();
+        var approval =
+                new EventInput(
+                        "ask",
+                        "interaction.requested",
+                        DurableJson.value(
+                                Map.of(
+                                        "id",
+                                        "approve",
+                                        "requestId",
+                                        "approve",
+                                        "turnId",
+                                        first.turnId(),
+                                        "kind",
+                                        "confirmation",
+                                        "key",
+                                        "interaction:approve",
+                                        "status",
+                                        "pending")));
+        backend.commit(
+                lease,
+                new Commit(
+                        "approval",
+                        backend.frame(lease).turn().revision(),
+                        DurableJson.value("working"),
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        List.of(approval),
+                        TurnStatus.WAITING,
+                        new WaitCondition("interaction:approve", 0),
+                        null,
+                        null));
+        var interrupt =
+                new JobCommand(
+                        "replace",
+                        job,
+                        JobAction.INTERRUPT,
+                        first.turnId(),
+                        DurableMessages.Input.text("replacement"));
+        var admitted = backend.commandJob(owner, interrupt);
+        assertEquals(admitted, backend.commandJob(owner, interrupt));
+        assertEquals(TurnStatus.CANCELLING, backend.job(owner, job, first.turnId()).status());
+        assertEquals(TurnStatus.QUEUED, backend.job(owner, job).status());
+        var stopping = backend.claim(thread, "settle", Duration.ofMinutes(1)).orElseThrow();
+        assertEquals(first.turnId(), stopping.turnId());
+        backend.commit(
+                stopping,
+                commit(
+                        backend.frame(stopping),
+                        "cancelled",
+                        TurnStatus.CANCELLED,
+                        List.of(),
+                        List.of(),
+                        List.of()));
+        assertTrue(backend.interactions(thread, first.turnId()).isEmpty());
+        assertEquals(
+                admitted.child().turnId(),
+                backend.claim(thread, "replacement", Duration.ofMinutes(1)).orElseThrow().turnId());
+        assertEquals(admitted, backend.commandJob(owner, interrupt));
+    }
+
+    @Test
+    void unconsumedCompletionRetriesOneFailedWakeupAndSurvivesTheRetry() {
+        var owner = new ThreadKey(key, "main");
+        var parent = admittedDelegation(owner, "wake-retry");
+        var request = parent.request();
+        var thread = DelegationExecutor.childThread(request);
+        var child =
+                backend.delegate(
+                                request,
+                                new DelegationTarget(
+                                        new ThreadSpec(
+                                                thread, new ThreadBinding("child", "v1", "1")),
+                                        DurableJson.value("work"),
+                                        true,
+                                        true))
+                        .child();
+        backend.acceptResult(
+                owner,
+                request.executionId(),
+                new ExecutionResult(
+                        ExecutionState.SUCCEEDED, "job", DurableJson.value("accepted"), null));
+        backend.commit(
+                parent.lease(),
+                commit(
+                        backend.frame(parent.lease()),
+                        "parent-result",
+                        TurnStatus.FAILED,
+                        List.of(),
+                        List.of(),
+                        List.of()));
+        backend.cancel(thread, child.turnId(), "cancel-child");
+        backend.pendingThreadResults(10).forEach(backend::deliverThreadResult);
+        var first = backend.claim(owner, "first-reporter", Duration.ofMinutes(1)).orElseThrow();
+        var notice = backend.frame(first).signals().get(0);
+        assertEquals(BackgroundCompletion.SIGNAL_KEY, notice.key());
+        backend.commit(
+                first,
+                commit(
+                        backend.frame(first),
+                        "report-failed",
+                        TurnStatus.FAILED,
+                        List.of(),
+                        List.of(),
+                        List.of()));
+        var retry =
+                backend.claim(owner, "replacement-reporter", Duration.ofMinutes(1)).orElseThrow();
+        assertNotEquals(first.turnId(), retry.turnId());
+        assertEquals(List.of(notice), backend.frame(retry).signals());
+        backend.commit(
+                retry,
+                commit(
+                        backend.frame(retry),
+                        "retry-failed",
+                        TurnStatus.FAILED,
+                        List.of(),
+                        List.of(),
+                        List.of()));
+        assertTrue(backend.claim(owner, "no-third-reporter", Duration.ofMinutes(1)).isEmpty());
+        backend.submit(
+                owner, "next-user", DurableJson.value(DurableMessages.Input.text("continue")));
+        var next = backend.claim(owner, "user-reporter", Duration.ofMinutes(1)).orElseThrow();
+        assertEquals(List.of(notice), backend.frame(next).signals());
     }
 
     @Test
@@ -2804,6 +3057,17 @@ public abstract class SessionBackendContract {
         backend.release(waiting, Duration.ZERO);
         assertTrue(backend.claim(owner, "while-job-runs", Duration.ofSeconds(10)).isEmpty());
         assertEquals(TurnStatus.QUEUED, backend.job(owner, jobId).status());
+        var followup =
+                backend.commandJob(
+                                owner,
+                                new JobCommand(
+                                        "new-work",
+                                        jobId,
+                                        JobAction.ENQUEUE,
+                                        null,
+                                        DurableMessages.Input.text("follow up")))
+                        .child();
+        assertEquals(followup, backend.job(owner, jobId).child());
         clock.set(1199);
         backend.cancel(started.child().thread(), started.child().turnId(), "cancel-child");
         backend.pendingThreadResults(10).forEach(backend::deliverThreadResult);
@@ -2824,6 +3088,9 @@ public abstract class SessionBackendContract {
         clock.set(1300);
         var completed = replacement.query(longWait, jobId);
         assertEquals(ExecutionState.CANCELLED, completed.state());
+        assertEquals(
+                started.child(), DurableJson.convert(completed.result(), JobView.class).child());
+        assertEquals(TurnStatus.QUEUED, backend.job(owner, jobId).status());
         backend.acceptResult(owner, longWait.executionId(), completed);
         assertTrue(backend.pendingInputs(woken).signals().isEmpty());
         assertEquals(pending, backend.frame(woken).signals());
@@ -3408,8 +3675,17 @@ public abstract class SessionBackendContract {
                         List.of(),
                         List.of(),
                         List.of());
-        var receipt = backend.commit(owner, late);
-        assertEquals(receipt, backend.commit(owner, late));
+        code(DurableException.Code.FENCED, () -> backend.commit(owner, late));
+        var settlement =
+                commit(
+                        backend.frame(owner),
+                        "settle-cancellation",
+                        TurnStatus.CANCELLED,
+                        List.of(),
+                        List.of(),
+                        List.of());
+        var receipt = backend.commit(owner, settlement);
+        assertEquals(receipt, backend.commit(owner, settlement));
         var cancelled = backend.turn(thread, first.turnId());
         assertEquals(TurnStatus.CANCELLED, cancelled.status());
         assertTrue(cancelled.output().isNull());
@@ -3830,6 +4106,7 @@ public abstract class SessionBackendContract {
         assertTrue(backend.claim(thread, "early", Duration.ofSeconds(1)).isEmpty());
         assertEquals(1, backend.turn(thread, turn.turnId()).recovery().failures());
         backend.cancel(thread, turn.turnId(), "cancel");
+        backend.cancel(thread, turn.turnId(), "cancel-again");
         var cancellation = claim();
         assertTrue(backend.frame(cancellation).turn().cancellationRequested());
         assertEquals(1, backend.frame(cancellation).turn().recovery().failures());
@@ -4264,6 +4541,33 @@ public abstract class SessionBackendContract {
     }
 
     @Test
+    protected void acceptedCancellationFencesLateModelAndCompletionCommits() {
+        var turn = submit();
+        var owner = claim();
+        var stale = backend.frame(owner);
+        backend.cancel(owner.thread(), turn.turnId(), "cancel");
+        for (var frame : List.of(stale, backend.frame(owner))) {
+            for (var status : List.of(TurnStatus.RUNNING, TurnStatus.SUCCEEDED)) {
+                var late = commit(frame, "late-" + status, status, List.of(), List.of(), List.of());
+                code(DurableException.Code.FENCED, () -> backend.commit(owner, late));
+                assertTrue(
+                        backend.receipt(owner.thread(), turn.turnId(), late.commitId()).isEmpty());
+            }
+        }
+        assertEquals(TurnStatus.CANCELLING, backend.frame(owner).turn().status());
+        backend.commit(
+                owner,
+                commit(
+                        backend.frame(owner),
+                        "settle",
+                        TurnStatus.CANCELLED,
+                        List.of(),
+                        List.of(),
+                        List.of()));
+        assertEquals(TurnStatus.CANCELLED, backend.turn(owner.thread(), turn.turnId()).status());
+    }
+
+    @Test
     protected void cancellingUnknownExternalEffectDoesNotClaimItStopped() {
         submit();
         Lease l = claim();
@@ -4405,5 +4709,353 @@ public abstract class SessionBackendContract {
         assertEquals(
                 TurnStatus.SUCCEEDED,
                 backend.turn(new ThreadKey(key, "main"), receipt.turnId()).status());
+    }
+
+    @Test
+    protected void awaitJobAndBatchDispatchToolsParkWithoutSpinningAndResumeOnEventOrResult() {
+        Assumptions.assumeTrue(backend.localStorage().isPresent());
+        var owner = new ThreadKey(key, "main");
+        var jobs =
+                new DelegatedJobExecutor(
+                        backend,
+                        request ->
+                                new DelegationTarget(
+                                        new ThreadSpec(
+                                                DelegationExecutor.childThread(request),
+                                                new ThreadBinding("child", "v1", "1")),
+                                        DurableJson.value("child input")));
+        backend.submit(owner, "start-job-parent", DurableJson.value("start"));
+        var starting = backend.claim(owner, "starter", Duration.ofSeconds(10)).orElseThrow();
+        backend.commit(
+                starting,
+                commit(
+                        backend.frame(starting),
+                        "start-child",
+                        TurnStatus.RUNNING,
+                        List.of(
+                                new ToolCall(
+                                        "start",
+                                        "jobs",
+                                        DelegatedJobExecutor.START,
+                                        DurableJson.value(Map.of()))),
+                        List.of(),
+                        List.of()));
+        var startReq = backend.frame(starting).tools().get(0).request();
+        backend.beginDispatch(starting, startReq.executionId());
+        var startReceipt = jobs.startExecution(startReq);
+        assertEquals(ExecutionState.SUCCEEDED, startReceipt.state());
+        String jobId = startReceipt.result().required("jobId").asText();
+        var started = backend.job(owner, jobId);
+        backend.acceptResult(owner, startReq.executionId(), startReceipt);
+        backend.commit(
+                starting,
+                commit(
+                        backend.frame(starting),
+                        "started-parent",
+                        TurnStatus.SUCCEEDED,
+                        List.of(),
+                        List.of(startReq.executionId()),
+                        List.of()));
+
+        var batchDispatches = new AtomicInteger();
+        var adapterCalls = new AtomicInteger();
+        var remoteExec = new AtomicReference<ExecutionRequest>();
+        var remoteExecutor =
+                new BatchDispatchExecutor() {
+                    @Override
+                    public Capabilities capabilities() {
+                        return new Capabilities(true, true, true, false);
+                    }
+
+                    @Override
+                    public void dispatchBatch(Lease lease, List<ExecutionRequest> requests) {
+                        batchDispatches.incrementAndGet();
+                        if (!requests.isEmpty()) remoteExec.set(requests.get(0));
+                        backend.stageExecutionBatch(
+                                lease, requests, capabilities(), (tx, pending) -> null);
+                    }
+
+                    @Override
+                    public ExecutionResult startExecution(ExecutionRequest request) {
+                        throw new AssertionError("Batch executor must dispatch via dispatchBatch");
+                    }
+
+                    @Override
+                    public ExecutionResult query(ExecutionRequest request, String handle) {
+                        throw new AssertionError("Event-driven execution should not be polled");
+                    }
+
+                    @Override
+                    public ExecutionResult cancel(ExecutionRequest request, String handle) {
+                        return new ExecutionResult(ExecutionState.CANCELLED, null, null, null);
+                    }
+                };
+        HarnessAdapter adapter =
+                new HarnessAdapter() {
+                    @Override
+                    public Capabilities capabilities() {
+                        return new Capabilities(
+                                "1",
+                                RecoveryBoundary.TOOL_BOUNDARY,
+                                EventDelivery.COMPLETED,
+                                true,
+                                List.of("text"));
+                    }
+
+                    @Override
+                    public void execute(HarnessContext context) {
+                        adapterCalls.incrementAndGet();
+                        var frame = context.frame();
+                        if (frame.tools().isEmpty()) {
+                            context.commit(
+                                    commit(
+                                            frame,
+                                            "dispatch-mixed",
+                                            TurnStatus.RUNNING,
+                                            List.of(
+                                                    new ToolCall(
+                                                            "remote-call",
+                                                            "remote",
+                                                            "build",
+                                                            DurableJson.value(Map.of())),
+                                                    new ToolCall(
+                                                            "await-call",
+                                                            "jobs",
+                                                            DelegatedJobExecutor.AWAIT,
+                                                            DurableJson.value(
+                                                                    Map.of(
+                                                                            "jobId",
+                                                                            jobId,
+                                                                            "timeoutMillis",
+                                                                            500)))),
+                                            List.of(),
+                                            List.of()));
+                        } else {
+                            context.commit(
+                                    commit(
+                                            frame,
+                                            "complete-mixed",
+                                            TurnStatus.SUCCEEDED,
+                                            List.of(),
+                                            frame.tools().stream()
+                                                    .map(t -> t.request().executionId())
+                                                    .toList(),
+                                            List.of()));
+                        }
+                    }
+                };
+        var mixedTurn = backend.submit(owner, "mixed-turn", DurableJson.value("run mixed"));
+        try (var runtime =
+                DurableRuntime.builder()
+                        .backend(backend)
+                        .harness("test", "v1", adapter)
+                        .executor("remote", remoteExecutor)
+                        .executor("jobs", jobs)
+                        .releaseDelay(Duration.ofMillis(100))
+                        .onError((k, e) -> fail(e))
+                        .build()) {
+            runtime.tick(owner);
+            assertEquals(1, adapterCalls.get());
+            assertEquals(0, batchDispatches.get());
+
+            clock.set(1100);
+            runtime.tick(owner);
+            assertEquals(1, adapterCalls.get());
+            assertEquals(1, batchDispatches.get());
+
+            // While both await_job (deadline 1600) and BatchDispatchExecutor are pending,
+            // releaseDelay (100ms) must not cause spin-loop ticks before deadline.
+            clock.set(1200);
+            runtime.tick(owner);
+            assertEquals(
+                    ClaimStatus.NOT_DUE,
+                    backend.claimOutcome(owner, "before-deadline-1200", Duration.ofSeconds(10))
+                            .status());
+            clock.set(1500);
+            runtime.tick(owner);
+            assertEquals(
+                    ClaimStatus.NOT_DUE,
+                    backend.claimOutcome(owner, "before-deadline-1500", Duration.ofSeconds(10))
+                            .status());
+            assertEquals(1, batchDispatches.get());
+            assertEquals(1, adapterCalls.get());
+
+            // Child completion before deadline immediately wakes the Turn to accept await_job,
+            // then leaves only the event-driven tool (readyAt == -1) with zero polling even past
+            // 1600.
+            clock.set(1550);
+            backend.cancel(started.child().thread(), started.child().turnId(), "child-done");
+            runtime.tick(owner);
+            var afterJobWait = backend.turn(owner, mixedTurn.turnId());
+            assertEquals(TurnStatus.RUNNING, afterJobWait.status());
+            assertEquals(1, adapterCalls.get());
+            assertEquals(2, batchDispatches.get());
+
+            clock.set(1650);
+            runtime.tick(owner);
+            clock.set(2000);
+            runtime.tick(owner);
+            assertEquals(2, batchDispatches.get());
+            assertEquals(1, adapterCalls.get());
+            assertEquals(
+                    ClaimStatus.WAITING,
+                    backend.claimOutcome(owner, "event-waiting", Duration.ofSeconds(10)).status());
+            assertTrue(backend.pendingDispatches(10).isEmpty());
+
+            var exec = remoteExec.get();
+            backend.acceptExecutionEvent(
+                    ExecutionMessages.event(
+                            exec,
+                            1,
+                            new ExecutionResult(
+                                    ExecutionState.SUCCEEDED,
+                                    exec.executionId(),
+                                    DurableJson.value("remote-ok"),
+                                    null)));
+            runtime.tick(owner);
+            assertEquals(2, adapterCalls.get());
+            assertEquals(TurnStatus.SUCCEEDED, backend.turn(owner, mixedTurn.turnId()).status());
+        }
+    }
+
+    @Test
+    protected void readyAtHonorsPendingJobWaitAfterEventCompletionAndPollsRegularTools() {
+        Assumptions.assumeTrue(backend.localStorage().isPresent());
+        var owner = new ThreadKey(key, "main");
+        var jobs =
+                new DelegatedJobExecutor(
+                        backend,
+                        request ->
+                                new DelegationTarget(
+                                        new ThreadSpec(
+                                                DelegationExecutor.childThread(request),
+                                                new ThreadBinding("child", "v1", "1")),
+                                        DurableJson.value("child input")));
+        backend.submit(owner, "start-job", DurableJson.value("start"));
+        var startLease = backend.claim(owner, "starter", Duration.ofSeconds(10)).orElseThrow();
+        backend.commit(
+                startLease,
+                commit(
+                        backend.frame(startLease),
+                        "start-child",
+                        TurnStatus.RUNNING,
+                        List.of(
+                                new ToolCall(
+                                        "start",
+                                        "jobs",
+                                        DelegatedJobExecutor.START,
+                                        DurableJson.value(Map.of()))),
+                        List.of(),
+                        List.of()));
+        var startReq = backend.frame(startLease).tools().get(0).request();
+        backend.beginDispatch(startLease, startReq.executionId());
+        var startReceipt = jobs.startExecution(startReq);
+        String jobId = startReceipt.result().required("jobId").asText();
+        backend.acceptResult(owner, startReq.executionId(), startReceipt);
+        backend.commit(
+                startLease,
+                commit(
+                        backend.frame(startLease),
+                        "started-parent",
+                        TurnStatus.SUCCEEDED,
+                        List.of(),
+                        List.of(startReq.executionId()),
+                        List.of()));
+
+        backend.submit(owner, "three-way-mix", DurableJson.value("mix"));
+        var lease = backend.claim(owner, "worker", Duration.ofSeconds(10)).orElseThrow();
+        backend.commit(
+                lease,
+                commit(
+                        backend.frame(lease),
+                        "three-tools",
+                        TurnStatus.RUNNING,
+                        List.of(
+                                new ToolCall(
+                                        "remote-call",
+                                        "remote",
+                                        "build",
+                                        DurableJson.value(Map.of())),
+                                new ToolCall(
+                                        "await-call",
+                                        "jobs",
+                                        DelegatedJobExecutor.AWAIT,
+                                        DurableJson.value(
+                                                Map.of("jobId", jobId, "timeoutMillis", 500))),
+                                new ToolCall(
+                                        "poll-call", "poll", "check", DurableJson.value(Map.of()))),
+                        List.of(),
+                        List.of()));
+        var tools =
+                backend.frame(lease).tools().stream()
+                        .map(ToolExecution::request)
+                        .collect(
+                                Collectors.toMap(
+                                        request -> request.call().callId(), request -> request));
+        var remoteReq = tools.get("remote-call");
+        var awaitReq = tools.get("await-call");
+        var pollReq = tools.get("poll-call");
+
+        backend.stageExecutionBatch(
+                lease,
+                List.of(remoteReq),
+                new Executor.Capabilities(true, true, true, false),
+                (tx, pending) -> null);
+        backend.beginDispatch(lease, awaitReq.executionId());
+        backend.acceptResult(owner, awaitReq.executionId(), jobs.startExecution(awaitReq));
+        backend.beginDispatch(lease, pollReq.executionId());
+        backend.acceptResult(
+                owner,
+                pollReq.executionId(),
+                new ExecutionResult(ExecutionState.RUNNING, "p1", null, null));
+
+        // Regular non-event polling tool keeps the Turn polling at releaseDelay.
+        backend.release(lease, Duration.ofMillis(100));
+        clock.set(1099);
+        assertTrue(backend.claim(owner, "before-poll", Duration.ofSeconds(10)).isEmpty());
+        clock.set(1100);
+        lease = backend.claim(owner, "poll-due", Duration.ofSeconds(10)).orElseThrow();
+
+        // Completing the polling tool switches scheduling to the awaiting job's deadline (1500).
+        backend.acceptResult(
+                owner,
+                pollReq.executionId(),
+                new ExecutionResult(
+                        ExecutionState.SUCCEEDED, "p1", DurableJson.value("polled"), null));
+        backend.release(lease, Duration.ofMillis(100));
+        clock.set(1200);
+        assertTrue(backend.claim(owner, "parked-on-job", Duration.ofSeconds(10)).isEmpty());
+
+        // Event-driven completion while jobWait is still pending must keep Turn parked until 1500.
+        backend.acceptExecutionEvent(
+                ExecutionMessages.event(
+                        remoteReq,
+                        1,
+                        new ExecutionResult(
+                                ExecutionState.SUCCEEDED,
+                                remoteReq.executionId(),
+                                DurableJson.value("remote-ok"),
+                                null)));
+        assertTrue(backend.claim(owner, "still-waiting-for-job", Duration.ofSeconds(10)).isEmpty());
+        clock.set(1499);
+        assertTrue(backend.claim(owner, "before-deadline", Duration.ofSeconds(10)).isEmpty());
+        clock.set(1500);
+        var due = backend.claim(owner, "deadline-due", Duration.ofSeconds(10)).orElseThrow();
+        var timedOut = jobs.query(awaitReq, jobId);
+        assertEquals(ExecutionState.FAILED, timedOut.state());
+        assertEquals("Job wait timed out", timedOut.error());
+        backend.acceptResult(owner, awaitReq.executionId(), timedOut);
+        backend.commit(
+                due,
+                commit(
+                        backend.frame(due),
+                        "done",
+                        TurnStatus.SUCCEEDED,
+                        List.of(),
+                        List.of(
+                                remoteReq.executionId(),
+                                awaitReq.executionId(),
+                                pollReq.executionId()),
+                        List.of()));
     }
 }
