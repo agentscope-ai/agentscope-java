@@ -13,6 +13,10 @@ custom integrations.
 and wires process-local change notifications. Reopen the same directory to recover
 the original sessions. No database server or broker is required.
 
+Use `LocalBackend.file(directory)` for an all-file local backend. Each transaction
+stores the scopes it touches in a single atomic file snapshot. Large native
+journal entries and checkpoints reference shared immutable chunks.
+
 For PostgreSQL, provide your existing DataSource:
 
 ```java

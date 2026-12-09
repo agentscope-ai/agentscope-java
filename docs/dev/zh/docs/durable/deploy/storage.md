@@ -11,6 +11,9 @@ en_link: /dev/en/docs/durable/deploy/storage
 `LocalBackend.open(directory)` 创建 `directory/durable.db`，完成 SQLite 初始化和进程内
 通知装配。重启时打开同一目录即可恢复原 Session，无需数据库服务或消息队列。
 
+选择 `LocalBackend.file(directory)` 可使用纯文件后端。每个事务将涉及的所有 scope 原子保存
+到同一个文件快照。大型原生日志条目和检查点引用共享的不可变分块。
+
 生产 PostgreSQL 接入已有 DataSource：
 
 ```java

@@ -2394,14 +2394,13 @@ public abstract class SessionBackendContract {
                 lease.thread().storageKey(),
                 tx -> {
                     String prefix = "thread-data:" + DurableJson.hash("main") + ":";
-                    assertEquals(big, tx.get(prefix + "checkpoint").required("inline"));
+                    var checkpoint = tx.get(prefix + "checkpoint");
+                    assertTrue(checkpoint.hasNonNull("chunked"));
+                    assertTrue(checkpoint.toString().length() < 1024);
                     assertEquals(
-                            big,
-                            tx.get(prefix + "journal:initial:00000000000000000001")
-                                    .required("inline"));
+                            checkpoint, tx.get(prefix + "journal:initial:00000000000000000001"));
                     return null;
                 });
-        assertTrue(store.keys("object:", null, 10).isEmpty());
         byte[] bytes = "private artifact".getBytes(StandardCharsets.UTF_8);
         var ref = backend.putObject(key, bytes);
         assertEquals(ref, backend.putObject(key, bytes));

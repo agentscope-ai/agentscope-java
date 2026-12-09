@@ -43,9 +43,9 @@ import io.agentscope.durable.ModelExecutions.Key;
 import io.agentscope.durable.ModelExecutions.Outcome;
 import io.agentscope.durable.ModelExecutions.Result;
 import io.agentscope.durable.ModelExecutions.Status;
+import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.TransactionalModelExecutionStore;
 import io.agentscope.durable.TransactionalSessionBackend;
-import io.agentscope.durable.TransactionalSessionBackend.StoredContent;
 import io.agentscope.durable.Wakeups;
 import io.agentscope.durable.store.ModelOutputStore;
 import io.agentscope.durable.store.ObjectModelOutputStore;
@@ -113,7 +113,7 @@ class ModelWorkerTest {
                 assertEquals(
                         "small-" + longText,
                         turn.status().output().path("content").get(0).path("text").asText());
-                assertTrue(journalChunkReferences(records, objects).isEmpty());
+                assertNoPersistedModelChunks(runtime.backend());
             }
         }
     }
@@ -245,7 +245,7 @@ class ModelWorkerTest {
                 if ("offsets".equals(outputBackend)) assertEquals(1, offsets.size());
                 assertEquals(1, providerCalls.get());
                 assertTrue(local.inputs.isEmpty());
-                assertTrue(journalChunkReferences(readerRecords, readerObjects).isEmpty());
+                assertNoPersistedModelChunks(replacement.backend());
                 if (!"sqlite".equals(outputBackend)) {
                     readerRecords.snapshot(
                             call.storageKey(),
@@ -477,34 +477,13 @@ class ModelWorkerTest {
                 + "\n\n";
     }
 
-    private static List<Boolean> journalChunkReferences(
-            JdbcRecordStore records, ObjectStore objects) {
-        var prefix = "thread-data:" + DurableJson.hash(THREAD.threadId()) + ":journal:";
-        var journal =
-                records.snapshot(
-                        THREAD.storageKey(),
-                        tx ->
-                                tx.keys(prefix, null, 1000).stream()
-                                        .map(tx::get)
-                                        .map(
-                                                value ->
-                                                        DurableJson.convert(
-                                                                value, StoredContent.class))
-                                        .toList());
-        return journal.stream()
-                .filter(
-                        stored -> {
-                            var event =
-                                    stored.reference() == null
-                                            ? stored.inline()
-                                            : DurableJson.parse(
-                                                    new String(
-                                                            objects.read(stored.reference()),
-                                                            StandardCharsets.UTF_8));
-                            return "model/chunk".equals(event.path("type").asText());
-                        })
-                .map(stored -> stored.reference() != null)
-                .toList();
+    private static void assertNoPersistedModelChunks(SessionBackend backend) {
+        var checkpoints = backend.checkpoints(THREAD, 0, 1000);
+        long position = Long.parseLong(checkpoints.get(checkpoints.size() - 1).position());
+        var journal = backend.checkpointJournal(THREAD, position, 0, 1000);
+        assertTrue(
+                journal.stream()
+                        .noneMatch(entry -> "model/chunk".equals(entry.path("type").asText())));
     }
 
     private ObjectStore objects(String type, JdbcRecordStore records) {
