@@ -340,7 +340,7 @@ class ToolExecutor {
         // External tool short-circuit: once availability and schema are validated, surface the call
         // without preset injection or local invocation. SchemaOnlyTool and any
         // @Tool(externalTool=true) method end up here.
-        if (tool instanceof ToolBase tb && tb.isExternalTool()) {
+        if (toolRegistry.isExternal(tool)) {
             if (config.getBeforeToolCall() == null) {
                 return Mono.just(ToolResultBlock.suspended(toolCall));
             }
@@ -370,7 +370,8 @@ class ToolExecutor {
         }
         final RuntimeContext effectiveRuntimeContext = runtimeContext;
 
-        // Create emitter for streaming
+        // Preserve an emitter supplied for this call alongside the Toolkit callbacks.
+        var callerEmitter = param.getEmitter();
         ToolEmitter toolEmitter =
                 new DefaultToolEmitter(
                         toolCall,
@@ -378,7 +379,7 @@ class ToolExecutor {
                             InvocationRecorder recorder =
                                     InvocationRecorder.from(param.getRuntimeContext());
                             if (recorder != null)
-                                recorder.append(
+                                recorder.observation(
                                         "tool/chunk",
                                         Map.of(
                                                 "toolCallId",
@@ -390,6 +391,12 @@ class ToolExecutor {
                             if (executionCallback != null)
                                 invokeChunkCallback(
                                         "internal", executionCallback::onProgress, use, chunk);
+                            if (callerEmitter != NoOpToolEmitter.INSTANCE)
+                                invokeChunkCallback(
+                                        "caller",
+                                        (ignored, value) -> callerEmitter.emit(value),
+                                        use,
+                                        chunk);
                             if (userChunkCallback != null)
                                 invokeChunkCallback("user", userChunkCallback, use, chunk);
                         });
@@ -430,7 +437,12 @@ class ToolExecutor {
         // Without interceptors, retain the dispatch path with an optional final check.
         if (interceptors.isEmpty()) {
             return applyResultErrorMapping(
-                    dispatchRecord(recorder, executionParam, toolCall, mergedInput)
+                    dispatchRecord(
+                                    recorder,
+                                    executionParam,
+                                    toolCall,
+                                    mergedInput,
+                                    tool.isReturnDirect())
                             .then(Mono.defer(() -> invokeTool(tool, executionParam))),
                     toolCall,
                     param.isPropagateErrors());
@@ -445,7 +457,12 @@ class ToolExecutor {
         String agentName = callingAgent != null ? callingAgent.getName() : null;
         Function<ToolInvocation, Mono<ToolResultBlock>> terminal =
                 iv ->
-                        dispatchRecord(recorder, executionParam, toolCall, iv.input())
+                        dispatchRecord(
+                                        recorder,
+                                        executionParam,
+                                        toolCall,
+                                        iv.input(),
+                                        tool.isReturnDirect())
                                 .then(
                                         Mono.defer(
                                                 () ->
@@ -496,7 +513,8 @@ class ToolExecutor {
             InvocationRecorder recorder,
             ToolCallParam executionParam,
             ToolUseBlock toolCall,
-            Map<String, Object> arguments) {
+            Map<String, Object> arguments,
+            boolean returnDirect) {
         if (recorder == null) {
             return Mono.empty();
         }
@@ -518,6 +536,8 @@ class ToolExecutor {
                                     recorder.actionId(toolCall.getId()),
                                     "name",
                                     toolCall.getName(),
+                                    "returnDirect",
+                                    returnDirect,
                                     "arguments",
                                     arguments));
                 });

@@ -20,10 +20,12 @@ import io.agentscope.durable.DurableTypes.CheckpointRestore;
 import io.agentscope.durable.DurableTypes.ControlCommand;
 import io.agentscope.durable.DurableTypes.ControlKind;
 import io.agentscope.durable.DurableTypes.EventFilter;
+import io.agentscope.durable.DurableTypes.JobCommand;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.SessionSpec;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.DurableTypes.ThreadSpec;
+import io.agentscope.durable.DurableTypes.TurnStatus;
 import java.util.List;
 
 /** One local implementation of the public operation contract, also used by HTTP handlers. */
@@ -43,11 +45,13 @@ final class DurableOperations {
                     "history",
                     "submit",
                     "getToolExecution",
-                    "toolOutput",
                     "editQueuedInput",
                     "convertQueuedToSteer",
                     "getTurn",
                     "getTurnProgress",
+                    "getJob",
+                    "listJobs",
+                    "commandJob",
                     "getRun",
                     "listRuns",
                     "getStep",
@@ -107,12 +111,6 @@ final class DurableOperations {
                             backend.turns(thread, text(p, "cursor"), p.path("limit").asInt());
                     case "history" ->
                             backend.history(thread, text(p, "cursor"), p.path("limit").asInt());
-                    case "toolOutput" ->
-                            backend.toolOutput(
-                                    thread,
-                                    text(p, "turnId"),
-                                    text(p, "executionId"),
-                                    p.path("offset").asLong());
                     case "getToolExecution" ->
                             backend.toolExecution(
                                     thread,
@@ -143,6 +141,19 @@ final class DurableOperations {
                                             p.path("expectedInputRevision").asLong()));
                     case "getTurn" -> backend.turn(thread, p.path("turnId").asText());
                     case "getTurnProgress" -> backend.turnProgress(thread, text(p, "turnId"));
+                    case "getJob" -> backend.job(thread, text(p, "jobId"), text(p, "turnId"));
+                    case "listJobs" ->
+                            backend.jobs(
+                                    thread,
+                                    p.hasNonNull("status")
+                                            ? TurnStatus.valueOf(text(p, "status"))
+                                            : null,
+                                    text(p, "cursor"),
+                                    p.path("limit").asInt());
+                    case "commandJob" ->
+                            backend.commandJob(
+                                    thread,
+                                    DurableJson.convert(p.get("command"), JobCommand.class));
                     case "getRun" -> backend.run(thread, text(p, "turnId"), text(p, "runId"));
                     case "listRuns" ->
                             backend.runs(
@@ -182,16 +193,35 @@ final class DurableOperations {
                             backend.cancelActiveTurns(
                                     key, text(p, "requestId"), text(p, "threadId"));
                     case "interactions" -> backend.interactions(thread, p.path("turnId").asText());
-                    case "snapshot" -> filter(key, p).select(backend.snapshot(key));
-                    case "events" ->
-                            filter(key, p)
-                                    .select(
-                                            backend.events(
-                                                    key,
-                                                    text(p, "cursor"),
-                                                    p.path("limit").asInt()));
-                    case "eventsBefore" ->
-                            backend.eventsBefore(key, text(p, "cursor"), p.path("limit").asInt());
+                    case "snapshot" -> {
+                        var selector = filter(key, p);
+                        var scope = selector.threadId();
+                        yield selector.select(
+                                scope == null
+                                        ? backend.snapshot(key)
+                                        : backend.snapshot(new ThreadKey(key, scope)));
+                    }
+                    case "events" -> {
+                        var selector = filter(key, p);
+                        var cursor = text(p, "cursor");
+                        int limit = p.path("limit").asInt();
+                        var scope = selector.threadId();
+                        yield selector.select(
+                                scope == null
+                                        ? backend.events(key, cursor, limit)
+                                        : backend.events(new ThreadKey(key, scope), cursor, limit));
+                    }
+                    case "eventsBefore" -> {
+                        var selector = filter(key, p);
+                        var cursor = text(p, "cursor");
+                        int limit = p.path("limit").asInt();
+                        var scope = selector.threadId();
+                        yield selector.select(
+                                scope == null
+                                        ? backend.eventsBefore(key, cursor, limit)
+                                        : backend.eventsBefore(
+                                                new ThreadKey(key, scope), cursor, limit));
+                    }
                     case "checkpoints" ->
                             backend.checkpoints(
                                     thread, p.path("after").asLong(), p.path("limit").asInt());

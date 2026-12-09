@@ -72,6 +72,8 @@ Flux<AguiEvent> events = Flux.using(
 
 The front end provides `RunAgentInput`, including `threadId`, `runId`, `messages`, `tools`, `state`, and related fields. The adapter converts AG-UI messages to AgentScope `Msg` objects, invokes v2 `streamEvents(...)`, and converts each `AgentEvent` to AG-UI events.
 
+An agent that keeps its conversation across requests needs incremental input instead; see [Conversation History](#conversation-history).
+
 ## Event Mapping
 
 The v2 path consumes `AgentEvent`. Built-in converters handle semantic mapping, and unmapped events fall back to the official `RAW` event.
@@ -257,6 +259,45 @@ AguiRuntimeContextResolver runtimeContextResolver() {
 ```
 
 `forwardedProps` comes from the client request body and is suitable for UI options or frontend context. Do not treat it as a trusted identity source; server-side user identity should come from authentication or a server-side resolver.
+
+## Conversation History
+
+AgentScope handles `RunAgentInput.messages` as incremental input: every call appends the messages it receives to the agent's conversation, and nothing compares them with what the agent already holds. One check exists on an agent with a thread journal, as a `HarnessAgent` has by default: a message whose id the agent already recorded is left out. Send only the messages of the current run. An agent that is built per request holds no conversation, so for it a resent history is simply the conversation.
+
+CopilotKit resends the whole conversation on every run. Upgrade to CopilotKit 1.73.1 or later and use its `messageFilter` option, which decides what each run sends; CopilotKit repairs the tool call and result pairs that the filter splits (see [CopilotKit message history](https://docs.copilotkit.ai/backend/message-history)):
+
+```tsx
+import { CopilotKit } from "@copilotkit/react-core/v2";
+
+<CopilotKit
+  runtimeUrl="/api/agui"
+  messageFilter={(messages) => messages.slice(-1)}
+>
+  <YourApp />
+</CopilotKit>
+```
+
+For a front end you cannot change, register `InputMessageDeduplicationMiddleware`. It replaces the input in `onAgentStateReady`, once the call's `AgentState` is ready, with the messages that the agent does not hold yet, and ends a replay that leaves the agent waiting in `onActing` and `onAgent`:
+
+```java
+import io.agentscope.core.agui.middleware.InputMessageDeduplicationMiddleware;
+
+HarnessAgent agent = HarnessAgent.builder()
+    .name("assistant")
+    // ...
+    .middleware(new InputMessageDeduplicationMiddleware())
+    .build();
+```
+
+The middleware looks for the newest message of the agent's conversation that the input repeats among the newest 16 messages a client can show, and hands the agent only the input after its counterpart. A conversation message is recognized in the input by the tool call id it carries, by its text, or by its id when it has no text; assistant messages are matched by content, because the ids the stream gives them are not the persisted message ids. The text of a user message alone is not enough, because a user may write the same words again: it counts as repeated only when the client also sends the same message id, or when the input repeats the reply or the tool call in front of it. The attachments of a user message have to hold the same content, by address, data or file, so the same words with another picture or document are a new message; where an attachment cannot be compared, the id alone decides. An input that repeats nothing of the conversation is not cut. Resent reasoning is dropped. So are user messages at the head of what follows the counterpart, behind any tool results and approvals, that copy, in order, the messages the framework added behind the repeated message: the same text, and the same other content. Only a transcript rebuilt from the conversation holds those. A new message is kept when the text is the same but the other content is not, or when it does not stand there. Tool results reach the agent only while it waits for them, and only those it waits for, wherever the client put them; the same goes for the answer to a call that waits for approval. When the input then carries a new user message and a tool call is still waiting for its result, the middleware adds a cancelled result for that call, so that the agent goes on with the new message instead of refusing the call. It does so only on an agent built with `enablePendingToolRecovery(true)`, the agent's own switch for closing calls that got no result. Without it the run fails as it does without the middleware: the call keeps waiting, and the new message is not kept. A call that waits for the user's approval is left as it is: the agent stays paused until the confirmation arrives. A run that brings no confirmation fails without changing the conversation, and when the confirmation comes, nothing else in that run is kept. While the agent waits for a tool result, and not for an approval, a resent input that brings neither that result nor a new message does not ask for the call again: the agent ends that call with `TOOL_SUSPENDED`, a result that names the waiting calls, which stay open until the client sends their results. The AG-UI run then finishes without emitting those calls again. That does not apply to a call that carries no messages at all; the agent then resumes the waiting calls, as it does without the middleware. When the resent input carries nothing new and the agent is not waiting for a tool result, the last user message is handed over again under a new id, so the agent answers it again. Register it only on an agent that keeps its conversation across requests.
+
+> **Migration for `server-side-memory: true`** — earlier versions trimmed a resent transcript when `AgentResolver.hasMemory()` reported server-side memory. That trimming is removed: it cut the transcript at a fixed position that does not hold for every client, and the agent now receives the whole transcript on every run. Register `InputMessageDeduplicationMiddleware` to hand it only what is new.
+
+> **Front-end tools** — without the middleware, a resent tool call is added to the conversation again. On a `HarnessAgent` that fails the run: with `Duplicate or missing tool call id` while the first copy still waits for its result, and, once the call is answered, with `Unresolved tool calls in model input`, because the resent result is left out as already recorded. An old result resent under another id fails with `Tool result without matching call`. On a `ReActAgent`, while the agent waits for a tool result, a resent result of an earlier call fails the run with `Invalid tool result IDs`, and for as long as the agent waits, every later request that carries it fails the same way. A front end that executes tools therefore needs to send only the messages of the current run, or to run against an agent with the middleware registered, which hands the agent only the results it is waiting for.
+
+> **Server-side tool calls** — a run that the server suspended on a tool call still has to be answered with a `resume` entry. The middleware does not replace it: it cancels a waiting call only when the input brings a new user message and the agent is built with `enablePendingToolRecovery(true)`.
+
+> **Regenerate and retry** — AG-UI has no signal for regeneration. A front end asks for it by dropping the reply it wants replaced and resending the conversation, which then ends with the user message. For a resend that carries nothing new the middleware hands the last user message of the agent's conversation over again, so this regenerates the latest reply, and the first answer stays in the conversation. The middleware does not tell that apart from a resend of the whole conversation with the reply still in it: a retry of a run that already completed is answered the same way, so the agent then answers the last question a second time. A resend that stops at an earlier question answers the last one as well; if that question lies outside the messages searched, nothing counts as repeated and the whole input is new. A question that got no answer is not handed over again; the agent answers it from the conversation.
 
 ## Frontend Tools And Merge Mode
 

@@ -19,7 +19,6 @@ package io.agentscope.durable.worker;
 import io.agentscope.durable.DurableTypes.ExecutionReconciliation;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionResult;
-import io.agentscope.durable.DurableTypes.OutputPage;
 import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
@@ -33,9 +32,7 @@ public interface ExecutionStore {
             long epoch,
             boolean attempted,
             boolean cancellationRequested,
-            ExecutionResult result,
-            long outputOffset,
-            boolean outputSealed) {}
+            ExecutionResult result) {}
 
     ExecutionResult admit(ExecutionRequest request);
 
@@ -49,9 +46,6 @@ public interface ExecutionStore {
 
     /** Separate discovery prevents blocked first dispatches from starving query/cancel work. */
     List<String> ready(boolean recovery, int limit);
-
-    /** Immutable output already captured by the Worker; never reopens a Provider connection. */
-    OutputPage output(ExecutionRequest request, long offset);
 
     record Statistics(
             int scanned,
@@ -78,16 +72,14 @@ public interface ExecutionStore {
     /** Renews ownership and returns the current durable cancellation flag. */
     boolean renew(Work work, Duration lease);
 
+    /** Records the first start marker. */
     Work begin(Work work);
 
     /** Records a business denial of an admitted call before its first provider attempt. */
     void denyStart(Work work, String reason);
 
-    void configureOutput(Work work, boolean enabled);
-
-    void appendOutput(Work work, OutputPage page);
-
-    void update(Work work, ExecutionResult result);
+    /** Persist provider recovery state, emitting only terminal outcomes and decisions. */
+    boolean update(Work work, ExecutionResult result);
 
     /**
      * Host-only resolution of UNKNOWN under a claimed lease. The host must authorize the operator

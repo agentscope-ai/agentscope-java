@@ -3,7 +3,7 @@
 [中文](public-interaction-contract.md)
 
 Executable formats are in [schema.json](schema.json); the
-[Java usage guide](../../docs/dev/en/docs/harness/durable.md) covers application integration.
+[Java usage guide](../../docs/dev/en/docs/durable/index.md) covers application integration.
 Only the current contract is supported: no old entry points, conversion, dual protocol or
 compatibility paths. Reject version mismatches while preserving idempotency, fencing and recovery.
 
@@ -59,6 +59,9 @@ entries can appear on subsequent pages.
 | submit | session, threadId, requestId, input | TurnReceipt(thread, requestId, turnId) |
 | getTurn | session, threadId, turnId | TurnView |
 | getTurnProgress | session, threadId, turnId | TurnProgress with a consistent cursor, blockers and retained verification facts |
+| getJob | session, parent threadId, jobId, nullable turnId | JobView with the child Turn, waits and interaction IDs. Remote jobs include the last observed remote state and its confirmation flag |
+| listJobs | session, parent threadId, nullable status, cursor, limit | JobPage scoped to the originating Thread. Status filters local child Turns |
+| commandJob | session, parent threadId, command | JobCommandReceipt for an admitted control or follow-up Turn |
 | getRun / listRuns | session, threadId, turnId, runId / cursor, limit | RunView / RunPage; read-only invocation history |
 | getStep / listSteps | session, threadId, turnId, runId, stepId / cursor, limit | StepView / StepPage scoped to the Run |
 | getModelCall / listModelCalls | session, threadId, turnId, runId, modelCallId / nullable stepId, cursor, limit | ModelCallView / ModelCallPage; read-only request provenance and usage |
@@ -68,7 +71,6 @@ entries can appear on subsequent pages.
 | snapshot | session, optional filter | Scoped Snapshot consistent with sequence/cursor |
 | events | session, cursor, limit, optional filter | EventPage with events, cursor, highWatermark, scannedSequence, and highWatermarkSequence |
 | eventsBefore | session, cursor, limit | EventPage newest first, strictly before the cursor. A null cursor starts at the latest retained event |
-| toolOutput | session, threadId, turnId, executionId, offset | Accepted output page at a byte boundary |
 | getToolExecution | session, threadId, turnId, and exactly one of callId or executionId | Committed tool execution view |
 | checkpoints | session, threadId, after, limit | CheckpointMetadata list; after is a Thread checkpoint position, not event cursor |
 | restore | session, threadId, position, expectedPosition, requestId | CommitReceipt |
@@ -76,10 +78,12 @@ entries can appear on subsequent pages.
 | forkSession | session, threadId, position, target (SessionKey), requestId | SessionView; a new Session in the same namespace whose main Thread inherits the source binding and selected checkpoint |
 
 Creation with identical identity/parameters is idempotent; changed definitions or Session metadata conflict.
-Retrying creation after closure does not reopen the object. Admission and controls share Session + requestId
-deduplication, including target Thread/Turn, operation and content in the digest; any change is CONFLICT.
+Retrying creation after closure does not reopen the object. Admission and the `control` operation share
+`ThreadKey + requestId` for deduplication. Within a Thread, retrying the same request returns the original
+receipt. A change to the operation, target Turn or content returns CONFLICT. Different Threads in one
+Session can use the same requestId independently. The `cancelActiveTurns` receipt is scoped to the Session.
 SessionKey/threadId/turnId suffice for lookup from another process. Reads never claim/execute.
-Session submit/call/stream are primary Thread conveniences, normalized to the same operation.
+Session submit/call are primary Thread conveniences, normalized to the same operation.
 Session getTurn/listTurns/history also target the primary Thread by default. Callers obtain a
 specific Thread handle before addressing any other Thread. Protocol requests always carry an
 explicit threadId; Session conveniences do not change the storage scope.
@@ -111,8 +115,8 @@ neither raw model input nor private reasoning.
 ControlCommand contains turnId, requestId, kind, target, value, expectedRevision.
 Unused target/value are null. expectedRevision is the Turn revision for RESUME, the
 input revision for EDIT_QUEUED and STEER_QUEUED, and zero for other controls. Java methods hide
-these placeholders. Deduplicate Session + requestId using the target Thread and entire command
-digest. Identical retries return the original receipt; changed content is CONFLICT.
+these placeholders. Deduplicate by `ThreadKey + requestId` using the entire command digest.
+Identical retries return the original receipt. A changed command returns CONFLICT.
 Validation, signal, public input and receipt commit in one authoritative transaction.
 
 | kind / Java method | target / value | Condition and effect |
@@ -134,7 +138,7 @@ User responses cannot overwrite automatic Worker results. Clients do not assembl
 signal keys: Control.requestId is signalId; Interaction.id is the response target;
 Interaction.requestId identifies the native request.
 
-Receipt status=accepted acknowledges admission, with the Session cursor after that transaction.
+Receipt status=accepted acknowledges admission, with the owning Thread cursor after that transaction.
 The public `editQueuedInput` and `convertQueuedToSteer` operations return `messageId` and
 `inputRevision`. Conversion also returns `sourceTurnId` alongside the target `turnId`.
 Model reply controls in the reserved `x.model:` namespace return status=ignored for superseded generations, sealed calls, and completed or cancelling Turns. Consumers acknowledge these deliveries. Model generation begin commands receive a transactionally assigned epoch, and collectors seal the current epoch atomically before dispatching tools.
@@ -152,9 +156,10 @@ Input is `{schemaVersion, content[]}`; Message is `{schemaVersion, messageId, ro
 Content supports text/image/audio/video with URL/base64 sources; a URL does not promise upload/access.
 PublicEvent has schemaVersion/eventId/session/threadId/turnId/runId/stepId/sequence/cursor/occurredAt/type/data.
 occurredAt is the storage transaction timestamp in Unix milliseconds and stays the same during replay.
-runId/stepId are null when inapplicable; task admission does not invent invocation identity, and Step events identify their Run. sequence is a decimal
-string; cursor is opaque and Session-bound. Checkpoint positions, output byte offsets and Hands
-sequences are separate. Public views never expose native checkpoints or reasoning state.
+runId/stepId are null when inapplicable; task admission does not invent invocation identity, and Step
+events identify their Run. sequence is a decimal position in the selected stream. cursor is opaque
+and bound to a Thread stream or the merged Session stream. Checkpoint positions, output byte offsets
+and Hands sequences are separate. Public views never expose native checkpoints or reasoning state.
 
 | Operation/fact | Public messages and events |
 | --- | --- |
@@ -182,19 +187,16 @@ reasoning position within the Turn: a new Run/Step does not change messageId, wh
 round creates a different message. Actually requesting the model again at the same position increments
 attempt. Replaying a committed model response retains attempt and replaces incomplete presentation
 text with a higher revision. Final content edits also increment revision; recording the same completed
-message again emits no duplicate. Deltas accumulate within a version; newer versions replace older
-text; completed replaces accumulated content and carries full Message. Late deltas cannot change a
-completed version. Completed-only Harnesses need no deltas. AgentScope public text comes from native
-presentation/text after middleware processing, committed atomically with the journal, rather than raw
-model chunks or private reasoning. Message projections may include runId/stepId; their first committed
-sequence orders history, not iteration order of snapshot object fields. blockId does not imply arbitrary
-multi-block patches. See [projection-vector.json](projection-vector.json).
+message again emits no duplicate. A newer committed attempt or revision replaces the projected message.
+`message.completed` carries the complete public presentation. AgentScope commits the middleware-processed
+native presentation atomically with the journal. Message projections may include runId/stepId. The first
+committed sequence orders history. See [projection-vector.json](projection-vector.json).
 
 Tool-call views share snapshot.projection.tools, keyed by `tool:` + hash([threadId, turnId, callId])
 using the same DurableJson canonical digest. Local and Hands tools use the same call view; only real
 external executions carry executionId. Views retain threadId, turnId, available Run/Step links, first
 sequence and merged data. In data, name/arguments describe the public request, content contains the
-result, and progress contains committed progress content. Native execution parameters must not expose
+result. Native execution parameters must not expose
 host-injected credentials or configuration. Received results remain distinct from applied results.
 
 Hands `ExecutionRequest.call.origin` identifies the original tool intent with `{runId, stepId}`.
@@ -202,7 +204,7 @@ Custom execution outside an invocation may explicitly use null; auxiliary operat
 The AgentScope adapter takes provenance from each native interaction, so a batch covering multiple Steps
 never attributes every call to its last Step. Origin participates in the full request digest and survives
 redelivery, takeover, batch expansion and Sandbox routing. Changing it under the same executionId is rejected.
-`tool.requested/dispatching/progress/result.accepted/output` correlate with that original position.
+`tool.requested/dispatching/result.accepted` correlate with that original position.
 
 Result application commits use `appliedResults: [{executionId, appliedAt: {runId, stepId}}]`, stored atomically
 with the checkpoint. An active invocation requires an application position; host settlement after an invocation
@@ -214,24 +216,22 @@ replaces string appliedResults directly, without old-format readers or writers.
 
 | Call event | Payload and behavior |
 | --- | --- |
-| tool.call.arguments | callId, messageId, attempt, revision, text; include name when known and retain it across unnamed fragments; assemble argumentsText by message version and stop appending once full arguments arrive |
 | tool.call.updated | callId, status; optional name, arguments, messageId, content, reason. Status is REQUESTED/RUNNING/WAITING/SUCCEEDED/FAILED/CANCELLED/DENIED/UNKNOWN |
-| tool.call.progress | callId, content; append public progress without treating it as a model tool result; late progress does not reopen a terminal call |
 
-The argument-generation view has status GENERATING_ARGUMENTS. Existing tool.requested/dispatching/
-progress/result.accepted/result.applied/output facts describe external execution and merge by callId
-into the same view rather than creating another tool card. UNKNOWN means the execution outcome is
+The tool.requested/dispatching/result.accepted/result.applied facts describe external
+execution and merge by callId into the same view. UNKNOWN means the execution outcome is
 unconfirmed, never that retrying is safe or cancellation is complete.
 
 Core event families: session.created/closed; thread.created/closed; turn.*; run.prepared/started/ended/lost; step.started/phase_changed/ended;
 signal.accepted/applied/withdrawn; interaction.requested/resolved;
-message.delta/completed; tool.call.arguments/updated/progress; tool.requested/dispatching/progress/result.accepted/result.applied;
-tool.output/output.gap; artifact.published; checkpoint.restored; turn.recovery.
+message.completed; tool.call.updated; tool.requested/dispatching/progress/result.accepted/result.applied;
+artifact.published; checkpoint.restored; turn.recovery.
 
-Committed output events report sealed byte ranges or gaps. Clients can read accepted
-pages by calling `toolOutput` with the scoped execution ID, starting at zero and
-following `nextOffset`. Opted-in live `tool.output.delta` preview frames carry Base64
-bytes, call identity, attempt, revision, and offsets. Live frames have no event cursor.
+Hands sends display-only stdout and progress directly to opted-in subscribers using
+`tool.output.delta` and `tool.progress.delta`. Output carries Base64 bytes and offsets.
+The execution ID, worker generation and preview sequence identify the live stream.
+Reconnecting clients resume committed decisions by cursor. Display frames have no
+resume cursor. Tools that require retained output can return an artifact reference.
 Application extensions use `x.<namespace>.<name>` and cannot replace core lifecycle facts.
 
 Session/Thread creation and closure emit events within the resource transaction. Creating a Session
@@ -248,29 +248,31 @@ Thread resource and sets projection.session to null. Turn/Run filters exclude re
 with projection.session null and projection.threads empty. Query getSession/getThread for current
 parent resources rather than treating a view without parent-event subscriptions as live parent state.
 
-session.observe(callbacks) delivers a consistent snapshot followed by events after its cursor.
-The explicit-cursor overload replays from that cursor; null starts at the retained beginning.
-Expired cursors resynchronize with snapshots. Successful callbacks acknowledge; failures redeliver,
-so external effects must be idempotent. `filter` is `{threadId, turnId, runId}`, with nullable fields; omitting it selects the entire Session.
+`session.subscribeEvents(options, callback)` with `fromSnapshot()` delivers a consistent snapshot
+followed by events after its cursor. Use `after(cursor)` to resume replay. By default, replay starts at
+the retained beginning. An expired cursor produces a `SnapshotReset`. Successful callbacks
+acknowledge and failed callbacks redeliver, so external effects must be idempotent. `filter` is `{threadId, turnId, runId}`, with nullable fields; omitting it selects the entire Session.
 A non-null turnId requires threadId, and runId requires turnId. Validate full ownership: wrong targets
 return NOT_FOUND and missing parent identities return INVALID. Selection does not extend the host's
 Session authorization. Java uses EventFilter; Thread/Turn shortcuts delegate to the same public
 operation, with identical local and HTTP behavior.
 
-limit bounds scanned Session events, not matching events. Even an empty selection advances the
-original cursor. `scannedSequence` and `highWatermarkSequence` are decimal strings for the
-scanned position and the Session watermark. Replay reaches a captured watermark when the
-scanned sequence reaches or passes it, including on pages empty after filtering.
-Snapshots retain Session sequence/cursor
-and select the matching projection. Turn snapshots exclude sibling Turns. Run snapshots retain their
+Each Thread has an independent sequence, cursor, watermark and retention boundary. With a threadId,
+limit bounds scanned events on that Thread. An empty Turn or Run selection can still advance that
+Thread's cursor. `scannedSequence` and `highWatermarkSequence` are decimal strings in the selected
+stream. Replay reaches a captured watermark when its scanned sequence reaches or passes it.
+The unfiltered Session view merges the streams at read time and encodes their offsets in a separate
+cursor. The merged sequence is computed from these offsets when reading. Resume with a cursor from
+the same stream.
+Turn snapshots exclude sibling Turns. Run snapshots retain their
 Turn's logical state and projection records currently associated with that Run; they are not complete
 historical task snapshots. Select messages, tools, artifacts and interactions by explicit associations
 rather than inferring cross-Run ownership.
 
 Use `new EventProjection(sessionKey, filter)` and the same filter for resynchronization. Whole-Session
 streams still require consecutive sequences; filtered streams are sparse and rely on server cursors
-for completeness. Sequence gaps alone cannot prove loss. Changing a filter while retaining a cursor
-selects subsequent events only; explicitly fetch the new scope's snapshot to backfill excluded history.
+for completeness. Sequence gaps alone cannot prove loss. A filter within the same Thread can reuse its
+cursor. Fetch a snapshot when changing streams or backfilling records previously excluded by the filter.
 
 SSE accepts namespace/sessionId, cursor and optional threadId/turnId/runId. Reject duplicate and
 unknown parameters. Last-Event-ID takes precedence; validate ownership and the initial cursor before
@@ -286,8 +288,9 @@ inherited native history is private recovery state, never fabricated past public
 
 ## 5. Delivery guarantees
 
-Public `message.delta` and `message.completed` events are persisted and replayable.
-Consumers resume with the Session cursor and a consistent snapshot when necessary;
+Public `message.completed` events are persisted and replayable. Opted-in live `message.delta`
+and `tool.arguments.delta` previews have no durable sequence or cursor.
+Consumers resume with a cursor and snapshot from the same stream when necessary;
 they do not reconstruct state from private native logs. A control receipt confirms
 admission, while application events or the resulting Turn state confirm processing.
 User input does not acquire system privileges, and public events exclude private reasoning.
@@ -377,14 +380,34 @@ queues and dependency cycles formed by unfinished delegations.
 | tool.delegation.cancel_requested | Parent scope; executionId, callId, nullable child. Acknowledges intent, not proof that the child stopped |
 | turn.delegated | Child Thread/Turn with null Run/Step; payload is the parent reference, never the parent's Run misattributed to the child |
 
-The actual child result still enters the parent through Executor query/result handoff and commits its
-application with the parent's checkpoint. Queries reconstruct the relationship from a child's parent or a
-parent tool's child, without process-local handles or platform databases.
+A child terminal transaction also records the result in a durable outbox. The parent applies delivery
+to its persistent inbox once per child Turn ID. The outbox is acknowledged after the inbox commits.
+A crash in between can replay the same message safely. RocketMQ carries a parent Thread notification.
+Repair discovers pending outbox records after lost hints or restarts. The embedded runtime uses the
+same records without MQ. The parent still commits the result's application with its checkpoint.
 
 `DelegationTarget.detached=true` admits a detached Job on the dedicated child Thread derived
 from the parent execution ID. That execution ID also identifies the Job. The privileged
-Backend operations `job` and `awaitJob` scope reads to the originating Thread. A wait is tied
-to an admitted `await_job` execution and its frozen arguments.
-The storage clock fixes the deadline on the first registration. The child's terminal
-transaction records the wait outcome and the originating Thread's scheduling work together.
+Backend operations `job`, `jobs`, `commandJob` and `awaitJob` are privileged and scoped to the
+originating Thread. `job` reads the latest admitted child Turn unless a specific Turn ID is
+supplied. The Job list applies its optional status filter to the scanned page and advances the
+cursor by scanned entries. `commandJob` records a stable receipt on the child Thread. `STEER`
+targets the active child Turn at a reasoning boundary. `ENQUEUE` admits another Turn on the same
+child Thread with the same Job identity. `CANCEL` cancels the selected child Turn.
+
+A wait is tied to an admitted `await_job` execution and its frozen arguments. The latest child Turn
+ID and the storage-clock deadline are fixed on the first registration. Parent-side delivery records the wait
+outcome and the originating Thread's scheduling work together.
 Timeout ends the wait. The child Turn owns the lifecycle of an admitted Job.
+
+The detached target freezes `wakeOnCompletion` at admission. The parent Thread retains
+the Job ID, child reference, terminal status, and a bounded preview until a reasoning
+checkpoint consumes the notice or applies the matching terminal `await_job` result.
+An idle, open Thread can admit an automatic Turn when wakeup is enabled. Its
+`turn.queued` event has `data.source = "background"`, and its `inputMessageId` is null.
+
+`INTERRUPT` requires the target Turn ID. Cancellation and replacement admission commit in
+one transaction. The replacement follows the child Thread's FIFO queue and runs after the
+old Turn settles. Terminal settlement closes pending interactions. If a background reporting
+Turn fails before applying a result, the result can trigger one more wakeup. Explicit
+cancellation leaves the result available to a later user Turn.

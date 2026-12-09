@@ -72,6 +72,8 @@ Flux<AguiEvent> events = Flux.using(
 
 `RunAgentInput` 由前端传入，包含 `threadId`、`runId`、`messages`、`tools`、`state`等。适配器内部完成消息转换、调用 Agent 流式 API，再把事件映射到 AG-UI。
 
+跨请求保留会话的 agent 则需要增量输入，见[会话历史](#会话历史)。
+
 ## 事件映射
 
 v2 正常链路以 `AgentEvent` 为输入，内置 converter 负责语义映射，未映射事件会回退为官方 `RAW` 事件。
@@ -256,6 +258,45 @@ AguiRuntimeContextResolver runtimeContextResolver() {
 ```
 
 `forwardedProps` 来自客户端请求体，适合传递 UI 选项或前端上下文。不要把它当作可信身份来源；服务端用户身份应由认证链路或服务端 resolver 注入。
+
+## 会话历史
+
+AgentScope 把 `RunAgentInput.messages` 当作增量输入处理：每次调用都把收到的消息追加到 agent 的会话里，没有任何逻辑拿它们和 agent 已持有的内容作比较。只有一种检查：开启了线程 journal 的 agent（`HarnessAgent` 默认开启）会略过 id 已被记录过的消息。请只发送当前这一轮的消息。每个请求新建的 agent 不持有会话，对它来说重发的历史就是会话本身。
+
+CopilotKit 每轮都会重发整个会话。请升级到 CopilotKit 1.73.1 或更高版本，用它的 `messageFilter` 选项决定每次 run 实际发送哪些消息；CopilotKit 会修复被过滤器拆开的 tool call 与 result 配对（参见 [CopilotKit 消息历史](https://docs.copilotkit.ai/backend/message-history)）：
+
+```tsx
+import { CopilotKit } from "@copilotkit/react-core/v2";
+
+<CopilotKit
+  runtimeUrl="/api/agui"
+  messageFilter={(messages) => messages.slice(-1)}
+>
+  <YourApp />
+</CopilotKit>
+```
+
+对于无法修改的前端，请注册 `InputMessageDeduplicationMiddleware`。它在 `onAgentStateReady` 中（时点在本次调用的 `AgentState` 就绪之后）把输入替换为 agent 尚未持有的消息；让 agent 继续等待的重放，则由 `onActing` 和 `onAgent` 结束：
+
+```java
+import io.agentscope.core.agui.middleware.InputMessageDeduplicationMiddleware;
+
+HarnessAgent agent = HarnessAgent.builder()
+    .name("assistant")
+    // ...
+    .middleware(new InputMessageDeduplicationMiddleware())
+    .build();
+```
+
+该中间件会在会话中客户端所能显示的最新 16 条消息里，找出最新的、被输入重复的那条消息，只把它在输入中的对应消息之后的部分交给 agent。它按以下特征在输入中辨认会话消息：消息携带的 tool call id、消息文本，以及消息没有文本时的消息 id；assistant 消息按内容匹配，因为流式返回给前端的消息 id 不是持久化的消息 id。仅凭用户消息的文本不足以认定重复，因为用户可能把同样的话再写一遍：只有客户端同时发来相同的消息 id，或输入在它前面也重复了回复或 tool call，才算重复。用户消息的附件还必须内容相同（按地址、数据或文件比较），所以文字相同但图片或文档不同的消息是新消息；附件无法比较时，只由消息 id 决定。没有重复会话内容的输入不会被裁剪。重发的 reasoning 消息会被丢弃。对应消息之后那一部分的开头（先跳过工具结果和审批），如果用户消息依次复制了框架加在被重复消息之后的消息，也就是文本相同、其余内容也相同，也会被丢弃；这类副本只会出现在按会话重建的历史里。新写的消息如果文本相同但其余内容不同，或者不在这个位置，就会被保留。工具结果只在 agent 等待它时才会送达，且只送达它等待的那些，无论客户端把它放在哪里；等待审批的调用所需的确认也是这样。当输入带来了新的用户消息、而某个工具调用仍在等待结果时，中间件会为该调用补上一条已取消的结果，让 agent 继续处理新消息，而不是拒绝这次调用。中间件只对以 `enablePendingToolRecovery(true)` 构建的 agent 这样做，这是 agent 自己用于处理没有结果的调用的开关。未开启时，本次运行会像未注册中间件时一样失败：调用继续等待，新消息也不会被保留。等待用户审批的调用保持原样：agent 仍处于暂停状态，直到收到确认。不带确认的 run 会失败，会话不变；确认到来时，该 run 里的其他消息不会被保留。agent 等待工具结果（而非等待审批）期间，如果重发的输入既没有带来结果，也没有带来新消息，中间件不会再次请求该调用：agent 会以 `TOOL_SUSPENDED` 结束这次调用，返回的结果指明仍在等待的调用；这些调用保持打开，直到客户端送来结果。AG-UI 的 run 随即结束，不会再为这些调用发出 tool call。完全不带消息的调用不在此列：agent 会像未注册中间件时一样继续执行等待中的调用。重发的输入没有带来新消息、且 agent 未在等待工具结果时，最后一条用户消息会以新的 id 再次交给 agent，由 agent 再回答一次。请只把它注册在跨请求保留会话的 agent 上。
+
+> **`server-side-memory: true` 迁移提示** —— 此前只要 `AgentResolver.hasMemory()` 报告存在服务端记忆，重发的历史就会被裁剪。该裁剪逻辑已移除：它按固定位置裁剪，并非对每个客户端都成立；agent 现在每轮都会收到完整的历史。注册 `InputMessageDeduplicationMiddleware` 即可只把新消息交给 agent。
+
+> **前端工具** —— 未注册该中间件时，重发的 tool call 会再次进入会话。在 `HarnessAgent` 上这会让本次运行失败：第一份副本仍在等待结果时，报 `Duplicate or missing tool call id`；调用已有结果之后，报 `Unresolved tool calls in model input`，因为重发的结果副本因 id 已被记录而被略过。旧结果换一个 id 重发时，报 `Tool result without matching call`。在 `ReActAgent` 上，agent 等待工具结果期间，带着更早一轮结果的重发会让本次运行以 `Invalid tool result IDs` 失败，且只要 agent 还在等待，之后每个带着该结果的请求都会同样失败。因此，会执行前端工具的前端需要只发送当前这一轮的消息，或者对接注册了该中间件的 agent——它只把 agent 正在等待的结果交给 agent。
+
+> **服务端工具调用** —— 服务端因工具调用而挂起的 run 仍需通过 `resume` 应答。中间件不能替代它：只有输入带来新的用户消息、且 agent 以 `enablePendingToolRecovery(true)` 构建时，中间件才会取消等待中的调用。
+
+> **重新生成与重试** —— AG-UI 没有用于重新生成的信号。前端的请求方式是：去掉想替换的那条回复后重发会话，会话便以那条用户消息结尾。对于没有带来新内容的重发，中间件会把 agent 会话中最后一条用户消息再交给 agent，因此重新生成的是最新那条回复，第一个回答仍留在会话里。中间件不会把这种输入与连同回复一起重发的完整会话区分开：对已经完成的 run 进行重试也会得到同样的处理，agent 会把最后一个问题再回答一遍。只重发到更早某个问题的会话，同样会再回答最后一个问题；如果那个问题已经不在被搜索的消息范围内，就没有消息算作重复，整段输入都会被当作新消息。尚未得到回答的问题不会再次交给 agent；agent 直接基于会话回答。
 
 ## Frontend Tools 与合并模式
 

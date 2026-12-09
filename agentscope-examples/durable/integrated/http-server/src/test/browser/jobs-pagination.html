@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Jobs page approval pagination test</title>
+<!-- Serve the module directory over HTTP and open this page to run the test. -->
+<iframe title="Jobs page"></iframe>
+<pre id="result">Running…</pre>
+<script type="module">
+const frame = document.querySelector("iframe");
+const result = document.querySelector("#result");
+
+function check(condition, message) {
+    if (!condition) throw new Error(message);
+}
+
+async function rendered(root, selector) {
+    const deadline = performance.now() + 5000;
+    while (performance.now() < deadline) {
+        const element = root.querySelector(selector);
+        if (element) return element;
+        await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    throw new Error("Missing " + selector);
+}
+
+try {
+    const loaded = new Promise(resolve => frame.addEventListener("load", resolve, { once: true }));
+    frame.src = "../../main/resources/static/jobs.html";
+    await loaded;
+    const page = frame.contentDocument;
+    const child = { session: { namespace: "demo", sessionId: "orders" }, threadId: "repair" };
+    const turns = Array.from({ length: 102 }, (_, i) => ({
+        turnId: String(i + 1), parent: { executionId: "job" },
+        status: i < 100 ? "SUCCEEDED" : i === 100 ? "WAITING" : "QUEUED"
+    }));
+    let response;
+    frame.contentWindow.EventSource = EventTarget;
+    frame.contentWindow.fetch = async (_, options) => Response.json({ result: api(JSON.parse(options.body)) });
+    function api({ operation, payload }) {
+        switch (operation) {
+            case "snapshot": return { cursor: "initial" };
+            case "listJobs": return { items: [{ jobId: "job" }], cursor: null };
+            case "getJob": {
+                const turn = turns.find(t => t.turnId === payload.turnId) ?? turns.at(-1);
+                return {
+                    jobId: "job", child: { thread: child, turnId: turn.turnId }, status: turn.status,
+                    output: null, interactionIds: turn.status === "WAITING" ? ["approval"] : []
+                };
+            }
+            case "listTurns": {
+                const start = payload.cursor === null ? 0 : Number(payload.cursor.slice("after-".length));
+                const end = start + Math.min(payload.limit, 100);
+                return { items: turns.slice(start, end), cursor: end < turns.length ? "after-" + end : null };
+            }
+            case "interactions":
+                check(payload.turnId === "101", "Inspected the wrong Turn");
+                return [{ id: "approval", kind: "confirmation", status: "pending" }];
+            case "control":
+                response = payload;
+                return {};
+            default: throw new Error("Unexpected operation " + operation);
+        }
+    }
+
+    page.querySelector("[name=sessionId]").value = child.session.sessionId;
+    page.querySelector("#scope").requestSubmit();
+    (await rendered(page, "#jobs button")).click();
+    const selector = await rendered(page, "#detail select");
+    check(selector.length === 102 && selector.value === "101", "Waiting Turn 101 must be selectable and active");
+    const approve = [...page.querySelectorAll("#detail button")].find(button => button.textContent === "Approve");
+    check(approve, "Missing approval action on Turn 101");
+    approve.click();
+    check(response?.threadId === child.threadId && response.command.turnId === "101"
+        && response.command.kind === "RESPOND" && response.command.target === "approval"
+        && response.command.value === true, "Approval did not target the pending interaction on Turn 101");
+    result.textContent = "PASS";
+} catch (error) {
+    result.textContent = "FAIL: " + error.message;
+    throw error;
+}
+</script>
+</html>

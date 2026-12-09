@@ -42,9 +42,45 @@ OpenAIChatModel model = OpenAIChatModel.builder()
 
 收到 `[DONE]` 帧，或所有请求的候选项都有结束原因且 HTTP 响应体结束时，流式调用才成功完成。提前结束会报告模型调用失败，Durable 可按已有策略恢复。
 
-OpenAI 默认传输每 10 秒发送一次 HTTP/2 PING，探测被网关静默丢弃的连接。连接层默认每次只发一个 POST，模型层默认也只尝试一次。提高模型尝试上限后，只对 HTTP 429 响应进行模型层重试。断连、超时和 5xx 会返回给调用方，Durable 可按自身恢复策略和预算处理。
+AgentScope Core 自带 Reactor Netty 作为默认 HTTP 传输。OpenAI 通过它非阻塞读取模型流。传输对 10 秒内无入站数据的 HTTP/2 连接进行 PING 探测，并设置首段和分段间隔超时。每行流式数据支持最多 4 MiB 的 UTF-8 内容。连接层默认每次只发一个 POST。模型层默认只尝试一次，提高尝试上限后只对 HTTP 429 重试。Durable 可按自身恢复策略和预算处理断连、超时和 5xx。
 
-Java 调用方可从 `OpenAIChatModel.httpTransportDefaults()` 开始定制，并将配置传给 `OpenAIChatModel.Builder.httpTransportConfig(...)`。显式传入的传输和工厂覆盖项使用自身的连接配置。PING 间隔可按读取超时调整，设为零可关闭 PING。
+可从 `OpenAIChatModel.httpTransportDefaults()` 开始定制 `.httpTransportConfig(...)`。PING 间隔设为零可关闭 PING。通过 `.proxy(...)` 配置 HTTP 代理时，代理需支持 CONNECT 隧道。显式传入的 `.httpTransport(...)` 优先，应用级工厂覆盖在 builder 使用默认传输时生效。
+
+## 拒绝响应
+
+当 Chat Completions 响应包含 `message.refusal` 或流式 `delta.refusal` 时，拒绝文本会保留为助手文本，流式片段按顺序拼接。如果普通 `content` 和 `refusal` 同时出现，两者都会保留，同一响应或分片内先放 `content`。
+
+包含非空拒绝文本的响应会在 `ChatResponse` 元数据中设置 `openai.refusal=true`。该标记也会传递到 `call()` 或 `streamEvents()` 返回的最终 `Msg`：
+
+```java
+boolean refused = Boolean.TRUE.equals(reply.getMetadata().get("openai.refusal"));
+String text = reply.getTextContent();
+```
+
+模型返回的结束原因保持原样。这项处理不改变结构化输出校验及重试策略。
+
+## 推理元数据隔离
+
+`OpenAIChatModel` 会在助手响应中写入轻量级来源元数据（`_model_provider`、`_model_name` 和哈希后的 `_model_endpoint` 指纹；未设置 `baseUrl` 时统一按 `https://api.openai.com/v1` 计算）。发送请求时，`OpenAIChatFormatter` 和 `OpenAIMultiAgentFormatter` 仅在来源与目标 `(provider, model, endpoint)` 一致、消息不在重置边界之前且 `reasoning_details[].type` 合法时，才回放模型绑定的推理元数据（`reasoning_details` 与工具调用 `thought_signature`）；否则仅在请求级 DTO 副本上剥离这些字段，保留可迁移的 `reasoning_content`、文本内容、工具调用和持久化历史 `Msg`。
+
+如果同模型同端点在产生首个输出前仍以 HTTP 400 拒绝回放的推理元数据（例如 `invalid_encrypted_content`），`OpenAIChatModel` 会在剥离模型绑定推理元数据后自动重试一次，并在修复后的响应上写入 `_reasoning_replay_reset=true`。
+
+### 升级前挂起签名工具调用的迁移路径
+
+在引入来源标记之前持久化的历史不包含 `_model_*` 元数据，默认无法通过来源校验。若会话在升级前暂停在工具调用中间，且目标模型在下次提交工具结果时要求保留 `thought_signature`，可在恢复该会话前按其升级前的真实 `(provider, model, endpoint)` 对挂起调用执行回填：
+
+```java
+import io.agentscope.core.model.ModelProvenance;
+import io.agentscope.extensions.model.openai.formatter.OpenAIReasoningReplayPolicy;
+
+List<Msg> upgraded = ModelProvenance.backfillPendingToolCallProvenance(
+    persistedMessages,
+    OpenAIReasoningReplayPolicy.PROVIDER_OPENAI,
+    previousModelName,
+    OpenAIReasoningReplayPolicy.endpointFingerprint(previousBaseUrl));
+```
+
+由于来源标记绑定在会话自身的挂起工具调用上而非目标模型实例上，在同模型同端点恢复时会保留签名，而路由到任意无关模型或端点时都会被安全剥离。
 
 ## Spring Boot
 
