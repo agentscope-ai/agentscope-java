@@ -31,13 +31,13 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -53,8 +53,8 @@ import org.slf4j.LoggerFactory;
  * no live sandbox between calls, so task records are persisted on the host workspace instead of
  * inside the sandbox — see the task-record routing in {@code WorkspaceManager}.
  *
- * <p>The in-memory {@code localTasks} map is keyed by {@code "<sessionId>:<taskId>"} to preserve
- * session isolation when multiple sessions coexist in the same process.
+ * <p>The in-memory {@code localTasks} map is keyed by workspace namespace, session ID and task ID
+ * so local handles follow the same isolation scope as persisted task records.
  *
  * <p>Distributed semantics:
  *
@@ -109,23 +109,21 @@ public class WorkspaceTaskRepository implements TaskRepository {
     private volatile RemoteSubagentTransport transport;
 
     /**
-     * In-memory local task handles. Keyed by {@code "<sessionId>:<taskId>"} to provide session
-     * isolation when multiple parent sessions are active in the same JVM process.
+     * In-memory local task handles, isolated by workspace namespace and parent session.
      */
-    private final Map<String, BackgroundTask> localTasks = new ConcurrentHashMap<>();
+    private final Map<LocalTaskKey, BackgroundTask> localTasks = new ConcurrentHashMap<>();
 
     /**
-     * Maps {@code localKey} → {@code sessionId} so the heartbeat can iterate running tasks without
-     * needing to parse the composite key string.
+     * Maps {@code localKey} → {@code sessionId} for heartbeat updates of running tasks.
      */
-    private final Map<String, String> localTaskSessionIds = new ConcurrentHashMap<>();
+    private final Map<LocalTaskKey, String> localTaskSessionIds = new ConcurrentHashMap<>();
 
     /**
      * Maps {@code localKey} → {@link RuntimeContext} captured at {@code putTask} time so the
      * background future and the heartbeat thread can persist task state under the originating
      * user's namespace.
      */
-    private final Map<String, RuntimeContext> localTaskContexts = new ConcurrentHashMap<>();
+    private final Map<LocalTaskKey, RuntimeContext> localTaskContexts = new ConcurrentHashMap<>();
 
     private final ExecutorService executor;
     private final boolean ownsExecutor;
@@ -287,7 +285,11 @@ public class WorkspaceTaskRepository implements TaskRepository {
         RuntimeContext capturedRc = rc != null ? rc : RuntimeContext.empty();
         TaskRecord record = new TaskRecord(taskId, subAgentId, parentAgentId, sessionId, null);
         record.setStatus(TaskStatus.PENDING);
+        record.setWakeOnCompletion(spec.wakeOnCompletion());
         if (spec instanceof TaskRunSpec.RemoteTaskRunSpec remote) {
+            if (Boolean.TRUE.equals(capturedRc.get(SUPPRESS_COMPLETION_CALLBACK))) {
+                record.setCompletionCallbackSuppressed(true);
+            }
             record.setTransportType(TRANSPORT_AGENT_PROTOCOL);
             record.setRemoteBaseUrl(remote.baseUrl());
             record.setRemoteHeaders(
@@ -297,7 +299,7 @@ public class WorkspaceTaskRepository implements TaskRepository {
         }
         persistRecord(capturedRc, sessionId, record);
 
-        String localKey = localKey(sessionId, taskId);
+        LocalTaskKey localKey = localKey(capturedRc, sessionId, taskId);
         CompletableFuture<String> future;
 
         if (spec instanceof TaskRunSpec.AdoptedTaskRunSpec adopted) {
@@ -308,23 +310,36 @@ public class WorkspaceTaskRepository implements TaskRepository {
             final String sid = sessionId;
             future.whenComplete(
                     (result, err) -> {
-                        if (err != null) {
-                            Throwable cause =
-                                    err instanceof java.util.concurrent.CompletionException
-                                            ? err.getCause()
-                                            : err;
-                            String errMsg =
-                                    cause != null && cause.getMessage() != null
-                                            ? cause.getMessage()
-                                            : (cause != null
-                                                    ? cause.getClass().getSimpleName()
-                                                    : err.getClass().getSimpleName());
-                            updateStatus(capturedRc, sid, taskId, TaskStatus.FAILED, null, errMsg);
-                            fireCompletionCallback(capturedRc, taskId, subAgentId, sid, null);
+                        if (adopted.future().isCancelled()) {
+                            settleAndNotify(
+                                    capturedRc,
+                                    sid,
+                                    taskId,
+                                    subAgentId,
+                                    TaskStatus.CANCELLED,
+                                    null,
+                                    null,
+                                    adopted.wakeOnCompletion());
+                        } else if (err != null) {
+                            settleAndNotify(
+                                    capturedRc,
+                                    sid,
+                                    taskId,
+                                    subAgentId,
+                                    TaskStatus.FAILED,
+                                    null,
+                                    failureMessage(err),
+                                    adopted.wakeOnCompletion());
                         } else {
-                            updateStatus(
-                                    capturedRc, sid, taskId, TaskStatus.COMPLETED, result, null);
-                            fireCompletionCallback(capturedRc, taskId, subAgentId, sid, result);
+                            settleAndNotify(
+                                    capturedRc,
+                                    sid,
+                                    taskId,
+                                    subAgentId,
+                                    TaskStatus.COMPLETED,
+                                    result,
+                                    null,
+                                    adopted.wakeOnCompletion());
                         }
                     });
         } else if (spec instanceof TaskRunSpec.LocalTaskRunSpec local) {
@@ -332,11 +347,7 @@ public class WorkspaceTaskRepository implements TaskRepository {
                     CompletableFuture.supplyAsync(
                             () ->
                                     runLocalSupplier(
-                                            capturedRc,
-                                            sessionId,
-                                            taskId,
-                                            subAgentId,
-                                            local.execution()),
+                                            capturedRc, sessionId, taskId, subAgentId, local),
                             executor);
         } else if (spec instanceof TaskRunSpec.RemoteTaskRunSpec remote) {
             future =
@@ -361,12 +372,23 @@ public class WorkspaceTaskRepository implements TaskRepository {
         return bgTask;
     }
 
+    // Match the failure exposed by BackgroundTask.getError() so live reads, delivery,
+    // and reads after repository restoration preserve the same primary error text.
+    private static String failureMessage(Throwable failure) {
+        Throwable exposed =
+                failure instanceof CompletionException ? failure : new CompletionException(failure);
+        if (exposed.getCause() instanceof Exception cause) exposed = cause;
+        return exposed.getMessage() != null
+                ? exposed.getMessage()
+                : exposed.getClass().getSimpleName();
+    }
+
     private String runLocalSupplier(
             RuntimeContext rc,
             String sessionId,
             String taskId,
             String subAgentId,
-            Supplier<String> taskExecution) {
+            TaskRunSpec.LocalTaskRunSpec local) {
         Optional<TaskRecord> latest =
                 workspaceManager.readTaskRecord(rc, parentAgentId, sessionId, taskId);
         if (latest.isPresent() && latest.get().isCancelRequested()) {
@@ -376,21 +398,36 @@ public class WorkspaceTaskRepository implements TaskRepository {
 
         updateStatus(rc, sessionId, taskId, TaskStatus.RUNNING, null, null);
         try {
-            String result = taskExecution.get();
+            String result = local.execution().get();
             Optional<TaskRecord> afterRun =
                     workspaceManager.readTaskRecord(rc, parentAgentId, sessionId, taskId);
             if (afterRun.isPresent() && afterRun.get().isCancelRequested()) {
                 markCancelled(rc, sessionId, taskId);
                 return null;
             }
-            updateStatus(rc, sessionId, taskId, TaskStatus.COMPLETED, result, null);
-            fireCompletionCallback(rc, taskId, subAgentId, sessionId, result);
+            settleAndNotify(
+                    rc,
+                    sessionId,
+                    taskId,
+                    subAgentId,
+                    TaskStatus.COMPLETED,
+                    result,
+                    null,
+                    local.wakeOnCompletion());
             return result;
         } catch (Exception e) {
-            String errMsg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-            updateStatus(rc, sessionId, taskId, TaskStatus.FAILED, null, errMsg);
-            fireCompletionCallback(rc, taskId, subAgentId, sessionId, null);
-            throw e instanceof RuntimeException re ? re : new RuntimeException(e);
+            RuntimeException failure =
+                    e instanceof RuntimeException re ? re : new RuntimeException(e);
+            settleAndNotify(
+                    rc,
+                    sessionId,
+                    taskId,
+                    subAgentId,
+                    TaskStatus.FAILED,
+                    null,
+                    failureMessage(failure),
+                    local.wakeOnCompletion());
+            throw failure;
         }
     }
 
@@ -417,14 +454,30 @@ public class WorkspaceTaskRepository implements TaskRepository {
             }
             String result = pollRemoteUntilDone(rc, sessionId, taskId, target);
             if (result != null) {
-                fireCompletionCallback(rc, taskId, subAgentId, sessionId, result);
+                settleAndNotify(
+                        rc,
+                        sessionId,
+                        taskId,
+                        subAgentId,
+                        TaskStatus.COMPLETED,
+                        result,
+                        null,
+                        remote.wakeOnCompletion());
             }
             return result;
         } catch (Exception e) {
-            String errMsg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-            updateStatus(rc, sessionId, taskId, TaskStatus.FAILED, null, errMsg);
-            fireCompletionCallback(rc, taskId, subAgentId, sessionId, null);
-            throw e instanceof RuntimeException re ? re : new RuntimeException(e);
+            RuntimeException failure =
+                    e instanceof RuntimeException re ? re : new RuntimeException(e);
+            settleAndNotify(
+                    rc,
+                    sessionId,
+                    taskId,
+                    subAgentId,
+                    TaskStatus.FAILED,
+                    null,
+                    failureMessage(failure),
+                    remote.wakeOnCompletion());
+            throw failure;
         }
     }
 
@@ -524,7 +577,7 @@ public class WorkspaceTaskRepository implements TaskRepository {
 
     @Override
     public BackgroundTask getTask(RuntimeContext rc, String sessionId, String taskId) {
-        BackgroundTask local = localTasks.get(localKey(sessionId, taskId));
+        BackgroundTask local = localTasks.get(localKey(rc, sessionId, taskId));
         if (local != null) {
             return local;
         }
@@ -545,17 +598,7 @@ public class WorkspaceTaskRepository implements TaskRepository {
 
         List<BackgroundTask> result = new ArrayList<>();
         for (TaskRecord wsRecord : records) {
-            String key = localKey(sessionId, wsRecord.getTaskId());
-            BackgroundTask local = localTasks.get(key);
-            // Use local handle if available (live status); otherwise fall back to workspace record.
-            // Never override a terminal workspace status with a local RUNNING state from an old
-            // handle.
-            BackgroundTask effective;
-            if (local != null && !wsRecord.getStatus().isTerminal()) {
-                effective = local;
-            } else {
-                effective = syntheticTask(effRc, wsRecord);
-            }
+            BackgroundTask effective = effectiveTask(effRc, sessionId, wsRecord);
             if (filter == null || effective.getTaskStatus() == filter) {
                 result.add(effective);
             }
@@ -563,12 +606,47 @@ public class WorkspaceTaskRepository implements TaskRepository {
         return result;
     }
 
+    /**
+     * Builds the summary view from a single {@code listTaskRecords} read. Delivery status comes
+     * from the same snapshot, so the number of whole-file reads does not grow with the task count
+     * (#4459). Nothing is cached between calls, so a subsequent summary sees newly delivered
+     * tasks.
+     */
+    @Override
+    public List<TaskSummaryEntry> listTaskSummary(RuntimeContext rc, String sessionId) {
+        RuntimeContext effRc = rc != null ? rc : RuntimeContext.empty();
+        Collection<TaskRecord> records =
+                workspaceManager.listTaskRecords(effRc, parentAgentId, sessionId);
+        List<TaskSummaryEntry> entries = new ArrayList<>(records.size());
+        for (TaskRecord wsRecord : records) {
+            entries.add(
+                    new TaskSummaryEntry(
+                            effectiveTask(effRc, sessionId, wsRecord), wsRecord.isDelivered()));
+        }
+        return entries;
+    }
+
+    /**
+     * Resolves the task to expose for a persisted record: the live local handle while the record
+     * is non-terminal, otherwise a synthetic handle backed by the stored state. Never override a
+     * terminal workspace status with a local RUNNING state from an old handle.
+     */
+    private BackgroundTask effectiveTask(
+            RuntimeContext effRc, String sessionId, TaskRecord wsRecord) {
+        LocalTaskKey key = localKey(effRc, sessionId, wsRecord.getTaskId());
+        BackgroundTask local = localTasks.get(key);
+        if (local != null && !wsRecord.getStatus().isTerminal()) {
+            return local;
+        }
+        return syntheticTask(effRc, wsRecord);
+    }
+
     @Override
     public boolean cancelTask(RuntimeContext rc, String sessionId, String taskId) {
         RuntimeContext effRc = rc != null ? rc : RuntimeContext.empty();
         boolean found = false;
 
-        BackgroundTask local = localTasks.get(localKey(sessionId, taskId));
+        BackgroundTask local = localTasks.get(localKey(effRc, sessionId, taskId));
         if (local != null) {
             found = true;
         }
@@ -793,7 +871,7 @@ public class WorkspaceTaskRepository implements TaskRepository {
                 String sid = record.getParentSessionId();
                 String tid = record.getTaskId();
                 // Skip if this node still has an active local future — heartbeat is live.
-                String key = localKey(sid, tid);
+                LocalTaskKey key = localKey(scoped.context(), sid, tid);
                 BackgroundTask local = localTasks.get(key);
                 if (local != null && !local.isCompleted()) {
                     continue;
@@ -820,9 +898,13 @@ public class WorkspaceTaskRepository implements TaskRepository {
 
     // ---- private helpers ----
 
-    private static String localKey(String sessionId, String taskId) {
-        String s = sessionId != null ? sessionId : "_";
-        return s + ":" + taskId;
+    private record LocalTaskKey(List<String> namespace, String sessionId, String taskId) {}
+
+    private LocalTaskKey localKey(RuntimeContext rc, String sessionId, String taskId) {
+        return new LocalTaskKey(
+                workspaceManager.taskStorageNamespace(rc, parentAgentId, sessionId),
+                sessionId,
+                taskId);
     }
 
     private void persistRecord(RuntimeContext rc, String sessionId, TaskRecord record) {
@@ -852,7 +934,12 @@ public class WorkspaceTaskRepository implements TaskRepository {
         return existing;
     }
 
-    private synchronized void updateStatus(
+    /**
+     * Returns the status on record after the call: the existing status when a guard applies or
+     * {@link WorkspaceManager#writeTaskRecord} fails, {@code status} once the write lands, or
+     * {@code null} when no record is readable.
+     */
+    private synchronized TaskStatus updateStatus(
             RuntimeContext rc,
             String sessionId,
             String taskId,
@@ -867,14 +954,14 @@ public class WorkspaceTaskRepository implements TaskRepository {
         if (existing.isPresent()
                 && existing.get().getStatus() != null
                 && existing.get().getStatus().isTerminal()) {
-            return;
+            return existing.get().getStatus();
         }
         // Guard 2: if cancellation has been requested but the workspace record has not yet reached
         // a terminal state (e.g. heartbeat races cancelTask()), refuse to persist non-terminal
         // updates. This stops the heartbeat from writing RUNNING back over a record whose
         // cancelRequested flag was just set by cancelTask().
         if (!status.isTerminal() && existing.isPresent() && existing.get().isCancelRequested()) {
-            return;
+            return existing.get().getStatus();
         }
         TaskRecord record =
                 existing.orElseGet(
@@ -893,6 +980,71 @@ public class WorkspaceTaskRepository implements TaskRepository {
             record.setErrorMessage(error);
         }
         persistRecord(rc, sessionId, record);
+        // writeTaskRecord is best-effort: storage failures are logged and swallowed, so only a
+        // read-back proves which status the task now exposes.
+        return workspaceManager
+                .readTaskRecord(rc, parentAgentId, sessionId, taskId)
+                .map(TaskRecord::getStatus)
+                .orElse(null);
+    }
+
+    /**
+     * Persists a terminal state and reports the status that is actually on record. When
+     * cancellation races a settlement, {@link #updateStatus} keeps the record's CANCELLED status,
+     * so the callback must also report CANCELLED — announcing FAILED for a task the user just
+     * cancelled would invite the parent agent to retry it. When the terminal write does not land,
+     * no terminal status is announced: the result of a completed task exists only in memory and is
+     * handed over with the on-record status, while an unrecorded failure or cancellation has
+     * nothing to deliver and stays silent.
+     */
+    private void settleAndNotify(
+            RuntimeContext rc,
+            String sessionId,
+            String taskId,
+            String subAgentId,
+            TaskStatus status,
+            String result,
+            String errorMessage,
+            Boolean wakeOnCompletion) {
+        TaskStatus effective = updateStatus(rc, sessionId, taskId, status, result, errorMessage);
+        if (effective == null) {
+            log.warn(
+                    "Task {} settlement notification withheld for session {}: no record is"
+                            + " readable",
+                    taskId,
+                    sessionId);
+            return;
+        }
+        if (!effective.isTerminal()) {
+            log.warn(
+                    "Task {} status {} was not persisted for session {} (on record: {})",
+                    taskId,
+                    status,
+                    sessionId,
+                    effective);
+            if (status == TaskStatus.COMPLETED) {
+                fireCompletionCallback(
+                        rc,
+                        taskId,
+                        subAgentId,
+                        sessionId,
+                        effective,
+                        result,
+                        null,
+                        wakeOnCompletion);
+            }
+            return;
+        }
+        boolean asPersisted = effective == status;
+        fireCompletionCallback(
+                rc,
+                taskId,
+                subAgentId,
+                sessionId,
+                effective,
+                asPersisted ? result : null,
+                asPersisted ? errorMessage : null,
+                wakeOnCompletion);
     }
 
     private void markCancelled(RuntimeContext rc, String sessionId, String taskId) {
@@ -927,8 +1079,22 @@ public class WorkspaceTaskRepository implements TaskRepository {
                     // multiple concurrent pollers for the same remote task.
                     String sid =
                             record.getParentSessionId() != null ? record.getParentSessionId() : "";
-                    String lk = localKey(sid, record.getTaskId());
+                    LocalTaskKey lk = localKey(rc, sid, record.getTaskId());
                     RuntimeContext capturedRc = rc != null ? rc : RuntimeContext.empty();
+                    RuntimeContext completionContext =
+                            Boolean.TRUE.equals(record.getCompletionCallbackSuppressed())
+                                    ? RuntimeContext.builder(capturedRc)
+                                            .put(SUPPRESS_COMPLETION_CALLBACK, true)
+                                            .build()
+                                    : capturedRc;
+                    TaskRunSpec.RemoteTaskRunSpec remote =
+                            new TaskRunSpec.RemoteTaskRunSpec(
+                                    record.getRemoteBaseUrl(),
+                                    record.getRemoteHeaders(),
+                                    record.getSubAgentId(),
+                                    "",
+                                    RemoteSubmitContext.empty(),
+                                    record.getWakeOnCompletion());
                     BackgroundTask cached =
                             localTasks.computeIfAbsent(
                                     lk,
@@ -937,23 +1103,11 @@ public class WorkspaceTaskRepository implements TaskRepository {
                                                 CompletableFuture.supplyAsync(
                                                         () ->
                                                                 runRemoteTask(
-                                                                        capturedRc,
+                                                                        completionContext,
                                                                         sid,
                                                                         record.getTaskId(),
                                                                         record.getSubAgentId(),
-                                                                        new TaskRunSpec
-                                                                                .RemoteTaskRunSpec(
-                                                                                record
-                                                                                        .getRemoteBaseUrl(),
-                                                                                record
-                                                                                                        .getRemoteHeaders()
-                                                                                                != null
-                                                                                        ? record
-                                                                                                .getRemoteHeaders()
-                                                                                        : Map.of(),
-                                                                                record
-                                                                                        .getSubAgentId(),
-                                                                                ""),
+                                                                        remote,
                                                                         false),
                                                         executor);
                                         return new BackgroundTask(
@@ -972,14 +1126,29 @@ public class WorkspaceTaskRepository implements TaskRepository {
     }
 
     private void fireCompletionCallback(
-            RuntimeContext rc, String taskId, String subAgentId, String sessionId, String result) {
+            RuntimeContext rc,
+            String taskId,
+            String subAgentId,
+            String sessionId,
+            TaskStatus status,
+            String result,
+            String errorMessage,
+            Boolean wakeOnCompletion) {
         TaskCompletionCallback cb = this.completionCallback;
         if (cb == null
                 || (rc != null && Boolean.TRUE.equals(rc.get(SUPPRESS_COMPLETION_CALLBACK)))) {
             return;
         }
         try {
-            cb.onCompleted(rc, taskId, subAgentId, sessionId, result);
+            cb.onSettled(
+                    rc,
+                    taskId,
+                    subAgentId,
+                    sessionId,
+                    status,
+                    result,
+                    errorMessage,
+                    wakeOnCompletion);
         } catch (Exception e) {
             log.warn("TaskCompletionCallback failed for task {}: {}", taskId, e.getMessage(), e);
         }

@@ -31,6 +31,7 @@ import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentEventType;
 import io.agentscope.core.event.AgentStartEvent;
 import io.agentscope.core.event.TextBlockDeltaEvent;
+import io.agentscope.core.journal.InMemoryThreadJournalStore;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
@@ -60,6 +61,14 @@ import reactor.core.publisher.Flux;
  * <p>Mirrors {@link HarnessAgentSubagentStreamTest} but exercises the {@code streamEvents()}
  * ({@code Flux<AgentEvent>}) path instead of the deprecated {@code stream()} ({@code Flux<Event>})
  * path.
+ *
+ * <p>Every agent in this class runs on an ephemeral {@link InMemoryThreadJournalStore}. The tests
+ * assert the {@code source} of forwarded child events, not journal persistence, and the default
+ * workspace journal is SQLite on Windows: the class took a median 11.04s there (p90 28.37s)
+ * against 0.70s on ubuntu between 2026-12-02 and 2026-12-08. In #3570 (2026-12-04, windows-latest)
+ * {@code streamEvents_childEventsForwardedWithSource_underAsyncToolMiddleware} took 129.1s and
+ * carried AGENT_START but no AGENT_END, which is what {@code AsyncToolMiddleware} produces once the
+ * 30s {@code asyncToolTimeout} has passed.
  */
 @HarnessQuiescence
 class HarnessAgentSubagentStreamEventsTest {
@@ -142,6 +151,8 @@ class HarnessAgentSubagentStreamEventsTest {
                                                 childId,
                                                 "task",
                                                 "research X",
+                                                "reusable",
+                                                true,
                                                 "timeout_seconds",
                                                 60))))
                 .thenReturn(
@@ -160,6 +171,7 @@ class HarnessAgentSubagentStreamEventsTest {
                         .name("parent")
                         .model(model)
                         .workspace(workspace)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
                         .abstractFilesystem(new LocalFilesystem(workspace))
                         .build();
 
@@ -237,6 +249,8 @@ class HarnessAgentSubagentStreamEventsTest {
                                                 childId,
                                                 "task",
                                                 "research first",
+                                                "reusable",
+                                                true,
                                                 "timeout_seconds",
                                                 60))))
                 .thenReturn(Flux.just(stopChunk("c1", "first complete")))
@@ -251,6 +265,8 @@ class HarnessAgentSubagentStreamEventsTest {
                                                 childId,
                                                 "task",
                                                 "research second",
+                                                "reusable",
+                                                true,
                                                 "timeout_seconds",
                                                 60))))
                 .thenReturn(Flux.just(stopChunk("c2", "second complete")))
@@ -261,6 +277,7 @@ class HarnessAgentSubagentStreamEventsTest {
                         .name("parent")
                         .model(model)
                         .workspace(workspace)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
                         .abstractFilesystem(new LocalFilesystem(workspace))
                         .build();
 
@@ -323,18 +340,28 @@ class HarnessAgentSubagentStreamEventsTest {
                                         "parent",
                                         "agent_spawn",
                                         Map.of(
-                                                "agent_id", "planner",
-                                                "task", "delegate research",
-                                                "timeout_seconds", 60))))
+                                                "agent_id",
+                                                "planner",
+                                                "task",
+                                                "delegate research",
+                                                "reusable",
+                                                false,
+                                                "timeout_seconds",
+                                                60))))
                 .thenReturn(
                         Flux.just(
                                 toolCallChunk(
                                         "planner",
                                         "agent_spawn",
                                         Map.of(
-                                                "agent_id", "researcher",
-                                                "task", "research",
-                                                "timeout_seconds", 60))))
+                                                "agent_id",
+                                                "researcher",
+                                                "task",
+                                                "research",
+                                                "reusable",
+                                                false,
+                                                "timeout_seconds",
+                                                60))))
                 .thenReturn(Flux.just(stopChunk("researcher", "research complete")))
                 .thenReturn(Flux.just(stopChunk("planner", "planning complete")))
                 .thenReturn(Flux.just(stopChunk("parent", "all complete")));
@@ -346,6 +373,7 @@ class HarnessAgentSubagentStreamEventsTest {
                         .name("parent")
                         .model(model)
                         .workspace(workspace)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
                         .abstractFilesystem(new LocalFilesystem(workspace))
                         .subagentFactory(
                                 "planner",
@@ -354,6 +382,8 @@ class HarnessAgentSubagentStreamEventsTest {
                                                 .name("planner")
                                                 .model(model)
                                                 .workspace(plannerWorkspace)
+                                                .threadJournalStore(
+                                                        new InMemoryThreadJournalStore())
                                                 .abstractFilesystem(
                                                         new LocalFilesystem(plannerWorkspace))
                                                 .subagentFactory(
@@ -364,6 +394,8 @@ class HarnessAgentSubagentStreamEventsTest {
                                                                         .model(model)
                                                                         .workspace(
                                                                                 researcherWorkspace)
+                                                                        .threadJournalStore(
+                                                                                new InMemoryThreadJournalStore())
                                                                         .abstractFilesystem(
                                                                                 new LocalFilesystem(
                                                                                         researcherWorkspace))
@@ -448,6 +480,8 @@ class HarnessAgentSubagentStreamEventsTest {
                                                 childId,
                                                 "task",
                                                 "research X",
+                                                "reusable",
+                                                true,
                                                 "timeout_seconds",
                                                 60))))
                 .thenReturn(
@@ -469,6 +503,7 @@ class HarnessAgentSubagentStreamEventsTest {
                         .name("parent")
                         .model(model)
                         .workspace(workspace)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
                         .abstractFilesystem(new LocalFilesystem(workspace))
                         .asyncToolTimeout(Duration.ofSeconds(30))
                         .build();
@@ -544,6 +579,8 @@ class HarnessAgentSubagentStreamEventsTest {
                                                 childId,
                                                 "task",
                                                 "format data",
+                                                "reusable",
+                                                true,
                                                 "timeout_seconds",
                                                 60))))
                 .thenReturn(Flux.just(stopChunk("c1", "formatted")))
@@ -554,6 +591,7 @@ class HarnessAgentSubagentStreamEventsTest {
                         .name("parent")
                         .model(model)
                         .workspace(workspace)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
                         .abstractFilesystem(new LocalFilesystem(workspace))
                         .build();
 
@@ -611,6 +649,8 @@ class HarnessAgentSubagentStreamEventsTest {
                                                 childId,
                                                 "task",
                                                 "analyse data",
+                                                "reusable",
+                                                true,
                                                 "timeout_seconds",
                                                 60))))
                 .thenReturn(Flux.just(stopChunk("c1", "analysis complete")))
@@ -621,6 +661,7 @@ class HarnessAgentSubagentStreamEventsTest {
                         .name("parent")
                         .model(model)
                         .workspace(workspace)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
                         .abstractFilesystem(new LocalFilesystem(workspace))
                         .build();
 
@@ -691,6 +732,8 @@ class HarnessAgentSubagentStreamEventsTest {
                                                 childId,
                                                 "task",
                                                 "help with X",
+                                                "reusable",
+                                                true,
                                                 "timeout_seconds",
                                                 60))))
                 .thenReturn(Flux.just(stopChunk("c1", "helped")))
@@ -701,6 +744,7 @@ class HarnessAgentSubagentStreamEventsTest {
                         .name("parent")
                         .model(model)
                         .workspace(workspace)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
                         .abstractFilesystem(new LocalFilesystem(workspace))
                         .build();
 

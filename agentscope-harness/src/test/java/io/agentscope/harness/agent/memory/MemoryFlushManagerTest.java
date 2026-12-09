@@ -20,16 +20,24 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.message.DocumentBlock;
+import io.agentscope.core.message.FileIdSource;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultState;
+import io.agentscope.core.message.URLSource;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.harness.agent.memory.compaction.ConversationCompactor;
+import io.agentscope.harness.agent.workspace.WorkspaceConstants;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.nio.file.Path;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
@@ -74,6 +82,98 @@ class MemoryFlushManagerTest {
         }
 
         assertTrue(model.inputs.isEmpty());
+    }
+
+    @Test
+    void flushMemories_keepsDocumentReferences() {
+        RecordingModel model = new RecordingModel();
+        RuntimeContext rc = RuntimeContext.builder().sessionId("session-1").build();
+
+        Msg userMessage =
+                Msg.builder()
+                        .role(MsgRole.USER)
+                        .content(
+                                List.of(
+                                        TextBlock.builder()
+                                                .text("summarize the attachment")
+                                                .build(),
+                                        DocumentBlock.builder()
+                                                .name("q3.pdf")
+                                                .mimeType("application/pdf")
+                                                .source(new FileIdSource("dashscope", "file-42"))
+                                                .build()))
+                        .build();
+        Msg toolMessage =
+                Msg.builder()
+                        .role(MsgRole.TOOL)
+                        .content(
+                                ToolResultBlock.builder()
+                                        .id("call-fetch")
+                                        .name("fetch_report")
+                                        .output(
+                                                List.of(
+                                                        TextBlock.builder().text("fetched").build(),
+                                                        DocumentBlock.builder()
+                                                                .name("spec.docx")
+                                                                .mimeType("application/msword")
+                                                                .source(
+                                                                        new URLSource(
+                                                                                "https://example.com/spec.docx"))
+                                                                .build()))
+                                        .state(ToolResultState.SUCCESS)
+                                        .build())
+                        .build();
+
+        try (WorkspaceManager workspaceManager = new WorkspaceManager(workspace)) {
+            MemoryFlushManager flushManager = new MemoryFlushManager(workspaceManager, model);
+
+            flushManager.flushMemories(rc, List.of(userMessage, toolMessage)).block();
+        }
+
+        String userPrompt = model.userPrompt(0);
+        assertTrue(
+                userPrompt.contains(
+                        "[document: q3.pdf, application/pdf, provider file id: file-42"
+                                + " (dashscope)]"),
+                "user-attached documents must reach the flush prompt: " + userPrompt);
+        assertTrue(
+                userPrompt.contains(
+                        "[document: spec.docx, application/msword, url:"
+                                + " https://example.com/spec.docx]"),
+                "tool-result documents must reach the flush prompt: " + userPrompt);
+    }
+
+    @Test
+    void flushMemories_capsOversizedMemoryAndDailyLedger() {
+        RecordingModel model = new RecordingModel();
+        RuntimeContext rc = RuntimeContext.builder().sessionId("session-1").build();
+        String filler = "x".repeat(MemoryFlushManager.MAX_CONTEXT_CHARS * 2);
+        String dailyRelPath =
+                WorkspaceConstants.MEMORY_DIR
+                        + "/"
+                        + LocalDate.now().format(DateTimeFormatter.ISO_LOCAL_DATE)
+                        + ".md";
+
+        try (WorkspaceManager workspaceManager = new WorkspaceManager(workspace)) {
+            workspaceManager.writeMemoryFileUtf8(
+                    rc, WorkspaceConstants.MEMORY_MD, "# Curated\n" + filler + "\n- cut tail");
+            workspaceManager.writeMemoryFileUtf8(
+                    rc, dailyRelPath, "- cut head\n" + filler + "\n- fresh entry");
+
+            MemoryFlushManager flushManager = new MemoryFlushManager(workspaceManager, model);
+
+            flushManager
+                    .flushMemories(rc, List.of(message(MsgRole.USER, "real follow-up")))
+                    .block();
+        }
+
+        String userPrompt = model.userPrompt(0);
+        assertTrue(userPrompt.contains("# Curated"), "MEMORY.md keeps its head");
+        assertFalse(userPrompt.contains("- cut tail"));
+        assertTrue(userPrompt.contains("- fresh entry"), "the daily ledger keeps its tail");
+        assertFalse(userPrompt.contains("- cut head"));
+        assertTrue(userPrompt.contains("omitted"));
+        assertTrue(userPrompt.contains("real follow-up"));
     }
 
     private static Msg message(MsgRole role, String text) {

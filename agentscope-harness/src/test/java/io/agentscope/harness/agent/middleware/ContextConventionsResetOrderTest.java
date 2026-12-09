@@ -33,7 +33,9 @@ import io.agentscope.harness.agent.context.ContextItem;
 import io.agentscope.harness.agent.context.ContextPolicy;
 import io.agentscope.harness.agent.context.HarnessContextBuilder;
 import io.agentscope.harness.agent.context.WorkspaceContextMaterials;
+import java.util.EnumSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import org.junit.jupiter.api.Test;
 import reactor.core.publisher.Flux;
@@ -50,6 +52,11 @@ class ContextConventionsResetOrderTest {
         List<String> capturedSystemPrompts = new CopyOnWriteArrayList<>();
         MiddlewareBase userMiddleware =
                 new MiddlewareBase() {
+                    @Override
+                    public Set<ExtensionPoint> activePoints() {
+                        return EnumSet.of(ExtensionPoint.ON_SYSTEM_PROMPT);
+                    }
+
                     @Override
                     public Mono<String> onSystemPrompt(
                             Agent agent, RuntimeContext ctx, String currentPrompt) {
@@ -110,6 +117,16 @@ class ContextConventionsResetOrderTest {
         assertTrue(
                 systemPrompt.contains("harness:context-conventions"),
                 "framework conventions must be present, got: " + systemPrompt);
+        assertTrue(
+                systemPrompt.contains(
+                        "query the current state or the original operation's receipt"),
+                "uncertain writes must be checked before retrying");
+        assertTrue(
+                systemPrompt.contains("copy the source verbatim"),
+                "exact quotations must preserve the original source");
+        assertTrue(
+                systemPrompt.contains("permission denial is a stop condition"),
+                "conventions must not suggest permission bypass");
         assertTrue(
                 systemPrompt.contains("USER_POLICY_TEXT"),
                 "user-registered item must survive the framework reset (#3829), got: "
