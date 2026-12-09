@@ -32,10 +32,13 @@ import java.nio.file.FileSystems;
 import java.nio.file.Path;
 import java.nio.file.PathMatcher;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 /**
  * Routes file operations to different {@link AbstractFilesystem} stores by path prefix.
@@ -62,6 +65,21 @@ import java.util.Map;
  * }</pre>
  */
 public class CompositeFilesystem implements AbstractFilesystem {
+
+    @Override
+    public <T> T readSnapshot(Supplier<T> read) {
+        var backends =
+                Collections.newSetFromMap(new IdentityHashMap<AbstractFilesystem, Boolean>());
+        var chain = read;
+        for (var route : sortedRoutes) {
+            var backend = route.backend();
+            if (backend != defaultBackend && backends.add(backend)) {
+                var next = chain;
+                chain = () -> backend.readSnapshot(next);
+            }
+        }
+        return defaultBackend.readSnapshot(chain);
+    }
 
     @Override
     public io.agentscope.core.journal.AtomicJournalStorage journalStorage(RuntimeContext rc) {

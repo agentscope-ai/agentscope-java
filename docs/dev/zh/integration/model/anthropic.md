@@ -40,6 +40,47 @@ AnthropicChatModel model = AnthropicChatModel.builder()
     .build();
 ```
 
+## Messages API 版本
+
+请求默认使用 Anthropic API `2026-10-21`。该版本拒绝 `temperature`、
+`top_p` 和 `top_k`，包括通过 `additionalBodyParam` 配置的值。
+AgentScope 会在发送请求前报告这些配置。该版本也拒绝 assistant 消息中直接包含文档，
+以及 user 文本带有非空引用的情况，包括搜索结果和文档内容中的文本。请将文档放在 user 消息中。
+
+如果模型或网关支持旧版 API，可以显式设置 `anthropic-version` 来保留采样设置：
+
+```java
+import io.agentscope.core.model.GenerateOptions;
+
+GenerateOptions legacyOptions = GenerateOptions.builder()
+    .additionalHeader("anthropic-version", "2023-06-01")
+    .temperature(0.2)
+    .build();
+```
+
+可将这些选项传给 `AnthropicChatModel.Builder.defaultOptions(legacyOptions)`，
+也可在单次模型调用中传入。单次调用配置的版本覆盖模型默认版本，头名称不区分大小写。
+省略版本头即可使用默认值。显式设置版本头时请提供非空白值。流式和非流式调用使用相同规则。
+
+自定义 formatter 构造 SDK 消息时，可以使用 `MessageParam.ofUser(...)`、
+`MessageParam.ofAssistant(...)` 或对应的 `…OfContentBlockParams(...)` 工厂方法。
+对话开头的系统指令继续使用顶层 `system` 字段。
+
+如果 HTTP 错误包含服务端错误码或请求 ID，AgentScope 会在失败信息中附上可用的字段。
+
+## 提示词缓存（Prompt caching）
+
+可以通过单次请求的选项或 `defaultOptions` 设置 `GenerateOptions.builder().cacheControl(true).build()` 开启自动断点。也可以在 `AnthropicChatModel.builder()` 上通过 `cacheTtl("1h")` 配置 TTL（默认使用 Anthropic 的 5 分钟临时缓存）。
+
+内置 formatter 会先为工具、系统提示词、对话消息上的显式断点预留名额，也会计入通过 `additionalBodyParams` 传入的顶层 `cache_control`。AgentScope 按最后一个非延迟加载的客户端工具、前置系统提示词、最近一条可缓存的对话消息的顺序分配剩余自动断点。调用方提供的断点超过四个时，AgentScope 会记录警告并原样发送，由服务端决定是否接受。
+
+可通过 `MessageMetadataKeys.CACHE_CONTROL` 控制内置 formatter 的断点位置：
+
+- `true` 会在该消息最后一个可缓存块或首条 `SYSTEM` 提示词上设置显式断点，关闭自动断点时也生效。
+- `false` 会让 formatter 在放置断点时跳过该消息或首条 `SYSTEM` 提示词。后续断点仍可能缓存包含该消息的前缀。
+
+开启自动断点时，formatter 会倒序跳过已排除的消息和只含思考内容的消息。将 `GenerateOptions.cacheControl` 设为 `null` 或 `false` 会关闭 AgentScope 的自动断点。内置 formatter 的子类会继承缓存策略。只覆写 `format(List)` 或 `applyCacheControl(List)` 等旧扩展点时，模型继续调用原有扩展点。覆写接收请求选项的格式化入口时，模型使用请求级缓存路径。
+
 ## 服务端工具
 
 Anthropic 内置工具由 Anthropic 在模型服务端执行，不会进入 AgentScope 本地 Toolkit。使用 SDK

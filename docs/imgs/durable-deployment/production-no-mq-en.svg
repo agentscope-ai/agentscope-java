@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="645" viewBox="0 0 1440 645">
+  <defs>
+    <marker id="blue" refX="8" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+      <path d="M1 1.5 L8 5 L1 8.5" stroke="#236a9b" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+    </marker>
+    <marker id="violet" refX="8" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+      <path d="M1 1.5 L8 5 L1 8.5" stroke="#7853a6" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+    </marker>
+    <marker id="green" refX="8" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+      <path d="M1 1.5 L8 5 L1 8.5" stroke="#186d61" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+    </marker>
+    <marker id="gray" refX="8" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+      <path d="M1 1.5 L8 5 L1 8.5" stroke="#526c80" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1440" height="645" rx="0" fill="#ffffff" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="50" y="50" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="33" font-weight="600" fill="#1d3043">Production with SSE and HTTP</text>
+  <text x="50" y="80" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="18" font-weight="400" fill="#465b6b">Independent API and Brain replicas with a shared Hands worker pool</text>
+  <rect x="35" y="255" width="1370" height="126" rx="16" fill="#f5f8fa" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
+  <path d="M88 180 V267" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#526c80" stroke-width="2" stroke-dasharray="none" marker-end="url(#gray)" />
+  <text x="98" y="215" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="14" font-weight="400" fill="#1d3043">Request</text>
+  <path d="M175 267 V180" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#236a9b" stroke-width="2" stroke-dasharray="none" marker-end="url(#blue)" />
+  <text x="183" y="215" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#1d3043">SSE</text>
+  <path d="M682 267 V180" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#526c80" stroke-width="2" stroke-dasharray="none" marker-end="url(#gray)" />
+  <text x="687" y="199" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="14" font-weight="400" fill="#1d3043">Infer</text>
+  <path d="M755 267 V190 H939 V180" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#526c80" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#gray)" />
+  <path d="M1385 149 H1420 V543 H1390" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#526c80" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#gray)" />
+  <path d="M597 267 V230 H501" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#7853a6" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#violet)" />
+  <path d="M306 230 H247 V267" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#7853a6" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#violet)" />
+  <text x="542" y="222" text-anchor="middle" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#7853a6">Publish</text>
+  <text x="277" y="221" text-anchor="middle" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="14" font-weight="400" fill="#7853a6">Listen</text>
+  <path d="M73 359 V508" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#526c80" stroke-width="2" stroke-dasharray="none" marker-end="url(#gray)" />
+  <path d="M225 508 V359" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#236a9b" stroke-width="2" stroke-dasharray="none" marker-end="url(#blue)" />
+  <path d="M585 508 V359" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#526c80" stroke-width="2" stroke-dasharray="none" marker-end="url(#gray)" />
+  <path d="M716 359 V508" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#236a9b" stroke-width="2" stroke-dasharray="none" marker-end="url(#blue)" />
+  <path d="M1190 359 V474 H768 V508" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#526c80" stroke-width="2" stroke-dasharray="none" marker-end="url(#gray)" />
+  <path d="M1309 359 V508" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#186d61" stroke-width="2" stroke-dasharray="none" marker-end="url(#green)" />
+  <text x="84" y="435" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#526c80">Submit Turn</text>
+  <text x="84" y="457" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#526c80">History / replay</text>
+  <text x="237" y="435" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="400" fill="#236a9b">LISTEN / NOTIFY</text>
+  <text x="237" y="457" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#236a9b">Events and watermarks</text>
+  <text x="599" y="435" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#526c80">Find and claim</text>
+  <text x="724" y="455" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#236a9b" stroke="#fff" stroke-width="6" stroke-linejoin="round" paint-order="stroke">Commit events</text>
+  <text x="930" y="465" text-anchor="middle" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#526c80">Ledger and sandbox bindings</text>
+  <text x="1320" y="432" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#186d61">Run tools</text>
+  <path d="M774 294 H858" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#186d61" stroke-width="2" stroke-dasharray="none" marker-end="url(#green)" />
+  <path d="M1052 294 H1160" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#186d61" stroke-width="2" stroke-dasharray="none" marker-end="url(#green)" />
+  <path d="M1160 343 H1052" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#186d61" stroke-width="2" stroke-dasharray="none" marker-end="url(#green)" />
+  <path d="M858 343 H774" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#186d61" stroke-width="2" stroke-dasharray="none" marker-end="url(#green)" />
+  <text x="815" y="286" text-anchor="middle" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="14" font-weight="400" fill="#186d61">Command</text>
+  <text x="1105" y="286" text-anchor="middle" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="14" font-weight="400" fill="#186d61">Command SSE</text>
+  <text x="815" y="336" text-anchor="middle" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#186d61">Update</text>
+  <text x="1105" y="336" text-anchor="middle" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="12" font-weight="400" fill="#186d61">POST ack / result</text>
+  <rect x="50" y="115" width="208" height="65" rx="10" fill="#f8fafb" stroke="#bfd0db" stroke-width="1.5" stroke-dasharray="none" />
+  <rect x="63" y="129" width="4" height="17" rx="2" fill="#526c80" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="76" y="143" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="600" fill="#1d3043">API Service</text>
+  <text x="66" y="168" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">Client via gateway</text>
+  <rect x="562" y="115" width="212" height="65" rx="10" fill="#f8fafb" stroke="#bfd0db" stroke-width="1.5" stroke-dasharray="none" />
+  <rect x="575" y="129" width="4" height="17" rx="2" fill="#526c80" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="588" y="143" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="600" fill="#1d3043">Model inference</text>
+  <text x="578" y="168" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">Gateway or provider</text>
+  <rect x="836" y="115" width="203" height="65" rx="10" fill="#f8fafb" stroke="#bfd0db" stroke-width="1.5" stroke-dasharray="6 4" />
+  <rect x="849" y="129" width="4" height="17" rx="2" fill="#526c80" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="862" y="143" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="600" fill="#1d3043">Object store</text>
+  <text x="852" y="168" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">Optional payloads</text>
+  <rect x="1160" y="115" width="225" height="65" rx="10" fill="#f8fafb" stroke="#bfd0db" stroke-width="1.5" stroke-dasharray="6 4" />
+  <rect x="1173" y="129" width="4" height="17" rx="2" fill="#526c80" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="1186" y="143" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="600" fill="#1d3043">Dispatcher</text>
+  <text x="1176" y="168" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">Optional sandbox prewarm</text>
+  <rect x="306" y="199" width="195" height="62" rx="10" fill="#f3effa" stroke="#cbbadb" stroke-width="1.5" stroke-dasharray="none" />
+  <rect x="319" y="213" width="4" height="17" rx="2" fill="#7853a6" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="332" y="227" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="600" fill="#1d3043">Redis Pub/Sub</text>
+  <text x="322" y="252" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">LiveEvents · deltas</text>
+  <rect x="50" y="267" width="208" height="92" rx="10" fill="#eaf2f9" stroke="#a3c2d8" stroke-width="1.5" stroke-dasharray="none" />
+  <rect x="63" y="281" width="4" height="17" rx="2" fill="#236a9b" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="76" y="295" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="600" fill="#1d3043">Agent API</text>
+  <text x="66" y="320" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">Session API and SSE</text>
+  <text x="66" y="342" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">In-memory fan-out</text>
+  <rect x="562" y="267" width="212" height="92" rx="10" fill="#eaf2f9" stroke="#a3c2d8" stroke-width="1.5" stroke-dasharray="none" />
+  <rect x="575" y="281" width="4" height="17" rx="2" fill="#236a9b" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="588" y="295" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="600" fill="#1d3043">Brain</text>
+  <text x="578" y="320" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">DurableRuntime</text>
+  <text x="578" y="342" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">Scheduling and inference</text>
+  <rect x="1160" y="267" width="225" height="92" rx="10" fill="#eaf5f1" stroke="#a5c9bc" stroke-width="1.5" stroke-dasharray="none" />
+  <rect x="1173" y="281" width="4" height="17" rx="2" fill="#186d61" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="1186" y="295" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="600" fill="#1d3043">Hands Worker</text>
+  <text x="1176" y="320" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">Concurrent Sessions</text>
+  <text x="1176" y="342" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">Accept, execute, recover</text>
+  <rect x="858" y="264" width="194" height="100" rx="10" fill="#eaf5f1" stroke="#a5c9bc" stroke-width="1.5" stroke-dasharray="none" />
+  <rect x="871" y="278" width="4" height="17" rx="2" fill="#186d61" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="884" y="292" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="600" fill="#1d3043">Hands Service</text>
+  <text x="874" y="317" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">Private HTTP endpoint</text>
+  <text x="874" y="339" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">Worker opens stream</text>
+  <rect x="50" y="508" width="730" height="110" rx="10" fill="#edf3f9" stroke="#acbfd2" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="70" y="542" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="24" font-weight="600" fill="#1d3043">PostgreSQL</text>
+  <text x="236" y="540" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">Shared durable state</text>
+  <path d="M69 554 H761" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#526c80" stroke-width="2" stroke-dasharray="none" marker-end="none" />
+  <text x="70" y="580" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="18" font-weight="600" fill="#1d3043">Session / Turn</text>
+  <text x="70" y="604" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#465b6b">Leases and checkpoints</text>
+  <text x="309" y="580" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="18" font-weight="600" fill="#1d3043">Session events</text>
+  <text x="309" y="604" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#465b6b">Commit order and cursors</text>
+  <text x="552" y="580" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="18" font-weight="600" fill="#1d3043">Hands ledger</text>
+  <text x="552" y="604" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#465b6b">Commands and results</text>
+  <rect x="1070" y="508" width="320" height="110" rx="10" fill="#eaf5f1" stroke="#a5c9bc" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="1089" y="539" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="22" font-weight="600" fill="#1d3043">Sandbox Provider</text>
+  <rect x="1088" y="550" width="136" height="48" rx="6" fill="#fff" stroke="#b8d1c6" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="1156" y="570" text-anchor="middle" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="600" fill="#1d3043">Session A</text>
+  <text x="1156" y="589" text-anchor="middle" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="14" font-weight="400" fill="#465b6b">Sandbox + files</text>
+  <rect x="1232" y="550" width="136" height="48" rx="6" fill="#fff" stroke="#b8d1c6" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="1300" y="570" text-anchor="middle" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="600" fill="#1d3043">Session B</text>
+  <text x="1300" y="589" text-anchor="middle" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="14" font-weight="400" fill="#465b6b">Sandbox + files</text>
+</svg>
