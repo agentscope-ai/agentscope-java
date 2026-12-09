@@ -38,10 +38,14 @@ import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.harness.agent.memory.MemoryFlushManager;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -994,6 +998,343 @@ class ConversationCompactorTest {
         }
     }
 
+    @Test
+    void defaultConfigSkipsPruningAndMessageCountCompactionBelowTokenWatermark() {
+        RecordingModel model = new RecordingModel();
+        ConversationCompactor compactor =
+                new ConversationCompactor(model, mock(MemoryFlushManager.class));
+        List<Msg> input = new ArrayList<>();
+        for (int i = 0; i < 60; i++) {
+            input.add(toolResult("execute", "x".repeat(4_500)));
+        }
+        CompactionConfig defaults = CompactionConfig.builder().build();
+
+        Optional<List<Msg>> result =
+                compactor
+                        .compactIfNeeded(mock(RuntimeContext.class), input, defaults, "agent", "s")
+                        .block();
+
+        assertTrue(result.isEmpty());
+        assertEquals(0, model.inputs.size());
+    }
+
+    @Test
+    void directCompactionResolvesTheDynamicWatermark() {
+        var model = new RecordingModel(2_000);
+        var compactor = new ConversationCompactor(model, null);
+        var defaults = CompactionConfig.builder().reserved(0).summaryPrompt("{messages}").build();
+        Msg latest = message("continue");
+        var below = List.of(message("x".repeat(3_925)), latest);
+        var above = List.of(message("x".repeat(4_025)), latest);
+
+        assertTrue(
+                compactor
+                        .compactIfNeeded(RuntimeContext.empty(), below, defaults, "agent", "s")
+                        .block()
+                        .isEmpty());
+        var compacted =
+                compactor
+                        .compactIfNeeded(RuntimeContext.empty(), above, defaults, "agent", "s")
+                        .block()
+                        .orElseThrow();
+        assertEquals(1, model.inputs.size());
+        assertEquals(latest, compacted.get(1));
+    }
+
+    @Test
+    void oversizedSummaryUsesBatchesOnTheConfiguredModel() {
+        var model = new RecordingModel(1_000);
+        var compactor = new ConversationCompactor(model, null);
+        var config =
+                CompactionConfig.builder()
+                        .triggerTokens(1)
+                        .keepTokens(0)
+                        .keepMessages(1)
+                        .summaryPrompt("{messages}")
+                        .build();
+        Msg latest = message("LATEST_REQUEST");
+        var history = List.of(message("FIRST_MARKER" + "文字".repeat(1_500) + "LAST_MARKER"), latest);
+
+        var compacted =
+                compactor
+                        .compactIfNeeded(RuntimeContext.empty(), history, config, "agent", "s")
+                        .block()
+                        .orElseThrow();
+
+        assertEquals(2, model.inputs.size());
+        assertTrue(model.prompt(0).contains("FIRST_MARKER"));
+        assertTrue(model.prompt(1).contains("LAST_MARKER"));
+        assertTrue(model.prompt(1).contains("PriorSummary: ROUND_1"));
+        assertTrue(text(compacted.get(0)).contains("ROUND_2"));
+        assertEquals(latest, compacted.get(1));
+    }
+
+    @Test
+    void lowerBoundSkipsOversizedSuffixesInLongHistories() {
+        var model = new RecordingModel();
+        var visits = new AtomicLong();
+        var counter =
+                ConversationCompactor.withTailLowerBound(
+                        messages -> {
+                            visits.addAndGet(messages.size());
+                            return messages.size() * 100L;
+                        },
+                        message -> 100L,
+                        0);
+        var compactor = new ConversationCompactor(model, null, counter, message -> 100L);
+        var history = Collections.nCopies(4_200, message("working"));
+        var config = CompactionConfig.builder().triggerTokens(1).keepTokens(1_000).build();
+
+        var compacted =
+                compactor
+                        .compactIfNeeded(RuntimeContext.empty(), history, config, "agent", "s")
+                        .block()
+                        .orElseThrow();
+        assertEquals(11, compacted.size());
+        assertTrue(visits.get() < 3L * history.size());
+    }
+
+    @Test
+    void explicitTriggerMessagesAndPruneConfigRemainSupported() {
+        RecordingModel model = new RecordingModel();
+        ConversationCompactor compactor =
+                new ConversationCompactor(model, mock(MemoryFlushManager.class));
+        List<Msg> pruneInput = List.of(toolResult("execute", "x".repeat(5_000)), message("now"));
+        CompactionConfig pruneOptIn =
+                CompactionConfig.builder()
+                        .triggerMessages(0)
+                        .triggerTokens(Integer.MAX_VALUE)
+                        .prune(
+                                CompactionConfig.PruneConfig.builder()
+                                        .protectTokens(0)
+                                        .minimumTokens(100)
+                                        .maxOutputChars(100)
+                                        .build())
+                        .build();
+
+        Optional<List<Msg>> pruned =
+                compactor
+                        .compactIfNeeded(
+                                mock(RuntimeContext.class), pruneInput, pruneOptIn, "agent", "s")
+                        .block();
+
+        assertTrue(pruned.isPresent());
+        assertEquals(0, model.inputs.size());
+
+        CompactionConfig msgTrigger =
+                CompactionConfig.builder()
+                        .triggerMessages(3)
+                        .keepMessages(1)
+                        .keepTokens(0)
+                        .flushBeforeCompact(false)
+                        .build();
+        Optional<List<Msg>> summarized =
+                compactor
+                        .compactIfNeeded(
+                                mock(RuntimeContext.class),
+                                compactableMessages(),
+                                msgTrigger,
+                                "agent",
+                                "s")
+                        .block();
+
+        assertTrue(summarized.isPresent());
+        assertEquals(1, model.inputs.size());
+    }
+
+    @Test
+    void truncationFallbackChecksOnlyRemovedMessagesAndPreservesPriorSummary() {
+        InMemoryThreadJournalStore store = new InMemoryThreadJournalStore();
+        Msg priorSummary = summary("Earlier summary kept verbatim");
+        Msg removedRaw = padded("OLD_RAW");
+        Msg latest = message("TAIL_KEEP");
+        List<Msg> input = List.of(priorSummary, removedRaw, latest);
+
+        Model truncatedModel =
+                new Model() {
+                    @Override
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        return Flux.just(ChatResponse.builder().finishReason("length").build());
+                    }
+
+                    @Override
+                    public String getModelName() {
+                        return "truncated-model";
+                    }
+                };
+        AtomicReference<List<Msg>> checked = new AtomicReference<>();
+        ConversationCompactor compactor =
+                new ConversationCompactor(
+                        truncatedModel,
+                        null,
+                        msgs ->
+                                msgs.stream()
+                                        .mapToLong(
+                                                m ->
+                                                        m.getContent().stream()
+                                                                .filter(TextBlock.class::isInstance)
+                                                                .mapToLong(
+                                                                        b ->
+                                                                                ((TextBlock) b)
+                                                                                        .getText()
+                                                                                        .length())
+                                                                .sum())
+                                        .sum(),
+                        m -> 10L,
+                        removed -> {
+                            checked.set(List.copyOf(removed));
+                            return Mono.just(
+                                    removed.size() == 1
+                                            && removedRaw.getId().equals(removed.get(0).getId()));
+                        });
+        RuntimeContext rc = RuntimeContext.builder().userId("u").sessionId("s").build();
+        var journal = store.open(new ThreadKey("u", "agent", "s", "main"), rc);
+        var recorder = new InvocationRecorder(journal, "turn");
+        try {
+            rc.put(InvocationRecorder.CONTEXT_KEY, recorder);
+            CompactionConfig cfg =
+                    CompactionConfig.builder()
+                            .triggerTokens(10)
+                            .keepTokens(0)
+                            .keepMessages(1)
+                            .flushBeforeCompact(false)
+                            .build();
+            List<Msg> result =
+                    compactor.compactIfNeeded(rc, input, cfg, "agent", "s").block().orElseThrow();
+            assertEquals(List.of(removedRaw), checked.get());
+            assertEquals(3, result.size());
+            assertEquals(priorSummary, result.get(0));
+            assertTrue(text(result.get(1)).contains("thread_history("));
+            assertEquals(latest, result.get(2));
+        } finally {
+            recorder.close();
+        }
+    }
+
+    @Test
+    void localBudgetOverflowFallsBackWhenArchivedWhileModelErrorsPropagate() {
+        InMemoryThreadJournalStore store = new InMemoryThreadJournalStore();
+        RuntimeContext rc = RuntimeContext.builder().userId("u").sessionId("s").build();
+        var journal = store.open(new ThreadKey("u", "agent", "s", "main"), rc);
+        var recorder = new InvocationRecorder(journal, "turn");
+        try {
+            rc.put(InvocationRecorder.CONTEXT_KEY, recorder);
+            // Template without "{messages}" cannot be split by summarizeBatch, triggering local
+            // ContextBudgetExceededException against RecordingModel(1_000).
+            CompactionConfig unsplittableLocalOverflow =
+                    CompactionConfig.builder()
+                            .triggerTokens(1)
+                            .keepTokens(0)
+                            .keepMessages(1)
+                            .summaryPrompt("fixed-" + "x".repeat(3_000))
+                            .flushBeforeCompact(false)
+                            .build();
+            List<Msg> singlePrefix = List.of(padded("SINGLE"), message("TAIL"));
+            ConversationCompactor fallbackCompactor =
+                    new ConversationCompactor(
+                            new RecordingModel(1_000),
+                            null,
+                            msgs -> TokenCounterUtil.calculateToken(msgs),
+                            m -> TokenCounterUtil.calculateToken(List.of(m)),
+                            removed -> Mono.just(true));
+            List<Msg> fallbackResult =
+                    fallbackCompactor
+                            .compactIfNeeded(
+                                    rc, singlePrefix, unsplittableLocalOverflow, "agent", "s")
+                            .block()
+                            .orElseThrow();
+            assertEquals(2, fallbackResult.size());
+            assertTrue(text(fallbackResult.get(0)).contains("thread_history("));
+
+            // Provider/model errors (both transient errors and context_length_exceeded) propagate.
+            CompactionConfig cfg =
+                    CompactionConfig.builder()
+                            .triggerTokens(1)
+                            .keepTokens(0)
+                            .keepMessages(1)
+                            .summaryPrompt("{messages}")
+                            .flushBeforeCompact(false)
+                            .build();
+            for (RuntimeException providerError :
+                    List.of(
+                            new RuntimeException("rate limit exceeded"),
+                            new IllegalStateException("context_length_exceeded"))) {
+                Model failingModel =
+                        new Model() {
+                            @Override
+                            public Flux<ChatResponse> stream(
+                                    List<Msg> messages,
+                                    List<ToolSchema> tools,
+                                    GenerateOptions options) {
+                                return Flux.error(providerError);
+                            }
+
+                            @Override
+                            public String getModelName() {
+                                return "failing-model";
+                            }
+                        };
+                AtomicInteger archiveChecks = new AtomicInteger();
+                ConversationCompactor propagatingCompactor =
+                        new ConversationCompactor(
+                                failingModel,
+                                null,
+                                msgs -> TokenCounterUtil.calculateToken(msgs),
+                                m -> TokenCounterUtil.calculateToken(List.of(m)),
+                                removed -> {
+                                    archiveChecks.incrementAndGet();
+                                    return Mono.just(true);
+                                });
+                StepVerifier.create(
+                                propagatingCompactor.compactIfNeeded(
+                                        rc, singlePrefix, cfg, "agent", "s"))
+                        .expectErrorMessage(providerError.getMessage())
+                        .verify();
+                assertEquals(0, archiveChecks.get());
+            }
+        } finally {
+            recorder.close();
+        }
+    }
+
+    @Test
+    void directCompactionWithExplicitTriggerTokensStillResolvesDynamicKeepTail() {
+        var model = new RecordingModel(2_000);
+        var compactor = new ConversationCompactor(model, null);
+        List<Msg> tenMessages = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            tenMessages.add(message("item-" + i + " " + "x".repeat(250)));
+        }
+        CompactionConfig explicitTrigger =
+                CompactionConfig.builder()
+                        .triggerTokens(500)
+                        .flushBeforeCompact(false)
+                        .summaryPrompt("{messages}")
+                        .build();
+
+        Optional<List<Msg>> compacted =
+                compactor
+                        .compactIfNeeded(
+                                RuntimeContext.empty(), tenMessages, explicitTrigger, "agent", "s")
+                        .block();
+        assertTrue(compacted.isPresent());
+        assertEquals(1, model.inputs.size());
+        assertTrue(compacted.get().size() < tenMessages.size());
+
+        CompactionConfig maxTrigger =
+                CompactionConfig.builder()
+                        .triggerTokens(Integer.MAX_VALUE)
+                        .flushBeforeCompact(false)
+                        .build();
+        assertTrue(
+                compactor
+                        .compactIfNeeded(
+                                RuntimeContext.empty(), tenMessages, maxTrigger, "agent", "s")
+                        .block()
+                        .isEmpty());
+    }
+
     /** Creates a regular user message. */
     private static Msg message(String text) {
         return Msg.builder()
@@ -1110,6 +1451,20 @@ class ConversationCompactorTest {
     private static final class RecordingModel implements Model {
 
         private final List<List<Msg>> inputs = new ArrayList<>();
+        private final int contextWindow;
+
+        private RecordingModel() {
+            this(0);
+        }
+
+        private RecordingModel(int contextWindow) {
+            this.contextWindow = contextWindow;
+        }
+
+        @Override
+        public int getContextWindowSize() {
+            return contextWindow;
+        }
 
         /** Records the model input and emits a fixed text response for the current invocation. */
         @Override

@@ -17,6 +17,7 @@ package io.agentscope.harness.agent;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -31,11 +32,14 @@ import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.state.InMemoryAgentStateStore;
+import io.agentscope.core.util.JsonUtils;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
+import io.agentscope.harness.agent.tool.ThreadHistoryTool;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -72,6 +76,122 @@ class HarnessAgentCompactionModelRecoveryTest {
     void emergencyCompactionWithoutDedicatedModelPropagatesPerCallModelOverflow(
             boolean nativeJournal) {
         verifySelectedSummaryModel(50, nativeJournal, false);
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    void legacyDefaultSessionTruncationCanBeReadThroughHistoryTool() {
+        var primary = new FixedReplyModel("main", 128_000, "stop");
+        var summary = new FixedReplyModel("summary", 128_000, "length");
+        Msg old = message(MsgRole.USER, "Legacy history" + PAD.repeat(3));
+        Msg latest = message(MsgRole.USER, "Continue.");
+        try (HarnessAgent agent = buildTruncationAgent(primary, summary)) {
+            agent.call(List.of(old)).block(WAIT);
+            agent.call(List.of(latest)).block(WAIT);
+
+            assertEquals(2, primary.requests.size());
+            assertEquals(1, summary.requests.size());
+            assertTruncatedAndReadable(
+                    agent,
+                    RuntimeContext.empty(),
+                    "builder-session",
+                    "Legacy history",
+                    old,
+                    latest,
+                    primary.requests.get(1));
+        }
+    }
+
+    @Test
+    void firstRequestArchivesTheRemovedPrefixWhenSummaryCannotFitLocalBudget() {
+        var primary = new FixedReplyModel("main", 128_000, "stop");
+        var summary = new FixedReplyModel("summary", 100, "length");
+        var context = RuntimeContext.builder().sessionId("first-call").build();
+        Msg old = message(MsgRole.USER, "Large new input " + "x".repeat(325_000));
+        Msg latest = message(MsgRole.USER, "Continue.");
+        try (HarnessAgent agent = buildTruncationAgent(primary, summary)) {
+            assertEquals(
+                    "ok", agent.call(List.of(old, latest), context).block(WAIT).getTextContent());
+
+            assertTrue(summary.requests.isEmpty());
+            assertEquals(1, primary.requests.size());
+            assertTruncatedAndReadable(
+                    agent,
+                    context,
+                    "first-call",
+                    "Large new input",
+                    old,
+                    latest,
+                    primary.requests.get(0));
+        }
+    }
+
+    private HarnessAgent buildTruncationAgent(Model primary, Model summary) {
+        return HarnessAgent.builder()
+                .name("compaction-history")
+                .agentId("history-agent")
+                .defaultSessionId("builder-session")
+                .workspace(workspace)
+                .model(primary)
+                .stateStore(new InMemoryAgentStateStore())
+                .disableShellTool()
+                .disableWorkspaceContext()
+                .disableDefaultWorkspaceSkills()
+                .disableDynamicSkills()
+                .disableSubagents()
+                .disableWebTools()
+                .compaction(
+                        CompactionConfig.builder()
+                                .model(summary)
+                                .triggerTokens(500)
+                                .keepTokens(0)
+                                .keepMessages(1)
+                                .flushBeforeCompact(false)
+                                .build())
+                .build();
+    }
+
+    private static void assertTruncatedAndReadable(
+            HarnessAgent agent,
+            RuntimeContext context,
+            String sessionId,
+            String query,
+            Msg old,
+            Msg latest,
+            List<Msg> request) {
+        assertFalse(request.stream().anyMatch(msg -> old.getId().equals(msg.getId())));
+        assertTrue(request.stream().anyMatch(msg -> latest.getId().equals(msg.getId())));
+        assertTrue(
+                request.stream()
+                        .map(Msg::getTextContent)
+                        .anyMatch(
+                                text ->
+                                        text.contains(
+                                                "thread_history(agentId=\"history-agent\","
+                                                        + " sessionId=\""
+                                                        + sessionId
+                                                        + "\"")));
+        var historyTool = new ThreadHistoryTool(agent.getWorkspaceManager());
+        var result =
+                historyTool.threadHistory(
+                        context, "history-agent", sessionId, "main", null, old.getId());
+        assertTrue(
+                result.getOutput().stream()
+                        .anyMatch(
+                                block ->
+                                        block instanceof TextBlock text
+                                                && text.getText().contains(old.getTextContent())));
+        var search = historyTool.threadSearch(context, query, "history-agent", 10);
+        List<?> matches =
+                JsonUtils.getJsonCodec()
+                        .fromJson(((TextBlock) search.getOutput().get(0)).getText(), List.class);
+        assertTrue(
+                matches.stream()
+                        .anyMatch(
+                                match ->
+                                        match instanceof Map<?, ?> fields
+                                                && old.getId().equals(fields.get("messageId"))
+                                                && sessionId.equals(fields.get("sessionId"))));
     }
 
     private void verifySelectedSummaryModel(int triggerMessages) {
@@ -174,6 +294,35 @@ class HarnessAgentCompactionModelRecoveryTest {
                         .content(List.of(TextBlock.builder().text(text).build()))
                         .finishReason("stop")
                         .build());
+    }
+
+    private record FixedReplyModel(
+            String name, int window, String finishReason, List<List<Msg>> requests)
+            implements Model {
+        private FixedReplyModel(String name, int window, String finishReason) {
+            this(name, window, finishReason, new ArrayList<>());
+        }
+
+        @Override
+        public String getModelName() {
+            return name;
+        }
+
+        @Override
+        public int getContextWindowSize() {
+            return window;
+        }
+
+        @Override
+        public Flux<ChatResponse> stream(
+                List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+            requests.add(List.copyOf(messages));
+            return Flux.just(
+                    ChatResponse.builder()
+                            .finishReason(finishReason)
+                            .content(List.of(TextBlock.builder().text("ok").build()))
+                            .build());
+        }
     }
 
     private static final class LimitedPrimaryModel implements Model {

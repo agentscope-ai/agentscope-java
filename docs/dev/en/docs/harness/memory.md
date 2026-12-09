@@ -91,13 +91,17 @@ Common options:
 
 | Field | Default | Meaning |
 |-------|---------|---------|
-| `triggerMessages` | `50` | Trigger by message count (`0` = off) |
-| `triggerTokens` | `0` | Trigger by estimated tokens; `0` = dynamic, based on the budget left for conversation history in the final model request |
+| `triggerMessages` | `0` | Trigger by message count (`0` = off; token-watermark driven by default) |
+| `triggerTokens` | `0` | A positive value sets the history-token threshold. `0` uses the dynamic full-input watermark. |
+| `triggerRatio` | `0.80` | Fraction in `(0, 1]` of the model window or a lower input cap when `triggerTokens` is `0` |
 | `keepMessages` | `20` | Number of tail messages to keep |
-| `keepTokens` | `-1` | `-1` = dynamic (based on the remaining conversation budget in the final model request); `0` = use `keepMessages`; `>0` = fixed token budget, overriding `keepMessages` |
+| `keepTokens` | `-1` | `-1` uses the proportional tail. `0` uses `keepMessages`. A positive value sets a fixed token target. |
+| `keepTokensRatio` | `0.10` | Fraction of the model window or a lower input cap kept as the dynamic tail, subject to available space and optional minimum and maximum |
 | `flushBeforeCompact` | `true` | Extract new facts to the daily log before compacting (path 2) |
 | `summaryPrompt` | see `DEFAULT_SUMMARY_PROMPT` | Path-3 summary prompt (must contain `{messages}`) |
 | `model` | `null` (uses the agent's primary model) | Dedicated model for the compaction summarization call |
+
+For a very large window, `builder.contextPolicy(ContextPolicy.fromMap(Map.of("maxInputTokens", 128_000)))` sets a hard limit on estimated input. Set `.triggerTokens(100_000)` to start compaction at a fixed conversation size. Aggregate tool-result pruning is off by default. Use `.prune(CompactionConfig.PruneConfig.defaults())` to enable it explicitly.
 
 **Auto-recovery on overflow**: when the model returns `context_length_exceeded` or a similar error, the framework attempts forced compaction unless compaction is disabled. In the default native journal execution mode, it retries the current reasoning step once within the same execution. No explicit `.compaction(...)` call is needed to enable this; a repeated overflow propagates to the caller.
 
