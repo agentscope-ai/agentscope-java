@@ -22,7 +22,6 @@ import com.anthropic.errors.AnthropicServiceException;
 import com.anthropic.models.messages.MessageCreateParams;
 import com.anthropic.models.messages.MessageParam;
 import com.anthropic.models.messages.RawMessageStreamEvent;
-import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.model.ChatModelBase;
@@ -39,6 +38,7 @@ import io.agentscope.extensions.model.anthropic.formatter.AnthropicBaseFormatter
 import io.agentscope.extensions.model.anthropic.formatter.AnthropicChatFormatter;
 import io.agentscope.extensions.model.anthropic.formatter.AnthropicResponseParser;
 import io.agentscope.extensions.model.anthropic.formatter.AnthropicToolsHelper;
+import io.agentscope.extensions.model.anthropic.internal.AnthropicFormatterCacheHooks;
 import io.agentscope.extensions.model.anthropic.tool.AnthropicServerTool;
 import java.net.Proxy;
 import java.time.Instant;
@@ -318,38 +318,48 @@ public class AnthropicChatModel extends ChatModelBase {
                                     conversationMessages = messages.subList(1, messages.size());
                                 }
 
-                                // Use formatter to convert Msg to Anthropic MessageParam
-                                List<MessageParam> formattedMessages =
-                                        effectiveOptions != null
-                                                        && effectiveOptions.getPromptCache() != null
-                                                        && !effectiveOptions
-                                                                .getPromptCache()
-                                                                .isEmpty()
-                                                ? formatter.format(
-                                                        conversationMessages, effectiveOptions)
-                                                : formatter.format(conversationMessages);
-
-                                // Apply legacy automatic cache control strategy
-                                // (marks the last message to cache the conversation prefix)
-                                if (cacheControlEnabled
-                                        && !isLastMessageCacheOptedOut(conversationMessages)) {
-                                    formattedMessages =
-                                            formatter.applyCacheControl(formattedMessages);
+                                boolean requestScopedCaching =
+                                        AnthropicFormatterCacheHooks.usesRequestScopedCacheControl(
+                                                formatter);
+                                if (!requestScopedCaching) {
+                                    List<MessageParam> formattedMessages =
+                                            effectiveOptions != null
+                                                            && effectiveOptions.getPromptCache()
+                                                                    != null
+                                                            && !effectiveOptions
+                                                                    .getPromptCache()
+                                                                    .isEmpty()
+                                                    ? formatter.format(
+                                                            conversationMessages, effectiveOptions)
+                                                    : formatter.format(conversationMessages);
+                                    if (cacheControlEnabled) {
+                                        formattedMessages =
+                                                formatter.applyCacheControl(formattedMessages);
+                                    }
+                                    for (MessageParam param : formattedMessages) {
+                                        paramsBuilder.addMessage(param);
+                                    }
                                 }
 
-                                for (MessageParam param : formattedMessages) {
-                                    paramsBuilder.addMessage(param);
-                                }
-
-                                // Apply generation options via formatter
                                 formatter.applyOptions(paramsBuilder, options, defaultOptions);
-
-                                // Add client and server tools through one path so name
-                                // validation, tool choice, and parallel tool use cover both.
                                 formatter.applyTools(paramsBuilder, tools, serverTools);
 
-                                // Create the request
-                                MessageCreateParams params = paramsBuilder.build();
+                                MessageCreateParams params;
+                                if (requestScopedCaching) {
+                                    MessageCreateParams prefix =
+                                            paramsBuilder.messages(List.of()).build();
+                                    List<MessageParam> formattedMessages =
+                                            formatter.format(
+                                                    conversationMessages,
+                                                    effectiveOptions,
+                                                    AnthropicToolsHelper
+                                                            .countNonMessageCacheMarkers(prefix));
+                                    params =
+                                            AnthropicToolsHelper.applyCacheControlBudget(
+                                                    prefix, formattedMessages, formatter);
+                                } else {
+                                    params = paramsBuilder.build();
+                                }
                                 AnthropicToolsHelper.validateMessageHistory(params);
 
                                 if (streamEnabled) {
@@ -432,16 +442,6 @@ public class AnthropicChatModel extends ChatModelBase {
             return Exceptions.retryExhausted(message.toString(), failure);
         }
         return new ModelException(message.toString(), cause, modelName, "anthropic");
-    }
-
-    private static boolean isLastMessageCacheOptedOut(List<Msg> messages) {
-        if (messages == null || messages.isEmpty()) {
-            return false;
-        }
-        Msg last = messages.get(messages.size() - 1);
-        return last != null
-                && last.getMetadata() != null
-                && Boolean.FALSE.equals(last.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL));
     }
 
     /**

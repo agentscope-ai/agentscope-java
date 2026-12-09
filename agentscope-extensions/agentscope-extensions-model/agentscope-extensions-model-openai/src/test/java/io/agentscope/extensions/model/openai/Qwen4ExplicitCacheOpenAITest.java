@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import io.agentscope.core.internal.PromptCacheMetadata;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
@@ -589,6 +590,67 @@ class Qwen4ExplicitCacheOpenAITest {
         String wire = JsonUtils.getJsonCodec().toJson(request);
         assertEquals(1, wire.split("\"stream_options\"", -1).length - 1);
         assertEquals(override, toMap(request).get("stream_options"));
+    }
+
+    @Test
+    void multiAgentIsolatesHarnessTailProjectionFromManualPromptCacheBreakpoints() {
+        var multi = new OpenAIMultiAgentFormatter();
+        Msg alice =
+                Msg.builder()
+                        .role(MsgRole.USER)
+                        .name("Alice")
+                        .textContent("Shared reference")
+                        .metadata(Map.of(MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS, List.of(0)))
+                        .build();
+        Msg bob = Msg.builder().role(MsgRole.USER).name("Bob").textContent("Working notes").build();
+        Msg tail =
+                Msg.builder()
+                        .role(MsgRole.USER)
+                        .textContent("<RUNTIME_STATE>volatile</RUNTIME_STATE>")
+                        .metadata(
+                                Map.of(
+                                        MessageMetadataKeys.CACHE_CONTROL, false,
+                                        PromptCacheMetadata.CACHE_CONTROL_PROJECTION, true))
+                        .build();
+        GenerateOptions options =
+                GenerateOptions.builder()
+                        .promptCache(PromptCacheConfig.manualOnly(PromptCacheTtl.ONE_HOUR))
+                        .build();
+
+        List<OpenAIMessage> formatted = multi.format(List.of(alice, bob, tail), options);
+        assertEquals(2, formatted.size());
+        List<?> mergedParts = (List<?>) toMap(formatted.get(0)).get("content");
+        assertEquals(2, mergedParts.size());
+        Map<?, ?> part0 = (Map<?, ?>) mergedParts.get(0);
+        Map<?, ?> part1 = (Map<?, ?>) mergedParts.get(1);
+        assertEquals(Map.of("mode", "explicit"), part0.get("prompt_cache_breakpoint"));
+        assertFalse(part0.containsKey("cache_control"));
+        assertFalse(part1.containsKey("prompt_cache_breakpoint"));
+        assertFalse(part1.containsKey("cache_control"));
+
+        Map<String, Object> tailWire = toMap(formatted.get(1));
+        assertFalse(tailWire.containsKey("prompt_cache_breakpoint"));
+        assertFalse(tailWire.containsKey("cache_control"));
+        List<?> tailParts = (List<?>) tailWire.get("content");
+        for (Object part : tailParts) {
+            Map<?, ?> tailPart = (Map<?, ?>) part;
+            assertFalse(tailPart.containsKey("prompt_cache_breakpoint"));
+            assertFalse(tailPart.containsKey("cache_control"));
+        }
+
+        List<OpenAIMessage> updated =
+                multi.format(
+                        List.of(
+                                alice,
+                                bob,
+                                tail.withContent(
+                                        List.of(
+                                                TextBlock.builder()
+                                                        .text(
+                                                                "<RUNTIME_STATE>changed</RUNTIME_STATE>")
+                                                        .build()))),
+                        options);
+        assertEquals(toMap(formatted.get(0)), toMap(updated.get(0)));
     }
 
     private static Map<String, Object> toMap(Object value) {

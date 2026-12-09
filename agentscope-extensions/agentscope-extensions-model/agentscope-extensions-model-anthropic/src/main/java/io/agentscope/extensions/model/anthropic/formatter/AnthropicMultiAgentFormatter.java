@@ -21,6 +21,7 @@ import com.anthropic.models.messages.ImageBlockParam;
 import com.anthropic.models.messages.Message;
 import com.anthropic.models.messages.MessageParam;
 import com.anthropic.models.messages.TextBlockParam;
+import io.agentscope.core.internal.PromptCacheMetadata;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.DataBlock;
 import io.agentscope.core.message.DocumentBlock;
@@ -32,9 +33,12 @@ import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.extensions.model.anthropic.internal.AnthropicFormatterCacheHooks;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -80,33 +84,106 @@ public class AnthropicMultiAgentFormatter extends AnthropicBaseFormatter {
 
     @Override
     public List<MessageParam> doFormat(List<Msg> msgs) {
+        return formatWithCacheControl(
+                msgs, null, 0, AnthropicFormatterCacheHooks.usesRequestScopedCacheControl(this));
+    }
+
+    @Override
+    protected List<MessageParam> doFormat(List<Msg> msgs, GenerateOptions options) {
+        validateCacheOptions(options);
+        return withCacheTtl(
+                resolveCacheTtl(options),
+                () -> {
+                    if (AnthropicFormatterCacheHooks.usesLegacyDoFormat(this)) {
+                        return doFormat(msgs);
+                    }
+                    return formatWithCacheControl(msgs, options, reservedCacheMarkers(), true);
+                });
+    }
+
+    private List<MessageParam> formatWithCacheControl(
+            List<Msg> msgs,
+            GenerateOptions options,
+            int reservedMarkers,
+            boolean applyCachePolicy) {
         CacheControlEphemeral cacheControl = buildCacheControl(formattingCacheTtl());
         List<MessageParam> result = new ArrayList<>();
-        boolean firstAgentGroup = true;
+        List<Boolean> cacheDirectives = applyCachePolicy ? new ArrayList<>() : null;
+        List<Boolean> inlineMarked = applyCachePolicy ? new ArrayList<>() : null;
+        boolean isFirstAgentMessageGroup = true;
 
         // Group messages
-        List<MessageGroup> groups = groupMessages(msgs);
+        List<MessageGroup> groups =
+                groupMessages(
+                        msgs,
+                        applyCachePolicy
+                                && (PromptCacheMetadata.hasConversationCacheControl(msgs, options)
+                                        || PromptCacheMetadata.hasAnyBlockBreakpoints(msgs)));
 
         for (MessageGroup group : groups) {
             switch (group.type) {
                 case SYSTEM -> {
                     Msg systemMsg = group.messages.get(0);
-                    result.addAll(messageConverter.convert(List.of(systemMsg), cacheControl));
-                }
-                case TOOL_SEQUENCE ->
-                        result.addAll(formatToolSequence(group.messages, cacheControl));
-                case AGENT_CONVERSATION -> {
+                    int before = result.size();
                     result.addAll(
+                            messageConverter.convert(
+                                    List.of(systemMsg), cacheControl, cacheDirectives));
+                    addInlineFlags(inlineMarked, result.size() - before, Boolean.FALSE);
+                }
+                case TOOL_SEQUENCE -> {
+                    int before = result.size();
+                    result.addAll(
+                            formatToolSequence(group.messages, cacheControl, cacheDirectives));
+                    addInlineFlags(inlineMarked, result.size() - before, Boolean.FALSE);
+                }
+                case AGENT_CONVERSATION -> {
+                    boolean inlineBreakpoints =
+                            shouldPreserveInlineBreakpoints(group.messages, options);
+                    List<MessageParam> conversationParams =
                             formatAgentConversation(
                                     group.messages,
                                     cacheControl,
-                                    firstAgentGroup ? conversationHistoryPrompt : ""));
-                    firstAgentGroup = false;
+                                    isFirstAgentMessageGroup ? conversationHistoryPrompt : "",
+                                    inlineBreakpoints);
+                    isFirstAgentMessageGroup = false;
+                    if (!conversationParams.isEmpty()) {
+                        result.addAll(conversationParams);
+                        addInlineFlags(
+                                inlineMarked,
+                                conversationParams.size(),
+                                Boolean.valueOf(inlineBreakpoints));
+                        if (cacheDirectives != null) {
+                            Boolean directive = lastExplicitCacheDirective(group.messages);
+                            if (directive == null
+                                    && group.messages.stream()
+                                            .allMatch(
+                                                    msg ->
+                                                            PromptCacheMetadata.isThinkingOnly(
+                                                                    msg.getContent()))) {
+                                directive = Boolean.FALSE;
+                            }
+                            for (int i = 0; i < conversationParams.size(); i++) {
+                                cacheDirectives.add(directive);
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        return result;
+        return applyCachePolicy
+                ? applyCacheControlPolicy(
+                        result, cacheDirectives, inlineMarked, options, reservedMarkers)
+                : result;
+    }
+
+    private static void addInlineFlags(List<Boolean> inlineMarked, int count, Boolean inlineValue) {
+        if (inlineMarked == null) {
+            return;
+        }
+        for (int i = 0; i < count; i++) {
+            inlineMarked.add(inlineValue);
+        }
     }
 
     @Override
@@ -137,13 +214,18 @@ public class AnthropicMultiAgentFormatter extends AnthropicBaseFormatter {
     }
 
     /** Group messages into system, tool sequences, and agent conversations. */
-    private List<MessageGroup> groupMessages(List<Msg> msgs) {
+    private List<MessageGroup> groupMessages(List<Msg> msgs, boolean preserveCacheBoundaries) {
         List<MessageGroup> groups = new ArrayList<>();
         List<Msg> currentGroup = new ArrayList<>();
         GroupType currentType = null;
 
+        Boolean currentProjection = null;
         for (Msg msg : msgs) {
             GroupType msgType = determineMessageType(msg);
+            Boolean projection =
+                    msgType == GroupType.AGENT_CONVERSATION
+                            ? PromptCacheMetadata.projectionDirective(msg, preserveCacheBoundaries)
+                            : null;
 
             if (msgType == GroupType.SYSTEM) {
                 if (!currentGroup.isEmpty()) {
@@ -152,7 +234,8 @@ public class AnthropicMultiAgentFormatter extends AnthropicBaseFormatter {
                 }
                 groups.add(new MessageGroup(GroupType.SYSTEM, List.of(msg)));
                 currentType = null;
-            } else if (msgType != currentType && !currentGroup.isEmpty()) {
+            } else if ((msgType != currentType || !Objects.equals(currentProjection, projection))
+                    && !currentGroup.isEmpty()) {
                 groups.add(new MessageGroup(currentType, new ArrayList<>(currentGroup)));
                 currentGroup.clear();
                 currentType = msgType;
@@ -161,6 +244,7 @@ public class AnthropicMultiAgentFormatter extends AnthropicBaseFormatter {
                 currentType = msgType;
                 currentGroup.add(msg);
             }
+            currentProjection = projection;
         }
 
         if (!currentGroup.isEmpty()) {
@@ -190,14 +274,17 @@ public class AnthropicMultiAgentFormatter extends AnthropicBaseFormatter {
 
     /** Format tool sequence (tool calls and results). */
     private List<MessageParam> formatToolSequence(
-            List<Msg> messages, CacheControlEphemeral cacheControl) {
-        return messageConverter.convert(messages, cacheControl);
+            List<Msg> messages, CacheControlEphemeral cacheControl, List<Boolean> cacheDirectives) {
+        return messageConverter.convert(messages, cacheControl, cacheDirectives);
     }
 
     /** Format agent conversation messages with history tags and manual cache breakpoints. */
     private List<MessageParam> formatAgentConversation(
-            List<Msg> messages, CacheControlEphemeral cacheControl, String prompt) {
-        if (!hasManualBreakpoints(messages)) {
+            List<Msg> messages,
+            CacheControlEphemeral cacheControl,
+            String prompt,
+            boolean preserveInlineBreakpoints) {
+        if (!preserveInlineBreakpoints) {
             // Merge conversation with history tags (legacy unmodified path)
             List<Object> conversationBlocks =
                     AnthropicConversationMerger.mergeConversation(messages, prompt);
@@ -246,7 +333,7 @@ public class AnthropicMultiAgentFormatter extends AnthropicBaseFormatter {
         for (Msg msg : messages) {
             int partsBefore = contentBlocks.size();
             int textBefore = accumulatedText.size();
-            Set<Integer> breakpointBlocks = resolveBreakpointBlocks(msg);
+            Set<Integer> breakpointBlocks = PromptCacheMetadata.resolveBreakpointBlocks(msg);
             List<ContentBlock> blocks = msg.getContent();
             if (blocks != null) {
                 for (int blockIndex = 0; blockIndex < blocks.size(); blockIndex++) {
@@ -328,10 +415,17 @@ public class AnthropicMultiAgentFormatter extends AnthropicBaseFormatter {
                         wrapWithHistoryTags(contentBlocks, prompt)));
     }
 
-    private static boolean hasManualBreakpoints(List<Msg> messages) {
+    private static boolean shouldPreserveInlineBreakpoints(
+            List<Msg> messages, GenerateOptions options) {
+        boolean hasPromptCache =
+                options != null
+                        && options.getPromptCache() != null
+                        && !options.getPromptCache().isEmpty();
         for (Msg msg : messages) {
-            if (!resolveBreakpointBlocks(msg).isEmpty()
-                    || Boolean.TRUE.equals(cacheControlDirective(msg))) {
+            if (!PromptCacheMetadata.resolveBreakpointBlocks(msg).isEmpty()) {
+                return true;
+            }
+            if (hasPromptCache && Boolean.TRUE.equals(cacheControlDirective(msg))) {
                 return true;
             }
         }

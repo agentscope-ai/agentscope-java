@@ -45,6 +45,7 @@ import io.agentscope.core.formatter.DocumentReferenceRenderer;
 import io.agentscope.core.formatter.JsonSchema;
 import io.agentscope.core.formatter.MediaUtils;
 import io.agentscope.core.formatter.ResponseFormat;
+import io.agentscope.core.internal.PromptCacheMetadata;
 import io.agentscope.core.message.Base64Source;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.DataBlock;
@@ -74,9 +75,7 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.HashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -755,30 +754,7 @@ final class ResponsesRequestMapper {
     }
 
     static Set<Integer> resolveBreakpointBlocks(Msg msg) {
-        if (msg == null || msg.getMetadata() == null) {
-            return Set.of();
-        }
-        Object raw = msg.getMetadata().get(MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS);
-        int size = msg.getContent() == null ? 0 : msg.getContent().size();
-        if (raw instanceof Number num) {
-            int index = num.intValue();
-            return index >= 0 && index < size && num.doubleValue() == index
-                    ? Set.of(index)
-                    : Set.of();
-        }
-        if (raw instanceof Collection<?> values && !values.isEmpty()) {
-            Set<Integer> indices = new LinkedHashSet<>();
-            for (Object value : values) {
-                if (value instanceof Number num) {
-                    int index = num.intValue();
-                    if (index >= 0 && index < size && num.doubleValue() == index) {
-                        indices.add(index);
-                    }
-                }
-            }
-            return indices.isEmpty() ? Set.of() : indices;
-        }
-        return Set.of();
+        return PromptCacheMetadata.resolveBreakpointBlocks(msg);
     }
 
     static boolean hasMessageCacheBreakpoint(Msg msg) {

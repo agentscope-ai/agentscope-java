@@ -24,7 +24,6 @@ import io.agentscope.core.message.DataBlock;
 import io.agentscope.core.message.DocumentBlock;
 import io.agentscope.core.message.HintBlock;
 import io.agentscope.core.message.ImageBlock;
-import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.Source;
@@ -689,11 +688,7 @@ public class OpenAIMessageConverter {
      * @param result the converted OpenAI message
      */
     void applyCacheControlFromMetadata(Msg msg, OpenAIMessage result) {
-        if (msg.getMetadata() == null) {
-            return;
-        }
-        Object cacheFlag = msg.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL);
-        if (Boolean.TRUE.equals(cacheFlag)) {
+        if (Boolean.TRUE.equals(OpenAIBaseFormatter.cacheControlDirective(msg))) {
             OpenAIBaseFormatter.setCacheControlOnContent(result);
         }
     }

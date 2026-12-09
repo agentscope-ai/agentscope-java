@@ -21,14 +21,22 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import io.agentscope.core.internal.PromptCacheMetadata;
+import io.agentscope.core.message.DocumentBlock;
+import io.agentscope.core.message.FileIdSource;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ThinkingBlock;
+import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.PromptCacheConfig;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeMessage;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeParameters;
+import io.agentscope.extensions.model.dashscope.dto.DashScopeToolCall;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -197,6 +205,261 @@ class DashScopeCacheControlTest {
                 params,
                 GenerateOptions.builder().promptCache(PromptCacheConfig.builder().build()).build(),
                 null);
+    }
+
+    @Test
+    @DisplayName("harness tail exclusions fall back to the latest durable tool result")
+    void harnessTailFallbackOnChatMultimodalAndMultiAgent() {
+        List<Msg> messages = harnessToolLayout();
+
+        List<DashScopeMessage> chatResult =
+                formatter.format(messages, GenerateOptions.builder().cacheControl(true).build());
+        assertEquals(7, chatResult.size());
+        assertMarker(chatResult.get(0), EPHEMERAL);
+        assertNoMarker(chatResult.get(1));
+        assertNoMarker(chatResult.get(2));
+        assertNoMarker(chatResult.get(3));
+        assertMarker(chatResult.get(4), EPHEMERAL);
+        assertNoMarker(chatResult.get(5));
+        assertNoMarker(chatResult.get(6));
+
+        List<DashScopeMessage> multimodalResult =
+                formatter.formatMultiModal(
+                        messages, GenerateOptions.builder().cacheControl(true).build());
+        assertEquals(7, multimodalResult.size());
+        assertMarker(multimodalResult.get(0), EPHEMERAL);
+        assertMarker(multimodalResult.get(4), EPHEMERAL);
+        assertNoMarker(multimodalResult.get(5));
+        assertNoMarker(multimodalResult.get(6));
+
+        DashScopeMultiAgentFormatter multiFormatter = new DashScopeMultiAgentFormatter();
+        List<DashScopeMessage> multiResult =
+                multiFormatter.format(
+                        messages, GenerateOptions.builder().cacheControl(true).build());
+        assertMarker(multiResult.get(0), EPHEMERAL);
+        // [0]=system, [1]=merged(skills, turn1), [2]=assistant(tool_use), [3]=tool(result),
+        // [4]=merged(session-state, MEMORY.md, both CACHE_CONTROL=false)
+        assertEquals(5, multiResult.size());
+        assertMarker(multiResult.get(3), EPHEMERAL);
+        assertNoMarker(multiResult.get(4));
+    }
+
+    @Test
+    @DisplayName("disabled cacheControl leaves harness tail layout unchanged with string content")
+    void harnessTailDisabledLeavesWireUnchanged() {
+        List<Msg> messages = harnessToolLayout();
+
+        for (GenerateOptions opts :
+                new GenerateOptions[] {
+                    null, GenerateOptions.builder().cacheControl(false).build()
+                }) {
+            List<DashScopeMessage> result = formatter.format(messages, opts);
+            assertEquals(7, result.size());
+            for (DashScopeMessage msg : result) {
+                assertNoMarker(msg);
+            }
+            assertTrue(result.get(0).getContent() instanceof String);
+            assertTrue(result.get(4).getContent() instanceof String);
+            assertTrue(result.get(5).getContent() instanceof String);
+            assertTrue(result.get(6).getContent() instanceof String);
+        }
+    }
+
+    @Test
+    @DisplayName("backward scan skips null-content assistant tool_calls and null-content system")
+    void skipsNullContentMessagesWithoutThrowing() {
+        DashScopeMessage nullSystem =
+                DashScopeMessage.builder().role("system").content((String) null).build();
+        DashScopeMessage realSystem =
+                DashScopeMessage.builder().role("system").content("System").build();
+        DashScopeMessage user = DashScopeMessage.builder().role("user").content("Turn 1").build();
+        DashScopeMessage nullAssistant =
+                DashScopeMessage.builder()
+                        .role("assistant")
+                        .content((String) null)
+                        .toolCalls(List.of(new DashScopeToolCall()))
+                        .build();
+        DashScopeMessage trailingExcluded =
+                DashScopeMessage.builder().role("user").content("Session state").build();
+
+        List<DashScopeMessage> messages =
+                List.of(nullSystem, realSystem, user, nullAssistant, trailingExcluded);
+        List<Boolean> directives = new ArrayList<>();
+        directives.add(null);
+        directives.add(null);
+        directives.add(null);
+        directives.add(null);
+        directives.add(Boolean.FALSE);
+
+        DashScopeChatFormatter.applyAutomaticCacheControl(
+                messages, directives, GenerateOptions.builder().cacheControl(true).build());
+
+        assertNoMarker(nullSystem);
+        assertMarker(realSystem, EPHEMERAL);
+        assertMarker(user, EPHEMERAL);
+        assertNoMarker(nullAssistant);
+        assertNoMarker(trailingExcluded);
+    }
+
+    @Test
+    @DisplayName("explicit true on durable tail stops backward scan before earlier messages")
+    void explicitTrueStopsBackwardScan() {
+        List<Msg> messages =
+                List.of(
+                        message(MsgRole.SYSTEM, "System"),
+                        message(MsgRole.USER, "Earlier"),
+                        message(MsgRole.USER, "Durable tail", true),
+                        message(MsgRole.USER, "Session state", false));
+
+        List<DashScopeMessage> result =
+                formatter.format(messages, GenerateOptions.builder().cacheControl(true).build());
+
+        assertMarker(result.get(0), EPHEMERAL);
+        assertNoMarker(result.get(1));
+        assertMarker(result.get(2), EPHEMERAL);
+        assertNoMarker(result.get(3));
+    }
+
+    @Test
+    @DisplayName("fileid document injection keeps injected system unmarked with tail exclusion")
+    void fileIdDocumentInjectionWithTrailingExclusion() {
+        Msg system = message(MsgRole.SYSTEM, "System");
+        Msg docTurn =
+                Msg.builder()
+                        .role(MsgRole.USER)
+                        .content(
+                                TextBlock.builder().text("Read doc").build(),
+                                DocumentBlock.builder()
+                                        .source(
+                                                FileIdSource.builder()
+                                                        .provider("dashscope")
+                                                        .fileId("file-123")
+                                                        .build())
+                                        .build())
+                        .build();
+        Msg tailState = message(MsgRole.USER, "Session state", false);
+
+        List<DashScopeMessage> result =
+                formatter.format(
+                        List.of(system, docTurn, tailState),
+                        GenerateOptions.builder().cacheControl(true).build());
+
+        // [0]=System, [1]=injected fileid:// system (false), [2]=docTurn, [3]=tailState (false)
+        assertEquals(4, result.size());
+        assertMarker(result.get(0), EPHEMERAL);
+        assertNoMarker(result.get(1));
+        assertMarker(result.get(2), EPHEMERAL);
+        assertNoMarker(result.get(3));
+    }
+
+    @Test
+    void preservesCacheBoundaryWithoutAToolSequence() {
+        var multi = new DashScopeMultiAgentFormatter();
+        Msg durable = message(MsgRole.USER, "Keep", true);
+        Msg tail =
+                message(MsgRole.USER, "Tail")
+                        .withMetadata(
+                                Map.of(
+                                        MessageMetadataKeys.CACHE_CONTROL, false,
+                                        PromptCacheMetadata.CACHE_CONTROL_PROJECTION, true));
+
+        for (boolean automatic : new boolean[] {false, true}) {
+            GenerateOptions options = GenerateOptions.builder().cacheControl(automatic).build();
+            List<DashScopeMessage> result = multi.format(List.of(durable, tail), options);
+            assertEquals(2, result.size());
+            assertMarker(result.get(0), EPHEMERAL);
+            assertNoMarker(result.get(1));
+            assertEquals(
+                    serialize(result.get(0)),
+                    serialize(
+                            multi.format(
+                                            List.of(
+                                                    durable,
+                                                    tail.withContent(
+                                                            List.of(
+                                                                    TextBlock.builder()
+                                                                            .text("Updated tail")
+                                                                            .build()))),
+                                            options)
+                                    .get(0)));
+        }
+        assertEquals(1, multi.format(List.of(message(MsgRole.USER, "Keep"), tail)).size());
+    }
+
+    @Test
+    void explicitSystemMarkerDoesNotSplitConversationWithAutomaticCachingOff() {
+        var multi = new DashScopeMultiAgentFormatter();
+        Msg tail =
+                message(MsgRole.USER, "Tail")
+                        .withMetadata(
+                                Map.of(
+                                        MessageMetadataKeys.CACHE_CONTROL, false,
+                                        PromptCacheMetadata.CACHE_CONTROL_PROJECTION, true));
+        var result =
+                multi.format(
+                        List.of(
+                                message(MsgRole.SYSTEM, "System", true),
+                                message(MsgRole.USER, "Keep"),
+                                tail),
+                        GenerateOptions.builder().cacheControl(false).build());
+        assertEquals(2, result.size());
+        assertMarker(result.get(0), EPHEMERAL);
+        assertNoMarker(result.get(1));
+    }
+
+    @Test
+    void skipsThinkingOnlySourceMessageEvenWithExplicitTrue() {
+        Msg thinking =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(
+                                ThinkingBlock.builder().thinking("reasoning").build(),
+                                TextBlock.builder().text("").build())
+                        .metadata(Map.of(MessageMetadataKeys.CACHE_CONTROL, true))
+                        .build();
+        List<Msg> messages =
+                List.of(
+                        message(MsgRole.USER, "Keep"),
+                        thinking,
+                        message(MsgRole.USER, "Tail", false));
+        GenerateOptions options = GenerateOptions.builder().cacheControl(true).build();
+        var result = formatter.format(messages, options);
+        assertMarker(result.get(0), EPHEMERAL);
+        assertNoMarker(result.get(1));
+        assertNoMarker(result.get(2));
+        assertEquals(
+                0,
+                countMarkers(
+                        new DashScopeMultiAgentFormatter().format(List.of(thinking), options)));
+        var multimodal = formatter.formatMultiModal(messages, options);
+        assertMarker(multimodal.get(0), EPHEMERAL);
+        assertNoMarker(multimodal.get(1));
+    }
+
+    private static List<Msg> harnessToolLayout() {
+        return List.of(
+                message(MsgRole.SYSTEM, "System instructions"),
+                message(MsgRole.USER, "<available_skills>skill-a</available_skills>"),
+                message(MsgRole.USER, "Check weather"),
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(
+                                ToolUseBlock.builder()
+                                        .id("call_1")
+                                        .name("weather")
+                                        .input(Map.of("city", "HZ"))
+                                        .build())
+                        .build(),
+                Msg.builder()
+                        .role(MsgRole.TOOL)
+                        .content(
+                                ToolResultBlock.of(
+                                        "call_1",
+                                        "weather",
+                                        TextBlock.builder().text("Sunny").build()))
+                        .build(),
+                message(MsgRole.USER, "<RUNTIME_STATE>session</RUNTIME_STATE>", false),
+                message(MsgRole.USER, "<HARNESS_CONTEXT>MEMORY.md</HARNESS_CONTEXT>", false));
     }
 
     private static Msg message(MsgRole role, String text) {

@@ -22,6 +22,7 @@ import com.anthropic.models.messages.MessageParam;
 import com.anthropic.models.messages.TextBlockParam;
 import com.anthropic.models.messages.ToolResultBlockParam;
 import com.anthropic.models.messages.ToolUseBlockParam;
+import io.agentscope.core.internal.PromptCacheMetadata;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.DataBlock;
 import io.agentscope.core.message.DocumentBlock;
@@ -79,7 +80,7 @@ public class AnthropicMessageConverter {
      * @return List of MessageParam for Anthropic API
      */
     public List<MessageParam> convert(List<Msg> messages) {
-        return convert(messages, AnthropicBaseFormatter.EPHEMERAL_CACHE_CONTROL);
+        return convert(messages, AnthropicBaseFormatter.EPHEMERAL_CACHE_CONTROL, null);
     }
 
     /**
@@ -92,6 +93,11 @@ public class AnthropicMessageConverter {
      * @return List of MessageParam for Anthropic API
      */
     public List<MessageParam> convert(List<Msg> messages, CacheControlEphemeral cacheControl) {
+        return convert(messages, cacheControl, null);
+    }
+
+    List<MessageParam> convert(
+            List<Msg> messages, CacheControlEphemeral cacheControl, List<Boolean> cacheDirectives) {
         CacheControlEphemeral effectiveCache =
                 cacheControl != null
                         ? cacheControl
@@ -100,9 +106,11 @@ public class AnthropicMessageConverter {
 
         for (int i = 0; i < messages.size(); ) {
             Msg msg = messages.get(i);
-            Set<Integer> breakpointBlocks = AnthropicBaseFormatter.resolveBreakpointBlocks(msg);
+            Set<Integer> breakpointBlocks = PromptCacheMetadata.resolveBreakpointBlocks(msg);
             boolean markEnd =
-                    Boolean.TRUE.equals(AnthropicBaseFormatter.cacheControlDirective(msg));
+                    cacheDirectives == null
+                            && Boolean.TRUE.equals(
+                                    AnthropicBaseFormatter.cacheControlDirective(msg));
             if (!hasClientToolResults(msg)) {
                 MessageParam param =
                         convertMessageContent(
@@ -114,6 +122,9 @@ public class AnthropicMessageConverter {
                                 markEnd);
                 if (param != null) {
                     result.add(param);
+                    if (cacheDirectives != null) {
+                        cacheDirectives.add(AnthropicBaseFormatter.messageCacheDirective(msg));
+                    }
                 }
                 i++;
                 continue;
@@ -121,13 +132,18 @@ public class AnthropicMessageConverter {
 
             List<ContentBlockParam> toolResults = new ArrayList<>();
             List<ContentBlockParam> trailingContent = new ArrayList<>();
+            Boolean mergedDirective = null;
             int end = i;
             do {
                 msg = messages.get(end);
-                Set<Integer> msgBreakpoints = AnthropicBaseFormatter.resolveBreakpointBlocks(msg);
-                boolean msgMarkEnd =
-                        Boolean.TRUE.equals(AnthropicBaseFormatter.cacheControlDirective(msg));
-                List<ContentBlock> rawBlocks = msg.getContent();
+                Boolean directive = AnthropicBaseFormatter.cacheControlDirective(msg);
+                if (directive != null) {
+                    mergedDirective = directive;
+                }
+                Set<Integer> msgBreakpoints = PromptCacheMetadata.resolveBreakpointBlocks(msg);
+                boolean msgMarkEnd = cacheDirectives == null && Boolean.TRUE.equals(directive);
+                List<ContentBlock> rawBlocks =
+                        msg.getContent() != null ? msg.getContent() : List.of();
                 List<ContentBlock> nonToolBlocks = new ArrayList<>();
                 List<Integer> nonToolIndices = new ArrayList<>();
                 int lastToolResultIdx = -1;
@@ -158,6 +174,13 @@ public class AnthropicMessageConverter {
                 if (regular != null) {
                     if (msg.getRole() == MsgRole.ASSISTANT) {
                         result.add(regular);
+                        if (cacheDirectives != null) {
+                            // Defer the source message directive to its final tool-result message.
+                            boolean excluded =
+                                    Boolean.FALSE.equals(directive)
+                                            || PromptCacheMetadata.isThinkingOnly(nonToolBlocks);
+                            cacheDirectives.add(excluded ? Boolean.FALSE : null);
+                        }
                     } else {
                         trailingContent.addAll(regular.content().asContentBlockParams());
                     }
@@ -177,6 +200,9 @@ public class AnthropicMessageConverter {
 
             toolResults.addAll(trailingContent);
             result.add(MessageParam.ofUserOfContentBlockParams(toolResults));
+            if (cacheDirectives != null) {
+                cacheDirectives.add(mergedDirective);
+            }
         }
         return result;
     }

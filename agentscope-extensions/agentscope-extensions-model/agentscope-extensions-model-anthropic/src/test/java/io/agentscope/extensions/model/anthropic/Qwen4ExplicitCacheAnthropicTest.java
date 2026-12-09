@@ -21,7 +21,9 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 
@@ -33,10 +35,12 @@ import com.anthropic.models.messages.RawMessageStreamEvent;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
+import io.agentscope.core.internal.PromptCacheMetadata;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ChatResponse;
@@ -454,7 +458,8 @@ class Qwen4ExplicitCacheAnthropicTest {
                             any(MessageCreateParams.Builder.class),
                             eq(List.of(sys, userOptOut)),
                             eq(true));
-            verify(formatter).format(List.of(userOptOut));
+            verify(formatter).format(eq(List.of(userOptOut)), any(GenerateOptions.class), eq(1));
+            verify(formatter, never()).applyCacheControl(anyList());
 
             Msg user = Msg.builder().role(MsgRole.USER).textContent("Eligible").build();
             model.stream(
@@ -462,8 +467,8 @@ class Qwen4ExplicitCacheAnthropicTest {
                             List.of(),
                             GenerateOptions.builder().cacheControl(true).build())
                     .blockLast();
-            List<MessageParam> formatted = formatter.doFormat(List.of(user));
-            verify(formatter).applyCacheControl(formatted);
+            verify(formatter).format(eq(List.of(user)), any(GenerateOptions.class), eq(1));
+            verify(formatter, never()).applyCacheControl(anyList());
             assertTrue(
                     capturedRequests
                             .get(1)
@@ -997,6 +1002,217 @@ class Qwen4ExplicitCacheAnthropicTest {
             assertEquals(0, usage.getCacheCreation5mTokens());
             assertEquals(200, usage.getCacheCreation1hTokens());
         }
+    }
+
+    @Test
+    void systemPrefixBlocksCombineWithExplicitCacheControlAndTtlBudget() throws Exception {
+        List<JsonNode> capturedRequests = new CopyOnWriteArrayList<>();
+        HttpServer server = startMockAnthropicServer(capturedRequests);
+        try {
+            String baseUrl = "http://localhost:" + server.getAddress().getPort();
+            AnthropicChatModel model =
+                    AnthropicChatModel.builder()
+                            .baseUrl(baseUrl)
+                            .apiKey("test-key")
+                            .modelName(MODEL_NAME)
+                            .stream(false)
+                            .build();
+
+            Msg splitSys =
+                    Msg.builder()
+                            .role(MsgRole.SYSTEM)
+                            .content(
+                                    TextBlock.builder().text("Stable instructions").build(),
+                                    TextBlock.builder().text("Volatile clock").build())
+                            .metadata(
+                                    Map.of(
+                                            MessageMetadataKeys.CACHE_CONTROL,
+                                            true,
+                                            MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS,
+                                            1))
+                            .build();
+            Msg u1 =
+                    Msg.builder()
+                            .role(MsgRole.USER)
+                            .textContent("Turn 1")
+                            .metadata(Map.of(MessageMetadataKeys.CACHE_CONTROL, true))
+                            .build();
+            Msg u2 =
+                    Msg.builder()
+                            .role(MsgRole.ASSISTANT)
+                            .textContent("Reply 1")
+                            .metadata(Map.of(MessageMetadataKeys.CACHE_CONTROL, true))
+                            .build();
+            Msg u3 =
+                    Msg.builder()
+                            .role(MsgRole.USER)
+                            .textContent("Turn 2")
+                            .metadata(Map.of(MessageMetadataKeys.CACHE_CONTROL, true))
+                            .build();
+
+            model.stream(
+                            List.of(splitSys, u1, u2, u3),
+                            List.of(),
+                            GenerateOptions.builder()
+                                    .promptCache(
+                                            PromptCacheConfig.manualOnly(PromptCacheTtl.ONE_HOUR))
+                                    .build())
+                    .blockLast();
+
+            Msg blockSys =
+                    Msg.builder()
+                            .role(MsgRole.SYSTEM)
+                            .content(
+                                    TextBlock.builder().text("Pinned stable block").build(),
+                                    TextBlock.builder().text("Automatic system tail").build())
+                            .metadata(
+                                    Map.of(MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS, List.of(0)))
+                            .build();
+            Msg autoTail = Msg.builder().role(MsgRole.USER).textContent("Auto tail").build();
+            ToolSchema tool = ToolSchema.builder().name("lookup").description("Lookup").build();
+
+            model.stream(
+                            List.of(blockSys, u1, u2, autoTail),
+                            List.of(tool),
+                            GenerateOptions.builder().cacheControl(true).build())
+                    .blockLast();
+
+            assertEquals(2, capturedRequests.size());
+            JsonNode ttlReq = capturedRequests.get(0);
+            assertEquals(2, ttlReq.path("system").size());
+            assertEquals("Stable instructions", ttlReq.path("system").get(0).path("text").asText());
+            assertEquals(
+                    "1h", ttlReq.path("system").get(0).path("cache_control").path("ttl").asText());
+            assertEquals("Volatile clock", ttlReq.path("system").get(1).path("text").asText());
+            assertFalse(ttlReq.path("system").get(1).has("cache_control"));
+            assertEquals("1h", ttlReq.at("/messages/2/content/0/cache_control/ttl").asText());
+
+            JsonNode budgetReq = capturedRequests.get(1);
+            assertEquals("ephemeral", budgetReq.at("/system/0/cache_control/type").asText());
+            assertTrue(budgetReq.at("/system/1/cache_control").isMissingNode());
+            assertEquals("ephemeral", budgetReq.at("/tools/0/cache_control/type").asText());
+            assertEquals(
+                    "ephemeral", budgetReq.at("/messages/0/content/0/cache_control/type").asText());
+            assertEquals(
+                    "ephemeral", budgetReq.at("/messages/1/content/0/cache_control/type").asText());
+            assertTrue(budgetReq.at("/messages/2/content/0/cache_control").isMissingNode());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void multiAgentSplitsHarnessTailProjectionWithPromptCacheTtlAndBlockBreakpoints()
+            throws Exception {
+        var formatter = new AnthropicMultiAgentFormatter("Review history\n");
+        var options =
+                GenerateOptions.builder()
+                        .promptCache(PromptCacheConfig.manualOnly(PromptCacheTtl.ONE_HOUR))
+                        .build();
+        Msg alice =
+                Msg.builder()
+                        .role(MsgRole.USER)
+                        .name("Alice")
+                        .textContent("Pinned prefix")
+                        .metadata(Map.of(MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS, List.of(0)))
+                        .build();
+        Msg bob = Msg.builder().role(MsgRole.USER).name("Bob").textContent("Durable turn").build();
+        Msg tail =
+                Msg.builder()
+                        .role(MsgRole.USER)
+                        .textContent("<RUNTIME_STATE>volatile</RUNTIME_STATE>")
+                        .metadata(
+                                Map.of(
+                                        MessageMetadataKeys.CACHE_CONTROL, false,
+                                        PromptCacheMetadata.CACHE_CONTROL_PROJECTION, true))
+                        .build();
+
+        List<MessageParam> formatted = formatter.format(List.of(alice, bob, tail), options);
+        assertEquals(2, formatted.size());
+        JsonNode prefixNode = ObjectMappers.jsonMapper().valueToTree(formatted.get(0));
+        assertEquals(2, prefixNode.path("content").size());
+        assertEquals("1h", prefixNode.at("/content/0/cache_control/ttl").asText());
+        assertTrue(prefixNode.at("/content/1/cache_control").isMissingNode());
+
+        JsonNode tailNode = ObjectMappers.jsonMapper().valueToTree(formatted.get(1));
+        assertTrue(tailNode.at("/content/0/cache_control").isMissingNode());
+
+        List<MessageParam> mutated =
+                formatter.format(
+                        List.of(
+                                alice,
+                                bob,
+                                tail.withContent(
+                                        List.of(
+                                                TextBlock.builder()
+                                                        .text(
+                                                                "<RUNTIME_STATE>changed</RUNTIME_STATE>")
+                                                        .build()))),
+                        options);
+        assertEquals(
+                ObjectMappers.jsonMapper().writeValueAsString(formatted.get(0)),
+                ObjectMappers.jsonMapper().writeValueAsString(mutated.get(0)));
+    }
+
+    @Test
+    void thinkingOnlyAndIneligibleServerToolSkippedWithHarnessTailExclusionAndTtl() {
+        var formatter = new AnthropicChatFormatter();
+        Msg keep = Msg.builder().role(MsgRole.USER).textContent("Keep").build();
+        Msg keepExplicit = keep.withMetadata(Map.of(MessageMetadataKeys.CACHE_CONTROL, true));
+        Msg thinking =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(
+                                ThinkingBlock.builder().thinking("internal").build(),
+                                TextBlock.builder().text("").build())
+                        .build();
+        Msg serverToolUse =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(
+                                ToolUseBlock.builder()
+                                        .id("srvtoolu_1")
+                                        .name("web_search")
+                                        .metadata(Map.of(ToolUseBlock.METADATA_SERVER_TOOL, true))
+                                        .build())
+                        .metadata(Map.of(MessageMetadataKeys.CACHE_CONTROL, true))
+                        .build();
+        Msg tail =
+                Msg.builder()
+                        .role(MsgRole.USER)
+                        .textContent("Tail")
+                        .metadata(
+                                Map.of(
+                                        MessageMetadataKeys.CACHE_CONTROL, false,
+                                        PromptCacheMetadata.CACHE_CONTROL_PROJECTION, true))
+                        .build();
+
+        List<MessageParam> autoFormatted =
+                formatter.format(
+                        List.of(keep, thinking, serverToolUse, tail),
+                        GenerateOptions.builder().cacheControl(true).build());
+        assertEquals(4, autoFormatted.size());
+        assertEquals(1, countCacheMarkers(autoFormatted.get(0)));
+        assertEquals(0, countCacheMarkers(autoFormatted.get(1)));
+        assertEquals(0, countCacheMarkers(autoFormatted.get(2)));
+        assertEquals(0, countCacheMarkers(autoFormatted.get(3)));
+
+        List<MessageParam> ttlFormatted =
+                formatter.format(
+                        List.of(keepExplicit, thinking, serverToolUse, tail),
+                        GenerateOptions.builder()
+                                .promptCache(PromptCacheConfig.manualOnly(PromptCacheTtl.ONE_HOUR))
+                                .build());
+        assertEquals("1h", readTtl(ttlFormatted));
+        assertEquals(0, countCacheMarkers(ttlFormatted.get(1)));
+        assertEquals(0, countCacheMarkers(ttlFormatted.get(2)));
+        assertEquals(0, countCacheMarkers(ttlFormatted.get(3)));
+    }
+
+    private static long countCacheMarkers(MessageParam message) {
+        return message.content().asContentBlockParams().stream()
+                .filter(block -> block.cacheControl().isPresent())
+                .count();
     }
 
     private static RawMessageStreamEvent parseEvent(String json) throws Exception {
