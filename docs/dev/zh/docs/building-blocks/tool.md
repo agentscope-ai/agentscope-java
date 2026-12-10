@@ -404,6 +404,45 @@ toolkit.registerMcpClient(search).block();
 
 完整运行示例：`agentscope-examples/documentation/.../mcp/McpStdioExample.java`、`mcp/McpSseExample.java`、`mcp/McpStreamableHttpExample.java`。
 
+### 按请求传递 HTTP 认证
+
+当凭证随用户或请求变化时，在应用的请求入口取得凭证，并通过 Reactor Context 传递。HTTP 请求定制器可以从 `McpTransportContext` 参数中读取它，即使执行已经切换到其他线程。存储在 Spring Security 线程局部变量中的 `Authentication` 不会自动出现在定制器中。
+
+通过 `buildSync()` 和 `buildAsync()` 创建的客户端均支持此用法，适用于 SSE 和 Streamable HTTP。同步 wrapper 仍在 `boundedElastic` 上执行阻塞的 SDK 操作。
+
+```java
+import io.agentscope.core.message.Msg;
+import io.modelcontextprotocol.common.McpTransportContext;
+import reactor.core.publisher.Mono;
+
+McpClientWrapper orders = McpClientBuilder.create("orders")
+        .streamableHttpTransport(mcpUrl)
+        .httpRequestCustomizer((builder, method, uri, body, ctx) -> {
+            String token = (String) ctx.get("orders.accessToken");
+            if (token != null) {
+                builder.setHeader("Authorization", "Bearer " + token);
+            }
+        })
+        .buildSync();
+
+Toolkit toolkit = new Toolkit();
+McpTransportContext setupContext = McpTransportContext.create(
+        Map.of("orders.accessToken", registrationToken));
+toolkit.registerMcpClient(orders)
+        .contextWrite(ctx -> ctx.put(McpTransportContext.KEY, setupContext))
+        .block();
+
+// Build the agent with this toolkit. Capture userToken before crossing threads.
+McpTransportContext callContext = McpTransportContext.create(
+        Map.of("orders.accessToken", userToken));
+Mono<Msg> reply = agent.call(message, runtimeContext)
+        .contextWrite(ctx -> ctx.put(McpTransportContext.KEY, callContext));
+```
+
+从响应式请求处理器返回 `reply`，或在应用的执行边界订阅它。为初始化和工具发现提供注册时的凭证，再为每次 Agent 调用创建对应的上下文。同样的 `contextWrite` 也适用于 `streamEvents()`，以及 wrapper 的 `listTools()`、`callTool()` 等直接调用。将上下文放在每次返回的 publisher 上，不要在共享 Agent 或客户端上保存“当前 token”。一次调用需要多个 MCP 客户端的凭证时，使用不同的元数据键。在不同身份之间复用客户端，还要求 MCP 服务端允许这样使用其会话。
+
+`RuntimeContext` 属性和 MCP 请求的 `_meta` 不会自动转换成 HTTP 认证。如果自行构造 SDK 的 `McpSyncClient` 再传入 `McpSyncClientWrapper`，仍以其已配置的 SDK context provider 为准；builder 的 Reactor Context 桥接不会重新配置外部客户端。
+
 ### MCP 工具结果元数据
 
 MCP server 可以在工具结果里附带 `_meta` 映射。AgentScope 默认不会暴露这份原始映射。如需暴露选中的字段，可以在连接上注册有序的 `resultCustomizers` 列表。AgentScope 将 customizer 累积的元数据写入工具结果的 `McpTool.METADATA_MCP_RESULT_META`（`io.agentscope/mcpResultMeta`）字段。运行时把该元数据复制到 `ToolResultEndEvent` 上，并将工具结果的 `output` 发送给模型。

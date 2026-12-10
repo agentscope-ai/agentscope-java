@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -30,12 +31,20 @@ import static org.mockito.Mockito.when;
 
 import io.agentscope.core.Version;
 import io.modelcontextprotocol.client.McpSyncClient;
+import io.modelcontextprotocol.common.McpTransportContext;
 import io.modelcontextprotocol.spec.McpSchema;
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import reactor.core.Disposable;
 
 class McpSyncClientWrapperTest {
 
@@ -314,6 +323,92 @@ class McpSyncClientWrapperTest {
         McpSchema.CallToolResult result = wrapper.callTool("test-tool", null).block();
         assertNotNull(result);
         assertFalse(Boolean.TRUE.equals(result.isError()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void clearsTransportContextAfterSuccessOrFailure(boolean fail) {
+        ThreadLocal<McpTransportContext> transportContext = new ThreadLocal<>();
+        McpSyncClientWrapper scopedWrapper =
+                new McpSyncClientWrapper("scoped", mockClient, List.of(), transportContext);
+        scopedWrapper.initialized = true;
+        McpTransportContext expected = McpTransportContext.create(Map.of("token", "alice"));
+        RuntimeException failure = new RuntimeException("SDK call failed");
+        McpSchema.CallToolResult result =
+                McpSchema.CallToolResult.builder().content(List.of()).build();
+        when(mockClient.callTool(any(McpSchema.CallToolRequest.class)))
+                .thenAnswer(
+                        invocation -> {
+                            assertSame(expected, transportContext.get());
+                            assertTrue(
+                                    Thread.currentThread().getName().startsWith("boundedElastic-"));
+                            if (fail) {
+                                throw failure;
+                            }
+                            return result;
+                        });
+
+        var call =
+                scopedWrapper
+                        .callTool("echo", Map.of())
+                        .contextWrite(ctx -> ctx.put(McpTransportContext.KEY, expected))
+                        .doOnSuccess(value -> assertNull(transportContext.get()))
+                        .doOnError(error -> assertNull(transportContext.get()));
+        if (fail) {
+            assertSame(
+                    failure,
+                    assertThrows(RuntimeException.class, () -> call.block(Duration.ofSeconds(5))));
+        } else {
+            assertSame(result, call.block(Duration.ofSeconds(5)));
+        }
+    }
+
+    @Test
+    void clearsTransportContextWhenCancelledBlockingCallReturns() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch cleared = new CountDownLatch(1);
+        AtomicBoolean removed = new AtomicBoolean();
+        ThreadLocal<McpTransportContext> transportContext =
+                new ThreadLocal<>() {
+                    @Override
+                    public void remove() {
+                        super.remove();
+                        removed.set(get() == null);
+                        cleared.countDown();
+                    }
+                };
+        McpSyncClientWrapper scopedWrapper =
+                new McpSyncClientWrapper("scoped", mockClient, List.of(), transportContext);
+        scopedWrapper.initialized = true;
+        McpTransportContext expected = McpTransportContext.create(Map.of("token", "alice"));
+        CountDownLatch waiting = new CountDownLatch(1);
+        when(mockClient.callTool(any(McpSchema.CallToolRequest.class)))
+                .thenAnswer(
+                        invocation -> {
+                            assertSame(expected, transportContext.get());
+                            entered.countDown();
+                            try {
+                                waiting.await();
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                            }
+                            return McpSchema.CallToolResult.builder().content(List.of()).build();
+                        });
+
+        Disposable subscription =
+                scopedWrapper
+                        .callTool("echo", Map.of())
+                        .contextWrite(ctx -> ctx.put(McpTransportContext.KEY, expected))
+                        .subscribe();
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            subscription.dispose();
+            assertTrue(cleared.await(5, TimeUnit.SECONDS));
+            assertTrue(removed.get());
+        } finally {
+            subscription.dispose();
+            waiting.countDown();
+        }
     }
 
     private void setupSuccessfulInitialization() {
