@@ -15,6 +15,7 @@
  */
 package io.agentscope.harness.agent;
 
+import io.agentscope.core.agent.AgentBase;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.hook.Hook;
 import io.agentscope.core.middleware.MiddlewareBase;
@@ -48,14 +49,15 @@ import io.agentscope.harness.agent.subagent.SubagentFactory;
 import io.agentscope.harness.agent.subagent.WorkspaceMode;
 import io.agentscope.harness.agent.subagent.task.TaskRepository;
 import io.agentscope.harness.agent.subagent.task.WorkspaceTaskRepository;
-import io.agentscope.harness.agent.workspace.WorkspaceIndex;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -154,18 +156,11 @@ final class HarnessAgentBuilderSupport {
     // -----------------------------------------------------------------
 
     static AbstractFilesystem resolveFilesystem(
-            HarnessAgent.Builder b,
-            Path workspace,
-            String agentId,
-            WorkspaceIndex workspaceIndex,
-            NamespaceFactory nsFactory) {
+            HarnessAgent.Builder b, Path workspace, String agentId, NamespaceFactory nsFactory) {
         if (b.abstractFilesystem != null) {
             return b.abstractFilesystem;
         }
         if (b.remoteFilesystemSpec != null) {
-            if (workspaceIndex != null) {
-                b.remoteFilesystemSpec.workspaceIndex(workspaceIndex);
-            }
             return b.remoteFilesystemSpec.toFilesystem(workspace, agentId, nsFactory);
         }
         if (b.localFilesystemSpec != null) {
@@ -209,8 +204,9 @@ final class HarnessAgentBuilderSupport {
             HarnessAgent.Builder b, Path resolvedWorkspace, SandboxBackedFilesystem sandboxFs) {
         List<SubagentDeclaration> allDeclarations = new ArrayList<>(b.subagentDeclarations);
 
-        Path subagentsDir = resolvedWorkspace.resolve("subagents");
-        if (Files.isDirectory(subagentsDir)) {
+        Path subagentsDir =
+                resolvedWorkspace == null ? null : resolvedWorkspace.resolve("subagents");
+        if (subagentsDir != null && Files.isDirectory(subagentsDir)) {
             allDeclarations.addAll(
                     AgentSpecLoader.loadFromDirectory(subagentsDir, resolvedWorkspace));
         }
@@ -317,6 +313,7 @@ final class HarnessAgentBuilderSupport {
         final var capturedDisableDefaultSkills = b.disableDefaultWorkspaceSkills;
         final var capturedSandboxSpec = b.sandboxFilesystemSpec;
         final var capturedRemoteSpec = b.remoteFilesystemSpec;
+        final String childAgentId = remoteChildAgentId(b, "builtin", "general-purpose");
         final var capturedRoutes = Map.copyOf(b.filesystemRoutes);
 
         final boolean capturedPendingToolRecovery = b.enablePendingToolRecovery;
@@ -364,9 +361,7 @@ final class HarnessAgentBuilderSupport {
         final var capturedJournal = b.journalConfigurer();
 
         return (RuntimeContext parentRc) -> {
-            // general-purpose subagent shares the parent's workspace and is short-lived per spawn;
-            // we don't need parent-aware bucketing here. parentRc is accepted for interface
-            // compatibility and reserved for future use.
+            // Remote child files are scoped under the stable identity of this parent.
             HarnessAgent.Builder sub =
                     HarnessAgent.builder()
                             .name("general-purpose-subagent")
@@ -383,6 +378,7 @@ final class HarnessAgentBuilderSupport {
                             .enableAgentTracingLog(capturedAgentTracingLogEnabled)
                             .readFileMaxChars(capturedReadFileMaxChars)
                             .maxContextTokens(capturedMaxContextTokens);
+            if (childAgentId != null) sub.agentId(childAgentId);
 
             // Long-term memory is opt-in: only pass the config when the parent opted in, because
             // calling memory(...) itself enables the pipeline.
@@ -454,6 +450,7 @@ final class HarnessAgentBuilderSupport {
         final var capturedDisableDefaultSkills = b.disableDefaultWorkspaceSkills;
         final var capturedSandboxSpec = b.sandboxFilesystemSpec;
         final var capturedRemoteSpec = b.remoteFilesystemSpec;
+        final String childAgentId = remoteChildAgentId(b, "declared", decl.getName());
         final var capturedRoutes = Map.copyOf(b.filesystemRoutes);
 
         final boolean capturedPendingToolRecovery =
@@ -538,6 +535,7 @@ final class HarnessAgentBuilderSupport {
                             .asLeafSubagent()
                             .contextPolicy(capturedContextPolicy)
                             .sysPrompt(buildSubagentSysPrompt(sysPromptBase));
+            if (childAgentId != null) sub.agentId(childAgentId);
 
             if (capturedMemoryEnabled) sub.memory(capturedMemoryConfig);
 
@@ -735,11 +733,32 @@ final class HarnessAgentBuilderSupport {
         return trimmed.replaceAll("[/\\\\\\s\\p{Cntrl}]", "_");
     }
 
+    /** Derives a cross-replica child ID from the parent ID, declaration source, and child name. */
+    private static String remoteChildAgentId(
+            HarnessAgent.Builder parent, String source, String childName) {
+        if (parent.remoteFilesystemSpec == null || !parent.remoteFilesystemSpec.isRemoteOnly()) {
+            return null;
+        }
+        String parentId = AgentBase.normalizeAgentId(parent.agentId);
+        if (parentId == null) {
+            throw new IllegalStateException("A remote-only parent needs a stable agentId");
+        }
+        String identity = parentId + "\0" + source + "\0" + childName;
+        return "remote-child-" + UUID.nameUUIDFromBytes(identity.getBytes(StandardCharsets.UTF_8));
+    }
+
     /**
-     * Resolves the runtime workspace root for a declared subagent. Creates the auto-generated
-     * isolated directory when needed.
+     * Resolves the runtime workspace root for a declared subagent and creates the auto-generated
+     * isolated directory when needed. Returns {@code null} for a remote-only parent.
      */
     static Path resolveDeclaredWorkspace(SubagentDeclaration decl, Path mainWorkspace) {
+        if (mainWorkspace == null) {
+            if (decl.getWorkspacePath() != null) {
+                throw new IllegalArgumentException(
+                        "A remote-only subagent cannot specify a local workspace path");
+            }
+            return null;
+        }
         if (decl.getWorkspacePath() != null) {
             if (decl.getWorkspaceMode() == WorkspaceMode.SHARED) {
                 return mainWorkspace;
@@ -836,7 +855,9 @@ final class HarnessAgentBuilderSupport {
 
         AbstractFilesystem fs = wsManager.getFilesystem();
         Function<SubagentDeclaration, SubagentFactory> factoryFn =
-                decl -> buildDeclaredFactory(b, decl, workspace, sandboxFs);
+                workspace == null
+                        ? null
+                        : decl -> buildDeclaredFactory(b, decl, workspace, sandboxFs);
         return new SubagentsMiddleware(entries, repo, wsManager, fs, workspace, factoryFn);
     }
 
@@ -853,7 +874,14 @@ final class HarnessAgentBuilderSupport {
                 decl -> buildDeclaredFactory(b, decl, workspace, sandboxFs);
         DefaultAgentManager manager = new DefaultAgentManager(staticEntries, wsManager);
         return new DynamicSubagentsMiddleware(
-                staticEntries, fs, workspace, factoryFn, manager, b.externalSubagentTool, repo);
+                staticEntries,
+                fs,
+                workspace,
+                factoryFn,
+                manager,
+                b.externalSubagentTool,
+                repo,
+                workspace == null);
     }
 
     private static TaskRepository resolveTaskRepository(
@@ -942,7 +970,11 @@ final class HarnessAgentBuilderSupport {
         // Layer 4 (highest priority): per-user namespaced filesystem view, via the new
         // WorkspaceSkillRepository (replaces legacy FilesystemBackedSkillRepository).
         // Skipped when the user opts out with disableDefaultWorkspaceSkills().
-        if (filesystem != null && !b.disableDefaultWorkspaceSkills) {
+        boolean freezeWithoutIdentity =
+                b.disableDynamicSkills
+                        && b.remoteFilesystemSpec != null
+                        && b.remoteFilesystemSpec.requiresRuntimeIdentity();
+        if (filesystem != null && !b.disableDefaultWorkspaceSkills && !freezeWithoutIdentity) {
             ordered.add(
                     new io.agentscope.harness.agent.skill.WorkspaceSkillRepository(
                             filesystem, "skills", "workspace-namespaced", false));

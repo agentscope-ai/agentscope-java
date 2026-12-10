@@ -94,7 +94,7 @@ class MemoryMaintenanceArchiveTest {
             throws Exception {
         AbstractFilesystem fs =
                 sandbox ? new SandboxBackedFilesystem() : new LocalFilesystem(workspace, true, 10);
-        try (var manager = new WorkspaceManager(workspace, fs, null)) {
+        try (var manager = new WorkspaceManager(workspace, fs)) {
             Path memory = workspace.resolve("memory");
             seed(memory, "2026-11-08.md", "expired synthetic note");
             seed(memory, "2026-11-09.md", "cutoff");
@@ -129,7 +129,7 @@ class MemoryMaintenanceArchiveTest {
                 sandbox
                         ? new SandboxBackedFilesystem()
                         : new LocalFilesystem(workspace, true, 10, namespace);
-        try (var manager = new WorkspaceManager(workspace, fs, null, namespace)) {
+        try (var manager = WorkspaceManager.withNamespace(workspace, fs, namespace)) {
             seed(workspace.resolve("alice/memory"), "2026-11-18.md", "alice synthetic note");
             seed(workspace.resolve("bob/memory"), "2026-11-18.md", "bob synthetic note");
             seed(workspace.resolve("memory"), "2026-11-18.md", "unscoped synthetic note");
@@ -146,7 +146,7 @@ class MemoryMaintenanceArchiveTest {
 
     @Test
     void failedHostMovePreservesSourceAndTheExistingArchiveEntry() throws Exception {
-        try (var manager = new WorkspaceManager(workspace, new SandboxBackedFilesystem(), null)) {
+        try (var manager = new WorkspaceManager(workspace, new SandboxBackedFilesystem())) {
             seed(workspace.resolve("memory"), "2026-11-18.md", "preserve me");
             seed(workspace.resolve("memory"), "archive", "not a directory");
             maintain(manager, context("alice"), 0);
@@ -172,7 +172,7 @@ class MemoryMaintenanceArchiveTest {
                 sandbox
                         ? new SandboxBackedFilesystem()
                         : new LocalFilesystem(workspace, true, 10, namespace);
-        try (var manager = new WorkspaceManager(workspace, fs, null, namespace)) {
+        try (var manager = WorkspaceManager.withNamespace(workspace, fs, namespace)) {
             var alice = context("alice");
             LocalDate day = LocalDate.of(2026, 11, 18);
             String name = day + ".md";
@@ -214,7 +214,7 @@ class MemoryMaintenanceArchiveTest {
         seed(memory, "2026-11-15.md", "unexpected listing must not authorize this move");
         seed(memory.resolve("archive"), "2026-11-16.md", "archived by first replica");
         seed(memory, "2026-11-18.md", "next eligible ledger");
-        try (var manager = new WorkspaceManager(workspace, fs, null)) {
+        try (var manager = new WorkspaceManager(workspace, fs)) {
             maintain(manager, context("alice"), 0);
             assertTrue(Files.exists(memory.resolve("2026-11-15.md")));
             assertEquals(
@@ -237,7 +237,7 @@ class MemoryMaintenanceArchiveTest {
                 new RoutedSandboxFilesystem(
                         new SandboxBackedFilesystem(),
                         Map.of("memory/", new LocalFilesystem(persistent, true, 10)));
-        try (var manager = new WorkspaceManager(host, routed, null)) {
+        try (var manager = new WorkspaceManager(host, routed)) {
             var rc = context("alice");
             LocalDate date = LocalDate.of(2026, 11, 18);
             assertFalse(manager.isDailyMemoryFileArchived(rc, date));
@@ -254,7 +254,7 @@ class MemoryMaintenanceArchiveTest {
         var routed =
                 new RoutedSandboxFilesystem(
                         new SandboxBackedFilesystem(), Map.of("memory/", store));
-        try (var manager = new WorkspaceManager(workspace.resolve("host"), routed, null)) {
+        try (var manager = new WorkspaceManager(workspace.resolve("host"), routed)) {
             seed(persistent, "2026-11-18.md", "persistent note");
             maintain(manager, context("alice"), 0);
             assertFalse(Files.exists(persistent.resolve("2026-11-18.md")));
@@ -267,7 +267,7 @@ class MemoryMaintenanceArchiveTest {
 
     @Test
     void hostMoveKeepsNativeReplacementSemantics() throws Exception {
-        try (var manager = new WorkspaceManager(workspace, new SandboxBackedFilesystem(), null)) {
+        try (var manager = new WorkspaceManager(workspace, new SandboxBackedFilesystem())) {
             seed(workspace.resolve("memory"), "2026-11-18.md", "new synthetic note");
             seed(workspace.resolve("memory/archive"), "2026-11-18.md", "old synthetic note");
             WriteResult result =
@@ -290,7 +290,7 @@ class MemoryMaintenanceArchiveTest {
             throws Exception {
         AbstractFilesystem fs =
                 sandbox ? new SandboxBackedFilesystem() : new LocalFilesystem(workspace, true, 10);
-        try (var manager = new WorkspaceManager(workspace, fs, null)) {
+        try (var manager = new WorkspaceManager(workspace, fs)) {
             Path memory = workspace.resolve("memory");
             seed(memory, "2026-11-17.md", "failed source");
             seed(memory, "2026-11-18.md", "successful source");
@@ -322,7 +322,7 @@ class MemoryMaintenanceArchiveTest {
                                         FileInfo.ofFile("/memory/2026-11-18.md", 1, 1L))));
         when(fs.move(rc, "memory/2026-11-18.md", "memory/archive/2026-11-18.md"))
                 .thenReturn(WriteResult.ok("memory/archive/2026-11-18.md"));
-        try (var manager = new WorkspaceManager(workspace, fs, null)) {
+        try (var manager = new WorkspaceManager(workspace, fs)) {
             maintain(manager, rc, 0);
             verify(fs).move(rc, "memory/2026-11-18.md", "memory/archive/2026-11-18.md");
             verify(fs, never())
@@ -341,7 +341,7 @@ class MemoryMaintenanceArchiveTest {
                         GlobResult.success(List.of()));
         MemoryConsolidator consolidator = mock(MemoryConsolidator.class);
         when(consolidator.consolidate(rc)).thenReturn(Mono.empty());
-        try (var manager = new WorkspaceManager(workspace, fs, null)) {
+        try (var manager = new WorkspaceManager(workspace, fs)) {
             for (int i = 0; i < 3; i++) {
                 var middleware =
                         new MemoryMaintenanceMiddleware(
@@ -377,7 +377,7 @@ class MemoryMaintenanceArchiveTest {
         var sandbox = new io.agentscope.harness.agent.sandbox.impl.docker.DockerSandbox(state);
         var fs = new SandboxBackedFilesystem();
         try (var manager =
-                new WorkspaceManager(workspace, fs, null, rc -> List.of(rc.getUserId()))) {
+                WorkspaceManager.withNamespace(workspace, fs, rc -> List.of(rc.getUserId()))) {
             sandbox.start();
             System.out.println("4257 Docker fixture container: " + state.getContainerId());
             fs.setSandbox(sandbox);
@@ -412,7 +412,7 @@ class MemoryMaintenanceArchiveTest {
         var rc = context("alice");
         WriteResult failure = WriteResult.fail("synthetic backend failure");
         when(fs.move(rc, "memory/old.md", "memory/archive/old.md")).thenReturn(failure);
-        try (var manager = new WorkspaceManager(workspace, fs, null)) {
+        try (var manager = new WorkspaceManager(workspace, fs)) {
             assertSame(
                     failure,
                     manager.moveMemoryFile(rc, "/memory/old.md", "/memory/archive/old.md"));

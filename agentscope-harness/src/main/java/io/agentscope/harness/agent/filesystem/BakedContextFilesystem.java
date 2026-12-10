@@ -43,6 +43,11 @@ import java.util.function.Supplier;
 public final class BakedContextFilesystem implements AbstractFilesystem {
 
     @Override
+    public boolean requiresLegacyFilesystemReplay() {
+        return delegate.requiresLegacyFilesystemReplay();
+    }
+
+    @Override
     public <T> T readSnapshot(Supplier<T> read) {
         return delegate.readSnapshot(read);
     }
@@ -73,6 +78,11 @@ public final class BakedContextFilesystem implements AbstractFilesystem {
     @Override
     public WriteResult write(RuntimeContext runtimeContext, String filePath, String content) {
         return delegate.write(bakedRc, filePath, content);
+    }
+
+    @Override
+    public WriteResult appendText(RuntimeContext runtimeContext, String filePath, String content) {
+        return delegate.appendText(bakedRc, filePath, content);
     }
 
     @Override

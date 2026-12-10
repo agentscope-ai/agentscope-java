@@ -102,7 +102,7 @@ class RemoteFilesystemCASTest {
     }
 
     @Test
-    void write_concurrentCreates_onlyOneWins() throws Exception {
+    void write_concurrentCreatesWithEitherKeyShape_onlyOneWins() throws Exception {
         InMemoryStore store = new InMemoryStore();
         RemoteFilesystem fs = newFs(store);
         int writers = 32;
@@ -120,7 +120,8 @@ class RemoteFilesystemCASTest {
                             Thread.currentThread().interrupt();
                             return;
                         }
-                        WriteResult r = fs.write(CTX, "/race.md", "writer-" + id);
+                        String path = id % 2 == 0 ? "/race.md" : "race.md";
+                        WriteResult r = fs.write(CTX, path, "writer-" + id);
                         if (r.isSuccess()) {
                             succeeded.incrementAndGet();
                         }
