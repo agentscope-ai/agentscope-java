@@ -45,6 +45,15 @@ public interface ContextTokenEstimator {
                         - estimate(messagesOnly(input, List.of())).tokens());
     }
 
+    /**
+     * Whether a complete request's cost is its empty-message cost plus the sum of its individual
+     * message costs as returned by {@link #estimateMessages}. Enable this only when message costs
+     * are independent of neighboring messages and tool schemas.
+     */
+    default boolean supportsAdditiveMessageEstimates() {
+        return false;
+    }
+
     record Estimate(long tokens, String method, boolean exact) {
         public Estimate {
             if (tokens < 0 || method == null)
@@ -63,6 +72,11 @@ public interface ContextTokenEstimator {
             @Override
             public long estimateMessages(ModelCallInput input) {
                 return messages(input);
+            }
+
+            @Override
+            public boolean supportsAdditiveMessageEstimates() {
+                return true;
             }
         };
     }
