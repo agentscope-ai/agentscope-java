@@ -4709,7 +4709,11 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             if (!(tool instanceof ToolBase tb)) {
                 return Mono.just(new PermissionVerdict(use, PermissionBehavior.ALLOW));
             }
-            Map<String, Object> input = use.getInput() == null ? Map.of() : use.getInput();
+            // External dispatch returns the original request. Only local execution merges presets.
+            Map<String, Object> input =
+                    tb.isExternalTool()
+                            ? use.getInput()
+                            : activeToolkit.effectiveInput(use.getName(), use.getInput());
             if (useEngine) {
                 return permissionEngine
                         .checkPermission(tb, input)

@@ -1271,6 +1271,19 @@ public class Toolkit {
         logger.debug("Updated preset parameters for tool '{}'", toolName);
     }
 
+    /**
+     * Computes the effective input for a tool call by merging the raw caller/LLM input with the
+     * tool's registered preset parameters (preset values win). The permission gate and local
+     * executor use the same merge before dispatch. External requests retain their original input.
+     *
+     * @param toolName tool whose preset parameters apply
+     * @param rawInput the caller/LLM-supplied arguments; may be {@code null} or empty
+     * @return a new map containing the effective input; never {@code null}
+     */
+    public Map<String, Object> effectiveInput(String toolName, Map<String, Object> rawInput) {
+        return ToolRegistry.effectiveInput(toolRegistry.getRegisteredTool(toolName), rawInput);
+    }
+
     // ==================== Build-time Isolation Copy ====================
 
     /**

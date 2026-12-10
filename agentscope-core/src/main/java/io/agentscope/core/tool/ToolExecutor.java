@@ -35,7 +35,6 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
@@ -401,17 +400,11 @@ class ToolExecutor {
                                 invokeChunkCallback("user", userChunkCallback, use, chunk);
                         });
 
-        // Merge input with preset parameters. Preset values win so framework-controlled
-        // parameters remain immutable from the caller/LLM perspective.
-        Map<String, Object> mergedInput = new HashMap<>();
-        if (!param.getInput().isEmpty()) {
-            mergedInput.putAll(param.getInput());
-        } else if (!toolCall.getInput().isEmpty()) {
-            mergedInput.putAll(toolCall.getInput());
-        }
-        if (registered != null) {
-            mergedInput.putAll(registered.getPresetParameters());
-        }
+        // Apply registered presets with the same precedence as the local tool permission check.
+        Map<String, Object> mergedInput =
+                ToolRegistry.effectiveInput(
+                        registered,
+                        !param.getInput().isEmpty() ? param.getInput() : toolCall.getInput());
 
         // Hosts needing durable call identity opt in; ordinary tools keep their shared context.
         if (runtimeContext != null

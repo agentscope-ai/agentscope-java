@@ -20,6 +20,7 @@ import io.agentscope.core.message.ToolErrorKind;
 import io.agentscope.core.message.ToolErrorMetadata;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.tool.Tool;
+import io.agentscope.core.tool.ToolFilePathResolver;
 import io.agentscope.core.tool.ToolParam;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.model.EditResult;
@@ -31,13 +32,15 @@ import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
 import io.agentscope.harness.agent.workspace.WorkspacePathNormalizer;
+import java.nio.file.Path;
 import java.util.List;
+import java.util.Optional;
 
 /**
  * File system tools backed by a {@link AbstractFilesystem}, exposing read/write/edit/grep/glob
  * operations as agent-callable tools.
  */
-public class FilesystemTool {
+public class FilesystemTool implements ToolFilePathResolver {
 
     static final int DEFAULT_GREP_LIMIT = 100;
     static final int DEFAULT_GLOB_LIMIT = 200;
@@ -80,6 +83,19 @@ public class FilesystemTool {
         this.abstractFilesystem = abstractFilesystem;
         this.pathNormalizer = pathNormalizer;
         this.readFileMaxChars = readFileMaxChars;
+    }
+
+    /**
+     * Permission-side path resolver. The execution landing point of a {@code FilesystemTool} call
+     * depends on the concrete {@link AbstractFilesystem} implementation's root/mode/namespace
+     * policy and on the {@link RuntimeContext} the executor passes in, neither of which is
+     * available at permission-check time. Because the landing point therefore cannot be proven
+     * with certainty, this implementation returns {@link Optional#empty()} for every input so
+     * the permission gate fails closed (no {@code ACCEPT_EDITS} auto-allow) instead of guessing.
+     */
+    @Override
+    public Optional<Path> resolveToolFilePath(String rawPath) {
+        return Optional.empty();
     }
 
     static final int MAX_LISTING_ENTRIES = 200;
@@ -289,7 +305,8 @@ public class FilesystemTool {
                     "Create a new file with the given full content (parent directories are"
                             + " created). Fails if the path already exists — read_file the"
                             + " existing file and use edit_file to change it instead of"
-                            + " overwriting.")
+                            + " overwriting.",
+            filePathParams = {"path"})
     public ToolResultBlock writeFile(
             RuntimeContext runtimeContext,
             @ToolParam(name = "path", description = "Target file path") String path,
@@ -318,7 +335,8 @@ public class FilesystemTool {
                             + " found, read_file the region again and copy the exact text (with"
                             + " surrounding context) instead of guessing variants; if it appears"
                             + " more than once, add surrounding context to make it unique or set"
-                            + " replace_all=true.")
+                            + " replace_all=true.",
+            filePathParams = {"path"})
     public ToolResultBlock editFile(
             RuntimeContext runtimeContext,
             @ToolParam(name = "path", description = "File to edit") String path,
