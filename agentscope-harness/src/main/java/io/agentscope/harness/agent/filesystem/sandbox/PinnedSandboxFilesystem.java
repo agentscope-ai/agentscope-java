@@ -18,6 +18,7 @@ package io.agentscope.harness.agent.filesystem.sandbox;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
 import io.agentscope.harness.agent.sandbox.Sandbox;
+import java.io.InputStream;
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
@@ -125,6 +126,20 @@ public final class PinnedSandboxFilesystem extends SandboxBackedFilesystem {
      */
     public boolean isSandboxReleased() {
         return mirrorGate.released;
+    }
+
+    @Override
+    public FileUploadResponse uploadFile(
+            RuntimeContext runtimeContext, String path, InputStream content, long contentLength) {
+        mirrorGate.lock.readLock().lock();
+        try {
+            if (mirrorGate.released || !pinnedSandbox.isRunning()) {
+                return FileUploadResponse.fail(path, "Sandbox has been released");
+            }
+            return super.uploadFile(runtimeContext, path, content, contentLength);
+        } finally {
+            mirrorGate.lock.readLock().unlock();
+        }
     }
 
     @Override

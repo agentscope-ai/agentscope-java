@@ -29,6 +29,8 @@ import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -296,9 +298,25 @@ public class OverlayFilesystem implements AbstractFilesystem {
     }
 
     @Override
+    public FileUploadResponse uploadFile(
+            RuntimeContext runtimeContext, String path, InputStream content, long contentLength) {
+        return upper.uploadFile(runtimeContext, path, content, contentLength);
+    }
+
+    @Override
     public List<FileUploadResponse> uploadFiles(
             RuntimeContext runtimeContext, List<Map.Entry<String, byte[]>> files) {
         return upper.uploadFiles(runtimeContext, files);
+    }
+
+    @Override
+    public FileDownloadResponse downloadFile(
+            RuntimeContext runtimeContext, String path, OutputStream sink) {
+        if (upper.exists(runtimeContext, path)) {
+            return upper.downloadFile(runtimeContext, path, sink);
+        } else {
+            return lower.downloadFile(runtimeContext, path, sink);
+        }
     }
 
     @Override

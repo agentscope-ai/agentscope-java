@@ -19,6 +19,7 @@ import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.extensions.sandbox.kubernetes.client.Sandbox;
 import io.agentscope.extensions.sandbox.kubernetes.client.exceptions.SandboxRequestException;
 import io.agentscope.extensions.sandbox.kubernetes.client.model.ExecutionResult;
+import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
 import io.agentscope.harness.agent.sandbox.AbstractBaseSandbox;
 import io.agentscope.harness.agent.sandbox.ExecResult;
 import io.agentscope.harness.agent.sandbox.SandboxErrorCode;
@@ -27,6 +28,7 @@ import io.agentscope.harness.agent.sandbox.SandboxFileTransfer;
 import io.agentscope.harness.agent.sandbox.WorkspaceMountSupport;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.time.Duration;
 import java.util.UUID;
 import org.slf4j.Logger;
@@ -282,6 +284,19 @@ public class KubernetesSandbox extends AbstractBaseSandbox implements SandboxFil
 
     @Override
     public void uploadFile(String absolutePath, byte[] content) throws Exception {
+        String relativePath = prepareFileUpload(absolutePath);
+        sdkSandbox.files().write(relativePath, content);
+    }
+
+    @Override
+    public void uploadFile(String absolutePath, InputStream content, long contentLength)
+            throws Exception {
+        FilesystemUtils.validateUpload(content, contentLength);
+        String relativePath = prepareFileUpload(absolutePath);
+        sdkSandbox.files().write(relativePath, content, contentLength);
+    }
+
+    private String prepareFileUpload(String absolutePath) {
         requireActiveConnection();
         String rel = requireFileApiRelative(absolutePath);
         int slash = absolutePath.lastIndexOf('/');
@@ -302,13 +317,19 @@ public class KubernetesSandbox extends AbstractBaseSandbox implements SandboxFil
                                 + mkdir.getStderr());
             }
         }
-        sdkSandbox.files().write(rel, content);
+        return rel;
     }
 
     @Override
     public byte[] downloadFile(String absolutePath) throws Exception {
         requireActiveConnection();
         return sdkSandbox.files().read(requireFileApiRelative(absolutePath));
+    }
+
+    @Override
+    public void downloadFile(String absolutePath, OutputStream sink) throws Exception {
+        requireActiveConnection();
+        sdkSandbox.files().read(requireFileApiRelative(absolutePath), sink);
     }
 
     private void createWorkspaceDirectory(String directory) {

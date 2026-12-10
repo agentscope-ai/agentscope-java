@@ -23,6 +23,7 @@ import com.google.protobuf.ByteString;
 import com.google.protobuf.Descriptors;
 import com.google.protobuf.DynamicMessage;
 import com.google.protobuf.InvalidProtocolBufferException;
+import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
 import io.agentscope.harness.agent.sandbox.ExecResult;
 import io.agentscope.harness.agent.sandbox.SandboxErrorCode;
 import io.agentscope.harness.agent.sandbox.SandboxException;
@@ -30,6 +31,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InterruptedIOException;
+import java.io.OutputStream;
 import java.math.BigDecimal;
 import java.net.URLEncoder;
 import java.nio.ByteBuffer;
@@ -48,6 +50,7 @@ import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
+import okio.BufferedSink;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -764,6 +767,65 @@ final class E2bEnvdProcessClient {
     }
 
     /**
+     * Uploads a caller-owned stream once, without buffering the complete file. Network deadlines
+     * follow the configured HTTP client; caller stream operations must provide their own bounds.
+     */
+    void uploadFile(E2bSandboxState state, String remotePath, InputStream data, long contentLength)
+            throws Exception {
+        FilesystemUtils.validateUpload(data, contentLength);
+        checkFileTransferInterrupted();
+        String filename = filenameFromPath(remotePath);
+        if (filename.isEmpty()) {
+            throw new IllegalArgumentException("remotePath must be a file path: " + remotePath);
+        }
+        AtomicBoolean uploadComplete = new AtomicBoolean();
+        RequestBody fileBody =
+                new RequestBody() {
+                    @Override
+                    public MediaType contentType() {
+                        return APPLICATION_OCTET_STREAM;
+                    }
+
+                    @Override
+                    public long contentLength() {
+                        return contentLength;
+                    }
+
+                    @Override
+                    public boolean isOneShot() {
+                        return true;
+                    }
+
+                    @Override
+                    public void writeTo(BufferedSink sink) throws IOException {
+                        FilesystemUtils.copyExactly(data, sink.outputStream(), contentLength);
+                        uploadComplete.set(true);
+                    }
+                };
+        MultipartBody multipart =
+                new MultipartBody.Builder()
+                        .setType(MultipartBody.FORM)
+                        .addFormDataPart("file", filename, fileBody)
+                        .build();
+        if (multipart.contentLength() < contentLength) {
+            throw new IllegalArgumentException("Content length is too large for multipart upload");
+        }
+        Request req =
+                baseRequest(envdHost(state) + filesUrl(remotePath), state).post(multipart).build();
+        OkHttpClient uploadClient =
+                http.newBuilder().retryOnConnectionFailure(false).followRedirects(false).build();
+        try (Response res = uploadClient.newCall(req).execute()) {
+            if (!res.isSuccessful()) {
+                throw streamingFileTransferError(
+                        res, SandboxErrorCode.WORKSPACE_ARCHIVE_WRITE_ERROR, "upload");
+            }
+            if (!uploadComplete.get()) {
+                throw new IOException("envd upload completed before consuming the file content");
+            }
+        }
+    }
+
+    /**
      * Download a file from the sandbox filesystem via the E2B Filesystem REST API.
      *
      * @param state      sandbox state
@@ -781,6 +843,46 @@ final class E2bEnvdProcessClient {
             }
             return res.body() != null ? res.body().bytes() : new byte[0];
         }
+    }
+
+    /** Writes a file to the caller's sink without closing or flushing that sink. */
+    void downloadFile(E2bSandboxState state, String remotePath, OutputStream sink)
+            throws Exception {
+        Objects.requireNonNull(sink, "sink");
+        checkFileTransferInterrupted();
+        Request req = baseRequest(envdHost(state) + filesUrl(remotePath), state).get().build();
+        OkHttpClient downloadClient = http.newBuilder().retryOnConnectionFailure(false).build();
+        try (Response res = downloadClient.newCall(req).execute()) {
+            if (!res.isSuccessful()) {
+                throw streamingFileTransferError(
+                        res, SandboxErrorCode.WORKSPACE_ARCHIVE_READ_ERROR, "download");
+            }
+            InputStream input =
+                    Objects.requireNonNull(res.body(), "envd response body").byteStream();
+            byte[] buffer = new byte[8192];
+            while (true) {
+                checkFileTransferInterrupted();
+                int read = input.read(buffer);
+                if (read < 0) {
+                    return;
+                }
+                checkFileTransferInterrupted();
+                sink.write(buffer, 0, read);
+            }
+        }
+    }
+
+    private static void checkFileTransferInterrupted() throws InterruptedIOException {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new InterruptedIOException("File transfer interrupted");
+        }
+    }
+
+    private static SandboxException.SandboxRuntimeException streamingFileTransferError(
+            Response res, SandboxErrorCode errorCode, String operation) throws IOException {
+        String err = res.body() != null ? res.peekBody(8192).string() : "";
+        return new SandboxException.SandboxRuntimeException(
+                errorCode, "envd " + operation + " file failed HTTP " + res.code() + ": " + err);
     }
 
     private static String filenameFromPath(String path) {

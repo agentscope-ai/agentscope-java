@@ -22,6 +22,12 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.extensions.sandbox.kubernetes.client.exceptions.SandboxRequestException;
 import io.agentscope.extensions.sandbox.kubernetes.client.internal.SandboxConnector;
 import io.agentscope.extensions.sandbox.kubernetes.client.model.FileEntry;
+import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InterruptedIOException;
+import java.io.OutputStream;
 import java.net.URLEncoder;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -29,6 +35,8 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** File operations inside a sandbox via the runtime HTTP API. */
 public class Filesystem {
@@ -92,6 +100,63 @@ public class Filesystem {
         }
     }
 
+    /** Writes an exact-length, caller-owned stream without buffering or replaying it. */
+    public void write(String path, InputStream content, long contentLength) {
+        write(path, content, contentLength, TRANSFER_TIMEOUT, false);
+    }
+
+    /**
+     * Writes a single file using a multipart stream. The timeout covers the whole exchange, and
+     * failures may leave a partial destination. The caller's stream is never closed.
+     */
+    public void write(
+            String path,
+            InputStream content,
+            long contentLength,
+            Duration timeout,
+            boolean allowUnsafePaths) {
+        FilesystemUtils.validateUpload(content, contentLength);
+        String safePath = allowUnsafePaths ? path : safeUploadPath(path);
+        Duration budget = timeout != null ? timeout : TRANSFER_TIMEOUT;
+        UploadInputStream upload = new UploadInputStream(content, contentLength);
+        try {
+            String boundary = "----AgentScopeSandbox" + System.nanoTime();
+            String filename = safePath.replace("\\", "\\\\").replace("\"", "\\\"");
+            HttpRequest.BodyPublisher body =
+                    HttpRequest.BodyPublishers.concat(
+                            HttpRequest.BodyPublishers.ofByteArray(
+                                    multipartPrefix(filename, boundary)),
+                            HttpRequest.BodyPublishers.ofInputStream(upload::open),
+                            HttpRequest.BodyPublishers.ofByteArray(multipartSuffix(boundary)));
+            HttpResponse<Void> response =
+                    connector.sendStreamingRequest(
+                            "POST",
+                            "upload",
+                            body,
+                            "multipart/form-data; boundary=" + boundary,
+                            OutputStream.nullOutputStream(),
+                            budget);
+            if (response.statusCode() < 200 || response.statusCode() >= 300) {
+                throw new SandboxRequestException(
+                        "Upload failed (status=" + response.statusCode() + ")",
+                        response.statusCode());
+            }
+            if (!upload.verified) {
+                throw new IOException(
+                        "Upload completed without consuming the declared file content");
+            }
+        } catch (SandboxRequestException e) {
+            throw e;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new SandboxRequestException("File upload interrupted", null, e);
+        } catch (Exception e) {
+            throw new SandboxRequestException("Failed to upload file: " + e.getMessage(), null, e);
+        } finally {
+            upload.close();
+        }
+    }
+
     /**
      * Writes string content (UTF-8) to a file in the sandbox.
      *
@@ -135,6 +200,39 @@ public class Filesystem {
             return resp.body();
         } catch (SandboxRequestException e) {
             throw e;
+        } catch (Exception e) {
+            throw new SandboxRequestException(
+                    "Failed to download file: " + e.getMessage(), null, e);
+        }
+    }
+
+    /** Reads a single file into a caller-owned stream without closing or flushing it. */
+    public void read(String path, OutputStream sink) {
+        read(path, sink, TRANSFER_TIMEOUT, false);
+    }
+
+    /**
+     * Reads a file with a deadline covering the full body and sink writes. A failed download may
+     * leave partial bytes in the sink and is never retried.
+     */
+    public void read(String path, OutputStream sink, Duration timeout, boolean allowUnsafePaths) {
+        Objects.requireNonNull(sink, "sink");
+        String safePath = allowUnsafePaths ? path : safeUploadPath(path);
+        Duration budget = timeout != null ? timeout : TRANSFER_TIMEOUT;
+        try {
+            HttpResponse<Void> response =
+                    connector.sendStreamingRequest(
+                            "GET", "download/" + percentEncode(safePath), null, null, sink, budget);
+            if (response.statusCode() < 200 || response.statusCode() >= 300) {
+                throw new SandboxRequestException(
+                        "Download failed (status=" + response.statusCode() + ") for path: " + path,
+                        response.statusCode());
+            }
+        } catch (SandboxRequestException e) {
+            throw e;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new SandboxRequestException("File download interrupted", null, e);
         } catch (Exception e) {
             throw new SandboxRequestException(
                     "Failed to download file: " + e.getMessage(), null, e);
@@ -283,7 +381,7 @@ public class Filesystem {
         return absolute ? "/" + joined : joined;
     }
 
-    private static byte[] buildMultipartBody(String filename, byte[] content, String boundary) {
+    private static byte[] multipartPrefix(String filename, String boundary) {
         String prefix =
                 "--"
                         + boundary
@@ -293,9 +391,16 @@ public class Filesystem {
                         + "\"\r\n"
                         + "Content-Type: application/octet-stream\r\n"
                         + "\r\n";
-        String suffix = "\r\n--" + boundary + "--\r\n";
-        byte[] prefixBytes = prefix.getBytes(StandardCharsets.UTF_8);
-        byte[] suffixBytes = suffix.getBytes(StandardCharsets.UTF_8);
+        return prefix.getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static byte[] multipartSuffix(String boundary) {
+        return ("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static byte[] buildMultipartBody(String filename, byte[] content, String boundary) {
+        byte[] prefixBytes = multipartPrefix(filename, boundary);
+        byte[] suffixBytes = multipartSuffix(boundary);
         byte[] data = content != null ? content : new byte[0];
         byte[] result = new byte[prefixBytes.length + data.length + suffixBytes.length];
         System.arraycopy(prefixBytes, 0, result, 0, prefixBytes.length);
@@ -303,6 +408,72 @@ public class Filesystem {
         System.arraycopy(
                 suffixBytes, 0, result, prefixBytes.length + data.length, suffixBytes.length);
         return result;
+    }
+
+    /** The HTTP publisher may close its stream or ask to replay it; neither owns the caller's input. */
+    private static final class UploadInputStream extends InputStream {
+        private final InputStream content;
+        private final AtomicBoolean opened = new AtomicBoolean();
+        private long remaining;
+        private volatile boolean verified;
+        private volatile boolean closed;
+
+        private UploadInputStream(InputStream content, long contentLength) {
+            this.content = content;
+            this.remaining = contentLength;
+        }
+
+        private InputStream open() {
+            if (closed) {
+                throw new IllegalStateException("File upload has been cancelled");
+            }
+            if (!opened.compareAndSet(false, true)) {
+                throw new IllegalStateException("File upload streams cannot be replayed");
+            }
+            return this;
+        }
+
+        @Override
+        public int read() throws IOException {
+            byte[] single = new byte[1];
+            return read(single, 0, 1) == -1 ? -1 : single[0] & 0xff;
+        }
+
+        @Override
+        public int read(byte[] bytes, int offset, int length) throws IOException {
+            Objects.checkFromIndexSize(offset, length, bytes.length);
+            if (length == 0) {
+                return 0;
+            }
+            if (closed) {
+                throw new IOException("File upload has been cancelled");
+            }
+            if (Thread.currentThread().isInterrupted()) {
+                throw new InterruptedIOException("File upload interrupted");
+            }
+            if (remaining == 0) {
+                if (!verified && content.read() != -1) {
+                    throw new IOException("File content exceeds the declared length");
+                }
+                verified = true;
+                return -1;
+            }
+            int count = content.read(bytes, offset, (int) Math.min(length, remaining));
+            if (closed) {
+                throw new IOException("File upload has been cancelled");
+            }
+            if (count < 0) {
+                throw new EOFException("File content is shorter than the declared length");
+            }
+            remaining -= count;
+            return count;
+        }
+
+        @Override
+        public void close() {
+            // Caller-owned; cancellation closes only the HTTP exchange.
+            closed = true;
+        }
     }
 
     private static String percentEncode(String s) {
