@@ -17,11 +17,14 @@ package io.agentscope.core.tool;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -31,15 +34,18 @@ import static org.mockito.Mockito.when;
 
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.tool.mcp.McpClientWrapper;
+import io.agentscope.core.tool.mcp.McpClientWrapperTestSupport;
 import io.agentscope.core.tool.mcp.McpTool;
 import io.modelcontextprotocol.spec.McpSchema;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -1568,5 +1574,492 @@ class McpClientManagerTest {
         assertNull(
                 registeredTool[0].getTitle(),
                 "a server that sends no title leaves the pre-existing fallback to the name");
+    }
+
+    // ==================== Tests for model-facing tool name sanitization ====================
+
+    private McpClientManager newRegisteringManager(ToolRegistry registry) {
+        return new McpClientManager(
+                registry,
+                new ToolGroupManager(),
+                (tool, groupName, clientName, presetParams) ->
+                        registry.registerTool(
+                                tool.getName(),
+                                tool,
+                                new RegisteredToolFunction(tool, null, clientName)));
+    }
+
+    private McpClientWrapper newNamedWrapper(String clientName, McpSchema.Tool... tools) {
+        McpClientWrapper wrapper = mock(McpClientWrapper.class);
+        when(wrapper.getName()).thenReturn(clientName);
+        when(wrapper.initialize()).thenReturn(Mono.empty());
+        when(wrapper.listTools()).thenReturn(Mono.just(List.of(tools)));
+        return wrapper;
+    }
+
+    @Test
+    void testRegisterMcpClient_dottedRemoteNameGetsModelSafeAlias() {
+        ToolRegistry registry = new ToolRegistry();
+        McpClientWrapper wrapper =
+                newNamedWrapper("sheet-client", remoteToolMock("sheet.insert_dimension"));
+
+        newRegisteringManager(registry).registerMcpClient(wrapper).block();
+
+        AgentTool registered = registry.getTool("sheet_insert_dimension");
+        assertNotNull(registered);
+        assertTrue(registered instanceof McpTool);
+        assertEquals("sheet.insert_dimension", ((McpTool) registered).getRemoteToolName());
+        assertNull(registry.getTool("sheet.insert_dimension"));
+    }
+
+    @Test
+    void testRegisterMcpClient_aliasedToolStillCallsRemoteName() {
+        ToolRegistry registry = new ToolRegistry();
+        McpClientWrapper wrapper = McpClientWrapperTestSupport.mockWrapper("sheet-client", true);
+        when(wrapper.initialize()).thenReturn(Mono.empty());
+        McpSchema.Tool remote = remoteToolMock("sheet.insert_dimension");
+        when(wrapper.listTools()).thenReturn(Mono.just(List.of(remote)));
+        McpSchema.CallToolResult result =
+                McpSchema.CallToolResult.builder()
+                        .content(List.of(McpSchema.TextContent.builder("ok").build()))
+                        .isError(false)
+                        .build();
+        when(wrapper.callTool(eq("sheet.insert_dimension"), any(), any()))
+                .thenReturn(Mono.just(result));
+
+        newRegisteringManager(registry).registerMcpClient(wrapper).block();
+        McpTool tool = (McpTool) registry.getTool("sheet_insert_dimension");
+        tool.callAsync(ToolCallParam.builder().input(new HashMap<>()).build()).block();
+
+        verify(wrapper).callTool(eq("sheet.insert_dimension"), any(), any());
+    }
+
+    @Test
+    void testRegisterMcpClient_validRemoteNamePassesThroughUnchanged() {
+        ToolRegistry registry = new ToolRegistry();
+        McpClientWrapper wrapper = newNamedWrapper("plain-client", remoteToolMock("plain_tool-1"));
+
+        newRegisteringManager(registry).registerMcpClient(wrapper).block();
+
+        assertNotNull(registry.getTool("plain_tool-1"));
+    }
+
+    @Test
+    void testRegisterMcpClient_sanitizedAliasYieldsToExactNameInEitherOrder() {
+        for (List<McpSchema.Tool> order :
+                List.of(
+                        List.of(remoteToolMock("a.b"), remoteToolMock("a_b")),
+                        List.of(remoteToolMock("a_b"), remoteToolMock("a.b")))) {
+            ToolRegistry registry = new ToolRegistry();
+            McpClientWrapper wrapper =
+                    newNamedWrapper("collision-client", order.toArray(new McpSchema.Tool[0]));
+
+            newRegisteringManager(registry).registerMcpClient(wrapper).block();
+
+            McpTool exact = (McpTool) registry.getTool("a_b");
+            McpTool aliased = (McpTool) registry.getTool("a_b_2");
+            assertNotNull(exact);
+            assertNotNull(aliased);
+            assertEquals("a_b", exact.getRemoteToolName());
+            assertEquals("a.b", aliased.getRemoteToolName());
+        }
+    }
+
+    @Test
+    void testRegisterMcpClient_sanitizedAliasAvoidsBindingFromOtherSource() {
+        ToolRegistry registry = new ToolRegistry();
+        AgentTool local = new SchemaOnlyTool("a_b", "Local tool", Map.of());
+        registry.registerTool("a_b", local, new RegisteredToolFunction(local, null, null));
+        McpClientWrapper wrapper = newNamedWrapper("other-client", remoteToolMock("a.b"));
+
+        newRegisteringManager(registry).registerMcpClient(wrapper).block();
+
+        assertSame(local, registry.getTool("a_b"));
+        McpTool aliased = (McpTool) registry.getTool("a_b_2");
+        assertNotNull(aliased);
+        assertEquals("a.b", aliased.getRemoteToolName());
+    }
+
+    @Test
+    void testRegisterMcpClient_refreshKeepsStableAlias() {
+        ToolRegistry registry = new ToolRegistry();
+        McpClientWrapper wrapper = newNamedWrapper("refresh-client", remoteToolMock("a.b"));
+        McpClientManager manager = newRegisteringManager(registry);
+
+        manager.registerMcpClient(wrapper).block();
+        assertNotNull(registry.getTool("a_b"));
+        manager.registerMcpClient(wrapper).block();
+
+        assertNotNull(registry.getTool("a_b"));
+        assertNull(registry.getTool("a_b_2"));
+    }
+
+    @Test
+    void testRegisterMcpClient_prefixIsSanitizedTogetherWithRemoteName() {
+        ToolRegistry registry = new ToolRegistry();
+        McpClientWrapper wrapper = newNamedWrapper("prefix-client", remoteToolMock("a.b"));
+
+        newRegisteringManager(registry)
+                .registerMcpClient(wrapper, null, null, null, null, "srv.x__")
+                .block();
+
+        assertNotNull(registry.getTool("srv_x__a_b"));
+    }
+
+    @Test
+    void testRegisterMcpClient_enableToolsStillMatchesRemoteName() {
+        ToolRegistry registry = new ToolRegistry();
+        McpClientWrapper wrapper =
+                newNamedWrapper(
+                        "filter-client",
+                        remoteToolMock("sheet.insert_dimension"),
+                        remoteToolMock("sheet.set_cell_value"));
+
+        newRegisteringManager(registry)
+                .registerMcpClient(wrapper, List.of("sheet.insert_dimension"))
+                .block();
+
+        assertNotNull(registry.getTool("sheet_insert_dimension"));
+        assertNull(registry.getTool("sheet_set_cell_value"));
+    }
+
+    @Test
+    void testRegisterMcpClient_crossClientAliasCollisionGetsSuffix() {
+        ToolRegistry registry = new ToolRegistry();
+        McpClientManager manager = newRegisteringManager(registry);
+        McpClientWrapper clientA = newNamedWrapper("client-a", remoteToolMock("a.b"));
+        McpClientWrapper clientB = newNamedWrapper("client-b", remoteToolMock("a.b"));
+
+        manager.registerMcpClient(clientA).block();
+        manager.registerMcpClient(clientB).block();
+
+        McpTool first = (McpTool) registry.getTool("a_b");
+        McpTool second = (McpTool) registry.getTool("a_b_2");
+        assertEquals("client-a", first.getClientName());
+        assertEquals("client-b", second.getClientName());
+        assertEquals("a.b", first.getRemoteToolName());
+        assertEquals("a.b", second.getRemoteToolName());
+    }
+
+    @Test
+    void testRegisterMcpClient_refreshWithRenamedRemoteToolAvoidsOldAlias() {
+        ToolRegistry registry = new ToolRegistry();
+        McpClientWrapper wrapper = newNamedWrapper("rename-client", remoteToolMock("a.b"));
+        McpClientManager manager = newRegisteringManager(registry);
+        manager.registerMcpClient(wrapper).block();
+
+        McpSchema.Tool renamedRemote = remoteToolMock("a/b");
+        when(wrapper.listTools()).thenReturn(Mono.just(List.of(renamedRemote)));
+        manager.registerMcpClient(wrapper).block();
+
+        McpTool renamed = (McpTool) registry.getTool("a_b_2");
+        assertNotNull(renamed);
+        assertEquals("a/b", renamed.getRemoteToolName());
+    }
+
+    @Test
+    void testRegisterMcpClient_refreshInReverseOrderKeepsAliases() {
+        ToolRegistry registry = new ToolRegistry();
+        McpClientWrapper wrapper =
+                newNamedWrapper("order-client", remoteToolMock("a.b"), remoteToolMock("a/b"));
+        McpClientManager manager = newRegisteringManager(registry);
+        manager.registerMcpClient(wrapper).block();
+
+        McpSchema.Tool reversedFirst = remoteToolMock("a/b");
+        McpSchema.Tool reversedSecond = remoteToolMock("a.b");
+        when(wrapper.listTools()).thenReturn(Mono.just(List.of(reversedFirst, reversedSecond)));
+        manager.registerMcpClient(wrapper).block();
+
+        assertEquals("a.b", ((McpTool) registry.getTool("a_b")).getRemoteToolName());
+        assertEquals("a/b", ((McpTool) registry.getTool("a_b_2")).getRemoteToolName());
+    }
+
+    @Test
+    void testRegisterMcpClient_suffixSkipsAlreadyOccupiedAliases() {
+        ToolRegistry registry = new ToolRegistry();
+        McpClientWrapper wrapper =
+                newNamedWrapper(
+                        "triple-client",
+                        remoteToolMock("a.b"),
+                        remoteToolMock("a/b"),
+                        remoteToolMock("a_b_2"));
+
+        newRegisteringManager(registry).registerMcpClient(wrapper).block();
+
+        assertEquals("a.b", ((McpTool) registry.getTool("a_b")).getRemoteToolName());
+        assertEquals("a_b_2", ((McpTool) registry.getTool("a_b_2")).getRemoteToolName());
+        assertEquals("a/b", ((McpTool) registry.getTool("a_b_3")).getRemoteToolName());
+    }
+
+    @Test
+    void testRegisterMcpClient_validNameDuplicateFailsLoudAndRollsBackAlias() {
+        ToolRegistry registry = new ToolRegistry();
+        AgentTool local = new SchemaOnlyTool("a_b", "Local tool", Map.of());
+        registry.registerTool("a_b", local, new RegisteredToolFunction(local, null, null));
+        McpClientWrapper wrapper =
+                newNamedWrapper("dup-client", remoteToolMock("a.b"), remoteToolMock("a_b"));
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> newRegisteringManager(registry).registerMcpClient(wrapper).block());
+
+        assertSame(local, registry.getTool("a_b"));
+        assertNull(registry.getTool("a_b_2"));
+    }
+
+    @Test
+    void testRegisterMcpClient_refreshAfterOccupierRemovedKeepsAlias() {
+        ToolRegistry registry = new ToolRegistry();
+        AgentTool local = new SchemaOnlyTool("a_b", "Local tool", Map.of());
+        registry.registerTool("a_b", local, new RegisteredToolFunction(local, null, null));
+        McpClientWrapper wrapper = newNamedWrapper("keep-client", remoteToolMock("a.b"));
+        McpClientManager manager = newRegisteringManager(registry);
+        manager.registerMcpClient(wrapper).block();
+        assertNotNull(registry.getTool("a_b_2"));
+
+        registry.removeToolIfSame("a_b", local, () -> {});
+        manager.registerMcpClient(wrapper).block();
+
+        assertNull(registry.getTool("a_b"));
+        assertEquals("a.b", ((McpTool) registry.getTool("a_b_2")).getRemoteToolName());
+    }
+
+    @Test
+    void testRegisterMcpClient_blankRemoteNameStillRejected() {
+        ToolRegistry registry = new ToolRegistry();
+        McpClientWrapper wrapper = newNamedWrapper("blank-client", remoteToolMock(" "));
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> newRegisteringManager(registry).registerMcpClient(wrapper).block());
+    }
+
+    @Test
+    void testRegisterMcpClient_nonAsciiRemoteNameGetsUnderscoreAlias() {
+        ToolRegistry registry = new ToolRegistry();
+        McpClientWrapper wrapper = newNamedWrapper("intl-client", remoteToolMock("工具.查询"));
+
+        newRegisteringManager(registry).registerMcpClient(wrapper).block();
+
+        McpTool aliased = (McpTool) registry.getTool("_____");
+        assertNotNull(aliased);
+        assertEquals("工具.查询", aliased.getRemoteToolName());
+    }
+
+    @Test
+    void testRegisterMcpClient_presetParametersStillKeyedByRemoteName() {
+        ToolRegistry registry = new ToolRegistry();
+        @SuppressWarnings("unchecked")
+        Map<String, Object>[] captured = new Map[1];
+        McpClientManager manager =
+                new McpClientManager(
+                        registry,
+                        new ToolGroupManager(),
+                        (tool, groupName, clientName, presetParams) -> {
+                            registry.registerTool(
+                                    tool.getName(),
+                                    tool,
+                                    new RegisteredToolFunction(tool, null, clientName));
+                            captured[0] = presetParams;
+                        });
+        McpClientWrapper wrapper = newNamedWrapper("preset-client", remoteToolMock("a.b"));
+
+        manager.registerMcpClient(wrapper, null, null, null, Map.of("a.b", Map.of("token", "x")))
+                .block();
+
+        assertEquals(Map.of("token", "x"), captured[0]);
+    }
+
+    @Test
+    void testRegisterMcpClient_exact64CharValidNamePassesThroughUnchanged() {
+        ToolRegistry registry = new ToolRegistry();
+        String exact64 = "t".repeat(64);
+        McpClientWrapper wrapper = newNamedWrapper("exact64-client", remoteToolMock(exact64));
+
+        newRegisteringManager(registry).registerMcpClient(wrapper).block();
+
+        AgentTool registered = registry.getTool(exact64);
+        assertNotNull(registered);
+        assertEquals(64, registered.getName().length());
+        assertEquals(exact64, ((McpTool) registered).getRemoteToolName());
+    }
+
+    @Test
+    void testRegisterMcpClient_over64CharNameIsBoundedWithDeterministicHashAndCallsRemoteName() {
+        ToolRegistry registry = new ToolRegistry();
+        String longRemote = "very_long_remote_tool_name_" + "x".repeat(45);
+        McpClientWrapper wrapper = McpClientWrapperTestSupport.mockWrapper("long-client", true);
+        when(wrapper.initialize()).thenReturn(Mono.empty());
+        McpSchema.Tool remote = remoteToolMock(longRemote);
+        when(wrapper.listTools()).thenReturn(Mono.just(List.of(remote)));
+        McpSchema.CallToolResult result =
+                McpSchema.CallToolResult.builder()
+                        .content(List.of(McpSchema.TextContent.builder("ok").build()))
+                        .isError(false)
+                        .build();
+        when(wrapper.callTool(eq(longRemote), any(), any())).thenReturn(Mono.just(result));
+
+        newRegisteringManager(registry).registerMcpClient(wrapper).block();
+
+        assertNull(registry.getTool(longRemote));
+        assertEquals(1, registry.getAllRegisteredTools().size());
+        McpTool registered =
+                (McpTool) registry.getAllRegisteredTools().values().iterator().next().getTool();
+        String expectedHash =
+                UUID.nameUUIDFromBytes(longRemote.getBytes(StandardCharsets.UTF_8))
+                        .toString()
+                        .replace("-", "")
+                        .substring(0, 8);
+        assertTrue(registered.getName().length() <= 64);
+        assertTrue(registered.getName().matches("[a-zA-Z0-9_-]+"));
+        assertTrue(registered.getName().endsWith("_" + expectedHash));
+        assertEquals(longRemote, registered.getRemoteToolName());
+
+        registered.callAsync(ToolCallParam.builder().input(new HashMap<>()).build()).block();
+        verify(wrapper).callTool(eq(longRemote), any(), any());
+
+        ToolRegistry secondRegistry = new ToolRegistry();
+        McpClientWrapper secondWrapper =
+                newNamedWrapper("long-client-2", remoteToolMock(longRemote));
+        newRegisteringManager(secondRegistry).registerMcpClient(secondWrapper).block();
+        String secondAlias =
+                secondRegistry
+                        .getAllRegisteredTools()
+                        .values()
+                        .iterator()
+                        .next()
+                        .getTool()
+                        .getName();
+        assertEquals(registered.getName(), secondAlias);
+    }
+
+    @Test
+    void testRegisterMcpClient_prefixPushingToolNameOver64CharsIsBounded() {
+        ToolRegistry registry = new ToolRegistry();
+        String prefix = "mcp__analytics_srv__";
+        String remoteName = "generate_weekly_summary_" + "a".repeat(30);
+        McpClientWrapper wrapper =
+                newNamedWrapper("prefix-long-client", remoteToolMock(remoteName));
+
+        newRegisteringManager(registry)
+                .registerMcpClient(wrapper, null, null, null, null, prefix)
+                .block();
+
+        assertNull(registry.getTool(prefix + remoteName));
+        assertEquals(1, registry.getAllRegisteredTools().size());
+        McpTool registered =
+                (McpTool) registry.getAllRegisteredTools().values().iterator().next().getTool();
+        assertTrue(registered.getName().length() <= 64);
+        assertTrue(registered.getName().startsWith(prefix));
+        assertTrue(registered.getName().matches("[a-zA-Z0-9_-]+"));
+        assertEquals(remoteName, registered.getRemoteToolName());
+    }
+
+    @Test
+    void
+            testRegisterMcpClient_twoOver64CharToolsWithShared60CharPrefixAreDistinctRegardlessOfOrder() {
+        String shared60 = "p".repeat(60);
+        String first = shared60 + "_alpha";
+        String second = shared60 + "_betax";
+        Map<String, String> forwardAliases =
+                registerAndCollectRemoteToModelNames(remoteToolMock(first), remoteToolMock(second));
+        Map<String, String> reverseAliases =
+                registerAndCollectRemoteToModelNames(remoteToolMock(second), remoteToolMock(first));
+
+        assertEquals(2, forwardAliases.size());
+        assertTrue(forwardAliases.get(first).length() <= 64);
+        assertTrue(forwardAliases.get(second).length() <= 64);
+        assertNotEquals(forwardAliases.get(first), forwardAliases.get(second));
+        assertEquals(forwardAliases, reverseAliases);
+    }
+
+    private Map<String, String> registerAndCollectRemoteToModelNames(McpSchema.Tool... tools) {
+        ToolRegistry registry = new ToolRegistry();
+        McpClientWrapper wrapper = newNamedWrapper("shared-prefix-client", tools);
+        newRegisteringManager(registry).registerMcpClient(wrapper).block();
+        Map<String, String> byRemote = new HashMap<>();
+        for (RegisteredToolFunction reg : registry.getAllRegisteredTools().values()) {
+            McpTool mcp = (McpTool) reg.getTool();
+            byRemote.put(mcp.getRemoteToolName(), mcp.getName());
+        }
+        return byRemote;
+    }
+
+    @Test
+    void testRegisterMcpClient_collisionSuffixOn64CharBaseStaysWithin64Chars() {
+        ToolRegistry registry = new ToolRegistry();
+        String exact64 = "a".repeat(62) + "_b";
+        String colliding64 = "a".repeat(62) + ".b";
+        McpClientWrapper wrapper =
+                newNamedWrapper(
+                        "collide64-client", remoteToolMock(colliding64), remoteToolMock(exact64));
+
+        newRegisteringManager(registry).registerMcpClient(wrapper).block();
+
+        McpTool exactTool = (McpTool) registry.getTool(exact64);
+        McpTool suffixedTool = (McpTool) registry.getTool("a".repeat(62) + "_2");
+        assertNotNull(exactTool);
+        assertNotNull(suffixedTool);
+        assertEquals(exact64, exactTool.getRemoteToolName());
+        assertEquals(colliding64, suffixedTool.getRemoteToolName());
+        assertTrue(suffixedTool.getName().length() <= 64);
+
+        ToolRegistry crossRegistry = new ToolRegistry();
+        McpClientManager crossManager = newRegisteringManager(crossRegistry);
+        String longRemote = "shared_over_64_" + "z".repeat(60);
+        crossManager
+                .registerMcpClient(newNamedWrapper("client-a", remoteToolMock(longRemote)))
+                .block();
+        crossManager
+                .registerMcpClient(newNamedWrapper("client-b", remoteToolMock(longRemote)))
+                .block();
+
+        assertEquals(2, crossRegistry.getAllRegisteredTools().size());
+        List<McpTool> crossTools =
+                crossRegistry.getAllRegisteredTools().values().stream()
+                        .map(reg -> (McpTool) reg.getTool())
+                        .toList();
+        assertTrue(crossTools.stream().allMatch(tool -> tool.getName().length() <= 64));
+        assertTrue(crossTools.stream().anyMatch(tool -> tool.getName().endsWith("_2")));
+        assertTrue(
+                crossTools.stream().allMatch(tool -> longRemote.equals(tool.getRemoteToolName())));
+    }
+
+    @Test
+    void testRegisterMcpClient_refreshKeepsStableAliasForOver64CharTool() {
+        ToolRegistry registry = new ToolRegistry();
+        String longRemote = "refresh_long_tool_" + "r".repeat(55);
+        McpClientWrapper wrapper =
+                newNamedWrapper("refresh-long-client", remoteToolMock(longRemote));
+        McpClientManager manager = newRegisteringManager(registry);
+
+        manager.registerMcpClient(wrapper).block();
+        String initialAlias =
+                registry.getAllRegisteredTools().values().iterator().next().getTool().getName();
+        assertTrue(initialAlias.length() <= 64);
+
+        manager.registerMcpClient(wrapper).block();
+
+        assertEquals(1, registry.getAllRegisteredTools().size());
+        McpTool refreshed = (McpTool) registry.getTool(initialAlias);
+        assertNotNull(refreshed);
+        assertEquals(longRemote, refreshed.getRemoteToolName());
+    }
+
+    @Test
+    void testRegisterMcpClient_nonAsciiOver64CharRemoteNameStaysBounded() {
+        ToolRegistry registry = new ToolRegistry();
+        String nonAsciiLong = "工具.".repeat(25);
+        McpClientWrapper wrapper =
+                newNamedWrapper("intl-long-client", remoteToolMock(nonAsciiLong));
+
+        newRegisteringManager(registry).registerMcpClient(wrapper).block();
+
+        assertEquals(1, registry.getAllRegisteredTools().size());
+        McpTool registered =
+                (McpTool) registry.getAllRegisteredTools().values().iterator().next().getTool();
+        assertTrue(registered.getName().length() <= 64);
+        assertTrue(registered.getName().matches("[a-zA-Z0-9_-]+"));
+        assertEquals(nonAsciiLong, registered.getRemoteToolName());
     }
 }
