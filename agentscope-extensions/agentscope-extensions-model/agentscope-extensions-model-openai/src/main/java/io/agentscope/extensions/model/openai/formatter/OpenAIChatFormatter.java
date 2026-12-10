@@ -193,7 +193,8 @@ public class OpenAIChatFormatter extends OpenAIBaseFormatter {
                         OpenAIToolFunction.builder()
                                 .name(toolSchema.getName())
                                 .description(toolSchema.getDescription())
-                                .parameters(toolSchema.getParameters());
+                                .parameters(
+                                        OpenAISchemaFlattener.flatten(toolSchema.getParameters()));
 
                 // Only apply strict parameter if the provider supports it
                 if (supportsStrict() && toolSchema.getStrict() != null) {

@@ -46,6 +46,12 @@ AgentScope Core includes Reactor Netty as its default HTTP transport. OpenAI use
 
 Use `OpenAIChatModel.httpTransportDefaults()` as a starting point for `.httpTransportConfig(...)`. A zero PING interval disables PING. For `.proxy(...)`, HTTP proxies must support CONNECT tunnels. An explicitly supplied `.httpTransport(...)` takes precedence, and application-wide factory overrides apply when the builder uses the default.
 
+## Tool parameter schemas
+
+Before tools are sent, `OpenAIChatFormatter` checks each tool's parameter schema: when it contains `$defs` / `definitions` blocks, resolvable local `$ref` references are inlined and the definition blocks are removed, because many OpenAI-compatible endpoints reject schemas that contain references. Schemas without definition blocks are sent unchanged. Schemas generated from Java classes (for example by Jackson or victools) commonly use `$defs`, so no manual preprocessing is needed.
+
+The flattening preserves schema meaning: circular references degrade to a plain object schema, instance values (`default`, `const`, `enum`, `example`, `examples`) and `dependentRequired` are kept verbatim, and nested schemas that declare `$id` (or any schema that declares anchors) are sent unchanged so named resources keep resolving. Formatters that extend `OpenAIChatFormatter` (DeepSeek, Kimi, GLM, MiniMax) inherit the same behavior.
+
 ## Refusal responses
 
 When a Chat Completions response includes `message.refusal` or streaming `delta.refusal`, the refusal text is preserved as assistant text. Streaming fragments are concatenated in order. If ordinary `content` and `refusal` appear together, both are kept, with `content` first within that response or chunk.
