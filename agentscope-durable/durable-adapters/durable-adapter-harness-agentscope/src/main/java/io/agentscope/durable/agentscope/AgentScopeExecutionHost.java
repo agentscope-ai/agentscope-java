@@ -948,7 +948,7 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
         data.put("purpose", purpose);
         data.put("messages", normalized);
         data.put("tools", tools);
-        data.put("options", options);
+        data.put("options", QueuedModelRequest.nativeOptions(options));
         return DurableJson.hash(data);
     }
 
