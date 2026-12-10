@@ -323,7 +323,7 @@ sequenceDiagram
 
 **ModelCallStartEvent** — 模型 API 调用开始（带 `modelName`）。
 
-    **ModelCallEndEvent** — 模型 API 调用完成（带 `inputTokens` / `outputTokens`）。
+    **ModelCallEndEvent** — 模型 API 调用完成（带 `inputTokens` / `outputTokens`；`finishReason` 为 provider 的完成信号，如 `stop` / `length`——null 表示 provider 从未确认完成）。
 
 </Accordion>
 
