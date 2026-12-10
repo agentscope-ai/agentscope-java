@@ -1512,6 +1512,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
         Path workspace;
         String environmentMemory;
         AbstractFilesystem abstractFilesystem;
+        AbstractFilesystem toolFilesystem;
         boolean leafSubagent = false;
         boolean agentTracingLogEnabled = true;
         CompactionConfig compactionConfig = CompactionConfig.builder().build();
@@ -1731,6 +1732,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
          *   <li>Workspace &amp; filesystem: {@link #workspace(Path)}, {@link #filesystem(SandboxFilesystemSpec)},
          *       {@link #filesystem(LocalFilesystemSpec)}, {@link #filesystem(RemoteFilesystemSpec)},
          *       {@link #abstractFilesystem(AbstractFilesystem)},
+         *       {@link #toolFilesystem(AbstractFilesystem)},
          *       {@link #environmentMemory(String)}, {@link #readFileMaxChars(int)}</li>
          *   <li>Subagents: {@link #subagent(SubagentDeclaration)}, {@link #subagents(List)},
          *       {@link #subagentFactory(String, Function)},
@@ -2246,6 +2248,28 @@ public class HarnessAgent implements Agent, AutoCloseable {
         /** Escape hatch: sets a custom {@link AbstractFilesystem} implementation directly. */
         public Builder abstractFilesystem(AbstractFilesystem store) {
             this.abstractFilesystem = store;
+            return this;
+        }
+
+        /**
+         * Uses a separate backend for the built-in file tools, {@code @path} attachments,
+         * artifact delivery, and large tool-result archives. Relative and absolute paths are
+         * passed to this backend without stripping the internal workspace prefix.
+         *
+         * <p>Memory, sessions, skills and other harness services keep using the workspace
+         * filesystem. Skill resources remain available through {@code load_skill_through_path}.
+         * Shell execution is configured independently and is not restricted by this setting.
+         *
+         * <p>The supplied backend is responsible for enforcing its allowed roots, including
+         * symbolic-link boundaries. It is shared with automatically constructed subagents and
+         * must resolve user/session isolation from each operation's {@link RuntimeContext}.
+         * Omitting this setting preserves the shared workspace/tool filesystem behavior.
+         *
+         * @param filesystem tool-facing backend, or {@code null} to use the workspace filesystem
+         * @return this builder
+         */
+        public Builder toolFilesystem(AbstractFilesystem filesystem) {
+            this.toolFilesystem = filesystem;
             return this;
         }
 
@@ -3060,6 +3084,9 @@ public class HarnessAgent implements Agent, AutoCloseable {
                     new WorkspaceManager(resolvedWorkspace, filesystem, workspaceIndex, nsFactory);
             wsManager.validate();
 
+            AbstractFilesystem effectiveToolFilesystem =
+                    toolFilesystem != null ? toolFilesystem : filesystem;
+
             final AbstractFilesystem sharedFilesystemRef = filesystem;
             final Path capturedWorkspace = resolvedWorkspace;
             final WorkspaceIndex capturedIndex = workspaceIndex;
@@ -3117,10 +3144,11 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                 effectiveDisableMemoryHooks);
                 markdownMw.setAdditionalContextFiles(additionalContextFiles);
                 markdownMw.setArtifactDeliveryEnabled(artifactDeliveryEnabled);
+                markdownMw.setSeparateToolFilesystem(toolFilesystem != null);
                 inner.middleware(markdownMw);
             }
             if (!disableAtPathExpansion) {
-                inner.middleware(new AtPathExpansionMiddleware(wsManager));
+                inner.middleware(new AtPathExpansionMiddleware(wsManager, toolFilesystem));
             }
             if (journalEnabled) {
                 inner.journalAgentId(resolvedAgentId);
@@ -3189,7 +3217,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
             }
             ToolResultEvictionMiddleware contextEviction =
                     !disableToolResultEviction && toolResultEvictionConfig != null
-                            ? new ToolResultEvictionMiddleware(filesystem, toolResultEvictionConfig)
+                            ? new ToolResultEvictionMiddleware(
+                                    effectiveToolFilesystem, toolResultEvictionConfig)
                             : null;
             if (!disableRepeatedFailureGuard) {
                 inner.middleware(new io.agentscope.harness.agent.middleware.RepeatedFailureGuard());
@@ -3302,7 +3331,11 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                         : new WorkspaceThreadJournalStore(wsManager)));
             }
             WorkspacePathNormalizer pathNormalizer;
-            if (filesystem instanceof OverlayFilesystem ov
+            if (toolFilesystem != null) {
+                // A workspace normalizer must not turn an internal absolute path into a key
+                // accepted by the independent tool backend.
+                pathNormalizer = null;
+            } else if (filesystem instanceof OverlayFilesystem ov
                     && ov.getUpper() instanceof LocalFilesystemWithShell) {
                 // Local overlay mode. ShellAwareOverlay is instanceof AbstractSandboxFilesystem,
                 // so this branch must come before the sandbox check below to avoid using the
@@ -3326,12 +3359,13 @@ public class HarnessAgent implements Agent, AutoCloseable {
             }
             if (!disableFilesystemTools) {
                 agentToolkit.registerTool(
-                        new FilesystemTool(filesystem, pathNormalizer, readFileMaxChars));
+                        new FilesystemTool(
+                                effectiveToolFilesystem, pathNormalizer, readFileMaxChars));
             }
             if (artifactDeliveryEnabled) {
                 agentToolkit.registerTool(
                         new ArtifactDeliveryTool(
-                                filesystem, pathNormalizer, artifactDeliveryTarget));
+                                effectiveToolFilesystem, pathNormalizer, artifactDeliveryTarget));
             }
             if (!disableShellTool
                     && FilesystemUtils.primaryBackend(filesystem)

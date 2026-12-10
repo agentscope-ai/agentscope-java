@@ -100,9 +100,17 @@ public class AtPathExpansionMiddleware implements HarnessRuntimeMiddleware {
                     + " with file tools when complete content matters.";
 
     private final WorkspaceManager workspaceManager;
+    private final AbstractFilesystem toolFilesystem;
 
     public AtPathExpansionMiddleware(WorkspaceManager workspaceManager) {
+        this(workspaceManager, null);
+    }
+
+    /** Uses the tool backend for user attachments while retaining the legacy workspace default. */
+    public AtPathExpansionMiddleware(
+            WorkspaceManager workspaceManager, AbstractFilesystem toolFilesystem) {
         this.workspaceManager = workspaceManager;
+        this.toolFilesystem = toolFilesystem;
     }
 
     /** Narrow declaration: subclasses overriding more hooks must extend this set. */
@@ -117,8 +125,11 @@ public class AtPathExpansionMiddleware implements HarnessRuntimeMiddleware {
             RuntimeContext ctx,
             AgentInput input,
             Function<AgentInput, Flux<AgentEvent>> next) {
-        AbstractFilesystem fs = workspaceManager.getFilesystem();
-        if (!supportsExpansion(fs)) {
+        AbstractFilesystem fs =
+                toolFilesystem != null ? toolFilesystem : workspaceManager.getFilesystem();
+        // The legacy remote workspace has no host attachment semantics. An explicitly supplied
+        // tool backend, including a composite, defines its own user-facing path semantics.
+        if (toolFilesystem == null && !supportsExpansion(fs)) {
             return next.apply(input);
         }
 

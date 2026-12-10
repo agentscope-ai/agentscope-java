@@ -221,7 +221,7 @@ HarnessAgent.builder()
 
 ## Large tool-result offloading
 
-Tool-result offloading works independently of conversation summarization and is enabled by default in Harness. While preparing model input, an oversized tool result in history is written to the workspace. The model receives a head/tail preview and a file path, which it can use with `read_file` to retrieve the full text as needed. The following shows the default configuration; see [Context management](/dev/en/docs/harness/context) for tuning and details:
+Tool-result offloading works independently of conversation summarization and is enabled by default in Harness. While preparing model input, an oversized tool result in history is written to the tool filesystem (`toolFilesystem(...)` when configured, otherwise the workspace). The model receives a head/tail preview and a file path, which it can use with `read_file` to retrieve the full text as needed. The following shows the default configuration; see [Context management](/dev/en/docs/harness/context) for tuning and details:
 
 ```java
 HarnessAgent.builder()

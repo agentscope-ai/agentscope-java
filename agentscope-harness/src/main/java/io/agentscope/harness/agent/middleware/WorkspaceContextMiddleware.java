@@ -156,6 +156,7 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
     private final boolean disableMemoryHooks;
     private List<String> additionalContextFiles = List.of();
     private boolean artifactDeliveryEnabled = false;
+    private boolean separateToolFilesystem;
 
     public WorkspaceContextMiddleware(WorkspaceManager workspaceManager) {
         this(workspaceManager, "HarnessAgent", null, DEFAULT_MAX_CONTEXT_TOKENS, false, false);
@@ -222,6 +223,11 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
         this.artifactDeliveryEnabled = artifactDeliveryEnabled;
     }
 
+    /** Distinguishes user-facing file paths from the internal workspace in model guidance. */
+    public void setSeparateToolFilesystem(boolean separateToolFilesystem) {
+        this.separateToolFilesystem = separateToolFilesystem;
+    }
+
     @Override
     public Mono<String> onSystemPrompt(Agent agent, RuntimeContext ctx, String currentPrompt) {
         var host = ctx == null ? null : ctx.get(AgentExecutionHost.class);
@@ -281,7 +287,12 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
 
         String workspaceParagraph =
                 buildWorkspaceParagraph(
-                        workspace, effectiveWorkspace, filesystem, artifactDeliveryEnabled, rc);
+                        workspace,
+                        effectiveWorkspace,
+                        filesystem,
+                        artifactDeliveryEnabled,
+                        separateToolFilesystem,
+                        rc);
         WorkspaceContextMaterials.register(
                 rc,
                 List.of(
@@ -351,7 +362,7 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
         StringBuilder sb = new StringBuilder();
         if (!knowledgeContent.isBlank() || !knowledgeFiles.isEmpty()) {
             sb.append(DOMAIN_KNOWLEDGE_GUIDANCE.strip()).append("\n\n");
-            if (!knowledgeFiles.isEmpty()) {
+            if (!knowledgeFiles.isEmpty() && !separateToolFilesystem) {
                 sb.append(KNOWLEDGE_FILES_GUIDANCE.strip()).append("\n\n");
             }
         }
@@ -405,11 +416,32 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
             Path effectiveWorkspace,
             AbstractFilesystem fs,
             boolean artifactDeliveryEnabled,
+            boolean separateToolFilesystem,
             RuntimeContext rc) {
         StringBuilder sb = new StringBuilder("## Workspace\n");
         LocalFilesystemWithShell localUpper = detectLocalUpper(fs);
         Path project = localUpper != null ? localUpper.getShellCwd() : null;
-        if (project != null) {
+        if (separateToolFilesystem) {
+            sb.append(
+                    "File tools, @path attachments and artifact delivery use a separate user-files"
+                        + " filesystem. Relative paths resolve in that backend, not in the internal"
+                        + " workspace.\n"
+                        + "Memory, sessions and skills are maintained in the internal workspace."
+                        + " Load skill resources with load_skill_through_path; do not use file"
+                        + " tools to access internal workspace files.\n"
+                        + "Shell execution, when available, uses its independently configured"
+                        + " backend and is not restricted by the file-tool filesystem.\n");
+            if (project != null) {
+                sb.append("Shell working directory on the host: ")
+                        .append(project.toAbsolutePath())
+                        .append('\n');
+            } else if (isPureSandbox(fs)) {
+                String root = SandboxWorkspaceRoot.resolve(rc, null);
+                if (root != null) {
+                    sb.append("Sandbox shell root: ").append(root).append('\n');
+                }
+            }
+        } else if (project != null) {
             sb.append("Project (the user's source tree you're assisting with): ")
                     .append(project.toAbsolutePath())
                     .append("\n");
