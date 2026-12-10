@@ -55,6 +55,7 @@ import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolExecutionDetails;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultMessage;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.middleware.AgentInput;
@@ -4042,6 +4043,73 @@ class AgentScopeAdapterTest {
                                                                     .equals("manual-result")));
             }
         }
+    }
+
+    @Test
+    void settlementClosesEveryUnsettledCallAcrossAssistantMessages() {
+        var settled = ToolUseBlock.builder().id("call-3").name("job").input(Map.of()).build();
+        var messages =
+                List.of(
+                        assistantWith(
+                                "a1",
+                                ToolUseBlock.builder()
+                                        .id("call-1")
+                                        .name("job")
+                                        .input(Map.of())
+                                        .build()),
+                        assistantWith(
+                                "a2",
+                                ToolUseBlock.builder()
+                                        .id("call-2")
+                                        .name("job")
+                                        .input(Map.of())
+                                        .build(),
+                                settled),
+                        ToolResultMessage.builder()
+                                .id("t1")
+                                .result(
+                                        ToolResultBlock.text("ok")
+                                                .withIdAndName(settled.getId(), settled.getName()))
+                                .build());
+
+        assertEquals(
+                List.of("call-1", "call-2"),
+                List.copyOf(AgentScopeAdapter.unsettledCalls(messages).keySet()));
+    }
+
+    @Test
+    void settlementReplaysOnlyResponsesAfterTheNewestStateBaseline() {
+        var turn = "turn-1";
+        var other = "turn-2";
+        var events =
+                List.of(
+                        journalEvent(1, "model/end", turn),
+                        journalEvent(2, "state/checkpoint", turn),
+                        journalEvent(3, "model/end", turn),
+                        journalEvent(4, "context/replaced", turn),
+                        journalEvent(5, "model/end", other),
+                        journalEvent(6, "model/end", turn));
+
+        var unapplied = AgentScopeAdapter.unappliedModelEnds(events, turn);
+
+        assertEquals(List.of(3L, 6L), unapplied.stream().map(JournalEvent::seq).toList());
+    }
+
+    private static Msg assistantWith(String id, ContentBlock... blocks) {
+        return AssistantMessage.builder().id(id).name("fixture").content(List.of(blocks)).build();
+    }
+
+    private static JournalEvent journalEvent(long seq, String type, String turnId) {
+        return new JournalEvent(
+                JournalEvent.SCHEMA_VERSION,
+                "event-" + seq,
+                seq,
+                0L,
+                type,
+                null,
+                turnId,
+                true,
+                "{}");
     }
 
     @Test

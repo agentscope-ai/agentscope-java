@@ -1327,13 +1327,12 @@ public final class AgentScopeAdapter implements HarnessAdapter {
         String materializedRun =
                 materializeUnappliedAssistant(
                         log, turnId, status, messages, facts, status != TurnStatus.SUCCEEDED);
-        if (turnId.equals(projection.positionTurnId())) {
-            var pending = MessageUtils.pendingToolUseIds(messages);
-            var assistant = MessageUtils.lastAssistantMessage(messages);
-            if (assistant != null)
-                for (var call : assistant.getContentBlocks(ToolUseBlock.class))
-                    if (pending.contains(call.getId())) calls.put(call.getId(), call);
-        }
+        if (turnId.equals(projection.positionTurnId()))
+            // Close every call the history still shows as unsettled, not only the newest
+            // assistant message. A compaction replacement or a lost checkpoint can strand calls
+            // in older messages, and the next Turn's model-input validation rejects the whole
+            // history when even one of them has no result.
+            calls.putAll(unsettledCalls(messages));
         var completed = new HashSet<String>();
         for (var message : messages)
             for (var result : message.getContentBlocks(ToolResultBlock.class))
@@ -1450,6 +1449,10 @@ public final class AgentScopeAdapter implements HarnessAdapter {
             // them uncertain and the next Turn parks on tools the previous Turn already settled.
             var resolved = new java.util.LinkedHashSet<String>(executions.keySet());
             resolved.addAll(calls.keySet());
+            // Calls the projection still marks uncertain may have no message of their own in this
+            // Turn's window. Settlement closes them anyway, so report every one: otherwise the
+            // next Turn parks on the same stale ids forever.
+            resolved.addAll(projection.uncertainToolCalls());
             facts.add(
                     Map.entry(
                             "recovery/applied",
@@ -1463,6 +1466,46 @@ public final class AgentScopeAdapter implements HarnessAdapter {
         }
         log.consuming(responses.values().stream().map(Signal::id).toList());
         log.append(turnId, facts, status, error, materializedRun);
+    }
+
+    /**
+     * Tool calls the history still leaves without a result, across every assistant message.
+     *
+     * <p>{@link MessageUtils#pendingToolUseIds(List)} reports only the newest assistant message,
+     * which is right for driving a live step but wrong for settlement: a compaction replacement or
+     * a lost checkpoint can strand calls in older messages, and {@code
+     * HarnessContextBuilder.validateToolPairs} rejects the whole history for any one of them.
+     */
+    static Map<String, ToolUseBlock> unsettledCalls(List<Msg> messages) {
+        var calls = new LinkedHashMap<String, ToolUseBlock>();
+        for (var message : messages)
+            for (var call : message.getContentBlocks(ToolUseBlock.class))
+                if (!call.isServerTool()) calls.put(call.getId(), call);
+        for (var message : messages)
+            for (var result : message.getContentBlocks(ToolResultBlock.class))
+                calls.remove(result.getId());
+        return calls;
+    }
+
+    /** State baselines that supersede every fact recorded before them. */
+    private static final Set<String> STATE_BASELINES =
+            Set.of("state/checkpoint", "state/initialized", "state/restored", "migration/baseline");
+
+    /**
+     * Model responses this Turn recorded after the newest state baseline. Anything older is already
+     * represented by that baseline — including responses a compaction folded into a summary — and
+     * must not be replayed as if it had never been applied.
+     */
+    static List<JournalEvent> unappliedModelEnds(Iterable<JournalEvent> events, String turnId) {
+        var unapplied = new ArrayList<JournalEvent>();
+        for (var event : events) {
+            if (STATE_BASELINES.contains(event.type())) {
+                unapplied.clear();
+            } else if ("model/end".equals(event.type()) && turnId.equals(event.turnId())) {
+                unapplied.add(event);
+            }
+        }
+        return unapplied;
     }
 
     private static String materializeUnappliedAssistant(
@@ -1481,8 +1524,8 @@ public final class AgentScopeAdapter implements HarnessAdapter {
         if (name == null) name = "assistant";
         long upper = log.head().seq();
         String materializedRun = null;
-        for (var event : log.scanMetadata(log.recoveryPosition(), upper)) {
-            if (!turnId.equals(event.turnId()) || !"model/end".equals(event.type())) continue;
+        for (var event :
+                unappliedModelEnds(log.scanMetadata(log.recoveryPosition(), upper), turnId)) {
             var data = log.materialize(event).data();
             if (!"completed".equals(String.valueOf(data.get("status")))) continue;
             if (!(data.get(ModelCapture.OUTCOME) instanceof Map<?, ?> outcome)) continue;
