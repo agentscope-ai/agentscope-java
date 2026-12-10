@@ -17,6 +17,7 @@
 package io.agentscope.durable.http;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableProtocol;
@@ -48,10 +49,51 @@ public final class DurableHttpApi {
 
     public static <R> Object invoke(
             DurableRuntime runtime, R request, Authorizer<R> authorizer, JsonNode envelope) {
-        DurableProtocol.validateRequest(DurableProtocol.Endpoint.USER, envelope);
-        var operation = DurableJson.convert(envelope, DurableProtocol.Request.class);
+        return invoke(runtime, request, authorizer, envelope, null);
+    }
+
+    /**
+     * Invokes a public Agent API operation, mapping an optional {@code Idempotency-Key} header onto
+     * the {@code submit} {@code requestId}.
+     */
+    public static <R> Object invoke(
+            DurableRuntime runtime,
+            R request,
+            Authorizer<R> authorizer,
+            JsonNode envelope,
+            List<String> idempotencyKeys) {
+        var normalized = applyIdempotencyKey(envelope, idempotencyKeys);
+        DurableProtocol.validateRequest(DurableProtocol.Endpoint.USER, normalized);
+        var operation = DurableJson.convert(normalized, DurableProtocol.Request.class);
         authorize(request, operation, authorizer);
         return runtime.invoke(operation);
+    }
+
+    static JsonNode applyIdempotencyKey(JsonNode envelope, List<String> idempotencyKeys) {
+        if (envelope == null
+                || idempotencyKeys == null
+                || idempotencyKeys.isEmpty()
+                || !"submit".equals(envelope.path("operation").asText())
+                || !(envelope.get("payload") instanceof ObjectNode payload)) {
+            return envelope;
+        }
+        String key = idempotencyKeys.get(0);
+        if (idempotencyKeys.size() != 1 || key == null || key.isBlank() || key.indexOf(',') >= 0) {
+            throw new DurableException(
+                    DurableException.Code.INVALID,
+                    "Expected one non-blank Idempotency-Key without commas");
+        }
+        var requestId = payload.get("requestId");
+        if (requestId == null) {
+            var copy = envelope.deepCopy();
+            ((ObjectNode) copy.get("payload")).put("requestId", key);
+            return copy;
+        }
+        if (!key.equals(requestId.textValue())) {
+            throw new DurableException(
+                    DurableException.Code.INVALID, "Idempotency-Key must match requestId");
+        }
+        return envelope;
     }
 
     private static <R> void authorize(

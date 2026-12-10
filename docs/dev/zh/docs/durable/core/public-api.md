@@ -78,6 +78,8 @@ curl -N 'http://localhost:8080/events?namespace=demo&sessionId=ticket-42'
 
 `submit` 的载荷给出 `session`、`threadId`、`requestId` 和结构化 `input`，回执返回 `turnId`。以相同会话、Thread 和 Turn 身份调用 `getTurn` 读取状态，`getTurnProgress` 查询阻塞原因。真实部署还需携带宿主要求的认证信息。[事件帧与续读](/dev/zh/docs/durable/core/events)
 
+HTTP `submit` 可以用 `Idempotency-Key` 请求头代替 `payload.requestId`，也可以在两处传相同的值。请求头只能有一个值，且不能是空白或包含逗号；请求头无效或与 `payload.requestId` 不一致时返回 HTTP 400。用相同的键、Session、Thread 和输入重试会返回原受理回执，同一个 Thread 内用原键提交不同输入时返回 HTTP 409。持久化后端可跨进程重启保留回执。
+
 ## Claude 与 AG-UI 客户端
 
 `agentscope-durable-adapter-claude` 将完成消息和显式订阅的实时消息增量映射为 Claude

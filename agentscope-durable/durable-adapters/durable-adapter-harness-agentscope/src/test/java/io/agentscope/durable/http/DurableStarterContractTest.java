@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.durable.DurableJson;
+import io.agentscope.durable.DurableMessages.Input;
 import io.agentscope.durable.DurableRuntime;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.SessionBackend;
@@ -37,6 +38,7 @@ import java.net.http.HttpResponse.BodyHandlers;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Map;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -80,12 +82,22 @@ class DurableStarterContractTest {
                                     + host.getEnvironment()
                                             .getRequiredProperty("local.server.port"));
             var key = new SessionKey("tenant", "roundtrip");
+            String turnId;
             try (var api =
                     DurableRuntime.builder()
                             .transport(new DurableHttp(base.resolve("/api")))
                             .build()) {
-                api.createSession(key, "agent").submit("request", "hello");
+                turnId = api.createSession(key, "agent").submit("request", "hello").turnId();
             }
+            var retry = submit(base.resolve("/api"), key, "hello", "request");
+            assertEquals(200, retry.statusCode());
+            assertEquals(turnId, DurableJson.parse(retry.body()).at("/result/turnId").asText());
+            var conflict = submit(base.resolve("/api"), key, "changed", "request");
+            assertEquals(409, conflict.statusCode());
+            assertEquals("CONFLICT", DurableJson.parse(conflict.body()).path("code").asText());
+            var invalid = submit(base.resolve("/api"), key, "hello", "first", "second");
+            assertEquals(400, invalid.statusCode());
+            assertEquals("INVALID", DurableJson.parse(invalid.body()).path("code").asText());
             var backend = new HttpSessionBackend(base.resolve("/backend"));
             byte[] data = "shared object".getBytes(StandardCharsets.UTF_8);
             assertArrayEquals(data, backend.readObject(key, backend.putObject(key, data)));
@@ -149,6 +161,32 @@ class DurableStarterContractTest {
                     .findFirst()
                     .orElseThrow();
         }
+    }
+
+    private java.net.http.HttpResponse<String> submit(
+            URI uri, SessionKey key, String text, String... idempotencyKeys) throws Exception {
+        var body =
+                DurableJson.value(
+                        Map.of(
+                                "version",
+                                DurableHttp.VERSION,
+                                "operation",
+                                "submit",
+                                "payload",
+                                Map.of(
+                                        "session",
+                                        key,
+                                        "threadId",
+                                        "main",
+                                        "input",
+                                        Input.text(text))));
+        var request =
+                HttpRequest.newBuilder(uri)
+                        .timeout(Duration.ofSeconds(5))
+                        .header("Content-Type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString(body.toString()));
+        for (String header : idempotencyKeys) request.header("Idempotency-Key", header);
+        return client.send(request.build(), BodyHandlers.ofString());
     }
 
     private void error(URI uri, int status) throws Exception {

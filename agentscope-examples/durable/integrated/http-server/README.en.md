@@ -62,6 +62,23 @@ java -jar agentscope-examples/durable/integrated/http-server/target/agentscope-d
   --durable.http-server.data-directory=./http-server-data
 ```
 
+## Retry a submission
+
+Create a Session in the default namespace, then submit twice with the same key and input.
+Both submissions return the same `result.turnId`. Use that ID with `getTurn` to check the task.
+
+```sh
+curl -fsS http://127.0.0.1:8080/api -H 'Content-Type: application/json' \
+  -d '{"version":"durable.v1","operation":"createSession","payload":{"session":{"namespace":"demo","sessionId":"retry-demo"},"definition":"http-server-demo","metadata":null}}'
+
+for attempt in first retry; do
+  curl -fsS http://127.0.0.1:8080/api -H 'Content-Type: application/json' \
+    -H 'Idempotency-Key: demo-request' \
+    -d '{"version":"durable.v1","operation":"submit","payload":{"session":{"namespace":"demo","sessionId":"retry-demo"},"threadId":"main","input":{"schemaVersion":"1","content":[{"type":"text","text":"hello"}]}}}'
+  printf '\n'
+done
+```
+
 ## Verification scenario
 
 ```sh

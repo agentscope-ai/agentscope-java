@@ -17,6 +17,8 @@ package io.agentscope.durable.examples.httpserver;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.agentscope.durable.DurableJson;
+import io.agentscope.durable.DurableMessages.Input;
 import io.agentscope.durable.DurableRuntime;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.TurnStatus;
@@ -31,6 +33,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -70,6 +73,33 @@ class HttpServerApplicationTest {
                             .submit("request", "hello")
                             .turnId();
         }
+
+        var body =
+                DurableJson.value(
+                        Map.of(
+                                "version",
+                                DurableHttp.VERSION,
+                                "operation",
+                                "submit",
+                                "payload",
+                                Map.of(
+                                        "session",
+                                        key,
+                                        "threadId",
+                                        "main",
+                                        "input",
+                                        Input.text("hello"))));
+        var retry =
+                HttpClient.newHttpClient()
+                        .send(
+                                HttpRequest.newBuilder(base.resolve("/api"))
+                                        .header("Content-Type", "application/json")
+                                        .header("Idempotency-Key", "request")
+                                        .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
+                                        .build(),
+                                HttpResponse.BodyHandlers.ofString());
+        assertThat(retry.statusCode()).isEqualTo(200);
+        assertThat(DurableJson.parse(retry.body()).at("/result/turnId").asText()).isEqualTo(turnId);
 
         try (var clientB =
                 DurableRuntime.builder().transport(new DurableHttp(base.resolve("/api"))).build()) {
