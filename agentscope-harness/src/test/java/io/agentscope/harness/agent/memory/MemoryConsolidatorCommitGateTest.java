@@ -45,6 +45,7 @@ import io.agentscope.harness.agent.filesystem.sandbox.SandboxBackedFilesystem;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
@@ -52,8 +53,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
 
@@ -259,6 +263,242 @@ class MemoryConsolidatorCommitGateTest {
 
     private static String ledgerSection(String userPrompt) {
         return userPrompt.substring(userPrompt.indexOf("New daily ledger entries to merge"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void outputLimitRetriesOldestEntryAndResumesAtTheNextEntry(boolean customPrompt) {
+        InMemoryStore store = new InMemoryStore();
+        List<String> ns = List.of("output-limit-recovery");
+        RemoteFilesystem fs = new RemoteFilesystem(store, ns);
+        seedFile(store, ns, "MEMORY.md", OLD_MEMORY);
+        String first = "## 09:00\n- 优先上海🚄\n";
+        String second = "## 10:00\n- 也接受杭州";
+        seedFile(store, ns, "memory/" + OLDER_DAY + ".md", first + second);
+        String laterFile = "memory/" + LocalDate.now() + ".md";
+        String alreadyMerged = "- previously merged from a later ledger";
+        seedFile(store, ns, laterFile, alreadyMerged);
+        seedFile(
+                store,
+                ns,
+                MemoryConsolidator.STATE_REL_PATH,
+                Instant.EPOCH + "\n" + laterFile + "\t" + alreadyMerged.length());
+        ChatResponse limit =
+                ChatResponse.builder()
+                        .finishReason("incomplete")
+                        .metadata(Map.of("openai.response.incomplete_reason", "max_output_tokens"))
+                        .build();
+        ScriptedModel model =
+                new ScriptedModel(
+                        List.of(
+                                Flux.just(textChunk("discard this partial"), limit),
+                                Flux.just(textChunk("优先上海🚄"), finishChunk("stop")),
+                                Flux.just(textChunk("优先上海🚄，也接受杭州"), finishChunk("stop"))));
+        try (WorkspaceManager manager = new WorkspaceManager(workspace, fs)) {
+            MemoryConsolidator consolidator =
+                    customPrompt
+                            ? new MemoryConsolidator(
+                                    manager,
+                                    model,
+                                    "Return the full Markdown within %d tokens (%d chars).",
+                                    10)
+                            : new MemoryConsolidator(manager, model, 100);
+            RuntimeContext rc = RuntimeContext.empty();
+            consolidator.consolidate(rc).block();
+
+            assertEquals(2, model.inputs.size(), "a length limit should trigger a smaller request");
+            String original = ledgerSection(text(model.inputs.get(0).get(1)));
+            String retry = ledgerSection(text(model.inputs.get(1).get(1)));
+            assertTrue(original.contains(first.strip()));
+            assertTrue(original.contains(second));
+            assertTrue(retry.contains(first.strip()));
+            assertFalse(retry.contains(second));
+            assertEquals(text(model.inputs.get(0).get(0)), text(model.inputs.get(1).get(0)));
+            assertEquals("优先上海🚄", manager.readMemoryMd(rc));
+            assertEquals(Instant.EPOCH, consolidator.readWatermark(rc));
+
+            consolidator.consolidate(rc).block();
+            String remainder = ledgerSection(text(model.inputs.get(2).get(1)));
+            assertTrue(remainder.contains(second));
+            assertFalse(remainder.contains(first.strip()));
+            assertFalse(remainder.contains(alreadyMerged));
+            assertEquals("优先上海🚄，也接受杭州", manager.readMemoryMd(rc));
+            assertTrue(consolidator.readWatermark(rc).isAfter(Instant.EPOCH));
+        }
+    }
+
+    @Test
+    void longExistingMemoryCanBeUpdatedWithoutGeneratingItsUnchangedLines() {
+        InMemoryStore store = new InMemoryStore();
+        List<String> ns = List.of("long-memory-recovery");
+        String prefix = "# Memory\r\n- [user] " + "保留这条已核实的偏好🚄".repeat(60) + "\r\n";
+        String tail = "\r\n- [observed] uses Java 17";
+        String redundant = "旧地点".repeat(1_000);
+        seedFile(store, ns, "MEMORY.md", prefix + redundant + tail);
+        seedDailyLedger(store, ns, "## Update\n- [user] 2026-01-02 moved to 上海");
+        String replacement = "- [user] 2026-01-02 moved to 上海";
+        ScriptedModel model =
+                new ScriptedModel(
+                        List.of(
+                                Flux.just(textChunk("incomplete rewrite"), finishChunk("length")),
+                                Flux.just(
+                                        textChunk("REPLACE 3 3\n" + replacement),
+                                        finishChunk("stop"))));
+        try (WorkspaceManager manager =
+                new WorkspaceManager(workspace, new RemoteFilesystem(store, ns))) {
+            MemoryConsolidator consolidator = new MemoryConsolidator(manager, model, 300);
+            RuntimeContext rc = RuntimeContext.empty();
+            consolidator.consolidate(rc).block();
+            assertEquals(2, model.inputs.size());
+            assertTrue(text(model.inputs.get(1).get(0)).contains("REPLACE"));
+            assertTrue(text(model.inputs.get(1).get(1)).contains("3: " + redundant));
+            assertEquals(prefix + replacement + tail, manager.readMemoryMd(rc));
+            assertTrue(consolidator.readWatermark(rc).isAfter(Instant.EPOCH));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "plain Markdown",
+                "REPLACE 2 1\ntext",
+                "REPLACE 1 3\ntext",
+                "REPLACE 0 1\ntext",
+                "REPLACE 1 1\n",
+                "REPLACE 2 2\n" + OLD_MEMORY
+            })
+    void invalidEditsDoNotAdvanceEvenWhenProviderReportsStop(String response) {
+        InMemoryStore store = new InMemoryStore();
+        List<String> ns = List.of("invalid-edit");
+        String original = "a".repeat(64) + "\nold";
+        seedFile(store, ns, "MEMORY.md", original);
+        seedDailyLedger(store, ns, "## First\nfirst\n## Second\nsecond");
+        ScriptedModel model =
+                new ScriptedModel(
+                        List.of(
+                                Flux.just(finishChunk("length")),
+                                Flux.just(textChunk(response), finishChunk("stop"))));
+        try (WorkspaceManager manager =
+                new WorkspaceManager(workspace, new RemoteFilesystem(store, ns))) {
+            MemoryConsolidator consolidator = new MemoryConsolidator(manager, model, 20);
+            RuntimeContext rc = RuntimeContext.empty();
+            consolidator.consolidate(rc).block();
+            assertEquals(2, model.inputs.size());
+            assertEquals(original, manager.readMemoryMd(rc));
+            assertEquals(MemoryConsolidator.ConsolidationState.INITIAL, consolidator.readState(rc));
+        }
+    }
+
+    @Test
+    void aSecondOutputLimitLeavesBothEntriesPending() {
+        InMemoryStore store = new InMemoryStore();
+        List<String> ns = List.of("repeated-limit");
+        seedFile(store, ns, "MEMORY.md", OLD_MEMORY);
+        seedDailyLedger(store, ns, "## First\nfirst\n## Second\nsecond");
+        Flux<ChatResponse> partial = Flux.just(textChunk("partial"), finishChunk("length"));
+        ScriptedModel model = new ScriptedModel(List.of(partial, partial));
+        try (WorkspaceManager manager =
+                new WorkspaceManager(workspace, new RemoteFilesystem(store, ns))) {
+            MemoryConsolidator consolidator = new MemoryConsolidator(manager, model, 20);
+            RuntimeContext rc = RuntimeContext.empty();
+            consolidator.consolidate(rc).block();
+            assertEquals(2, model.inputs.size());
+            assertEquals(OLD_MEMORY, manager.readMemoryMd(rc));
+            assertEquals(MemoryConsolidator.ConsolidationState.INITIAL, consolidator.readState(rc));
+        }
+    }
+
+    @Test
+    void anOversizedFirstEntryCannotAdvanceViaAHeadOnlyRetry() {
+        InMemoryStore store = new InMemoryStore();
+        List<String> ns = List.of("oversized-entry");
+        String memory = "# Memory\n" + "保留".repeat(50);
+        seedFile(store, ns, "MEMORY.md", memory);
+        seedDailyLedger(
+                store,
+                ns,
+                "## First\n"
+                        + "中".repeat(MemoryConsolidator.INPUT_CAP_FLOOR_CHARS)
+                        + "🚄未读结尾\n## Second\nsecond");
+        ScriptedModel model = new ScriptedModel(List.of(Flux.just(finishChunk("length"))));
+        try (WorkspaceManager manager =
+                new WorkspaceManager(workspace, new RemoteFilesystem(store, ns))) {
+            MemoryConsolidator consolidator = new MemoryConsolidator(manager, model, 20);
+            RuntimeContext rc = RuntimeContext.empty();
+            consolidator.consolidate(rc).block();
+            assertEquals(1, model.inputs.size());
+            assertEquals(memory, manager.readMemoryMd(rc));
+            assertEquals(MemoryConsolidator.ConsolidationState.INITIAL, consolidator.readState(rc));
+        }
+    }
+
+    @Test
+    void retryStopsReadingAtItsTextLimitAndLeavesTheWholeBatchPending() {
+        InMemoryStore store = new InMemoryStore();
+        List<String> ns = List.of("retry-budget");
+        seedFile(store, ns, "MEMORY.md", OLD_MEMORY);
+        seedDailyLedger(store, ns, "## First\nfirst\n## Second\nsecond");
+        AtomicBoolean cancelled = new AtomicBoolean();
+        ScriptedModel model =
+                new ScriptedModel(
+                        List.of(
+                                Flux.just(textChunk("partial"), finishChunk("length")),
+                                Flux.just(textChunk("x".repeat(81)))
+                                        .concatWith(Flux.never())
+                                        .doOnCancel(() -> cancelled.set(true))));
+        try (WorkspaceManager manager =
+                new WorkspaceManager(workspace, new RemoteFilesystem(store, ns))) {
+            MemoryConsolidator consolidator = new MemoryConsolidator(manager, model, 20);
+            RuntimeContext rc = RuntimeContext.empty();
+            consolidator.consolidate(rc).block(Duration.ofSeconds(5));
+            assertTrue(cancelled.get());
+            assertEquals(2, model.inputs.size());
+            assertEquals(OLD_MEMORY, manager.readMemoryMd(rc));
+            assertEquals(MemoryConsolidator.ConsolidationState.INITIAL, consolidator.readState(rc));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aConcurrentMemoryOrCursorChangeDiscardsTheRetry(boolean changeMemory) {
+        InMemoryStore store = new InMemoryStore();
+        List<String> ns = List.of("concurrent-retry");
+        String path = "memory/" + LocalDate.now() + ".md";
+        String first = "## First\nfirst\n";
+        seedFile(store, ns, "MEMORY.md", OLD_MEMORY);
+        seedFile(store, ns, path, first + "## Second\nsecond");
+        String otherBody = "# Updated by another writer";
+        String otherState = Instant.EPOCH + "\n" + path + "\t" + first.length();
+        ScriptedModel model =
+                new ScriptedModel(
+                        List.of(
+                                Flux.just(finishChunk("length")),
+                                Flux.defer(
+                                        () -> {
+                                            if (changeMemory) {
+                                                seedFile(store, ns, "MEMORY.md", otherBody);
+                                            } else {
+                                                seedFile(
+                                                        store,
+                                                        ns,
+                                                        MemoryConsolidator.STATE_REL_PATH,
+                                                        otherState);
+                                            }
+                                            return Flux.just(
+                                                    textChunk("# Stale rewrite"),
+                                                    finishChunk("stop"));
+                                        })));
+        try (WorkspaceManager manager =
+                new WorkspaceManager(workspace, new RemoteFilesystem(store, ns))) {
+            MemoryConsolidator consolidator = new MemoryConsolidator(manager, model, 20);
+            RuntimeContext rc = RuntimeContext.empty();
+            consolidator.consolidate(rc).block();
+            assertEquals(2, model.inputs.size());
+            assertEquals(changeMemory ? otherBody : OLD_MEMORY, manager.readMemoryMd(rc));
+            assertEquals(
+                    changeMemory ? "" : otherState,
+                    manager.readMemoryFileUtf8(rc, MemoryConsolidator.STATE_REL_PATH));
+        }
     }
 
     @Test
@@ -548,7 +788,7 @@ class MemoryConsolidatorCommitGateTest {
         List<String> ns = List.of("non-limit-incomplete");
         Instant oldWatermark = Instant.parse("2020-01-01T00:00:00Z");
         seedFile(store, ns, "MEMORY.md", OLD_MEMORY);
-        seedDailyLedger(store, ns, "- fresh fact one");
+        seedDailyLedger(store, ns, "## First\n- fresh fact one\n## Second\n- another fact");
         seedFile(store, ns, MemoryConsolidator.STATE_REL_PATH, oldWatermark.toString());
         store.put(
                 List.of("memory", "consolidation"),
