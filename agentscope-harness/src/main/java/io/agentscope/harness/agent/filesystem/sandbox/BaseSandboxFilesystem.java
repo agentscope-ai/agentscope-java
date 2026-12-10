@@ -645,23 +645,21 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
     public GrepResult grep(
             RuntimeContext runtimeContext, String pattern, String path, String glob) {
         String searchPath = FilesystemUtils.shellQuote(path != null ? path : ".");
-        String grepOpts = "-rHnF";
         String globPattern = "";
         if (glob != null && !glob.isBlank()) {
-            globPattern = "--include=" + FilesystemUtils.shellQuote(stripRecursivePrefix(glob));
+            globPattern = " -name " + FilesystemUtils.shellQuote(stripRecursivePrefix(glob));
         }
         String patternEscaped = FilesystemUtils.shellQuote(pattern);
 
         String cmd =
-                "grep "
-                        + grepOpts
-                        + " "
-                        + globPattern
-                        + " -e "
-                        + patternEscaped
-                        + " "
+                "find -H "
                         + searchPath
-                        + " 2>/dev/null || true";
+                        + pruneHiddenSubdirectories(searchPath)
+                        + " -type f"
+                        + globPattern
+                        + " -exec grep -HnF -e "
+                        + patternEscaped
+                        + " -- {} + 2>/dev/null || true";
 
         ExecuteResponse result = execute(runtimeContext, cmd, null);
         if (!result.isSuccess()) {
@@ -697,9 +695,10 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
         String cmd =
                 "find "
                         + escapedPath
+                        + pruneHiddenSubdirectories(escapedPath)
                         + " -type f -name "
                         + escapedPattern
-                        + " 2>/dev/null | sort | while IFS= read -r f; do "
+                        + " -print 2>/dev/null | sort | while IFS= read -r f; do "
                         + "  size=$(stat -c '%s' \"$f\" 2>/dev/null || echo 0); "
                         + "  mtime=$(stat -c '%Y' \"$f\" 2>/dev/null || echo 0); "
                         + "  printf '%s\\t%s\\t%s\\n' \"$f\" \"$size\" \"$mtime\"; "
@@ -803,9 +802,17 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
     }
 
     /**
+     * Prunes dot-prefixed directories while keeping an explicitly selected search root. The
+     * caller appends the file predicate on the right-hand side of the OR.
+     */
+    private static String pruneHiddenSubdirectories(String quotedRoot) {
+        return " \\( -type d -name '.*' ! -samefile " + quotedRoot + " -prune \\) -o";
+    }
+
+    /**
      * Strips the recursive glob prefix {@code **&#47;} from a pattern so it can be passed to
-     * tools like {@code find -name} or {@code grep --include=} that match only the filename
-     * portion. For example, {@code **&#47;*.java} becomes {@code *.java}.
+     * {@code find -name}, which matches only the filename portion. For example,
+     * {@code **&#47;*.java} becomes {@code *.java}.
      *
      * @param pattern the glob pattern, may be {@code null}
      * @return the pattern with any leading {@code **&#47;} removed, or the original value if absent

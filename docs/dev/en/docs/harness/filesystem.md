@@ -9,6 +9,8 @@ zh_link: /dev/zh/docs/harness/filesystem
 
 `HarnessAgent` abstracts the agent's view of the **workspace** away from "must be local disk" into a uniform interface. All file tools (`read_file` / `write_file` / `edit_file` / `grep_files` / `glob_files` / `list_files`) and the optional `execute` (shell) go through this abstraction.
 
+On local and sandbox filesystems, `grep_files` and `glob_files` skip subdirectories whose names start with a dot during recursive searches. To search a hidden directory such as `.github`, pass it as the search path. Existing workspace access restrictions still apply.
+
 The payoff: you can switch between three deployment modes **without changing agent code**:
 
 - Local + shell — single process, local, trusted env;

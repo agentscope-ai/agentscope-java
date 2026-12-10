@@ -602,7 +602,8 @@ public class LocalFilesystem implements AbstractFilesystem {
                         @Override
                         public FileVisitResult preVisitDirectory(
                                 Path dir, BasicFileAttributes attrs) {
-                            return scope.skips(dir, attrs.isSymbolicLink())
+                            return isHiddenSearchSubdirectory(dir, searchPath)
+                                            || scope.skips(dir, attrs.isSymbolicLink())
                                     ? FileVisitResult.SKIP_SUBTREE
                                     : FileVisitResult.CONTINUE;
                         }
@@ -1430,6 +1431,9 @@ public class LocalFilesystem implements AbstractFilesystem {
         if (includeGlob != null && !includeGlob.isBlank()) {
             cmd.add("--glob");
             cmd.add(includeGlob);
+            // A positive glob can opt hidden paths back in. Keep the directory exclusion last.
+            cmd.add("--glob");
+            cmd.add("!.*/");
         }
         // rg matches --glob against the working directory, not the search root, so both the
         // exclusions and the process directory are derived from the glob base.
@@ -1598,12 +1602,13 @@ public class LocalFilesystem implements AbstractFilesystem {
         WalkScope scope = new WalkScope(rc, root);
         try {
             Files.walkFileTree(
-                    root,
+                    basePath,
                     new SimpleFileVisitor<>() {
                         @Override
                         public FileVisitResult preVisitDirectory(
                                 Path dir, BasicFileAttributes attrs) {
-                            return scope.skips(dir, attrs.isSymbolicLink())
+                            return isHiddenSearchSubdirectory(dir, basePath)
+                                            || scope.skips(dir, attrs.isSymbolicLink())
                                     ? FileVisitResult.SKIP_SUBTREE
                                     : FileVisitResult.CONTINUE;
                         }
@@ -1645,5 +1650,9 @@ public class LocalFilesystem implements AbstractFilesystem {
         }
 
         return matches;
+    }
+
+    private static boolean isHiddenSearchSubdirectory(Path directory, Path searchRoot) {
+        return !directory.equals(searchRoot) && directory.getFileName().toString().startsWith(".");
     }
 }
