@@ -19,6 +19,7 @@ import io.agentscope.extensions.sandbox.kubernetes.client.crd.SandboxClaimSpec.E
 import io.agentscope.harness.agent.filesystem.spec.SandboxFilesystemSpec;
 import io.agentscope.harness.agent.sandbox.SandboxClient;
 import io.agentscope.harness.agent.sandbox.SandboxClientOptions;
+import io.agentscope.harness.agent.sandbox.SandboxReleasePolicy;
 import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
 import io.agentscope.harness.agent.sandbox.snapshot.NoopSnapshotSpec;
 import io.agentscope.harness.agent.sandbox.snapshot.SandboxSnapshotSpec;
@@ -34,6 +35,12 @@ public class KubernetesFilesystemSpec extends SandboxFilesystemSpec {
 
     public KubernetesFilesystemSpec client(SandboxClient<?> client) {
         this.client = client;
+        return this;
+    }
+
+    @Override
+    public KubernetesFilesystemSpec releasePolicy(SandboxReleasePolicy policy) {
+        super.releasePolicy(policy);
         return this;
     }
 
