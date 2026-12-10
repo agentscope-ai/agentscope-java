@@ -353,6 +353,8 @@ DashScopeChatModel model =
                 .build();
 ```
 
+Set `preserveThinking(true)` to replay the model's own thinking across turns: assistant `ThinkingBlock`s in the history are sent back as `reasoning_content` on the historical messages, and `preserve_thinking` is added to the request parameters. Only enable it for models officially documented to accept thinking history (such as `qwen4-max` and `qwen3.8-max`, which expect complete thinking history by API default). Replayed thinking counts toward input tokens. Do not combine with `thinking_display=summarized` (settable through additional body params): encrypted thinking content is not retained, so replaying the summary would violate the API contract. By default, thinking history is not replayed and `preserve_thinking` is not sent, so the server-side default still depends on the model. Applies to the default `DashScopeChatFormatter`.
+
 </Tab>
 
 
