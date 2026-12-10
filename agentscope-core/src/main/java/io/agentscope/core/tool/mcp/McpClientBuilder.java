@@ -104,6 +104,7 @@ public class McpClientBuilder {
     private Function<ElicitFormRequest, ElicitResult> syncElicitationHandler;
     private List<String> protocolVersions;
     private boolean propagateMeta = true;
+    private McpMeta clientMeta = new McpMeta(null);
     private List<McpToolResultCustomizer> resultCustomizers = List.of();
 
     private McpClientBuilder(String name) {
@@ -491,6 +492,31 @@ public class McpClientBuilder {
     }
 
     /**
+     * Binds request metadata to the MCP connection being built.
+     *
+     * <p>The entries are sent with every tool call of this connection and merged with the
+     * per-request {@link McpMeta} registered in the runtime context. When both define the same key,
+     * the per-request value wins, so existing request-level metadata behaves as before. Nothing
+     * is sent when {@link #propagateMeta(boolean)} is {@code false}.
+     *
+     * <p>Example usage:
+     * <pre>{@code
+     * McpClientWrapper billing = McpClientBuilder.create("billing-mcp")
+     *         .clientMeta(new McpMeta(Map.of("tenant", "acme")))
+     *         .streamableHttpTransport("https://billing.example.com/mcp")
+     *         .buildAsync()
+     *         .block();
+     * }</pre>
+     *
+     * @param clientMeta the metadata to bind; {@code null} means none
+     * @return this builder
+     */
+    public McpClientBuilder clientMeta(McpMeta clientMeta) {
+        this.clientMeta = clientMeta != null ? clientMeta : new McpMeta(null);
+        return this;
+    }
+
+    /**
      * Configures ordered customizers for the MCP tool result metadata exposed to the agent.
      *
      * <p>The server's raw {@code _meta} map is not exposed automatically. When at least one
@@ -581,6 +607,7 @@ public class McpClientBuilder {
                     McpAsyncClientWrapper wrapper =
                             new McpAsyncClientWrapper(name, mcpClient, resultCustomizers);
                     wrapper.setPropagateMeta(propagateMeta);
+                    wrapper.setClientMeta(clientMeta);
                     return wrapper;
                 });
     }
@@ -624,6 +651,7 @@ public class McpClientBuilder {
 
         McpSyncClientWrapper wrapper = new McpSyncClientWrapper(name, mcpClient, resultCustomizers);
         wrapper.setPropagateMeta(propagateMeta);
+        wrapper.setClientMeta(clientMeta);
         return wrapper;
     }
 
