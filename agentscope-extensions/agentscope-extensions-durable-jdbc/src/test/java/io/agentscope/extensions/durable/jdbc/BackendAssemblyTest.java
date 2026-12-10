@@ -16,6 +16,7 @@
 
 package io.agentscope.extensions.durable.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -35,6 +36,9 @@ import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.SessionStreamEvent.Committed;
 import io.agentscope.durable.SessionStreamEvent.SnapshotReset;
 import io.agentscope.durable.Wakeups;
+import io.agentscope.durable.store.ObjectStore;
+import io.agentscope.durable.store.ObjectStore.Reference;
+import io.agentscope.durable.store.RecordObjectStore;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.DriverManager;
@@ -139,6 +143,47 @@ class BackendAssemblyTest {
                             new ThreadKey(session, "main"), "request", DurableJson.value("hello")));
             if (dataSource == null)
                 assertTrue(Files.isRegularFile(directory.resolve("nested/data/durable.db")));
+        }
+    }
+
+    @Test
+    void localBackendPersistsObjectsAcrossReopen() throws Exception {
+        var data = directory.resolve("object-recovery");
+        byte[] content = new byte[32 * 1024];
+        boolean windows = data.getFileSystem().getSeparator().equals("\\");
+        Reference written;
+        Reference fileReference = null;
+        Reference databaseReference = null;
+        byte[] fileContent = {1};
+        byte[] databaseContent = {2};
+        try (var local = LocalBackend.open(data)) {
+            local.create(
+                    new SessionSpec(
+                            session,
+                            new ThreadBinding("fixture", "v1", "1"),
+                            DurableJson.value(null)));
+            written = local.putObject(session, content);
+            assertEquals("files", written.store());
+            var objects = data.resolve("objects");
+            assertEquals(!windows, Files.isRegularFile(objects.resolve(written.key())));
+            if (windows) {
+                // Legacy file objects and SQLite-backed "files" ids must both remain readable.
+                fileReference = ObjectStore.reference("files", written.scope(), fileContent);
+                var file = objects.resolve(fileReference.key());
+                Files.createDirectories(file.getParent());
+                Files.write(file, fileContent);
+                new RecordObjectStore(local.localStorage().orElseThrow().records())
+                        .put(written.scope(), databaseContent);
+                databaseReference =
+                        ObjectStore.reference("files", written.scope(), databaseContent);
+            }
+        }
+        try (var reopened = LocalBackend.open(data)) {
+            assertArrayEquals(content, reopened.readObject(session, written));
+            if (windows) {
+                assertArrayEquals(fileContent, reopened.readObject(session, fileReference));
+                assertArrayEquals(databaseContent, reopened.readObject(session, databaseReference));
+            }
         }
     }
 
