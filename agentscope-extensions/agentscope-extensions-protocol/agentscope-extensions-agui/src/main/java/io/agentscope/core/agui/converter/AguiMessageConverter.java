@@ -67,12 +67,15 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.BiFunction;
 import java.util.stream.Collectors;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Converter between AG-UI messages and AgentScope messages.
@@ -81,6 +84,8 @@ import java.util.stream.Collectors;
  * message format and AgentScope's internal message format.
  */
 public class AguiMessageConverter {
+
+    private static final Logger logger = LoggerFactory.getLogger(AguiMessageConverter.class);
 
     /** AG-UI resume payload key: user approved the tool call. */
     private static final String RESUME_PAYLOAD_APPROVED = "approved";
@@ -337,7 +342,10 @@ public class AguiMessageConverter {
                 addTextBlock(blocks, text.value(), aguiMessage);
             }
         } else if (content instanceof MessageContent.Blocks blocksContent) {
-            if (!aguiMessage.isUserMessage() && !aguiMessage.isToolMessage()) {
+            if (!aguiMessage.isUserMessage()
+                    && !aguiMessage.isToolMessage()
+                    && blocksContent.parts().stream()
+                            .allMatch(TextInputContent.class::isInstance)) {
                 throw new IllegalArgumentException(
                         "Structured content blocks are only supported for AG-UI user and tool"
                                 + " messages");
@@ -346,7 +354,7 @@ public class AguiMessageConverter {
             for (InputContent input : blocksContent.parts()) {
                 contentBlocks.add(toContentBlock(input));
             }
-            if (aguiMessage.isToolMessage() && aguiMessage.getToolCallId() != null) {
+            if (aguiMessage.isToolMessage() && hasToolCallId(aguiMessage)) {
                 String error = aguiMessage.getError();
                 if (error != null
                         && !error.isBlank()
@@ -364,12 +372,12 @@ public class AguiMessageConverter {
                                 .state(
                                         error != null && !error.isBlank()
                                                 ? ToolResultState.ERROR
-                                                : ToolResultState.SUCCESS)
+                                                : resolveToolResultState(aguiMessage))
                                 .build());
             } else {
                 blocks.addAll(contentBlocks);
             }
-        } else if (aguiMessage.isToolMessage() && aguiMessage.getToolCallId() != null) {
+        } else if (aguiMessage.isToolMessage() && hasToolCallId(aguiMessage)) {
             // Tool message with no content (e.g. frontend tool returning nothing): still
             // emit a ToolResultBlock so the pending tool call is resolved downstream.
             addTextBlock(blocks, "", aguiMessage);
@@ -382,12 +390,22 @@ public class AguiMessageConverter {
             }
         }
 
-        return Msg.builder()
-                .id(aguiMessage.getId())
-                .name(aguiMessage.getName())
-                .role(role)
-                .content(blocks)
-                .build();
+        Msg.Builder msgBuilder =
+                Msg.builder()
+                        .id(aguiMessage.getId())
+                        .name(aguiMessage.getName())
+                        .role(role)
+                        .content(blocks);
+        if (aguiMessage.isToolMessage()
+                && !hasToolCallId(aguiMessage)
+                && aguiMessage.getStatus() != null
+                && !aguiMessage.getStatus().isBlank()
+                && resolveToolResultState(aguiMessage) != ToolResultState.SUCCESS) {
+            // Tool messages without a tool call id cannot carry a ToolResultBlock; keep the
+            // reported status as metadata instead of silently dropping it.
+            msgBuilder.metadata(Map.of("agui.toolResultStatus", aguiMessage.getStatus()));
+        }
+        return msgBuilder.build();
     }
 
     /**
@@ -488,7 +506,7 @@ public class AguiMessageConverter {
      * @param aguiMessage the source message (for role/tool-call-id context)
      */
     private void addTextBlock(List<ContentBlock> blocks, String text, AguiMessage aguiMessage) {
-        if (aguiMessage.isToolMessage() && aguiMessage.getToolCallId() != null) {
+        if (aguiMessage.isToolMessage() && hasToolCallId(aguiMessage)) {
             String error = aguiMessage.getError();
             if (error != null && !error.isBlank()) {
                 blocks.add(
@@ -514,7 +532,7 @@ public class AguiMessageConverter {
                     ToolResultBlock.builder()
                             .id(aguiMessage.getToolCallId())
                             .output(TextBlock.builder().text(resultText).build())
-                            .state(ToolResultState.SUCCESS)
+                            .state(resolveToolResultState(aguiMessage))
                             .build());
             return;
         }
@@ -522,6 +540,38 @@ public class AguiMessageConverter {
             return;
         }
         blocks.add(TextBlock.builder().text(text).build());
+    }
+
+    private boolean hasToolCallId(AguiMessage aguiMessage) {
+        String toolCallId = aguiMessage.getToolCallId();
+        return toolCallId != null && !toolCallId.isBlank();
+    }
+
+    /**
+     * Resolve the optional AG-UI status extension, retaining successful legacy behavior.
+     *
+     * <p>Unrecognized status values fall back to {@link ToolResultState#ERROR} so an unknown
+     * tool-result status is never reported as success.
+     */
+    private ToolResultState resolveToolResultState(AguiMessage aguiMessage) {
+        String status = aguiMessage.getStatus();
+        if (status == null || status.isBlank()) {
+            return ToolResultState.SUCCESS;
+        }
+        try {
+            return ToolResultState.valueOf(status.trim().toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException e) {
+            for (ToolResultState state : ToolResultState.values()) {
+                if (state.getValue().equalsIgnoreCase(status.trim())) {
+                    return state;
+                }
+            }
+            logger.warn(
+                    "Unrecognized AG-UI tool result status '{}'; treating the tool result as"
+                            + " ERROR",
+                    status);
+            return ToolResultState.ERROR;
+        }
     }
 
     private void addThinkingBlock(List<ContentBlock> blocks, String text) {
