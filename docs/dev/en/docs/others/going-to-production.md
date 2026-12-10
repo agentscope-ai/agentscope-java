@@ -12,8 +12,6 @@ zh_link: /dev/zh/docs/others/going-to-production
 
 ```java
 DistributedStore store = RedisDistributedStore.fromJedis(jedis);
-// or JdbcDistributedStore.create(dataSource);
-// or OssDistributedStore.create(ossClient, bucket, prefix);
 
 HarnessAgent.builder()
     .distributedStore(store)
@@ -21,14 +19,17 @@ HarnessAgent.builder()
     .build();
 ```
 
-Mixed stores (e.g. JDBC for state + Redis for sandbox locks) are also supported:
+Mixed stores are also supported. For example, keep session state in JDBC and use Redis for
+workspace files, snapshots, and sandbox locks:
 
 ```java
+DistributedStore jdbc = JdbcDistributedStore.create(ds);
+DistributedStore redis = RedisDistributedStore.fromJedis(jedis);
 DistributedStore store = DistributedStore.builder()
-    .agentStateStore(JdbcDistributedStore.create(ds).agentStateStore())
-    .baseStore(JdbcDistributedStore.create(ds).baseStore())
-    .sandboxSnapshotSpec(RedisDistributedStore.fromJedis(jedis).sandboxSnapshotSpec())
-    .sandboxExecutionGuard(RedisDistributedStore.fromJedis(jedis).sandboxExecutionGuard())
+    .agentStateStore(jdbc.agentStateStore())
+    .baseStore(redis.baseStore())
+    .sandboxSnapshotSpec(redis.sandboxSnapshotSpec())
+    .sandboxExecutionGuard(redis.sandboxExecutionGuard())
     .build();
 ```
 
@@ -38,7 +39,7 @@ DistributedStore store = DistributedStore.builder()
 |-----------|----------------------------------|-----------------------------|
 | **One-line config** | not needed | **`.distributedStore(RedisDistributedStore.fromJedis(jedis))`** |
 | `AgentStateStore` | `JsonFileAgentStateStore` (local JSON) | auto-wired by `distributedStore` |
-| Filesystem | `LocalFilesystemSpec` (no call) | `RemoteFilesystemSpec` or `SandboxFilesystemSpec` (`baseStore` auto-injected from store) |
+| Filesystem | `LocalFilesystemSpec` (no call) | `RemoteFilesystemSpec` (injects `baseStore` if unset), or `SandboxFilesystemSpec` (uses snapshot spec and guard) |
 | Sandbox snapshots | `NoopSnapshotSpec` / `LocalSnapshotSpec` | auto-wired by `distributedStore` |
 | Sandbox exec serialization | none needed in-process | auto-wired by `distributedStore` |
 | Skill source | `workspace/skills/` | `GitSkillRepository` / `MysqlSkillRepository` / `NacosSkillRepository` |
@@ -49,10 +50,12 @@ DistributedStore store = DistributedStore.builder()
 | Capability | Redis (`agentscope-extensions-redis`) | OSS (`agentscope-extensions-oss`) | JDBC (`agentscope-extensions-jdbc`) |
 |------------|:-----:|:---:|:-----:|
 | `AgentStateStore` | `RedisAgentStateStore` | `OssAgentStateStore` | `JdbcAgentStateStore` |
-| `BaseStore` | `RedisStore` | `OssBaseStore` | `JdbcStore` |
+| `BaseStore` | `RedisStore` | `OssBaseStore` | `io.agentscope.extensions.jdbc.store.JdbcStore` (hybrid only) |
 | `SandboxSnapshotSpec` | `RedisSnapshotSpec` | `OssSnapshotSpec` | `JdbcSnapshotSpec` |
 | `SandboxExecutionGuard` | `RedisSandboxExecutionGuard` | — (object storage can't do locks) | `JdbcSandboxExecutionGuard` |
 
+This matrix shows what each facade bundles. To select a workspace backend for
+`.remoteOnly()`, use the [workspace store matrix](/dev/en/docs/harness/filesystem#available-basestore-implementations).
 Each component solves a different production problem:
 
 - `AgentStateStore`: persists the agent's runtime session state, including conversation history, compaction summaries, permission rules, Plan Mode state, and tool state. This is what lets another replica, or a restarted process, continue the same `(userId, sessionId)`.
@@ -63,7 +66,9 @@ Each component solves a different production problem:
 > OSS does not provide a `SandboxExecutionGuard` — object storage is unsuitable for distributed locking. OSS users who need sandbox concurrency control can mix in a Redis guard via `DistributedStore.builder()`.
 
 **The key validation chain:**
-- `filesystem(RemoteFilesystemSpec)` without `stateStore(...)` or `distributedStore(...)` → `build()` throws `IllegalStateException`.
+- With the Thread journal disabled, `RemoteFilesystemSpec` requires a shared `AgentStateStore`.
+  When the default journal is enabled, [remote-only mode](../harness/filesystem#run-without-a-host-workspace)
+  can continue committed conversations without a host workspace or local state store.
 - `filesystem(SandboxFilesystemSpec)` with a local `AgentStateStore` → `build()` logs a **warning**; in production always supply a `distributedStore`.
 
 ## 1. State store: put `AgentState` somewhere durable first
@@ -141,36 +146,33 @@ HarnessAgent.builder()
     .build();
 ```
 
-`anonymousUserId` is a production detail — `RuntimeContext.userId` is often null (system tasks, scheduler triggers, admin operations). Don't fall back to the empty string, or every anonymous caller ends up in one shared bucket.
+This example uses hybrid mode. In [remote-only mode](/dev/en/docs/harness/filesystem#run-without-a-host-workspace),
+`USER` requires a valid runtime `userId`, and `SESSION` also requires `sessionId`
+and scopes files within the user. Neither accepts the anonymous fallback.
 
 ## 3. Remote-mode `BaseStore` stores: KV choice — and why OSS is the wrong fit
 
-`RemoteFilesystemSpec` sits on top of a `BaseStore` interface. Two built-in implementations:
-
-| Implementation | Dependency | Concurrency safety | Use it when |
-|----------------|------------|--------------------|-------------|
-| `RedisStore` | `agentscope-extensions-redis` | Lua-based CAS `putIfVersion`, `ZRANGEBYLEX` for prefix search | the default; multi-replica sharing |
-| `JdbcStore` | `agentscope-extensions-jdbc`; auto-detects MySQL / PostgreSQL / SQLite / H2 dialect | single-statement CAS UPDATE | existing relational infra / need joins |
-| `InMemoryStore` | — | — | tests |
+For a production remote-only workspace, choose `RedisStore` or a dedicated SQL adapter
+from the [workspace store matrix](/dev/en/docs/harness/filesystem#available-basestore-implementations).
+The unified `JdbcDistributedStore` is not a substitute: its `baseStore()` is rejected by
+`build()` in remote-only mode, even when the `DataSource` connects to MySQL or PostgreSQL.
+Use unified JDBC for other components, such as `agentStateStore()`, or for hybrid workspaces.
 
 ```java
-// Recommended: one-line configuration via DistributedStore
-DistributedStore store = RedisDistributedStore.fromJedis(
-        new JedisPooled("redis://prod-redis:6379"));
+import io.agentscope.extensions.mysql.store.JdbcStore;
 
+// Provision the MySQL adapter's table before deployment.
+BaseStore workspaceStore = JdbcStore.builder(dataSource).build();
 HarnessAgent agent = HarnessAgent.builder()
         .name("multi-tenant-agent")
+        .agentId("multi-tenant-agent")
         .model(model)
-        .workspace(workspace)
-        .distributedStore(store)           // auto-wires stateStore + baseStore
-        .filesystem(new RemoteFilesystemSpec() // baseStore injected from store
-                .isolationScope(IsolationScope.USER)
-                .workspaceIndex(WorkspaceIndex.open(workspace)))  // speeds up ls/glob
+        .filesystem(new RemoteFilesystemSpec(workspaceStore).remoteOnly())
         .build();
-
-// Or with JDBC:
-DistributedStore jdbcStore = JdbcDistributedStore.create(dataSource);
 ```
+
+Passing a `BaseStore` to `RemoteFilesystemSpec` takes precedence over the workspace store
+from `.distributedStore(...)`.
 
 ### What about OSS / NAS / S3?
 
@@ -199,19 +201,24 @@ To prevent key collisions across subsystems, the spec slices the workspace into 
 
 Each segment is then bucketed by `IsolationScope` (`USER` → `agents/<agentId>/users/<userId>/`). A Redis key ends up looking like `agentscope:store:item:agents\0X\0users\0alice\0memory\0memory/2026-06-02.md`.
 
-### `CompositeFilesystem`: two-layer reads + write-through
+### Hybrid templates and remote-only assets
 
-`RemoteFilesystemSpec.toFilesystem(...)` actually produces a `CompositeFilesystem`: a base `LocalFilesystem` without shell (fallback for local templates) plus one `OverlayFilesystem` per route (upper = `RemoteFilesystem`, lower = read-only `LocalFilesystem` template).
+In hybrid mode, routed paths read from the store first, then fall back to local read-only
+templates; writes to those paths go to the store. Unrouted paths stay local.
 
-Effect: **writes always go to Remote; reads check Remote first, fall back to the local template**. That is the "two-layer read architecture" described in [Workspace](/dev/en/docs/harness/workspace) instantiated for Remote mode — the local `<workspace>/AGENTS.md` is a seed (synced via team git), and Remote takes over as soon as it has been written to.
+In remote-only mode there is no local template fallback. Provision `AGENTS.md`, `knowledge/`,
+and `skills/` in the remote workspace scope that will use them. Configure startup MCP servers
+and tool rules with `.toolsConfig(...)`; the builder does not load `tools.json` from the store.
 
-### `WorkspaceIndex`: optional SQLite index
+### How listing works under Remote mode
 
-```java
-.filesystem(new RemoteFilesystemSpec(store).workspaceIndex(WorkspaceIndex.open(workspace)))
-```
+On the supported remote-only adapters, `ls`, `glob`, `grep`, and `exists(path)` use native
+prefix key listing (`BaseStore.listKeys`) rather than reading every value in the namespace.
+`ls` and `glob` fetch values for returned entries to report size and mtime; `grep` reads
+candidate files to search their contents.
 
-Speeds up `ls` / `glob` / `exists` / `grep` under Remote mode — without it every call scans the full KV. `WorkspaceIndex` is a best-effort SQLite file (under `<workspace>/.index/`), failures degrade silently without affecting correctness.
+In remote-only mode the store is the only filesystem source of truth. Other replicas read
+committed writes from the store, and failures surface as errors rather than stale local data.
 
 ## 4. Skill marketplaces: which `SkillRepository` to pick
 
@@ -392,7 +399,7 @@ Pulling the single-component picks above into one table:
 | Concern | Recommended combo |
 |---------|-------------------|
 | Sessions / `AgentState` | `RedisDistributedStore` or a mixed `DistributedStore` injecting `AgentStateStore`; `(userId, sessionId)` carries tenant/user/agent dimensions |
-| Workspace files | `BaseStore` injected by `distributedStore(...)` + `RemoteFilesystemSpec` + `WorkspaceIndex` + `IsolationScope.USER` |
+| Workspace files | `BaseStore` injected by `distributedStore(...)` + `RemoteFilesystemSpec` + `IsolationScope.USER` |
 | Large objects / snapshots | Use `OssDistributedStore.sandboxSnapshotSpec()` in a mixed `DistributedStore` (do not write large snapshots to Redis) |
 | Cross-node sandbox sharing | AgentRun + NAS mount, or self-managed K8s + `SandboxExecutionGuard` injected by `distributedStore(...)` |
 | Skill governance | `MysqlSkillRepository(writeable=false)` or `NacosSkillRepository`; disable agent-side autoPromote |
@@ -465,10 +472,10 @@ try (HarnessAgent agent = agentBuilder.build()) {
 ## 8. Common pitfalls
 
 - **Forgetting to pass `RuntimeContext`** — without a `sessionId`, all requests share the `defaultSessionId` state, causing cross-talk. In multi-user scenarios, **always pass `RuntimeContext.builder().userId(...).sessionId(...).build()` to every `call()`** to ensure state isolation. See [Agent — Multi-user Concurrency](/dev/en/docs/building-blocks/agent#multi-user--multi-session-concurrency).
-- **`java.nio.Files` for workspace writes** — under sandbox / Remote mode this lands in the wrong place. Always go through `agent.getWorkspaceManager()`. **Exception**: builder-time seed files (`initWorkspaceIfAbsent`-style code) — no runtime context yet, `java.nio.Files` is correct because you're seeding the local template.
-- **`tools.json`'s `allow` filters built-in tools too** — when whitelisting, keep `read_file` / `memory_search` / `agent_spawn` and friends in the list, or every built-in gets stripped.
+- **`java.nio.Files` for workspace writes**: use `agent.workspaceFor(userId, sessionId)` for writes to a caller's shared workspace. Only seed files with `java.nio.Files` when the deployment uses a host template.
+- **Tool allowlists**: include any filterable built-in tools your agent needs, such as `read_file`. With `.remoteOnly()`, set the allowlist through `.toolsConfig(...)`, not a workspace file.
 - **`IsolationScope` changes do not migrate existing data** — pin it before launch. Changing it post-launch is equivalent to switching to a new namespace.
-- **Local `AgentStateStore` single-machine constraint**: a K8s multi-replica build that pairs a distributed filesystem with a local `JsonFileAgentStateStore` throws `IllegalStateException` on the very first `build()`. **This is intentional** — you can't park agent state on one pod's local disk.
+- **Local `AgentStateStore`**: remote-only mode rejects local state stores. Keep the default shared Thread journal or configure a shared `AgentStateStore` if you disable the journal.
 - **`NacosSkillRepository` not closed** — subscriptions leak; at fleet scale Nacos complains. Use Spring `@PreDestroy` or `destroyMethod="close"`.
 - **OSS / NAS without IAM** — `OssSnapshotSpec` takes platform AK/SK; RAM Role + STS temporary credentials is more robust.
 - **Local `AgentStateStore` with sandbox mode is dev-only** — the build-time warning is intentional; don't ignore it in production.
