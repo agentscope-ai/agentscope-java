@@ -46,6 +46,12 @@ AgentScope Core 自带 Reactor Netty 作为默认 HTTP 传输。OpenAI 通过它
 
 可从 `OpenAIChatModel.httpTransportDefaults()` 开始定制 `.httpTransportConfig(...)`。PING 间隔设为零可关闭 PING。通过 `.proxy(...)` 配置 HTTP 代理时，代理需支持 CONNECT 隧道。显式传入的 `.httpTransport(...)` 优先，应用级工厂覆盖在 builder 使用默认传输时生效。
 
+## 工具参数 Schema
+
+发送工具前，`OpenAIChatFormatter` 会检查每个工具的参数 schema：当其中含有 `$defs` / `definitions` 定义块时，把可解析的本地 `$ref` 引用内联展开并移除定义块——许多 OpenAI 兼容端点不接受带引用的 schema。不含定义块的 schema 原样发送。从 Java 类生成的 schema（如 Jackson、victools）普遍使用 `$defs`，因此无需手工预处理。
+
+展开保持语义不变：循环引用降级为普通 object schema；实例值（`default`、`const`、`enum`、`example`、`examples`）与 `dependentRequired` 原样保留；嵌套 schema 声明 `$id`（或任意 schema 声明锚点）时原样发送，保证命名资源仍可解析。继承 `OpenAIChatFormatter` 的格式化器（DeepSeek、Kimi、GLM、MiniMax）自动获得同样行为。
+
 ## 拒绝响应
 
 当 Chat Completions 响应包含 `message.refusal` 或流式 `delta.refusal` 时，拒绝文本会保留为助手文本，流式片段按顺序拼接。如果普通 `content` 和 `refusal` 同时出现，两者都会保留，同一响应或分片内先放 `content`。
