@@ -32,6 +32,7 @@
 
     <properties>
         <maven.deploy.skip>true</maven.deploy.skip>
+        <spring-ai.version>2.1.0</spring-ai.version>
     </properties>
 
     <dependencies>
@@ -82,6 +83,13 @@
         <dependency>
             <groupId>io.agentscope</groupId>
             <artifactId>agentscope-extensions-model-ollama</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>org.springframework.ai</groupId>
+            <artifactId>spring-ai-model</artifactId>
+            <version>${spring-ai.version}</version>
             <scope>test</scope>
         </dependency>
 

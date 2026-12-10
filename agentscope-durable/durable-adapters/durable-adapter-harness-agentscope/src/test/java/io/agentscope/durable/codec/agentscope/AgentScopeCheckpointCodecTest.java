@@ -23,6 +23,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.networknt.schema.InputFormat;
 import com.networknt.schema.SchemaLocation;
 import com.networknt.schema.SchemaRegistry;
 import com.networknt.schema.SpecificationVersion;
@@ -62,11 +63,13 @@ class AgentScopeCheckpointCodecTest {
                     (ObjectNode)
                             DurableJson.parse(
                                     JsonUtils.getJsonCodec().toJson(log.readAfter(0, 1).get(0)));
-            assertTrue(schema.validate(fact).isEmpty(), () -> schema.validate(fact).toString());
+            assertTrue(
+                    schema.validate(fact.toString(), InputFormat.JSON).isEmpty(),
+                    () -> schema.validate(fact.toString(), InputFormat.JSON).toString());
             fact.put("schemaVersion", 1);
-            assertFalse(schema.validate(fact).isEmpty());
+            assertFalse(schema.validate(fact.toString(), InputFormat.JSON).isEmpty());
             fact.put("schemaVersion", 3);
-            assertFalse(schema.validate(fact).isEmpty());
+            assertFalse(schema.validate(fact.toString(), InputFormat.JSON).isEmpty());
         }
     }
 
