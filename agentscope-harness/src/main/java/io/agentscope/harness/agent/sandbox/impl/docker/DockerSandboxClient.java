@@ -18,6 +18,7 @@ package io.agentscope.harness.agent.sandbox.impl.docker;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.harness.agent.sandbox.Sandbox;
 import io.agentscope.harness.agent.sandbox.SandboxClient;
+import io.agentscope.harness.agent.sandbox.SandboxErrorCode;
 import io.agentscope.harness.agent.sandbox.SandboxException;
 import io.agentscope.harness.agent.sandbox.SandboxState;
 import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
@@ -111,7 +112,22 @@ public class DockerSandboxClient implements SandboxClient<DockerSandboxClientOpt
 
     @Override
     public void delete(Sandbox sandbox) {
-        // No-op: cleanup is handled by DockerSandbox.shutdown()
+        if (!(sandbox instanceof DockerSandbox)) {
+            throw new IllegalArgumentException("Expected a DockerSandbox");
+        }
+        try {
+            // Explicit deletion must not persist a final workspace snapshot.
+            sandbox.shutdown();
+        } catch (Exception e) {
+            throw new SandboxException.SandboxRuntimeException(
+                    SandboxErrorCode.WORKSPACE_STOP_ERROR, "Failed to delete Docker sandbox", e);
+        }
+    }
+
+    /** Docker supports reusing live containers between SDK-managed calls. */
+    @Override
+    public boolean supportsRetention() {
+        return true;
     }
 
     @Override
