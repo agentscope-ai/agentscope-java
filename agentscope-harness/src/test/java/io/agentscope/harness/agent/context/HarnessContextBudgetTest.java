@@ -16,6 +16,7 @@
 package io.agentscope.harness.agent.context;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -51,6 +52,8 @@ import io.agentscope.harness.agent.workspace.PathPolicy;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -217,6 +220,93 @@ class HarnessContextBudgetTest {
     }
 
     @Test
+    void perMessageCostIsMeasuredWithoutToolSchemas() {
+        List<Integer> toolCounts = new ArrayList<>();
+        ContextTokenEstimator estimator =
+                request -> {
+                    if (request.messages().size() == 1) {
+                        toolCounts.add(request.tools().size());
+                    }
+                    return ContextTokenEstimator.approximate().estimate(request);
+                };
+        List<Msg> history = readHistory("oldest", "older", "recent");
+        ModelCallInput original = input(history);
+        ModelCallInput request =
+                new ModelCallInput(
+                        original.messages(), List.of(tool("read", "Read files")), null, primary);
+
+        prepare(pruningBuilder(estimator, 300, 300), request);
+
+        assertFalse(toolCounts.isEmpty(), "pruning should cost individual messages");
+        assertTrue(toolCounts.stream().allMatch(count -> count == 0));
+    }
+
+    @Test
+    void toolSchemasAreChargedTheSameNumberOfTimesForAnyHistoryLength() {
+        assertEquals(
+                toolSchemaCharges(8),
+                toolSchemaCharges(24),
+                "candidate probes must not re-serialise tool schemas");
+    }
+
+    private int toolSchemaCharges(int messageCount) {
+        AtomicInteger charges = new AtomicInteger();
+        ContextTokenEstimator approximate = ContextTokenEstimator.approximate();
+        ContextTokenEstimator estimator =
+                request -> {
+                    if (!request.tools().isEmpty()) charges.incrementAndGet();
+                    return approximate.estimate(request);
+                };
+        state.contextMutable().clear();
+        List<Msg> history = new ArrayList<>();
+        for (int i = 0; i < messageCount; i++) history.add(message("x".repeat(2500)));
+        ModelCallInput original = input(history);
+
+        prepare(
+                builder(2000, estimator, 400),
+                new ModelCallInput(
+                        original.messages(), List.of(tool("read", "Read files")), null, primary));
+
+        return charges.get();
+    }
+
+    @Test
+    void candidateProbesPriceEachProjectedMessageOncePerPass() {
+        Set<Msg> priced = Collections.newSetFromMap(new IdentityHashMap<>());
+        AtomicInteger repeated = new AtomicInteger();
+        AtomicInteger listPrices = new AtomicInteger();
+        ContextTokenEstimator approximate = ContextTokenEstimator.approximate();
+        ContextTokenEstimator estimator =
+                new ContextTokenEstimator() {
+                    @Override
+                    public ContextTokenEstimator.Estimate estimate(ModelCallInput request) {
+                        return approximate.estimate(request);
+                    }
+
+                    @Override
+                    public long estimateMessages(ModelCallInput request) {
+                        if (request.messages().size() > 1) listPrices.incrementAndGet();
+                        for (Msg message : request.messages())
+                            if (!priced.add(message)) repeated.incrementAndGet();
+                        return approximate.estimateMessages(request);
+                    }
+                };
+        state.contextMutable().clear();
+        List<Msg> history = new ArrayList<>();
+        for (int i = 0; i < 24; i++) history.add(message("x".repeat(2500)));
+        ModelCallInput original = input(history);
+
+        prepare(
+                builder(2000, estimator, 400),
+                new ModelCallInput(
+                        original.messages(), List.of(tool("read", "Read files")), null, primary));
+
+        assertTrue(priced.size() >= history.size(), "the pass priced the whole history");
+        assertEquals(0, listPrices.get(), "probes price one message at a time");
+        assertEquals(0, repeated.get(), "a projected message is priced once per pass");
+    }
+
+    @Test
     void tokenTailKeepsReceiptWhenRemovingItWouldIncreaseProjectedCost() {
         List<Msg> history =
                 List.of(
@@ -245,7 +335,8 @@ class HarnessContextBudgetTest {
                 request -> {
                     assertSame(primary, request.model());
                     assertSame(options, request.options());
-                    assertEquals(tools, request.tools());
+                    // No call sees a truncated tool list.
+                    if (!request.tools().isEmpty()) assertEquals(tools, request.tools());
                     return new ContextTokenEstimator.Estimate(
                             200 + 150L * request.tools().size() + 100L * request.messages().size(),
                             "request-overhead",
