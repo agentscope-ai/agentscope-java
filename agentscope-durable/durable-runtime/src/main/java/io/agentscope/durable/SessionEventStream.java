@@ -65,9 +65,7 @@ public final class SessionEventStream implements AutoCloseable {
     private final EventFilter filter;
     private final Snapshot initialSnapshot;
     private final EventPage firstPage;
-    private final ArrayBlockingQueue<LiveEvent> live =
-            new ArrayBlockingQueue<>(EventStreamOptions.LIVE_BUFFER_CAPACITY);
-    private final LivePreviewState previews = new LivePreviewState();
+    private final PreviewBuffer live = new PreviewBuffer();
     private final AutoCloseable liveSubscription;
     private final ArrayBlockingQueue<SessionEventPush.Update> commits =
             new ArrayBlockingQueue<>(256);
@@ -118,8 +116,6 @@ public final class SessionEventStream implements AutoCloseable {
         }
         try {
             initialSnapshot = options.startsFromSnapshot() ? session.snapshot(filter) : null;
-            if (initialSnapshot != null && !options.deltas().isEmpty())
-                previews.seed(initialSnapshot);
             String start = initialSnapshot == null ? options.cursor() : initialSnapshot.cursor();
             firstPage = session.listEvents(filter, start, PAGE_SIZE);
             this.liveSubscription = subscription;
@@ -249,7 +245,7 @@ public final class SessionEventStream implements AutoCloseable {
             if (initialSnapshot != null) sink.reset(initialSnapshot);
             for (var event : firstPage.events()) {
                 if (closed.get()) return PollStatus.CLOSED;
-                durable(sink, event);
+                sink.accept(event);
             }
             if (pushSubscription != null) {
                 long high = Long.parseLong(firstPage.highWatermarkSequence());
@@ -272,7 +268,7 @@ public final class SessionEventStream implements AutoCloseable {
                                 filter,
                                 firstPage.cursor(),
                                 this::reset,
-                                event -> durable(sink, event),
+                                sink,
                                 SessionEventStream.this::signalChange);
                 current.replayThrough(firstPage.highWatermarkSequence());
                 reader = current;
@@ -327,7 +323,7 @@ public final class SessionEventStream implements AutoCloseable {
                 return true;
             }
             if (sequence > position.sequence) {
-                if (filter.matches(event)) durable(sink, event);
+                if (filter.matches(event)) sink.accept(event);
                 position.advance(event.cursor(), event.sequence());
             }
             return false;
@@ -340,7 +336,7 @@ public final class SessionEventStream implements AutoCloseable {
                         Math.max(recoverThrough, Long.parseLong(page.highWatermarkSequence()));
                 for (var event : page.events()) {
                     if (closed.get()) return PollStatus.CLOSED;
-                    durable(sink, event);
+                    sink.accept(event);
                 }
                 long before = position.sequence;
                 position.advance(page.cursor(), page.scannedSequence());
@@ -370,6 +366,10 @@ public final class SessionEventStream implements AutoCloseable {
         }
     }
 
+    private int drainLive(Sink sink) {
+        return live.drain(session, sink::live, closed::get);
+    }
+
     private void signalChange() {
         changed.offer(true);
         wakeup.run();
@@ -387,23 +387,6 @@ public final class SessionEventStream implements AutoCloseable {
             this.cursor = cursor;
             this.sequence = Long.parseLong(sequence);
         }
-    }
-
-    private void durable(Sink sink, PublicEvent event) {
-        previews.committed(event);
-        sink.accept(event);
-    }
-
-    private int drainLive(Sink sink) {
-        int delivered = 0;
-        for (int i = 0; i < EventStreamOptions.LIVE_BUFFER_CAPACITY; i++) {
-            LiveEvent event = live.poll();
-            if (event == null || closed.get()) break;
-            if (!previews.accepts(event)) continue;
-            sink.live(event);
-            delivered++;
-        }
-        return delivered;
     }
 
     private static boolean expired(long until) {

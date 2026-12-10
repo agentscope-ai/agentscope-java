@@ -90,6 +90,9 @@ var subscription = runtime.getSession(sessionKey).subscribeEvents(
 首次建立投影时，使用 `EventStreamOptions.builder().fromSnapshot().build()` 先读取一致快照，再沿其游标继续。
 需要渲染预览的连接可在同一个 options 中启用 delta。
 
+每个观察者最多缓冲 128 条预览，丢弃 JSON 编码超过 64 KiB 的预览。每次轮询最多检查 32 条预览，
+检查时也会读取续接游标之前已提交的状态。
+
 创建和关闭 Session/Thread 会产生持久的 `session.created/closed`、`thread.created/closed`
 事件。创建 Session 同时创建主 Thread；重复相同操作不重复追加生命周期事件。
 `snapshot.projection.session` 和 `snapshot.projection.threads` 提供同一游标下的资源状态，

@@ -46,6 +46,7 @@ import io.agentscope.durable.DurableTypes.Lease;
 import io.agentscope.durable.DurableTypes.LeaseControl;
 import io.agentscope.durable.DurableTypes.ModelCallPage;
 import io.agentscope.durable.DurableTypes.ModelCallView;
+import io.agentscope.durable.DurableTypes.PreviewIdentity;
 import io.agentscope.durable.DurableTypes.RecoveryView;
 import io.agentscope.durable.DurableTypes.Restoration;
 import io.agentscope.durable.DurableTypes.RunPage;
@@ -618,6 +619,14 @@ public final class HttpSessionBackend implements SessionBackend {
     @Override
     public void pruneEvents(ThreadKey thread, String cursor) {
         call("pruneEvents", "thread", thread, "throughCursor", cursor);
+    }
+
+    @Override
+    public List<Boolean> previewEligibility(SessionKey session, List<PreviewIdentity> identities) {
+        return List.of(
+                as(
+                        call("previewEligibility", "session", session, "identities", identities),
+                        Boolean[].class));
     }
 
     @Override

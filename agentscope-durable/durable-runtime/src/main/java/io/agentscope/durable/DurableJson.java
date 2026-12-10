@@ -24,6 +24,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.NullNode;
 import io.agentscope.durable.store.ObjectStore;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -49,6 +50,35 @@ public final class DurableJson {
 
     public static JsonNode value(Object value) {
         return MAPPER.valueToTree(value);
+    }
+
+    static boolean fitsEncodedLimit(Object value, int maxBytes) {
+        var counter =
+                new OutputStream() {
+                    private int remaining = maxBytes;
+
+                    @Override
+                    public void write(int value) throws IOException {
+                        consume(1);
+                    }
+
+                    @Override
+                    public void write(byte[] bytes, int offset, int length) throws IOException {
+                        consume(length);
+                    }
+
+                    private void consume(int bytes) throws IOException {
+                        if (bytes > remaining)
+                            throw new IOException("Preview exceeds its encoded size limit");
+                        remaining -= bytes;
+                    }
+                };
+        try {
+            MAPPER.writeValue(counter, value);
+            return true;
+        } catch (IOException invalidOrOversized) {
+            return false;
+        }
     }
 
     public static JsonNode copy(JsonNode value) {

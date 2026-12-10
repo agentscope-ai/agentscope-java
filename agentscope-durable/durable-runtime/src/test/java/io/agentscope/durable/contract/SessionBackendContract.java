@@ -57,6 +57,7 @@ import io.agentscope.durable.DurableTypes.Lease;
 import io.agentscope.durable.DurableTypes.Lifecycle;
 import io.agentscope.durable.DurableTypes.ModelObservation;
 import io.agentscope.durable.DurableTypes.ModelStatus;
+import io.agentscope.durable.DurableTypes.PreviewIdentity;
 import io.agentscope.durable.DurableTypes.PublicEvent;
 import io.agentscope.durable.DurableTypes.RecoveryPolicy;
 import io.agentscope.durable.DurableTypes.Restoration;
@@ -4532,6 +4533,14 @@ public abstract class SessionBackendContract {
         backend.pruneEvents(key, snapshot.cursor());
         code(DurableException.Code.CURSOR_EXPIRED, () -> backend.events(key, old, 10));
         assertTrue(backend.events(key, snapshot.cursor(), 10).events().isEmpty());
+        assertEquals(
+                List.of(false, true),
+                backend.previewEligibility(
+                        key,
+                        List.of(
+                                new PreviewIdentity("main", lease.turnId(), "m", null, false),
+                                new PreviewIdentity(
+                                        "main", lease.turnId(), "pending", null, false))));
         SessionKey other = new SessionKey("other", "session");
         backend.create(
                 new SessionSpec(

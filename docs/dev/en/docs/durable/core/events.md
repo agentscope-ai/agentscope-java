@@ -95,6 +95,10 @@ cursor emits a `SnapshotReset`. Use `EventStreamOptions.builder().fromSnapshot()
 new projection from a consistent snapshot and follow its cursor. Enable deltas when the connection
 renders previews.
 
+Each observer buffers up to 128 previews and drops previews larger than 64 KiB of encoded JSON.
+Each poll checks up to 32 pending previews against committed state, including facts before
+the resume cursor.
+
 Creating or closing a Session/Thread produces persisted `session.created/closed` and
 `thread.created/closed` events. Session creation also creates its primary Thread; identical retries
 do not append another lifecycle event. `snapshot.projection.session` and `snapshot.projection.threads`

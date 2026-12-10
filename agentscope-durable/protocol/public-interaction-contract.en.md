@@ -290,6 +290,9 @@ inherited native history is private recovery state, never fabricated past public
 
 Public `message.completed` events are persisted and replayable. Opted-in live `message.delta`
 and `tool.arguments.delta` previews have no durable sequence or cursor.
+The Session-scoped `previewEligibility` lookup returns up to 32 booleans in request order.
+Each identity names a Thread and Turn and optionally a projected message or tool. The lookup
+checks current committed state, including facts before the subscriber cursor.
 Consumers resume with a cursor and snapshot from the same stream when necessary;
 they do not reconstruct state from private native logs. A control receipt confirms
 admission, while application events or the resulting Turn state confirm processing.
