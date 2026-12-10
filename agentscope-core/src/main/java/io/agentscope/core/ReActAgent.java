@@ -3923,36 +3923,14 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 List<AgentEvent> events) {
 
             if (block instanceof TextBlock tb) {
-                blockLifecycle.startText(events);
-                if (tb.getText() != null && !tb.getText().isEmpty()) {
-                    events.add(
-                            new TextBlockDeltaEvent(
-                                    blockLifecycle.replyId,
-                                    blockLifecycle.currentTextBlockId(),
-                                    tb.getText()));
-                }
+                blockLifecycle.emitText(tb.getText(), events);
             } else if (block instanceof ThinkingBlock tb) {
-                blockLifecycle.startThinking(events);
-                if (tb.getThinking() != null && !tb.getThinking().isEmpty()) {
-                    events.add(
-                            new ThinkingBlockDeltaEvent(
-                                    blockLifecycle.replyId,
-                                    blockLifecycle.currentThinkingBlockId(),
-                                    tb.getThinking()));
-                }
+                blockLifecycle.emitThinking(tb.getThinking(), events);
             } else if (withToolEvents && block instanceof ToolUseBlock tub) {
                 String toolId = resolveToolCallId(tub, context);
                 ToolUseBlock accumulated = context.getAccumulatedToolCall(toolId);
                 String toolName = accumulated != null ? accumulated.getName() : tub.getName();
-                blockLifecycle.startToolCall(toolId, toolName, events);
-                if (tub.getContent() != null && !tub.getContent().isEmpty()) {
-                    events.add(
-                            new ToolCallDeltaEvent(
-                                    blockLifecycle.replyId,
-                                    toolId != null ? toolId : "",
-                                    toolName,
-                                    tub.getContent()));
-                }
+                blockLifecycle.emitToolCall(toolId, toolName, tub.getContent(), events);
             } else if (withToolEvents
                     && block instanceof ToolResultBlock trb
                     && trb.isServerTool()) {
@@ -3999,97 +3977,118 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         /**
          * Tracks block lifecycle within one model-call subscription.
          *
-         * <p>The model stream is consumed through {@code concatMap}, but the state holders keep the
-         * previous thread-safe shape because model providers may deliver chunk content
-         * unpredictably. Each contiguous text or thinking segment receives its own block ID so its
-         * start, delta, and end events can be correlated independently.
+         * <p>The model stream is consumed through {@code concatMap}, and lifecycle transitions stay
+         * synchronized because model providers may deliver chunk content unpredictably. Each
+         * contiguous text or thinking segment receives its own block ID so its start, delta, and
+         * end events can be correlated independently.
          */
         private final class ModelCallBlockLifecycle {
             private final String replyId;
-            private final AtomicBoolean textStarted = new AtomicBoolean(false);
-            private final AtomicLong textSegmentSequence = new AtomicLong(0);
-            private final AtomicReference<String> currentTextBlockId = new AtomicReference<>();
-            private final AtomicBoolean thinkingStarted = new AtomicBoolean(false);
-            private final AtomicLong thinkingSegmentSequence = new AtomicLong(0);
-            private final AtomicReference<String> currentThinkingBlockId = new AtomicReference<>();
-            private final Map<String, String> startedToolCalls = new ConcurrentHashMap<>();
+            private String currentTextBlockId;
+            private long textSegmentSequence;
+            private String currentThinkingBlockId;
+            private long thinkingSegmentSequence;
+            private String activeToolId;
+            private String activeToolName;
+            private final Set<String> endedToolCalls = new HashSet<>();
+            private final Map<String, List<String>> pendingToolDeltas = new HashMap<>();
 
             private ModelCallBlockLifecycle(String replyId) {
                 this.replyId = replyId;
             }
 
-            private void startText(List<AgentEvent> events) {
-                flushThinking(events);
-                if (textStarted.compareAndSet(false, true)) {
-                    long segment = textSegmentSequence.incrementAndGet();
-                    String blockId = segment == 1 ? "text" : "text-" + segment;
-                    currentTextBlockId.set(blockId);
-                    events.add(new TextBlockStartEvent(replyId, blockId));
-                }
-            }
-
-            private String currentTextBlockId() {
-                return currentTextBlockId.get();
-            }
-
-            private void startThinking(List<AgentEvent> events) {
-                if (thinkingStarted.compareAndSet(false, true)) {
-                    long segment = thinkingSegmentSequence.incrementAndGet();
-                    String blockId = segment == 1 ? "thinking" : "thinking-" + segment;
-                    currentThinkingBlockId.set(blockId);
-                    events.add(new ThinkingBlockStartEvent(replyId, blockId));
-                }
-            }
-
-            private String currentThinkingBlockId() {
-                return currentThinkingBlockId.get();
-            }
-
-            private void startToolCall(String toolId, String toolName, List<AgentEvent> events) {
-                if (toolId == null || startedToolCalls.containsKey(toolId)) {
+            private synchronized void emitText(String text, List<AgentEvent> events) {
+                if (text == null || text.isEmpty()) {
                     return;
                 }
-                flushText(events);
-                flushThinking(events);
-                flushAllToolCalls(events);
-                boolean visibleTool = toolName != null && !toolName.startsWith("__");
-                if (visibleTool && startedToolCalls.putIfAbsent(toolId, toolName) == null) {
-                    events.add(new ToolCallStartEvent(replyId, toolId, toolName));
+                if (currentTextBlockId == null) {
+                    closeActiveBlock(events);
+                    currentTextBlockId = nextSegmentId("text", ++textSegmentSequence);
+                    events.add(new TextBlockStartEvent(replyId, currentTextBlockId));
+                }
+                events.add(new TextBlockDeltaEvent(replyId, currentTextBlockId, text));
+            }
+
+            private synchronized void emitThinking(String thinking, List<AgentEvent> events) {
+                if (thinking == null || thinking.isEmpty()) {
+                    return;
+                }
+                if (currentThinkingBlockId == null) {
+                    closeActiveBlock(events);
+                    currentThinkingBlockId = nextSegmentId("thinking", ++thinkingSegmentSequence);
+                    events.add(new ThinkingBlockStartEvent(replyId, currentThinkingBlockId));
+                }
+                events.add(new ThinkingBlockDeltaEvent(replyId, currentThinkingBlockId, thinking));
+            }
+
+            private synchronized void emitToolCall(
+                    String toolId, String toolName, String delta, List<AgentEvent> events) {
+                if (toolId == null || endedToolCalls.contains(toolId)) {
+                    return;
+                }
+                if (toolId.equals(activeToolId)) {
+                    emitToolDelta(toolId, activeToolName, delta, events);
+                    return;
+                }
+                if (toolName == null || toolName.isBlank() || toolName.startsWith("__")) {
+                    if (delta != null && !delta.isEmpty()) {
+                        pendingToolDeltas
+                                .computeIfAbsent(toolId, k -> new ArrayList<>())
+                                .add(delta);
+                    }
+                    return;
+                }
+                closeActiveBlock(events);
+                activeToolId = toolId;
+                activeToolName = toolName;
+                events.add(new ToolCallStartEvent(replyId, toolId, toolName));
+                List<String> buffered = pendingToolDeltas.remove(toolId);
+                if (buffered != null) {
+                    for (String pending : buffered) {
+                        emitToolDelta(toolId, toolName, pending, events);
+                    }
+                }
+                emitToolDelta(toolId, toolName, delta, events);
+            }
+
+            private synchronized void flushServerToolCall(String toolId, List<AgentEvent> events) {
+                if (toolId != null) {
+                    pendingToolDeltas.remove(toolId);
+                }
+                closeActiveBlock(events);
+            }
+
+            private synchronized void flushAll(List<AgentEvent> events) {
+                closeActiveBlock(events);
+                pendingToolDeltas.clear();
+            }
+
+            private void closeActiveBlock(List<AgentEvent> events) {
+                if (currentTextBlockId != null) {
+                    events.add(new TextBlockEndEvent(replyId, currentTextBlockId));
+                    currentTextBlockId = null;
+                }
+                if (currentThinkingBlockId != null) {
+                    events.add(new ThinkingBlockEndEvent(replyId, currentThinkingBlockId));
+                    currentThinkingBlockId = null;
+                }
+                if (activeToolId != null) {
+                    endedToolCalls.add(activeToolId);
+                    events.add(new ToolCallEndEvent(replyId, activeToolId, activeToolName));
+                    activeToolId = null;
+                    activeToolName = null;
                 }
             }
 
-            private void flushServerToolCall(String toolId, List<AgentEvent> events) {
-                String toolName = startedToolCalls.remove(toolId);
-                if (toolName != null) {
-                    events.add(new ToolCallEndEvent(replyId, toolId, toolName));
+            private void emitToolDelta(
+                    String toolId, String toolName, String delta, List<AgentEvent> events) {
+                if (delta != null && !delta.isEmpty()) {
+                    events.add(new ToolCallDeltaEvent(replyId, toolId, toolName, delta));
                 }
             }
 
-            private void flushText(List<AgentEvent> events) {
-                if (textStarted.compareAndSet(true, false)) {
-                    String blockId = currentTextBlockId.getAndSet(null);
-                    events.add(new TextBlockEndEvent(replyId, blockId));
-                }
-            }
-
-            private void flushThinking(List<AgentEvent> events) {
-                if (thinkingStarted.compareAndSet(true, false)) {
-                    String blockId = currentThinkingBlockId.getAndSet(null);
-                    events.add(new ThinkingBlockEndEvent(replyId, blockId));
-                }
-            }
-
-            private void flushAllToolCalls(List<AgentEvent> events) {
-                for (Map.Entry<String, String> tc : startedToolCalls.entrySet()) {
-                    events.add(new ToolCallEndEvent(replyId, tc.getKey(), tc.getValue()));
-                }
-                startedToolCalls.clear();
-            }
-
-            private void flushAll(List<AgentEvent> events) {
-                flushText(events);
-                flushThinking(events);
-                flushAllToolCalls(events);
+            private String nextSegmentId(String prefix, long segment) {
+                return segment == 1 ? prefix : prefix + "-" + segment;
             }
         }
 
@@ -5640,36 +5639,12 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                         List<AgentEvent> events = new ArrayList<>();
                                                         for (ContentBlock block :
                                                                 chunk.getContent()) {
-                                                            if (block instanceof TextBlock tb) {
-                                                                blockLifecycle.startText(events);
-                                                                if (tb.getText() != null
-                                                                        && !tb.getText()
-                                                                                .isEmpty()) {
-                                                                    events.add(
-                                                                            new TextBlockDeltaEvent(
-                                                                                    blockLifecycle
-                                                                                            .replyId,
-                                                                                    blockLifecycle
-                                                                                            .currentTextBlockId(),
-                                                                                    tb.getText()));
-                                                                }
-                                                            } else if (block
-                                                                    instanceof ThinkingBlock tb) {
-                                                                blockLifecycle.startThinking(
-                                                                        events);
-                                                                if (tb.getThinking() != null
-                                                                        && !tb.getThinking()
-                                                                                .isEmpty()) {
-                                                                    events.add(
-                                                                            new ThinkingBlockDeltaEvent(
-                                                                                    blockLifecycle
-                                                                                            .replyId,
-                                                                                    blockLifecycle
-                                                                                            .currentThinkingBlockId(),
-                                                                                    tb
-                                                                                            .getThinking()));
-                                                                }
-                                                            }
+                                                            emitBlockEvents(
+                                                                    block,
+                                                                    context,
+                                                                    blockLifecycle,
+                                                                    false,
+                                                                    events);
                                                         }
                                                         return Flux.fromIterable(events);
                                                     }));
