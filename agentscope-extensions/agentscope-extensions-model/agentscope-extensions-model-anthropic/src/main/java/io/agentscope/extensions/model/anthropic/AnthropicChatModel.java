@@ -38,6 +38,7 @@ import io.agentscope.extensions.model.anthropic.formatter.AnthropicBaseFormatter
 import io.agentscope.extensions.model.anthropic.formatter.AnthropicChatFormatter;
 import io.agentscope.extensions.model.anthropic.formatter.AnthropicResponseParser;
 import io.agentscope.extensions.model.anthropic.formatter.AnthropicToolsHelper;
+import io.agentscope.extensions.model.anthropic.internal.AnthropicFormatterCacheHooks;
 import io.agentscope.extensions.model.anthropic.tool.AnthropicServerTool;
 import java.net.Proxy;
 import java.time.Instant;
@@ -315,31 +316,40 @@ public class AnthropicChatModel extends ChatModelBase {
                                     conversationMessages = messages.subList(1, messages.size());
                                 }
 
-                                // Use formatter to convert Msg to Anthropic
-                                // MessageParam
-                                List<MessageParam> formattedMessages =
-                                        formatter.format(conversationMessages);
-
-                                // Apply automatic cache control strategy
-                                // (marks the last message to cache the conversation prefix)
-                                if (cacheControlEnabled) {
-                                    formattedMessages =
-                                            formatter.applyCacheControl(formattedMessages);
+                                boolean requestScopedCaching =
+                                        AnthropicFormatterCacheHooks.usesRequestScopedCacheControl(
+                                                formatter);
+                                if (!requestScopedCaching) {
+                                    List<MessageParam> formattedMessages =
+                                            formatter.format(conversationMessages);
+                                    if (cacheControlEnabled) {
+                                        formattedMessages =
+                                                formatter.applyCacheControl(formattedMessages);
+                                    }
+                                    for (MessageParam param : formattedMessages) {
+                                        paramsBuilder.addMessage(param);
+                                    }
                                 }
 
-                                for (MessageParam param : formattedMessages) {
-                                    paramsBuilder.addMessage(param);
-                                }
-
-                                // Apply generation options via formatter
                                 formatter.applyOptions(paramsBuilder, options, defaultOptions);
-
-                                // Add client and server tools through one path so name
-                                // validation, tool choice, and parallel tool use cover both.
                                 formatter.applyTools(paramsBuilder, tools, serverTools);
 
-                                // Create the request
-                                MessageCreateParams params = paramsBuilder.build();
+                                MessageCreateParams params;
+                                if (requestScopedCaching) {
+                                    MessageCreateParams prefix =
+                                            paramsBuilder.messages(List.of()).build();
+                                    List<MessageParam> formattedMessages =
+                                            formatter.format(
+                                                    conversationMessages,
+                                                    effectiveOptions,
+                                                    AnthropicToolsHelper
+                                                            .countNonMessageCacheMarkers(prefix));
+                                    params =
+                                            AnthropicToolsHelper.applyCacheControlBudget(
+                                                    prefix, formattedMessages, formatter);
+                                } else {
+                                    params = paramsBuilder.build();
+                                }
                                 AnthropicToolsHelper.validateMessageHistory(params);
 
                                 if (streamEnabled) {
