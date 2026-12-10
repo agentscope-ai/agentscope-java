@@ -342,8 +342,19 @@ public final class SkillLoadTool implements AgentTool {
         // matches the bytes that skill_manage(action=patch) operates on. Returning body-only
         // (the previous behaviour) drove patch failures whenever the LLM tried to old_string
         // anything near the frontmatter boundary, since the parser eats that whitespace.
-        String fullMarkdown =
-                MarkdownSkillParser.generate(skill.getMetadata(), skill.getSkillContent());
+        // Head-only skills do not keep the body resident: the lazy channel is the
+        // authoritative read path (LazyResourceCapable sources honour per-call namespaces;
+        // other repositories get an origin-dir reader built by HarnessSkillMiddleware).
+        // Only when no lazy channel exists does the body fall back to reassembly.
+        String fullMarkdown;
+        if (skill.getSkillContent() != null) {
+            fullMarkdown =
+                    MarkdownSkillParser.generate(skill.getMetadata(), skill.getSkillContent());
+        } else if (entry.lazyResources() != null) {
+            fullMarkdown = entry.lazyResources().read(SKILL_FILE).orElse("");
+        } else {
+            fullMarkdown = MarkdownSkillParser.generate(skill.getMetadata(), "");
+        }
         String fence = contentFence(fullMarkdown);
         sb.append("\nContent (").append("SKILL.md").append("):\n");
         sb.append(fence).append("markdown\n");
