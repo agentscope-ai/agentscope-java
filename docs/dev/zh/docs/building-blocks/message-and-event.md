@@ -182,6 +182,7 @@ sequenceDiagram
     end
 
     Agent->>Client: AgentEndEvent
+    Note over Client,Agent: 失败时流会发 AgentErrorEvent 而非 AgentEndEvent（同时仍发出 Reactor onError）。HITL / 外部等待通过类型化事件暂停，并以 AgentEndEvent 结束。
 ```
 
 同一次回复中的所有事件共享相同的 `replyId`。在回复内部，用 `blockId` 关联文本/思考/数据块事件，用 `toolCallId` 关联工具调用和工具结果事件。`blockId` 是 `replyId` 作用域内的关联键，不要求是全局唯一的随机 ID；当某类内容块在一次回复中最多出现一个生命周期时，实现可以使用稳定的类型标识（如文本块的固定标识）作为 `blockId`。
@@ -214,11 +215,23 @@ sequenceDiagram
     | `getName()` | `String` | 智能体名称 |
     | `getRole()` | `String` | 智能体角色（默认 `"assistant"`） |
 
-    **AgentEndEvent** — 智能体完成回复。
+    **AgentEndEvent** — 智能体成功完成回复。
 
     | 方法 | 类型 | 说明 |
     |------|------|------|
     | `getReplyId()` | `String` | 回复消息 ID |
+
+    **AgentErrorEvent** — 一次 run/reply 的类型化失败终端。与 `AgentEndEvent` 互斥：成功只发
+    `AgentEndEvent`；失败恰好发一个 `AgentErrorEvent`（同时保留 Reactor `onError` 以兼容现有调用方）。
+    HITL / 外部执行等待是暂停而非失败，不得发此事件。负载已脱敏（不含 API key、认证头或原始
+    provider 响应体）。
+
+    | 方法 | 类型 | 说明 |
+    |------|------|------|
+    | `getReplyId()` | `String` | 回复消息 ID（极早失败时可为 null） |
+    | `getCode()` | `AgentErrorCode` | `TIMEOUT` / `INTERRUPTED` / `INVALID_INPUT` / `MODEL_ERROR` / `TOOL_ERROR` / `INTERNAL` |
+    | `getMessage()` | `String` | 短且已脱敏的失败信息 |
+    | `getCauseType()` | `String` | 可选的异常简单类名 |
 
     **ExceedMaxItersEvent** — 智能体达到最大推理-执行迭代次数。
 
