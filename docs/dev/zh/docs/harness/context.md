@@ -442,6 +442,40 @@ try (HarnessAgent agent = builder.build()) {
 
 如果可选材料的默认取舍顺序不适合业务，可以进一步配置 `contextSelectionPolicy`；它只决定可省略材料的顺序，不能移除 System 或 `required` 内容。通常先精简来源返回值、减少无关工具 Schema，再调整这类策略，会更容易理解和维护。
 
+<span id="compaction-lifecycle-events" />
+
+### 显示压缩进度
+
+会话摘要本身就是一次模型调用，耗时可能不亚于一次推理。`context_build` 要等它结束才会发出，只依赖该事件的界面无法区分"正在长压缩"和"Agent 卡住"。因此每次压缩都会在同一个 `streamEvents` 流中、在触发压缩的那一轮回复之前，通过两个自定义事件告知进度：
+
+- `context_compaction_started`：触发阈值满足后立即发出，早于记忆抽取和摘要调用。字段：`compactionId`、`beforeMsgCount`、`beforeTokenCount`。
+- `context_compaction_finished`：压缩结束时发出。额外包含 `status`：`completed`、`failed`（摘要模型报错）或 `cancelled`（调用被取消）。压缩成功时还会带上 `afterMsgCount` 和 `afterTokenCount`。
+
+```java
+agent.streamEvents(request, ctx)
+        .doOnNext(event -> {
+            if (event instanceof CustomEvent custom) {
+                switch (custom.getName()) {
+                    case "context_compaction_started" ->
+                            view.showStatus("正在压缩上下文…");
+                    case "context_compaction_finished" -> {
+                        Map<String, Object> value = custom.getValue();
+                        if ("completed".equals(value.get("status"))) {
+                            view.showStatus("已压缩 " + value.get("beforeMsgCount")
+                                    + " → " + value.get("afterMsgCount") + " 条消息");
+                        } else {
+                            view.showStatus("压缩" + value.get("status"));
+                        }
+                    }
+                    default -> { }
+                }
+            }
+        })
+        .blockLast();
+```
+
+普通压缩、溢出恢复以及直接经压缩中间件触发的压缩都会发出这两个事件，与是否启用原生日志无关。消息数和 token 数描述的是压缩器实际处理的模型请求——即含 System 输入的完整拼装上下文——按所配置的估算器统计。`completed` 只表示压缩流程正常走完，不代表请求一定变小：找不到安全切分点时压缩器会原样返回请求，此时 after 计数与 before 相同，界面应比较前后计数，而不要把 `completed` 当作上下文已缩小的证据。压缩失败时错误照常抛出，`failed` 事件用于让界面先清除进度提示。未知事件名应忽略，与其他自定义事件一致。
+
 ## 相关文档
 
 - [工作区](/dev/zh/docs/harness/workspace)：组织项目规则、知识和记忆文件。

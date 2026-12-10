@@ -25,6 +25,8 @@ import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.agent.ThreadKey;
+import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.event.CustomEvent;
 import io.agentscope.core.journal.InMemoryThreadJournalStore;
 import io.agentscope.core.journal.InvocationRecorder;
 import io.agentscope.core.message.Msg;
@@ -992,6 +994,245 @@ class ConversationCompactorTest {
         } finally {
             recorder.close();
         }
+    }
+
+    /**
+     * The started event must reach subscribers before the summary model is invoked: the summary
+     * call is the long, silent part of a compaction, and a UI can only show progress if it knows
+     * the compaction has begun by then.
+     */
+    @Test
+    void compactIfNeeded_emitsStartedBeforeSummaryModelRuns() {
+        List<AgentEvent> events = new ArrayList<>();
+        Model model =
+                new Model() {
+                    @Override
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        assertEquals(
+                                1,
+                                events.stream()
+                                        .filter(
+                                                e ->
+                                                        e instanceof CustomEvent custom
+                                                                && ConversationCompactor
+                                                                        .COMPACTION_STARTED_EVENT
+                                                                        .equals(custom.getName()))
+                                        .count(),
+                                "started must precede the summary model call");
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .content(
+                                                List.of(
+                                                        TextBlock.builder()
+                                                                .text("SUMMARY" + PAD)
+                                                                .build()))
+                                        .build());
+                    }
+
+                    @Override
+                    public String getModelName() {
+                        return "start-order-model";
+                    }
+                };
+        List<Msg> input = compactableMessages();
+
+        new ConversationCompactor(
+                        model,
+                        new MemoryFlushManager(null, null),
+                        TokenCounterUtil::calculateToken,
+                        message -> TokenCounterUtil.calculateToken(List.of(message)),
+                        events::add)
+                .compactIfNeeded(
+                        RuntimeContext.builder().userId("user").sessionId("session").build(),
+                        input,
+                        config(false),
+                        "agent-id",
+                        "session")
+                .block();
+
+        assertEquals(2, events.size());
+        CustomEvent started = (CustomEvent) events.get(0);
+        assertEquals(ConversationCompactor.COMPACTION_STARTED_EVENT, started.getName());
+        assertEquals(input.size(), started.getValue().get("beforeMsgCount"));
+        assertEquals(
+                TokenCounterUtil.calculateToken(input),
+                ((Number) started.getValue().get("beforeTokenCount")).longValue());
+        assertFalse(started.getValue().containsKey("status"));
+
+        CustomEvent finished = (CustomEvent) events.get(1);
+        assertEquals(ConversationCompactor.COMPACTION_FINISHED_EVENT, finished.getName());
+        assertEquals("completed", finished.getValue().get("status"));
+        assertEquals(
+                started.getValue().get("compactionId"), finished.getValue().get("compactionId"));
+        assertEquals(input.size(), finished.getValue().get("beforeMsgCount"));
+        assertTrue(
+                ((Number) finished.getValue().get("afterMsgCount")).intValue()
+                        < ((Number) finished.getValue().get("beforeMsgCount")).intValue());
+        assertTrue(((Number) finished.getValue().get("afterTokenCount")).longValue() > 0);
+    }
+
+    /** A failed summary reports {@code failed} without claiming an after-state. */
+    @Test
+    void compactIfNeeded_emitsFailedWithoutAfterMetrics() {
+        List<AgentEvent> events = new ArrayList<>();
+        Model failing =
+                new Model() {
+                    @Override
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        return Flux.error(new IllegalStateException("summary failed"));
+                    }
+
+                    @Override
+                    public String getModelName() {
+                        return "failing-summary";
+                    }
+                };
+
+        StepVerifier.create(
+                        new ConversationCompactor(
+                                        failing,
+                                        new MemoryFlushManager(null, null),
+                                        TokenCounterUtil::calculateToken,
+                                        message ->
+                                                TokenCounterUtil.calculateToken(List.of(message)),
+                                        events::add)
+                                .compactIfNeeded(
+                                        RuntimeContext.builder()
+                                                .userId("user")
+                                                .sessionId("session")
+                                                .build(),
+                                        compactableMessages(),
+                                        config(false),
+                                        "agent-id",
+                                        "session"))
+                .expectErrorMessage("summary failed")
+                .verify();
+
+        assertEquals(2, events.size());
+        CustomEvent finished = (CustomEvent) events.get(1);
+        assertEquals(ConversationCompactor.COMPACTION_FINISHED_EVENT, finished.getName());
+        assertEquals("failed", finished.getValue().get("status"));
+        assertFalse(finished.getValue().containsKey("afterMsgCount"));
+        assertFalse(finished.getValue().containsKey("afterTokenCount"));
+    }
+
+    /** Cancelling the subscriber mid-summary reports {@code cancelled}. */
+    @Test
+    void compactIfNeeded_emitsCancelledWhenSubscriptionIsDisposed() {
+        List<AgentEvent> events = new ArrayList<>();
+        Model slow =
+                new Model() {
+                    @Override
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        return Flux.never();
+                    }
+
+                    @Override
+                    public String getModelName() {
+                        return "never-summary";
+                    }
+                };
+
+        var disposable =
+                new ConversationCompactor(
+                                slow,
+                                new MemoryFlushManager(null, null),
+                                TokenCounterUtil::calculateToken,
+                                message -> TokenCounterUtil.calculateToken(List.of(message)),
+                                events::add)
+                        .compactIfNeeded(
+                                RuntimeContext.builder()
+                                        .userId("user")
+                                        .sessionId("session")
+                                        .build(),
+                                compactableMessages(),
+                                config(false),
+                                "agent-id",
+                                "session")
+                        .subscribe();
+
+        assertEquals(1, events.size());
+        disposable.dispose();
+
+        assertEquals(2, events.size());
+        CustomEvent finished = (CustomEvent) events.get(1);
+        assertEquals(ConversationCompactor.COMPACTION_FINISHED_EVENT, finished.getName());
+        assertEquals("cancelled", finished.getValue().get("status"));
+    }
+
+    /** Below the trigger nothing runs, so subscribers must not see a lifecycle event. */
+    @Test
+    void compactIfNeeded_emitsNothingWhenNotTriggered() {
+        List<AgentEvent> events = new ArrayList<>();
+        List<Msg> belowTrigger = List.of(padded("M1"), message("TAIL"));
+
+        var result =
+                new ConversationCompactor(
+                                new RecordingModel(),
+                                new MemoryFlushManager(null, null),
+                                TokenCounterUtil::calculateToken,
+                                message -> TokenCounterUtil.calculateToken(List.of(message)),
+                                events::add)
+                        .compactIfNeeded(
+                                RuntimeContext.builder()
+                                        .userId("user")
+                                        .sessionId("session")
+                                        .build(),
+                                belowTrigger,
+                                config(false),
+                                "agent-id",
+                                "session")
+                        .block();
+
+        assertTrue(result.isEmpty());
+        assertTrue(events.isEmpty());
+    }
+
+    /** Events mirror the journal record so a subscriber and the log never disagree. */
+    @Test
+    void compactIfNeeded_eventsMatchJournalRecord() {
+        InMemoryThreadJournalStore store = new InMemoryThreadJournalStore();
+        RuntimeContext runtimeContext =
+                RuntimeContext.builder().userId("user").sessionId("session").build();
+        var log = store.open(new ThreadKey("user", "agent-id", "session", "main"), runtimeContext);
+        InvocationRecorder recorder = new InvocationRecorder(log, "turn");
+        runtimeContext.put(InvocationRecorder.CONTEXT_KEY, recorder);
+        List<AgentEvent> events = new ArrayList<>();
+
+        try {
+            new ConversationCompactor(
+                            new RecordingModel(),
+                            new MemoryFlushManager(null, null),
+                            TokenCounterUtil::calculateToken,
+                            message -> TokenCounterUtil.calculateToken(List.of(message)),
+                            events::add)
+                    .compactIfNeeded(
+                            runtimeContext,
+                            compactableMessages(),
+                            config(false),
+                            "agent-id",
+                            "session")
+                    .block();
+        } finally {
+            recorder.close();
+        }
+
+        var end =
+                log.readAfter(0, 100).stream()
+                        .filter(event -> event.type().equals("compaction/end"))
+                        .findFirst()
+                        .orElseThrow();
+        CustomEvent finished = (CustomEvent) events.get(1);
+        assertEquals(end.data().get("compactionId"), finished.getValue().get("compactionId"));
+        assertEquals(end.data().get("status"), finished.getValue().get("status"));
+        assertEquals(end.data().get("beforeMsgCount"), finished.getValue().get("beforeMsgCount"));
+        assertEquals(end.data().get("afterMsgCount"), finished.getValue().get("afterMsgCount"));
+        assertEquals(
+                ((Number) end.data().get("afterTokenCount")).longValue(),
+                ((Number) finished.getValue().get("afterTokenCount")).longValue());
     }
 
     /** Creates a regular user message. */
