@@ -623,6 +623,29 @@ class ReActAgentReturnDirectTest {
     }
 
     @Test
+    void deniedToolResultCarriesTheDecisionMessage() {
+        ScriptedModel model =
+                new ScriptedModel(
+                        List.of(
+                                () -> Flux.just(toolUseResponse("tc1", "weather", Map.of())),
+                                () -> Flux.just(textResponse("done"))));
+        Toolkit toolkit =
+                toolkitWith(new TestTool("weather", false, ToolResultBlock.text("sunny")).deny());
+        ReActAgent agent = buildAgent(model, toolkit);
+
+        agent.call(List.of()).block();
+
+        ToolResultBlock denied =
+                toolResults(agent).stream()
+                        .filter(b -> b.getState() == ToolResultState.DENIED)
+                        .findFirst()
+                        .orElseThrow();
+        // The reason passed to PermissionDecision.deny(...) is what the model sees, not the
+        // generic "Permission denied by rules".
+        assertEquals("deny: weather", ((TextBlock) denied.getOutput().get(0)).getText());
+    }
+
+    @Test
     void nonTextOutputIsForwardedVerbatim() {
         ScriptedModel model =
                 new ScriptedModel(
