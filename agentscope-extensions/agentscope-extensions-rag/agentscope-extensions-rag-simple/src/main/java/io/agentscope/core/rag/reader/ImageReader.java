@@ -20,6 +20,7 @@ import io.agentscope.core.message.URLSource;
 import io.agentscope.core.rag.exception.ReaderException;
 import io.agentscope.core.rag.model.Document;
 import io.agentscope.core.rag.model.DocumentMetadata;
+import java.nio.file.Path;
 import java.util.List;
 import reactor.core.publisher.Mono;
 
@@ -83,6 +84,9 @@ public class ImageReader implements Reader {
     /**
      * Loads an image document from the given path.
      *
+     * <p>Plain local paths become absolute, escaped file URIs without opening the file.
+     * Supplied URLs are retained, and document identity is based on the original input.
+     *
      * @param imagePath the path to the image file (can be local file path or URL)
      * @return a list containing a single Document with image content
      */
@@ -95,8 +99,7 @@ public class ImageReader implements Reader {
         if (isUrl(imagePath)) {
             url = imagePath;
         } else {
-            // For local files, use file:// protocol
-            url = imagePath.startsWith("file://") ? imagePath : "file://" + imagePath;
+            url = Path.of(imagePath).toAbsolutePath().toUri().toASCIIString();
         }
 
         URLSource source = URLSource.builder().url(url).build();

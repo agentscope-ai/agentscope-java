@@ -15,20 +15,28 @@
  */
 package io.agentscope.core.rag.reader;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.agentscope.core.formatter.MediaUtils;
 import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.URLSource;
 import io.agentscope.core.rag.exception.ReaderException;
 import io.agentscope.core.rag.model.Document;
 import io.agentscope.core.rag.model.DocumentMetadata;
+import java.io.InputStream;
+import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.test.StepVerifier;
 
 /**
@@ -87,8 +95,66 @@ class ImageReaderTest {
                             assertTrue(metadata.getContent() instanceof ImageBlock);
                             ImageBlock imageBlock = (ImageBlock) metadata.getContent();
                             assertNotNull(imageBlock.getSource());
+                            String url = ((URLSource) imageBlock.getSource()).getUrl();
+                            assertEquals(
+                                    Path.of("path/to/image.jpg").toAbsolutePath(),
+                                    Path.of(URI.create(url)));
                         })
                 .verifyComplete();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void localFileUriPreservesFilenameAndCanBeRead(boolean relative) throws Exception {
+        // Keep the fixture on the working directory's drive so relativize also works on Windows.
+        Path directory =
+                Files.createTempDirectory(Path.of("target").toAbsolutePath(), "image-uri-");
+        Path image = directory.resolve("photo + #100% 你好.png");
+        byte[] contents = {1, 2, 3, 4};
+        try {
+            Files.write(image, contents);
+            String input =
+                    relative
+                            ? Path.of("")
+                                    .toAbsolutePath()
+                                    .relativize(image.toAbsolutePath())
+                                    .toString()
+                            : image.toAbsolutePath().toString();
+
+            Document document =
+                    new ImageReader().read(ReaderInput.fromString(input)).block().get(0);
+            String url =
+                    ((URLSource) ((ImageBlock) document.getMetadata().getContent()).getSource())
+                            .getUrl();
+            URI uri = URI.create(url);
+            assertEquals("file", uri.getScheme());
+            assertEquals(image.toAbsolutePath(), Path.of(uri).normalize());
+            assertArrayEquals(contents, Files.readAllBytes(Path.of(uri)));
+            try (InputStream stream = MediaUtils.urlToInputStream(url)) {
+                assertArrayEquals(contents, stream.readAllBytes());
+            }
+            assertEquals(ReaderUtils.generateDocIdMD5(input), document.getMetadata().getDocId());
+        } finally {
+            Files.deleteIfExists(image);
+            Files.deleteIfExists(directory);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "http://example.com/image.png",
+                "https://example.com/image.png?signature=a%2Bb#preview",
+                "file:///tmp/photo%20%231.png",
+                "file://host/share/image.png"
+            })
+    void suppliedUrlsAreNotRewritten(String input) {
+        Document document = new ImageReader().read(ReaderInput.fromString(input)).block().get(0);
+        String url =
+                ((URLSource) ((ImageBlock) document.getMetadata().getContent()).getSource())
+                        .getUrl();
+        assertEquals(input, url);
+        assertEquals(ReaderUtils.generateDocIdMD5(input), document.getMetadata().getDocId());
     }
 
     @Test
