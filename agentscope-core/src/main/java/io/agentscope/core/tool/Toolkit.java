@@ -1143,6 +1143,9 @@ public class Toolkit {
             return;
         }
         toolRegistry.removeTool(toolName);
+        // Group membership lives outside the registry; leaving it behind would hide a tool that is
+        // later registered under the same name behind a group it no longer belongs to.
+        groupManager.removeToolFromAllGroups(toolName);
     }
 
     /**
@@ -1157,7 +1160,8 @@ public class Toolkit {
             logger.warn("Tool deletion is disabled - ignoring removal of tool: {}", toolName);
             return false;
         }
-        return toolRegistry.removeToolIfSame(toolName, expected);
+        return toolRegistry.removeToolIfSame(
+                toolName, expected, () -> groupManager.removeToolFromAllGroups(toolName));
     }
 
     /**
