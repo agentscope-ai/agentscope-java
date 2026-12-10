@@ -232,9 +232,7 @@ public final class SessionEventStream implements AutoCloseable {
         } finally {
             reader = null;
             if (current != null) current.close();
-            closeSubscriptions();
-            closed.set(true);
-            live.clear();
+            close();
         }
     }
 

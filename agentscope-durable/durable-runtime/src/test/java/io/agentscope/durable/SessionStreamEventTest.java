@@ -104,6 +104,26 @@ class SessionStreamEventTest {
     }
 
     @Test
+    void closingStreamFromEventCallbackClosesPushSubscriptionOnce() throws Exception {
+        var handle = mock(DurableSession.class);
+        var push = mock(SessionEventPush.class);
+        var subscription = mock(AutoCloseable.class);
+        when(handle.key()).thenReturn(session);
+        when(handle.sessionEventPush()).thenReturn(push);
+        when(push.subscribe(eq(session), any())).thenReturn(subscription);
+        var event = mock(DurableTypes.PublicEvent.class);
+        when(event.type()).thenReturn("x.test.event");
+        var filter = EventFilter.all();
+        when(handle.listEvents(filter, null, 100))
+                .thenReturn(new EventPage(List.of(event), "1", "1", "1", "1"));
+
+        try (var stream = new SessionEventStream(handle, filter, EventStreamOptions.defaults())) {
+            stream.transferTo(ignored -> stream.close());
+        }
+        verify(subscription).close();
+    }
+
+    @Test
     void streamsAndSubscriptionsRejectOtherSessionsOnTheSameLiveTransport() throws Exception {
         var handle = mock(DurableSession.class);
         var transport = LiveEvents.local();
