@@ -22,6 +22,10 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -42,6 +46,7 @@ import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
@@ -61,6 +66,159 @@ class CosBaseStoreTest {
                         .bucketName("test-bucket")
                         .keyPrefix("test/store/")
                         .build();
+    }
+
+    @Test
+    void listKeysUsesObjectPrefixAndSkipsVersionObjects() {
+        COSObjectSummary a = new COSObjectSummary();
+        a.setKey("test/store/ws/memory/a.md.json");
+        COSObjectSummary b = new COSObjectSummary();
+        b.setKey("test/store/ws/memory/b.md.json");
+        COSObjectSummary version = new COSObjectSummary();
+        version.setKey("test/store/ws/memory/a.md.version");
+
+        ObjectListing page = mock(ObjectListing.class);
+        when(page.getObjectSummaries()).thenReturn(List.of(a, b, version));
+        when(page.isTruncated()).thenReturn(false);
+        when(mockCos.listObjects(any(ListObjectsRequest.class))).thenReturn(page);
+
+        assertEquals(
+                List.of("memory/a.md", "memory/b.md"),
+                store.listKeys(List.of("ws"), "memory/", 10, 0));
+        assertEquals(List.of("memory/b.md"), store.listKeys(List.of("ws"), "memory/", 1, 1));
+    }
+
+    @Test
+    void listKeysMatchesLogicalPrefixBeforeApplyingLimit() {
+        COSObjectSummary suffixMatch = new COSObjectSummary();
+        suffixMatch.setKey("test/store/ws/a.json");
+        COSObjectSummary keyMatch = new COSObjectSummary();
+        keyMatch.setKey("test/store/ws/a.json-notes.json");
+        ObjectListing page = mock(ObjectListing.class);
+        when(page.getObjectSummaries()).thenReturn(List.of(suffixMatch, keyMatch));
+        when(mockCos.listObjects(any(ListObjectsRequest.class))).thenReturn(page);
+
+        assertEquals(List.of("a.json-notes"), store.listKeys(List.of("ws"), "/a.j", 1, 0));
+    }
+
+    @Test
+    void v1KeepsNamespacesAndV0ObjectsSeparate() {
+        mockBucket();
+        CosBaseStore exact =
+                CosBaseStore.builder()
+                        .cosClient(mockCos)
+                        .bucketName("test-bucket")
+                        .keyPrefix("test/store-v1/")
+                        .keyLayoutVersion(CosBaseStore.KeyLayoutVersion.V1)
+                        .build();
+        List<String> parent = List.of("a");
+        List<String> child = List.of("a", "b");
+        List<String> slashComponent = List.of("a/b");
+        store.put(child, "/k", Map.of("name", "legacy"));
+        assertNull(exact.get(child, "k"));
+        assertFalse(store.supportsNativeKeyListing());
+        assertTrue(exact.supportsNativeKeyListing());
+        assertFalse(exact.supportsAtomicJournalStorage());
+
+        exact.put(parent, "//b/k", Map.of("name", "parent"));
+        exact.put(parent, "b/k-extra", Map.of("name", "extra"));
+        exact.put(child, "k", Map.of("name", "child"));
+        exact.put(slashComponent, "k", Map.of("name", "slash"));
+        clearInvocations(mockCos);
+        assertEquals(List.of("b/k-extra"), exact.listKeys(parent, "/b/", 1, 1));
+        assertEquals(List.of("b/k", "b/k-extra"), exact.listKeys(parent, "", 10, 0));
+        verify(mockCos, times(2))
+                .listObjects(
+                        argThat(
+                                (ListObjectsRequest request) ->
+                                        request.getPrefix()
+                                                .equals("test/store-v1/ns-61./data/k622f")));
+        verify(mockCos, never()).getObject(any(GetObjectRequest.class));
+        verify(mockCos, never()).getObjectMetadata(anyString(), anyString());
+
+        assertEquals("parent", exact.get(parent, "b/k").value().get("name"));
+        assertEquals("child", exact.search(child, 10, 0).get(0).value().get("name"));
+        assertEquals("slash", exact.get(slashComponent, "k").value().get("name"));
+        assertTrue(exact.putIfVersion(parent, "/b/k", Map.of("name", "updated"), 1));
+        exact.delete(child, "/k");
+        assertNull(exact.get(child, "k"));
+        assertEquals(2L, exact.get(parent, "b/k").version());
+        assertEquals("legacy", store.get(child, "/k").value().get("name"));
+    }
+
+    @Test
+    void v1RequiresDedicatedPrefix() {
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        CosBaseStore.builder()
+                                .cosClient(mockCos)
+                                .bucketName("test-bucket")
+                                .keyLayoutVersion(CosBaseStore.KeyLayoutVersion.V1)
+                                .build());
+    }
+
+    private void mockBucket() {
+        Map<String, String> objects = new HashMap<>();
+        when(mockCos.getObjectMetadata(anyString(), anyString()))
+                .thenAnswer(
+                        call -> {
+                            if (objects.containsKey(call.getArgument(1))) {
+                                return new ObjectMetadata();
+                            }
+                            CosServiceException notFound = new CosServiceException("not found");
+                            notFound.setStatusCode(404);
+                            throw notFound;
+                        });
+        when(mockCos.getObject(any(GetObjectRequest.class)))
+                .thenAnswer(
+                        call -> {
+                            GetObjectRequest request = call.getArgument(0);
+                            return cosObjectWith(objects.get(request.getKey()));
+                        });
+        when(mockCos.putObject(any(PutObjectRequest.class)))
+                .thenAnswer(
+                        call -> {
+                            PutObjectRequest request = call.getArgument(0);
+                            objects.put(
+                                    request.getKey(),
+                                    new String(
+                                            request.getInputStream().readAllBytes(),
+                                            StandardCharsets.UTF_8));
+                            return null;
+                        });
+        doAnswer(
+                        call -> {
+                            objects.remove(call.getArgument(1));
+                            return null;
+                        })
+                .when(mockCos)
+                .deleteObject(anyString(), anyString());
+        when(mockCos.listObjects(any(ListObjectsRequest.class)))
+                .thenAnswer(
+                        call -> {
+                            ListObjectsRequest request = call.getArgument(0);
+                            String marker = request.getMarker();
+                            List<String> matching =
+                                    objects.keySet().stream()
+                                            .filter(key -> key.startsWith(request.getPrefix()))
+                                            .filter(
+                                                    key ->
+                                                            marker == null
+                                                                    || key.compareTo(marker) > 0)
+                                            .sorted()
+                                            .limit(2)
+                                            .toList();
+                            ObjectListing page = new ObjectListing();
+                            if (!matching.isEmpty()) {
+                                COSObjectSummary object = new COSObjectSummary();
+                                object.setKey(matching.get(0));
+                                page.getObjectSummaries().add(object);
+                                page.setTruncated(matching.size() == 2);
+                                page.setNextMarker(matching.get(0));
+                            }
+                            return page;
+                        });
     }
 
     @Test
@@ -273,6 +431,59 @@ class CosBaseStoreTest {
     }
 
     // ---- helpers ----
+
+    @Test
+    void getManyKeepsKeyOrderAndSkipsMissingItems() {
+        String aData = "test/store/ns1/a.json";
+        String bData = "test/store/ns1/b.json";
+        when(mockCos.getObjectMetadata(any(String.class), any(String.class)))
+                .thenReturn(new ObjectMetadata());
+        notFound("test/store/ns1/missing.json");
+        when(mockCos.getObject(any(GetObjectRequest.class)))
+                .thenAnswer(
+                        inv -> {
+                            String key = ((GetObjectRequest) inv.getArgument(0)).getKey();
+                            if (key.equals(aData)) {
+                                return cosObjectWith("{\"name\":\"a\"}");
+                            }
+                            if (key.equals(bData)) {
+                                return cosObjectWith("{\"name\":\"b\"}");
+                            }
+                            return cosObjectWith("5");
+                        });
+
+        List<StoreItem> items = store.getMany(List.of("ns1"), List.of("b", "missing", "a"));
+
+        assertEquals(2, items.size());
+        assertEquals("b", items.get(0).key());
+        assertEquals("a", items.get(1).key());
+        assertEquals("a", items.get(1).value().get("name"));
+    }
+
+    @Test
+    void getManyOnASingleMissingKeyReturnsEmpty() {
+        notFound("test/store/ns1/gone.json");
+
+        assertTrue(store.getMany(List.of("ns1"), List.of("gone")).isEmpty());
+    }
+
+    @Test
+    void getManyOnASingleKeyStillReturnsOneEntry() {
+        when(mockCos.getObjectMetadata(any(String.class), any(String.class)))
+                .thenReturn(new ObjectMetadata());
+        when(mockCos.getObject(any(GetObjectRequest.class)))
+                .thenAnswer(
+                        inv -> {
+                            String key = ((GetObjectRequest) inv.getArgument(0)).getKey();
+                            return cosObjectWith(
+                                    key.endsWith(".json") ? "{\"name\":\"only\"}" : "7");
+                        });
+
+        List<StoreItem> items = store.getMany(List.of("ns1"), List.of("only"));
+
+        assertEquals(1, items.size());
+        assertEquals(7L, items.get(0).version());
+    }
 
     private void notFound(String key) {
         CosServiceException ex = new CosServiceException("not found");
