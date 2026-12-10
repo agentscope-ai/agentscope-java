@@ -344,6 +344,8 @@ DashScopeChatModel model =
                 .build();
 ```
 
+设置 `preserveThinking(true)` 可在多轮对话中回放模型此前的思考过程：历史 assistant 消息中的 `ThinkingBlock` 会以 `reasoning_content` 字段原样回传，并在请求参数中设置 `preserve_thinking`。仅对官方文档声明支持接收思考历史的模型开启（如 `qwen4-max`、`qwen3.8-max`，这些模型在 API 侧默认要求完整回传思考内容）。回放的思考内容计入输入 Token 并计费。不要与 `thinking_display=summarized`（可通过 additional body params 设置）组合使用：加密思考密文不会被保留，回放摘要会违反 API 契约。默认不回放思考历史，也不显式下发 `preserve_thinking`，服务端默认值仍取决于具体模型；仅作用于默认的 `DashScopeChatFormatter`。
+
 </Tab>
 
 
