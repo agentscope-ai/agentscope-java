@@ -94,6 +94,7 @@ import io.agentscope.harness.agent.subagent.WorkspaceMode;
 import io.agentscope.harness.agent.testing.HarnessQuiescence;
 import io.agentscope.harness.agent.workspace.WorkspaceConstants;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.net.http.HttpClient;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -337,6 +338,56 @@ class HarnessAgentTest {
 
             assertNotSame(target, delegate.getAgentState("u1", "sessA"));
             assertSame(other, delegate.getAgentState("u1", "sessB"));
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void evictStateCacheAfterCall_reachesTheDelegateStateCache() throws Exception {
+        Files.createDirectories(workspace);
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("t")
+                        .journalEnabled(false)
+                        .model(stubModel("ok"))
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .stateStore(new InMemoryAgentStateStore())
+                        .evictStateCacheAfterCall(true)
+                        .build()) {
+            RuntimeContext ctx = RuntimeContext.builder().userId("u1").sessionId("sessA").build();
+            agent.call(userText("hi"), ctx).block(Duration.ofSeconds(20));
+
+            Field field = ReActAgent.class.getDeclaredField("stateCache");
+            field.setAccessible(true);
+            assertTrue(((Map<?, ?>) field.get(agent.getDelegate())).isEmpty());
+        }
+    }
+
+    @Test
+    void fromAgent_carriesEvictStateCacheAfterCallToTheCopiedDelegate() throws Exception {
+        Files.createDirectories(workspace);
+        ReActAgent origin =
+                ReActAgent.builder()
+                        .name("t")
+                        .model(stubModel("ok"))
+                        .stateStore(new InMemoryAgentStateStore())
+                        .evictStateCacheAfterCall(true)
+                        .build();
+        try (HarnessAgent copied =
+                HarnessAgent.Builder.fromAgent(origin)
+                        .journalEnabled(false)
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .stateStore(new InMemoryAgentStateStore())
+                        .build()) {
+            assertTrue(copied.getDelegate().isEvictStateCacheAfterCall());
+            RuntimeContext ctx = RuntimeContext.builder().userId("u1").sessionId("sessA").build();
+            copied.call(userText("hi"), ctx).block(Duration.ofSeconds(20));
+
+            Field field = ReActAgent.class.getDeclaredField("stateCache");
+            field.setAccessible(true);
+            assertTrue(((Map<?, ?>) field.get(copied.getDelegate())).isEmpty());
         }
     }
 

@@ -1804,6 +1804,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 b.stateStore(srcSession);
             }
             b.conflictPolicy(agent.getConflictPolicy());
+            b.evictStateCacheAfterCall(agent.isEvictStateCacheAfterCall());
             String srcDefaultSessionId = agent.getDefaultSessionId();
             if (srcDefaultSessionId != null) {
                 b.defaultSessionId(srcDefaultSessionId);
@@ -2030,6 +2031,12 @@ public class HarnessAgent implements Agent, AutoCloseable {
         public Builder stateStore(AgentStateStore stateStore) {
             this.stateStoreOverride = stateStore;
             inner.stateStore(stateStore);
+            return this;
+        }
+
+        /** See {@link ReActAgent.Builder#evictStateCacheAfterCall(boolean)}. */
+        public Builder evictStateCacheAfterCall(boolean evict) {
+            inner.evictStateCacheAfterCall(evict);
             return this;
         }
 
