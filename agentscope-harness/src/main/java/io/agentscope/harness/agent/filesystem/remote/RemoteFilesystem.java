@@ -245,7 +245,8 @@ public class RemoteFilesystem implements AbstractFilesystem {
 
     @Override
     public LsResult ls(RuntimeContext runtimeContext, String path) {
-        String normalizedPath = path.endsWith("/") ? path : path + "/";
+        String base = normalizePath(path);
+        String normalizedPath = base.endsWith("/") ? base : base + "/";
 
         // Fast path: index has entries for this prefix
         if (index != null && index.hasPrefix(normalizedPath)) {

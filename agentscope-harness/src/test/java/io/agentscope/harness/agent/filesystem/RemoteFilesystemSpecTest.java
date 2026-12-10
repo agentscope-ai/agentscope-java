@@ -21,6 +21,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.harness.agent.filesystem.model.GlobResult;
+import io.agentscope.harness.agent.filesystem.model.GrepResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
@@ -158,5 +160,42 @@ class RemoteFilesystemSpecTest {
         assertNotNull(
                 store.get(List.of("agents", "agent-a", "users", "user-1", "root"), "/MEMORY.md"),
                 "shared routes must keep their per-user store namespaces");
+    }
+
+    @Test
+    void defaultBackend_namespaced_lsDotDotDoesNotListSiblingNamespaces() throws Exception {
+        InMemoryStore store = new InMemoryStore();
+        NamespaceFactory perUserNs =
+                rc -> {
+                    String uid = rc == null ? null : rc.getUserId();
+                    return (uid == null || uid.isBlank()) ? List.of("anon") : List.of(uid);
+                };
+
+        Files.createDirectories(workspace.resolve("user-1"));
+        Files.writeString(workspace.resolve("user-1/own.txt"), "own-data", StandardCharsets.UTF_8);
+        Files.createDirectories(workspace.resolve("user-2"));
+        Files.writeString(
+                workspace.resolve("user-2/secret.txt"), "user-2-secret", StandardCharsets.UTF_8);
+
+        AbstractFilesystem fs =
+                new RemoteFilesystemSpec(store).toFilesystem(workspace, "agent-a", perUserNs);
+        RuntimeContext user1 = RuntimeContext.builder().userId("user-1").build();
+
+        assertThrows(SecurityException.class, () -> fs.ls(user1, ".."));
+        assertThrows(SecurityException.class, () -> fs.ls(user1, "../user-2"));
+        assertThrows(SecurityException.class, () -> fs.glob(user1, "**", ".."));
+
+        GrepResult grep = fs.grep(user1, "user-2-secret", "..", null);
+        assertTrue(grep.isSuccess());
+        assertTrue(grep.matches().isEmpty(), "grep('..') must not expose sibling namespace data");
+
+        LsResult own = fs.ls(user1, "./");
+        assertTrue(own.isSuccess());
+        assertTrue(own.entries().stream().anyMatch(e -> e.path().contains("own.txt")));
+        assertFalse(own.entries().stream().anyMatch(e -> e.path().contains("user-2")));
+
+        GlobResult ownGlob = fs.glob(user1, "*.txt", "sub/..");
+        assertTrue(ownGlob.isSuccess());
+        assertTrue(ownGlob.matches().stream().noneMatch(e -> e.path().contains("user-2")));
     }
 }

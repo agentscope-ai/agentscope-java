@@ -539,6 +539,8 @@ public class LocalFilesystem implements AbstractFilesystem {
             basePath = resolvePath(runtimeContext, path != null ? path : ".");
         } catch (SecurityException e) {
             return GrepResult.success(List.of());
+        } catch (IllegalArgumentException e) {
+            return GrepResult.fail(e.getMessage());
         }
 
         if (!Files.exists(basePath)) {
@@ -1063,7 +1065,7 @@ public class LocalFilesystem implements AbstractFilesystem {
         return switch (mode) {
             case SANDBOXED -> resolveSandboxed(effectiveKey);
             case ROOTED -> resolveRooted(rc, effectiveKey);
-            case UNRESTRICTED -> resolveUnrestricted(effectiveKey);
+            case UNRESTRICTED -> resolveUnrestricted(rc, effectiveKey);
         };
     }
 
@@ -1296,12 +1298,37 @@ public class LocalFilesystem implements AbstractFilesystem {
         }
     }
 
-    private Path resolveUnrestricted(String effectiveKey) {
+    private Path resolveUnrestricted(RuntimeContext rc, String effectiveKey) {
         Path target = Path.of(effectiveKey);
         if (target.isAbsolute()) {
             return target;
         }
-        return cwd.resolve(target).normalize();
+        // On Windows, POSIX-style leading-slash paths ("/foo/bar") have a root ("\") without a
+        // drive letter, so Path.isAbsolute() is false even though isAbsolutePathString() treats
+        // them as host-absolute paths and skips namespace prefixing. Preserve pass-through for
+        // those rooted POSIX spellings while still anchoring all truly relative paths.
+        if (target.getRoot() != null && effectiveKey.startsWith("/")) {
+            return cwd.resolve(target).normalize();
+        }
+        Path anchor = relativeAnchor(rc);
+        Path resolved = cwd.resolve(target).normalize();
+        if (!resolved.startsWith(anchor)) {
+            throw new SecurityException(
+                    "Path " + resolved + " outside anchor directory: " + anchor);
+        }
+        return resolved;
+    }
+
+    private Path relativeAnchor(RuntimeContext rc) {
+        List<String> ns = storageNamespace(rc);
+        if (ns.isEmpty()) {
+            return cwd;
+        }
+        Path nsDir = cwd;
+        for (String segment : ns) {
+            nsDir = nsDir.resolve(segment);
+        }
+        return nsDir.normalize();
     }
 
     private String applyNamespacePrefix(RuntimeContext rc, String key) {
