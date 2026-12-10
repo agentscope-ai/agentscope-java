@@ -309,7 +309,8 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                                                 msg.getRole() == MsgRole.SYSTEM
                                                         || msg.isRequestProjection(canonical))
                                 .toList();
-        long fixedTokens = policy.estimator().estimate(copy(current, fixed)).tokens();
+        ContextTokenEstimator estimator = policy.estimator();
+        long fixedTokens = estimator.estimate(copy(current, fixed)).tokens();
         int conversationBudget =
                 (int) Math.min(Integer.MAX_VALUE, Math.max(1, limit - fixedTokens));
         ModelCallInput before = current;
@@ -322,8 +323,9 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                         .toList();
         Mono<CompactionMiddleware.Candidate> compiled;
         if (reducible && compaction != null) {
-            MessagePrices prices = new MessagePrices(policy.estimator(), before);
-            long fixedMessageTokens = prices.price(fixed);
+            MessagePrices prices = new MessagePrices(estimator, before);
+            boolean additive = estimator.supportsAdditiveMessageEstimates();
+            long fixedMessageTokens = additive ? prices.price(fixed) : 0;
             compiled =
                     compaction.prepareCandidate(
                             agent,
@@ -339,9 +341,13 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                                                 withRequestProjections(
                                                         copy(before, assembled), snapshot, purpose),
                                                 canonical);
-                                // Measure the candidate's messages, charging fixed inputs once.
+                                if (additive) {
+                                    return Math.max(
+                                            0,
+                                            prices.price(request.messages()) - fixedMessageTokens);
+                                }
                                 return Math.max(
-                                        0, prices.price(request.messages()) - fixedMessageTokens);
+                                        0, estimator.estimate(request).tokens() - fixedTokens);
                             },
                             prices::price);
         } else {
