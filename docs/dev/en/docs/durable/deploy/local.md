@@ -8,7 +8,7 @@ zh_link: /dev/zh/docs/durable/deploy/local
 
 ![The application calls DurableRuntime in the application process. The runtime drives a ReActAgent with an offline model and persists state through LocalBackend.](/imgs/durable-deployment/local-en.svg)
 
-The application hosts Brain and uses the Session API to submit tasks and subscribe to events. SQLite and the file object store use the configured data directory, which must remain accessible after a restart. The [Quick Start](/dev/en/docs/durable/quickstart) shows two launches retrieving the same Turn. To serve browsers, also mount the public HTTP routes. [Public API and protocol adapters](/dev/en/docs/durable/core/public-api)
+The application hosts Brain and uses the Session API to submit tasks and subscribe to events. Keep the configured data directory accessible after a restart. `LocalBackend` stores records in SQLite. New objects are also stored in SQLite on Windows, with existing file objects still readable. On other platforms, new objects go under `objects/`. The [Quick Start](/dev/en/docs/durable/quickstart) shows two launches retrieving the same Turn. To serve browsers, also mount the public HTTP routes. [Public API and protocol adapters](/dev/en/docs/durable/core/public-api)
 
 ## Embed a host
 
