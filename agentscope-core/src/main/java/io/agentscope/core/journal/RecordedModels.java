@@ -275,12 +275,18 @@ public final class RecordedModels {
                                 () -> {
                                     synchronized (partialLock) {
                                         if (partialCommitted[0]) return;
+                                        // Only the conversation's own answer is worth keeping
+                                        // when it is stopped mid-stream. An auxiliary call (a
+                                        // compaction summary, a memory flush) writes text the
+                                        // model never addressed to the user, so a cancelled one
+                                        // must not surface as a half-finished assistant turn.
                                         boolean ok =
-                                                commitPartial(
-                                                        recorder,
-                                                        callId,
-                                                        partialText.toString(),
-                                                        context);
+                                                !"REASONING".equals(purpose)
+                                                        || commitPartial(
+                                                                recorder,
+                                                                callId,
+                                                                partialText.toString(),
+                                                                context);
                                         partialCommitted[0] = ok;
                                     }
                                 };
