@@ -54,6 +54,35 @@ HarnessAgent agent = HarnessAgent.builder()
 | `anonymousUserId(String)` | `userId` 为空时使用的兜底标识 | `"_default"` |
 | `addSharedPrefix(String)` | 额外的工作区相对路径前缀也路由到 KV（例如 `"prompts/"` / `"configs/"`） | 无 |
 | `workspaceIndex(WorkspaceIndex)` | 加速远端 ls/glob/grep 的 SQLite 索引 | 不加索引，走全量扫描 |
+| `mode(LocalFsMode)` | 默认后端的路径解析策略 | 不设置时：开了 `sharedLocalWorkspace(true)` 为 `SANDBOXED`，否则 `UNRESTRICTED` |
+| `project(Path)` | 默认后端的只读下层 | 无（默认后端只有一层） |
+| `addRoot(Path)` / `additionalRoots(Collection)` | `ROOTED` 下额外允许按绝对路径访问的宿主目录 | 无 |
+| `sharedLocalWorkspace(boolean)` | 默认后端直接服务 workspace 根，不加按用户的前缀 | `false` |
+
+#### 默认后端：路径策略与 project 下层
+
+没有命中下表任何路由的路径由默认后端服务，也就是一个本地 `LocalFilesystem`。`mode`、`project`
+和 `addRoot` 的作用和[模式 3](#路径解析策略-localfsmode) 一致，因此用共享存储不再意味着只能接受
+`UNRESTRICTED` 解析和单层结构：
+
+```java
+.filesystem(new RemoteFilesystemSpec()
+    .isolationScope(IsolationScope.USER)
+    .mode(LocalFsMode.ROOTED)                        // 白名单外的绝对路径直接拒绝
+    .project(Paths.get("/srv/src/my-repo"))          // 相对路径兜到源码树
+    .addRoot(Paths.get("/srv/knowledge")))           // 额外只读根
+```
+
+- `mode(LocalFsMode.ROOTED)` 只接受落在 workspace、`project` 根或 `addRoot` 根之下的绝对路径，
+  其余抛 `SecurityException`。`ROOTED` 下还会启用 namespace 边界，所以一个用户无法用绝对路径
+  访问共享 workspace 根下另一个用户的目录。
+- `project(Path)` 增加一个只读下层：模型给出的 workspace 相对路径（例如 `some-repo/Foo.java`）
+  在 workspace 里找不到时，会回落到源码树。写入始终落在 workspace，也就是 copy-on-write 语义。
+  嵌套在 project 内部的 workspace 对下层不可见。
+- 三者都不设置时，行为与之前完全一致。
+
+共享前缀路由（`memory/`、`skills/` 等）不受影响：它们走存储而不是宿主文件系统，所以 `project`
+下的 `memory/` 不会覆盖存储里的内容。
 
 #### 内置路由规则
 
@@ -69,7 +98,8 @@ HarnessAgent agent = HarnessAgent.builder()
 | `agents/<agentId>/sessions/` | `sessions` |
 | `agents/<agentId>/tasks/` | `tasks` |
 
-其余不在上表的路径落到本地 `LocalFilesystem`（无 shell）。
+其余不在上表的路径落到默认后端 —— 一个本地 `LocalFilesystem`（无 shell），可以按上面说的用
+`mode` / `project` / `addRoot` 配置。
 
 #### 示例场景：多副本客服 agent
 
