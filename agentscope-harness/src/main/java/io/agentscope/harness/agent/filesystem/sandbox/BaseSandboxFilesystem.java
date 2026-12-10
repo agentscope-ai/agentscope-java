@@ -644,8 +644,8 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
     @Override
     public GrepResult grep(
             RuntimeContext runtimeContext, String pattern, String path, String glob) {
-        String searchPath = FilesystemUtils.shellQuote(path != null ? path : ".");
-        String grepOpts = "-rHnF";
+        String searchPath = searchFilesExpression(path != null ? path : ".");
+        String grepOpts = "-HnF";
         String globPattern = "";
         if (glob != null && !glob.isBlank()) {
             globPattern = "--include=" + FilesystemUtils.shellQuote(stripRecursivePrefix(glob));
@@ -653,15 +653,16 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
         String patternEscaped = FilesystemUtils.shellQuote(pattern);
 
         String cmd =
-                "grep "
+                // Like grep -r, follow a command-line symlink root, but not links below it.
+                "find -H "
+                        + searchPath
+                        + " -exec grep "
                         + grepOpts
                         + " "
                         + globPattern
                         + " -e "
                         + patternEscaped
-                        + " "
-                        + searchPath
-                        + " 2>/dev/null || true";
+                        + " -- {} + 2>/dev/null || true";
 
         ExecuteResponse result = execute(runtimeContext, cmd, null);
         if (!result.isSuccess()) {
@@ -691,15 +692,15 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
 
     @Override
     public GlobResult glob(RuntimeContext runtimeContext, String pattern, String path) {
-        String escapedPath = FilesystemUtils.shellQuote(path != null ? path : "/");
+        String searchPath = searchFilesExpression(path != null ? path : "/");
         String escapedPattern = FilesystemUtils.shellQuote(stripRecursivePrefix(pattern));
 
         String cmd =
                 "find "
-                        + escapedPath
-                        + " -type f -name "
+                        + searchPath
+                        + " -name "
                         + escapedPattern
-                        + " 2>/dev/null | sort | while IFS= read -r f; do "
+                        + " -print 2>/dev/null | sort | while IFS= read -r f; do "
                         + "  size=$(stat -c '%s' \"$f\" 2>/dev/null || echo 0); "
                         + "  mtime=$(stat -c '%Y' \"$f\" 2>/dev/null || echo 0); "
                         + "  printf '%s\\t%s\\t%s\\n' \"$f\" \"$size\" \"$mtime\"; "
@@ -800,6 +801,25 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
             return null;
         }
         return FilesystemUtils.shellQuote(filePath.substring(0, slash));
+    }
+
+    /** Prune hidden descendants, but permit an explicitly selected hidden search root. */
+    private static String searchFilesExpression(String path) {
+        // Quoting alone does not keep find from interpreting a starting path as an option
+        // or expression. Prefix ambiguous relative paths with an explicit directory.
+        if (path.startsWith("-") || path.equals("!") || path.equals("(") || path.equals(")")) {
+            path = "./" + path;
+        }
+        // -path interprets a glob even after shell quoting. Match the root literally.
+        String rootPattern =
+                path.replace("\\", "\\\\")
+                        .replace("[", "\\[")
+                        .replace("*", "\\*")
+                        .replace("?", "\\?");
+        return FilesystemUtils.shellQuote(path)
+                + " -type d ! -path "
+                + FilesystemUtils.shellQuote(rootPattern)
+                + " -name '.*' -prune -o -type f";
     }
 
     /**

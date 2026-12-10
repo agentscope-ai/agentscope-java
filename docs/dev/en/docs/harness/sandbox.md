@@ -225,7 +225,7 @@ The image must provide:
 |----------|-------------|---------|
 | Shell | POSIX-compatible `sh` (`[ ]`, `&&`, pipes, redirection, heredocs) | every file tool, the `execute` tool |
 | Core utils | `mkdir` `dirname` `rm` `mv` `test` `printf` `sort` | individual file operations |
-| Text/search | `sed`, `grep` (with `-rHnF`, `--include`), `find` | `read_file` pagination, `grep_files`, `glob_files` |
+| Text/search | `sed`, `grep` (with `-HnF`, `--include`), `find` (with `-H`, `-path`, `-prune`, `-exec … +`) | `read_file` pagination, `grep_files`, `glob_files` |
 | Metadata | GNU-style `stat -c` (not BSD `stat -f`) | `list_files`, `glob_files` |
 | Archive/encoding | `tar`, `base64` (encode + `-d` decode) | snapshot persist/hydrate, file upload/download |
 | Interpreter | `python3` | `edit_file` (exact string replacement) |
