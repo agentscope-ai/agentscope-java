@@ -17,8 +17,11 @@ package io.agentscope.dataagent.web.scaffold;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.agentscope.core.skill.AgentSkill;
+import io.agentscope.core.skill.repository.FileSystemSkillRepository;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -45,6 +48,19 @@ class WorkspaceScaffolderTest {
         String toolsJson = Files.readString(tmp.resolve("tools.json"));
         assertThat(toolsJson).contains("\"allow\"");
         assertThat(toolsJson).contains("read_file");
+    }
+
+    @Test
+    void scaffoldedExampleSkillIsLoadable() throws Exception {
+        WorkspaceScaffolder.scaffold(tmp, "Helper", "default");
+
+        // Same repository the runtime uses; an unparseable stub throws here instead of being
+        // skipped, which is what makes a fresh workspace fail on its first call.
+        List<AgentSkill> skills =
+                new FileSystemSkillRepository(tmp.resolve("skills")).getAllSkills();
+
+        assertThat(skills).extracting(AgentSkill::getName).containsExactly("example-skill");
+        assertThat(skills.get(0).getDescription()).isNotBlank();
     }
 
     @Test
