@@ -303,7 +303,11 @@ Consolidation still requires a complete, non-empty, text-only result within the 
 
 The consolidation input is bounded too. The current `MEMORY.md` keeps only its leading 60,000 characters (never below its body target, so a memory within target is not cut). New ledger entries are merged oldest first, at most 60,000 characters per run; a single entry larger than that is merged head-truncated. When the cap cuts the batch, the watermark stays where it was and the state records how far each ledger has been read, so the next maintenance runs resume there and merge the remaining entries — including anything appended in the meantime, to whichever ledger — before the watermark advances. No entry is skipped: it is only deferred to a later run.
 
-All thresholds are tunable via `.memory(MemoryConfig.builder()...)`, though most projects don't need to touch them.
+If the provider reports an output limit, consolidation can retry once with the oldest complete entry. A successful retry records only that entry's progress. When the existing memory occupies more than half the body target, the default prompt asks for a replacement for a numbered range of lines. The harness preserves the surrounding text and checks the size of the resulting file. Custom prompts keep their full-body format and can retry when there are fewer entries to send.
+
+The retry uses the same input caps and stops reading once the generated text exceeds the body budget plus the edit header, when used. A second truncation, an invalid edit, or an oldest entry that only fits head-truncated leaves the backlog pending. If another writer changes the memory or cursor before the retry's final check, the harness discards the stale result. The subsequent memory and cursor writes are separate operations.
+
+Configure the retention period and the consolidation body target via `.memory(MemoryConfig.builder()...)`.
 
 ## Enabling and turning off
 
