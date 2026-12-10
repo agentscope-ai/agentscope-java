@@ -25,6 +25,9 @@ HarnessAgent agent = HarnessAgent.builder()
     .workspace(workspace)
     .filesystem(new DockerFilesystemSpec()
         .image("ubuntu:24.04"))
+    // 沙箱存不了会话的执行日志，把它留在宿主机上。
+    .threadJournalStore(new WorkspaceThreadJournalStore(
+        new LocalFilesystem(workspace.resolve("journal"))))
     .build();
 
 agent.call(msg, RuntimeContext.builder()
@@ -32,6 +35,12 @@ agent.call(msg, RuntimeContext.builder()
     .sessionId("conv-1")
     .build()).block();
 ```
+
+<Warning>
+
+沙箱模式需要显式指定执行日志的存储。记录会话的 Thread 执行日志需要原子写入，沙箱文件系统不提供这个能力，所以只配置沙箱 spec 时，第一次调用会以 `Filesystem does not support durable session storage` 失败。这个例子通过 `io.agentscope.harness.agent.journal.WorkspaceThreadJournalStore` 加 `io.agentscope.harness.agent.filesystem.local.LocalFilesystem`，把日志放在宿主机的一个目录里，适合单机。多副本时把它放进共享存储，做法见[上生产](/v2.1.0-beta2/zh/docs/others/going-to-production#决定哪些要共享)。另一个选择是 `.journalEnabled(false)`，只保留最新状态、不保留历史，见[状态与恢复](/v2.1.0-beta2/zh/docs/harness/state#关闭执行日志)。
+
+</Warning>
 
 同一 `userId` 的多次 `call()` → 自动复用同一沙箱（或从快照恢复）；不同 `userId` → 各自独立。如果 `userId` 缺失，自动降级为按 `sessionId` 隔离。
 

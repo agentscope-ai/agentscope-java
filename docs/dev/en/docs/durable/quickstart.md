@@ -1,26 +1,95 @@
 ---
 title: "Quick Start"
-description: "Create an agent and a Session, submit a Turn, subscribe to events and control queued or running work."
+description: "Run two offline examples that show what Durable keeps across processes, then connect your own agent, subscribe to events and control a task."
 zh_link: /dev/zh/docs/durable/quickstart
 ---
 
-## Run the offline example
+This page has three parts. The first two run examples from the repository, without a model key, a database server or Docker. They show two different things Durable keeps across processes: an accepted request, and a piece of work that was still running. The third part connects your own agent.
 
-This example uses local mode with SQLite and an offline model so you can run it without setting up a database server or model credentials. From the repository root, run the following commands with JDK 17 or later and Maven. Start with an empty data directory and reuse it for both launches.
+## Before you start
+
+You need JDK 17 or newer, Maven, and a POSIX shell. Check out the repository. This page tracks the `main` branch:
 
 ```sh
-mvn -B -T1C -pl :agentscope-durable-example-quickstart -am package -DskipTests
-quickstart_jar=agentscope-examples/durable/integrated/quickstart/target/agentscope-durable-example-quickstart.jar
-for run in 1 2; do
-  java -jar "$quickstart_jar" --durable.quickstart.data-directory=./durable-demo
-done
+git clone --depth 1 https://github.com/agentscope-ai/agentscope-java.git
+cd agentscope-java
 ```
 
-Both runs should print the same `turn` ID and `status=SUCCEEDED`. The first prints `modelInvocations=1` and the second prints `0`. The second submission retrieves an already completed Turn. For a failure during active work, see [failure recovery](/dev/en/docs/durable/recovery).
+Both examples use a scripted offline model and store everything in a local SQLite directory. The first build downloads dependencies and takes a few minutes.
 
-## Connect your agent to the runtime
+<span id="run-the-offline-example" />
 
-Add `io.agentscope:agentscope-durable-adapter-harness-agentscope` and `io.agentscope:agentscope-extensions-durable-jdbc` at the same version as your source checkout. This method accepts your application's configured `Model`. The factory returns a fresh Agent builder per invocation so the adapter can inject the Thread's native journal. `Map.of()` leaves the Hands tool routing table empty.
+## Step 1: submit the same request from two processes
+
+```sh
+bash agentscope-examples/durable/integrated/quickstart/run.sh
+```
+
+The script builds the example and starts it twice, one JVM after the other, on the same data directory. Each JVM creates or reopens the Session `demo/conversation` and submits a request with the ID `request-1`. Each prints one line:
+
+```text
+quickstart verified turn=turn_fa9c1e50-… status=SUCCEEDED cursor=session-events.… modelInvocations=1 runs=1 modelCalls=1
+quickstart verified turn=turn_fa9c1e50-… status=SUCCEEDED cursor=session-events.… modelInvocations=0 runs=1 modelCalls=1
+```
+
+Compare the two lines.
+
+| Field | First process | Second process | What it tells you |
+| --- | --- | --- | --- |
+| `turn` | `turn_fa9c1e50-…` | The same ID | The second `submit` did not create a task. It found the Turn that `request-1` had already created |
+| `modelInvocations` | `1` | `0` | The second process did not call the model. It read the stored result |
+| `runs`, `modelCalls` | `1`, `1` | `1`, `1` | The record of what was executed belongs to the Turn, not to the process |
+
+This is request deduplication. A client that never received the response to a `submit` can send the same request ID and input again and gets the original task, finished or not. The scope of a request ID is one Thread.
+
+The first process finished its work before it exited, so this step does not show recovery of unfinished work. The next step does.
+
+The script deletes its temporary directory when it ends. To keep the database, run the JAR yourself with `--durable.quickstart.data-directory=./durable-demo`.
+
+## Step 2: stop a process while a tool is running
+
+```sh
+bash agentscope-examples/durable/integrated/tool-in-sandbox/run.sh
+```
+
+This example gives the agent one tool that runs a shell command in a sandbox. The sandbox here is a local directory with the permissions of your user, not a container. The script starts the application twice on the same data directory, with a different phase each time.
+
+```text
+tool-in-sandbox verified phase=START turn=turn_a0e5cd3a-… turnStatus=WAITING executionState=RUNNING resource=adec3cba-… deleted=false modelInvocations=1 answer=null
+tool-in-sandbox verified phase=RESUME turn=turn_a0e5cd3a-… turnStatus=SUCCEEDED executionState=SUCCEEDED resource=adec3cba-… deleted=true modelInvocations=2 answer=Sandbox result applied: recovered
+```
+
+| Phase | What the process does | What the output shows |
+| --- | --- | --- |
+| `START` | Submits a Turn. The model asks for the tool. The command is started in the sandbox, and the process exits while it is still running | `turnStatus=WAITING` and `executionState=RUNNING`: the Turn is parked on a tool that has not reported a result. One model call so far, no answer |
+| `RESUME` | Opens the same directory and starts the runtime. It finds the unfinished Turn, looks up the original command by its execution ID, takes its result and lets the agent continue | The same `turn` and the same sandbox `resource`. `modelInvocations=2` is the total for the Turn: the reply recorded during `START` was reused, and one more request was made after the tool result arrived. The sandbox is deleted at the end |
+
+The command writes the word `once` to a file named `count` when it completes, and the file does not exist yet when the first process exits. The example fails unless the file contains exactly one `once` at the end. The second process did not start the command again. It reconnected to the one that was already there.
+
+Keep in mind what this run does and does not cover. The first process shuts down in an orderly way and the second one runs on the same machine with the same data directory. That is a restart. A process that is killed, and a different node taking over, add a wait for the earlier owner's lease to expire and need a Backend both nodes can reach. Those cases are described in [Interruptions and recovery](/dev/en/docs/durable/recovery) and are not exercised by this example.
+
+That is the property Step 1 could not show: a Turn that was in the middle of its work continues in another process, from the last recorded point, and the tool is not executed a second time. It holds here because the sandbox can be asked about a command by its execution ID. [Interruptions and recovery](/dev/en/docs/durable/recovery) lists what happens at every other point where a process can stop, including the cases that need a decision from you.
+
+## Step 3: connect your own agent
+
+<span id="connect-your-agent-to-the-runtime" />
+
+Add two dependencies at the same version as the rest of AgentScope. [Release Notes](/dev/en/docs/others/release-notes) lists the published versions:
+
+```xml
+<dependency>
+    <groupId>io.agentscope</groupId>
+    <artifactId>agentscope-durable-adapter-harness-agentscope</artifactId>
+    <version>${agentscope.version}</version>
+</dependency>
+<dependency>
+    <groupId>io.agentscope</groupId>
+    <artifactId>agentscope-extensions-durable-jdbc</artifactId>
+    <version>${agentscope.version}</version>
+</dependency>
+```
+
+The adapter turns an agent you already build into something the runtime can invoke. It works with a plain `ReActAgent` through `forReAct` and with a `HarnessAgent` through `forHarness`. The method below takes your application's configured `Model`.
 
 ```java
 import io.agentscope.core.ReActAgent;
@@ -61,11 +130,26 @@ static void runLocal(Path directory, Model model) {
 }
 ```
 
-`createSession` creates the conversation and its main Thread. `submit` persists the task and `start()` starts the Brain scheduler. The subscriber gets an initial snapshot followed by new events. Save the `SessionKey` and `turn.turnId()` to look up the same task on a later request. A wait timeout ends only that wait. In a long-running service, build and start the Runtime once and close it at service shutdown.
+Each line maps to one of the parts described in [How Durable fits together](/dev/en/docs/durable/concepts).
 
-## Queue, steer and cancel work
+| Code | What it does |
+| --- | --- |
+| `AgentScopeAdapter.forReAct(factory, Map.of())` | Registers how to build the agent. The factory returns a fresh builder for every invocation, so the adapter can attach the Thread's journal. `Map.of()` means no tool is routed to a separate executor |
+| `LocalBackend.open(directory)` | Opens the SQLite store that holds tasks, events and checkpoints. One host uses it at a time |
+| `.harness("assistant", "v1", adapter)` | Names the agent definition and its version. A Thread is pinned to the definition it was created with |
+| `runtime.createSession(key, "assistant")` | Creates the conversation and its main Thread |
+| `session.subscribeEvents(...)` | Delivers a snapshot first, then each new committed event |
+| `session.submit("review-1", ...)` | Records the task and returns a Turn handle. Nothing runs yet |
+| `runtime.start()` | Starts the scheduler that claims ready Turns and drives the agent |
+| `turn.await(...)` | Waits for a final state. A timeout ends the wait, not the Turn |
 
-Use this code in a subsequent request handler. Here `session` belongs to the running service and `savedTurnId` identifies a long-running task that has started and is still active. The offline example's short answer will typically have completed before anyone can steer it.
+Save the `SessionKey` and `turn.turnId()` with your own record of the task, so that a later request can find it. In a service, build and start the runtime once at startup and close it at shutdown. Closing the runtime does not cancel accepted work.
+
+<span id="queue-steer-and-cancel-work" />
+
+### Queue, steer and cancel
+
+Use this in a later request handler. `session` belongs to the running service, and `savedTurnId` identifies a long task that is still active. The short answer of the snippet above will usually have finished before anyone could steer it.
 
 ```java
 var active = session.getTurn(savedTurnId);
@@ -74,4 +158,13 @@ active.steer("scope-2", "Cover only the failing checks.");
 followUp.cancel("cancel-summary-2");
 ```
 
-The second `submit` queues a new Turn on the same Thread. `steer` adds instructions at the next native reasoning boundary that accepts input. This example cancels the queued report. Cancelling active work also requires settling outstanding tools. If a control races with completion, read `active.status()` again. Retry a lost submission receipt with the original request ID and input. [Turn controls](/dev/en/docs/durable/core/turn-controls) · [SSE and reconnection](/dev/en/docs/durable/core/events)
+The second `submit` queues a new Turn behind the active one on the same Thread. `steer` adds instructions to the active Turn at the next point where the agent accepts input. `cancel` here removes the queued report. Every operation carries its own request ID, and each returns a receipt that confirms the operation was recorded. [Turn queues and controls](/dev/en/docs/durable/core/turn-controls) lists which operation is accepted in which state and how to confirm its effect.
+
+## Where to go next
+
+- [Add Durable to an existing agent](/dev/en/docs/durable/integrate) moves an agent you already call directly to Durable, and covers existing conversations and lifecycles.
+- [How Durable fits together](/dev/en/docs/durable/concepts) explains the objects and the roles behind the code above.
+- [Turn queues and controls](/dev/en/docs/durable/core/turn-controls) covers the Turn states and every operation on them.
+- [Event streams and SSE](/dev/en/docs/durable/core/events) shows how a frontend follows a task and reconnects.
+- [Super Agent](/dev/en/docs/durable/super-agent/index) runs a router with four workers on one support ticket.
+- [Interruptions and recovery](/dev/en/docs/durable/recovery) states what continues, what may repeat and what you must verify.

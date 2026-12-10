@@ -6,6 +6,8 @@ zh_link: /v2.1.0-beta2/zh/docs/harness/skill
 
 A skill is a packaged capability: a directory with a `SKILL.md` (purpose + instructions the agent reads), optional reference docs, scripts, samples. Hand it to the agent and it will use it when relevant.
 
+New to skills? [Tutorial: your first skill](/v2.1.0-beta2/en/docs/harness/skill-tutorial) writes one from an empty directory and shows it being discovered and loaded.
+
 Harness lets you install skills from two places:
 
 - **Skill marketplaces** — Git repo, Nacos, MySQL, classpath, custom stores

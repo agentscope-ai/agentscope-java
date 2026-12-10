@@ -58,8 +58,13 @@ AgentScope 通过模型扩展接入不同供应商，你可以按任务选择模
 
 | 你的目标 | 建议入口 |
 | --- | --- |
-| 在 Java 应用中获得回复，或把 Agent 作为工作流节点 | 从[快速开始](/dev/zh/docs/quickstart)使用 `agent.call` |
-| 在当前请求中展示回答和工具执行进度 | 使用 `agent.streamEvents`，参考[消息与事件](/dev/zh/docs/building-blocks/message-and-event) |
-| 构建能后台执行、排队、交互和恢复的聊天应用 | 通过 `runtime` 操作 Durable Session/Thread/Turn，运行[可恢复聊天示例](/dev/zh/blogs/best-practices/session-chat) |
+| 从一个空的 Maven 工程拿到第一条回复，再加上第二轮对话、实时输出和一个工具 | [快速开始](/dev/zh/docs/quickstart) |
+| 做一个小应用，看清每个用户和每个会话能访问到什么 | [教程：一个笔记助手](/dev/zh/docs/harness/tutorial) |
+| 了解一次请求内部发生了什么 | [Harness 架构](/dev/zh/docs/harness/architecture) |
+| 弄清什么存在哪里，重启后或换一个副本后哪些能继续 | [状态与恢复](/dev/zh/docs/harness/state) |
+| 查明模型为什么看不到之前的某个结果 | [模型输入与上下文管理](/dev/zh/docs/harness/context#一份很大的工具结果最后在哪里) |
+| 把工作委派给子 Agent，并收回后台结果 | [子 Agent](/dev/zh/docs/harness/subagent#一次委派的完整过程) |
+| 运行多个副本、为同一会话的请求排序，以及排障 | [上生产](/dev/zh/docs/others/going-to-production) |
+| 把工作作为持久任务运行，支持排队、补充要求、交互和接管 | [Durable](/dev/zh/docs/durable/index)，它运行 `ReActAgent` 或 `HarnessAgent` |
 
 从 1.x 升级请阅读 [V1 迁移指南](/dev/zh/docs/change-log)；各版本的具体变化见 [Release Notes](/dev/zh/docs/others/release-notes)。

@@ -58,8 +58,13 @@ Choose the entry point closest to your current needs, then add capabilities as t
 
 | Your goal | Start here |
 | --- | --- |
-| Get a reply in a Java application, or use an Agent as a workflow step | Use `agent.call` in the [Quickstart](/dev/en/docs/quickstart) |
-| Show responses and tool progress within the current request | Use `agent.streamEvents`; see [messages and events](/dev/en/docs/building-blocks/message-and-event) |
-| Build a chat application with background work, queues, interactions, and recovery | Use Durable Session/Thread/Turn through `runtime` and run the [resumable chat example](/dev/en/blogs/best-practices/session-chat) |
+| Get a first reply from an empty Maven project, then add a second turn, live output and a tool | [Quickstart](/dev/en/docs/quickstart) |
+| Build one small application and see what each user and session can reach | [Tutorial: a notes assistant](/dev/en/docs/harness/tutorial) |
+| Understand what happens inside one request | [Harness architecture](/dev/en/docs/harness/architecture) |
+| Know what is stored where, and what continues after a restart or on another replica | [State and recovery](/dev/en/docs/harness/state) |
+| Find out why the model no longer sees an earlier result | [Model input and context management](/dev/en/docs/harness/context#where-one-large-tool-result-ends-up) |
+| Delegate work to subagents and collect background results | [Subagent](/dev/en/docs/harness/subagent#one-delegation-from-start-to-finish) |
+| Run several replicas, order requests for one session, and troubleshoot | [Going to production](/dev/en/docs/others/going-to-production) |
+| Run work as a persistent task with queues, guidance, interactions and takeover | [Durable](/dev/en/docs/durable/index), which runs a `ReActAgent` or a `HarnessAgent` |
 
 For upgrades from 1.x, read the [V1 Migration Guide](/dev/en/docs/change-log). See [Release Notes](/dev/en/docs/others/release-notes) for individual versions.

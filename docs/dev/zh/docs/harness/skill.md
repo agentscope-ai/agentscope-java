@@ -6,6 +6,8 @@ en_link: /dev/en/docs/harness/skill
 
 一个 skill 就是一份写好的能力包：一个目录里放一份 `SKILL.md`（说明用途、给 agent 看的指令），可以再带一些参考文档、脚本或样例。写好后丢给 agent，它会在合适的时候自己用。
 
+第一次接触技能的话，先看[教程：第一个技能](/dev/zh/docs/harness/skill-tutorial)，它从一个空目录写起，并展示技能被发现和加载的过程。
+
 Harness 让你从两个地方装 skill：
 
 - **技能市场** —— Git 仓库、Nacos、MySQL、classpath、自定义后端

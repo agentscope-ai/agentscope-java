@@ -6,6 +6,99 @@ zh_link: /dev/zh/docs/durable/core/events
 
 Frontends, audit consumers and other services can observe an existing task. Use `subscribeEvents` in the SDK or the host's SSE endpoint over HTTP. The public stream carries application-facing messages, tool facts and task state. The Agent’s native journal supplies execution recovery.
 
+## Build a frontend that follows a task
+
+A chat page has to show a task that may have started before the page was opened, keep up with it while it runs, and survive a dropped connection or a refresh. All of this is done with two things: a snapshot, which is the complete state at one position, and a stream of events after that position.
+
+```mermaid
+sequenceDiagram
+    participant UI as Frontend
+    participant S as Server (API)
+    UI->>S: open the stream from a snapshot
+    S-->>UI: SnapshotReset: Turns, messages, tools, cursor
+    Note over UI: render the page from the snapshot
+    UI->>S: submit(requestId, input)
+    S-->>UI: Committed turn.queued, turn.started
+    S-->>UI: EventDelta message.delta ... (preview)
+    S-->>UI: Committed message.completed
+    Note over UI: replace the preview with the committed message,<br/>then store the cursor
+    S--xUI: connection lost, page state kept
+    UI->>S: continue after the cursor of the page state
+    S-->>UI: Committed events since that cursor
+    Note over UI: page refreshed, state gone
+    UI->>S: open the stream from a snapshot again
+    S-->>UI: SnapshotReset
+```
+
+### Three ways to open the stream
+
+Which one applies depends on what the page still has. A cursor only says where to continue. It is useful together with the state that was built up to that position, and not without it.
+
+| Situation | The page has | Open the stream with | First item delivered |
+| --- | --- | --- | --- |
+| **First load** | Nothing | `EventStreamOptions.builder().fromSnapshot()` | A `SnapshotReset` with the Turns, the committed messages and tool views, and a cursor |
+| **Connection dropped**, the page is still open | Its state and the cursor that belongs to it | `EventStreamOptions.builder().after(cursor)`. Over HTTP, the `Last-Event-ID` header | The committed events after that cursor, in order |
+| **Page refreshed**, or the state was lost in any other way | At most a cursor saved somewhere | `fromSnapshot()` again | A `SnapshotReset` |
+
+The third row is the one that is easy to get wrong. A new, empty `EventProjection` starts at position zero. If you open the stream after a saved cursor and feed its events into that empty projection, the first event is not the next one the projection expects, and `accept` fails with `CURSOR_EXPIRED: Event gap requires a snapshot`. The subscription does not recover from this by itself, because the error comes from your callback and not from the server. Load a snapshot instead.
+
+Continuing after a refresh without a snapshot is possible only if you stored your own page state and the cursor together, in one write, and restore both. In that case apply the events to your own state. `EventProjection` cannot be rebuilt from a cursor.
+
+A cursor can also be too old for the server. When the events after it are no longer kept, the SDK delivers a `SnapshotReset` instead of events, and you replace the page state with it. Over HTTP this is status 410 when connecting, or a `resync` frame during the stream. Nothing about the task itself has changed.
+
+### The subscription
+
+```java
+import io.agentscope.durable.EventProjection;
+import io.agentscope.durable.EventStreamOptions;
+import io.agentscope.durable.EventStreamOptions.EventDeltaType;
+import io.agentscope.durable.SessionStreamEvent;
+
+// One projection per open page. Keep it for as long as the page keeps its state.
+var projection = new EventProjection(sessionKey);
+
+// First load, and every time the page state was lost: start from a snapshot.
+var options = EventStreamOptions.builder()
+        .fromSnapshot().deltas(EventDeltaType.MESSAGE).build();
+
+var subscription = runtime.getSession(sessionKey).subscribeEvents(options, event -> {
+    if (event instanceof SessionStreamEvent.SnapshotReset reset) {
+        projection.reset(reset.snapshot());          // replace everything
+        renderAll(projection.value());
+    } else if (event instanceof SessionStreamEvent.Committed committed) {
+        projection.accept(committed.event());        // ignores an event it has already applied
+        renderAll(projection.value());               // redraw from the current state, safe to repeat
+    } else if (event instanceof SessionStreamEvent.EventDelta delta) {
+        renderPreview(delta);                        // provisional, never stored
+    }
+});
+```
+
+`renderAll` and `renderPreview` stand for your own UI code. `renderAll` draws the page from the current state of the projection every time, so the result is the same when an event arrives twice, or when rendering failed and the same event is delivered again. To continue after a dropped connection, keep `projection` and open a new subscription with `EventStreamOptions.builder().after(projection.cursor())`. A subscription that is still open needs nothing: it retries failed reads by itself and continues from its own position.
+
+### Committed events can arrive twice
+
+Delivery is at least once. After a reconnect, or when a callback failed and is retried, the same committed event can be handed to your callback again. If the callback appends a chat bubble for every `message.completed` it receives, the user sees the message twice.
+
+- `EventProjection.accept` ignores an event whose position it has already passed, so a repeated delivery adds nothing to the state in the projection. The code above always redraws from `projection.value()` after `accept` and does not ask whether the event is new.
+- Do not use "did the projection's cursor move" to decide whether to render. If rendering throws after `accept` succeeded, the subscription delivers the event again. By then the cursor has already moved, the check says the event is not new, rendering is skipped, and the page never shows that update.
+- If you keep your own state, key every element by its identifier: a message by `messageId`, a tool view by its call ID, a Turn by `turnId`. Applying the same event again then overwrites the element instead of adding one. Use `eventId` to recognize a repeated event where a side effect must not happen twice, such as a notification.
+- Updating only the part that changed is an optional optimization. If you do it, make the rendering overwrite by identifier, as in the previous item, or keep your own record of the position you have rendered and advance it only after rendering succeeded.
+- Previews are not committed events. When `message.completed` arrives, replace the preview for that message. A client that missed every preview still ends with the right page.
+
+### When to save the cursor
+
+Save the cursor after you have applied the event it belongs to, never before. A cursor saved first and a crash right after it would skip that event for good. Saving it late only means the event is delivered again, which the rules above make harmless.
+
+- In memory, the projection already does this: `projection.cursor()` moves when `accept` or `reset` has finished.
+- If you persist state, write the state and the cursor in the same transaction.
+- The subscription advances its own position only when your callback returns normally. An exception leaves the event unacknowledged, and it is delivered again.
+- Only a committed event or a snapshot has a cursor. A preview never moves it.
+
+Closing the page, a wait that times out and a dropped stream do not cancel the Turn. Cancelling is an explicit operation, see [Turn queues and controls](/dev/en/docs/durable/core/turn-controls).
+
+The rest of this page is the reference for the frames, the SDK types and scoped subscriptions.
+
 ## HTTP frame format
 
 For an endpoint mounted at `/events`, request `GET /events?namespace=demo&sessionId=ticket-42&threadId=main` with `Accept: text/event-stream`. This example shows a Turn admission with illustrative IDs. Send back the exact opaque cursor returned by the server when reconnecting.
@@ -37,8 +130,8 @@ Durable stores two event classes internally and exposes one typed SDK stream:
 
 Applications consume the sealed `SessionStreamEvent` union: `Committed` wraps a `PublicEvent`,
 `PreviewStarted` announces a preview, `EventDelta` carries an opted-in increment, and
-`SnapshotReset` replaces local durable state after resynchronization. Only `Committed` contains a
-Durable cursor. `EventStreamOptions.deltas(...)` enables message, thinking or tool-argument previews for one
+`SnapshotReset` replaces local durable state after resynchronization. `Committed` and
+`SnapshotReset` carry a Durable cursor. Previews and deltas do not. `EventStreamOptions.deltas(...)` enables message, thinking or tool-argument previews for one
 stream connection; the default delivers durable facts only.
 
 ```java
@@ -148,8 +241,11 @@ least once. `SessionEventClient` remains available for hosts needing manual poll
 or an externally managed executor.
 
 `turn.subscribeEvents(options, listener)` delivers committed events and opted-in deltas on the same
-serialized observer worker. Only a `Committed` item advances `subscription.cursor()`; deltas are
-not retried after disconnect and must not update a durable projection. A final
+serialized observer worker. Committed events, snapshot resets and the scan progress of a filtered stream can all advance
+`subscription.cursor()`: after the callback handled a `Committed` or `SnapshotReset` item the cursor
+moves to its position, and a filtered subscription moves its cursor after scanning a page of events
+even when none of them matched. Live deltas do not advance the durable cursor, are not replayed after
+a disconnect and must not update a durable projection. A final
 `message.completed` remains authoritative if a client missed some or all previews.
 
 Rehydrate the Session with `runtime.getSession(sessionKey)`, then use

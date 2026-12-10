@@ -61,6 +61,8 @@ Use [approvals and external input](/dev/en/docs/durable/core/interactions) when 
 
 ## Recover native tools
 
+**Requires the development version.** `withNativeToolRecovery` and `NativeToolRecovery` exist only on `main` and are not part of `2.1.0-beta2`. [Quickstart](/dev/en/docs/quickstart#versions) explains how to switch versions.
+
 ```java
 var recovery = adapter.withNativeToolRecovery(
         Map.of("lookup", NativeToolRecovery.Replay.SAFE, "charge", NativeToolRecovery.Replay.NEVER),

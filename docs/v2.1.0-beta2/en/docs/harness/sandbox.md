@@ -25,6 +25,9 @@ HarnessAgent agent = HarnessAgent.builder()
     .workspace(workspace)
     .filesystem(new DockerFilesystemSpec()
         .image("ubuntu:24.04"))
+    // A sandbox cannot hold the conversation journal; keep it on the host.
+    .threadJournalStore(new WorkspaceThreadJournalStore(
+        new LocalFilesystem(workspace.resolve("journal"))))
     .build();
 
 agent.call(msg, RuntimeContext.builder()
@@ -32,6 +35,12 @@ agent.call(msg, RuntimeContext.builder()
     .sessionId("conv-1")
     .build()).block();
 ```
+
+<Warning>
+
+Sandbox mode needs an explicit journal store. The Thread journal that records the conversation requires atomic writes, which a sandbox filesystem does not offer, so with a sandbox spec alone the first call fails with `Filesystem does not support durable session storage`. The example keeps the journal in a host directory through `io.agentscope.harness.agent.journal.WorkspaceThreadJournalStore` over `io.agentscope.harness.agent.filesystem.local.LocalFilesystem`, which suits one machine. For several replicas, put it in the shared store as shown in [Going to production](/v2.1.0-beta2/en/docs/others/going-to-production#decide-what-to-share). The alternative is `.journalEnabled(false)`, which keeps only the latest state and no history, see [State and recovery](/v2.1.0-beta2/en/docs/harness/state#turning-the-journal-off).
+
+</Warning>
 
 Same `userId` across `call()` → automatically reuses the same sandbox (or restores from snapshot). Different `userId` → separate sandbox. When `userId` is absent, falls back to `sessionId` as the isolation key.
 

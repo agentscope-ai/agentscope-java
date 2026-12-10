@@ -10,7 +10,7 @@ zh_link: /dev/zh/integration/protocol/agent-protocol
 - You want the Agent to be remotely scheduled like a cloud function.
 - An existing team uses an Agent Protocol client and you'd like to plug in directly.
 - You're embedding a Harness Agent in a Spring Boot service and want auto-exposed `/tasks` REST endpoints.
-- You're hosting a [remote subagent](/dev/en/docs/harness/subagent#remote-subagent) that another Harness parent calls over HTTP.
+- You're hosting a [remote subagent](/dev/en/docs/harness/subagent/remote) that another Harness parent calls over HTTP.
 
 For a Durable parent that needs recoverable remote Jobs, use the Durable public API and
 [`RemoteSubagentAdapter`](/dev/en/docs/durable/super-agent/remote-workers#remote-subagent-jobs). It uses a persistent
@@ -279,7 +279,7 @@ Both are additive: a client that ignores them keeps reading the flat fields (`te
 
 `tool_call_id` is also accepted as an alias for `toolCallId`. Requires `agentscope.agent-protocol.hitl-enabled=true` (default). On success returns `{ "task_id", "status": "running" }`.
 
-How remote HITL interacts with a calling parent harness is documented under [Remote authorization](/dev/en/docs/harness/subagent#remote-authorization).
+How remote HITL interacts with a calling parent harness is documented under [Remote authorization](/dev/en/docs/harness/subagent/remote#remote-authorization).
 
 ## Configuration
 

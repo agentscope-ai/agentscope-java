@@ -36,7 +36,7 @@ en_link: /v2.1.0-beta2/en/docs/harness/workspace
 
 这些进化数据默认长期有效：记忆无限累积，会话日志只追加不自动清除。每条通道如何产生与维护，详见下文 [智能体如何进化](#智能体如何进化)。
 
-`AgentState` 描述当前工作状态；默认日志模式 模式将它保存为原生日志中的 checkpoint。关闭日志时，AgentStateStore 保存当前工作状态，详见 [会话日志与恢复](/v2.1.0-beta2/zh/docs/harness/session-log)。
+`AgentState` 描述当前工作状态；默认日志模式将它保存为原生日志中的 checkpoint。关闭日志时，AgentStateStore 保存当前工作状态，详见 [会话日志与恢复](/v2.1.0-beta2/zh/docs/harness/session-log)。
 
 **2. 内容按生命周期分三类，互不混淆。**
 
@@ -48,7 +48,7 @@ en_link: /v2.1.0-beta2/en/docs/harness/workspace
 
 混在一棵树里只是为了部署方便（一个目录拷贝走就是完整 agent），框架内部走不同的读写路径。
 
-> **区分文件产物和恢复状态。** 计划、技能和记忆是 Workspace 文件；AgentState 是结构化运行状态。默认日志模式 模式将状态 checkpoint 放进原生 Thread 日志，日志复用 Filesystem 的保留分区或自定义后端。快照模式 才以独立 AgentStateStore 为恢复来源。
+> **区分文件产物和恢复状态。** 计划、技能和记忆是 Workspace 文件；AgentState 是结构化运行状态。默认日志模式将状态 checkpoint 放进原生 Thread 日志，日志复用 Filesystem 的保留分区或自定义后端。快照模式 才以独立 AgentStateStore 为恢复来源。
 
 **3. 原生多租户隔离。** 工作区数据（记忆、会话、任务、技能、沙箱状态）由单一的 `IsolationScope` 分桶——无需应用层手写任何分区逻辑。Scope 决定谁和谁共享一个桶：
 

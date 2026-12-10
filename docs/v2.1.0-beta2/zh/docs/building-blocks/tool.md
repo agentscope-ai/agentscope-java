@@ -696,3 +696,26 @@ agent.streamEvents(messages, ctx).subscribe(this::handleEvent);
 `Toolkit.callTool` 和 `callTools` 同样读取显式传入的 RuntimeContext。无配置的 `getTool(name)` 查看原始注册表；需要请求视图时使用 `getTool(name, config)`。工具组激活状态保存在会话的 `ToolContextState`，流式工具回调绑定本次调用。
 
 需要按用户或会话加载技能的仓库实现 Core 中的 `io.agentscope.core.skill.repository.RuntimeContextSkillRepository`。Core 和 Harness 都将当前上下文传给仓库。动态 Skill 视图按内容签名缓存，并发缓存未命中共享一次完整的资源物化；淘汰后重建视图使用新目录，保留运行中执行所引用的文件。缓存淘汰只限制保留的 SkillBox 数量，不限制磁盘占用：自动生成的目录保留到 JVM 退出时清理。调用方指定的工作目录由调用方负责清理；不要在仍有执行引用资源时删除它。
+
+## 工具重复失败
+
+模型反复发起一个以同样方式失败、或返回同样结果的工具调用时，`HarnessAgent` 会提醒它。本节说明失败怎样分类、什么时候加入提醒，以及自定义工具怎样接入。普通的 `ReActAgent` 以同样的方式对失败分类，但不会安装这个提醒。
+
+
+内置工具通过 `ToolResultBlock.metadata` 标注失败：
+
+- `agentscope_error_kind` —— `ToolErrorKind` 值，如 `not_found`、`invalid_argument`、`permission_denied`、`timeout`。
+- `agentscope_error_scope` —— 失败对象：工作区相对路径、host、thread id 等。
+- `agentscope_retriable` —— 原样重试是否可能成功；缺省表示未知。
+
+Core 也会分类工具查找、可用性和参数校验失败，scope 使用工具名。不存在与未获能力授权的工具共用 `not_found` 文本和元数据，不泄露工具存在性；未激活工具使用 `permission_denied`，畸形或不符合 schema 的参数使用 `invalid_argument`。这些控制面字段传递到 `ToolResultEndEvent`，不改变模型可见的错误文本。
+
+自定义工具构造错误结果时可用 `ToolErrorMetadata.of(kind, scope)` 接入同一契约。
+
+`HarnessAgent` 默认安装 `RepeatedFailureGuard`，在生产侧 `onAgentEvent` 通知这一单点观察工具事件，也包括执行前因畸形参数被拒绝的失败。观察不依赖 `ON_AGENT` 流消费者的 demand。父守卫过滤带子来源的转发事件；每个子 agent 自身的守卫在转发附加来源标签之前观察本地事件。最近 8 条已分类失败按工具、kind 和 scope 计数，出现 3 次时在下一次模型请求中附加短提醒（标记为可重试时 5 次）。成功只清除相同参数的调用对应的失败；参数不可用时按相同 scope 清除，不再清空同名工具的所有失败。`command_failed` 提醒要求先检查退出码及诊断输出，再修改命令。
+
+提醒不会区分同名工具是不存在还是未获能力授权，也不会向模型输入增加工具目录。当真实结果报告 `permission_denied` 时，提醒要求模型停止当前操作，不得更换工具、身份或路径绕过拒绝。若要继续该操作，应通过应用的权限流程取得授权，而不是换一条路径实现同一效果。
+
+另一个 8 条结果的窗口对相同参数和流式输出计算指纹，包括 `SUCCESS` / exit 0 和未分类错误。重复 3 次（标记为可重试时 5 次）会触发不暗示失败的中性提醒；结果变化时清除该调用的重复记录。Shell 结果带有 `agentscope_output_sha256` 元数据时，比较使用已捕获原始流的摘要，因此随机归档路径和展示提示不会掩盖重复输出。没有该摘要时，仍对结果做精确哈希。指纹只保留散列值，不保存原始参数或输出。两条检测路径每轮合计最多提醒 2 次，同一 signature 的第二次提醒须再出现 3 次。提醒不写入会话历史，新一轮或调用结束重置两个窗口。守卫不会自动重试、改写参数、中止运行，也不会从文本推断业务错误。用 `.disableRepeatedFailureGuard()` 关闭，或注册自己的 middleware 采用不同策略。
+
+内置上下文约定还要求：副作用操作结果不确定时，先查当前状态再决定是否重试；精确引用前取回原文并逐字保留。这些是模型行为指引，不是运行时幂等保证或权限授权。

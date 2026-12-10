@@ -111,6 +111,8 @@ This mode **does not provide shell** — on purpose: for shell, use mode 2 (sand
 
 For "code may run untrusted operations" or "isolate from the production host". Every file op and shell command goes to the sandbox; the host is untouched.
 
+The conversation journal is the exception: a sandbox cannot hold it. Every sandbox configuration below also needs `.threadJournalStore(...)` on the agent builder, or the first call fails with `Filesystem does not support durable session storage`. See the [Sandbox minimal example](/dev/en/docs/harness/sandbox#a-minimal-example).
+
 #### Docker sandbox
 
 ```java
@@ -391,7 +393,7 @@ The agent can read/write files under `/Users/alice/my-project` and `/Users/alice
 
 ## IsolationScope — bucketing across users and replicas
 
-Both mode 1 (shared store) and mode 2 (sandbox) use the same `IsolationScope` concept to decide **who shares state with whom**:
+All three modes use the same `IsolationScope` concept to decide **who shares files with whom**. The table shows the namespace keys of the shared store. A local workspace uses a directory instead: `<workspace>/<userId>/` under `USER`, `<workspace>/<sessionId>/` under `SESSION`, and the workspace root under `AGENT` and `GLOBAL`.
 
 | Scope | Meaning | Namespace key | Typical use |
 |-------|---------|--------------|-------------|
@@ -439,6 +441,44 @@ Both mode 1 (shared store) and mode 2 (sandbox) use the same `IsolationScope` co
 
 ---
 
+## Two users, two sessions
+
+The default scope is `USER`, in every mode including local. An example with two users and two sessions each shows what that means. Alice and Bob both talk to the same agent, and each has a session `s1` and a session `s2`.
+
+| | Alice `s1` | Alice `s2` | Bob `s1` |
+| --- | --- | --- | --- |
+| Conversation history | Its own | Its own | Its own |
+| Files the agent writes, such as `notes/talk.md` | Alice's directory | Alice's directory, the same file | Bob's directory |
+| Long-term memory, `MEMORY.md` and `memory/` | Alice's | Alice's, shared with `s1` | Bob's |
+| Offloaded large tool results | Alice's directory | Alice's directory | Bob's directory |
+| `AGENTS.md`, shared skills, `knowledge/` | Shared by everyone | Shared by everyone | Shared by everyone |
+
+Conversations are always separated by session, because the Thread identity includes the `sessionId`. Files are separated by the isolation scope, and under `USER` both of Alice's sessions read and write the same files. A note saved in `s1` is visible in `s2`, and a file overwritten in `s2` is changed for `s1` as well. The [tutorial](/dev/en/docs/harness/tutorial) runs exactly this case.
+
+Changing the scope changes the file columns, not the history row.
+
+| Scope | Alice `s1` and Alice `s2` | Alice and Bob |
+| --- | --- | --- |
+| `SESSION` | Separate files | Separate files |
+| `USER` (default) | Same files | Separate files |
+| `AGENT`, `GLOBAL` | Same files | Same files |
+
+Shared files have two effects worth planning for. Sessions that run at the same time can overwrite each other's files, since nothing orders writes from different conversations. And with `AGENT` or `GLOBAL`, anything one user's agent writes, including long-term memory, can be read into another user's conversation. Use those scopes for material that is meant to be common.
+
+Set the scope on the filesystem spec, for example `new LocalFilesystemSpec().isolationScope(IsolationScope.SESSION)`. Existing files are not moved when the scope changes.
+
+### File isolation is not an execution boundary
+
+Isolation scopes decide which directory or namespace a path resolves to. They restrict the file tools. They do not restrict what a command can do.
+
+| Mode | File tools | Commands (`execute`) |
+| --- | --- | --- |
+| Local (default) | Paths must stay inside the workspace, the project directory or roots you added. Another user's directory and `.agentscope-runtime/` are refused | Run on the host through the system shell with the permissions of the application's process. Path rules do not apply to what a command reads or writes |
+| Shared store | Paths resolve inside the user's namespace in the store | Not available |
+| Sandbox | Paths resolve inside the sandbox | Run inside the sandbox. The sandbox backend sets the file, network and resource limits |
+
+In local mode, a command such as `cat ../bob/notes/talk.md` is not stopped by file isolation. Local mode with the shell tool suits a developer's own machine and trusted single-user tools. For a service that runs commands on behalf of several users, either remove the tool with `.disableShellTool()` or use a [sandbox](/dev/en/docs/harness/sandbox). The [permission system](/dev/en/docs/building-blocks/permission-system) adds allow, deny and ask rules per tool call on top of either choice, and it is a policy layer, not an operating-system boundary.
+
 ## How multi-user isolation works
 
 `RuntimeContext.userId` is the key to multi-user splitting:
@@ -449,7 +489,7 @@ Both mode 1 (shared store) and mode 2 (sandbox) use the same `IsolationScope` co
 | Shared store | Used as KV namespace prefix `agents/<agentId>/users/<userId>/...` | KV key prefix |
 | Sandbox | Used as sandbox snapshot slot key (paired with `IsolationScope.USER`) | sandbox instance isolation |
 
-Without `userId`, single-tenant default applies and everyone shares one root.
+Without a `userId`, the `USER` scope separates by `sessionId` instead. When a call supplies neither, every caller shares one root.
 
 ### Runtime data vs static assets
 

@@ -47,50 +47,79 @@
                 "tab": "Harness",
                 "groups": [
                   {
-                    "group": "Harness documentation",
+                    "group": "Getting started",
                     "pages": [
-                      "dev/en/docs/index"
+                      "dev/en/docs/index",
+                      "dev/en/docs/quickstart",
+                      "dev/en/docs/harness/tutorial",
+                      "dev/en/docs/harness/architecture"
                     ]
                   },
                   {
-                    "group": "Quick Start",
-                    "pages": [
-                      "dev/en/docs/quickstart"
-                    ]
-                  },
-                  {
-                    "group": "Building Blocks",
+                    "group": "Agent Loop",
                     "pages": [
                       "dev/en/docs/building-blocks/agent",
-                      "dev/en/docs/building-blocks/message-and-event",
-                      "dev/en/docs/building-blocks/middleware",
                       "dev/en/docs/building-blocks/model",
+                      "dev/en/docs/building-blocks/message-and-event",
+                      "dev/en/docs/building-blocks/tool",
+                      "dev/en/docs/building-blocks/middleware",
                       {
                         "group": "Permission",
                         "pages": [
                           "dev/en/docs/building-blocks/permission-system",
                           "dev/en/docs/building-blocks/capability-grant"
                         ]
-                      },
-                      "dev/en/docs/building-blocks/tool",
-                      "dev/en/docs/building-blocks/context"
+                      }
                     ]
                   },
                   {
-                    "group": "Harness",
+                    "group": "Context and memory",
                     "pages": [
-                      "dev/en/docs/harness/architecture",
+                      "dev/en/docs/building-blocks/context",
                       "dev/en/docs/harness/context",
+                      "dev/en/docs/harness/context-tutorial",
+                      "dev/en/docs/harness/memory"
+                    ]
+                  },
+                  {
+                    "group": "Workspace and execution environment",
+                    "pages": [
                       "dev/en/docs/harness/workspace",
-                      "dev/en/docs/harness/session-log",
-                      "dev/en/docs/harness/memory",
                       "dev/en/docs/harness/filesystem",
-                      "dev/en/docs/harness/sandbox",
-                      "dev/en/docs/harness/subagent",
+                      "dev/en/docs/harness/sandbox"
+                    ]
+                  },
+                  {
+                    "group": "Skills and planning",
+                    "pages": [
                       "dev/en/docs/harness/skill",
-                      "dev/en/docs/harness/plan-mode",
+                      "dev/en/docs/harness/skill-tutorial",
+                      "dev/en/docs/harness/plan-mode"
+                    ]
+                  },
+                  {
+                    "group": "SubAgent",
+                    "pages": [
+                      "dev/en/docs/harness/subagent",
+                      "dev/en/docs/harness/subagent/define",
+                      "dev/en/docs/harness/subagent/background-tasks",
+                      "dev/en/docs/harness/subagent/reuse",
+                      "dev/en/docs/harness/subagent/remote",
+                      "dev/en/docs/harness/subagent/streaming"
+                    ]
+                  },
+                  {
+                    "group": "Sessions and state",
+                    "pages": [
+                      "dev/en/docs/harness/state",
+                      "dev/en/docs/harness/session-log"
+                    ]
+                  },
+                  {
+                    "group": "Applications and production",
+                    "pages": [
                       "dev/en/docs/harness/channel",
-                      "dev/en/docs/harness/jev/index"
+                      "dev/en/docs/others/going-to-production"
                     ]
                   },
                   {
@@ -139,8 +168,8 @@
                     "pages": [
                       "dev/en/docs/change-log",
                       "dev/en/docs/others/release-notes",
-                      "dev/en/docs/others/going-to-production",
-                      "dev/en/docs/others/faq"
+                      "dev/en/docs/others/faq",
+                      "dev/en/docs/harness/jev/index"
                     ]
                   }
                 ]
@@ -152,27 +181,42 @@
                     "group": "Getting started",
                     "pages": [
                       "dev/en/docs/durable/index",
-                      "dev/en/docs/durable/quickstart"
+                      "dev/en/docs/durable/quickstart",
+                      "dev/en/docs/durable/integrate",
+                      "dev/en/docs/durable/concepts"
                     ]
                   },
                   {
-                    "group": "Core features",
+                    "group": "Core concepts",
                     "pages": [
                       "dev/en/docs/durable/core/execution-model",
+                      "dev/en/docs/durable/core/public-api"
+                    ]
+                  },
+                  {
+                    "group": "Task management",
+                    "pages": [
                       "dev/en/docs/durable/core/turn-controls",
                       "dev/en/docs/durable/core/interactions",
-                      "dev/en/docs/durable/core/events",
+                      "dev/en/docs/durable/core/events"
+                    ]
+                  },
+                  {
+                    "group": "Durable execution",
+                    "pages": [
+                      "dev/en/docs/durable/core/model-execution",
                       "dev/en/docs/durable/core/async-tools",
                       "dev/en/docs/durable/core/tool-bindings",
                       "dev/en/docs/durable/core/checkpoints",
-                      "dev/en/docs/durable/core/model-execution",
-                      "dev/en/docs/durable/core/public-api",
                       "dev/en/docs/durable/core/retry"
                     ]
                   },
                   {
                     "group": "Super Agent",
                     "pages": [
+                      "dev/en/docs/durable/super-agent/index",
+                      "dev/en/docs/durable/super-agent/tutorial",
+                      "dev/en/docs/durable/examples/support-ticket",
                       "dev/en/docs/durable/super-agent/orchestration",
                       "dev/en/docs/durable/super-agent/jobs",
                       "dev/en/docs/durable/super-agent/remote-workers"
@@ -192,13 +236,13 @@
                   {
                     "group": "Failure recovery",
                     "pages": [
-                      "dev/en/docs/durable/recovery"
+                      "dev/en/docs/durable/recovery",
+                      "dev/en/docs/durable/failover"
                     ]
                   },
                   {
-                    "group": "Example applications",
+                    "group": "Examples and reference",
                     "pages": [
-                      "dev/en/docs/durable/examples/support-ticket",
                       "dev/en/docs/durable/examples/catalog"
                     ]
                   }
@@ -391,50 +435,79 @@
                 "tab": "Harness",
                 "groups": [
                   {
-                    "group": "Harness documentation",
+                    "group": "Getting started",
                     "pages": [
-                      "v2.1.0-beta2/en/docs/index"
+                      "v2.1.0-beta2/en/docs/index",
+                      "v2.1.0-beta2/en/docs/quickstart",
+                      "v2.1.0-beta2/en/docs/harness/tutorial",
+                      "v2.1.0-beta2/en/docs/harness/architecture"
                     ]
                   },
                   {
-                    "group": "Quick Start",
-                    "pages": [
-                      "v2.1.0-beta2/en/docs/quickstart"
-                    ]
-                  },
-                  {
-                    "group": "Building Blocks",
+                    "group": "Agent Loop",
                     "pages": [
                       "v2.1.0-beta2/en/docs/building-blocks/agent",
-                      "v2.1.0-beta2/en/docs/building-blocks/message-and-event",
-                      "v2.1.0-beta2/en/docs/building-blocks/middleware",
                       "v2.1.0-beta2/en/docs/building-blocks/model",
+                      "v2.1.0-beta2/en/docs/building-blocks/message-and-event",
+                      "v2.1.0-beta2/en/docs/building-blocks/tool",
+                      "v2.1.0-beta2/en/docs/building-blocks/middleware",
                       {
                         "group": "Permission",
                         "pages": [
                           "v2.1.0-beta2/en/docs/building-blocks/permission-system",
                           "v2.1.0-beta2/en/docs/building-blocks/capability-grant"
                         ]
-                      },
-                      "v2.1.0-beta2/en/docs/building-blocks/tool",
-                      "v2.1.0-beta2/en/docs/building-blocks/context"
+                      }
                     ]
                   },
                   {
-                    "group": "Harness",
+                    "group": "Context and memory",
                     "pages": [
-                      "v2.1.0-beta2/en/docs/harness/architecture",
+                      "v2.1.0-beta2/en/docs/building-blocks/context",
                       "v2.1.0-beta2/en/docs/harness/context",
+                      "v2.1.0-beta2/en/docs/harness/context-tutorial",
+                      "v2.1.0-beta2/en/docs/harness/memory"
+                    ]
+                  },
+                  {
+                    "group": "Workspace and execution environment",
+                    "pages": [
                       "v2.1.0-beta2/en/docs/harness/workspace",
-                      "v2.1.0-beta2/en/docs/harness/session-log",
-                      "v2.1.0-beta2/en/docs/harness/memory",
                       "v2.1.0-beta2/en/docs/harness/filesystem",
-                      "v2.1.0-beta2/en/docs/harness/sandbox",
-                      "v2.1.0-beta2/en/docs/harness/subagent",
+                      "v2.1.0-beta2/en/docs/harness/sandbox"
+                    ]
+                  },
+                  {
+                    "group": "Skills and planning",
+                    "pages": [
                       "v2.1.0-beta2/en/docs/harness/skill",
-                      "v2.1.0-beta2/en/docs/harness/plan-mode",
+                      "v2.1.0-beta2/en/docs/harness/skill-tutorial",
+                      "v2.1.0-beta2/en/docs/harness/plan-mode"
+                    ]
+                  },
+                  {
+                    "group": "SubAgent",
+                    "pages": [
+                      "v2.1.0-beta2/en/docs/harness/subagent",
+                      "v2.1.0-beta2/en/docs/harness/subagent/define",
+                      "v2.1.0-beta2/en/docs/harness/subagent/background-tasks",
+                      "v2.1.0-beta2/en/docs/harness/subagent/reuse",
+                      "v2.1.0-beta2/en/docs/harness/subagent/remote",
+                      "v2.1.0-beta2/en/docs/harness/subagent/streaming"
+                    ]
+                  },
+                  {
+                    "group": "Sessions and state",
+                    "pages": [
+                      "v2.1.0-beta2/en/docs/harness/state",
+                      "v2.1.0-beta2/en/docs/harness/session-log"
+                    ]
+                  },
+                  {
+                    "group": "Applications and production",
+                    "pages": [
                       "v2.1.0-beta2/en/docs/harness/channel",
-                      "v2.1.0-beta2/en/docs/harness/jev/index"
+                      "v2.1.0-beta2/en/docs/others/going-to-production"
                     ]
                   },
                   {
@@ -483,8 +556,8 @@
                     "pages": [
                       "v2.1.0-beta2/en/docs/change-log",
                       "v2.1.0-beta2/en/docs/others/release-notes",
-                      "v2.1.0-beta2/en/docs/others/going-to-production",
-                      "v2.1.0-beta2/en/docs/others/faq"
+                      "v2.1.0-beta2/en/docs/others/faq",
+                      "v2.1.0-beta2/en/docs/harness/jev/index"
                     ]
                   }
                 ]
@@ -496,27 +569,42 @@
                     "group": "Getting started",
                     "pages": [
                       "v2.1.0-beta2/en/docs/durable/index",
-                      "v2.1.0-beta2/en/docs/durable/quickstart"
+                      "v2.1.0-beta2/en/docs/durable/quickstart",
+                      "v2.1.0-beta2/en/docs/durable/integrate",
+                      "v2.1.0-beta2/en/docs/durable/concepts"
                     ]
                   },
                   {
-                    "group": "Core features",
+                    "group": "Core concepts",
                     "pages": [
                       "v2.1.0-beta2/en/docs/durable/core/execution-model",
+                      "v2.1.0-beta2/en/docs/durable/core/public-api"
+                    ]
+                  },
+                  {
+                    "group": "Task management",
+                    "pages": [
                       "v2.1.0-beta2/en/docs/durable/core/turn-controls",
                       "v2.1.0-beta2/en/docs/durable/core/interactions",
-                      "v2.1.0-beta2/en/docs/durable/core/events",
+                      "v2.1.0-beta2/en/docs/durable/core/events"
+                    ]
+                  },
+                  {
+                    "group": "Durable execution",
+                    "pages": [
+                      "v2.1.0-beta2/en/docs/durable/core/model-execution",
                       "v2.1.0-beta2/en/docs/durable/core/async-tools",
                       "v2.1.0-beta2/en/docs/durable/core/tool-bindings",
                       "v2.1.0-beta2/en/docs/durable/core/checkpoints",
-                      "v2.1.0-beta2/en/docs/durable/core/model-execution",
-                      "v2.1.0-beta2/en/docs/durable/core/public-api",
                       "v2.1.0-beta2/en/docs/durable/core/retry"
                     ]
                   },
                   {
                     "group": "Super Agent",
                     "pages": [
+                      "v2.1.0-beta2/en/docs/durable/super-agent/index",
+                      "v2.1.0-beta2/en/docs/durable/super-agent/tutorial",
+                      "v2.1.0-beta2/en/docs/durable/examples/support-ticket",
                       "v2.1.0-beta2/en/docs/durable/super-agent/orchestration",
                       "v2.1.0-beta2/en/docs/durable/super-agent/jobs",
                       "v2.1.0-beta2/en/docs/durable/super-agent/remote-workers"
@@ -536,13 +624,13 @@
                   {
                     "group": "Failure recovery",
                     "pages": [
-                      "v2.1.0-beta2/en/docs/durable/recovery"
+                      "v2.1.0-beta2/en/docs/durable/recovery",
+                      "v2.1.0-beta2/en/docs/durable/failover"
                     ]
                   },
                   {
-                    "group": "Example applications",
+                    "group": "Examples and reference",
                     "pages": [
-                      "v2.1.0-beta2/en/docs/durable/examples/support-ticket",
                       "v2.1.0-beta2/en/docs/durable/examples/catalog"
                     ]
                   }
@@ -3584,50 +3672,79 @@
                 "tab": "Harness",
                 "groups": [
                   {
-                    "group": "Harness 文档",
+                    "group": "入门",
                     "pages": [
-                      "dev/zh/docs/index"
+                      "dev/zh/docs/index",
+                      "dev/zh/docs/quickstart",
+                      "dev/zh/docs/harness/tutorial",
+                      "dev/zh/docs/harness/architecture"
                     ]
                   },
                   {
-                    "group": "快速开始",
-                    "pages": [
-                      "dev/zh/docs/quickstart"
-                    ]
-                  },
-                  {
-                    "group": "核心组件",
+                    "group": "Agent Loop",
                     "pages": [
                       "dev/zh/docs/building-blocks/agent",
-                      "dev/zh/docs/building-blocks/message-and-event",
-                      "dev/zh/docs/building-blocks/middleware",
                       "dev/zh/docs/building-blocks/model",
+                      "dev/zh/docs/building-blocks/message-and-event",
+                      "dev/zh/docs/building-blocks/tool",
+                      "dev/zh/docs/building-blocks/middleware",
                       {
                         "group": "Permission",
                         "pages": [
                           "dev/zh/docs/building-blocks/permission-system",
                           "dev/zh/docs/building-blocks/capability-grant"
                         ]
-                      },
-                      "dev/zh/docs/building-blocks/tool",
-                      "dev/zh/docs/building-blocks/context"
+                      }
                     ]
                   },
                   {
-                    "group": "Harness",
+                    "group": "上下文与记忆",
                     "pages": [
-                      "dev/zh/docs/harness/architecture",
+                      "dev/zh/docs/building-blocks/context",
                       "dev/zh/docs/harness/context",
+                      "dev/zh/docs/harness/context-tutorial",
+                      "dev/zh/docs/harness/memory"
+                    ]
+                  },
+                  {
+                    "group": "工作区与执行环境",
+                    "pages": [
                       "dev/zh/docs/harness/workspace",
-                      "dev/zh/docs/harness/session-log",
-                      "dev/zh/docs/harness/memory",
                       "dev/zh/docs/harness/filesystem",
-                      "dev/zh/docs/harness/sandbox",
-                      "dev/zh/docs/harness/subagent",
+                      "dev/zh/docs/harness/sandbox"
+                    ]
+                  },
+                  {
+                    "group": "Skills 与规划",
+                    "pages": [
                       "dev/zh/docs/harness/skill",
-                      "dev/zh/docs/harness/plan-mode",
+                      "dev/zh/docs/harness/skill-tutorial",
+                      "dev/zh/docs/harness/plan-mode"
+                    ]
+                  },
+                  {
+                    "group": "SubAgent",
+                    "pages": [
+                      "dev/zh/docs/harness/subagent",
+                      "dev/zh/docs/harness/subagent/define",
+                      "dev/zh/docs/harness/subagent/background-tasks",
+                      "dev/zh/docs/harness/subagent/reuse",
+                      "dev/zh/docs/harness/subagent/remote",
+                      "dev/zh/docs/harness/subagent/streaming"
+                    ]
+                  },
+                  {
+                    "group": "会话与状态",
+                    "pages": [
+                      "dev/zh/docs/harness/state",
+                      "dev/zh/docs/harness/session-log"
+                    ]
+                  },
+                  {
+                    "group": "应用与生产",
+                    "pages": [
                       "dev/zh/docs/harness/channel",
-                      "dev/zh/docs/harness/jev/index"
+                      "dev/zh/docs/others/going-to-production"
                     ]
                   },
                   {
@@ -3676,8 +3793,8 @@
                     "pages": [
                       "dev/zh/docs/change-log",
                       "dev/zh/docs/others/release-notes",
-                      "dev/zh/docs/others/going-to-production",
-                      "dev/zh/docs/others/faq"
+                      "dev/zh/docs/others/faq",
+                      "dev/zh/docs/harness/jev/index"
                     ]
                   }
                 ]
@@ -3689,27 +3806,42 @@
                     "group": "入门",
                     "pages": [
                       "dev/zh/docs/durable/index",
-                      "dev/zh/docs/durable/quickstart"
+                      "dev/zh/docs/durable/quickstart",
+                      "dev/zh/docs/durable/integrate",
+                      "dev/zh/docs/durable/concepts"
                     ]
                   },
                   {
-                    "group": "核心功能",
+                    "group": "核心概念",
                     "pages": [
                       "dev/zh/docs/durable/core/execution-model",
+                      "dev/zh/docs/durable/core/public-api"
+                    ]
+                  },
+                  {
+                    "group": "任务管理",
+                    "pages": [
                       "dev/zh/docs/durable/core/turn-controls",
                       "dev/zh/docs/durable/core/interactions",
-                      "dev/zh/docs/durable/core/events",
+                      "dev/zh/docs/durable/core/events"
+                    ]
+                  },
+                  {
+                    "group": "持久执行",
+                    "pages": [
+                      "dev/zh/docs/durable/core/model-execution",
                       "dev/zh/docs/durable/core/async-tools",
                       "dev/zh/docs/durable/core/tool-bindings",
                       "dev/zh/docs/durable/core/checkpoints",
-                      "dev/zh/docs/durable/core/model-execution",
-                      "dev/zh/docs/durable/core/public-api",
                       "dev/zh/docs/durable/core/retry"
                     ]
                   },
                   {
                     "group": "Super Agent",
                     "pages": [
+                      "dev/zh/docs/durable/super-agent/index",
+                      "dev/zh/docs/durable/super-agent/tutorial",
+                      "dev/zh/docs/durable/examples/support-ticket",
                       "dev/zh/docs/durable/super-agent/orchestration",
                       "dev/zh/docs/durable/super-agent/jobs",
                       "dev/zh/docs/durable/super-agent/remote-workers"
@@ -3729,13 +3861,13 @@
                   {
                     "group": "故障恢复",
                     "pages": [
-                      "dev/zh/docs/durable/recovery"
+                      "dev/zh/docs/durable/recovery",
+                      "dev/zh/docs/durable/failover"
                     ]
                   },
                   {
-                    "group": "示例应用",
+                    "group": "示例与参考",
                     "pages": [
-                      "dev/zh/docs/durable/examples/support-ticket",
                       "dev/zh/docs/durable/examples/catalog"
                     ]
                   }
@@ -3928,50 +4060,79 @@
                 "tab": "Harness",
                 "groups": [
                   {
-                    "group": "Harness 文档",
+                    "group": "入门",
                     "pages": [
-                      "v2.1.0-beta2/zh/docs/index"
+                      "v2.1.0-beta2/zh/docs/index",
+                      "v2.1.0-beta2/zh/docs/quickstart",
+                      "v2.1.0-beta2/zh/docs/harness/tutorial",
+                      "v2.1.0-beta2/zh/docs/harness/architecture"
                     ]
                   },
                   {
-                    "group": "快速开始",
-                    "pages": [
-                      "v2.1.0-beta2/zh/docs/quickstart"
-                    ]
-                  },
-                  {
-                    "group": "核心组件",
+                    "group": "Agent Loop",
                     "pages": [
                       "v2.1.0-beta2/zh/docs/building-blocks/agent",
-                      "v2.1.0-beta2/zh/docs/building-blocks/message-and-event",
-                      "v2.1.0-beta2/zh/docs/building-blocks/middleware",
                       "v2.1.0-beta2/zh/docs/building-blocks/model",
+                      "v2.1.0-beta2/zh/docs/building-blocks/message-and-event",
+                      "v2.1.0-beta2/zh/docs/building-blocks/tool",
+                      "v2.1.0-beta2/zh/docs/building-blocks/middleware",
                       {
                         "group": "Permission",
                         "pages": [
                           "v2.1.0-beta2/zh/docs/building-blocks/permission-system",
                           "v2.1.0-beta2/zh/docs/building-blocks/capability-grant"
                         ]
-                      },
-                      "v2.1.0-beta2/zh/docs/building-blocks/tool",
-                      "v2.1.0-beta2/zh/docs/building-blocks/context"
+                      }
                     ]
                   },
                   {
-                    "group": "Harness",
+                    "group": "上下文与记忆",
                     "pages": [
-                      "v2.1.0-beta2/zh/docs/harness/architecture",
+                      "v2.1.0-beta2/zh/docs/building-blocks/context",
                       "v2.1.0-beta2/zh/docs/harness/context",
+                      "v2.1.0-beta2/zh/docs/harness/context-tutorial",
+                      "v2.1.0-beta2/zh/docs/harness/memory"
+                    ]
+                  },
+                  {
+                    "group": "工作区与执行环境",
+                    "pages": [
                       "v2.1.0-beta2/zh/docs/harness/workspace",
-                      "v2.1.0-beta2/zh/docs/harness/session-log",
-                      "v2.1.0-beta2/zh/docs/harness/memory",
                       "v2.1.0-beta2/zh/docs/harness/filesystem",
-                      "v2.1.0-beta2/zh/docs/harness/sandbox",
-                      "v2.1.0-beta2/zh/docs/harness/subagent",
+                      "v2.1.0-beta2/zh/docs/harness/sandbox"
+                    ]
+                  },
+                  {
+                    "group": "Skills 与规划",
+                    "pages": [
                       "v2.1.0-beta2/zh/docs/harness/skill",
-                      "v2.1.0-beta2/zh/docs/harness/plan-mode",
+                      "v2.1.0-beta2/zh/docs/harness/skill-tutorial",
+                      "v2.1.0-beta2/zh/docs/harness/plan-mode"
+                    ]
+                  },
+                  {
+                    "group": "SubAgent",
+                    "pages": [
+                      "v2.1.0-beta2/zh/docs/harness/subagent",
+                      "v2.1.0-beta2/zh/docs/harness/subagent/define",
+                      "v2.1.0-beta2/zh/docs/harness/subagent/background-tasks",
+                      "v2.1.0-beta2/zh/docs/harness/subagent/reuse",
+                      "v2.1.0-beta2/zh/docs/harness/subagent/remote",
+                      "v2.1.0-beta2/zh/docs/harness/subagent/streaming"
+                    ]
+                  },
+                  {
+                    "group": "会话与状态",
+                    "pages": [
+                      "v2.1.0-beta2/zh/docs/harness/state",
+                      "v2.1.0-beta2/zh/docs/harness/session-log"
+                    ]
+                  },
+                  {
+                    "group": "应用与生产",
+                    "pages": [
                       "v2.1.0-beta2/zh/docs/harness/channel",
-                      "v2.1.0-beta2/zh/docs/harness/jev/index"
+                      "v2.1.0-beta2/zh/docs/others/going-to-production"
                     ]
                   },
                   {
@@ -4020,8 +4181,8 @@
                     "pages": [
                       "v2.1.0-beta2/zh/docs/change-log",
                       "v2.1.0-beta2/zh/docs/others/release-notes",
-                      "v2.1.0-beta2/zh/docs/others/going-to-production",
-                      "v2.1.0-beta2/zh/docs/others/faq"
+                      "v2.1.0-beta2/zh/docs/others/faq",
+                      "v2.1.0-beta2/zh/docs/harness/jev/index"
                     ]
                   }
                 ]
@@ -4033,27 +4194,42 @@
                     "group": "入门",
                     "pages": [
                       "v2.1.0-beta2/zh/docs/durable/index",
-                      "v2.1.0-beta2/zh/docs/durable/quickstart"
+                      "v2.1.0-beta2/zh/docs/durable/quickstart",
+                      "v2.1.0-beta2/zh/docs/durable/integrate",
+                      "v2.1.0-beta2/zh/docs/durable/concepts"
                     ]
                   },
                   {
-                    "group": "核心功能",
+                    "group": "核心概念",
                     "pages": [
                       "v2.1.0-beta2/zh/docs/durable/core/execution-model",
+                      "v2.1.0-beta2/zh/docs/durable/core/public-api"
+                    ]
+                  },
+                  {
+                    "group": "任务管理",
+                    "pages": [
                       "v2.1.0-beta2/zh/docs/durable/core/turn-controls",
                       "v2.1.0-beta2/zh/docs/durable/core/interactions",
-                      "v2.1.0-beta2/zh/docs/durable/core/events",
+                      "v2.1.0-beta2/zh/docs/durable/core/events"
+                    ]
+                  },
+                  {
+                    "group": "持久执行",
+                    "pages": [
+                      "v2.1.0-beta2/zh/docs/durable/core/model-execution",
                       "v2.1.0-beta2/zh/docs/durable/core/async-tools",
                       "v2.1.0-beta2/zh/docs/durable/core/tool-bindings",
                       "v2.1.0-beta2/zh/docs/durable/core/checkpoints",
-                      "v2.1.0-beta2/zh/docs/durable/core/model-execution",
-                      "v2.1.0-beta2/zh/docs/durable/core/public-api",
                       "v2.1.0-beta2/zh/docs/durable/core/retry"
                     ]
                   },
                   {
                     "group": "Super Agent",
                     "pages": [
+                      "v2.1.0-beta2/zh/docs/durable/super-agent/index",
+                      "v2.1.0-beta2/zh/docs/durable/super-agent/tutorial",
+                      "v2.1.0-beta2/zh/docs/durable/examples/support-ticket",
                       "v2.1.0-beta2/zh/docs/durable/super-agent/orchestration",
                       "v2.1.0-beta2/zh/docs/durable/super-agent/jobs",
                       "v2.1.0-beta2/zh/docs/durable/super-agent/remote-workers"
@@ -4073,13 +4249,13 @@
                   {
                     "group": "故障恢复",
                     "pages": [
-                      "v2.1.0-beta2/zh/docs/durable/recovery"
+                      "v2.1.0-beta2/zh/docs/durable/recovery",
+                      "v2.1.0-beta2/zh/docs/durable/failover"
                     ]
                   },
                   {
-                    "group": "示例应用",
+                    "group": "示例与参考",
                     "pages": [
-                      "v2.1.0-beta2/zh/docs/durable/examples/support-ticket",
                       "v2.1.0-beta2/zh/docs/durable/examples/catalog"
                     ]
                   }
