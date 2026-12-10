@@ -347,6 +347,18 @@ class A2uiMiddlewareTest {
         assertTrue(summarized.contains("s-direct01"), summarized);
     }
 
+    @Test
+    void a2uiMiddlewareReplacesPriorClarificationToolWithoutConflict() throws Exception {
+        HarnessAgent agent =
+                buildWith(
+                        new ClarificationMiddleware(),
+                        new A2uiMiddleware(A2uiConfig.builder().askUserQuestionA2ui(true).build()));
+        AgentTool ask = agent.getDelegate().getToolkit().getTool("ask_user_question");
+        assertTrue(
+                ask.getParameters().get("properties") instanceof Map<?, ?> props
+                        && props.containsKey("mode"));
+    }
+
     private static Msg toolResultMsg(String toolName, String output) {
         return Msg.builder()
                 .role(MsgRole.TOOL)

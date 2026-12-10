@@ -16,6 +16,7 @@
 package io.agentscope.extensions.a2ui;
 
 import io.agentscope.core.middleware.MiddlewareBase;
+import io.agentscope.core.tool.AgentTool;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.extensions.a2ui.tool.AskUserQuestionTool;
 
@@ -38,6 +39,15 @@ public final class ClarificationMiddleware implements MiddlewareBase, ToolInstal
 
     @Override
     public void installTools(Toolkit toolkit) {
-        toolkit.registerTool(new AskUserQuestionTool(null, false));
+        AgentTool tool = new AskUserQuestionTool(null, false);
+        AgentTool existing = toolkit.getTool(tool.getName());
+        if (existing != null) {
+            if (!tool.getClass().isInstance(existing)) {
+                return;
+            }
+            toolkit.replaceAgentTool(tool);
+            return;
+        }
+        toolkit.registerTool(tool);
     }
 }

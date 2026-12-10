@@ -149,11 +149,15 @@ public final class A2uiMiddleware implements MiddlewareBase, ToolInstallingMiddl
      */
     private static void installUnlessTaken(Toolkit toolkit, AgentTool tool) {
         AgentTool existing = toolkit.getTool(tool.getName());
-        if (existing != null && !tool.getClass().isInstance(existing)) {
-            logger.warn(
-                    "Skip A2UI tool \"{}\": the toolkit already binds {} under that name",
-                    tool.getName(),
-                    existing.getClass().getName());
+        if (existing != null) {
+            if (!tool.getClass().isInstance(existing)) {
+                logger.warn(
+                        "Skip A2UI tool \"{}\": the toolkit already binds {} under that name",
+                        tool.getName(),
+                        existing.getClass().getName());
+                return;
+            }
+            toolkit.replaceAgentTool(tool);
             return;
         }
         toolkit.registerTool(tool);
