@@ -33,6 +33,7 @@ import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolSchema;
+import io.agentscope.core.skill.SkillFilter;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.tool.SchemaOnlyTool;
 import io.agentscope.core.tool.ToolMergeMode;
@@ -229,6 +230,69 @@ class HarnessSkillMiddlewareContextIsolationTest {
         assertTrue(
                 catalog.getTextContent().contains("Alice private description"),
                 "the first request after compaction should start with the catalog before history");
+    }
+
+    @Test
+    void emptyCatalogNoteTracksVisibleSkillsAcrossRequests() throws IOException {
+        var toolkit = new Toolkit();
+        var repository =
+                new WorkspaceSkillRepository(
+                        new LocalFilesystem(workspace), "skills", "workspace", false);
+        var middleware = new HarnessSkillMiddleware(List.of(repository), toolkit);
+        Agent agent = mock(Agent.class);
+        when(agent.getToolkit()).thenReturn(toolkit);
+        var empty = RuntimeContext.builder().build();
+        String note =
+                "No skills are available for this request. Do not call load_skill_through_path.";
+        assertEquals(note, skillsMaterial(middleware, agent, empty));
+
+        Path directory = Files.createDirectories(workspace.resolve("skills/example"));
+        Files.writeString(
+                directory.resolve("SKILL.md"),
+                "---\nname: example\ndescription: Example skill\n---\nbody");
+        var filtered = RuntimeContext.builder().build();
+        filtered.put(SkillFilter.class, SkillFilter.none());
+        assertEquals(note, skillsMaterial(middleware, agent, filtered));
+
+        var visible = RuntimeContext.builder().build();
+        String material = skillsMaterial(middleware, agent, visible);
+        assertTrue(material.contains("<name>example</name>"));
+        assertFalse(material.contains(note));
+        assertTrue(middleware.runtime().currentCatalog(filtered).ids().isEmpty());
+    }
+
+    @Test
+    void emptyCatalogIsSilentWhenLoaderIsHiddenOrOverridden() {
+        var toolkit = new Toolkit();
+        var middleware = new HarnessSkillMiddleware(List.of(), toolkit);
+        Agent agent = mock(Agent.class);
+        when(agent.getToolkit()).thenReturn(toolkit);
+        var external =
+                new SchemaOnlyTool(
+                        ToolSchema.builder()
+                                .name("load_skill_through_path")
+                                .description("external")
+                                .parameters(Map.of("type", "object"))
+                                .build());
+        for (var request :
+                List.of(
+                        new ToolRequestConfig(Map.of(), ToolMergeMode.EXTERNAL_ONLY),
+                        new ToolRequestConfig(
+                                Map.of("load_skill_through_path", external),
+                                ToolMergeMode.MERGE_EXTERNAL_PRIORITY))) {
+            var context = RuntimeContext.builder().toolRequestConfig(request).build();
+            assertEquals("", skillsMaterial(middleware, agent, context));
+        }
+    }
+
+    private static String skillsMaterial(
+            HarnessSkillMiddleware middleware, Agent agent, RuntimeContext context) {
+        assertEquals("system", middleware.onSystemPrompt(agent, context, "system").block());
+        return context.get(WorkspaceContextMaterials.class).items().stream()
+                .filter(item -> "harness:skills".equals(item.sourceId()))
+                .findFirst()
+                .orElseThrow()
+                .content();
     }
 
     private void writeSkill(String tenant, String name, String description, String body)

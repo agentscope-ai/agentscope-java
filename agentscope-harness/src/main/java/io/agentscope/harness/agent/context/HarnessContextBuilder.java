@@ -519,7 +519,11 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
 
     private static String materialKind(ContextItem item) {
         return switch (item.placement()) {
-            case SYSTEM -> "harness_instructions";
+            case SYSTEM -> {
+                // Empty-catalog guidance depends on the current request's visible tools and skills.
+                if (SKILL_CATALOG_SOURCE_ID.equals(item.sourceId())) yield SESSION_STATE;
+                yield "harness_instructions";
+            }
             case RUNTIME -> {
                 // The session id and date are framework control state, not business runtime data.
                 if (SESSION_STATE_SOURCE_ID.equals(item.sourceId())) yield SESSION_STATE;
