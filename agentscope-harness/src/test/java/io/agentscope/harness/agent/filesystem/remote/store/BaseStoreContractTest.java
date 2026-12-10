@@ -108,6 +108,16 @@ class BaseStoreContractTest {
     }
 
     @Test
+    void search_maxLimitReturnsRemainingItemsAfterOffset() {
+        BaseStore store = newStore();
+        List<String> ns = List.of("page");
+        store.put(ns, "a", Map.of());
+        store.put(ns, "b", Map.of());
+
+        assertEquals(List.of(store.get(ns, "b")), store.search(ns, Integer.MAX_VALUE, 1));
+    }
+
+    @Test
     void search_includesChildNamespaceItems() {
         BaseStore store = newStore();
 
