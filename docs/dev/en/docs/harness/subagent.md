@@ -488,6 +488,8 @@ caller
         └─ AGENT_END                              ← parent done
 ```
 
+Nested synchronous local delegation forwards lifecycle and intermediate events to the outermost streaming caller. Each event retains the originating instance's `source`. For a grandchild, the parent-session segment is its immediate parent's session. Use the full `source` as an opaque grouping key.
+
 ### Using `streamEvents()` (recommended)
 
 ```java
