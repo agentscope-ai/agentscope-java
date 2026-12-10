@@ -157,6 +157,7 @@ HarnessAgent agent = HarnessAgent.builder()
 | `renderTimeout` | `90s` | Wall-clock timeout for one render run; interrupts the sub-agent and reports the last rejection |
 | `appendPreference` | `null` | Static UI preference appended to both host and render sub-agent system prompts |
 | `askUserQuestionA2ui` | `false` | Default mode for `ask_user_question` when `mode` is omitted: `false` suspends with plain `{"questions":[...]}` JSON, `true` compiles an A2UI form envelope |
+| `returnDirect` | `false` | When `true`, sets `returnDirect = true` on `a2ui_render` so a successful render skips the closing host-LLM call and emits the envelope directly as the closing `ASSISTANT` message |
 
 ### Remote and Local Catalog Loading (`catalogResource`)
 

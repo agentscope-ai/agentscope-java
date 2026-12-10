@@ -21,6 +21,7 @@ import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.middleware.AgentInput;
@@ -135,7 +136,7 @@ public final class A2uiMiddleware implements MiddlewareBase, ToolInstallingMiddl
                         catalog,
                         new A2uiSurfaceRegistry(config, stateStore::get),
                         renderModel::get);
-        installUnlessTaken(toolkit, new A2uiRenderTool(renderer));
+        installUnlessTaken(toolkit, new A2uiRenderTool(renderer, config.returnDirect()));
         installUnlessTaken(
                 toolkit, new AskUserQuestionTool(renderer, config.askUserQuestionA2ui()));
     }
@@ -210,35 +211,47 @@ public final class A2uiMiddleware implements MiddlewareBase, ToolInstallingMiddl
         return out;
     }
 
-    /** @return the message with each successful {@code a2ui_render} result replaced by prose */
+    /** @return the message with each successful {@code a2ui_render} result (or synthesized
+     *     {@code returnDirect} assistant envelope) replaced by prose */
     private static Msg summarizeWithin(Msg msg) {
         if (msg == null || msg.getContent() == null) {
             return msg;
         }
         List<ContentBlock> content = msg.getContent();
         List<ContentBlock> rebuilt = null;
+        boolean assistantMsg = msg.getRole() == MsgRole.ASSISTANT;
         for (int i = 0; i < content.size(); i++) {
-            if (!(content.get(i) instanceof ToolResultBlock result)
-                    || !A2uiConstants.TOOL_RENDER.equals(result.getName())) {
-                continue;
+            ContentBlock block = content.get(i);
+            Optional<A2uiEnvelope> envelope;
+            if (block instanceof ToolResultBlock result
+                    && A2uiConstants.TOOL_RENDER.equals(result.getName())) {
+                envelope = A2uiEnvelopeUtils.extractEnvelope(result);
+                if (envelope.isEmpty()) {
+                    continue; // error results and non-A2UI text stay as they are
+                }
+                if (rebuilt == null) {
+                    rebuilt = new ArrayList<>(content);
+                }
+                rebuilt.set(
+                        i,
+                        ToolResultBlock.builder()
+                                .id(result.getId())
+                                .name(result.getName())
+                                .metadata(result.getMetadata())
+                                .state(result.getState())
+                                .executionDetails(result.getExecutionDetails())
+                                .output(TextBlock.builder().text(describe(envelope.get())).build())
+                                .build());
+            } else if (assistantMsg && block instanceof TextBlock textBlock) {
+                envelope = A2uiEnvelopeUtils.extractEnvelope(textBlock.getText());
+                if (envelope.isEmpty()) {
+                    continue;
+                }
+                if (rebuilt == null) {
+                    rebuilt = new ArrayList<>(content);
+                }
+                rebuilt.set(i, TextBlock.builder().text(describe(envelope.get())).build());
             }
-            Optional<A2uiEnvelope> envelope = A2uiEnvelopeUtils.extractEnvelope(result);
-            if (envelope.isEmpty()) {
-                continue; // error results and non-A2UI text stay as they are
-            }
-            if (rebuilt == null) {
-                rebuilt = new ArrayList<>(content);
-            }
-            rebuilt.set(
-                    i,
-                    ToolResultBlock.builder()
-                            .id(result.getId())
-                            .name(result.getName())
-                            .metadata(result.getMetadata())
-                            .state(result.getState())
-                            .executionDetails(result.getExecutionDetails())
-                            .output(TextBlock.builder().text(describe(envelope.get())).build())
-                            .build());
         }
         return rebuilt == null ? msg : msg.withContent(rebuilt);
     }

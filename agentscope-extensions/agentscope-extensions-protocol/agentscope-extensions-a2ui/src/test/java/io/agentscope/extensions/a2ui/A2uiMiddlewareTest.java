@@ -307,6 +307,46 @@ class A2uiMiddlewareTest {
         assertTrue(errorText.contains("mode"), errorText);
     }
 
+    @Test
+    void returnDirectConfigFlagsRenderToolAndReasoningSummarizesAssistantEnvelope()
+            throws Exception {
+        HarnessAgent defaultAgent = buildWith(new A2uiMiddleware());
+        assertFalse(
+                defaultAgent.getDelegate().getToolkit().getTool("a2ui_render").isReturnDirect());
+
+        HarnessAgent directAgent =
+                buildWith(new A2uiMiddleware(A2uiConfig.builder().returnDirect(true).build()));
+        assertTrue(directAgent.getDelegate().getToolkit().getTool("a2ui_render").isReturnDirect());
+
+        String envelope =
+                """
+                {"messages":[{"version":"1.0","createSurface":{"surfaceId":"s-direct01",\
+                "catalogId":"https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",\
+                "components":[{"id":"root","component":"Text","text":"Hi"}]}}]}\
+                """;
+        Msg assistantEnvelope =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(TextBlock.builder().text(envelope).build())
+                        .build();
+        AtomicReference<ReasoningInput> seen = new AtomicReference<>();
+        new A2uiMiddleware(A2uiConfig.builder().returnDirect(true).build())
+                .onReasoning(
+                        null,
+                        RuntimeContext.empty(),
+                        new ReasoningInput(List.of(assistantEnvelope), List.of(), null),
+                        input -> {
+                            seen.set(input);
+                            return Flux.empty();
+                        })
+                .blockLast();
+
+        assertTrue(assistantEnvelope.getTextContent().contains("createSurface"));
+        String summarized = seen.get().messages().get(0).getTextContent();
+        assertFalse(summarized.contains("createSurface"), summarized);
+        assertTrue(summarized.contains("s-direct01"), summarized);
+    }
+
     private static Msg toolResultMsg(String toolName, String output) {
         return Msg.builder()
                 .role(MsgRole.TOOL)

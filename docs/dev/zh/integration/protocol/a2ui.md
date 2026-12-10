@@ -157,6 +157,7 @@ HarnessAgent agent = HarnessAgent.builder()
 | `renderTimeout` | `90s` | 单次渲染的墙钟超时预算，超时后自动中断子 Agent 并返回最后一次校验拒绝原因 |
 | `appendPreference` | `null` | 追加到宿主 Agent 与渲染子 Agent 系统提示词的全局 UI 偏好（仅传入静态配置文本，勿拼接用户输入） |
 | `askUserQuestionA2ui` | `false` | `ask_user_question` 未显式指定 `mode` 时的默认输出形态：`false` 默认返回 `{"questions":[...]}` 纯 JSON，`true` 默认返回 A2UI 表单 Envelope |
+| `returnDirect` | `false` | 设为 `true` 时，为 `a2ui_render` 开启 `returnDirect = true`：渲染成功后跳过主模型收尾推理，直接将生成的 Envelope 作为闭合 `ASSISTANT` 消息输出 |
 
 ### 远程与本地 Catalog 加载行为（`catalogResource`）
 

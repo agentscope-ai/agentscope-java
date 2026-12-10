@@ -39,6 +39,7 @@ public final class A2uiConfig {
     private final String appendPreference;
     private final Set<String> catalogComponents;
     private final boolean askUserQuestionA2ui;
+    private final boolean returnDirect;
 
     private A2uiConfig(Builder builder) {
         this.catalogId = builder.catalogId;
@@ -52,6 +53,7 @@ public final class A2uiConfig {
         this.appendPreference = builder.appendPreference;
         this.catalogComponents = builder.catalogComponents;
         this.askUserQuestionA2ui = builder.askUserQuestionA2ui;
+        this.returnDirect = builder.returnDirect;
     }
 
     public static A2uiConfig defaults() {
@@ -138,6 +140,15 @@ public final class A2uiConfig {
     }
 
     /**
+     * Whether {@code a2ui_render} sets {@code returnDirect = true} so a successful render becomes
+     * the closing assistant message directly without a follow-up LLM call ({@code false} by
+     * default).
+     */
+    public boolean returnDirect() {
+        return returnDirect;
+    }
+
+    /**
      * Renders {@link #appendPreference()} as a prompt block, or an empty string when unset.
      * Shared by the main-agent system prompt ({@link A2uiMiddleware}) and the render sub-agent
      * system prompt ({@link A2uiRenderManager}).
@@ -166,6 +177,7 @@ public final class A2uiConfig {
         private String appendPreference = null;
         private Set<String> catalogComponents = null;
         private boolean askUserQuestionA2ui = false;
+        private boolean returnDirect = false;
 
         private Builder() {}
 
@@ -270,6 +282,16 @@ public final class A2uiConfig {
          */
         public Builder askUserQuestionA2ui(boolean askUserQuestionA2ui) {
             this.askUserQuestionA2ui = askUserQuestionA2ui;
+            return this;
+        }
+
+        /**
+         * When {@code true}, {@code a2ui_render} declares {@code returnDirect = true}: a successful
+         * render skips the closing host-LLM call and {@code ReActAgent} emits the envelope directly
+         * as the closing assistant message. Defaults to {@code false}.
+         */
+        public Builder returnDirect(boolean returnDirect) {
+            this.returnDirect = returnDirect;
             return this;
         }
 

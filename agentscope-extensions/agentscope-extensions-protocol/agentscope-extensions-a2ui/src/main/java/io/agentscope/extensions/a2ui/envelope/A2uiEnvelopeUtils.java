@@ -64,6 +64,12 @@ public final class A2uiEnvelopeUtils {
                         .filter(block -> block instanceof TextBlock)
                         .map(block -> ((TextBlock) block).getText())
                         .collect(Collectors.joining());
+        return extractEnvelope(text);
+    }
+
+    /** Extracts the envelope from raw JSON text; same lenient contract as {@link
+     * #extractEnvelope(Msg)}. */
+    public static Optional<A2uiEnvelope> extractEnvelope(String text) {
         if (text == null || !text.strip().startsWith("{")) {
             return Optional.empty();
         }

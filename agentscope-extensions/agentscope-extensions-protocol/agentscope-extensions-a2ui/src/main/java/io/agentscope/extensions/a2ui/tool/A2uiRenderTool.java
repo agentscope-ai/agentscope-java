@@ -32,9 +32,20 @@ import reactor.core.publisher.Mono;
 public class A2uiRenderTool implements AgentTool {
 
     private final A2uiRenderer renderer;
+    private final boolean returnDirect;
 
     public A2uiRenderTool(A2uiRenderer renderer) {
+        this(renderer, false);
+    }
+
+    public A2uiRenderTool(A2uiRenderer renderer, boolean returnDirect) {
         this.renderer = renderer;
+        this.returnDirect = returnDirect;
+    }
+
+    @Override
+    public boolean isReturnDirect() {
+        return returnDirect;
     }
 
     @Override
