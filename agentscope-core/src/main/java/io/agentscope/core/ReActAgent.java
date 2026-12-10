@@ -1131,6 +1131,12 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 ctx.getThreadId(),
                                 ctx.getTurnId(),
                                 control.runId());
+        // Let framework internals that run without a Reactor Context — request preparation,
+        // compaction, overflow recovery — publish to this call's event stream the way tools
+        // do through AgentEventEmitter.CONTEXT_KEY. Always this call's own publisher: a child
+        // agent's rc is copied from its parent and would otherwise inherit the parent's.
+        // Resolved lazily, so the sink bound later in doCall() is picked up.
+        ctx.put(AgentEventEmitter.class, (AgentEventEmitter) scope::publishEvent);
         // Per-call tool request config (immutable tool difference, external tools + merge mode).
         // The shared toolkit field is never copied and never mutated; the per-call difference is
         // carried on the scope's toolRequestConfig and composed with the shared toolkit on demand.
