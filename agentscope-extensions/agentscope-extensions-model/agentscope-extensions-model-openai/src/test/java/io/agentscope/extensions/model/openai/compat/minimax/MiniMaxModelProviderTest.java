@@ -74,6 +74,16 @@ class MiniMaxModelProviderTest {
     }
 
     @Test
+    void resolvesM4ContextWindow() {
+        Model model =
+                new MiniMaxModelProvider()
+                        .create(
+                                "minimax:MiniMax-M4",
+                                ModelCreationContext.builder().apiKey("test-minimax-key").build());
+        assertEquals(1_000_000, model.getContextWindowSize());
+    }
+
+    @Test
     void createDisablesNativeStructuredOutputByDefault() {
         MiniMaxModelProvider provider = new MiniMaxModelProvider();
 
