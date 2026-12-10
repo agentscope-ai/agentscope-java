@@ -58,6 +58,14 @@ public interface AgentEventEmitter {
     String FORWARDING_CONTEXT_KEY = "agentscope.agent.event.forwarding.emitter";
 
     /**
+     * Reactor Context key for this call's internal event publisher ({@code scope::publishEvent}),
+     * read by framework internals inside the call chain (request preparation, compaction).
+     * Unlike {@link #CONTEXT_KEY} (a raw {@code FluxSink::next}) it stamps the execution identity,
+     * notifies {@code ON_AGENT_EVENT} middleware and honours the external emitter fallback.
+     */
+    String CALL_PUBLISHER_CONTEXT_KEY = "agentscope.agent.event.call.publisher";
+
+    /**
      * Emits an {@link AgentEvent} into the parent's {@code streamEvents()} stream.
      *
      * <p>This method is safe to call from any thread; the underlying {@code FluxSink.next} is
@@ -93,5 +101,18 @@ public interface AgentEventEmitter {
             return Optional.empty();
         }
         return Optional.ofNullable(ctx.getOrDefault(FORWARDING_CONTEXT_KEY, null));
+    }
+
+    /**
+     * Retrieves this call's internal event publisher from the Reactor Context, if present.
+     *
+     * @param ctx the current Reactor subscriber context
+     * @return an {@link Optional} containing the publisher, or empty outside a call pipeline
+     */
+    static Optional<AgentEventEmitter> fromCallPublisherContext(ContextView ctx) {
+        if (ctx == null || !ctx.hasKey(CALL_PUBLISHER_CONTEXT_KEY)) {
+            return Optional.empty();
+        }
+        return Optional.ofNullable(ctx.getOrDefault(CALL_PUBLISHER_CONTEXT_KEY, null));
     }
 }

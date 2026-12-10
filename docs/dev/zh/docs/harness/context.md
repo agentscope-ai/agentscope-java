@@ -463,6 +463,43 @@ try (HarnessAgent agent = builder.build()) {
 
 如果可选材料的默认取舍顺序不适合业务，可以进一步配置 `contextSelectionPolicy`；它只决定可省略材料的顺序，不能移除 System 或 `required` 内容。通常先精简来源返回值、减少无关工具 Schema，再调整这类策略，会更容易理解和维护。
 
+<span id="压缩生命周期事件" />
+
+### 显示压缩进度
+
+会话摘要本身就是一次模型调用，耗时可能不亚于一次推理。`context_build` 要等它结束才会发出，只依赖该事件的界面无法区分"正在长压缩"和"Agent 卡住"。因此每次压缩都会在同一个 `streamEvents` 流中、在触发压缩的那一轮回复之前，通过两个自定义事件告知进度：
+
+- `context_compaction_started`：触发阈值满足后立即发出，早于记忆抽取和摘要调用。字段：`compactionId`、`beforeMsgCount`、`beforeTokenCount`。
+- `context_compaction_finished`：压缩结束时发出。额外包含 `status`：`completed`、`failed`（摘要模型报错）或 `cancelled`（调用被取消）。压缩成功时还会带上 `afterMsgCount` 和 `afterTokenCount`。
+
+```java
+agent.streamEvents(request, ctx)
+        .doOnNext(event -> {
+            if (event instanceof CustomEvent custom) {
+                switch (custom.getName()) {
+                    case "context_compaction_started" ->
+                            view.showStatus("正在压缩上下文…");
+                    case "context_compaction_finished" -> {
+                        Map<String, Object> value = custom.getValue();
+                        if ("completed".equals(value.get("status"))) {
+                            Object after = value.get("afterMsgCount");
+                            view.showStatus(after == null
+                                    ? "已压缩 " + value.get("beforeMsgCount") + " 条消息"
+                                    : "已压缩 " + value.get("beforeMsgCount")
+                                            + " → " + after + " 条消息");
+                        } else {
+                            view.showStatus("压缩" + value.get("status"));
+                        }
+                    }
+                    default -> { }
+                }
+            }
+        })
+        .blockLast();
+```
+
+普通压缩、溢出恢复以及直接经压缩中间件触发的压缩都会发出这两个事件，与是否启用原生日志无关。消息数不含 System 前缀，token 数是扣除固定输入开销后的净值（均按所配置的估算器计算）。压缩完成时若估算器抛错，`afterMsgCount`/`afterTokenCount` 可能缺席。`completed` 只表示压缩计算流程正常走完——事件可能早于 journal 提交对应记录，应视作进度信号而非持久化确认。摘要模型超时记为 `failed`，不是 `cancelled`。`failed` 只表示本次压缩失败；普通摘要失败时，中间件仍可用原输入继续推理。`cancelled` 在取消路径上发出，面向其他订阅者或事后排查——发起取消的客户端自己大概率看不到它。未知事件名应忽略，与其他自定义事件一致。
+
 ## 相关文档
 
 - [工作区](/dev/zh/docs/harness/workspace)：组织项目规则、知识和记忆文件。

@@ -443,6 +443,43 @@ try (HarnessAgent agent = agentBuilder.build()) {
 
 The default native Thread journal stores this as `context/build`. Decode the record's payload with `SessionEvent.data()` and read its `event.value.context_manifest` object. Use `agent.threadJournal(ctx)` to inspect a past session and correlate the record with its session, turn, and run. See [Session operations, events, and recovery](/dev/en/docs/harness/session-log) for log access. A Manifest cannot replay full prompts or restore a session. Source IDs can contain filenames, so apply your application's access controls when exporting diagnostic records.
 
+<span id="compaction-lifecycle-events" />
+
+### Show compaction progress
+
+A conversation summary is a model call of its own and can take as long as a reasoning step. `context_build` arrives only after it finishes, so an interface that waits for it cannot tell a long compaction from a stalled agent. Each compaction therefore announces itself in the same `streamEvents` stream as two custom events, both before the reply of the turn that triggered it:
+
+- `context_compaction_started` — emitted once the trigger is met, before the memory flush and the summary call. Value: `compactionId`, `beforeMsgCount`, `beforeTokenCount`.
+- `context_compaction_finished` — emitted when the compaction ends. Adds `status`: `completed`, `failed` (the summary model errored) or `cancelled` (the call was cancelled). A completed compaction also carries `afterMsgCount` and `afterTokenCount`.
+
+```java
+agent.streamEvents(request, ctx)
+        .doOnNext(event -> {
+            if (event instanceof CustomEvent custom) {
+                switch (custom.getName()) {
+                    case "context_compaction_started" ->
+                            view.showStatus("Compacting conversation…");
+                    case "context_compaction_finished" -> {
+                        Map<String, Object> value = custom.getValue();
+                        if ("completed".equals(value.get("status"))) {
+                            Object after = value.get("afterMsgCount");
+                            view.showStatus(after == null
+                                    ? "Compacted " + value.get("beforeMsgCount") + " messages"
+                                    : "Compacted " + value.get("beforeMsgCount")
+                                            + " → " + after + " messages");
+                        } else {
+                            view.showStatus("Compaction " + value.get("status"));
+                        }
+                    }
+                    default -> { }
+                }
+            }
+        })
+        .blockLast();
+```
+
+The events cover ordinary compaction, overflow recovery and compaction triggered directly from the compaction middleware, with or without native logging. Message counts exclude the System prefix, and token counts are net of the fixed input overhead (both under the configured estimator). `afterMsgCount`/`afterTokenCount` are absent when the estimator fails on a completed compaction. `completed` means the compaction computation ran to its end — the event may arrive before the journal has committed its records, so treat it as progress, not as durable confirmation. A summary-model timeout is reported as `failed`, not `cancelled`. `failed` only reports that this compaction attempt failed; on an ordinary summary failure the middleware can still continue reasoning with the original input. `cancelled` is emitted on the cancellation path and is intended for other subscribers or post-hoc inspection — the client that initiated the cancellation may never see it. Unknown event names should be ignored, as with any custom event.
+
 <span id="related-pages" />
 
 See [Workspace](/dev/en/docs/harness/workspace) for material loading, [Memory](/dev/en/docs/harness/memory) for durable knowledge, and [Plan mode](/dev/en/docs/harness/plan-mode) for planning state and tools.
