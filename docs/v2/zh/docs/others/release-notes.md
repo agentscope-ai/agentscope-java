@@ -14,6 +14,10 @@ en_link: /v2/en/docs/others/release-notes
 
 文件系统支持的 `WorkspaceMessageBus` 队列将以 `{id}.payload` 和 `{id}.ready` 发布条目，不再只使用单个 `{id}.json` 文件（[#3281](https://github.com/agentscope-ai/agentscope-java/pull/3281)）。旧版消费实例只扫描 `.json`，看不到新版条目。使用共享后端时，应先升级全部队列消费实例，再让新版生产实例发布消息；也可以在滚动升级期间暂停队列流量。
 
+### 变更
+
+- 工具异常现在遵循 `ExecutionConfig.maxAttempts`，未指定重试谓词时使用 `RETRYABLE_ERRORS`，默认仍只执行一次。已有多次尝试配置可能在瞬态故障后重复产生副作用，请仅对可安全重复的操作启用重试。超时按每次尝试计算，总耗时还包括退避时间。启用重试时，流式输出会缓冲至该次尝试完成，失败尝试的输出会被丢弃（[#2830](https://github.com/agentscope-ai/agentscope-java/pull/2830)）。
+
 ---
 
 ## 2.0.4
