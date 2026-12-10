@@ -23,6 +23,7 @@ import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.event.AgentEventEmitter;
 import io.agentscope.core.journal.JournalException;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
@@ -469,8 +470,12 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                                                     workspaceManager, compactModel, flushPrompt)
                                             : null,
                                     tokenCounter,
-                                    toolResultTokenCounter);
-                    // Copies may retain message IDs. Only an unchanged view can become durable;
+                                    toolResultTokenCounter,
+                                    rc.get(
+                                            AgentEventEmitter
+                                                    .class)); // Copies may retain message IDs. Only
+                    // an unchanged view can become
+                    // durable;
                     // matching IDs alone must not persist hook-edited content or metadata.
                     boolean canCommit = sameSerializedHistory(canonical, conversation);
                     // Cap before the shared compactor decides what to preserve or summarize.
