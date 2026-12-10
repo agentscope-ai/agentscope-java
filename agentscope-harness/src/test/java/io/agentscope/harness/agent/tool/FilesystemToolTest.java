@@ -245,6 +245,28 @@ class FilesystemToolTest {
     }
 
     @Test
+    void listFiles_absoluteBackendPaths_areReportedAsEntryNames() {
+        when(filesystem.ls(RT, "/root/workspace"))
+                .thenReturn(
+                        LsResult.success(
+                                List.of(FileInfo.ofFile("/root/workspace/analysis.md", 2314, ""))));
+
+        ToolResultBlock result = tool.listFiles(RT, "/root/workspace");
+        assertEquals(ToolResultState.SUCCESS, result.getState());
+        assertTrue(textOf(result).contains("[FILE] analysis.md"), textOf(result));
+        assertFalse(textOf(result).contains("/root/workspace/"), textOf(result));
+    }
+
+    @Test
+    void listFiles_rootEntry_keepsSlashAsName() {
+        when(filesystem.ls(RT, "/")).thenReturn(LsResult.success(List.of(FileInfo.ofDir("/", ""))));
+
+        ToolResultBlock result = tool.listFiles(RT, "/");
+        assertEquals(ToolResultState.SUCCESS, result.getState());
+        assertTrue(textOf(result).contains("[DIR]  /"), textOf(result));
+    }
+
+    @Test
     void readFile_omittedOffsetAndLimit_defaultToZero() {
         when(filesystem.read(eq(RT), eq("f.txt"), eq(0), eq(0)))
                 .thenReturn(ReadResult.success(new FileData("hello", "utf-8")));

@@ -474,7 +474,9 @@ public class FilesystemTool {
     @Tool(
             name = "list_files",
             readOnly = true,
-            description = "List files and directories at the given path.")
+            description =
+                    "List files and directories at the given path. Entries are names relative to"
+                            + " the listed directory.")
     public ToolResultBlock listFiles(
             RuntimeContext runtimeContext,
             @ToolParam(name = "path", description = "Directory path to list") String path) {
@@ -491,12 +493,33 @@ public class FilesystemTool {
                 boundedListing(
                         infos.stream()
                                 .map(
-                                        f ->
-                                                (f.isDirectory() ? "[DIR]  " : "[FILE] ")
-                                                        + f.path()
-                                                        + (f.isDirectory()
-                                                                ? ""
-                                                                : " (" + f.size() + " bytes)")),
+                                        f -> {
+                                            // Like `ls`, report the entry name relative to the
+                                            // listed directory. Backends differ: local returns
+                                            // workspace-relative paths, sandbox returns absolute
+                                            // paths. Taking the last segment makes both consistent.
+                                            String name = f.path();
+                                            while (name.endsWith("/")) {
+                                                name = name.substring(0, name.length() - 1);
+                                            }
+                                            int slash =
+                                                    Math.max(
+                                                            name.lastIndexOf('/'),
+                                                            name.lastIndexOf('\\'));
+                                            if (slash >= 0) {
+                                                name = name.substring(slash + 1);
+                                            }
+                                            if (name.isEmpty()) {
+                                                // A root entry ("/", "///") must keep a usable
+                                                // name.
+                                                name = "/";
+                                            }
+                                            return (f.isDirectory() ? "[DIR]  " : "[FILE] ")
+                                                    + name
+                                                    + (f.isDirectory()
+                                                            ? ""
+                                                            : " (" + f.size() + " bytes)");
+                                        }),
                         infos.size(),
                         MAX_LISTING_ENTRIES,
                         "entries"));

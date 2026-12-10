@@ -26,6 +26,20 @@ en_link: /dev/en/docs/harness/filesystem
 
 > `filesystem(...)` 与 `abstractFilesystem(...)` 互斥；后者是给完全自管文件系统的逃生口，正常用法不需要。
 
+## 两种 agent 可见的文件系统 profile
+
+`HarnessAgent` 根据配置的后端推导下面两种 profile 之一（`AgentFilesystemProfile.AUTO`，可用 `agentFilesystemProfile(...)` 覆盖）：
+
+| Profile | agent 可见的 `workspaceFs` | 框架内部 `platformFs` | metadata 是否出现在 agent 路径空间 |
+|---------|----------------------------|-----------------------|-----------------------------------|
+| Shell workspace（模式 2 和 3） | 同一个真实工作区 / 沙箱后端，文件工具与 shell 共用 | 带路由的文件系统，仅供框架服务使用 | 否 |
+| Virtual routed（模式 1） | 带路由的 `CompositeFilesystem` | 与 `workspaceFs` 相同 | 是，作为虚拟路径 |
+
+- **Shell workspace。** shell 命令是任意程序：路径出现在命令参数、脚本、配置文件、环境变量乃至二进制里，任何包装层都无法可靠地为它改写 metadata 路由。因此文件工具、产物投递和 shell 使用同一个真实文件系统、同一套路径写法。`memory/`、`skills/`、`plans/`、`AGENTS.md`、`MEMORY.md` 等 metadata **不能**通过文件工具或 shell 访问；它们由 `memory_search` / `memory_get` / `memory_save`、技能加载、计划工具和上下文注入提供，`AGENTS.md` 内容会作为项目规则注入。`CompositeFilesystem` 退为框架内部的 metadata 命名空间路由，服务于 `WorkspaceManager`、记忆、技能、计划和会话/任务服务。不做工作区前缀到 `.` 的重写：文件工具和 shell 把同样的路径原样交给同一真实文件系统。列工作区根目录只会列出工作区，不会列出容器根。
+- **Virtual routed。** 没有 shell 后端时不存在两套路径语义的问题。带路由的 `CompositeFilesystem` 就是 agent 看到的唯一文件系统，metadata 路径是普通的虚拟路径。`.` 表示工作区根；`/` 仍是 backend 显式的虚拟/容器根。
+
+本机 overlay 的 namespace 与 `PathPolicy` 行为不变：工作区相对键仍按用户 / 会话隔离，绝对路径仍按 `LocalFsMode` 校验。
+
 ---
 
 ### 模式 1：共享存储（`RemoteFilesystemSpec`）

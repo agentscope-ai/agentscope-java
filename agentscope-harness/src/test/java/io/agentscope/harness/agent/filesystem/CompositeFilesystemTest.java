@@ -23,15 +23,20 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.journal.AtomicJournalStorage;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.filesystem.model.FileData;
 import io.agentscope.harness.agent.filesystem.model.FileInfo;
 import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
+import io.agentscope.harness.agent.filesystem.model.GrepResult;
+import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -253,5 +258,81 @@ class CompositeFilesystemTest {
         assertTrue(jsonPaths.contains("tools.json"));
         assertFalse(
                 jsonPaths.contains("AGENTS.md"), "AGENTS.md must not match *.json: " + jsonPaths);
+    }
+
+    @Test
+    void lsDotUsesTheWorkspaceRootAndNeverMapsItToTheContainerRoot() {
+        AbstractFilesystem defaultBackend = mock(AbstractFilesystem.class);
+        when(defaultBackend.ls(CTX, ".")).thenReturn(LsResult.success(List.of()));
+        when(defaultBackend.ls(CTX, "/")).thenReturn(LsResult.success(List.of()));
+        CompositeFilesystem composite =
+                new CompositeFilesystem(
+                        defaultBackend, Map.of("memory/", mock(AbstractFilesystem.class)));
+
+        composite.ls(CTX, ".");
+        verify(defaultBackend).ls(CTX, ".");
+        verify(defaultBackend, never()).ls(CTX, "/");
+
+        // "/" is the backend's explicit virtual/container root, not the workspace root.
+        composite.ls(CTX, "/");
+        verify(defaultBackend).ls(CTX, "/");
+    }
+
+    @Test
+    void dotPrefixedPathResolvesToTheSameExactFileRoute() {
+        AbstractFilesystem routeBackend = mock(AbstractFilesystem.class);
+        when(routeBackend.read(CTX, "/AGENTS.md", 0, 100))
+                .thenReturn(ReadResult.success(new FileData("rules", "utf-8")));
+        CompositeFilesystem composite =
+                new CompositeFilesystem(
+                        mock(AbstractFilesystem.class), Map.of("AGENTS.md", routeBackend));
+
+        assertSame(routeBackend, composite.filesystemFor("./AGENTS.md"));
+        assertEquals("rules", composite.read(CTX, "./AGENTS.md", 0, 100).fileData().content());
+        verify(routeBackend).read(CTX, "/AGENTS.md", 0, 100);
+    }
+
+    @Test
+    void grepGlobAndListSeeTheWholeVirtualTreeIncludingRoutes() throws Exception {
+        Path workspace = tmp.resolve("workspace");
+        Path memory = tmp.resolve("memory");
+        Path exact = tmp.resolve("exact");
+        Files.createDirectories(workspace);
+        Files.createDirectories(memory);
+        Files.createDirectories(exact);
+        Files.writeString(workspace.resolve("local.txt"), "marker in workspace");
+        Files.writeString(exact.resolve("AGENTS.md"), "marker in exact route");
+        Files.writeString(memory.resolve("note.md"), "marker in prefix route");
+
+        LocalFilesystem defaultBackend = new LocalFilesystem(workspace, true, 10, null);
+        LocalFilesystem memoryRoute = new LocalFilesystem(memory, true, 10, null);
+        LocalFilesystem exactRoute = new LocalFilesystem(exact, true, 10, null);
+        Map<String, AbstractFilesystem> routes = new LinkedHashMap<>();
+        routes.put("AGENTS.md", exactRoute);
+        routes.put("memory/", memoryRoute);
+        CompositeFilesystem composite = new CompositeFilesystem(defaultBackend, routes);
+
+        GrepResult grep = composite.grep(CTX, "marker", ".", null);
+        assertTrue(grep.isSuccess(), "grep must succeed across the virtual tree");
+        List<String> grepPaths = grep.matches().stream().map(m -> m.path()).toList();
+        assertTrue(hasPathEndingWith(grepPaths, "local.txt"), grepPaths.toString());
+        assertTrue(hasPathEndingWith(grepPaths, "AGENTS.md"), grepPaths.toString());
+        assertTrue(hasPathEndingWith(grepPaths, "memory/note.md"), grepPaths.toString());
+
+        GlobResult glob = composite.glob(CTX, "**/*.md", ".");
+        assertTrue(glob.isSuccess(), "glob must succeed across the virtual tree");
+        List<String> globPaths = glob.matches().stream().map(FileInfo::path).toList();
+        assertTrue(hasPathEndingWith(globPaths, "AGENTS.md"), globPaths.toString());
+        assertTrue(hasPathEndingWith(globPaths, "memory/note.md"), globPaths.toString());
+
+        List<String> lsPaths =
+                composite.ls(CTX, ".").entries().stream().map(FileInfo::path).toList();
+        assertTrue(hasPathEndingWith(lsPaths, "local.txt"), lsPaths.toString());
+        assertTrue(hasPathEndingWith(lsPaths, "AGENTS.md"), lsPaths.toString());
+        assertTrue(hasPathEndingWith(lsPaths, "memory/"), lsPaths.toString());
+    }
+
+    private static boolean hasPathEndingWith(List<String> paths, String suffix) {
+        return paths.stream().anyMatch(p -> p.endsWith(suffix));
     }
 }

@@ -168,7 +168,11 @@ class HarnessAgentIntegrationExampleTest {
             assertTrue(
                     combined.contains(agentsPersona),
                     "AGENTS.md should appear under workspace hook");
-            assertTrue(combined.contains("memory_context") || combined.contains("MEMORY.md"));
+            assertTrue(
+                    combined.contains("memory_context")
+                            || combined.contains("MEMORY.md")
+                            || combined.contains("harness:memory"),
+                    "memory should be injected as context; model saw: " + combined);
             assertTrue(combined.contains(memoryNote));
             assertTrue(
                     combined.contains("domain_knowledge_context")
