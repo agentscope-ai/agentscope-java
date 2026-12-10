@@ -23,6 +23,7 @@ import io.agentscope.core.message.UserMessage;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.IsolationScope;
 import io.agentscope.harness.agent.sandbox.impl.docker.DockerFilesystemSpec;
+import io.agentscope.harness.agent.sandbox.snapshot.LocalSnapshotSpec;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
@@ -40,7 +41,8 @@ import java.nio.file.Path;
  *   <li><b>Cross-call recovery</b> — files created in the sandbox by one call are visible in
  *       the next call for the same user.</li>
  *   <li><b>Host workspace projection</b> — {@code AGENTS.md}, {@code skills/}, etc. are synced
- *       from the host into the sandbox at each start, content-hash-gated.</li>
+ *       from the host into the sandbox; cold starts without a restored snapshot always
+ *       re-project, while preserved workspaces can skip unchanged content.</li>
  * </ol>
  *
  * <p><b>Prerequisites:</b>
@@ -78,6 +80,7 @@ public class WorkspaceSandboxExample {
         System.out.println("=".repeat(60) + "\n");
 
         Path workspace = Files.createTempDirectory("agentscope-sandbox-example");
+        Path snapshots = Files.createTempDirectory("agentscope-sandbox-snapshots");
 
         Files.writeString(
                 workspace.resolve("AGENTS.md"),
@@ -99,6 +102,7 @@ public class WorkspaceSandboxExample {
                         .filesystem(
                                 new DockerFilesystemSpec()
                                         .image("ubuntu:24.04")
+                                        .snapshotSpec(new LocalSnapshotSpec(snapshots.toString()))
                                         .isolationScope(IsolationScope.USER))
                         .build();
 

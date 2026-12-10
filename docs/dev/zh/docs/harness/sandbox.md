@@ -89,6 +89,8 @@ spec.isolationScope(IsolationScope.SESSION);
 - 容器没了 → 拿快照重新起一个，恢复工作区
 - 没快照 → 按 `WorkspaceSpec` 全量初始化（冷启动）
 
+冷启动会重新注入宿主工作区投影（`AGENTS.md`、技能及其他配置的静态资产），即使内容 hash 没变。默认 `NoopSnapshotSpec` 不保留已删除容器内生成的文件；若要恢复这些运行时文件，需要配置持久化快照。
+
 快照存到哪里取决于你配的 `snapshotSpec`：
 
 | 选项 | 适合 |

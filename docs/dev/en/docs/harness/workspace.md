@@ -282,8 +282,8 @@ HarnessAgent agent = HarnessAgent.builder()
 ```
 
 - **How it loads**: when the sandbox starts, the framework tars the workspace's "static assets" (`AGENTS.md`, `skills/`, `subagents/`, `knowledge/`, plus other projection roots) and hydrates them into `/workspace` inside the container. `AGENTS.md` etc. still follow the two-layer read (sandbox first, host template fallback).
-- **Dedup & incremental**: projections are compared by content hash; unchanged → skip; changed files are rewritten incrementally with SHA-256.
-- **Runtime data**: `MEMORY.md`, `memory/`, `agents/<id>/...` all live inside the sandbox; sandbox snapshots preserve them — the next `call()` with the same `sessionId` restores `node_modules`, `pip install` results, and everything else.
+- **Projection reuse**: projections are compared by content hash; a preserved workspace can skip unchanged content. A fresh workspace without a restored snapshot always receives the current projection.
+- **Runtime data**: `MEMORY.md`, `memory/`, `agents/<id>/...` all live inside the sandbox. Configure a persistent snapshot such as `LocalSnapshotSpec` to restore these files, `node_modules`, and `pip install` results after container recreation. The default `NoopSnapshotSpec` does not preserve runtime files.
 - **Best practice**: keep code execution / shell out of the host. The host only carries the workspace "seed" (team-git-synced persona + shared skills + knowledge). This is the default mode for running untrusted code in production.
 
 **Mode 3 · Local + shell (default `LocalFilesystemSpec` or no `filesystem(...)`) — direct read / write**
