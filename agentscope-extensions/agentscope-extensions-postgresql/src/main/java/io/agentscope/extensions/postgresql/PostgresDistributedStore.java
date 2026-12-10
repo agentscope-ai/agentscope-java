@@ -52,7 +52,9 @@ import javax.sql.DataSource;
  * </ul>
  *
  * <p>The target database must already exist; schema and tables are created automatically by
- * default.
+ * default. On a live deployment with an existing workspace table, apply the concurrent prefix
+ * index migration documented by {@link PostgresBaseStore} before startup to avoid a blocking
+ * index build.
  *
  * @deprecated Use {@code io.agentscope.extensions.jdbc.JdbcDistributedStore} from the
  * {@code agentscope-extensions-jdbc} module instead. The new module provides a unified

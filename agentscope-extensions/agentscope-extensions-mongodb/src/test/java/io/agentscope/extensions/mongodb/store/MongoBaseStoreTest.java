@@ -39,6 +39,8 @@ import com.mongodb.WriteError;
 import com.mongodb.client.FindIterable;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.model.Collation;
+import com.mongodb.client.model.Filters;
 import com.mongodb.client.model.FindOneAndUpdateOptions;
 import com.mongodb.client.result.DeleteResult;
 import com.mongodb.client.result.UpdateResult;
@@ -48,6 +50,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Stream;
 import org.bson.BsonDocument;
 import org.bson.BsonInt32;
 import org.bson.BsonString;
@@ -56,6 +59,10 @@ import org.bson.conversions.Bson;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import org.mockito.stubbing.Answer;
@@ -79,6 +86,7 @@ class MongoBaseStoreTest {
         when(mongoDatabase.getCollection(anyString())).thenReturn(collection);
 
         when(collection.find(any(Bson.class))).thenReturn(findIterable);
+        when(findIterable.collation(any())).thenReturn(findIterable);
         when(findIterable.projection(any())).thenReturn(findIterable);
         when(findIterable.sort(any())).thenReturn(findIterable);
         when(findIterable.skip(anyInt())).thenReturn(findIterable);
@@ -273,6 +281,86 @@ class MongoBaseStoreTest {
         assertEquals(2, items.size());
         assertEquals("a", items.get(0).key());
         assertEquals("b", items.get(1).key());
+
+        // One namespace, exact match: a child namespace must not leak into the page.
+        ArgumentCaptor<Bson> filter = ArgumentCaptor.forClass(Bson.class);
+        verify(collection).find(filter.capture());
+        String rendered = filter.getValue().toBsonDocument().toJson();
+        assertTrue(rendered.contains("\"namespace\""), rendered);
+        assertFalse(rendered.contains("$gte"), rendered);
+    }
+
+    @Test
+    void listKeysReturnsKeysFromIdPrefixRange() {
+        ArrayList<Document> docs =
+                new ArrayList<>(
+                        List.of(
+                                new Document("key", "/memory/a.md"),
+                                new Document("key", "/memory/b.md")));
+        when(findIterable.into(any())).thenReturn(docs);
+
+        List<String> keys = store.listKeys(List.of("ws"), "/memory/", 100, 0);
+
+        assertEquals(List.of("/memory/a.md", "/memory/b.md"), keys);
+    }
+
+    @ParameterizedTest
+    @MethodSource("listKeysPrefixBounds")
+    void listKeysUsesExactUtf8PrefixRange(
+            List<String> namespace, String namespacePath, String prefix, String upper) {
+        store.listKeys(namespace, prefix, 10, 0);
+
+        ArgumentCaptor<Bson> filter = ArgumentCaptor.forClass(Bson.class);
+        verify(collection).find(filter.capture());
+        Bson namespaceFilter = Filters.eq("namespace", namespacePath);
+        Bson lower = Filters.gte("_id", namespacePath + (prefix == null ? "" : prefix));
+        Bson expected =
+                upper == null
+                        ? Filters.and(namespaceFilter, lower)
+                        : Filters.and(namespaceFilter, lower, Filters.lt("_id", upper));
+        assertEquals(expected.toBsonDocument(), filter.getValue().toBsonDocument());
+
+        ArgumentCaptor<Collation> collation = ArgumentCaptor.forClass(Collation.class);
+        verify(findIterable).collation(collation.capture());
+        assertEquals("simple", collation.getValue().getLocale());
+    }
+
+    private static Stream<Arguments> listKeysPrefixBounds() {
+        String max = "\uDBFF\uDFFF";
+        List<String> ns = List.of("ws");
+        String nsPath = "ws\u001F";
+        return Stream.of(
+                Arguments.of(ns, nsPath, "/memory/", nsPath + "/memory0"),
+                Arguments.of(ns, nsPath, "/memory/" + max + max, nsPath + "/memory0"),
+                Arguments.of(ns, nsPath, "\uD7FF", nsPath + "\uE000"),
+                Arguments.of(ns, nsPath, "\uFFFF", nsPath + "\uD800\uDC00"),
+                Arguments.of(ns, nsPath, "\uD800\uDC00", nsPath + "\uD800\uDC01"),
+                Arguments.of(ns, nsPath, max, "ws "),
+                Arguments.of(List.of(), "\u001F", "", " "),
+                Arguments.of(List.of(""), "", max + max, null),
+                Arguments.of(List.of(""), "", "", null),
+                Arguments.of(List.of(""), "", null, null));
+    }
+
+    @Test
+    void getManyReturnsRequestedOrderAndSkipsMissing() {
+        ArrayList<Document> docs =
+                new ArrayList<>(
+                        List.of(
+                                new Document("key", "a")
+                                        .append("value", new Document("x", "1"))
+                                        .append("version", 3L),
+                                new Document("key", "b")
+                                        .append("value", new Document("x", "2"))
+                                        .append("version", 4L)));
+        when(findIterable.into(any())).thenReturn(docs);
+
+        List<StoreItem> items = store.getMany(List.of("ws"), List.of("b", "missing", "a"));
+
+        assertEquals(2, items.size());
+        assertEquals("b", items.get(0).key());
+        assertEquals(4L, items.get(0).version());
+        assertEquals("a", items.get(1).key());
     }
 
     @Test

@@ -116,20 +116,36 @@ public interface JdbcStoreDialect {
     }
 
     /**
-     * Returns the SQL to list items whose namespace_path matches a {@code LIKE} pattern.
+     * Returns the SQL to list the items of one namespace.
      *
-     * <p>Bind parameters in order: {@code (namespace_like_pattern, limit, offset)}. Projection
-     * must be {@code (item_key, value_json, version)} in that column order.
+     * <p>Bind parameters in order: {@code (namespace_path, limit, offset)}. Projection must be
+     * {@code (item_key, value_json, version)} in that column order.
      *
-     * <p>The default uses {@code ESCAPE '!'} (universal across MySQL, PostgreSQL, SQLite, H2 and
-     * avoids the backslash-vs-{@code standard_conforming_strings} pitfalls) and
-     * {@code ORDER BY item_key} to match {@link InMemoryStore}'s
-     * sort behavior. The {@code item_key} sort approximates the in-memory implementation's
-     * compound-key sort closely enough for paging.
+     * <p>The default uses {@code ORDER BY item_key} to match {@link InMemoryStore}'s sort
+     * behavior.
      */
     default String getSearchSql() {
         return "SELECT item_key, value_json, version FROM %s"
-                + " WHERE namespace_path LIKE ? ESCAPE '!'"
+                + " WHERE namespace_path = ?"
+                + " ORDER BY item_key LIMIT ? OFFSET ?";
+    }
+
+    /**
+     * Returns the SQL to list item keys under a namespace and key prefix, without reading values.
+     *
+     * <p>Bind parameters in order:
+     * {@code (namespace_path, item_key_like_pattern, limit, offset)}. Projection must be
+     * {@code (item_key)} in that column order.
+     *
+     * <p>A directory listing only needs the keys under one prefix. Reading {@code value_json} for
+     * every row in the namespace is what made listing grow with the whole workspace instead of with
+     * the directory; {@code item_key LIKE 'prefix%'} is a primary-key prefix range on
+     * {@code (namespace_path, item_key)}.
+     */
+    default String getListKeysSql() {
+        return "SELECT item_key FROM %s"
+                + " WHERE namespace_path = ?"
+                + " AND item_key LIKE ? ESCAPE '!'"
                 + " ORDER BY item_key LIMIT ? OFFSET ?";
     }
 

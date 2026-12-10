@@ -50,5 +50,10 @@
             <version>3.47.1.0</version>
             <optional>true</optional>
         </dependency>
+        <dependency>
+            <groupId>com.mysql</groupId>
+            <artifactId>mysql-connector-j</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 </project>

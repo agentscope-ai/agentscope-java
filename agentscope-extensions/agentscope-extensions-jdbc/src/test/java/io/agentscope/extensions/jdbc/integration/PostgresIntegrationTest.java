@@ -33,7 +33,10 @@ import io.agentscope.harness.agent.sandbox.SandboxLease;
 import io.agentscope.harness.agent.sandbox.snapshot.RemoteSnapshotClient;
 import java.io.ByteArrayInputStream;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -65,6 +68,56 @@ class PostgresIntegrationTest {
             new PostgreSQLContainer<>("postgres:16").withDatabaseName("agentscope");
 
     record TestState(String value) implements State {}
+
+    @Test
+    @DisplayName("00: KV literal prefix paging and ordered batched reads")
+    void kvPrefixAndBatchReadContracts() throws Exception {
+        DataSource ds = createDataSource();
+        var store = JdbcDistributedStore.create(ds).baseStore();
+        List<String> ns = List.of("prefix-contract");
+        String prefix = "/%_!\\";
+        List<String> keys = List.of(prefix + "A", prefix + "a", prefix + "\u00e4");
+        for (String key : keys) {
+            store.put(ns, key, Map.of("key", key));
+        }
+        store.put(ns, "/xy!\\wrong", Map.of());
+        store.put(List.of("prefix-contract", "child"), prefix + "child", Map.of());
+        // PostgreSQL preserves the configured collation, rather than Java's string order.
+        // Sort independent input values in the database to check that contract and paging.
+        List<String> orderedKeys = new ArrayList<>();
+        try (Connection conn = ds.getConnection();
+                PreparedStatement stmt =
+                        conn.prepareStatement(
+                                "SELECT value FROM (VALUES (CAST(? AS TEXT)), (CAST(? AS TEXT)),"
+                                    + " (CAST(? AS TEXT))) AS expected(value) ORDER BY value")) {
+            for (int i = 0; i < keys.size(); i++) {
+                stmt.setString(i + 1, keys.get(i));
+            }
+            try (ResultSet result = stmt.executeQuery()) {
+                while (result.next()) {
+                    orderedKeys.add(result.getString(1));
+                }
+            }
+        }
+        assertEquals(orderedKeys, store.listKeys(ns, prefix, Integer.MAX_VALUE, 0));
+        assertEquals(List.of(orderedKeys.get(1)), store.listKeys(ns, prefix, 1, 1));
+        assertEquals(List.of(orderedKeys.get(0)), store.listKeys(ns, prefix, 1, -1));
+        assertEquals(List.of(), store.listKeys(ns, prefix, Integer.MAX_VALUE, Integer.MAX_VALUE));
+        assertEquals(List.of(), store.listKeys(ns, prefix, 0, 0));
+        List<String> requested = new ArrayList<>();
+        for (int i = 0; i < 1001; i++) {
+            requested.add(i % 4 == 0 ? "missing" : keys.get(i % 3));
+        }
+        var found = store.getMany(ns, requested);
+        assertEquals(
+                requested.stream().filter(key -> !key.equals("missing")).toList(),
+                found.stream().map(StoreItem::key).toList());
+        for (StoreItem item : found) {
+            assertEquals(item.key(), item.value().get("key"));
+            assertEquals(1L, item.version());
+        }
+        assertEquals(List.of(), store.getMany(ns, List.of()));
+    }
 
     @Test
     @DisplayName("01: AbstractJdbcDialect.from detects PostgreSQL")
@@ -136,12 +189,24 @@ class PostgresIntegrationTest {
             stmt.execute("ALTER TABLE agentscope_sessions DROP COLUMN version");
         }
 
-        IllegalStateException exception =
-                assertThrows(
-                        IllegalStateException.class, () -> AbstractJdbcDialect.from(ds).build());
+        try {
+            IllegalStateException exception =
+                    assertThrows(
+                            IllegalStateException.class,
+                            () -> AbstractJdbcDialect.from(ds).build());
 
-        assertTrue(exception.getMessage().contains("version"), exception.getMessage());
-        assertTrue(exception.getMessage().contains("agentscope_sessions"), exception.getMessage());
+            assertTrue(exception.getMessage().contains("version"), exception.getMessage());
+            assertTrue(
+                    exception.getMessage().contains("agentscope_sessions"), exception.getMessage());
+        } finally {
+            // The container is shared by all tests; restore even if an assertion fails.
+            try (Connection conn = ds.getConnection();
+                    Statement stmt = conn.createStatement()) {
+                stmt.execute(
+                        "ALTER TABLE agentscope_sessions ADD COLUMN version BIGINT NOT NULL DEFAULT"
+                                + " 0");
+            }
+        }
     }
 
     @Test

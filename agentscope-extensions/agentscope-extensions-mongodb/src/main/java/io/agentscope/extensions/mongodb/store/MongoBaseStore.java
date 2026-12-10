@@ -20,6 +20,7 @@ import com.mongodb.MongoCommandException;
 import com.mongodb.MongoWriteException;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.model.Collation;
 import com.mongodb.client.model.Filters;
 import com.mongodb.client.model.FindOneAndUpdateOptions;
 import com.mongodb.client.model.IndexOptions;
@@ -36,6 +37,7 @@ import io.agentscope.extensions.mongodb.MongoKeyEscaper;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -61,6 +63,8 @@ public class MongoBaseStore implements BaseStore {
     private static final String FIELD_NAMESPACE = "namespace";
     private static final String FIELD_VALUE = "value";
     private static final String FIELD_VERSION = "version";
+
+    private static final Collation SIMPLE_COLLATION = Collation.builder().locale("simple").build();
 
     static final char NS_SEPARATOR = '\u001F';
 
@@ -200,32 +204,20 @@ public class MongoBaseStore implements BaseStore {
     }
 
     /**
-     * Searches for items within a namespace, including child namespaces (prefix matching).
+     * Searches for items in one namespace, by key order.
      *
-     * <p>The namespace path is encoded with a trailing separator so that a range query
-     * {@code gte(nsPrefix)} / {@code lt(nsPrefix + \uFFFF)} matches both the exact namespace
-     * and all descendant sub-namespaces, consistent with {@code InMemoryStore},
-     * {@code PostgresBaseStore}, and {@code JdbcStore}.
-     *
-     * <p><b>Note:</b> the upper bound uses {@code Character.MAX_VALUE} ({@code \uFFFF}), which
-     * does not match namespace segments containing Unicode supplementary characters (code points
-     * above {@code U+FFFF}, such as emoji). This is a theoretical limitation — supplementary
-     * characters are unlikely in namespace segments — and the range query preserves full B-tree
-     * index utilisation, which a {@code $regex} prefix match would not.
+     * <p>The namespace is matched exactly, so a child namespace is a different container and does
+     * not leak into the result. Sorting by {@code key} rides the {@code (namespace, key)} index.
      */
     @Override
     public List<StoreItem> search(List<String> namespace, int limit, int offset) {
         if (limit <= 0) {
             return List.of();
         }
-        String nsPrefix = namespacePath(namespace);
+        String nsKey = namespacePath(namespace);
         List<Document> docs =
                 collection
-                        .find(
-                                Filters.and(
-                                        Filters.gte(FIELD_NAMESPACE, nsPrefix),
-                                        Filters.lt(
-                                                FIELD_NAMESPACE, nsPrefix + Character.MAX_VALUE)))
+                        .find(Filters.eq(FIELD_NAMESPACE, nsKey))
                         .sort(Sorts.ascending(FIELD_KEY))
                         .skip(Math.max(offset, 0))
                         .limit(limit)
@@ -237,6 +229,74 @@ public class MongoBaseStore implements BaseStore {
             Map<String, Object> value = parseValue(doc.get(FIELD_VALUE));
             long version = doc.containsKey(FIELD_VERSION) ? doc.getLong(FIELD_VERSION) : 0L;
             result.add(new StoreItem(key, value, version));
+        }
+        return result;
+    }
+
+    @Override
+    public List<String> listKeys(List<String> namespace, String prefix, int limit, int offset) {
+        if (limit <= 0) {
+            return List.of();
+        }
+        // _id is namespacePath + key. The namespace is pinned, so a range on _id is exactly "keys
+        // of this namespace under this prefix", and _id order is key order.
+        String nsKey = namespacePath(namespace);
+        String idPrefix = nsKey + (prefix == null ? "" : prefix);
+        String upper = prefixUpperBound(idPrefix);
+        Bson namespaceFilter = Filters.eq(FIELD_NAMESPACE, nsKey);
+        Bson lower = Filters.gte(FIELD_ID, idPrefix);
+        Bson filter =
+                upper == null
+                        ? Filters.and(namespaceFilter, lower)
+                        : Filters.and(namespaceFilter, lower, Filters.lt(FIELD_ID, upper));
+        List<Document> docs =
+                collection
+                        .find(filter)
+                        .collation(SIMPLE_COLLATION)
+                        .sort(Sorts.ascending(FIELD_ID))
+                        .skip(Math.max(offset, 0))
+                        .limit(limit)
+                        .projection(Projections.include(FIELD_KEY))
+                        .into(new ArrayList<>());
+        List<String> result = new ArrayList<>(docs.size());
+        for (Document doc : docs) {
+            String key = doc.getString(FIELD_KEY);
+            if (key != null) {
+                result.add(key);
+            }
+        }
+        return result;
+    }
+
+    @Override
+    public List<StoreItem> getMany(List<String> namespace, List<String> keys) {
+        if (keys == null || keys.isEmpty()) {
+            return List.of();
+        }
+        List<String> ids = new ArrayList<>(keys.size());
+        for (String key : keys) {
+            ids.add(itemDocId(namespace, key));
+        }
+        List<Document> docs =
+                collection
+                        .find(Filters.in(FIELD_ID, ids))
+                        .projection(Projections.include(FIELD_KEY, FIELD_VALUE, FIELD_VERSION))
+                        .into(new ArrayList<>());
+        Map<String, StoreItem> found = new HashMap<>();
+        for (Document doc : docs) {
+            String key = doc.getString(FIELD_KEY);
+            if (key == null) {
+                continue;
+            }
+            long version = doc.containsKey(FIELD_VERSION) ? doc.getLong(FIELD_VERSION) : 0L;
+            found.put(key, new StoreItem(key, parseValue(doc.get(FIELD_VALUE)), version));
+        }
+        List<StoreItem> result = new ArrayList<>(keys.size());
+        for (String key : keys) {
+            StoreItem item = found.get(key);
+            if (item != null) {
+                result.add(item);
+            }
         }
         return result;
     }
@@ -271,21 +331,45 @@ public class MongoBaseStore implements BaseStore {
         return namespacePath(namespace) + key;
     }
 
+    /** Finds the first UTF-8 bytewise string after the entire prefix range, if one exists. */
+    private static String prefixUpperBound(String prefix) {
+        for (int end = prefix.length(); end > 0; ) {
+            int codePoint = prefix.codePointBefore(end);
+            end -= Character.charCount(codePoint);
+            if (codePoint == Character.MAX_CODE_POINT) {
+                continue;
+            }
+            int next = codePoint + 1;
+            if (next == Character.MIN_SURROGATE) {
+                next = Character.MAX_SURROGATE + 1;
+            }
+            return new StringBuilder(end + 2)
+                    .append(prefix, 0, end)
+                    .appendCodePoint(next)
+                    .toString();
+        }
+        return null;
+    }
+
     /**
-     * Encodes a namespace path into a string suitable for prefix matching. Segments are joined
-     * with {@code \\u001F} (ASCII Unit Separator), and a trailing separator is appended so that
-     * range queries ({@code gte}/{@code lt}) can match both the exact namespace and all
-     * descendant sub-namespaces — consistent with {@code PostgresBaseStore} and
-     * {@code JdbcStore}.
+     * Encodes a namespace path. Every segment is followed by the ASCII unit separator (0x1F).
+     * Historically the root namespace and one empty segment shared the same encoding. Keep that
+     * address for the root so existing documents remain readable. The singleton empty segment
+     * uses the empty encoding, which no historical namespace could produce.
      *
      * @throws NullPointerException if namespace is null
      * @throws IllegalArgumentException if any segment is null or contains the separator char
      */
     private static String namespacePath(List<String> namespace) {
         Objects.requireNonNull(namespace, "namespace must not be null");
+        if (namespace.isEmpty()) {
+            return String.valueOf(NS_SEPARATOR);
+        }
+        if (namespace.size() == 1 && "".equals(namespace.get(0))) {
+            return "";
+        }
         StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < namespace.size(); i++) {
-            String segment = namespace.get(i);
+        for (String segment : namespace) {
             if (segment == null) {
                 throw new IllegalArgumentException("namespace segment must not be null");
             }
@@ -293,12 +377,8 @@ public class MongoBaseStore implements BaseStore {
                 throw new IllegalArgumentException(
                         "namespace segment must not contain the unit separator (0x1F)");
             }
-            if (i > 0) {
-                sb.append(NS_SEPARATOR);
-            }
-            sb.append(segment);
+            sb.append(segment).append(NS_SEPARATOR);
         }
-        sb.append(NS_SEPARATOR);
         return sb.toString();
     }
 

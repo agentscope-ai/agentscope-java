@@ -41,6 +41,13 @@ import javax.sql.DataSource;
  *   <li>{@link JdbcSandboxExecutionGuard} — distributed lock via the dialect's lock strategy
  * </ul>
  *
+ * <p>The {@link #baseStore()} provided here works with hybrid workspaces but is rejected by
+ * {@code RemoteFilesystemSpec.remoteOnly()}. Its MySQL and PostgreSQL prefix queries do not
+ * guarantee an indexed key range. For a remote-only SQL workspace, supply
+ * {@code io.agentscope.extensions.mysql.store.JdbcStore} (MySQL) or
+ * {@code io.agentscope.extensions.postgresql.store.PostgresBaseStore} (PostgreSQL) directly to
+ * {@code RemoteFilesystemSpec}. This restriction does not apply to the other components.
+ *
  * <h2>Usage</h2>
  *
  * <pre>{@code

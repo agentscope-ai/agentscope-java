@@ -118,6 +118,17 @@ class SqliteBaseStoreTest {
     }
 
     @Test
+    void listKeys_matchesKeyCaseAndNamespaceExactly() {
+        List<String> ns = List.of("ws");
+        store.put(ns, "/MEMORY/a.md", Map.of("c", 1));
+        store.put(ns, "/memory/b.md", Map.of("c", 2));
+        store.put(List.of("ws", "child"), "/memory/c.md", Map.of("c", 3));
+
+        assertEquals(List.of("/memory/b.md"), store.listKeys(ns, "/memory/", 10, 0));
+        assertEquals(List.of("/MEMORY/a.md", "/memory/b.md"), store.listKeys(ns, "", 10, 0));
+    }
+
+    @Test
     void dedup_scenario() {
         List<String> dedupNs = List.of("deliveries");
         String deliveryId = "gh-delivery-xyz";

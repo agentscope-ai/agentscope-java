@@ -75,6 +75,10 @@ public class SqliteBaseStore implements BaseStore, AutoCloseable {
                     )
                     """);
             stmt.execute("CREATE INDEX IF NOT EXISTS idx_store_ns ON store(namespace)");
+            // SQLite's LIKE is case-insensitive for ASCII by default, while get() uses "=".
+            // The listing must match the key exactly, or exists() sees a directory that ls()
+            // cannot.
+            stmt.execute("PRAGMA case_sensitive_like = ON");
             // Migrate older databases that predate the version column.
             if (!hasColumn("store", "version")) {
                 stmt.execute("ALTER TABLE store ADD COLUMN version INTEGER NOT NULL DEFAULT 1");
@@ -203,6 +207,37 @@ public class SqliteBaseStore implements BaseStore, AutoCloseable {
             }
         } catch (Exception e) {
             throw new RuntimeException("SqliteBaseStore.search failed", e);
+        }
+        return result;
+    }
+
+    @Override
+    public List<String> listKeys(List<String> namespace, String prefix, int limit, int offset) {
+        if (limit <= 0) {
+            return List.of();
+        }
+        String pattern =
+                (prefix == null ? "" : prefix)
+                                .replace("!", "!!")
+                                .replace("%", "!%")
+                                .replace("_", "!_")
+                        + "%";
+        List<String> result = new ArrayList<>();
+        try (PreparedStatement ps =
+                connection.prepareStatement(
+                        "SELECT key FROM store WHERE namespace=? AND key LIKE ? ESCAPE '!'"
+                                + " ORDER BY key LIMIT ? OFFSET ?")) {
+            ps.setString(1, toNs(namespace));
+            ps.setString(2, pattern);
+            ps.setInt(3, limit);
+            ps.setInt(4, Math.max(offset, 0));
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    result.add(rs.getString(1));
+                }
+            }
+        } catch (Exception e) {
+            throw new RuntimeException("SqliteBaseStore.listKeys failed", e);
         }
         return result;
     }
