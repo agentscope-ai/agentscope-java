@@ -16,8 +16,16 @@
 package io.agentscope.core.permission;
 
 import io.agentscope.core.tool.ToolBase;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -175,20 +183,43 @@ public final class PermissionEngine {
                                         toolDecision.withSuggestedRules(
                                                 tool.generateSuggestions(input)));
                             }
-                            return continueAfterToolCheck(tool, input);
+                            // A tool that asks is never answered by the ACCEPT_EDITS
+                            // working-directory auto-allow: the engine cannot tell which ASK
+                            // is safety-relevant. Explicit allow rules still apply, and the
+                            // tool's own reason for asking is what the user gets to see
+                            // (#3716).
+                            if (context.getMode() == PermissionMode.ACCEPT_EDITS) {
+                                return continueAfterToolCheck(tool, input, toolDecision);
+                            }
+                            return continueAfterToolCheck(tool, input, null);
                         })
-                .switchIfEmpty(Mono.defer(() -> continueAfterToolCheck(tool, input)));
+                .switchIfEmpty(Mono.defer(() -> continueAfterToolCheck(tool, input, null)));
     }
 
+    /**
+     * @param toolAsk the tool's own ASK decision under ACCEPT_EDITS, or {@code null}. When
+     *     present the working-directory auto-allow is skipped and, if no explicit rule decides,
+     *     this decision — carrying the tool's reason — is returned instead of the generic
+     *     default.
+     */
     private Mono<PermissionDecision> continueAfterToolCheck(
-            ToolBase tool, Map<String, Object> input) {
+            ToolBase tool, Map<String, Object> input, PermissionDecision toolAsk) {
         // 4. Allow rules
         PermissionDecision allowDecision = checkAllowRules(tool, input);
         if (allowDecision != null) {
             return Mono.just(allowDecision);
         }
 
-        // 5. BYPASS fallback
+        // 5. Mode fallbacks. ACCEPT_EDITS: a write inside a configured working directory is
+        // approved without asking — but never over a tool that asked. Placed after explicit
+        // rules and the tool's own decision so neither is overridden (#3716).
+        PermissionDecision inWorkingDirectory =
+                toolAsk == null ? acceptEditsInWorkingDirectory(tool, input) : null;
+        if (inWorkingDirectory != null) {
+            return Mono.just(inWorkingDirectory);
+        }
+
+        // 6. BYPASS fallback
         if (context.getMode() == PermissionMode.BYPASS) {
             return Mono.just(
                     PermissionDecision.builder()
@@ -198,7 +229,10 @@ public final class PermissionEngine {
                             .build());
         }
 
-        // 6. Default (ASK, or DENY under DONT_ASK)
+        // 7. Default (ASK, or DENY under DONT_ASK)
+        if (toolAsk != null) {
+            return Mono.just(toolAsk.withSuggestedRules(tool.generateSuggestions(input)));
+        }
         return Mono.just(
                 defaultDecisionAsk(tool.getName())
                         .withSuggestedRules(tool.generateSuggestions(input)));
@@ -260,6 +294,154 @@ public final class PermissionEngine {
                                         + " (accept edits mode - read-only tool)")
                         .decisionReason("Accept edits mode allows read-only operations")
                         .build();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * ACCEPT_EDITS fallback for a tool that did not decide for itself: a write whose target
+     * provably lives inside a configured working directory is auto-allowed (#2870).
+     *
+     * <p>This runs only after explicit rules and the tool's own {@code checkPermissions} — so
+     * a tool's DENY, ALLOW or ASK always wins over the mode, and a path-shaped argument can
+     * never turn a tool's refusal into an approval. The mode's contract covers <em>file
+     * edits</em>, and a path cannot establish a tool's capability: a working directory
+     * auto-allows only the tools explicitly listed in its {@link
+     * AdditionalWorkingDirectory#editTools() edit tools}, and lists none by default — a
+     * tool that merely takes a path-shaped argument keeps the default decision (#2870
+     * review). The engine also cannot resolve a relative path the way the executing tool
+     * will (its working root, or a remote/sandbox backend, is unknown here), so only an
+     * <em>absolute</em> target whose <em>real</em> location is <em>provably</em> inside the
+     * directory — symlinks resolved on the nearest ancestor that provably exists, so a link
+     * cannot lead outside, and a not-yet-created file is judged by its existing parent — is
+     * auto-allowed; entries are for tools whose writes go to that same plain filesystem
+     * target. Everything ambiguous — an unresolved link, an unreadable component, an
+     * invalid path — fails closed and falls through to the default.
+     *
+     * @return the ALLOW decision, or {@code null} when the engine should keep going
+     */
+    private PermissionDecision acceptEditsInWorkingDirectory(
+            ToolBase tool, Map<String, Object> input) {
+        if (context.getMode() != PermissionMode.ACCEPT_EDITS) {
+            return null;
+        }
+        String target = extractTargetPath(input);
+        if (target == null) {
+            return null;
+        }
+        for (AdditionalWorkingDirectory wd : context.getWorkingDirectories().values()) {
+            if (wd == null || wd.path() == null || wd.path().isBlank()) {
+                continue;
+            }
+            if (!wd.editTools().contains(tool.getName())) {
+                continue;
+            }
+            if (isContainedByWorkingDirectory(wd.path(), target)) {
+                return PermissionDecision.builder()
+                        .behavior(PermissionBehavior.ALLOW)
+                        .message(
+                                "Permission granted for "
+                                        + tool.getName()
+                                        + " (accept edits mode - target inside working"
+                                        + " directory)")
+                        .decisionReason(
+                                "Accept edits mode auto-allows the opted-in edit tool inside"
+                                        + " working directory: "
+                                        + wd.path())
+                        .build();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Whether {@code target} is really inside {@code directory}, following symbolic links.
+     *
+     * <p>Both sides are resolved to their real location, so a lexical prefix alone is not
+     * enough: {@code /allowed/link/new.txt} with {@code link} pointing outside the directory
+     * is rejected, while a link that stays inside is accepted. This is also the single
+     * fail-closed boundary for the whole decision: parsing a malformed path, an unresolvable
+     * link, an unreadable component, or a relative target — anything that leaves the real
+     * location unknown or not provably absolute — returns {@code false}, and the caller keeps
+     * going to the default decision (review of #3716).
+     */
+    private static boolean isContainedByWorkingDirectory(String directory, String target) {
+        try {
+            Path candidateRaw = Paths.get(target);
+            if (!candidateRaw.isAbsolute()) {
+                // Relative to the executing tool's own working root, which is unknown here —
+                // resolving it against the engine's CWD would judge a different target.
+                return false;
+            }
+            Path base = resolveRealLocation(Paths.get(directory));
+            Path candidate = resolveRealLocation(candidateRaw);
+            return base != null && candidate != null && candidate.startsWith(base);
+        } catch (IOException | RuntimeException unresolvable) {
+            return false;
+        }
+    }
+
+    /**
+     * Resolves the real (symlink-followed) location of {@code path}, or of its nearest
+     * <em>provably absent</em> ancestor joined with the remaining suffix. {@code null} when no
+     * such location can be proven.
+     *
+     * <p>{@code Files.exists} follows links and answers {@code false} for two very different
+     * situations: a name that is simply unused, and a name whose entry exists but whose link
+     * target cannot be resolved (a dangling symlink answers the same as a plain miss). Only
+     * the first is safe to rebuild as a plain suffix — it resolves to nothing until someone
+     * creates it, and that creation would land under the resolved ancestor. The second is
+     * ambiguous: what the link points at can appear later, anywhere, so the real location is
+     * unprovable and {@code null} is returned instead (review of #3716). A NOFOLLOW lookup
+     * tells the two apart.
+     */
+    private static Path resolveRealLocation(Path path) throws IOException {
+        Path absolute = path.toAbsolutePath().normalize();
+        Path existing = absolute;
+        Deque<Path> suffix = new ArrayDeque<>();
+        while (existing != null) {
+            if (Files.exists(existing)) {
+                Path real = existing.toRealPath();
+                for (Path segment : suffix) {
+                    real = real.resolve(segment);
+                }
+                return real.normalize();
+            }
+            // exists() == false: either the name is unused, or an entry (typically a dangling
+            // symlink) is present but its target cannot be resolved. NOFOLLOW distinguishes
+            // them: any entry at this name is ambiguity, not absence.
+            try {
+                Files.readAttributes(
+                        existing, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                return null;
+            } catch (IOException provablyAbsent) {
+                // fall through: nothing of any kind exists at this name
+            }
+            Path name = existing.getFileName();
+            if (name == null) {
+                return null;
+            }
+            suffix.addFirst(name);
+            existing = existing.getParent();
+        }
+        return null;
+    }
+
+    /**
+     * Extracts the file target a tool operates on, from the parameter names the file tools
+     * use ({@code path} / {@code file_path} / {@code filePath}); other shapes return {@code
+     * null}. This only identifies <em>where</em> the tool writes, never <em>what kind</em> of
+     * tool it is — the tool's own decision is consulted first for that.
+     */
+    private static String extractTargetPath(Map<String, Object> input) {
+        if (input == null) {
+            return null;
+        }
+        for (String key : new String[] {"path", "file_path", "filePath"}) {
+            Object value = input.get(key);
+            if (value instanceof String s && !s.isBlank()) {
+                return s;
             }
         }
         return null;
