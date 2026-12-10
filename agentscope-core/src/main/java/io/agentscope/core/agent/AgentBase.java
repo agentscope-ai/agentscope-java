@@ -457,7 +457,8 @@ public abstract class AgentBase implements Agent {
         // Bind this call's resolved per-session state to the tracked shutdown request so graceful
         // shutdown interrupts / saves the exact (userId, sessionId) session rather than the agent's
         // no-arg "most-recently-active" accessors.
-        GracefulShutdownManager.getInstance().bindRequestState(requestId, stateForCall(scope));
+        GracefulShutdownManager shutdown = GracefulShutdownManager.getInstance();
+        shutdown.bindRequestState(requestId, stateForCall(scope));
         List<Msg> acceptedInputs = inputsForCall(scope, msgs);
         RuntimeContext activeRuntime = runtimeForCall(scope);
         AgentExecutionHost host =
@@ -471,7 +472,15 @@ public abstract class AgentBase implements Agent {
                                 () ->
                                         (resumedResult == null
                                                         ? notifyPreCall(acceptedInputs, scope)
-                                                                .flatMap(doCallFn)
+                                                                .flatMap(
+                                                                        finalInputs -> {
+                                                                            shutdown
+                                                                                    .bindRequestInputs(
+                                                                                            requestId,
+                                                                                            finalInputs);
+                                                                            return doCallFn.apply(
+                                                                                    finalInputs);
+                                                                        })
                                                                 .flatMap(this::notifyPostCall)
                                                         : Mono.just(resumedResult))
                                                 .flatMap(

@@ -584,6 +584,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 .replyId(state.getReplyId())
                 .curIter(state.getCurIter())
                 .shutdownInterrupted(state.isShutdownInterrupted())
+                .shutdownInputMessageIds(state.getShutdownInputMessageIds())
                 .permissionContext(state.getPermissionContext())
                 .toolContext(state.getToolContext())
                 .tasksContext(state.getTasksContext())
@@ -2710,17 +2711,29 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     });
         }
 
+        private static boolean containsInOrder(List<String> ids, List<Msg> context) {
+            if (ids.isEmpty()) return true;
+            int matched = 0;
+            for (Msg message : context) {
+                if (message != null && ids.get(matched).equals(message.getId())) {
+                    if (++matched == ids.size()) return true;
+                }
+            }
+            return false;
+        }
+
         private Mono<Msg> doCallInner(List<Msg> msgs) {
             var recorder = InvocationRecorder.from(rc);
             if (recorder != null) {
                 var answer = recorder.modelAnswer(state);
                 if (answer != null) return Mono.just(answer);
             }
-            // Graceful-shutdown deduplication: if the agent's session was previously interrupted
-            // by shutdown, the client is likely retrying with the same user prompt that already
-            // exists in memory. Discard the duplicate input so the agent resumes purely from its
-            // saved memory context.
-            if (shutdownManager.checkAndClearShutdownInterruptedForState(state)) {
+            // Binding precedes the call body. A matching ID alone is not proof that the
+            // interrupted input was applied before the checkpoint.
+            List<String> interruptedInputIds = state.getShutdownInputMessageIds();
+            if (shutdownManager.checkAndClearShutdownInterruptedForState(state, msgs)
+                    && (interruptedInputIds == null
+                            || containsInOrder(interruptedInputIds, state.contextMutable()))) {
                 log.info(
                         "Detected shutdown-interrupted session for agent {}, discarding duplicate"
                                 + " input",
