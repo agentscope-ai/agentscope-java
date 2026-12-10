@@ -17,6 +17,7 @@ package io.agentscope.extensions.model.dashscope.formatter;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -31,8 +32,10 @@ import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.PromptCacheConfig;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeMessage;
+import io.agentscope.extensions.model.dashscope.dto.DashScopeParameters;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeToolCall;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -179,6 +182,29 @@ class DashScopeCacheControlTest {
 
         assertEquals(1, result.size());
         assertNoMarker(result.get(0));
+    }
+
+    @Test
+    @DisplayName("DashScope native applyOptions rejects non-empty PromptCacheConfig fail-fast")
+    void rejectsQwen4ExplicitPromptCacheConfig() {
+        DashScopeToolsHelper toolsHelper = new DashScopeToolsHelper();
+        DashScopeParameters params = new DashScopeParameters();
+        GenerateOptions options =
+                GenerateOptions.builder().promptCache(PromptCacheConfig.autoCache()).build();
+
+        IllegalArgumentException ex =
+                assertThrows(
+                        IllegalArgumentException.class,
+                        () -> toolsHelper.applyOptions(params, options, null));
+        assertTrue(ex.getMessage().contains("OpenAI Chat Completions"));
+        assertTrue(ex.getMessage().contains("OpenAI Responses"));
+        assertTrue(ex.getMessage().contains("Anthropic"));
+
+        // Empty PromptCacheConfig remains a no-op
+        toolsHelper.applyOptions(
+                params,
+                GenerateOptions.builder().promptCache(PromptCacheConfig.builder().build()).build(),
+                null);
     }
 
     @Test

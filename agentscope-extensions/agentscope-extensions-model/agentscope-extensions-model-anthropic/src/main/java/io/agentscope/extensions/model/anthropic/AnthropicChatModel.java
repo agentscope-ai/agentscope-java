@@ -295,6 +295,7 @@ public class AnthropicChatModel extends ChatModelBase {
 
                                 GenerateOptions effectiveOptions =
                                         GenerateOptions.mergeOptions(options, defaultOptions);
+                                AnthropicBaseFormatter.validateCacheOptions(effectiveOptions);
                                 boolean cacheControlEnabled =
                                         effectiveOptions != null
                                                 && Boolean.TRUE.equals(
@@ -302,9 +303,10 @@ public class AnthropicChatModel extends ChatModelBase {
 
                                 // Extract and apply system message
                                 // (Anthropic-specific requirement);
-                                // adds cache_control when prompt caching is enabled
+                                // adds cache_control when prompt caching or manual system
+                                // breakpoints are configured
                                 formatter.applySystemMessage(
-                                        paramsBuilder, messages, cacheControlEnabled);
+                                        paramsBuilder, messages, effectiveOptions);
 
                                 // The leading system message has been applied to the `system`
                                 // field above. Exclude it from the message body so the system
@@ -321,7 +323,15 @@ public class AnthropicChatModel extends ChatModelBase {
                                                 formatter);
                                 if (!requestScopedCaching) {
                                     List<MessageParam> formattedMessages =
-                                            formatter.format(conversationMessages);
+                                            effectiveOptions != null
+                                                            && effectiveOptions.getPromptCache()
+                                                                    != null
+                                                            && !effectiveOptions
+                                                                    .getPromptCache()
+                                                                    .isEmpty()
+                                                    ? formatter.format(
+                                                            conversationMessages, effectiveOptions)
+                                                    : formatter.format(conversationMessages);
                                     if (cacheControlEnabled) {
                                         formattedMessages =
                                                 formatter.applyCacheControl(formattedMessages);

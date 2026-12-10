@@ -45,12 +45,14 @@ import io.agentscope.core.formatter.DocumentReferenceRenderer;
 import io.agentscope.core.formatter.JsonSchema;
 import io.agentscope.core.formatter.MediaUtils;
 import io.agentscope.core.formatter.ResponseFormat;
+import io.agentscope.core.internal.PromptCacheMetadata;
 import io.agentscope.core.message.Base64Source;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.DataBlock;
 import io.agentscope.core.message.DocumentBlock;
 import io.agentscope.core.message.FileIdSource;
 import io.agentscope.core.message.ImageBlock;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.Source;
 import io.agentscope.core.message.TextBlock;
@@ -60,6 +62,7 @@ import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.URLSource;
 import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.PromptCacheConfig;
 import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.tool.search.ToolSearchTool;
@@ -76,6 +79,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Function;
 
 /**
@@ -88,6 +92,19 @@ final class ResponsesRequestMapper {
 
     // Keep inline documents consistent with MediaUtils.fileToBase64's existing limit.
     private static final long MAX_DOCUMENT_SIZE_BYTES = 50L * 1024 * 1024;
+
+    static final ResponseInputText.PromptCacheBreakpoint EXPLICIT_TEXT_BREAKPOINT =
+            ResponseInputText.PromptCacheBreakpoint.builder()
+                    .mode(JsonValue.from("explicit"))
+                    .build();
+    static final ResponseInputImage.PromptCacheBreakpoint EXPLICIT_IMAGE_BREAKPOINT =
+            ResponseInputImage.PromptCacheBreakpoint.builder()
+                    .mode(JsonValue.from("explicit"))
+                    .build();
+    static final ResponseInputFile.PromptCacheBreakpoint EXPLICIT_FILE_BREAKPOINT =
+            ResponseInputFile.PromptCacheBreakpoint.builder()
+                    .mode(JsonValue.from("explicit"))
+                    .build();
 
     private ResponsesRequestMapper() {}
 
@@ -226,6 +243,25 @@ final class ResponsesRequestMapper {
 
         if (options.getParallelToolCalls() != null) {
             builder.parallelToolCalls(options.getParallelToolCalls());
+        }
+
+        PromptCacheConfig promptCache = options.getPromptCache();
+        if (promptCache != null && !promptCache.isEmpty()) {
+            ResponseCreateParams.PromptCacheOptions.Builder pco =
+                    ResponseCreateParams.PromptCacheOptions.builder();
+            // Responses API defaults prompt_cache_options.mode to "implicit" (auto-cache);
+            // emit "explicit" whenever autoCache is not true so TTL-only or manualOnly never
+            // triggers automatic caching unexpectedly.
+            pco.mode(
+                    Boolean.TRUE.equals(promptCache.getAutoCache())
+                            ? ResponseCreateParams.PromptCacheOptions.Mode.IMPLICIT
+                            : ResponseCreateParams.PromptCacheOptions.Mode.EXPLICIT);
+            if (promptCache.getTtl() != null) {
+                pco.ttl(
+                        ResponseCreateParams.PromptCacheOptions.Ttl.of(
+                                promptCache.getTtl().getValue()));
+            }
+            builder.promptCacheOptions(pco.build());
         }
 
         if (options.getReasoningEffort() != null
@@ -384,7 +420,17 @@ final class ResponsesRequestMapper {
         }
         String ttl = asString(raw.get("ttl"));
         if (ttl != null) {
-            builder.ttl(ResponseCreateParams.PromptCacheOptions.Ttl.of(ttl).validate());
+            String trimmedTtl = ttl.strip();
+            if (trimmedTtl.isEmpty()) {
+                throw new OpenAIOfficialModelException(
+                        "prompt_cache_options.ttl must not be blank.");
+            }
+            var sdkTtl = ResponseCreateParams.PromptCacheOptions.Ttl.of(trimmedTtl);
+            // OpenAI Java SDK 的枚举未声明百炼使用的两个 TTL。
+            builder.ttl(
+                    "5m".equals(trimmedTtl) || "1h".equals(trimmedTtl)
+                            ? sdkTtl
+                            : sdkTtl.validate());
         }
         return builder.build();
     }
@@ -455,28 +501,88 @@ final class ResponsesRequestMapper {
 
     static void mapSystemMessage(Msg msg, List<ResponseInputItem> items) {
         // Msg.validateRoleContent only allows TextBlock for the SYSTEM role during construction
-        String text = collectText(msg);
-        items.add(
-                ResponseInputItem.ofEasyInputMessage(
-                        EasyInputMessage.builder()
-                                .role(EasyInputMessage.Role.SYSTEM)
-                                .content(text != null ? text : "")
-                                .build()));
+        Set<Integer> breakpointBlocks = resolveBreakpointBlocks(msg);
+        boolean markEnd = hasMessageCacheBreakpoint(msg);
+        if (!markEnd && breakpointBlocks.isEmpty()) {
+            String text = collectText(msg);
+            items.add(
+                    ResponseInputItem.ofEasyInputMessage(
+                            EasyInputMessage.builder()
+                                    .role(EasyInputMessage.Role.SYSTEM)
+                                    .content(text != null ? text : "")
+                                    .build()));
+            return;
+        }
+        List<ResponseInputContent> parts = new ArrayList<>();
+        if (!breakpointBlocks.isEmpty() && msg.getContent() != null) {
+            List<?> blocks = msg.getContent();
+            for (int i = 0; i < blocks.size(); i++) {
+                if (blocks.get(i) instanceof TextBlock tb) {
+                    ResponseInputText.Builder textBuilder =
+                            ResponseInputText.builder().text(tb.getText());
+                    if (breakpointBlocks.contains(i)) {
+                        textBuilder.promptCacheBreakpoint(EXPLICIT_TEXT_BREAKPOINT);
+                    }
+                    parts.add(ResponseInputContent.ofInputText(textBuilder.build()));
+                }
+            }
+        } else {
+            String text = collectText(msg);
+            parts.add(
+                    ResponseInputContent.ofInputText(
+                            ResponseInputText.builder()
+                                    .text(text != null ? text : "")
+                                    .promptCacheBreakpoint(EXPLICIT_TEXT_BREAKPOINT)
+                                    .build()));
+        }
+        if (markEnd && !parts.isEmpty()) {
+            int lastIdx = parts.size() - 1;
+            parts.set(lastIdx, withExplicitBreakpoint(parts.get(lastIdx)));
+        }
+        EasyInputMessage.Builder msgBuilder =
+                EasyInputMessage.builder().role(EasyInputMessage.Role.SYSTEM);
+        if (!parts.isEmpty()) {
+            msgBuilder.contentOfResponseInputMessageContentList(parts);
+        } else {
+            msgBuilder.content("");
+        }
+        items.add(ResponseInputItem.ofEasyInputMessage(msgBuilder.build()));
     }
 
     static void mapUserMessage(Msg msg, List<ResponseInputItem> items) {
         List<?> blocks = msg.getContent();
+        Set<Integer> breakpointBlocks = resolveBreakpointBlocks(msg);
+        boolean markEnd = hasMessageCacheBreakpoint(msg);
         if (blocks == null || blocks.isEmpty()) {
-            items.add(
-                    ResponseInputItem.ofEasyInputMessage(
-                            EasyInputMessage.builder()
-                                    .role(EasyInputMessage.Role.USER)
-                                    .content("")
-                                    .build()));
+            if (markEnd) {
+                items.add(
+                        ResponseInputItem.ofEasyInputMessage(
+                                EasyInputMessage.builder()
+                                        .role(EasyInputMessage.Role.USER)
+                                        .contentOfResponseInputMessageContentList(
+                                                List.of(
+                                                        ResponseInputContent.ofInputText(
+                                                                ResponseInputText.builder()
+                                                                        .text("")
+                                                                        .promptCacheBreakpoint(
+                                                                                EXPLICIT_TEXT_BREAKPOINT)
+                                                                        .build())))
+                                        .build()));
+            } else {
+                items.add(
+                        ResponseInputItem.ofEasyInputMessage(
+                                EasyInputMessage.builder()
+                                        .role(EasyInputMessage.Role.USER)
+                                        .content("")
+                                        .build()));
+            }
             return;
         }
 
-        if (blocks.size() == 1 && blocks.get(0) instanceof TextBlock tb) {
+        if (!markEnd
+                && breakpointBlocks.isEmpty()
+                && blocks.size() == 1
+                && blocks.get(0) instanceof TextBlock tb) {
             items.add(
                     ResponseInputItem.ofEasyInputMessage(
                             EasyInputMessage.builder()
@@ -487,34 +593,44 @@ final class ResponsesRequestMapper {
         }
 
         List<ResponseInputContent> parts = new ArrayList<>();
-        for (Object block : blocks) {
+        for (int i = 0; i < blocks.size(); i++) {
+            Object block = blocks.get(i);
+            ResponseInputContent part;
             if (block instanceof TextBlock tb) {
-                parts.add(
+                part =
                         ResponseInputContent.ofInputText(
-                                ResponseInputText.builder().text(tb.getText()).build()));
+                                ResponseInputText.builder().text(tb.getText()).build());
             } else if (block instanceof ImageBlock ib) {
                 String imageUrl = resolveImageUrl(ib.getSource());
-                parts.add(
+                part =
                         ResponseInputContent.ofInputImage(
                                 ResponseInputImage.builder()
                                         .imageUrl(imageUrl)
                                         .detail(ResponseInputImage.Detail.of("auto"))
-                                        .build()));
+                                        .build());
             } else if (block instanceof DocumentBlock document) {
-                parts.add(ResponseInputContent.ofInputFile(mapDocument(document)));
+                part = ResponseInputContent.ofInputFile(mapDocument(document));
             } else if (block instanceof DataBlock db) {
                 String imageUrl = resolveDataBlockImageUrl(db);
-                parts.add(
+                part =
                         ResponseInputContent.ofInputImage(
                                 ResponseInputImage.builder()
                                         .imageUrl(imageUrl)
                                         .detail(ResponseInputImage.Detail.of("auto"))
-                                        .build()));
+                                        .build());
             } else {
                 throw new OpenAIOfficialModelException(
                         "Unsupported content block in user message: "
                                 + block.getClass().getSimpleName());
             }
+            if (breakpointBlocks.contains(i)) {
+                part = withExplicitBreakpoint(part);
+            }
+            parts.add(part);
+        }
+        if (markEnd && !parts.isEmpty()) {
+            int lastIdx = parts.size() - 1;
+            parts.set(lastIdx, withExplicitBreakpoint(parts.get(lastIdx)));
         }
         items.add(
                 ResponseInputItem.ofEasyInputMessage(
@@ -541,14 +657,75 @@ final class ResponsesRequestMapper {
             mapReasoningReplay(msg, encryptedContent, items);
         }
 
-        String text = collectAssistantText(msg);
-        if (text != null && !text.isEmpty()) {
-            items.add(
-                    ResponseInputItem.ofEasyInputMessage(
-                            EasyInputMessage.builder()
-                                    .role(EasyInputMessage.Role.ASSISTANT)
-                                    .content(text)
-                                    .build()));
+        Set<Integer> breakpointBlocks = resolveBreakpointBlocks(msg);
+        boolean markEnd = hasMessageCacheBreakpoint(msg);
+        if (markEnd || !breakpointBlocks.isEmpty()) {
+            List<ContentBlock> blocks = msg.getContent();
+            for (int i = 0; i < blocks.size(); i++) {
+                var block = blocks.get(i);
+                if ((breakpointBlocks.contains(i)
+                                && !(block instanceof TextBlock || block instanceof DocumentBlock))
+                        || (markEnd
+                                && (block instanceof ToolUseBlock
+                                        || block instanceof ToolResultBlock))) {
+                    throw unsupportedCacheBreakpoint(block.getClass().getSimpleName());
+                }
+            }
+        }
+        if (!markEnd && breakpointBlocks.isEmpty()) {
+            String text = collectAssistantText(msg);
+            if (text != null && !text.isEmpty()) {
+                items.add(
+                        ResponseInputItem.ofEasyInputMessage(
+                                EasyInputMessage.builder()
+                                        .role(EasyInputMessage.Role.ASSISTANT)
+                                        .content(text)
+                                        .build()));
+            }
+        } else {
+            List<ResponseInputContent> parts = new ArrayList<>();
+            List<?> assistantBlocks = msg.getContent();
+            if (!breakpointBlocks.isEmpty() && assistantBlocks != null) {
+                for (int i = 0; i < assistantBlocks.size(); i++) {
+                    Object b = assistantBlocks.get(i);
+                    ResponseInputText.Builder textBuilder = null;
+                    if (b instanceof TextBlock tb) {
+                        textBuilder = ResponseInputText.builder().text(tb.getText());
+                    } else if (b instanceof DocumentBlock document) {
+                        textBuilder =
+                                ResponseInputText.builder()
+                                        .text(DocumentReferenceRenderer.render(document));
+                    }
+                    if (textBuilder != null) {
+                        if (breakpointBlocks.contains(i)) {
+                            textBuilder.promptCacheBreakpoint(EXPLICIT_TEXT_BREAKPOINT);
+                        }
+                        parts.add(ResponseInputContent.ofInputText(textBuilder.build()));
+                    }
+                }
+            } else {
+                String text = collectAssistantText(msg);
+                if (text != null && !text.isEmpty()) {
+                    parts.add(
+                            ResponseInputContent.ofInputText(
+                                    ResponseInputText.builder()
+                                            .text(text)
+                                            .promptCacheBreakpoint(EXPLICIT_TEXT_BREAKPOINT)
+                                            .build()));
+                }
+            }
+            if (markEnd && !parts.isEmpty()) {
+                int lastIdx = parts.size() - 1;
+                parts.set(lastIdx, withExplicitBreakpoint(parts.get(lastIdx)));
+            }
+            if (!parts.isEmpty()) {
+                items.add(
+                        ResponseInputItem.ofEasyInputMessage(
+                                EasyInputMessage.builder()
+                                        .role(EasyInputMessage.Role.ASSISTANT)
+                                        .contentOfResponseInputMessageContentList(parts)
+                                        .build()));
+            }
         }
 
         List<?> blocks = msg.getContent();
@@ -574,6 +751,38 @@ final class ResponsesRequestMapper {
                 }
             }
         }
+    }
+
+    static Set<Integer> resolveBreakpointBlocks(Msg msg) {
+        return PromptCacheMetadata.resolveBreakpointBlocks(msg);
+    }
+
+    static boolean hasMessageCacheBreakpoint(Msg msg) {
+        return msg != null
+                && msg.getMetadata() != null
+                && Boolean.TRUE.equals(msg.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL));
+    }
+
+    static ResponseInputContent withExplicitBreakpoint(ResponseInputContent content) {
+        if (content.isInputText()) {
+            return ResponseInputContent.ofInputText(
+                    content.asInputText().toBuilder()
+                            .promptCacheBreakpoint(EXPLICIT_TEXT_BREAKPOINT)
+                            .build());
+        }
+        if (content.isInputImage()) {
+            return ResponseInputContent.ofInputImage(
+                    content.asInputImage().toBuilder()
+                            .promptCacheBreakpoint(EXPLICIT_IMAGE_BREAKPOINT)
+                            .build());
+        }
+        if (content.isInputFile()) {
+            return ResponseInputContent.ofInputFile(
+                    content.asInputFile().toBuilder()
+                            .promptCacheBreakpoint(EXPLICIT_FILE_BREAKPOINT)
+                            .build());
+        }
+        return content;
     }
 
     private static void mapReasoningReplay(
@@ -625,7 +834,17 @@ final class ResponsesRequestMapper {
         items.add(ResponseInputItem.ofFunctionCall(functionCall.build()));
     }
 
+    private static OpenAIOfficialModelException unsupportedCacheBreakpoint(String blockType) {
+        return new OpenAIOfficialModelException(
+                "Responses prompt cache breakpoints require a message content item; cannot mark "
+                        + blockType
+                        + " in tool or reasoning history.");
+    }
+
     static void mapToolMessage(Msg msg, List<ResponseInputItem> items) {
+        if (hasMessageCacheBreakpoint(msg) || !resolveBreakpointBlocks(msg).isEmpty()) {
+            throw unsupportedCacheBreakpoint("tool result");
+        }
         List<?> blocks = msg.getContent();
         if (blocks == null || blocks.isEmpty()) {
             throw new OpenAIOfficialModelException(

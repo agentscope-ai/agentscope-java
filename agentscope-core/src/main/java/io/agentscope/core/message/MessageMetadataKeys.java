@@ -125,10 +125,14 @@ public final class MessageMetadataKeys {
     /**
      * Metadata key to explicitly mark a message for prompt caching or non-caching.
      *
-     * <p>When set to {@code true}, the formatter adds <code>cache_control:
-     * {"type": "ephemeral"}</code> to this message's final content block during formatting. When
-     * set to {@code false}, automatic placement skips this message when selecting a breakpoint.
-     * A later breakpoint can still cache a prefix containing this message.
+     * <p>When set to {@code true}, the formatter places a cache breakpoint on this message's final
+     * content block during formatting across OpenAI Chat Completions, OpenAI Responses, Anthropic
+     * Messages, and DashScope. On Qwen4 explicit caching requests, OpenAI Chat Completions and
+     * Responses emit {@code prompt_cache_breakpoint: {"mode": "explicit"}}, while Anthropic and
+     * legacy {@code cacheControl} paths emit {@code cache_control: {"type": "ephemeral"}}. When set
+     * to {@code false}, automatic placement skips this message when selecting a breakpoint. A
+     * later breakpoint can still cache a prefix containing this message, and provider-managed
+     * automatic caching still places its breakpoint at the end of the request.
      *
      * <p>Explicitly marked messages (either {@code true} or {@code false}) take priority over the
      * automatic strategy — they will not be overwritten.
@@ -146,6 +150,31 @@ public final class MessageMetadataKeys {
      * }</pre>
      */
     public static final String CACHE_CONTROL = "_cache_control";
+
+    /**
+     * Metadata key specifying 0-based content-block indices within a {@link Msg} at which manual
+     * prompt-cache breakpoints should be placed.
+     *
+     * <p>This supports placing breakpoints at block boundaries inside a single message — for
+     * example, marking a large static document at index {@code 0} while leaving a variable user
+     * question at index {@code 1} unmarked. Supported by OpenAI-compatible Chat Completions,
+     * OpenAI-compatible Responses, and Anthropic-compatible Messages formatters (both single-agent
+     * and multi-agent).
+     *
+     * <p><b>Type:</b> {@code Collection<Integer>} (e.g., {@code List<Integer>} or {@code
+     * Set<Integer>}) or a single {@code Integer}
+     * <p><b>Example:</b>
+     * <pre>{@code
+     * Msg msg = Msg.builder()
+     *     .role(MsgRole.USER)
+     *     .content(List.of(
+     *         TextBlock.builder().text(longDocument).build(),
+     *         TextBlock.builder().text("Summarize the key points.").build()))
+     *     .metadata(Map.of(MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS, List.of(0)))
+     *     .build();
+     * }</pre>
+     */
+    public static final String CACHE_BREAKPOINT_BLOCKS = "_cache_breakpoint_blocks";
 
     /**
      * Metadata key marking an assistant message synthesized by the {@code returnDirect}

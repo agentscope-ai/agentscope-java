@@ -121,6 +121,18 @@ public class OpenAIUsage {
         @JsonProperty("cache_write_tokens")
         private Integer cacheWriteTokens;
 
+        /** Cache creation input tokens (reported alongside cache_write_tokens by Qwen4). */
+        @JsonProperty("cache_creation_input_tokens")
+        private Integer cacheCreationInputTokens;
+
+        /** Explicit cache type (e.g., "ephemeral"). */
+        @JsonProperty("cache_type")
+        private String cacheType;
+
+        /** Per-TTL cache creation breakdown. */
+        @JsonProperty("cache_creation")
+        private CacheCreation cacheCreation;
+
         @JsonProperty("audio_tokens")
         private Integer audioTokens;
 
@@ -140,12 +152,62 @@ public class OpenAIUsage {
             this.cacheWriteTokens = cacheWriteTokens;
         }
 
+        public Integer getCacheCreationInputTokens() {
+            return cacheCreationInputTokens;
+        }
+
+        public void setCacheCreationInputTokens(Integer cacheCreationInputTokens) {
+            this.cacheCreationInputTokens = cacheCreationInputTokens;
+        }
+
+        public String getCacheType() {
+            return cacheType;
+        }
+
+        public void setCacheType(String cacheType) {
+            this.cacheType = cacheType;
+        }
+
+        public CacheCreation getCacheCreation() {
+            return cacheCreation;
+        }
+
+        public void setCacheCreation(CacheCreation cacheCreation) {
+            this.cacheCreation = cacheCreation;
+        }
+
         public Integer getAudioTokens() {
             return audioTokens;
         }
 
         public void setAudioTokens(Integer audioTokens) {
             this.audioTokens = audioTokens;
+        }
+    }
+
+    /** Per-TTL cache creation token breakdown in {@code prompt_tokens_details.cache_creation}. */
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class CacheCreation {
+        @JsonProperty("ephemeral_5m_input_tokens")
+        private Integer ephemeral5mInputTokens;
+
+        @JsonProperty("ephemeral_1h_input_tokens")
+        private Integer ephemeral1hInputTokens;
+
+        public Integer getEphemeral5mInputTokens() {
+            return ephemeral5mInputTokens;
+        }
+
+        public void setEphemeral5mInputTokens(Integer ephemeral5mInputTokens) {
+            this.ephemeral5mInputTokens = ephemeral5mInputTokens;
+        }
+
+        public Integer getEphemeral1hInputTokens() {
+            return ephemeral1hInputTokens;
+        }
+
+        public void setEphemeral1hInputTokens(Integer ephemeral1hInputTokens) {
+            this.ephemeral1hInputTokens = ephemeral1hInputTokens;
         }
     }
 

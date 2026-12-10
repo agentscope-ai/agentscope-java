@@ -360,6 +360,61 @@ class OpenAICacheControlTest {
                 countMarkers(new OpenAIMultiAgentFormatter().format(List.of(thinking), options)));
     }
 
+    @Test
+    @DisplayName(
+            "multi-agent combines block breakpoints, automatic fallback, and harness tail"
+                    + " exclusion")
+    void multiAgentCombinesBlockBreakpointsAutomaticFallbackAndHarnessTailProjection() {
+        var multi = new OpenAIMultiAgentFormatter();
+        Msg sys = message(MsgRole.SYSTEM, "System instructions");
+        Msg alice =
+                Msg.builder()
+                        .role(MsgRole.USER)
+                        .name("Alice")
+                        .textContent("Pinned block")
+                        .metadata(Map.of(MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS, List.of(0)))
+                        .build();
+        Msg bob = Msg.builder().role(MsgRole.USER).name("Bob").textContent("Durable turn").build();
+        Msg tail =
+                message(MsgRole.USER, "<RUNTIME_STATE>session</RUNTIME_STATE>")
+                        .withMetadata(
+                                Map.of(
+                                        MessageMetadataKeys.CACHE_CONTROL, false,
+                                        PromptCacheMetadata.CACHE_CONTROL_PROJECTION, true));
+
+        GenerateOptions options = GenerateOptions.builder().cacheControl(true).build();
+        List<OpenAIMessage> result = multi.format(List.of(sys, alice, bob, tail), options);
+
+        assertEquals(3, result.size());
+        assertMarker(result.get(0), EPHEMERAL);
+        Map<String, Object> mergedPayload = serialize(result.get(1));
+        List<?> mergedParts = (List<?>) mergedPayload.get("content");
+        assertEquals(2, mergedParts.size());
+        Map<?, ?> alicePart = (Map<?, ?>) mergedParts.get(0);
+        Map<?, ?> bobPart = (Map<?, ?>) mergedParts.get(1);
+        assertEquals(EPHEMERAL, alicePart.get("cache_control"));
+        assertFalse(alicePart.containsKey("prompt_cache_breakpoint"));
+        assertEquals(EPHEMERAL, bobPart.get("cache_control"));
+        assertFalse(bobPart.containsKey("prompt_cache_breakpoint"));
+        assertNoMarker(result.get(2));
+
+        List<OpenAIMessage> mutatedTailResult =
+                multi.format(
+                        List.of(
+                                sys,
+                                alice,
+                                bob,
+                                tail.withContent(
+                                        List.of(
+                                                TextBlock.builder()
+                                                        .text(
+                                                                "<RUNTIME_STATE>updated</RUNTIME_STATE>")
+                                                        .build()))),
+                        options);
+        assertEquals(serialize(result.get(0)), serialize(mutatedTailResult.get(0)));
+        assertEquals(serialize(result.get(1)), serialize(mutatedTailResult.get(1)));
+    }
+
     private static List<Msg> harnessToolLayout() {
         return List.of(
                 message(MsgRole.SYSTEM, "System instructions"),

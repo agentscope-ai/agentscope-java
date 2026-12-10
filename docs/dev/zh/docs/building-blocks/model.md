@@ -394,6 +394,86 @@ model.stream(
 
 实际开发中通常不需要直接调模型，而是通过 `ReActAgent` 调度；要直连模型做轻量调用时，推荐参考 `agentscope-examples/documentation/.../model/ModelRegistryExample.java`。
 
+### 显式前缀缓存
+
+显式前缀缓存用于在连续请求之间复用相同输入前缀的 Prefill 计算（例如长系统提示词、工具定义、多轮历史或参考文档），从而降低响应延迟并减少输入成本。它缓存的是提示词前缀的 KV 状态，而不是回答缓存或会话记忆。不配置显式缓存时，AgentScope 保持原有默认请求载荷完全不变。
+
+#### 开启自动缓存与 TTL 档位
+
+通过 `GenerateOptions.promptCache(...)` 传入 `PromptCacheConfig` 和 `PromptCacheTtl`：
+
+```java
+import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.PromptCacheConfig;
+import io.agentscope.core.model.PromptCacheTtl;
+
+// 开启输入末尾自动显式缓存，并使用 1 小时 TTL
+GenerateOptions auto1h =
+        GenerateOptions.builder()
+                .promptCache(PromptCacheConfig.autoCache(PromptCacheTtl.ONE_HOUR))
+                .build();
+
+// 仅按手动断点缓存（未指定 ttl 时使用提供商默认 5m）
+GenerateOptions manual5m =
+        GenerateOptions.builder()
+                .promptCache(PromptCacheConfig.manualOnly(PromptCacheTtl.FIVE_MINUTES))
+                .build();
+```
+
+`PromptCacheTtl` 支持 `FIVE_MINUTES`（`"5m"`，提供商默认）和 `ONE_HOUR`（`"1h"`）两档。`PromptCacheConfig` 围绕用户意图设计：`autoCache(...)` 在输入末尾设置自动显式缓存断点，而 `manualOnly(...)` 仅让显式声明的手动断点生效。
+
+#### 手动消息级与内容块级断点
+
+通过 `Msg.metadata` 设置确定性手动断点，在单 Agent（`*ChatFormatter`）和多 Agent（`*MultiAgentFormatter`）格式化路径中均受支持：
+
+- `MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS`：传入 `Collection<Integer>`（如 `List.of(0)`）或单个 `Integer`，指定消息内 0-based 内容块索引的缓存断点位置（例如将索引 `0` 的固定长文档设为缓存断点，而索引 `1` 随轮次变化的问题不进缓存）。
+- `MessageMetadataKeys.CACHE_CONTROL`：`true` 在协议支持的位置标记整条消息末尾。`false` 让 SDK 的旧版 `cacheControl(true)` 策略跳过该消息。服务端仍按 `autoCache()` 配置在请求末尾设置断点。
+
+```java
+import io.agentscope.core.message.MessageMetadataKeys;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.TextBlock;
+import java.util.List;
+import java.util.Map;
+
+Msg promptWithBreakpoint =
+        Msg.builder()
+                .role(MsgRole.USER)
+                .content(
+                        List.of(
+                                TextBlock.builder().text(longReferenceDocument).build(),
+                                TextBlock.builder().text("请总结上述文档要点。").build()))
+                .metadata(Map.of(MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS, List.of(0)))
+                .build();
+```
+
+#### 读取缓存用量明细
+
+无论流式、非流式还是 `ReActAgent` 汇总后的用量，都可以从 `ChatUsage` 读取缓存读写及分 TTL 创建明细：
+
+- `getCachedTokens()`：命中缓存读取的输入 Token 数（为 `getInputTokens()` 的子集）。
+- `getCacheCreationTokens()`：本次新创建缓存写入的输入 Token 数（为 `getInputTokens()` 的子集）。
+- `getCacheCreation5mTokens()`：按 `5m` 档位创建的缓存 Token 数。
+- `getCacheCreation1hTokens()`：按 `1h` 档位创建的缓存 Token 数。
+
+#### 协议支持矩阵（阿里云百炼 Qwen4）
+
+| 模型模块 | 协议路径 | 自动缓存与 TTL | 手动断点 | 说明 |
+| --- | --- | --- | --- | --- |
+| `agentscope-extensions-model-openai` | OpenAI 兼容 Chat Completions | 支持（`prompt_cache_options`） | 支持（`prompt_cache_breakpoint`） | 见 [OpenAI](/dev/zh/integration/model/openai) |
+| `agentscope-extensions-model-openai-official` | OpenAI 兼容 Responses | 支持（`prompt_cache_options`） | 支持（`prompt_cache_breakpoint`） | 见 [OpenAI Official](/dev/zh/integration/model/openai-official) |
+| `agentscope-extensions-model-anthropic` | Anthropic 兼容 Messages | 支持（顶层 `cache_control`） | 支持（内容块 `cache_control`） | 见 [Anthropic](/dev/zh/integration/model/anthropic) |
+| `agentscope-extensions-model-dashscope` | DashScope 原生接口 | 快速失败（Fail-fast） | 仅兼容旧版 `cacheControl(true)` / `CACHE_CONTROL` | 原生接口未文档化 Qwen4 显式缓存，请改用上述三条兼容协议；见 [DashScope](/dev/zh/integration/model/dashscope) |
+
+#### 限制与兼容性说明
+
+- **模型范围**：百炼 Qwen4 显式缓存仅适用于 Qwen4 系列模型及三条兼容协议端点。
+- **最小前缀长度**：缓存前缀至少需要 `1,024` Token；不足时请求正常返回，但不会创建缓存。
+- **断点与回溯上限**：每次请求最多保留最后 `4` 个有效断点（开启自动缓存时自动断点占用 `1` 个）；每个断点最多向前查找 `20` 个内容块以匹配最长已缓存前缀。
+- **TTL 续期与升档计费**：命中有效缓存时按“原到期时间”与“本次缓存处理开始时间 + 当前 TTL”中的较晚值续期并保留较高档位；若用 `1h` 请求命中有效的 `5m` 缓存，命中范围会按 `1h` 重新创建并计费。
+- **选项互斥**：同一生效请求不能同时配置 `GenerateOptions.promptCache(...)` 与旧版 `GenerateOptions.cacheControl(true)`，否则校验会快速失败。
+
 ### 生成结构化输出
 
 Agent 层提供把模型输出绑定到 Java POJO 的便捷重载，由 `ReActAgent.call(msgs, structuredOutputClass, runtimeContext)` 暴露：
