@@ -15,15 +15,17 @@
  */
 package io.agentscope.extensions.model.openai.formatter;
 
-import io.agentscope.core.message.MessageMetadataKeys;
+import io.agentscope.core.internal.PromptCacheMetadata;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.ModelProvenance;
 import io.agentscope.extensions.model.openai.dto.OpenAIMessage;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * Multi-agent formatter for OpenAI Chat Completion HTTP API.
@@ -74,8 +76,17 @@ public class OpenAIMultiAgentFormatter extends OpenAIChatFormatter {
     protected List<OpenAIMessage> doFormat(List<Msg> msgs, GenerateOptions options) {
         List<OpenAIMessage> result = new ArrayList<>();
         List<Boolean> cacheDirectives = new ArrayList<>();
+        int resetIndex = ModelProvenance.lastReasoningReplayResetIndex(msgs);
+        int cursor = 0;
 
-        for (MessageGroup group : groupMessages(msgs)) {
+        for (MessageGroup group :
+                groupMessages(
+                        msgs,
+                        options,
+                        resetIndex,
+                        PromptCacheMetadata.hasConversationCacheControl(msgs, options))) {
+            int groupStart = cursor;
+            cursor += group.messages.size();
             switch (group.type) {
                 case SYSTEM -> {
                     Msg systemMsg = group.messages.get(0);
@@ -83,9 +94,13 @@ public class OpenAIMultiAgentFormatter extends OpenAIChatFormatter {
                     cacheDirectives.add(cacheControlDirective(systemMsg));
                 }
                 case TOOL_SEQUENCE -> {
-                    for (Msg msg : group.messages) {
+                    for (int offset = 0; offset < group.messages.size(); offset++) {
+                        Msg msg = group.messages.get(offset);
                         if (msg.getRole() == MsgRole.ASSISTANT || msg.getRole() == MsgRole.TOOL) {
-                            result.add(convertMessage(msg, hasMediaContent(msg)));
+                            OpenAIMessage openAIMsg = convertMessage(msg, hasMediaContent(msg));
+                            OpenAIReasoningReplayPolicy.applyOutboundPolicy(
+                                    msg, openAIMsg, options, (groupStart + offset) < resetIndex);
+                            result.add(openAIMsg);
                             cacheDirectives.add(cacheControlDirective(msg));
                         }
                     }
@@ -102,7 +117,10 @@ public class OpenAIMultiAgentFormatter extends OpenAIChatFormatter {
                 }
                 case BYPASS -> {
                     Msg bypassMsg = group.messages.get(0);
-                    result.add(convertMessage(bypassMsg, hasMediaContent(bypassMsg)));
+                    OpenAIMessage openAIMsg = convertMessage(bypassMsg, hasMediaContent(bypassMsg));
+                    OpenAIReasoningReplayPolicy.applyOutboundPolicy(
+                            bypassMsg, openAIMsg, options, groupStart < resetIndex);
+                    result.add(openAIMsg);
                     cacheDirectives.add(cacheControlDirective(bypassMsg));
                 }
             }
@@ -115,16 +133,20 @@ public class OpenAIMultiAgentFormatter extends OpenAIChatFormatter {
     private Boolean applyMergedCacheControlMetadata(
             List<Msg> messages, OpenAIMessage mergedMessage) {
         // A merged output has one content boundary, so the last explicit directive wins.
+        boolean hasNonThinkingMessage = false;
         for (int i = messages.size() - 1; i >= 0; i--) {
             Msg message = messages.get(i);
-            if (message.getMetadata() != null
-                    && message.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL)
-                            instanceof Boolean) {
+            if (PromptCacheMetadata.isThinkingOnly(message.getContent())) {
+                continue;
+            }
+            hasNonThinkingMessage = true;
+            Boolean directive = OpenAIBaseFormatter.cacheControlDirective(message);
+            if (directive != null) {
                 messageConverter.applyCacheControlFromMetadata(message, mergedMessage);
-                return (Boolean) message.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL);
+                return directive;
             }
         }
-        return null;
+        return hasNonThinkingMessage ? null : Boolean.FALSE;
     }
 
     // ========== Private Helper Methods ==========
@@ -132,16 +154,27 @@ public class OpenAIMultiAgentFormatter extends OpenAIChatFormatter {
     /**
      * Group messages into different types (system, tool sequences, agent conversations, bypass).
      */
-    private List<MessageGroup> groupMessages(List<Msg> msgs) {
+    private List<MessageGroup> groupMessages(
+            List<Msg> msgs,
+            GenerateOptions options,
+            int resetIndex,
+            boolean preserveCacheBoundaries) {
         List<MessageGroup> groups = new ArrayList<>();
         List<Msg> currentGroup = new ArrayList<>();
         MessageGroupType currentType = null;
 
-        for (Msg msg : msgs) {
-            MessageGroupType msgType = determineGroupType(msg);
+        Boolean currentProjection = null;
+        for (int i = 0; i < msgs.size(); i++) {
+            Msg msg = msgs.get(i);
+            MessageGroupType msgType = determineGroupType(msg, options, i < resetIndex);
+            Boolean projection =
+                    msgType == MessageGroupType.AGENT_CONVERSATION
+                            ? PromptCacheMetadata.projectionDirective(msg, preserveCacheBoundaries)
+                            : null;
 
             if (currentType == null
                     || currentType != msgType
+                    || !Objects.equals(currentProjection, projection)
                     || (msgType == MessageGroupType.SYSTEM)
                     || (msgType == MessageGroupType.BYPASS)) {
                 // Start new group
@@ -153,6 +186,7 @@ public class OpenAIMultiAgentFormatter extends OpenAIChatFormatter {
             }
 
             currentGroup.add(msg);
+            currentProjection = projection;
         }
 
         // Add final group
@@ -166,7 +200,8 @@ public class OpenAIMultiAgentFormatter extends OpenAIChatFormatter {
     /**
      * Determine the group type for a message.
      */
-    private MessageGroupType determineGroupType(Msg msg) {
+    private MessageGroupType determineGroupType(
+            Msg msg, GenerateOptions options, boolean beforeResetMarker) {
         // Check for bypass flag first
         if (shouldBypassHistory(msg)) {
             return MessageGroupType.BYPASS;
@@ -179,7 +214,10 @@ public class OpenAIMultiAgentFormatter extends OpenAIChatFormatter {
                 if (msg.hasContentBlocks(ToolUseBlock.class)) {
                     yield MessageGroupType.TOOL_SEQUENCE;
                 }
-                if (msg.getRole() == MsgRole.ASSISTANT && hasReasoningDetails(msg)) {
+                if (msg.getRole() == MsgRole.ASSISTANT
+                        && hasReasoningDetails(msg)
+                        && OpenAIReasoningReplayPolicy.canReplayModelBoundReasoning(
+                                msg, options, beforeResetMarker)) {
                     yield MessageGroupType.TOOL_SEQUENCE;
                 }
                 yield MessageGroupType.AGENT_CONVERSATION;

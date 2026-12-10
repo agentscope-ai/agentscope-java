@@ -61,7 +61,7 @@ try (HarnessAgent agent = agentBuilder.build()) {
 }
 ```
 
-Configure the shared builder before the first build; carry request data in a fresh RuntimeContext. Close direct-call Agents after execution. Background persistent tasks use [Durable](/dev/en/docs/harness/durable), whose Runtime owns execution-host lifetime.
+Configure the shared builder before the first build; carry request data in a fresh RuntimeContext. Close direct-call Agents after execution. Background persistent tasks use [Durable](/dev/en/docs/durable/index), whose Runtime owns execution-host lifetime.
 
 ## Prepare useful input for each reasoning step
 
@@ -142,6 +142,8 @@ Framework origin does not by itself make a message transient. Persisted subagent
 
 Persisted notifications are recognized by message ID, including after copying or deserialization. This does not make request-only content or metadata edits durable: a compacted model view replaces working history only when that view still matches the canonical conversation.
 
+Harness skips request-only projections at the end of the conversation when placing automatic prompt cache breakpoints. This includes a skill catalog moved to the end to avoid a trailing Assistant message. The request copy carries `MessageMetadataKeys.CACHE_CONTROL = false` unless the caller supplied a directive. With `GenerateOptions.cacheControl(true)`, Anthropic, DashScope, and OpenAI-compatible formatters look back to the latest eligible message. Multi-agent formatters preserve the boundary between a cached conversation prefix and these trailing projections, including when the caller marks a message explicitly.
+
 Tags such as `TASK_STATE`, `RUNTIME_STATE`, and `HARNESS_CONTEXT` identify purpose and origin. They help the model interpret content, but do not authorize an action or isolate untrusted instructions. Tool schemas describe callable tools; [permissions](/dev/en/docs/building-blocks/permission-system) separately decide whether execution may proceed. Filtering tools or omitting a source from the current request does not erase information already present in conversation history.
 
 ## Keep the task visible during long work
@@ -208,7 +210,7 @@ agentBuilder.contextPolicy(new ContextPolicy(
 
 At the final reasoning boundary, Harness first offloads oversized tool results. If the request is still too large, it removes optional memory material, then optional knowledge, then other optional sources. It computes the remaining conversation allowance after fixed material and tool schemas, runs conversation reduction, and projects current task/plan state into the result. It finally validates tool-call/result pairing and the complete request budget.
 
-The estimator configured in `ContextPolicy` also governs compaction triggers, token-based retention, and lightweight reductions. Each candidate is measured with its request materials, tools, model, and options; fixed costs are deducted once from the available input space. Images therefore participate in the compaction decision under the same estimation rules as the final check, including when you supply a custom estimator. These remain estimates rather than provider-reported usage.
+The estimator configured in `ContextPolicy` also governs compaction triggers, token-based retention, and lightweight reductions. Each candidate is measured message by message with the model and options, so tool schemas and other fixed material are charged once rather than per candidate; fixed costs are deducted once from the available input space. Images therefore participate in the compaction decision under the same estimation rules as the final check, including when you supply a custom estimator. These remain estimates rather than provider-reported usage.
 
 Tool-output protection and pruning thresholds count the individual result, excluding unrelated task projections and fixed request overhead. Keeping fewer messages can require projecting task state again, so retained suffixes are checked after projection.
 

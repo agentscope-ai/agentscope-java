@@ -38,7 +38,7 @@ bash agentscope-examples/durable/integrated/quickstart/run.sh
 记录仍可查询。若要观察持久数据，直接运行 JAR并把
 `--durable.quickstart.data-directory` 指向固定目录。
 
-如果业务需要把一个 Turn 的工作派给后台 Worker，先在 Router 上声明 Worker 列表，再把根定义交给同一个 `DurableRuntime`。本地与远程 Worker 的完整接入示例见 [Durable 指南](../../../../docs/dev/zh/docs/harness/durable.md#独立运行的-job)。
+如果业务需要把一个 Turn 的工作派给后台 Worker，先在 Router 上声明 Worker 列表，再把根定义交给同一个 `DurableRuntime`。本地与远程 Worker 的完整接入示例见 [Durable 指南](../../../../docs/dev/zh/docs/durable/index.md#独立运行的-job)。
 
 ## 模块与配置
 

@@ -59,7 +59,7 @@ Broker ACLs and authentication for your deployment; this is not a production cre
 Both applications default to `mq-namespace=durable-sandbox`, separate from the MCP tool scenario.
 Set `durable.brain-hands-tool-in-sandbox.receive-wait` to tune Brain's dispatch long poll
 for the Proxy. The default is `1s`.
-Provision the NORMAL Turn dispatch Topic and five LITE parent Topics using the [Durable LiteTopic setup](../../../../docs/dev/en/docs/harness/durable.md):
+Provision the NORMAL Turn dispatch Topic and five LITE parent Topics using the [Durable LiteTopic setup](../../../../docs/dev/en/docs/durable/index.md):
 
 - `durable-sandbox-turn-ready` (NORMAL)
 - `durable-sandbox-turn-signal`
