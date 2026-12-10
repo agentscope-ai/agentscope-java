@@ -199,6 +199,10 @@ tool.requested/dispatching/result.accepted/result.applied 记录外部执行链�
 message.completed；tool.call.updated；tool.requested/dispatching/progress/result.accepted/result.applied；
 artifact.published；checkpoint.restored；turn.recovery。
 
+Run 暂停并需要外部输入时，`run.ended.data.interrupts` 可携带该 Run 尚待人工处理的交互快照。
+该数组存在时非空，内容以提交时为准，不随答复改变。历史事件可能没有该字段。
+`turn.waiting` 仍是独立的 Turn 状态事实。
+
 Hands 将展示用的输出和进度直接发给订阅了 `tool.output.delta` 和 `tool.progress.delta` 的客户端。
 输出包含 Base64 字节和偏移。executionId、workerGeneration 和 previewSequence 标识实时流。
 重连后客户端按持久游标恢复决策事件。预览帧没有恢复游标；需要保留的输出可在最终结果中返回制品引用。

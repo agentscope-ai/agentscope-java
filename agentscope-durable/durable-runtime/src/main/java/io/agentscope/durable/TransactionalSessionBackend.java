@@ -118,6 +118,7 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.UUID;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.LongStream;
@@ -1586,11 +1587,12 @@ public final class TransactionalSessionBackend implements SessionBackend {
     }
 
     private static InvocationRecords invocations(State state, TurnData turn) {
-        return new InvocationRecords(
-                state.threadTx,
-                state.thread.definition.key(),
-                turn,
-                event -> append(state, turn, event));
+        return invocations(state, turn, event -> append(state, turn, event));
+    }
+
+    private static InvocationRecords invocations(
+            State state, TurnData turn, Consumer<EventInput> emit) {
+        return new InvocationRecords(state.threadTx, state.thread.definition.key(), turn, emit);
     }
 
     @Override
@@ -2312,7 +2314,20 @@ public final class TransactionalSessionBackend implements SessionBackend {
                     for (var application : applications)
                         if (!requireTool(r, application.executionId()).applied)
                             effectPositions.add(application.appliedAt());
-                    invocations(s, r)
+                    var suspendedEnd = new ArrayList<EventInput>(1);
+                    invocations(
+                                    s,
+                                    r,
+                                    event -> {
+                                        if ("run.ended".equals(event.type())
+                                                && "suspended"
+                                                        .equals(
+                                                                event.data()
+                                                                        .path("outcome")
+                                                                        .asText()))
+                                            suspendedEnd.add(event);
+                                        else append(s, r, event);
+                                    })
                             .commit(
                                     command.run(),
                                     command.steps(),
@@ -2540,6 +2555,9 @@ public final class TransactionalSessionBackend implements SessionBackend {
                                     "Execution events require structured facts");
                         append(s, r, event);
                     }
+                    // The Run and its requests can arrive in the same native journal batch.
+                    // Publish the suspended end only after those requests have been projected.
+                    for (var event : suspendedEnd) append(s, r, withRunInterrupts(s, r, event));
                     if (previousStatus == TurnStatus.WAITING && next == TurnStatus.RUNNING)
                         append(
                                 s,
@@ -4911,6 +4929,27 @@ public final class TransactionalSessionBackend implements SessionBackend {
                     save(catalogue);
                     return receipt;
                 });
+    }
+
+    private static EventInput withRunInterrupts(State state, TurnData turn, EventInput end) {
+        if (turn.cancel || turn.status == TurnStatus.PAUSING || turn.status == TurnStatus.PAUSED)
+            return end;
+        var answered =
+                turn.signals.values().stream()
+                        .filter(signal -> !turn.withdrawn.contains(signal.id()))
+                        .map(Signal::key)
+                        .collect(Collectors.toSet());
+        var interrupts =
+                turn.pendingInteractions.stream()
+                        .map(state.interactions::get)
+                        .filter(view -> end.runId().equals(view.path("runId").asText()))
+                        .filter(view -> !view.path("automatic").asBoolean())
+                        .filter(view -> !answered.contains(view.path("key").asText()))
+                        .toList();
+        if (interrupts.isEmpty()) return end;
+        var data = (ObjectNode) end.data().deepCopy();
+        data.set("interrupts", DurableJson.value(interrupts));
+        return new EventInput(end.eventId(), end.type(), data, end.runId(), end.stepId());
     }
 
     private static JsonNode lifecycle(TurnData turn) {

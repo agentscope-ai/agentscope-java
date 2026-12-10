@@ -9951,6 +9951,13 @@
         },
         "thread": {
           "$ref": "#/$defs/thread"
+        },
+        "interrupts": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/interaction"
+          }
         }
       }
     },

@@ -227,6 +227,10 @@ signal.accepted/applied/withdrawn; interaction.requested/resolved;
 message.completed; tool.call.updated; tool.requested/dispatching/progress/result.accepted/result.applied;
 artifact.published; checkpoint.restored; turn.recovery.
 
+For a suspended Run that requires external input, `run.ended.data.interrupts` is an optional,
+non-empty snapshot of its pending manual interactions. The snapshot is fixed at commit time and
+does not change after a reply. Older events may omit it. `turn.waiting` is a separate Turn-level fact.
+
 Hands sends display-only stdout and progress directly to opted-in subscribers using
 `tool.output.delta` and `tool.progress.delta`. Output carries Base64 bytes and offsets.
 The execution ID, worker generation and preview sequence identify the live stream.

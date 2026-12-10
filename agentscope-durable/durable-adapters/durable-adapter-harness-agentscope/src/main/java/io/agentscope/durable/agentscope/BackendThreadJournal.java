@@ -570,7 +570,9 @@ final class BackendThreadJournal implements ThreadJournal {
                         new EventInput(
                                 event.eventId(),
                                 requested ? "interaction.requested" : "interaction.resolved",
-                                DurableJson.value(view)));
+                                DurableJson.value(view),
+                                requested ? event.executionRunId() : null,
+                                null));
             }
             if ("state/checkpoint".equals(event.type())) {
                 checkpointJournalPosition = event.seq();
