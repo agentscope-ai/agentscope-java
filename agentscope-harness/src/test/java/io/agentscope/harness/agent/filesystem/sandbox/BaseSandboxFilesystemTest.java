@@ -15,6 +15,7 @@
  */
 package io.agentscope.harness.agent.filesystem.sandbox;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -72,6 +73,17 @@ class BaseSandboxFilesystemTest {
 
     @Nested
     class CannedResponseTests {
+
+        @Test
+        void truncatedFileReadsAndSearchesMustFail() {
+            var fs = new FixedResponseFilesystem(new ExecuteResponse("AQID", 0, true));
+            assertAll(
+                    () -> assertFalse(fs.ls(RT, "/workspace").isSuccess()),
+                    () -> assertFalse(fs.glob(RT, "*.txt", "/workspace").isSuccess()),
+                    () -> assertFalse(fs.grep(RT, "needle", "/workspace", null).isSuccess()),
+                    () -> assertFalse(fs.read(RT, "/workspace/a.txt", 0, 10).isSuccess()),
+                    () -> assertFalse(fs.read(RT, "/workspace/a.png", 0, 10).isSuccess()));
+        }
 
         @Test
         void writeClaimsPathExclusivelyBeforeUpload() {
@@ -1329,6 +1341,93 @@ class BaseSandboxFilesystemTest {
         @TempDir Path tmpDir;
 
         @Test
+        void lsIncludesHiddenFilesWithoutDotEntries() throws IOException {
+            Files.writeString(tmpDir.resolve(".hidden.txt"), "hidden");
+            Files.writeString(tmpDir.resolve("visible.txt"), "visible");
+            Files.createDirectory(tmpDir.resolve(".config"));
+            var result = new LocalShellSandboxFilesystem().ls(RT, tmpDir.toString());
+
+            assertTrue(result.isSuccess(), result.error());
+            assertEquals(
+                    Set.of(".hidden.txt", "visible.txt", ".config"),
+                    result.entries().stream()
+                            .map(info -> Path.of(info.path()).getFileName().toString())
+                            .collect(Collectors.toSet()));
+        }
+
+        @Test
+        void grepMissingDirectoryReportsCommandFailure() {
+            var fs = new LocalShellSandboxFilesystem();
+            var result = fs.grep(RT, "needle", tmpDir.resolve("missing").toString(), null);
+
+            assertFalse(result.isSuccess(), "an unreadable search root must not look empty");
+        }
+
+        @Test
+        void grepNoMatchRemainsSuccessful() throws IOException {
+            Files.writeString(tmpDir.resolve("file.txt"), "other content");
+            var fs = new LocalShellSandboxFilesystem();
+            var result = fs.grep(RT, "needle", tmpDir.toString(), null);
+
+            assertTrue(result.isSuccess(), result.error());
+            assertTrue(result.matches().isEmpty());
+        }
+
+        @Test
+        void grepGlobTreatsFindSyntaxAsLiteralSearchText() throws IOException {
+            Path file = tmpDir.resolve("a ' b.txt");
+            Files.writeString(file, "{}\nx{}y\n;\n+");
+            var fs = new LocalShellSandboxFilesystem();
+            for (String pattern : List.of("{}", "x{}y", ";", "+")) {
+                var result = fs.grep(RT, pattern, tmpDir.toString(), "*.txt");
+                assertTrue(result.isSuccess(), pattern + ": " + result.error());
+                assertTrue(
+                        result.matches().stream()
+                                .anyMatch(match -> match.text().contains(pattern)));
+                assertTrue(
+                        result.matches().stream()
+                                .allMatch(match -> match.path().equals(file.toString())));
+            }
+        }
+
+        @Test
+        void grepGlobFollowsOnlyTheSearchRootSymlink() throws IOException {
+            Path directory = Files.createDirectory(tmpDir.resolve("target"));
+            Path file = directory.resolve("file.txt");
+            Files.writeString(file, "needle");
+            Path directoryLink = Files.createSymbolicLink(tmpDir.resolve("link"), directory);
+            Path fileLink = Files.createSymbolicLink(tmpDir.resolve("link.txt"), file);
+            var fs = new LocalShellSandboxFilesystem();
+            for (Path root : List.of(directoryLink, fileLink)) {
+                var result = fs.grep(RT, "needle", root.toString(), "*.txt");
+                assertTrue(result.isSuccess(), result.error());
+                assertEquals(1, result.matches().size(), root.toString());
+                assertEquals("needle", result.matches().get(0).text());
+            }
+            Files.createSymbolicLink(directory.resolve("nested-link.txt"), file);
+            assertEquals(1, fs.grep(RT, "needle", directory.toString(), "*.txt").matches().size());
+        }
+
+        @Test
+        void globMissingDirectoryReportsCommandFailure() {
+            var fs = new LocalShellSandboxFilesystem();
+            var result = fs.glob(RT, "*.txt", tmpDir.resolve("missing").toString());
+
+            assertFalse(result.isSuccess(), "find errors must survive the output pipeline");
+        }
+
+        @Test
+        void readMaximumLimitReturnsRemainingLines() throws IOException {
+            var file = tmpDir.resolve("file.txt");
+            Files.writeString(file, "first\nsecond\nthird");
+            var fs = new LocalShellSandboxFilesystem();
+            var result = fs.read(RT, file.toString(), 1, Integer.MAX_VALUE);
+
+            assertTrue(result.isSuccess(), result.error());
+            assertEquals("second\nthird", result.fileData().content());
+        }
+
+        @Test
         void writeUploadsOverExclusivePlaceholderAndRejectsSecondWrite() throws IOException {
             LocalShellSandboxFilesystem fs = new LocalShellSandboxFilesystem();
             Path path = tmpDir.resolve("nested/claim.txt");
@@ -1472,7 +1571,7 @@ class BaseSandboxFilesystemTest {
                         0,
                         false);
             }
-            if (command.startsWith("find ") && command.contains("while IFS=")) {
+            if (command.startsWith("files=$(find ") && command.contains("while IFS=")) {
                 return new ExecuteResponse(
                         "/workspace/README.md\t1024\t1719300000\n"
                                 + "/workspace/docs/guide.md\t512\t1719300000\n",

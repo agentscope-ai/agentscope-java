@@ -15,18 +15,23 @@
  */
 package io.agentscope.harness.agent.filesystem;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.harness.agent.filesystem.model.FileInfo;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
+import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
 import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
+import io.agentscope.harness.agent.workspace.WorkspaceIndex;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -34,12 +39,170 @@ import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class RemoteFilesystemSpecTest {
 
     private static final RuntimeContext RT = RuntimeContext.empty();
 
     @TempDir Path workspace;
+
+    @Test
+    void remoteOnlyRejectsCrossRouteMovesEvenWhenBackendIsShared() {
+        var fs =
+                new RemoteFilesystemSpec(new InMemoryStore())
+                        .remoteOnly()
+                        .toFilesystem(null, "agent-a", null);
+        var rc = RuntimeContext.builder().userId("user-a").build();
+        assertTrue(fs.write(rc, "AGENTS.md", "instructions").isSuccess());
+        assertTrue(fs.write(rc, "MEMORY.md", "memory").isSuccess());
+
+        var move = fs.move(rc, "AGENTS.md", "/MEMORY.md");
+
+        assertFalse(move.isSuccess());
+        assertEquals("instructions", fs.read(rc, "AGENTS.md", 0, 0).fileData().content());
+        assertEquals("memory", fs.read(rc, "MEMORY.md", 0, 0).fileData().content());
+
+        var alias = fs.move(rc, "AGENTS.md", "AGENTS.md/MEMORY.md");
+
+        assertFalse(alias.isSuccess());
+        assertEquals("instructions", fs.read(rc, "AGENTS.md", 0, 0).fileData().content());
+        assertEquals("memory", fs.read(rc, "MEMORY.md", 0, 0).fileData().content());
+        assertFalse(fs.exists(rc, "AGENTS.md/MEMORY.md"));
+    }
+
+    @Test
+    void remoteOnlyRejectsCrossRouteMovesBeforeWritingDestination() {
+        var fs =
+                new RemoteFilesystemSpec(new InMemoryStore())
+                        .remoteOnly()
+                        .toFilesystem(null, "agent-a", null);
+        var rc = RuntimeContext.builder().userId("user-a").build();
+        assertTrue(fs.write(rc, "notes/source.md", "notes").isSuccess());
+
+        var move = fs.move(rc, "notes/source.md", "memory/target.md");
+
+        assertFalse(move.isSuccess());
+        assertTrue(move.error().contains("across routes"), move::error);
+        assertEquals("notes", fs.read(rc, "notes/source.md", 0, 0).fileData().content());
+        assertFalse(fs.exists(rc, "memory/target.md"));
+    }
+
+    @Test
+    void sharedPrefixWithoutTrailingSlashStillRoutesDirectoryChildren() {
+        var store = new InMemoryStore();
+        var fs =
+                (CompositeFilesystem)
+                        new RemoteFilesystemSpec(store)
+                                .remoteOnly()
+                                .addSharedPrefix("scratch")
+                                .toFilesystem(null, "agent-a", null);
+        var rc = RuntimeContext.builder().userId("user-a").build();
+
+        assertTrue(fs.write(rc, "scratch/a.md", "scratch file").isSuccess());
+        assertFalse(fs.filesystemFor("scratch/a.md") == fs.getDefaultBackend());
+        assertEquals(
+                "scratch file",
+                store.get(List.of("agents", "agent-a", "users", "user-a", "scratch"), "/a.md")
+                        .value()
+                        .get("content"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void customFilePrefixKeepsItsExistingKeyAndRoutesChildren(boolean remoteOnly) {
+        var store = new InMemoryStore();
+        var namespace = List.of("agents", "agent-a", "users", "user-a", "README.md");
+        store.put(namespace, "/README.md", Map.of("content", "existing readme"));
+        var spec = new RemoteFilesystemSpec(store).addSharedPrefix("README.md");
+        if (remoteOnly) {
+            spec.remoteOnly();
+        }
+        var fs = spec.toFilesystem(remoteOnly ? null : workspace, "agent-a", null);
+        var rc = RuntimeContext.builder().userId("user-a").build();
+
+        var read = fs.read(rc, "README.md", 0, 0);
+
+        assertTrue(read.isSuccess(), read::error);
+        assertEquals("existing readme", read.fileData().content());
+        assertTrue(fs.write(rc, "README.md/child.md", "child").isSuccess());
+        assertEquals("child", store.get(namespace, "/child.md").value().get("content"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void extraPrefixesCannotReplaceBuiltInNamespaces(boolean remoteOnly) {
+        var store = new InMemoryStore();
+        var spec = new RemoteFilesystemSpec(store);
+        for (String prefix :
+                List.of(
+                        "agents/agent-a/sessions",
+                        "agents/agent-a/sessions/",
+                        "agents/agent-a/tasks",
+                        "agents/agent-a/tasks/",
+                        "AGENTS.md",
+                        "AGENTS.md/",
+                        "MEMORY.md/",
+                        "tools.json/")) {
+            spec.addSharedPrefix(prefix);
+        }
+        if (remoteOnly) {
+            spec.remoteOnly();
+        }
+        var rc = RuntimeContext.builder().userId("user-a").build();
+        var fs = spec.toFilesystem(remoteOnly ? null : workspace, "agent-a", null);
+        for (String segment : List.of("sessions", "tasks")) {
+            var namespace = List.of("agents", "agent-a", "users", "user-a", segment);
+            store.put(namespace, "/existing.md", Map.of("content", segment));
+
+            var read = fs.read(rc, "agents/agent-a/" + segment + "/existing.md", 0, 0);
+
+            assertTrue(read.isSuccess(), read::error);
+            assertEquals(segment, read.fileData().content());
+        }
+        for (String name : List.of("AGENTS.md", "MEMORY.md", "tools.json")) {
+            store.put(
+                    List.of("agents", "agent-a", "users", "user-a", "root"),
+                    "/" + name,
+                    Map.of("content", name));
+            var read = fs.read(rc, name, 0, 0);
+            assertTrue(read.isSuccess(), read::error);
+            assertEquals(name, read.fileData().content());
+            assertFalse(fs.exists(rc, name + "/child.md"));
+        }
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    void legacyIndexCannotOverrideStoreListings() {
+        InMemoryStore store = new InMemoryStore();
+        RemoteFilesystem remote = new RemoteFilesystem(store);
+        RemoteFilesystemSpec spec = new RemoteFilesystemSpec(store);
+        NamespaceFactory localNs = rc -> List.of("local-user");
+        assertTrue(remote.write(RT, "/memory/store-only.md", "content").isSuccess());
+        assertTrue(
+                spec.toFilesystem(workspace, "agent-a", localNs)
+                        .write(RT, "memory/store-only.md", "content")
+                        .isSuccess());
+
+        try (WorkspaceIndex index = WorkspaceIndex.open(workspace)) {
+            assertNotNull(index);
+            index.upsert("memory/stale.md", 1, null);
+            assertEquals(List.of("memory/stale.md"), index.listByPrefix("memory/"));
+
+            assertSame(remote, remote.withIndex(index));
+            assertEquals(
+                    List.of("/memory/store-only.md"),
+                    remote.ls(RT, "memory").entries().stream().map(FileInfo::path).toList());
+
+            assertSame(spec, spec.workspaceIndex(index));
+            AbstractFilesystem composite = spec.toFilesystem(workspace, "agent-a", localNs);
+            assertEquals(
+                    List.of("memory/store-only.md"),
+                    composite.ls(RT, "memory").entries().stream().map(FileInfo::path).toList());
+        }
+    }
 
     @Test
     void routesSharedPathsToStoreAndOthersToLocal() throws Exception {

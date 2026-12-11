@@ -98,7 +98,11 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
                         + " ]; then echo '__NOT_A_DIR__'; "
                         + "else for f in "
                         + escapedPath
-                        + "/*; do "
+                        + "/* "
+                        + escapedPath
+                        + "/.[!.]* "
+                        + escapedPath
+                        + "/..?*; do "
                         + "  if [ -d \"$f\" ]; then "
                         + "    mtime=$(stat -c '%Y' \"$f\" 2>/dev/null || echo 0); "
                         + "    printf 'DIR:%s\\t%s\\n' \"$f\" \"$mtime\"; "
@@ -110,7 +114,7 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
                         + "done; fi";
 
         ExecuteResponse result = execute(runtimeContext, cmd, null);
-        if (!result.isSuccess()) {
+        if (!result.isSuccess() || result.truncated()) {
             return LsResult.fail(executeFailureMessage(result, "listing", path));
         }
         String output = result.output() != null ? result.output().strip() : "";
@@ -154,7 +158,7 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
         if (!"text".equals(fileType)) {
             String cmd = "base64 " + escapedPath + " 2>/dev/null";
             ExecuteResponse result = execute(runtimeContext, cmd, null);
-            if (!result.isSuccess()) {
+            if (!result.isSuccess() || result.truncated()) {
                 // Positive exit codes other than 124 (the timeout(1) convention — the command
                 // did not complete) mean the command ran and base64 could not read the file;
                 // stderr is discarded, so report the designed file_not_found signal instead of
@@ -174,8 +178,15 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
             return ReadResult.success(new FileData(encoded, "base64"));
         }
 
-        int startLine = offset + 1;
-        int endLine = limit > 0 ? offset + limit : Integer.MAX_VALUE;
+        // BusyBox sed uses signed 32-bit line addresses even when Java computes a wider range.
+        if (offset == Integer.MAX_VALUE) {
+            return ReadResult.fail("Line offset exceeds the supported sandbox range");
+        }
+        int startLine = Math.max(0, offset) + 1;
+        int endLine =
+                limit > 0
+                        ? (int) Math.min((long) Math.max(0, offset) + limit, Integer.MAX_VALUE)
+                        : Integer.MAX_VALUE;
         String cmd =
                 "if [ ! -f "
                         + escapedPath
@@ -192,7 +203,7 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
                         + "; fi";
 
         ExecuteResponse result = execute(runtimeContext, cmd, null);
-        if (!result.isSuccess()) {
+        if (!result.isSuccess() || result.truncated()) {
             return ReadResult.fail(executeFailureMessage(result, "reading", filePath));
         }
         String output = result.output() != null ? result.output() : "";
@@ -645,26 +656,37 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
     public GrepResult grep(
             RuntimeContext runtimeContext, String pattern, String path, String glob) {
         String searchPath = FilesystemUtils.shellQuote(path != null ? path : ".");
-        String grepOpts = "-rHnF";
-        String globPattern = "";
-        if (glob != null && !glob.isBlank()) {
-            globPattern = "--include=" + FilesystemUtils.shellQuote(stripRecursivePrefix(glob));
-        }
         String patternEscaped = FilesystemUtils.shellQuote(pattern);
-
-        String cmd =
-                "grep "
-                        + grepOpts
-                        + " "
-                        + globPattern
-                        + " -e "
-                        + patternEscaped
-                        + " "
-                        + searchPath
-                        + " 2>/dev/null || true";
+        String cmd;
+        if (glob != null && !glob.isBlank()) {
+            // BusyBox grep has no --include. Let find filter names and batch exact file
+            // arguments, preserving quotes/spaces and propagating failures from either tool.
+            // Keep search text out of find's -exec template, where {} and ; have meaning.
+            // -H follows a symlink search root without following links discovered below it.
+            String grepBatch =
+                    "grep -HnF -e \"$__agentscope_grep_pattern\" -- \"$@\" 2>&1; "
+                            + "__ec=$?; if [ \"$__ec\" -gt 1 ]; then exit \"$__ec\"; fi";
+            cmd =
+                    "__agentscope_grep_pattern="
+                            + patternEscaped
+                            + "; export __agentscope_grep_pattern; find -H "
+                            + searchPath
+                            + " -type f -name "
+                            + FilesystemUtils.shellQuote(stripRecursivePrefix(glob))
+                            + " -exec sh -c "
+                            + FilesystemUtils.shellQuote(grepBatch)
+                            + " _ {} + 2>&1";
+        } else {
+            cmd =
+                    "grep -rHnF -e "
+                            + patternEscaped
+                            + " "
+                            + searchPath
+                            + " 2>&1; __ec=$?; if [ \"$__ec\" -gt 1 ]; then exit \"$__ec\"; fi";
+        }
 
         ExecuteResponse result = execute(runtimeContext, cmd, null);
-        if (!result.isSuccess()) {
+        if (!result.isSuccess() || result.truncated()) {
             return GrepResult.fail(
                     executeFailureMessage(result, "searching", path != null ? path : "."));
         }
@@ -695,18 +717,20 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
         String escapedPattern = FilesystemUtils.shellQuote(stripRecursivePrefix(pattern));
 
         String cmd =
-                "find "
+                "files=$(find "
                         + escapedPath
                         + " -type f -name "
                         + escapedPattern
-                        + " 2>/dev/null | sort | while IFS= read -r f; do "
-                        + "  size=$(stat -c '%s' \"$f\" 2>/dev/null || echo 0); "
-                        + "  mtime=$(stat -c '%Y' \"$f\" 2>/dev/null || echo 0); "
-                        + "  printf '%s\\t%s\\t%s\\n' \"$f\" \"$size\" \"$mtime\"; "
-                        + "done";
+                        + " 2>&1); __ec=$?; if [ \"$__ec\" -ne 0 ]; then printf '%s\\n"
+                        + "' \"$files\"; exit \"$__ec\"; fi; [ -n \"$files\" ] || exit 0; printf"
+                        + " '%s\\n"
+                        + "' \"$files\" | sort | while IFS= read -r f; do   size=$(stat -c '%s'"
+                        + " \"$f\" 2>/dev/null || echo 0);   mtime=$(stat -c '%Y' \"$f\""
+                        + " 2>/dev/null || echo 0);   printf '%s\\t%s\\t%s\\n"
+                        + "' \"$f\" \"$size\" \"$mtime\"; done";
 
         ExecuteResponse result = execute(runtimeContext, cmd, null);
-        if (!result.isSuccess()) {
+        if (!result.isSuccess() || result.truncated()) {
             return GlobResult.fail(
                     executeFailureMessage(result, "globbing", path != null ? path : "/"));
         }
@@ -782,6 +806,9 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
      */
     private static String executeFailureMessage(
             ExecuteResponse result, String operation, String target) {
+        if (result.truncated()) {
+            return "Error " + operation + " '" + target + "': sandbox output was truncated";
+        }
         String detail =
                 result.output() != null && !result.output().isBlank()
                         ? result.output()

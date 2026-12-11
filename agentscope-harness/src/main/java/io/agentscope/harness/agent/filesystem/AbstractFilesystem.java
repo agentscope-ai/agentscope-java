@@ -45,6 +45,11 @@ import java.util.function.Supplier;
  * should pass {@link RuntimeContext#empty()}.
  */
 public interface AbstractFilesystem {
+    /** Whether this filesystem must retain historical cross-route mutation sequences for replay. */
+    default boolean requiresLegacyFilesystemReplay() {
+        return false;
+    }
+
     /** Run a synchronous set of related reads using one view when the backend supports it. */
     default <T> T readSnapshot(Supplier<T> read) {
         return read.get();
@@ -87,6 +92,11 @@ public interface AbstractFilesystem {
      * @return WriteResult with path on success, or error if the file already exists or write fails
      */
     WriteResult write(RuntimeContext runtimeContext, String filePath, String content);
+
+    /** Atomically appends UTF-8 text, creating the file if needed, when the backend supports it. */
+    default WriteResult appendText(RuntimeContext runtimeContext, String filePath, String content) {
+        return WriteResult.fail("Atomic text append is not supported");
+    }
 
     /**
      * Perform exact string replacements in an existing file.
@@ -159,9 +169,8 @@ public interface AbstractFilesystem {
     /**
      * Move (rename) a file or directory from {@code fromPath} to {@code toPath}.
      *
-     * <p>Implementations that span multiple stores (e.g. {@code CompositeFilesystem}) may
-     * fall back to a read + write + delete sequence when source and destination live in
-     * different backend filesystems.
+     * <p>{@link CompositeFilesystem} rejects moves between different routes without modifying
+     * source or destination. Historical Durable operations keep their recorded mutation sequence.
      *
      * @param runtimeContext per-call agent runtime; {@link RuntimeContext#empty()} when none
      * @param fromPath absolute source path

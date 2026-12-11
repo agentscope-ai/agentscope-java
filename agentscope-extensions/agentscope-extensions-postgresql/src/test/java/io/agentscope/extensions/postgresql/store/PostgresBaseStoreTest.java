@@ -24,8 +24,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -86,6 +89,7 @@ class PostgresBaseStoreTest {
     void builderWithDefaultsCreatesStore() {
         PostgresBaseStore store = PostgresBaseStore.builder(dataSource).build();
         assertNotNull(store);
+        assertTrue(store.supportsNativeKeyListing());
     }
 
     @Test
@@ -143,14 +147,24 @@ class PostgresBaseStoreTest {
 
     @Test
     void initializeSchemaTrueCreatesTable() throws SQLException {
+        mockPrefixIndexCreation();
         PostgresBaseStore store =
                 PostgresBaseStore.builder(dataSource).initializeSchema(true).build();
         assertNotNull(store);
-        verify(connection).createStatement();
+        verify(statement)
+                .executeUpdate(
+                        org.mockito.ArgumentMatchers.contains(
+                                "CREATE TABLE IF NOT EXISTS agentscope_store"));
+        verify(statement)
+                .executeUpdate(
+                        "CREATE INDEX IF NOT EXISTS \"agentscope_store_key_prefix_idx\" ON"
+                                + " agentscope_store (namespace_path, item_key COLLATE"
+                                + " pg_catalog.\"C\")");
     }
 
     @Test
     void initializeSchemaTrueCreatesCustomSchemaAndTable() throws SQLException {
+        mockPrefixIndexCreation();
         PostgresBaseStore store =
                 PostgresBaseStore.builder(dataSource)
                         .schemaName("custom_schema")
@@ -164,6 +178,14 @@ class PostgresBaseStoreTest {
                         org.mockito.ArgumentMatchers.contains(
                                 "CREATE TABLE IF NOT EXISTS"
                                         + " \"custom_schema\".\"agentscope_store\""));
+    }
+
+    private void mockPrefixIndexCreation() throws SQLException {
+        ResultSet createdIndex = mock(ResultSet.class);
+        when(resultSet.next()).thenReturn(true, false);
+        when(createdIndex.next()).thenReturn(true, false);
+        when(createdIndex.getBoolean(2)).thenReturn(true);
+        when(preparedStatement.executeQuery()).thenReturn(resultSet, resultSet, createdIndex);
     }
 
     @Test
@@ -335,16 +357,15 @@ class PostgresBaseStoreTest {
     }
 
     @Test
-    void searchEscapesLikeSpecialCharacters() throws SQLException {
+    void searchPinsTheExactNamespacePath() throws SQLException {
         when(resultSet.next()).thenReturn(false);
 
         PostgresBaseStore store = PostgresBaseStore.builder(dataSource).build();
-        store.search(List.of("n%s", "_under", "!bang"), 10, 0);
+        store.search(List.of("ns", "child"), 10, 0);
 
-        verify(preparedStatement).setString(eq(1), org.mockito.ArgumentMatchers.contains("n!%s"));
-        verify(preparedStatement)
-                .setString(eq(1), org.mockito.ArgumentMatchers.contains("!_under"));
-        verify(preparedStatement).setString(eq(1), org.mockito.ArgumentMatchers.contains("!!bang"));
+        // The namespace is matched exactly (0x1F after every segment), so a LIKE pattern or a
+        // segment that looks like one cannot widen the query to a child or sibling namespace.
+        verify(preparedStatement).setString(1, "ns\u001Fchild\u001F");
     }
 
     @Test
@@ -359,6 +380,46 @@ class PostgresBaseStoreTest {
         PostgresBaseStore store = PostgresBaseStore.builder(dataSource).build();
         when(dataSource.getConnection()).thenThrow(new SQLException("boom"));
         assertThrows(IllegalStateException.class, () -> store.search(List.of("ns"), 10, 0));
+    }
+
+    @Test
+    void listKeysBindsLiteralPrefixAsAKeyOnlyRange() throws SQLException {
+        PostgresBaseStore store = PostgresBaseStore.builder(dataSource).build();
+
+        store.listKeys(List.of("a", "b"), "/%_!/\\/", 2, -1);
+
+        verify(connection)
+                .prepareStatement(
+                        argThat(
+                                sql ->
+                                        sql.startsWith("SELECT item_key FROM")
+                                                && sql.contains(
+                                                        "item_key COLLATE pg_catalog.\"C\" >= ?")
+                                                && sql.contains(
+                                                        "item_key COLLATE pg_catalog.\"C\" < ?")
+                                                && sql.contains("ORDER BY item_key\n")));
+        verify(connection, never()).createStatement();
+        verify(preparedStatement).setString(1, "a\u001Fb\u001F");
+        verify(preparedStatement).setString(2, "/%_!/\\/");
+        verify(preparedStatement).setString(3, "/%_!/\\0");
+        verify(preparedStatement).setInt(4, 2);
+        verify(preparedStatement).setInt(5, 0);
+    }
+
+    @Test
+    void listKeysDoesNotBindAnUnrepresentableUpperBoundOnLatin1() throws SQLException {
+        ResultSet serverEncoding = mock(ResultSet.class);
+        when(statement.executeQuery("SHOW server_encoding")).thenReturn(serverEncoding);
+        when(serverEncoding.next()).thenReturn(true);
+        when(serverEncoding.getString(1)).thenReturn("LATIN1");
+        PostgresBaseStore store = PostgresBaseStore.builder(dataSource).build();
+
+        store.listKeys(List.of("ns"), "%\u00FF", 2, 1);
+
+        verify(connection).createStatement();
+        verify(preparedStatement).setString(2, "!%\u00FF%");
+        verify(preparedStatement).setInt(3, 2);
+        verify(preparedStatement).setInt(4, 1);
     }
 
     @Test

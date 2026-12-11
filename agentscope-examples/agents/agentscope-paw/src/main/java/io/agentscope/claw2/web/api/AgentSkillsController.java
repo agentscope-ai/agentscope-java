@@ -697,9 +697,7 @@ public class AgentSkillsController {
     }
 
     /**
-     * Runs {@code action} with a short-lived {@link WorkspaceManager} and closes its SQLite index
-     * afterward. Required on Windows where an open {@code .index/workspace.db} handle prevents
-     * {@code @TempDir} cleanup in unit tests.
+     * Runs {@code action} with a short-lived workspace context.
      */
     private <T> T withWorkspaceContext(String agentId, WorkspaceAction<T> action) throws Exception {
         WorkspaceContext ctx = resolveContext(agentId);

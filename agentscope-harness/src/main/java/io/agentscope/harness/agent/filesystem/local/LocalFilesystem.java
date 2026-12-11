@@ -398,6 +398,7 @@ public class LocalFilesystem implements AbstractFilesystem {
             }
         } catch (IOException e) {
             log.warn("ls failed for {}: {}", path, e.getMessage());
+            return LsResult.fail("Error listing '" + path + "': " + e.getMessage());
         }
 
         results.sort(Comparator.comparing(FileInfo::path));
@@ -432,7 +433,10 @@ public class LocalFilesystem implements AbstractFilesystem {
 
             String[] lines = content.split("\n", -1);
             int startIdx = Math.max(0, offset);
-            int endIdx = limit > 0 ? Math.min(startIdx + limit, lines.length) : lines.length;
+            int endIdx =
+                    limit > 0
+                            ? (int) Math.min((long) startIdx + limit, lines.length)
+                            : lines.length;
 
             if (startIdx >= lines.length) {
                 return ReadResult.fail(
@@ -705,15 +709,10 @@ public class LocalFilesystem implements AbstractFilesystem {
         try {
             if (!link && Files.isDirectory(resolved)) {
                 try (Stream<Path> walk = Files.walk(resolved)) {
-                    walk.sorted(Comparator.reverseOrder())
-                            .forEach(
-                                    p -> {
-                                        try {
-                                            Files.delete(p);
-                                        } catch (IOException e) {
-                                            log.warn("Failed to delete {}: {}", p, e.getMessage());
-                                        }
-                                    });
+                    var entries = walk.sorted(Comparator.reverseOrder()).iterator();
+                    while (entries.hasNext()) {
+                        Files.delete(entries.next());
+                    }
                 }
             } else {
                 Files.delete(resolved);

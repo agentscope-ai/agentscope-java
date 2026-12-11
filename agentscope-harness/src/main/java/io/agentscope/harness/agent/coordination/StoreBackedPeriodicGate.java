@@ -39,9 +39,15 @@ public final class StoreBackedPeriodicGate implements PeriodicGate {
     private static final Instant EPOCH = Instant.EPOCH;
 
     private final BaseStore store;
+    private final List<String> namespace;
 
     public StoreBackedPeriodicGate(BaseStore store) {
+        this(store, NAMESPACE);
+    }
+
+    public StoreBackedPeriodicGate(BaseStore store, List<String> namespace) {
         this.store = Objects.requireNonNull(store, "store");
+        this.namespace = List.copyOf(namespace);
     }
 
     @Override
@@ -53,7 +59,7 @@ public final class StoreBackedPeriodicGate implements PeriodicGate {
         for (int attempt = 0; attempt < MAX_CAS_RETRIES; attempt++) {
             StoreItem item;
             try {
-                item = store.get(NAMESPACE, name);
+                item = store.get(namespace, name);
             } catch (RuntimeException e) {
                 log.warn("Failed to read periodic gate {}: {}", name, e.getMessage());
                 return false;
@@ -66,7 +72,7 @@ public final class StoreBackedPeriodicGate implements PeriodicGate {
             Map<String, Object> value = new HashMap<>();
             value.put("lastClaimAt", now.toEpochMilli());
             try {
-                if (store.putIfVersion(NAMESPACE, name, value, expectedVersion)) {
+                if (store.putIfVersion(namespace, name, value, expectedVersion)) {
                     return true;
                 }
             } catch (RuntimeException e) {

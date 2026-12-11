@@ -47,6 +47,10 @@ public final class DurableWorkspaceStore implements BaseStore {
     private record Key(List<String> namespace, String name) {}
 
     private static final class ReadView {
+        // Directory mutations use this order to assign finalization receipt IDs.
+        private static final Comparator<String> SEARCH_KEY_ORDER =
+                Comparator.comparing(DurableJson::hash);
+
         private final Map<Key, SessionResources.Value> values = new LinkedHashMap<>();
 
         ReadView(SessionResources.Snapshot snapshot) {
@@ -58,11 +62,33 @@ public final class DurableWorkspaceStore implements BaseStore {
             return values.get(new Key(namespace, key));
         }
 
+        synchronized List<SessionResources.Value> getMany(
+                List<String> namespace, List<String> keys) {
+            return keys.stream()
+                    .map(key -> values.get(new Key(namespace, key)))
+                    .filter(Objects::nonNull)
+                    .toList();
+        }
+
+        synchronized List<String> listKeys(
+                List<String> namespace, String prefix, int limit, int offset) {
+            return values.keySet().stream()
+                    .filter(
+                            key ->
+                                    key.namespace().equals(namespace)
+                                            && key.name().startsWith(prefix))
+                    .map(Key::name)
+                    .sorted(SEARCH_KEY_ORDER)
+                    .skip(offset)
+                    .limit(limit)
+                    .toList();
+        }
+
         synchronized List<SessionResources.Value> search(
                 List<String> namespace, int limit, int offset) {
             return values.values().stream()
                     .filter(value -> value.namespace().equals(namespace))
-                    .sorted(Comparator.comparing(value -> DurableJson.hash(value.key())))
+                    .sorted(Comparator.comparing(SessionResources.Value::key, SEARCH_KEY_ORDER))
                     .skip(offset)
                     .limit(limit)
                     .toList();
@@ -94,6 +120,12 @@ public final class DurableWorkspaceStore implements BaseStore {
     }
 
     public boolean supportsAtomicJournalStorage() {
+        return true;
+    }
+
+    @Override
+    public boolean requiresLegacyFilesystemReplay() {
+        // Finalization reuses the same receipt ID for each mutation slot, including on recovery.
         return true;
     }
 
@@ -206,6 +238,27 @@ public final class DurableWorkspaceStore implements BaseStore {
         return view == null
                 ? item(call(Operation.GET, namespace, key, null, 0, 0, 0))
                 : item(view.get(namespace, key));
+    }
+
+    @Override
+    public List<StoreItem> getMany(List<String> namespace, List<String> keys) {
+        if (keys == null || keys.isEmpty()) return List.of();
+        var view = view();
+        // The resource protocol only has point GETs outside an active versioned view.
+        return view == null
+                ? BaseStore.super.getMany(namespace, keys)
+                : view.getMany(namespace, keys).stream().map(this::item).toList();
+    }
+
+    @Override
+    public List<String> listKeys(List<String> namespace, String prefix, int limit, int offset) {
+        if (limit <= 0) return List.of();
+        var view = view();
+        // Live SEARCH is hash-ordered; retain its early stop instead of scanning to sort it.
+        return view == null
+                ? BaseStore.super.listKeys(namespace, prefix, limit, offset)
+                : view.listKeys(
+                        namespace, prefix == null ? "" : prefix, limit, Math.max(offset, 0));
     }
 
     public void put(List<String> namespace, String key, Map<String, Object> value) {

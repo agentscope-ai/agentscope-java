@@ -83,6 +83,7 @@ public class DynamicSubagentsMiddleware implements HarnessRuntimeMiddleware {
     private volatile AgentSpawnTool ownedAgentSpawnTool;
     private final TaskTool taskTool;
     private final TaskRepository taskRepository;
+    private final boolean failOnWorkspaceError;
 
     public DynamicSubagentsMiddleware(
             List<SubagentEntry> staticEntries,
@@ -92,11 +93,32 @@ public class DynamicSubagentsMiddleware implements HarnessRuntimeMiddleware {
             DefaultAgentManager agentManager,
             Object subagentTool,
             TaskRepository taskRepository) {
+        this(
+                staticEntries,
+                filesystem,
+                mainWorkspace,
+                factoryBuilder,
+                agentManager,
+                subagentTool,
+                taskRepository,
+                false);
+    }
+
+    public DynamicSubagentsMiddleware(
+            List<SubagentEntry> staticEntries,
+            AbstractFilesystem filesystem,
+            Path mainWorkspace,
+            Function<SubagentDeclaration, SubagentFactory> factoryBuilder,
+            DefaultAgentManager agentManager,
+            Object subagentTool,
+            TaskRepository taskRepository,
+            boolean failOnWorkspaceError) {
         this.staticEntries = List.copyOf(staticEntries != null ? staticEntries : List.of());
         this.filesystem = filesystem;
         this.mainWorkspace = mainWorkspace;
         this.factoryBuilder = factoryBuilder;
         this.agentManager = agentManager;
+        this.failOnWorkspaceError = failOnWorkspaceError;
         java.util.Objects.requireNonNull(taskRepository, "taskRepository");
         this.taskRepository = taskRepository;
         if (subagentTool != null) {
@@ -268,8 +290,12 @@ public class DynamicSubagentsMiddleware implements HarnessRuntimeMiddleware {
         try {
             glob = filesystem.glob(rc, SUBAGENT_GLOB, SUBAGENTS_DIR);
         } catch (Exception e) {
+            if (failOnWorkspaceError) throw e;
             log.debug("Filesystem glob for subagents failed: {}", e.getMessage());
             return Collections.emptyList();
+        }
+        if (failOnWorkspaceError && !glob.isSuccess()) {
+            throw new IllegalStateException("Cannot discover remote subagents: " + glob.error());
         }
         if (!glob.isSuccess() || glob.matches() == null || glob.matches().isEmpty()) {
             return Collections.emptyList();
@@ -291,6 +317,10 @@ public class DynamicSubagentsMiddleware implements HarnessRuntimeMiddleware {
             }
             try {
                 ReadResult rr = filesystem.read(rc, path, 0, 0);
+                if (failOnWorkspaceError && !rr.isSuccess() && !rr.isNotFound()) {
+                    throw new IllegalStateException(
+                            "Cannot read remote subagent " + path + ": " + rr.error());
+                }
                 if (!rr.isSuccess() || rr.fileData() == null || rr.fileData().content() == null) {
                     continue;
                 }
@@ -300,6 +330,7 @@ public class DynamicSubagentsMiddleware implements HarnessRuntimeMiddleware {
                     decls.add(decl);
                 }
             } catch (Exception e) {
+                if (failOnWorkspaceError) throw e;
                 log.warn("Failed to load subagent declaration from '{}': {}", path, e.getMessage());
             }
         }

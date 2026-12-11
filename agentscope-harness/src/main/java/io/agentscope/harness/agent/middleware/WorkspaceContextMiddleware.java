@@ -409,7 +409,10 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
         StringBuilder sb = new StringBuilder("## Workspace\n");
         LocalFilesystemWithShell localUpper = detectLocalUpper(fs);
         Path project = localUpper != null ? localUpper.getShellCwd() : null;
-        if (project != null) {
+        if (workspace == null) {
+            sb.append("Files live in a shared remote workspace. Use workspace-relative paths.")
+                    .append(" No shell is available for this workspace.\n");
+        } else if (project != null) {
             sb.append("Project (the user's source tree you're assisting with): ")
                     .append(project.toAbsolutePath())
                     .append("\n");
@@ -568,6 +571,10 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
     private String buildSessionContextSection(Path workspace, AbstractFilesystem fs) {
         String environmentMemoryPart =
                 environmentMemory != null && !environmentMemory.isBlank() ? environmentMemory : "";
+        if (workspace == null) {
+            return ("## Session Context\nAgent: " + agentName + "\n" + environmentMemoryPart)
+                    .strip();
+        }
         if (isPureSandbox(fs)) {
             return String.format(
                             SESSION_CONTEXT_SECTION_SANDBOX_TEMPLATE,
@@ -669,7 +676,14 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
             sb.append("Knowledge files:\n");
             sb.append(
                     knowledgeFiles.stream()
-                            .map(f -> "- " + workspace.relativize(f))
+                            .map(
+                                    f ->
+                                            "- "
+                                                    + (workspace == null
+                                                                    ? f
+                                                                    : workspace.relativize(f))
+                                                            .toString()
+                                                            .replace('\\', '/'))
                             .collect(Collectors.joining("\n")));
             sb.append("\n");
         }
