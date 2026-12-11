@@ -3159,7 +3159,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                 memoryModel,
                                 effectiveConsolidationPrompt,
                                 memoryConfig.consolidationMaxTokens(),
-                                distributedStore != null ? distributedStore.baseStore() : null);
+                                distributedStore != null ? distributedStore.baseStore() : null,
+                                memoryConfig.consolidationRecovery());
                 inner.middleware(
                         new MemoryMaintenanceMiddleware(
                                 wsManager,

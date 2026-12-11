@@ -162,7 +162,14 @@ class MemoryConsolidatorCommitGateTest {
                                         finishChunk("stop"))));
 
         try (WorkspaceManager wsm = new WorkspaceManager(workspace, fs)) {
-            MemoryConsolidator consolidator = new MemoryConsolidator(wsm, model, 20);
+            MemoryConsolidator consolidator =
+                    new MemoryConsolidator(
+                            wsm,
+                            model,
+                            MemoryConsolidator.DEFAULT_CONSOLIDATION_PROMPT,
+                            20,
+                            null,
+                            MemoryConfig.ConsolidationRecovery.disabled());
             RuntimeContext rc = RuntimeContext.empty();
 
             // First run: the model hit its output limit mid-body. The old memory and the
@@ -200,7 +207,7 @@ class MemoryConsolidatorCommitGateTest {
         RemoteFilesystem fs = new RemoteFilesystem(store, ns);
         String filler = "x".repeat(MemoryConsolidator.INPUT_CAP_FLOOR_CHARS * 2);
         seedFile(store, ns, "MEMORY.md", "# Curated\n- old fact\n" + filler + "\n- memory tail");
-        // One entry without a header: it is merged head-truncated, never left out.
+        // One entry without a header: only its sent prefix is consumed.
         seedDailyLedger(store, ns, "- fresh fact\n" + filler + "\n- ledger tail");
 
         ScriptedModel model =
@@ -222,10 +229,15 @@ class MemoryConsolidatorCommitGateTest {
             assertTrue(ledger.contains("- fresh fact"));
             assertFalse(ledger.contains("- ledger tail"));
             assertTrue(
-                    ledger.length() < MemoryConsolidator.INPUT_CAP_FLOOR_CHARS + 200,
-                    "a single oversized entry is cut to the batch cap: " + ledger.length());
+                    ledger.substring(ledger.indexOf("### ")).length()
+                            <= MemoryConsolidator.INPUT_CAP_FLOOR_CHARS,
+                    "a single oversized entry is bounded including its wrapper: "
+                            + ledger.length());
             assertEquals("# Curated\n- fresh fact", wsm.readMemoryMd(rc));
-            assertTrue(consolidator.readWatermark(rc).isAfter(Instant.EPOCH));
+            assertEquals(Instant.EPOCH, consolidator.readWatermark(rc));
+            assertTrue(
+                    consolidator.readState(rc).progress().pending(),
+                    "the unsent tail remains pending");
         }
     }
 
@@ -533,7 +545,14 @@ class MemoryConsolidatorCommitGateTest {
         ScriptedModel model = new ScriptedModel(scripts);
         try (WorkspaceManager manager =
                 new WorkspaceManager(workspace, new RemoteFilesystem(store, ns))) {
-            MemoryConsolidator consolidator = new MemoryConsolidator(manager, model, 20);
+            MemoryConsolidator consolidator =
+                    new MemoryConsolidator(
+                            manager,
+                            model,
+                            null,
+                            20,
+                            null,
+                            MemoryConfig.ConsolidationRecovery.disabled());
             for (int i = 0; i < scripts.size(); i++) {
                 consolidator.consolidate(RuntimeContext.empty()).block();
                 assertEquals(OLD_MEMORY, manager.readMemoryMd(RuntimeContext.empty()));
@@ -657,7 +676,14 @@ class MemoryConsolidatorCommitGateTest {
                 new ScriptedModel(List.of(Flux.just(textChunk(overBudget), finishChunk("stop"))));
 
         try (WorkspaceManager wsm = new WorkspaceManager(workspace, fs)) {
-            MemoryConsolidator consolidator = new MemoryConsolidator(wsm, model, 20);
+            MemoryConsolidator consolidator =
+                    new MemoryConsolidator(
+                            wsm,
+                            model,
+                            null,
+                            20,
+                            null,
+                            MemoryConfig.ConsolidationRecovery.disabled());
             RuntimeContext rc = RuntimeContext.empty();
 
             consolidator.consolidate(rc).block();
@@ -910,7 +936,14 @@ class MemoryConsolidatorCommitGateTest {
                                         finishChunk("stop"))));
 
         try (WorkspaceManager wsm = new WorkspaceManager(workspace, fs)) {
-            MemoryConsolidator consolidator = new MemoryConsolidator(wsm, model, 20);
+            MemoryConsolidator consolidator =
+                    new MemoryConsolidator(
+                            wsm,
+                            model,
+                            null,
+                            20,
+                            null,
+                            MemoryConfig.ConsolidationRecovery.disabled());
             RuntimeContext rc = RuntimeContext.builder().userId("u1").sessionId("s1").build();
 
             consolidator.consolidate(rc).block();
@@ -958,7 +991,12 @@ class MemoryConsolidatorCommitGateTest {
         try (WorkspaceManager wsm = new WorkspaceManager(workspace, fs)) {
             MemoryConsolidator consolidator =
                     new MemoryConsolidator(
-                            wsm, model, MemoryConsolidator.DEFAULT_CONSOLIDATION_PROMPT, 20, store);
+                            wsm,
+                            model,
+                            MemoryConsolidator.DEFAULT_CONSOLIDATION_PROMPT,
+                            20,
+                            store,
+                            MemoryConfig.ConsolidationRecovery.disabled());
             RuntimeContext rc = RuntimeContext.empty();
 
             consolidator.consolidate(rc).block();
