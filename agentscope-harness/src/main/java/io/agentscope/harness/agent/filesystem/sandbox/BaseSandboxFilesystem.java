@@ -201,8 +201,7 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
             return ReadResult.fail("File '" + filePath + "': file_not_found");
         }
         if (output.strip().equals("__EMPTY__")) {
-            return ReadResult.success(
-                    new FileData("System reminder: File exists but has empty contents", "utf-8"));
+            return ReadResult.blankTextNotice("");
         }
 
         if (output.endsWith("\n")) {

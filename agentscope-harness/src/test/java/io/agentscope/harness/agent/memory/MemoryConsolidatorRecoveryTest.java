@@ -28,25 +28,38 @@ import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
+import io.agentscope.harness.agent.filesystem.model.FileInfo;
+import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.FileTime;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
+import reactor.core.scheduler.Schedulers;
 import reactor.test.StepVerifier;
 
 class MemoryConsolidatorRecoveryTest {
@@ -56,8 +69,13 @@ class MemoryConsolidatorRecoveryTest {
     private static final String LEDGER = "memory/2026-11-01.md";
     private static final String OLD = "# Old\n[user] stable fact";
     private static final String CURATED = "# Curated\n[user] merged";
+    private static final Duration TEST_TIMEOUT = Duration.ofSeconds(10);
 
     @TempDir Path workspace;
+
+    private static RuntimeContext atInstant(Instant now) {
+        return RuntimeContext.builder().put(Clock.class, Clock.fixed(now, ZoneOffset.UTC)).build();
+    }
 
     private static Flux<ChatResponse> output(String text, String reason) {
         return Flux.just(
@@ -109,6 +127,10 @@ class MemoryConsolidatorRecoveryTest {
     }
 
     private static void seed(InMemoryStore store, String path, String content) {
+        seed(store, path, content, Instant.now());
+    }
+
+    private static void seed(InMemoryStore store, String path, String content, Instant modifiedAt) {
         store.put(
                 NS,
                 path,
@@ -118,7 +140,7 @@ class MemoryConsolidatorRecoveryTest {
                         "encoding",
                         "utf-8",
                         "modified_at",
-                        Instant.now().toString()));
+                        modifiedAt.toString()));
     }
 
     private WorkspaceManager memory(InMemoryStore store, String old, String daily)
@@ -213,7 +235,7 @@ class MemoryConsolidatorRecoveryTest {
                 consolidator.consolidate(RC).block();
                 MemoryConsolidator.ConsolidationState state = consolidator.readState(RC);
                 int end =
-                        state.progress().pending()
+                        state.progress().hasOffsets()
                                 ? state.progress().consumed().get(LEDGER)
                                 : daily.length();
                 assertTrue(end > previous);
@@ -249,9 +271,13 @@ class MemoryConsolidatorRecoveryTest {
         }
     }
 
-    @Test
-    void stateChangedDuringGenerationDiscardsTheCandidate() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void stateFileChangedDuringGenerationDiscardsTheCandidate(boolean useStore) throws Exception {
         InMemoryStore store = new InMemoryStore();
+        if (useStore) {
+            store.put(List.of("memory", "consolidation"), "watermark", Map.of("ts", 0L));
+        }
         Instant concurrent = Instant.parse("2026-11-01T00:00:00Z");
         ScriptedModel model =
                 new ScriptedModel(
@@ -264,10 +290,14 @@ class MemoryConsolidatorRecoveryTest {
                                     return output(CURATED, "stop");
                                 }));
         try (WorkspaceManager wsm = memory(store, OLD, "[user] new fact")) {
-            MemoryConsolidator consolidator = new MemoryConsolidator(wsm, model, 20);
+            MemoryConsolidator consolidator =
+                    new MemoryConsolidator(wsm, model, null, 20, useStore ? store : null);
             consolidator.consolidate(RC).block();
             assertEquals(OLD, wsm.readMemoryMd(RC));
-            assertEquals(concurrent, consolidator.readWatermark(RC));
+            assertEquals(
+                    concurrent.toString(),
+                    wsm.readMemoryFileUtf8(RC, MemoryConsolidator.STATE_REL_PATH));
+            assertEquals(useStore ? Instant.EPOCH : concurrent, consolidator.readWatermark(RC));
         }
     }
 
@@ -543,13 +573,15 @@ class MemoryConsolidatorRecoveryTest {
     void shrinkingBatchPreservesProgressInFilesNotYetVisited() throws Exception {
         InMemoryStore store = new InMemoryStore();
         String later = "memory/2026-11-02.md";
-        ScriptedModel model = new ScriptedModel(output(CURATED, "stop"));
+        ScriptedModel model =
+                new ScriptedModel(output("partial", "length"), output(CURATED, "stop"));
         try (WorkspaceManager wsm = memory(store, OLD, "x".repeat(80_000))) {
             seed(store, later, "[user] consumed\n[user] pending");
             wsm.writeMemoryFileUtf8(
                     RC, MemoryConsolidator.STATE_REL_PATH, Instant.EPOCH + "\n" + later + "\t16");
             MemoryConsolidator consolidator = new MemoryConsolidator(wsm, model, 20);
             consolidator.consolidate(RC).block();
+            assertEquals(2, model.inputs.size());
             assertEquals(16, consolidator.readState(RC).progress().consumed().get(later));
         }
     }
@@ -619,10 +651,93 @@ class MemoryConsolidatorRecoveryTest {
             MemoryConsolidator first = new MemoryConsolidator(wsm, model, 20);
             first.consolidate(RC).block();
             assertEquals(Instant.EPOCH, first.readWatermark(RC));
-            assertTrue(first.readState(RC).progress().pending());
+            assertTrue(first.readState(RC).progress().hasOffsets());
             new MemoryConsolidator(wsm, model, 20).consolidate(RC).block();
             assertTrue(model.userInput(2).contains("[user] local tail"));
             assertTrue(first.readWatermark(RC).isAfter(Instant.EPOCH));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", " \t"})
+    void fullRecoveryDoesNotSkipTheFirstAppendToABlankLocalLedger(String blank) throws Exception {
+        Instant tick = Instant.parse("2026-11-01T12:00:00Z");
+        RuntimeContext rc = atInstant(tick);
+        String later = "memory/2026-11-02.md";
+        ScriptedModel model =
+                new ScriptedModel(
+                        output("partial", "length"), output(OLD, "stop"), output(CURATED, "stop"));
+        try (WorkspaceManager wsm =
+                new WorkspaceManager(workspace, new LocalFilesystem(workspace))) {
+            wsm.writeMemoryFileUtf8(rc, "MEMORY.md", OLD + "x".repeat(500));
+            wsm.writeMemoryFileUtf8(rc, LEDGER, "[user] first ledger");
+            wsm.writeMemoryFileUtf8(rc, later, blank);
+            Path file = workspace.resolve(later);
+            Files.setLastModifiedTime(
+                    workspace.resolve(LEDGER), FileTime.from(tick.minusSeconds(1)));
+            Files.setLastModifiedTime(file, FileTime.from(tick.minusSeconds(1)));
+            MemoryConsolidator first = new MemoryConsolidator(wsm, model, 20);
+            first.consolidate(rc).block(TEST_TIMEOUT);
+            assertEquals(3, model.inputs.size());
+            assertEquals(CURATED, wsm.readMemoryMd(rc));
+            assertTrue(first.readWatermark(rc).isAfter(Instant.EPOCH));
+
+            String opening = "[user] first append";
+            Files.writeString(file, opening + "x".repeat(100), StandardOpenOption.APPEND);
+            Files.setLastModifiedTime(file, FileTime.from(tick.plusMillis(1)));
+            ScriptedModel next = new ScriptedModel(output(CURATED, "stop"));
+            new MemoryConsolidator(wsm, next, 20).consolidate(rc).block(TEST_TIMEOUT);
+            assertTrue(next.userInput(0).contains(opening));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", " \t"})
+    void authoritativeBlankLedgerDoesNotFallBackToAStaleHostCopy(String blank) throws Exception {
+        Path primary = Files.createDirectory(workspace.resolve("primary"));
+        Files.createDirectories(workspace.resolve("memory"));
+        Files.writeString(workspace.resolve(LEDGER), "[user] stale host copy");
+        LocalFilesystem backend =
+                new LocalFilesystem(primary) {
+                    @Override
+                    public List<FileDownloadResponse> downloadFiles(
+                            RuntimeContext rc, List<String> paths) {
+                        return paths.stream()
+                                .map(
+                                        path ->
+                                                FileDownloadResponse.fail(
+                                                        path, "Download unavailable"))
+                                .toList();
+                    }
+                };
+        try (WorkspaceManager wsm = new WorkspaceManager(workspace, backend)) {
+            wsm.writeMemoryFileUtf8(RC, LEDGER, blank);
+            assertEquals(blank, wsm.readMemoryFileUtf8(RC, LEDGER));
+        }
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void danglingLinkDoesNotBlockReadableLocalLedgers() throws Exception {
+        ScriptedModel model = new ScriptedModel(output(CURATED, "stop"));
+        try (WorkspaceManager wsm =
+                new WorkspaceManager(workspace, new LocalFilesystem(workspace))) {
+            wsm.writeMemoryFileUtf8(RC, "MEMORY.md", OLD);
+            String readable = "[user] readable ledger";
+            wsm.writeMemoryFileUtf8(RC, "memory/2026-11-02.md", readable);
+            Files.createSymbolicLink(workspace.resolve(LEDGER), Path.of("missing.md"));
+            String alias = "memory/2026-11-03.md";
+            Files.createSymbolicLink(workspace.resolve(alias), Path.of("2026-11-02.md"));
+            assertEquals(
+                    readable.length(),
+                    wsm.listMemoryFileInfos(RC).stream()
+                            .filter(info -> info.path().endsWith(alias))
+                            .findFirst()
+                            .orElseThrow()
+                            .size());
+            new MemoryConsolidator(wsm, model, 20).consolidate(RC).block(TEST_TIMEOUT);
+            assertEquals(CURATED, wsm.readMemoryMd(RC));
+            assertTrue(model.userInput(0).contains("[user] readable ledger"));
         }
     }
 
@@ -662,39 +777,208 @@ class MemoryConsolidatorRecoveryTest {
         }
     }
 
-    @Test
-    void recoveryCannotSkipTheOldestLedgerWhenItsReadTemporarilyFails() throws Exception {
+    @ParameterizedTest
+    @ValueSource(longs = {0L, 1L})
+    void fullRecoveryLeavesOnlyTheConcurrentAppendForTheNextRun(long appendMillis)
+            throws Exception {
         InMemoryStore store = new InMemoryStore();
-        String later = "memory/2026-11-02.md";
-        AtomicBoolean failRead = new AtomicBoolean();
+        Instant tick = Instant.parse("2026-11-01T12:00:00Z");
+        RuntimeContext rc = atInstant(tick.plusNanos(123_000));
+        String original = "## Original\n" + "x".repeat(20_000);
+        String appended = "\n## Append\n" + "y".repeat(20_000);
         ScriptedModel model =
                 new ScriptedModel(
                         Flux.defer(
                                 () -> {
-                                    failRead.set(true);
+                                    seed(
+                                            store,
+                                            LEDGER,
+                                            original + appended,
+                                            tick.plusMillis(appendMillis));
+                                    return output("partial", "length");
+                                }),
+                        output(OLD, "stop"),
+                        output(CURATED, "stop"));
+        try (WorkspaceManager wsm = memory(store, OLD + "x".repeat(500), original)) {
+            seed(store, LEDGER, original, tick.minusSeconds(1));
+            MemoryConsolidator first = new MemoryConsolidator(wsm, model, 20);
+            first.consolidate(rc).block(TEST_TIMEOUT);
+            assertEquals(3, model.inputs.size());
+            assertTrue(model.userInput(2).contains(original));
+            assertFalse(model.userInput(2).contains("## Append"));
+            assertTrue(first.readWatermark(rc).isAfter(Instant.EPOCH));
+
+            ScriptedModel next = new ScriptedModel(output(CURATED, "stop"));
+            new MemoryConsolidator(wsm, next, 20).consolidate(rc).block(TEST_TIMEOUT);
+            assertEquals(1, next.inputs.size(), "a rounded mtime must not hide the append");
+            assertFalse(next.userInput(0).contains("## Original"));
+            assertTrue(next.userInput(0).contains("## Append"));
+        }
+    }
+
+    @Test
+    void unreadNonemptyLedgerDoesNotLetTheWatermarkSkipIt() throws Exception {
+        InMemoryStore store = new InMemoryStore();
+        String later = "memory/2026-11-02.md";
+        String oldMemory = OLD + "x".repeat(500);
+        seed(store, "MEMORY.md", oldMemory);
+        seed(store, LEDGER, "[user] oldest fact");
+        seed(store, later, "[user] newer fact");
+        AtomicBoolean failFirstRead = new AtomicBoolean(true);
+        ScriptedModel model =
+                new ScriptedModel(
+                        output("partial", "length"), output(OLD, "stop"), output(CURATED, "stop"));
+        try (WorkspaceManager wsm =
+                new WorkspaceManager(workspace, new RemoteFilesystem(store, NS)) {
+                    @Override
+                    public String readMemoryFileUtf8(RuntimeContext rc, String path) {
+                        return LEDGER.equals(path) && failFirstRead.getAndSet(false)
+                                ? ""
+                                : super.readMemoryFileUtf8(rc, path);
+                    }
+                }) {
+            MemoryConsolidator first = new MemoryConsolidator(wsm, model, 20);
+            first.consolidate(RC).block();
+            assertEquals(Instant.EPOCH, first.readWatermark(RC));
+            assertEquals(oldMemory, wsm.readMemoryMd(RC));
+            assertTrue(model.inputs.isEmpty());
+
+            ScriptedModel next = new ScriptedModel(output(CURATED, "stop"));
+            new MemoryConsolidator(wsm, next, 20).consolidate(RC).block();
+            assertTrue(next.userInput(0).contains("[user] oldest fact"));
+            assertTrue(next.userInput(0).contains("[user] newer fact"));
+        }
+    }
+
+    @Test
+    void pathOnlyListingReadMissCannotReverseTheOrderOfRecovery() throws Exception {
+        InMemoryStore store = new InMemoryStore();
+        String later = "memory/2026-11-02.md";
+        String oldMemory = OLD + "x".repeat(500);
+        seed(store, "MEMORY.md", oldMemory);
+        seed(store, LEDGER, "[user] oldest fact");
+        seed(store, later, "[user] newer fact");
+        AtomicBoolean temporarilyUnavailable = new AtomicBoolean(true);
+        RemoteFilesystem fs =
+                new RemoteFilesystem(store, NS) {
+                    @Override
+                    public ReadResult read(RuntimeContext rc, String path, int offset, int limit) {
+                        return LEDGER.equals(path) && temporarilyUnavailable.get()
+                                ? ReadResult.fail("Temporary read failure")
+                                : super.read(rc, path, offset, limit);
+                    }
+                };
+        ScriptedModel model =
+                new ScriptedModel(
+                        Flux.defer(
+                                () -> {
+                                    temporarilyUnavailable.set(false);
+                                    return output("partial", "length");
+                                }),
+                        output(OLD, "stop"),
+                        output(CURATED, "stop"));
+        try (WorkspaceManager wsm =
+                new WorkspaceManager(workspace, fs) {
+                    @Override
+                    public List<FileInfo> listMemoryFileInfos(RuntimeContext rc) {
+                        // A path-only index can also contain a stale or out-of-scope entry.
+                        return List.of(
+                                FileInfo.ofFile("memory/2026-10-31.md", 0, ""),
+                                FileInfo.ofFile(LEDGER, 0, ""),
+                                FileInfo.ofFile(later, 0, ""));
+                    }
+                }) {
+            MemoryConsolidator first = new MemoryConsolidator(wsm, model, 20);
+            first.consolidate(RC).block(TEST_TIMEOUT);
+            assertEquals(3, model.inputs.size());
+            assertFalse(model.userInput(0).contains("[user] oldest fact"));
+            assertEquals(oldMemory, wsm.readMemoryMd(RC));
+            assertEquals(Instant.EPOCH, first.readWatermark(RC));
+
+            ScriptedModel next = new ScriptedModel(output(CURATED, "stop"));
+            new MemoryConsolidator(wsm, next, 20).consolidate(RC).block(TEST_TIMEOUT);
+            String prompt = next.userInput(0);
+            assertTrue(prompt.contains("[user] oldest fact"));
+            assertTrue(prompt.contains("[user] newer fact"));
+            assertTrue(prompt.indexOf("oldest fact") < prompt.indexOf("newer fact"));
+        }
+    }
+
+    @Test
+    void earlierRecoveryPrefixCanCommitWhenALaterEmptyLedgerGrows() throws Exception {
+        InMemoryStore store = new InMemoryStore();
+        String later = "memory/2026-11-02.md";
+        seed(store, later, "");
+        ScriptedModel model =
+                new ScriptedModel(
+                        Flux.defer(
+                                () -> {
+                                    seed(store, later, "[user] later append");
                                     return output("partial", "length");
                                 }),
                         output(CURATED, "stop"));
+        try (WorkspaceManager wsm = memory(store, OLD, "x".repeat(40_000))) {
+            MemoryConsolidator first = new MemoryConsolidator(wsm, model, 20);
+            first.consolidate(RC).block(TEST_TIMEOUT);
+            assertEquals(CURATED, wsm.readMemoryMd(RC));
+            assertEquals(Instant.EPOCH, first.readWatermark(RC));
+            assertTrue(first.readState(RC).progress().consumed().get(LEDGER) < 40_000);
+
+            ScriptedModel next = new ScriptedModel(output(CURATED, "stop"));
+            new MemoryConsolidator(wsm, next, 20).consolidate(RC).block(TEST_TIMEOUT);
+            assertTrue(next.userInput(0).contains("[user] later append"));
+        }
+    }
+
+    @Test
+    void retriesUseTheOriginalLedgerReadEvenAfterAnAsyncModelResponse() throws Exception {
+        InMemoryStore store = new InMemoryStore();
+        String later = "memory/2026-11-02.md";
+        AtomicInteger listings = new AtomicInteger();
+        AtomicInteger oldestReads = new AtomicInteger();
+        AtomicBoolean writeOnNonBlockingThread = new AtomicBoolean();
+        ScriptedModel model =
+                new ScriptedModel(
+                        output("partial", "length"),
+                        output("still partial", "length").publishOn(Schedulers.parallel()),
+                        output(CURATED, "stop").publishOn(Schedulers.parallel()));
         seed(store, "MEMORY.md", OLD);
         seed(store, LEDGER, "x".repeat(12_000));
         seed(store, later, "y".repeat(12_000));
         try (WorkspaceManager wsm =
                 new WorkspaceManager(workspace, new RemoteFilesystem(store, NS)) {
                     @Override
+                    public List<FileInfo> listMemoryFileInfos(RuntimeContext rc) {
+                        listings.incrementAndGet();
+                        return super.listMemoryFileInfos(rc);
+                    }
+
+                    @Override
                     public String readMemoryFileUtf8(RuntimeContext rc, String path) {
-                        return failRead.get() && LEDGER.equals(path)
-                                ? ""
-                                : super.readMemoryFileUtf8(rc, path);
+                        if (LEDGER.equals(path)) {
+                            oldestReads.incrementAndGet();
+                        }
+                        return super.readMemoryFileUtf8(rc, path);
+                    }
+
+                    @Override
+                    public void writeMemoryFileUtf8(RuntimeContext rc, String path, String value) {
+                        if (Schedulers.isInNonBlockingThread()) {
+                            writeOnNonBlockingThread.set(true);
+                        }
+                        super.writeMemoryFileUtf8(rc, path, value);
                     }
                 }) {
             MemoryConsolidator consolidator = new MemoryConsolidator(wsm, model, 20);
-            consolidator.consolidate(RC).block();
+            consolidator.consolidate(RC).block(TEST_TIMEOUT);
+            assertEquals(3, model.inputs.size());
             assertEquals(Instant.EPOCH, consolidator.readWatermark(RC));
-            for (int i = 1; i < model.inputs.size(); i++) {
-                assertFalse(
-                        model.userInput(i).contains("y".repeat(12_000)),
-                        "recovery cannot jump ahead to the later file");
-            }
+            assertEquals(CURATED, wsm.readMemoryMd(RC));
+            assertTrue(model.userInput(2).contains("x".repeat(1_000)));
+            assertFalse(model.userInput(2).contains("y".repeat(1_000)));
+            assertEquals(1, listings.get());
+            assertEquals(1, oldestReads.get());
+            assertFalse(writeOnNonBlockingThread.get());
         }
     }
 

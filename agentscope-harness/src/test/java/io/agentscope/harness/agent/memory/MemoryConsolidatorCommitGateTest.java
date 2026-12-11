@@ -18,6 +18,7 @@ package io.agentscope.harness.agent.memory;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -25,6 +26,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 import io.agentscope.core.agent.RuntimeContext;
@@ -45,15 +47,20 @@ import io.agentscope.harness.agent.filesystem.sandbox.SandboxBackedFilesystem;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
-import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
 
@@ -67,11 +74,13 @@ import reactor.core.publisher.Flux;
 class MemoryConsolidatorCommitGateTest {
 
     private static final String OLD_MEMORY = "# Old Memory\n- stale fact";
+    private static final String DAILY_LEDGER = "memory/2026-01-03.md";
+    private static final String OLDER_DAY = "2026-01-02";
 
     @TempDir Path workspace;
 
     private static void seedDailyLedger(InMemoryStore store, List<String> ns, String content) {
-        seedFile(store, ns, "memory/" + LocalDate.now() + ".md", content);
+        seedFile(store, ns, DAILY_LEDGER, content);
     }
 
     private static void seedFile(
@@ -236,7 +245,7 @@ class MemoryConsolidatorCommitGateTest {
             assertEquals("# Curated\n- fresh fact", wsm.readMemoryMd(rc));
             assertEquals(Instant.EPOCH, consolidator.readWatermark(rc));
             assertTrue(
-                    consolidator.readState(rc).progress().pending(),
+                    consolidator.readState(rc).progress().hasOffsets(),
                     "the unsent tail remains pending");
         }
     }
@@ -245,8 +254,6 @@ class MemoryConsolidatorCommitGateTest {
     // Bounded batch: the merge consumes the oldest entries first. When the cap cuts the
     // batch, the watermark must stay and the next run must resume with the skipped entries.
     // ======================================================================
-
-    private static final String OLDER_DAY = LocalDate.now().minusDays(1).toString();
 
     /** One small entry on the previous day, then three entries on today's ledger. */
     private static void seedTwoDayBacklog(InMemoryStore store, List<String> ns) {
@@ -301,7 +308,6 @@ class MemoryConsolidatorCommitGateTest {
                     consolidator.readWatermark(rc),
                     "a cut batch must not advance the watermark past the unmerged entries");
             // The state keeps the watermark and, per ledger, how far it has been read.
-            String today = "memory/" + LocalDate.now() + ".md";
             assertTrue(
                     wsm.readMemoryFileUtf8(rc, MemoryConsolidator.STATE_REL_PATH)
                             .startsWith(
@@ -311,7 +317,7 @@ class MemoryConsolidatorCommitGateTest {
                                             + ".md\t"
                                             + "- fresh fact one".length()
                                             + "\n"
-                                            + today
+                                            + DAILY_LEDGER
                                             + "\t"));
 
             // Second run: only the skipped entry remains, so the watermark may advance.
@@ -354,8 +360,7 @@ class MemoryConsolidatorCommitGateTest {
                     "- fresh fact one\n\n"
                             + "## Memory Save — 2026-01-01T03:00:00Z\n"
                             + "- late fact from another date\n");
-            String earliest = LocalDate.now().minusDays(2).toString();
-            seedFile(store, ns, "memory/" + earliest + ".md", "- fresh fact from an earlier date");
+            seedFile(store, ns, "memory/2026-01-01.md", "- fresh fact from an earlier date");
 
             // Second run: the batch fits, so it completes — the writes in between must be
             // merged before the watermark may move past them.
@@ -412,7 +417,7 @@ class MemoryConsolidatorCommitGateTest {
                     "- fresh fact one".length(),
                     progress.get("memory/" + OLDER_DAY + ".md"),
                     "the fully read ledger is recorded at its end");
-            int offset = progress.get("memory/" + LocalDate.now() + ".md");
+            int offset = progress.get(DAILY_LEDGER);
             assertTrue(
                     offset > 0 && offset < 40_100,
                     "progress points at the skipped entry: " + offset);
@@ -662,6 +667,21 @@ class MemoryConsolidatorCommitGateTest {
     }
 
     @Test
+    void fileBasedCommitReadsStateOncePerObservation() throws Exception {
+        InMemoryStore store = new InMemoryStore();
+        List<String> ns = List.of("file-state");
+        seedDailyLedger(store, ns, "- fresh fact");
+        ScriptedModel model = new ScriptedModel(List.of(Flux.just(textChunk("# Curated"))));
+        RuntimeContext rc = RuntimeContext.empty();
+        try (WorkspaceManager manager =
+                spy(new WorkspaceManager(workspace, new RemoteFilesystem(store, ns)))) {
+            new MemoryConsolidator(manager, model).consolidate(rc).block(Duration.ofSeconds(10));
+            verify(manager, times(2)).readMemoryFileUtf8(rc, MemoryConsolidator.STATE_REL_PATH);
+            assertEquals("# Curated", manager.readMemoryMd(rc));
+        }
+    }
+
+    @Test
     void overBudgetOutputRejected() throws Exception {
         InMemoryStore store = new InMemoryStore();
         List<String> ns = List.of("gate-test");
@@ -843,6 +863,73 @@ class MemoryConsolidatorCommitGateTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void cancellationCanVetoTheCommitUntilTheWriteStarts(boolean writeStarted) throws Exception {
+        InMemoryStore store = new InMemoryStore();
+        List<String> ns = List.of("cancel-commit");
+        seedFile(store, ns, "MEMORY.md", OLD_MEMORY);
+        seedDailyLedger(store, ns, "- fresh fact");
+        CountDownLatch boundary = new CountDownLatch(1);
+        CountDownLatch firstWrite = new CountDownLatch(1);
+        CountDownLatch stateWritten = new CountDownLatch(1);
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        AtomicInteger stateReads = new AtomicInteger();
+        AtomicReference<Thread> commitThread = new AtomicReference<>();
+        ScriptedModel model = new ScriptedModel(List.of(Flux.just(textChunk("# Curated"))));
+        RuntimeContext rc = RuntimeContext.empty();
+
+        try (WorkspaceManager manager =
+                new WorkspaceManager(workspace, new RemoteFilesystem(store, ns)) {
+                    @Override
+                    public String readMemoryFileUtf8(RuntimeContext rc, String path) {
+                        if (!writeStarted
+                                && MemoryConsolidator.STATE_REL_PATH.equals(path)
+                                && stateReads.incrementAndGet() == 2) {
+                            pause();
+                        }
+                        return super.readMemoryFileUtf8(rc, path);
+                    }
+
+                    @Override
+                    public void writeMemoryFileUtf8(RuntimeContext rc, String path, String text) {
+                        firstWrite.countDown();
+                        if (writeStarted && "MEMORY.md".equals(path)) {
+                            pause();
+                        }
+                        super.writeMemoryFileUtf8(rc, path, text);
+                        if (MemoryConsolidator.STATE_REL_PATH.equals(path)) {
+                            stateWritten.countDown();
+                        }
+                    }
+
+                    private void pause() {
+                        commitThread.set(Thread.currentThread());
+                        boundary.countDown();
+                        release.orTimeout(5, TimeUnit.SECONDS).join();
+                    }
+                }) {
+            MemoryConsolidator consolidator = new MemoryConsolidator(manager, model);
+            Disposable subscription = consolidator.consolidate(rc).subscribe();
+            try {
+                assertTrue(boundary.await(5, TimeUnit.SECONDS));
+                assertNotSame(Thread.currentThread(), commitThread.get());
+            } finally {
+                subscription.dispose();
+                release.complete(null);
+            }
+            if (writeStarted) {
+                assertTrue(stateWritten.await(5, TimeUnit.SECONDS));
+                assertEquals("# Curated", manager.readMemoryMd(rc));
+                assertTrue(consolidator.readWatermark(rc).isAfter(Instant.EPOCH));
+            } else {
+                assertFalse(firstWrite.await(1, TimeUnit.SECONDS));
+                assertEquals(OLD_MEMORY, manager.readMemoryMd(rc));
+                assertEquals(Instant.EPOCH, consolidator.readWatermark(rc));
+            }
+        }
+    }
+
     // ======================================================================
     // The watermark advances only after the MEMORY.md write is confirmed.
     // Here the host-side write fails silently (the target path is occupied
@@ -855,10 +942,10 @@ class MemoryConsolidatorCommitGateTest {
     void unconfirmedWrite_doesNotAdvanceWatermark() throws Exception {
         Path memDir = workspace.resolve("memory");
         Files.createDirectories(memDir);
-        String today = LocalDate.now().toString();
-        Files.writeString(memDir.resolve(today + ".md"), "- fresh fact one\n");
+        Files.writeString(workspace.resolve(DAILY_LEDGER), "- fresh fact one\n");
         // MEMORY.md cannot be written: a directory occupies its host-side path.
-        Files.createDirectory(workspace.resolve("MEMORY.md"));
+        Path blockingDirectory = Files.createDirectory(workspace.resolve("MEMORY.md"));
+        Files.createFile(blockingDirectory.resolve("placeholder"));
 
         SandboxBackedFilesystem sandboxFs = new SandboxBackedFilesystem();
         ScriptedModel model =

@@ -424,10 +424,8 @@ public class LocalFilesystem implements AbstractFilesystem {
 
             String content = Files.readString(resolved, StandardCharsets.UTF_8);
 
-            if (content.isEmpty() || content.isBlank()) {
-                return ReadResult.success(
-                        new FileData(
-                                "System reminder: File exists but has empty contents", "utf-8"));
+            if (content.isBlank()) {
+                return ReadResult.blankTextNotice(content);
             }
 
             String[] lines = content.split("\n", -1);
@@ -615,10 +613,37 @@ public class LocalFilesystem implements AbstractFilesystem {
                             Path rel = searchPath.relativize(file);
                             if (matcher.matches(rel) || directMatcher.matches(rel)) {
                                 String filePath = resolveEntryPath(runtimeContext, file);
+                                BasicFileAttributes listed = attrs;
+                                if (attrs.isSymbolicLink()) {
+                                    try {
+                                        if (mode == LocalFsMode.ROOTED) {
+                                            if (!allowsRootedAbsolutePath(runtimeContext, file)) {
+                                                return FileVisitResult.CONTINUE;
+                                            }
+                                        } else if (file.startsWith(cwd)
+                                                || (namespaceBoundary
+                                                        && physicalPath(file)
+                                                                .startsWith(physicalCwd()))) {
+                                            requireOwnNamespace(runtimeContext, file);
+                                        }
+                                        listed =
+                                                Files.readAttributes(
+                                                        file, BasicFileAttributes.class);
+                                    } catch (IOException | SecurityException unreadable) {
+                                        return FileVisitResult.CONTINUE;
+                                    }
+                                    if (!listed.isRegularFile()) {
+                                        return FileVisitResult.CONTINUE;
+                                    }
+                                }
                                 String modifiedAt =
-                                        Instant.ofEpochMilli(attrs.lastModifiedTime().toMillis())
+                                        Instant.ofEpochMilli(
+                                                        Math.max(
+                                                                attrs.lastModifiedTime().toMillis(),
+                                                                listed.lastModifiedTime()
+                                                                        .toMillis()))
                                                 .toString();
-                                results.add(FileInfo.ofFile(filePath, attrs.size(), modifiedAt));
+                                results.add(FileInfo.ofFile(filePath, listed.size(), modifiedAt));
                             }
                             return FileVisitResult.CONTINUE;
                         }
@@ -1096,25 +1121,7 @@ public class LocalFilesystem implements AbstractFilesystem {
         Path target = Path.of(effectiveKey);
         if (target.isAbsolute()) {
             Path normalized = target.normalize();
-            if (normalized.startsWith(cwd)) {
-                requireOwnNamespace(rc, normalized);
-                return normalized;
-            }
-            // A link can spell a workspace path from outside the root, so compare positions too.
-            // The policy check uses the caller's spelling: a physical path can differ from every
-            // configured root on Windows, where a short-name spelling resolves to a long one, and
-            // comparing that form against the policy roots fell through to the unconditional
-            // policy branch below, skipping the namespace check entirely.
-            if (namespaceBoundary && namespaceFactory != null) {
-                Path physical = physicalPath(normalized);
-                if (physical.isAbsolute()
-                        && physical.startsWith(physicalCwd())
-                        && pathPolicy.isAllowed(normalized)) {
-                    requireOwnNamespace(rc, normalized);
-                    return normalized;
-                }
-            }
-            if (pathPolicy.isAllowed(normalized)) {
+            if (allowsRootedAbsolutePath(rc, normalized)) {
                 return normalized;
             }
             if (Files.exists(normalized)) {
@@ -1148,6 +1155,26 @@ public class LocalFilesystem implements AbstractFilesystem {
         // could still lead out; the physical check applies to them like any other key form.
         requireOwnNamespace(rc, full);
         return full;
+    }
+
+    /** Checks a parsed absolute path in ROOTED mode, including its namespace when applicable. */
+    private boolean allowsRootedAbsolutePath(RuntimeContext rc, Path path) {
+        if (path.startsWith(cwd)) {
+            requireOwnNamespace(rc, path);
+            return true;
+        }
+        if (!pathPolicy.isAllowed(path)) {
+            return false;
+        }
+        // Apply the allow-list to the caller's spelling, then check the actual workspace
+        // namespace if an allowed alias leads back into it.
+        if (namespaceBoundary && namespaceFactory != null) {
+            Path physical = physicalPath(path);
+            if (physical.isAbsolute() && physical.startsWith(physicalCwd())) {
+                requireOwnNamespace(rc, path);
+            }
+        }
+        return true;
     }
 
     private SecurityException rootAccessDenied(Path normalized) {
