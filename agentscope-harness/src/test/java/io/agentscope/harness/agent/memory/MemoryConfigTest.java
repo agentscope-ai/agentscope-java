@@ -16,10 +16,12 @@
 package io.agentscope.harness.agent.memory;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.Duration;
 import org.junit.jupiter.api.Test;
@@ -151,5 +153,47 @@ class MemoryConfigTest {
         assertEquals(1000, first.consolidationMaxTokens());
         assertEquals("v2", second.flushPrompt());
         assertEquals(2000, second.consolidationMaxTokens());
+    }
+
+    @Test
+    void consolidationRecoveryIsEnabledAndIndependentlyBoundedByDefault() {
+        MemoryConfig.ConsolidationRecovery recovery =
+                MemoryConfig.defaults().consolidationRecovery();
+        assertTrue(recovery.enabled());
+        assertEquals(8192, recovery.maxOutputTokens());
+        assertEquals(Duration.ofMinutes(10), recovery.timeout());
+        assertFalse(MemoryConfig.ConsolidationRecovery.disabled().enabled());
+        MemoryConfig.ConsolidationRecovery custom =
+                MemoryConfig.ConsolidationRecovery.bounded(1234, Duration.ofSeconds(30));
+        assertSame(
+                custom,
+                MemoryConfig.builder()
+                        .consolidationRecovery(custom)
+                        .build()
+                        .consolidationRecovery());
+    }
+
+    @Test
+    void consolidationRecoveryRejectsInvalidLimits() {
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> MemoryConfig.ConsolidationRecovery.bounded(0, Duration.ofMinutes(1)));
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        MemoryConfig.ConsolidationRecovery.bounded(
+                                Integer.MAX_VALUE, Duration.ofMinutes(1)));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> MemoryConfig.ConsolidationRecovery.bounded(8192, Duration.ZERO));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> MemoryConfig.ConsolidationRecovery.bounded(8192, Duration.ofSeconds(-1)));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> MemoryConfig.ConsolidationRecovery.bounded(8192, null));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> MemoryConfig.builder().consolidationRecovery(null));
     }
 }
