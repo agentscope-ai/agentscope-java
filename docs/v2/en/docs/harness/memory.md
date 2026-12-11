@@ -232,28 +232,12 @@ Customize threshold or destination via `ToolResultEvictionConfig.builder()...bui
 
 ## Tools the agent can use itself
 
-When memory is enabled, the agent gets four tools:
+When memory is enabled, the agent gets two tools:
 
-- `memory_search query="..."` — keyword scan over `MEMORY.md` + `memory/*.md`
+- `memory_search query="..."` — keyword scan over `MEMORY.md` + `memory/*.md`, up to 30 hits
 - `memory_get path="memory/2026-06-02.md" startLine=10 endLine=40` — read a specific line range
-- `memory_save content="..."` — persist a memory via `MEMORY.md` and the daily ledger
-- `session_search query="..."` — search past session transcripts
 
 When the model sees a "MEMORY truncated" note in the prompt, it typically calls `memory_search` to look further back.
-
-`memory_search` and `session_search` accept an optional `matchMode`:
-
-| Mode | Behavior |
-| --- | --- |
-| `phrase` (default) | Match the entire query as a literal substring, preserving existing behavior |
-| `all` | Split on whitespace; every keyword must occur in the same record, in any order |
-| `any` | Split on whitespace; at least one keyword must occur in the record |
-
-For example, `query="deploy blue" matchMode="all"` matches `deploy using the blue configuration`, while the default phrase mode does not.
-A record is one line for Memory and one entry for Session; keywords are not combined across records.
-Matching is case-insensitive and regex metacharacters are literal. There is no automatic Chinese word segmentation or date-expression parsing.
-An omitted or `null` mode defaults to `phrase`; other values (including an empty string) return an error. Multi-keyword modes ignore extra whitespace and duplicate terms; whitespace-only queries never match all records.
-Result formatting, ordering and limits are unchanged; `any` does not introduce relevance ranking. Existing Java method signatures remain available.
 
 ## Background maintenance
 
@@ -264,6 +248,8 @@ When memory is enabled, a throttled background job also runs. The first eligible
 - Prunes session logs older than `sessionRetentionDays` (default 180 days)
 
 Entering maintenance does not necessarily call the model: consolidation skips the LLM request when there are no new daily ledger entries since the last successful consolidation. `FlushTrigger.never()` does not disable this maintenance path.
+
+Consolidation results pass a commit gate: only a **complete** (not cut off by the model's output limit), text-only, non-empty body within the `consolidationMaxTokens` target replaces `MEMORY.md` — and the watermark advances only after that write is confirmed. Truncation, tool-call output, an over-target body, a model error, or a cancellation before writing leaves the existing `MEMORY.md` and the watermark untouched. If a write cannot be confirmed, the memory body may already have changed, but the watermark stays unchanged so the next run retries on the same ledgers. The merge call itself goes through the budget-only auxiliary boundary: it carries no parent conversation history, tools, or task projection, and never triggers compaction recursively.
 
 All thresholds are tunable via `.memory(MemoryConfig.builder()...)`, though most projects don't need to touch them.
 

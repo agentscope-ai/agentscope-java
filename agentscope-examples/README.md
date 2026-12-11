@@ -2,6 +2,37 @@
 
 This directory contains examples demonstrating core features of AgentScope Java framework.
 
+## Complete chat application
+
+[Session Chat](agents/agentscope-chat/README.md) ([中文](agents/agentscope-chat/README_zh.md)) is a standalone Web Chat for durable history, live events, SSE reconnection and checkpoint continuation. It runs with an offline demo model by default, with no API key or frontend build required.
+
+```bash
+# From the agentscope-java repository root
+mvn -pl agentscope-examples/agents/agentscope-chat -am package -DskipTests
+java -jar agentscope-examples/agents/agentscope-chat/target/agentscope-chat.jar
+```
+
+Open http://127.0.0.1:8087 and follow the walkthrough in its README.
+
+## Durable execution examples
+
+[Durable examples](durable/README.en.md) ([中文](durable/README.md)) cover persistent
+task admission, restart recovery, HTTP/SSE access, and independent Brain/Hands
+execution. The quickstart uses an offline model and needs no API key:
+
+```bash
+# From the repository root
+bash agentscope-examples/durable/integrated/quickstart/run.sh
+```
+
+## Super Agent
+
+The [Super Agent example](super-agent/README.en.md) ([中文](super-agent/README.md)) follows customer service ticket **CS-0317** across a restart. A merchant reports a missing order in a CSV export. The router delegates to four workers and returns the verified row count and CSV header to the same ticket.
+
+```bash
+bash agentscope-examples/super-agent/run.sh
+```
+
 ## 🚀 Quick Start
 
 ### Prerequisites

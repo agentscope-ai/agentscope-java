@@ -4,6 +4,11 @@ description: Harness 工程化、企业级分布式部署、底层框架重构�
 en_link: /v2/en/docs/index
 ---
 
+<Note>
+本页属于 2.0 文档，基于 `v2.0.4` 发布标签整理。SDK 示例请使用 AgentScope Java `2.0.4`；当前开发版本的 API 请参阅 [dev 文档](/dev/zh/intro)。
+</Note>
+
+
 AgentScope Java 2.0 从"构建一个智能体"的工具箱，迈向**面向生产环境运行智能体**的完整平台。本次升级围绕三大主题展开，每一部分都对应一个具体要解决的问题。
 
 
@@ -158,7 +163,7 @@ AgentScope Java 2.0 版本尽量保持了对 1.x 版本的兼容，确保大部�
 <Card title="Middleware 取代松散 Hook" href="/v2/zh/docs/building-blocks/middleware">
 
 
-`onAgent` / `onReasoning` / `onActing` / `onModelCall` / `onSystemPrompt` / `onAgentStateReady` 六个阶段取代 v1 的扁平 hook。每个关注点各居其层，组合干净利落。
+`onAgent` / `onReasoning` / `onActing` / `onModelCall` / `onSystemPrompt` 五个阶段取代 v1 的扁平 hook。每个关注点各居其层，组合干净利落。
 
 </Card>
 

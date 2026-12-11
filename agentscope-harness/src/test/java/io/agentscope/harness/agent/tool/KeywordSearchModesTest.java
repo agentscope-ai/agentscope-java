@@ -21,20 +21,26 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.agent.ThreadKey;
+import io.agentscope.core.journal.JournalEvent;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.util.JsonUtils;
-import io.agentscope.harness.agent.memory.session.SessionEntry;
-import io.agentscope.harness.agent.memory.session.SessionTree;
+import io.agentscope.harness.agent.journal.WorkspaceThreadJournalStore;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -46,44 +52,64 @@ import org.junit.jupiter.params.provider.ValueSource;
 class KeywordSearchModesTest {
     @TempDir Path workspace;
     private MemorySearchTool memory;
-    private SessionSearchTool sessions;
+    private ThreadHistoryTool sessions;
     private static final String CONTENT = "部署决定：使用蓝鲸方案，端口 9580。 Alpha middle BETA [x].* C++";
 
     @BeforeEach
     void setUp() throws Exception {
         WorkspaceManager manager = new WorkspaceManager(workspace);
         memory = new MemorySearchTool(manager);
-        sessions = new SessionSearchTool(manager);
+        sessions = new ThreadHistoryTool(manager);
         Files.writeString(workspace.resolve("MEMORY.md"), CONTENT + "\nonly-first\nonly-second\n");
         Files.createDirectories(workspace.resolve("memory"));
         Files.writeString(
                 workspace.resolve("memory/2026-09-08.md"), "ledger-first separate ledger-second\n");
-        Path path = manager.resolveSessionContextFile(RuntimeContext.empty(), "agent", "session");
-        Files.createDirectories(path.getParent());
-        SessionTree tree = new SessionTree(path, workspace, null);
-        tree.load();
-        tree.append(new SessionEntry.MessageEntry(null, "user", CONTENT));
-        tree.append(new SessionEntry.MessageEntry(null, "user", "only-first"));
-        tree.append(new SessionEntry.MessageEntry(null, "assistant", "only-second"));
-        tree.flush();
+        var store = new WorkspaceThreadJournalStore(manager);
+        var log =
+                store.open(new ThreadKey(null, "agent", "session", "main"), RuntimeContext.empty());
+        var writer = log.acquire("keyword-fixture", Duration.ofMinutes(2));
+        var events = new ArrayList<JournalEvent>();
+        var contents = List.of(CONTENT, "only-first", "only-second");
+        for (int index = 0; index < contents.size(); index++) {
+            MsgRole role = index == 2 ? MsgRole.ASSISTANT : MsgRole.USER;
+            Msg message =
+                    Msg.builder()
+                            .role(role)
+                            .content(TextBlock.builder().text(contents.get(index)).build())
+                            .build();
+            events.add(
+                    new JournalEvent(
+                            JournalEvent.SCHEMA_VERSION,
+                            "keyword-event-" + index,
+                            index + 1,
+                            1,
+                            "message/" + role.name().toLowerCase(Locale.ROOT),
+                            "run",
+                            "turn",
+                            true,
+                            JsonUtils.getJsonCodec().toJson(Map.of("message", message))));
+        }
+        log.commit(writer, "keyword-fixture", 0, events);
+        log.release(writer);
     }
 
     private List<String> search(String query, String mode) {
         return List.of(
-                memory.memorySearch(null, query, mode),
-                sessions.sessionSearch(null, query, "agent", 10, mode));
+                text(memory.memorySearch(null, query, mode)),
+                text(sessions.threadSearch(null, query, "agent", 10, mode)));
     }
 
     @Test
     void oldJavaApiAndOmittedModeKeepPhraseBehavior() {
         assertEquals(
-                memory.memorySearch(null, "部署 蓝鲸"), memory.memorySearch(null, "部署 蓝鲸", "phrase"));
+                text(memory.memorySearch(null, "部署 蓝鲸")),
+                text(memory.memorySearch(null, "部署 蓝鲸", "phrase")));
         assertEquals(
-                sessions.sessionSearch(null, "部署 蓝鲸", null, 10),
-                sessions.sessionSearch(null, "部署 蓝鲸", null, 10, "phrase"));
-        search("部署 蓝鲸", null).forEach(result -> assertTrue(result.startsWith("No match")));
-        search("蓝鲸", null).forEach(result -> assertTrue(result.startsWith("Found")));
-        search(" 蓝鲸 ", "phrase").forEach(result -> assertTrue(result.startsWith("No match")));
+                text(sessions.threadSearch(null, "部署 蓝鲸", null, 10)),
+                text(sessions.threadSearch(null, "部署 蓝鲸", null, 10, "phrase")));
+        search("部署 蓝鲸", null).forEach(result -> assertFalse(found(result), result));
+        search("蓝鲸", null).forEach(result -> assertTrue(found(result), result));
+        search(" 蓝鲸 ", "phrase").forEach(result -> assertFalse(found(result), result));
     }
 
     @ParameterizedTest
@@ -98,31 +124,32 @@ class KeywordSearchModesTest {
         "[x].+ C++,all,false"
     })
     void matchesLiteralTermsWithinOneRecord(String query, String mode, boolean found) {
-        search(query, mode)
-                .forEach(result -> assertEquals(found, result.startsWith("Found"), result));
+        search(query, mode).forEach(result -> assertEquals(found, found(result), result));
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"all", "any"})
     void supportsWhitespaceAndDuplicateTerms(String mode) {
-        search(" \t蓝鲸\n部署\u3000蓝鲸\u00a0 ", mode)
-                .forEach(result -> assertTrue(result.startsWith("Found 1 matches"), result));
+        search(" \t蓝鲸\n部署\u3000蓝鲸\u00a0 ", mode).forEach(result -> assertMatchCount(1, result));
     }
 
     @Test
     void allDoesNotCombineDifferentRecords() {
         search("only-first only-second", "all")
-                .forEach(result -> assertTrue(result.startsWith("No match"), result));
-        search("only-first only-second", "any")
-                .forEach(result -> assertTrue(result.startsWith("Found 2 matches"), result));
+                .forEach(result -> assertFalse(found(result), result));
+        search("only-first only-second", "any").forEach(result -> assertMatchCount(2, result));
         assertTrue(
-                memory.memorySearch(null, "ledger-first ledger-second", "all")
+                text(memory.memorySearch(null, "ledger-first ledger-second", "all"))
                         .contains("memory/2026-09-08.md#1"));
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"", "ALL", "unknown"})
     void invalidModeReturnsAnError(String mode) {
+        assertEquals(ToolResultState.ERROR, memory.memorySearch(null, "蓝鲸", mode).getState());
+        assertEquals(
+                ToolResultState.ERROR,
+                sessions.threadSearch(null, "蓝鲸", "agent", 10, mode).getState());
         search("蓝鲸", mode)
                 .forEach(result -> assertTrue(result.startsWith("Error: matchMode"), result));
     }
@@ -130,18 +157,15 @@ class KeywordSearchModesTest {
     @Test
     void emptyQueriesNeverMatchEverything() {
         for (String query : new String[] {null, "", " \t\n", "\u00a0"}) {
-            search(query, "all").forEach(result -> assertFalse(result.startsWith("Found"), result));
+            search(query, "all").forEach(result -> assertFalse(found(result), result));
         }
     }
 
     @Test
     void sessionFilterAndLimitArePreserved() {
-        assertTrue(
-                sessions.sessionSearch(null, "only-first only-second", null, 1, "any")
-                        .startsWith("Found 1 matches"));
-        assertTrue(
-                sessions.sessionSearch(null, "蓝鲸", "different-agent", 10, "all")
-                        .startsWith("No matches"));
+        assertMatchCount(
+                1, text(sessions.threadSearch(null, "only-first only-second", null, 1, "any")));
+        assertEquals("[]", text(sessions.threadSearch(null, "蓝鲸", "different-agent", 10, "all")));
     }
 
     @Test
@@ -149,7 +173,7 @@ class KeywordSearchModesTest {
         Toolkit toolkit = new Toolkit();
         toolkit.registerTool(memory);
         toolkit.registerTool(sessions);
-        for (String name : List.of("memory_search", "session_search")) {
+        for (String name : List.of("memory_search", "thread_search")) {
             List<ToolSchema> schemas =
                     toolkit.getToolSchemas().stream()
                             .filter(s -> s.getName().equals(name))
@@ -159,14 +183,27 @@ class KeywordSearchModesTest {
             assertTrue(((Map<?, ?>) parameters.get("properties")).containsKey("matchMode"));
             assertFalse(((List<?>) parameters.get("required")).contains("matchMode"));
             String defaultResult = invoke(toolkit, name, Map.of("query", "蓝鲸"));
-            assertTrue(defaultResult.startsWith("Found"), name + ": " + defaultResult);
-            assertTrue(invoke(toolkit, name, Map.of("query", "部署 蓝鲸")).startsWith("No match"));
-            assertTrue(
-                    invoke(toolkit, name, Map.of("query", "部署 蓝鲸", "matchMode", "all"))
-                            .startsWith("Found"));
+            assertTrue(found(defaultResult), name + ": " + defaultResult);
+            assertFalse(found(invoke(toolkit, name, Map.of("query", "部署 蓝鲸"))));
+            assertTrue(found(invoke(toolkit, name, Map.of("query", "部署 蓝鲸", "matchMode", "all"))));
             assertTrue(
                     invoke(toolkit, name, Map.of("query", "蓝鲸", "matchMode", "invalid"))
                             .startsWith("Error:"));
+        }
+    }
+
+    private boolean found(String result) {
+        return result.startsWith("[")
+                ? !JsonUtils.getJsonCodec().fromJson(result, List.class).isEmpty()
+                : result.startsWith("Found");
+    }
+
+    private void assertMatchCount(int expected, String result) {
+        if (result.startsWith("[")) {
+            assertEquals(
+                    expected, JsonUtils.getJsonCodec().fromJson(result, List.class).size(), result);
+        } else {
+            assertTrue(result.startsWith("Found " + expected + " matches"), result);
         }
     }
 
@@ -188,13 +225,19 @@ class KeywordSearchModesTest {
                                         .build())
                         .block(Duration.ofSeconds(10));
         assertNotNull(result);
-        String json =
-                result.getOutput().stream()
-                        .filter(TextBlock.class::isInstance)
-                        .map(TextBlock.class::cast)
-                        .map(TextBlock::getText)
-                        .reduce("", String::concat);
-        // Reflective tools serialize String return values as JSON strings.
-        return JsonUtils.getJsonCodec().fromJson(json, String.class);
+        assertEquals(
+                "invalid".equals(input.get("matchMode"))
+                        ? ToolResultState.ERROR
+                        : ToolResultState.SUCCESS,
+                result.getState());
+        return text(result);
+    }
+
+    private static String text(ToolResultBlock result) {
+        return result.getOutput().stream()
+                .filter(TextBlock.class::isInstance)
+                .map(TextBlock.class::cast)
+                .map(TextBlock::getText)
+                .reduce("", String::concat);
     }
 }

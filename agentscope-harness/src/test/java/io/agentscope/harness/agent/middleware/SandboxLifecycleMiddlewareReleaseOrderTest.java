@@ -16,35 +16,49 @@
 package io.agentscope.harness.agent.middleware;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.filesystem.sandbox.SandboxBackedFilesystem;
+import io.agentscope.harness.agent.sandbox.AbstractBaseSandbox;
 import io.agentscope.harness.agent.sandbox.ExecResult;
 import io.agentscope.harness.agent.sandbox.Sandbox;
 import io.agentscope.harness.agent.sandbox.SandboxAcquireResult;
 import io.agentscope.harness.agent.sandbox.SandboxClient;
 import io.agentscope.harness.agent.sandbox.SandboxClientOptions;
 import io.agentscope.harness.agent.sandbox.SandboxContext;
+import io.agentscope.harness.agent.sandbox.SandboxException;
 import io.agentscope.harness.agent.sandbox.SandboxLease;
 import io.agentscope.harness.agent.sandbox.SandboxManager;
 import io.agentscope.harness.agent.sandbox.SandboxState;
 import io.agentscope.harness.agent.sandbox.SessionSandboxStateStore;
+import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
+import io.agentscope.harness.agent.sandbox.snapshot.SandboxSnapshot;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
 
 /**
- * Regression test for the {@link SandboxLifecycleMiddleware#releaseForCall} ordering: the session
- * must be released (stop/persist workspace) before the session state is persisted, so state
- * mutations made during stop — e.g. per-session snapshot records — are captured by the persist.
+ * Regression tests for {@link SandboxLifecycleMiddleware} lifecycle ordering: {@code
+ * releaseForCall} must release before persisting session state, and {@code acquireForCall} must
+ * clean up without stopping/persisting when sandbox startup fails.
  */
 class SandboxLifecycleMiddlewareReleaseOrderTest {
 
@@ -56,11 +70,10 @@ class SandboxLifecycleMiddlewareReleaseOrderTest {
 
         RecordingSandbox sandbox = new RecordingSandbox(stopMutation);
         RecordingLease lease = new RecordingLease();
+        SessionSandboxStateStore stateStore = mock(SessionSandboxStateStore.class);
+        when(stateStore.getAgentId()).thenReturn("order-agent");
         SandboxManager manager =
-                new SandboxManager(
-                        mock(SandboxClient.class),
-                        mock(SessionSandboxStateStore.class),
-                        "order-agent") {
+                new SandboxManager(mock(SandboxClient.class), stateStore, "order-agent") {
                     @Override
                     public SandboxAcquireResult acquire(
                             SandboxContext sandboxContext, RuntimeContext runtimeContext) {
@@ -96,12 +109,16 @@ class SandboxLifecycleMiddlewareReleaseOrderTest {
                         .build();
 
         mw.acquireForCall(ctx);
+        RuntimeContext copied = RuntimeContext.builder(ctx).build();
+        SandboxAcquireResult acquired = copied.get(SandboxAcquireResult.class);
         mw.releaseForCall(ctx);
+        assertTrue(acquired.isReleased(), "native execution context copies must see release");
+        mw.releaseForCall(copied);
 
         assertEquals(
                 List.of("release", "persist"),
                 order,
-                "release (stop) must run before state persist");
+                "release and persist must run once, even with copied runtime contexts");
         assertTrue(
                 mutationVisibleAtPersist.get(),
                 "mutations made during stop must be visible to the persist below");
@@ -119,6 +136,7 @@ class SandboxLifecycleMiddlewareReleaseOrderTest {
         when(client.serializeState(any())).thenAnswer(invocation -> state.snapshotIds.toString());
         List<String> persisted = new ArrayList<>();
         SessionSandboxStateStore store = mock(SessionSandboxStateStore.class);
+        when(store.getAgentId()).thenReturn("order-agent");
         doAnswer(
                         invocation -> {
                             order.add("persist");
@@ -151,6 +169,252 @@ class SandboxLifecycleMiddlewareReleaseOrderTest {
                 persisted,
                 "the record as revised by the failed stop is what reaches the store");
         assertTrue(lease.closed, "release must close the call's own lease");
+    }
+
+    @Test
+    void failedStartDiscardsThenReleasesSelfManagedSandbox() throws Exception {
+        List<String> lifecycle = new ArrayList<>();
+        IOException startFailure = new IOException("snapshot restore failed");
+        FailingStartSandbox sandbox = new FailingStartSandbox(lifecycle, startFailure, null);
+        RecordingLease lease = new RecordingLease();
+
+        SandboxClient<SandboxClientOptions> client = mock(SandboxClient.class);
+        when(client.create(any(), any(), any())).thenReturn(sandbox);
+        SessionSandboxStateStore store = mock(SessionSandboxStateStore.class);
+        when(store.getAgentId()).thenReturn("order-agent");
+        when(store.load(any())).thenReturn(Optional.empty());
+        SandboxManager manager = new SandboxManager(client, store, "order-agent", key -> lease);
+
+        SandboxLifecycleMiddleware mw =
+                new SandboxLifecycleMiddleware(manager, new SandboxBackedFilesystem());
+        RuntimeContext ctx =
+                RuntimeContext.builder()
+                        .sessionId("s-fail")
+                        .put(SandboxContext.class, SandboxContext.builder().build())
+                        .build();
+
+        RuntimeException thrown =
+                assertThrows(RuntimeException.class, () -> mw.acquireForCall(ctx));
+
+        assertSame(startFailure, thrown.getCause());
+        assertEquals(
+                List.of("start", "cleanup", "stop", "shutdown"),
+                lifecycle,
+                "failed start must reclaim its allocation before applying the release policy");
+        assertTrue(lease.closed, "failed start must still close the call's lease");
+        assertNull(ctx.get(SandboxAcquireResult.class));
+        verify(store, never()).save(any(), any());
+
+        mw.releaseForCall(ctx);
+        assertEquals(List.of("start", "cleanup", "stop", "shutdown"), lifecycle);
+        verify(store, never()).save(any(), any());
+    }
+
+    @Test
+    void failedStartDoesNotStopOrShutdownUserManagedSandbox() throws Exception {
+        List<String> lifecycle = new ArrayList<>();
+        IOException startFailure = new IOException("snapshot restore failed");
+        FailingStartSandbox external = new FailingStartSandbox(lifecycle, startFailure, null);
+
+        SandboxClient<SandboxClientOptions> client = mock(SandboxClient.class);
+        SessionSandboxStateStore store = mock(SessionSandboxStateStore.class);
+        when(store.getAgentId()).thenReturn("order-agent");
+        SandboxManager manager = new SandboxManager(client, store, "order-agent");
+
+        SandboxLifecycleMiddleware mw =
+                new SandboxLifecycleMiddleware(manager, new SandboxBackedFilesystem());
+        RuntimeContext ctx =
+                RuntimeContext.builder()
+                        .sessionId("s-ext-fail")
+                        .put(
+                                SandboxContext.class,
+                                SandboxContext.builder().externalSandbox(external).build())
+                        .build();
+
+        RuntimeException thrown =
+                assertThrows(RuntimeException.class, () -> mw.acquireForCall(ctx));
+
+        assertSame(startFailure, thrown.getCause());
+        assertEquals(List.of("start"), lifecycle);
+        assertNull(ctx.get(SandboxAcquireResult.class));
+    }
+
+    @Test
+    void failedStartClosesLeaseAndPreservesStartupFailureWhenShutdownThrows() throws Exception {
+        List<String> lifecycle = new ArrayList<>();
+        IOException startFailure = new IOException("snapshot restore failed");
+        IOException shutdownFailure = new IOException("shutdown failed");
+        FailingStartSandbox sandbox =
+                new FailingStartSandbox(lifecycle, startFailure, shutdownFailure);
+        RecordingLease lease = new RecordingLease();
+
+        SandboxClient<SandboxClientOptions> client = mock(SandboxClient.class);
+        when(client.create(any(), any(), any())).thenReturn(sandbox);
+        SessionSandboxStateStore store = mock(SessionSandboxStateStore.class);
+        when(store.getAgentId()).thenReturn("order-agent");
+        when(store.load(any())).thenReturn(Optional.empty());
+        SandboxManager manager = new SandboxManager(client, store, "order-agent", key -> lease);
+
+        SandboxLifecycleMiddleware mw =
+                new SandboxLifecycleMiddleware(manager, new SandboxBackedFilesystem());
+        RuntimeContext ctx =
+                RuntimeContext.builder()
+                        .sessionId("s-shutdown-fail")
+                        .put(SandboxContext.class, SandboxContext.builder().build())
+                        .build();
+
+        RuntimeException thrown =
+                assertThrows(RuntimeException.class, () -> mw.acquireForCall(ctx));
+
+        assertSame(startFailure, thrown.getCause());
+        assertEquals(List.of("start", "cleanup", "stop", "shutdown"), lifecycle);
+        assertTrue(lease.closed);
+    }
+
+    @Test
+    void postStartFailureReleasesStartedSandbox() throws Exception {
+        List<String> lifecycle = new ArrayList<>();
+        FailingStartSandbox sandbox = new FailingStartSandbox(lifecycle, null, null);
+        RecordingLease lease = new RecordingLease();
+
+        SandboxClient<SandboxClientOptions> client = mock(SandboxClient.class);
+        when(client.create(any(), any(), any())).thenReturn(sandbox);
+        SessionSandboxStateStore store = mock(SessionSandboxStateStore.class);
+        when(store.getAgentId()).thenReturn("order-agent");
+        when(store.load(any())).thenReturn(Optional.empty());
+        SandboxManager manager = new SandboxManager(client, store, "order-agent", key -> lease);
+
+        SandboxBackedFilesystem filesystemProxy = mock(SandboxBackedFilesystem.class);
+        IllegalStateException bindFailure = new IllegalStateException("bind failed");
+        doThrow(bindFailure).when(filesystemProxy).setSandbox(sandbox);
+
+        SandboxLifecycleMiddleware mw = new SandboxLifecycleMiddleware(manager, filesystemProxy);
+        RuntimeContext ctx =
+                RuntimeContext.builder()
+                        .sessionId("s-post-start-fail")
+                        .put(SandboxContext.class, SandboxContext.builder().build())
+                        .build();
+
+        RuntimeException thrown =
+                assertThrows(RuntimeException.class, () -> mw.acquireForCall(ctx));
+
+        assertSame(bindFailure, thrown.getCause());
+        assertEquals(List.of("start", "stop", "shutdown"), lifecycle);
+        assertTrue(lease.closed);
+        assertNull(ctx.get(SandboxAcquireResult.class));
+    }
+
+    @Test
+    void failedStartInMiddlewarePreservesAbstractBaseSandboxSnapshot() throws Exception {
+        SandboxSnapshot snapshot = mock(SandboxSnapshot.class);
+        when(snapshot.isRestorable()).thenReturn(true);
+        when(snapshot.isPersistenceEnabled()).thenReturn(true);
+        when(snapshot.restore()).thenThrow(new IOException("snapshot store timeout"));
+        SandboxState state = new SandboxState() {};
+        state.setWorkspaceSpec(new WorkspaceSpec());
+        state.setWorkspaceRootReady(false);
+        state.setSnapshot(snapshot);
+        AbstractBaseSandbox sandbox =
+                mock(
+                        AbstractBaseSandbox.class,
+                        withSettings().useConstructor(state).defaultAnswer(CALLS_REAL_METHODS));
+        RecordingLease lease = new RecordingLease();
+
+        SandboxClient<SandboxClientOptions> client = mock(SandboxClient.class);
+        when(client.create(any(), any(), any())).thenReturn(sandbox);
+        SessionSandboxStateStore store = mock(SessionSandboxStateStore.class);
+        when(store.getAgentId()).thenReturn("order-agent");
+        when(store.load(any())).thenReturn(Optional.empty());
+        SandboxManager manager = new SandboxManager(client, store, "order-agent", key -> lease);
+
+        SandboxLifecycleMiddleware mw =
+                new SandboxLifecycleMiddleware(manager, new SandboxBackedFilesystem());
+        RuntimeContext ctx =
+                RuntimeContext.builder()
+                        .sessionId("s-e2e-fail")
+                        .put(SandboxContext.class, SandboxContext.builder().build())
+                        .build();
+
+        RuntimeException thrown =
+                assertThrows(RuntimeException.class, () -> mw.acquireForCall(ctx));
+
+        assertInstanceOf(SandboxException.WorkspaceStartException.class, thrown.getCause());
+        verify(sandbox).stop();
+        verify(snapshot, never()).persist(any());
+        verify(sandbox).shutdown();
+        verify(store, never()).save(any(), any());
+        assertTrue(lease.closed);
+    }
+
+    /** {@link Sandbox} that records lifecycle invocations and optionally fails on start/shutdown. */
+    private static final class FailingStartSandbox implements Sandbox {
+
+        private final List<String> lifecycle;
+        private final IOException startFailure;
+        private final IOException shutdownFailure;
+        private boolean running;
+
+        FailingStartSandbox(
+                List<String> lifecycle, IOException startFailure, IOException shutdownFailure) {
+            this.lifecycle = lifecycle;
+            this.startFailure = startFailure;
+            this.shutdownFailure = shutdownFailure;
+        }
+
+        @Override
+        public void start() throws IOException {
+            lifecycle.add("start");
+            if (startFailure != null) {
+                throw startFailure;
+            }
+            running = true;
+        }
+
+        @Override
+        public void stop() {
+            lifecycle.add("stop");
+            running = false;
+        }
+
+        @Override
+        public void cleanupAfterStartFailure() {
+            lifecycle.add("cleanup");
+        }
+
+        @Override
+        public void shutdown() throws IOException {
+            lifecycle.add("shutdown");
+            if (shutdownFailure != null) {
+                throw shutdownFailure;
+            }
+        }
+
+        @Override
+        public void close() {}
+
+        @Override
+        public boolean isRunning() {
+            return running;
+        }
+
+        @Override
+        public SandboxState getState() {
+            return null;
+        }
+
+        @Override
+        public ExecResult exec(
+                RuntimeContext runtimeContext, String command, Integer timeoutSeconds) {
+            return new ExecResult(0, "", "", false);
+        }
+
+        @Override
+        public InputStream persistWorkspace() {
+            return InputStream.nullInputStream();
+        }
+
+        @Override
+        public void hydrateWorkspace(InputStream archive) {}
     }
 
     /**

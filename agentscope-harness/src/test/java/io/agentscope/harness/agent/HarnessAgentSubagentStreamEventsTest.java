@@ -28,6 +28,8 @@ import static org.mockito.Mockito.when;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentEventType;
+import io.agentscope.core.event.AgentStartEvent;
+import io.agentscope.core.journal.InMemoryThreadJournalStore;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
@@ -39,6 +41,7 @@ import io.agentscope.harness.agent.testing.HarnessQuiescence;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -56,6 +59,14 @@ import reactor.core.publisher.Flux;
  * <p>Mirrors {@link HarnessAgentSubagentStreamTest} but exercises the {@code streamEvents()}
  * ({@code Flux<AgentEvent>}) path instead of the deprecated {@code stream()} ({@code Flux<Event>})
  * path.
+ *
+ * <p>Every agent in this class runs on an ephemeral {@link InMemoryThreadJournalStore}. The tests
+ * assert the {@code source} of forwarded child events, not journal persistence, and the default
+ * workspace journal is SQLite on Windows: the class took a median 11.04s there (p90 28.37s)
+ * against 0.70s on ubuntu between 2026-12-02 and 2026-12-08. In #3570 (2026-12-04, windows-latest)
+ * {@code streamEvents_childEventsForwardedWithSource_underAsyncToolMiddleware} took 129.1s and
+ * carried AGENT_START but no AGENT_END, which is what {@code AsyncToolMiddleware} produces once the
+ * 30s {@code asyncToolTimeout} has passed.
  */
 @HarnessQuiescence
 class HarnessAgentSubagentStreamEventsTest {
@@ -138,6 +149,8 @@ class HarnessAgentSubagentStreamEventsTest {
                                                 childId,
                                                 "task",
                                                 "research X",
+                                                "reusable",
+                                                true,
                                                 "timeout_seconds",
                                                 60))))
                 .thenReturn(
@@ -156,6 +169,7 @@ class HarnessAgentSubagentStreamEventsTest {
                         .name("parent")
                         .model(model)
                         .workspace(workspace)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
                         .abstractFilesystem(new LocalFilesystem(workspace))
                         .build();
 
@@ -191,10 +205,126 @@ class HarnessAgentSubagentStreamEventsTest {
                     "source should contain childId; got: " + childEvent.getSource());
         }
 
+        // The final segment is the spawned instance's own session id. Two spawns of the same
+        // subagent type therefore receive distinct source paths in one parent session.
+        AgentStartEvent childStart =
+                childEvents.stream()
+                        .filter(e -> e instanceof AgentStartEvent)
+                        .map(e -> (AgentStartEvent) e)
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals(
+                "sess-stream-events/" + childId + "/" + childStart.getSessionId(),
+                childStart.getSource(),
+                "source should identify the child instance");
+
         // Parent events: source == null
         assertTrue(
                 events.stream().anyMatch(e -> e.getSource() == null),
                 "expected at least one parent event with source == null");
+    }
+
+    // -----------------------------------------------------------------
+    // 1a. Two spawned instances of the same subagent type must keep
+    // distinct source paths inside one parent session.
+    // -----------------------------------------------------------------
+
+    @Test
+    void streamEvents_sameTypeSubagentInstancesGetDistinctSources() throws Exception {
+        String childId = "researcher";
+        writeSubagentSpec(childId, "Research specialist", "You are a researcher.");
+
+        Model model = mock(Model.class);
+        when(model.getModelName()).thenReturn("stub");
+        when(model.stream(anyList(), any(), any()))
+                .thenReturn(
+                        Flux.just(
+                                toolCallChunk(
+                                        "p1",
+                                        "agent_spawn",
+                                        Map.of(
+                                                "agent_id",
+                                                childId,
+                                                "task",
+                                                "research first",
+                                                "reusable",
+                                                true,
+                                                "timeout_seconds",
+                                                60))))
+                .thenReturn(Flux.just(stopChunk("c1", "first complete")))
+                .thenReturn(Flux.just(stopChunk("p1", "first turn complete")))
+                .thenReturn(
+                        Flux.just(
+                                toolCallChunk(
+                                        "p2",
+                                        "agent_spawn",
+                                        Map.of(
+                                                "agent_id",
+                                                childId,
+                                                "task",
+                                                "research second",
+                                                "reusable",
+                                                true,
+                                                "timeout_seconds",
+                                                60))))
+                .thenReturn(Flux.just(stopChunk("c2", "second complete")))
+                .thenReturn(Flux.just(stopChunk("p3", "both complete")));
+
+        parent =
+                HarnessAgent.builder()
+                        .name("parent")
+                        .model(model)
+                        .workspace(workspace)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .build();
+
+        RuntimeContext ctx = RuntimeContext.builder().sessionId("sess-multi-instance").build();
+        List<AgentEvent> firstTurn =
+                parent.streamEvents(
+                                List.of(
+                                        Msg.builder()
+                                                .role(MsgRole.USER)
+                                                .textContent("start")
+                                                .build()),
+                                ctx)
+                        .collectList()
+                        .block();
+        List<AgentEvent> secondTurn =
+                parent.streamEvents(
+                                List.of(
+                                        Msg.builder()
+                                                .role(MsgRole.USER)
+                                                .textContent("continue")
+                                                .build()),
+                                RuntimeContext.builder().sessionId(ctx.getSessionId()).build())
+                        .collectList()
+                        .block();
+
+        List<AgentEvent> events = new ArrayList<>(firstTurn);
+        events.addAll(secondTurn);
+
+        assertNotNull(events);
+        List<AgentStartEvent> childStarts =
+                events.stream()
+                        .filter(e -> e instanceof AgentStartEvent && e.getSource() != null)
+                        .map(e -> (AgentStartEvent) e)
+                        .collect(Collectors.toList());
+
+        assertEquals(2, childStarts.size(), "expected two child starts");
+        assertEquals(
+                2,
+                childStarts.stream().map(AgentStartEvent::getSessionId).distinct().count(),
+                "same-type child instances must use distinct session ids");
+        assertEquals(
+                2,
+                childStarts.stream().map(AgentStartEvent::getSource).distinct().count(),
+                "same-type child instances must use distinct source paths");
+        for (AgentStartEvent start : childStarts) {
+            assertTrue(
+                    start.getSource().startsWith("sess-multi-instance/" + childId + "/"),
+                    "source should use the parent session and child type: " + start.getSource());
+        }
     }
 
     // -----------------------------------------------------------------
@@ -230,6 +360,8 @@ class HarnessAgentSubagentStreamEventsTest {
                                                 childId,
                                                 "task",
                                                 "research X",
+                                                "reusable",
+                                                true,
                                                 "timeout_seconds",
                                                 60))))
                 .thenReturn(
@@ -251,6 +383,7 @@ class HarnessAgentSubagentStreamEventsTest {
                         .name("parent")
                         .model(model)
                         .workspace(workspace)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
                         .abstractFilesystem(new LocalFilesystem(workspace))
                         .asyncToolTimeout(Duration.ofSeconds(30))
                         .build();
@@ -326,6 +459,8 @@ class HarnessAgentSubagentStreamEventsTest {
                                                 childId,
                                                 "task",
                                                 "format data",
+                                                "reusable",
+                                                true,
                                                 "timeout_seconds",
                                                 60))))
                 .thenReturn(Flux.just(stopChunk("c1", "formatted")))
@@ -336,6 +471,7 @@ class HarnessAgentSubagentStreamEventsTest {
                         .name("parent")
                         .model(model)
                         .workspace(workspace)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
                         .abstractFilesystem(new LocalFilesystem(workspace))
                         .build();
 
@@ -393,6 +529,8 @@ class HarnessAgentSubagentStreamEventsTest {
                                                 childId,
                                                 "task",
                                                 "analyse data",
+                                                "reusable",
+                                                true,
                                                 "timeout_seconds",
                                                 60))))
                 .thenReturn(Flux.just(stopChunk("c1", "analysis complete")))
@@ -403,6 +541,7 @@ class HarnessAgentSubagentStreamEventsTest {
                         .name("parent")
                         .model(model)
                         .workspace(workspace)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
                         .abstractFilesystem(new LocalFilesystem(workspace))
                         .build();
 
@@ -473,6 +612,8 @@ class HarnessAgentSubagentStreamEventsTest {
                                                 childId,
                                                 "task",
                                                 "help with X",
+                                                "reusable",
+                                                true,
                                                 "timeout_seconds",
                                                 60))))
                 .thenReturn(Flux.just(stopChunk("c1", "helped")))
@@ -483,6 +624,7 @@ class HarnessAgentSubagentStreamEventsTest {
                         .name("parent")
                         .model(model)
                         .workspace(workspace)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
                         .abstractFilesystem(new LocalFilesystem(workspace))
                         .build();
 

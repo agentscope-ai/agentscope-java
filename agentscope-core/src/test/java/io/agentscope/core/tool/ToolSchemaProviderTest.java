@@ -306,4 +306,95 @@ class ToolSchemaProviderTest {
         assertEquals(1, schemas.size());
         assertEquals(Boolean.TRUE, schemas.get(0).getStrict());
     }
+
+    @Test
+    void testGetToolSchemasPreserveDeferLoadingFromAgentTool() {
+        AgentTool deferredTool =
+                new AgentTool() {
+                    @Override
+                    public String getName() {
+                        return "deferred_tool";
+                    }
+
+                    @Override
+                    public String getDescription() {
+                        return "Deferred tool";
+                    }
+
+                    @Override
+                    public Map<String, Object> getParameters() {
+                        return Map.of("type", "object");
+                    }
+
+                    @Override
+                    public Boolean getDeferLoading() {
+                        return true;
+                    }
+
+                    @Override
+                    public Mono<ToolResultBlock> callAsync(ToolCallParam input) {
+                        return Mono.just(ToolResultBlock.text("ok"));
+                    }
+                };
+
+        RegisteredToolFunction registered = new RegisteredToolFunction(deferredTool, null, null);
+        registry.registerTool("deferred_tool", deferredTool, registered);
+
+        List<ToolSchema> schemas = schemaProvider.getToolSchemas();
+        assertEquals(1, schemas.size());
+        assertEquals(Boolean.TRUE, schemas.get(0).getDeferLoading());
+    }
+
+    @Test
+    void testGetToolSchemasDeterministicLexicographicalOrderAcrossRegistrationOrders() {
+        ToolRegistry registryA = new ToolRegistry();
+        ToolGroupManager groupManagerA = new ToolGroupManager();
+        ToolSchemaProvider providerA = new ToolSchemaProvider(registryA, groupManagerA);
+        groupManagerA.createToolGroup("grp", "group", true);
+
+        ToolRegistry registryB = new ToolRegistry();
+        ToolGroupManager groupManagerB = new ToolGroupManager();
+        ToolSchemaProvider providerB = new ToolSchemaProvider(registryB, groupManagerB);
+        groupManagerB.createToolGroup("grp", "group", true);
+
+        for (String name : List.of("zeta", "g_zebra", "alpha", "g_beta", "mid")) {
+            AgentTool tool = createMockTool(name, "desc-" + name);
+            registryA.registerTool(name, tool, new RegisteredToolFunction(tool, null, null));
+            if (name.startsWith("g_")) {
+                groupManagerA.addToolToGroup("grp", name);
+            }
+        }
+
+        for (String name : List.of("mid", "g_beta", "zeta", "alpha", "g_zebra")) {
+            AgentTool tool = createMockTool(name, "desc-" + name);
+            registryB.registerTool(name, tool, new RegisteredToolFunction(tool, null, null));
+            if (name.startsWith("g_")) {
+                groupManagerB.addToolToGroup("grp", name);
+            }
+        }
+
+        List<String> expectedAll = List.of("alpha", "g_beta", "g_zebra", "mid", "zeta");
+        List<String> expectedUngrouped = List.of("alpha", "mid", "zeta");
+
+        assertEquals(
+                expectedAll, providerA.getToolSchemas().stream().map(ToolSchema::getName).toList());
+        assertEquals(
+                expectedAll, providerB.getToolSchemas().stream().map(ToolSchema::getName).toList());
+        assertEquals(
+                expectedAll,
+                providerA.getToolSchemas(List.of("grp")).stream()
+                        .map(ToolSchema::getName)
+                        .toList());
+        assertEquals(
+                expectedAll,
+                providerB.getToolSchemas(List.of("grp")).stream()
+                        .map(ToolSchema::getName)
+                        .toList());
+        assertEquals(
+                expectedUngrouped,
+                providerA.getToolSchemas(List.of()).stream().map(ToolSchema::getName).toList());
+        assertEquals(
+                expectedUngrouped,
+                providerB.getToolSchemas(List.of()).stream().map(ToolSchema::getName).toList());
+    }
 }

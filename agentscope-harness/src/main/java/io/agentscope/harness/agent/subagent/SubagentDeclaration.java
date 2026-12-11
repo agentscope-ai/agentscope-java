@@ -15,12 +15,15 @@
  */
 package io.agentscope.harness.agent.subagent;
 
+import io.agentscope.harness.agent.HarnessAgent;
+import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.subagent.protocol.RemoteStreamDetail;
 import java.nio.file.Path;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 /**
  * Declares a subagent: its identity, workspace resolution strategy, and optional capability
@@ -65,6 +68,18 @@ import java.util.Map;
  */
 public final class SubagentDeclaration {
 
+    /** Delegate to a fresh local Harness. The child's definition version follows its root. */
+    public static AsyncSubagent async(
+            String name, String description, Supplier<HarnessAgent.Builder> factory) {
+        return async(name, description, new AsyncSubagent.Local(factory));
+    }
+
+    /** Delegate to a target supplied by the execution host, such as an independently hosted Agent. */
+    public static AsyncSubagent async(
+            String name, String description, AsyncSubagent.Target target) {
+        return new AsyncSubagent(name, description, target, false, true);
+    }
+
     /**
      * Whether a declaration can be used as a top-level primary agent, only as a delegated
      * subagent, or both.
@@ -99,6 +114,8 @@ public final class SubagentDeclaration {
     private final Boolean enablePendingToolRecovery;
     private final List<String> tools;
     private final List<String> skills;
+    private final CompactionConfig compactionConfig;
+    private final boolean disableCompaction;
 
     /** Base URL of the remote task server (e.g. {@code http://host:8080}). */
     private final String url;
@@ -145,6 +162,8 @@ public final class SubagentDeclaration {
         this.enablePendingToolRecovery = b.enablePendingToolRecovery;
         this.tools = b.tools != null ? List.copyOf(b.tools) : List.of();
         this.skills = b.skills != null ? List.copyOf(b.skills) : List.of();
+        this.compactionConfig = b.compactionConfig;
+        this.disableCompaction = b.disableCompaction;
         this.url = b.url;
         this.headers = b.headers != null && !b.headers.isEmpty() ? Map.copyOf(b.headers) : null;
         this.remoteStreaming = b.remoteStreaming;
@@ -266,7 +285,7 @@ public final class SubagentDeclaration {
 
     /**
      * Whether the subagent's session state should persist across parent calls. When {@code true},
-     * the spawn key is derived deterministically from (parentSessionId, agentId, label), enabling
+     * the spawn key is derived deterministically from (userId, parentSessionId, agentId, label), enabling
      * state recovery after process restarts. When {@code false} (default), a random UUID is used.
      */
     public boolean isPersistSession() {
@@ -321,6 +340,22 @@ public final class SubagentDeclaration {
 
     public List<String> getSkills() {
         return skills;
+    }
+
+    /**
+     * Optional compaction configuration for this subagent.
+     *
+     * <p>When {@code null}, the subagent inherits the parent configuration unless
+     * {@link #isCompactionDisabled()} is {@code true}. Remote subagents manage compaction on their
+     * own server and do not consume this setting.
+     */
+    public CompactionConfig getCompactionConfig() {
+        return compactionConfig;
+    }
+
+    /** Whether this declaration explicitly disables compaction for the local subagent. */
+    public boolean isCompactionDisabled() {
+        return disableCompaction;
     }
 
     /** Returns {@code true} when this declaration targets a remote task HTTP server. */
@@ -410,6 +445,8 @@ public final class SubagentDeclaration {
         private Boolean enablePendingToolRecovery;
         private List<String> tools;
         private List<String> skills;
+        private CompactionConfig compactionConfig;
+        private boolean disableCompaction;
         private String url;
         private Map<String, String> headers;
         private Boolean remoteStreaming;
@@ -473,7 +510,8 @@ public final class SubagentDeclaration {
 
         /**
          * Optional model override resolved via {@link io.agentscope.core.model.ModelRegistry}.
-         * Falls back to the parent model when blank or unresolvable.
+         * Falls back to the parent model when blank or unresolvable. Legacy eager semantics:
+         * resolved once when the subagent agent is built, not per call.
          */
         public Builder model(String model) {
             this.model = model;
@@ -543,7 +581,7 @@ public final class SubagentDeclaration {
 
         /**
          * When {@code true}, the subagent's spawn key is derived deterministically from
-         * (parentSessionId, agentId, label), enabling state recovery across parent calls and
+         * (userId, parentSessionId, agentId, label), enabling state recovery across parent calls and
          * process restarts. Defaults to {@code false}.
          */
         public Builder persistSession(boolean persistSession) {
@@ -596,6 +634,26 @@ public final class SubagentDeclaration {
 
         public Builder skills(List<String> skills) {
             this.skills = skills;
+            return this;
+        }
+
+        /**
+         * Sets a compaction configuration for this subagent.
+         *
+         * <p>An explicit declaration-level configuration takes precedence over the parent agent's
+         * compaction configuration and can enable compaction for this subagent even when the parent
+         * disables it.
+         */
+        public Builder compaction(CompactionConfig compactionConfig) {
+            this.compactionConfig = compactionConfig;
+            this.disableCompaction = false;
+            return this;
+        }
+
+        /** Disables compaction for this subagent, overriding the parent's configuration. */
+        public Builder disableCompaction() {
+            this.compactionConfig = null;
+            this.disableCompaction = true;
             return this;
         }
 

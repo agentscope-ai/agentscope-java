@@ -24,7 +24,7 @@ State is addressed by `(userId, sessionId)`:
 | `InMemoryAgentStateStore` | `agentscope-core` | Unit tests |
 | `JsonFileAgentStateStore` | `agentscope-core` | Single-node dev (**HarnessAgent default**) |
 | `RedisAgentStateStore` | `agentscope-extensions-redis` | [Multi-replica production default](/v2/en/integration/distributed/redis) |
-| `JdbcAgentStateStore` | `agentscope-extensions-jdbc` | [Existing database infrastructure](/v2/en/integration/distributed/jdbc) |
+| `MysqlAgentStateStore` | `agentscope-extensions-mysql` | [Existing database infrastructure](/v2/en/integration/distributed/mysql) |
 | `OssAgentStateStore` | `agentscope-extensions-oss` | [Alibaba Cloud ecosystem](/v2/en/integration/distributed/oss) |
 
 ## Standalone Configuration
@@ -40,5 +40,5 @@ ReActAgent agent = ReActAgent.builder()
 For detailed usage and code examples, see each store's documentation:
 
 - [Redis](/v2/en/integration/distributed/redis#1-redisagentstatestore)
-- [JDBC](/v2/en/integration/distributed/jdbc#1-jdbcagentstatestore)
+- [MySQL](/v2/en/integration/distributed/mysql#1-mysqlagentstatestore)
 - [OSS](/v2/en/integration/distributed/oss#1-ossagentstatestore)

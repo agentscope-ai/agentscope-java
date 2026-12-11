@@ -3,6 +3,11 @@ title: Jev
 en_link: /v2/en/jev/index
 ---
 
+<Note>
+本页属于 2.0 文档，基于 `v2.0.4` 发布标签整理。SDK 示例请使用 AgentScope Java `2.0.4`；当前开发版本的 API 请参阅 [dev 文档](/dev/zh/docs/harness/jev/index)。
+</Note>
+
+
 `agentscope-extensions-jev` 模块位于 `agentscope-extensions-judge` 父模块下，为 [TypeSafe System One](https://docs.typesafe.ai/) 和 Jev 提供 Java HTTP client。Jev 不是聊天模型，也不会注册成 AgentScope 的 `Model` provider；它适合在应用代码里做路由、评分、分类这类需要快速、类型安全、带置信度判断的决策。
 
 ## 何时使用

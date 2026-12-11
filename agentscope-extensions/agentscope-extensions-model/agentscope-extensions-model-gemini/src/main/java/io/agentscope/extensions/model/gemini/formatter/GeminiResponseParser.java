@@ -48,6 +48,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -120,7 +121,7 @@ public class GeminiResponseParser {
                         parsePartsToBlocks(parts, blocks);
                     }
                 }
-                finishReason = candidate.finishMessage().orElse(null);
+                finishReason = candidate.finishReason().map(Object::toString).orElse(null);
 
                 candidate
                         .groundingMetadata()
@@ -378,7 +379,7 @@ public class GeminiResponseParser {
     protected void parseToolCall(
             FunctionCall functionCall, Map<String, Object> metadata, List<ContentBlock> blocks) {
         try {
-            String id = functionCall.id().orElse("tool_call_" + System.currentTimeMillis());
+            String id = functionCall.id().orElseGet(() -> "tool_call_" + UUID.randomUUID());
             String name = functionCall.name().orElse("");
 
             if (!ToolValidator.requireNonBlank("Gemini", name, id)) {

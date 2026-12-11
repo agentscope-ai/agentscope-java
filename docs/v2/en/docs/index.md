@@ -5,6 +5,11 @@ description: Harness engineering, enterprise-grade distributed deployment, and a
 zh_link: /v2/zh/docs/index
 ---
 
+<Note>
+This is the 2.0 documentation, based on the `v2.0.4` release tag. Use AgentScope Java `2.0.4` with these SDK examples. See [dev](/dev/en/intro) for the current development APIs.
+</Note>
+
+
 AgentScope Java 2.0 is a major step up from a "build an agent" toolkit toward a complete platform for **running agents in production**. The improvements fall into three focus areas, each solving a distinct problem.
 
 
@@ -159,7 +164,7 @@ Text, files, images, audio, video, thinking, tool results — all one `ContentBl
 <Card title="Middleware, not hooks" href="/v2/en/docs/building-blocks/middleware">
 
 
-Six stages (`onAgent` / `onReasoning` / `onActing` / `onModelCall` / `onSystemPrompt` / `onAgentStateReady`) replace v1's loose hooks. Each concern stays in its own layer and composes cleanly.
+Five stages (`onAgent` / `onReasoning` / `onActing` / `onModelCall` / `onSystemPrompt`) replace v1's loose hooks. Each concern stays in its own layer and composes cleanly.
 
 </Card>
 
