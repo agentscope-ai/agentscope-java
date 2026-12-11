@@ -21,7 +21,7 @@ import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import javax.sql.DataSource;
 import org.slf4j.Logger;
@@ -46,7 +46,7 @@ import org.slf4j.LoggerFactory;
  * </ul>
  *
  * <p>The fixed-shape SQL statements ({@link #getSelectSql}, {@link #getDeleteSql},
- * {@link #getSearchSql}) have safe defaults in this interface.
+ * {@link #getSearchExactSql}) have safe defaults in this interface.
  *
  * <p>All SQL templates use the {@code %s} placeholder for the table name so that callers can
  * customise it via {@code JdbcStore.Builder#tableName}.
@@ -120,15 +120,26 @@ public interface JdbcStoreDialect {
     }
 
     /**
-     * Returns the SQL to list the items of one namespace.
+     * Legacy namespace-prefix search with an escaped LIKE pattern.
      *
-     * <p>Bind parameters in order: {@code (namespace_path, limit, offset)}. Projection must be
+     * <p>Bind parameters in order: {@code (like_pattern, limit, offset)}. Projection must be
      * {@code (item_key, value_json, version)} in that column order.
      *
-     * <p>The default uses {@code ORDER BY item_key} to match {@link InMemoryStore}'s sort
-     * behavior.
+     * @deprecated {@link JdbcStore#search} uses {@link #getSearchExactSql} for exact namespace
+     *     isolation. Override that method to customize its SQL.
      */
+    @Deprecated
     default String getSearchSql() {
+        return "SELECT item_key, value_json, version FROM %s"
+                + " WHERE namespace_path LIKE ? ESCAPE '!'"
+                + " ORDER BY item_key LIMIT ? OFFSET ?";
+    }
+
+    /**
+     * Lists one namespace. Bind parameters: {@code (namespace_path, limit, offset)}; projection:
+     * {@code (item_key, value_json, version)}. Orders by key like {@link InMemoryStore}.
+     */
+    default String getSearchExactSql() {
         return "SELECT item_key, value_json, version FROM %s"
                 + " WHERE namespace_path = ?"
                 + " ORDER BY item_key LIMIT ? OFFSET ?";
@@ -150,7 +161,9 @@ public interface JdbcStoreDialect {
     default String getListKeysSql() {
         return "SELECT item_key FROM %s"
                 + " WHERE namespace_path = ?"
-                + " AND item_key LIKE ? ESCAPE '!'"
+                + " AND item_key LIKE ? ESCAPE '"
+                + getLikeEscapeChar()
+                + "'"
                 + " ORDER BY item_key LIMIT ? OFFSET ?";
     }
 
@@ -176,26 +189,49 @@ public interface JdbcStoreDialect {
         return pattern.append('%').toString();
     }
 
-    /** SQL and args for a batch read; columns are a key reference, value_json and version. */
+    /** SQL and args for a batch read; columns are a request index, value_json and version. */
     record BatchSelect(String sql, List<String> parameters) {}
 
+    /**
+     * Joins requested keys using point-read matching, preserving aliases without depending on
+     * stored spelling or result transcoding. Custom projections must also override
+     * {@link #batchResultKey}.
+     */
     default BatchSelect batchSelect(String table, String namespacePath, List<String> keys) {
-        String placeholders = String.join(",", Collections.nCopies(keys.size(), "?"));
         List<String> parameters = new ArrayList<>(keys.size() + 1);
-        parameters.add(namespacePath);
-        parameters.addAll(keys);
-        return new BatchSelect(
-                "SELECT item_key, value_json, version FROM "
+        var seen = new HashSet<String>();
+        String keyParameter = batchKeyParameter();
+        var requests =
+                new StringBuilder("SELECT 0 AS request_index, ")
+                        .append(keyParameter)
+                        .append(" AS item_key");
+        parameters.add(keys.get(0));
+        seen.add(keys.get(0));
+        for (int i = 1; i < keys.size(); i++) {
+            if (seen.add(keys.get(i))) {
+                requests.append(" UNION ALL SELECT ").append(i).append(", ").append(keyParameter);
+                parameters.add(keys.get(i));
+            }
+        }
+        String sql =
+                "SELECT requested.request_index, item.value_json, item.version FROM "
                         + table
-                        + " WHERE namespace_path = ? AND item_key IN ("
-                        + placeholders
-                        + ")",
-                parameters);
+                        + " AS item JOIN ("
+                        + requests
+                        + ") AS requested ON item.item_key = requested.item_key"
+                        + " WHERE item.namespace_path = ?";
+        parameters.add(namespacePath);
+        return new BatchSelect(sql, parameters);
+    }
+
+    /** SQL expression for a requested key; engines may require an explicit parameter type. */
+    default String batchKeyParameter() {
+        return "?";
     }
 
     /** Resolves the first column returned by {@link #batchSelect} to a requested key. */
     default String batchResultKey(ResultSet row, List<String> keys) throws SQLException {
-        return row.getString(1);
+        return keys.get(row.getInt(1));
     }
 
     /**

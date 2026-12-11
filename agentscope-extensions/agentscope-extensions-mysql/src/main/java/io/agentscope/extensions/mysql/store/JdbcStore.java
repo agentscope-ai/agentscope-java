@@ -108,7 +108,7 @@ public class JdbcStore implements BaseStore {
         this.insertSql = String.format(dialect.getInsertSql(), tableName);
         this.casUpdateSql = String.format(dialect.getCasUpdateSql(), tableName);
         this.deleteSql = String.format(dialect.getDeleteSql(), tableName);
-        this.searchSql = String.format(dialect.getSearchSql(), tableName);
+        this.searchSql = String.format(dialect.getSearchExactSql(), tableName);
         if (b.initializeSchema) {
             initializeSchema();
         }

@@ -129,6 +129,23 @@ class SqliteBaseStoreTest {
     }
 
     @Test
+    void listKeys_matchesNulAndMetacharactersLiterallyBeforePaging() {
+        var namespace = List.of("ws");
+        String prefix = "a\u0000b%_!/";
+        store.put(namespace, prefix + "1", Map.of());
+        store.put(namespace, prefix + "2", Map.of());
+        store.put(namespace, "a\u0000c/0", Map.of());
+        store.put(namespace, "a/0", Map.of());
+        store.put(List.of("ws", "child"), prefix + "0", Map.of());
+
+        assertEquals(List.of(prefix + "1"), store.listKeys(namespace, prefix, 1, 0));
+        assertEquals(List.of(prefix + "2"), store.listKeys(namespace, prefix, 1, 1));
+        assertEquals(List.of(), store.listKeys(namespace, prefix, 1, 2));
+        assertEquals(4, store.listKeys(namespace, "", 10, 0).size());
+        assertEquals(4, store.listKeys(namespace, null, 10, 0).size());
+    }
+
+    @Test
     void dedup_scenario() {
         List<String> dedupNs = List.of("deliveries");
         String deliveryId = "gh-delivery-xyz";

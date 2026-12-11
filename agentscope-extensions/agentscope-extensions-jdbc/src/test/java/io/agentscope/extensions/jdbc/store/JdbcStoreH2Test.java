@@ -26,6 +26,7 @@ import io.agentscope.extensions.jdbc.dialect.AbstractJdbcDialect;
 import io.agentscope.extensions.jdbc.dialect.BoundSql;
 import io.agentscope.extensions.jdbc.dialect.vendor.H2Dialect;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import javax.sql.DataSource;
@@ -246,6 +247,31 @@ class JdbcStoreH2Test {
         assertEquals("a", items.get(0).key());
         assertEquals(2, items.get(0).value().get("v"));
         assertEquals("b", items.get(1).key());
+    }
+
+    @Test
+    void getManyPreservesCaseInsensitivePointReadsAcrossBatches() throws Exception {
+        try (var connection = dataSource.getConnection();
+                var statement = connection.createStatement()) {
+            statement.execute(
+                    "ALTER TABLE agentscope_store ALTER COLUMN item_key VARCHAR_IGNORECASE(255)");
+        }
+        var namespace = List.of("ws");
+        store.put(namespace, "Note", Map.of("v", 1));
+        store.put(namespace, "Note", Map.of("v", 2));
+        store.put(List.of("ws", "child"), "missing", Map.of());
+        var keys = new ArrayList<>(List.of("note", "missing", "NOTE", "note"));
+        for (int i = 0; i < 510; i++) {
+            store.put(namespace, "Key" + i, Map.of("v", i));
+            keys.add("key" + i);
+        }
+
+        assertEquals(
+                keys.stream()
+                        .map(key -> store.get(namespace, key))
+                        .filter(java.util.Objects::nonNull)
+                        .toList(),
+                store.getMany(namespace, keys));
     }
 
     @Test

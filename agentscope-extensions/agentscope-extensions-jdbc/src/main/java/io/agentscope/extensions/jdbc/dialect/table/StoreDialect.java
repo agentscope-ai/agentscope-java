@@ -19,6 +19,7 @@ import io.agentscope.extensions.jdbc.dialect.BoundSql;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 
 /**
@@ -194,14 +195,46 @@ public interface StoreDialect {
                 params);
     }
 
-    /** Executes the logical batch read; the first column is decoded by {@link #storeBatchResultKey}. */
+    /**
+     * Joins requested keys using point-read matching, preserving aliases without depending on
+     * stored spelling or result transcoding. Projection: (request_index, value_json, version).
+     * Custom projections must also override {@link #storeBatchResultKey}.
+     */
     default BoundSql storeBatchSelect(String namespacePath, List<String> keys) {
-        return storeGetMany(namespacePath, keys);
+        List<Object> parameters = new ArrayList<>(keys.size() + 1);
+        var seen = new HashSet<String>();
+        String keyParameter = storeBatchKeyParameter();
+        var requests =
+                new StringBuilder("SELECT 0 AS request_index, ")
+                        .append(keyParameter)
+                        .append(" AS item_key");
+        parameters.add(keys.get(0));
+        seen.add(keys.get(0));
+        for (int i = 1; i < keys.size(); i++) {
+            if (seen.add(keys.get(i))) {
+                requests.append(" UNION ALL SELECT ").append(i).append(", ").append(keyParameter);
+                parameters.add(keys.get(i));
+            }
+        }
+        String sql =
+                "SELECT requested.request_index, item.value_json, item.version FROM "
+                        + storeTableName()
+                        + " AS item JOIN ("
+                        + requests
+                        + ") AS requested ON item.item_key = requested.item_key"
+                        + " WHERE item.namespace_path = ?";
+        parameters.add(namespacePath);
+        return new BoundSql(sql, parameters);
+    }
+
+    /** SQL expression for a requested key; engines may require an explicit parameter type. */
+    default String storeBatchKeyParameter() {
+        return "?";
     }
 
     /** Resolves the first column of {@link #storeBatchSelect} to a requested key. */
     default String storeBatchResultKey(ResultSet row, List<String> keys) throws SQLException {
-        return row.getString(1);
+        return keys.get(row.getInt(1));
     }
 
     /** Escape character for LIKE patterns in {@link #storeListKeys}. */

@@ -79,7 +79,7 @@ public class SqliteDialect extends AbstractJdbcDialect {
 
     /**
      * SQLite's {@code LIKE} folds ASCII case and no collation changes that, so the prefix is
-     * compared literally: a listing must match exactly the keys {@code get} can read.
+     * compared as bytes, including embedded NULs, before pagination.
      */
     @Override
     public BoundSql storeListKeys(String namespacePath, String keyPrefix, int limit, int offset) {
@@ -87,10 +87,9 @@ public class SqliteDialect extends AbstractJdbcDialect {
                 "SELECT item_key FROM "
                         + storeTableName()
                         + " WHERE namespace_path = ?"
-                        + " AND substr(item_key, 1, length(?)) = ?"
+                        + " AND instr(CAST(item_key AS BLOB), CAST(? AS BLOB)) = 1"
                         + " ORDER BY item_key LIMIT ? OFFSET ?",
                 namespacePath,
-                keyPrefix,
                 keyPrefix,
                 limit,
                 offset);

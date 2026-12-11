@@ -216,19 +216,27 @@ public class SqliteBaseStore implements BaseStore, AutoCloseable {
         if (limit <= 0) {
             return List.of();
         }
-        String pattern =
-                (prefix == null ? "" : prefix)
-                                .replace("!", "!!")
-                                .replace("%", "!%")
-                                .replace("_", "!_")
-                        + "%";
+        String literalPrefix = prefix == null ? "" : prefix;
+        // Case-sensitive LIKE keeps the key-prefix index range. SQLite text functions stop at
+        // NUL, so only that uncommon Store key boundary needs a bytewise prefix predicate.
+        boolean bytePrefix = literalPrefix.indexOf('\u0000') >= 0;
+        String prefixPredicate =
+                bytePrefix
+                        ? " AND instr(CAST(key AS BLOB), CAST(? AS BLOB)) = 1"
+                        : " AND key LIKE ? ESCAPE '!'";
+        String parameter =
+                bytePrefix
+                        ? literalPrefix
+                        : literalPrefix.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+                                + "%";
         List<String> result = new ArrayList<>();
         try (PreparedStatement ps =
                 connection.prepareStatement(
-                        "SELECT key FROM store WHERE namespace=? AND key LIKE ? ESCAPE '!'"
+                        "SELECT key FROM store WHERE namespace=?"
+                                + prefixPredicate
                                 + " ORDER BY key LIMIT ? OFFSET ?")) {
             ps.setString(1, toNs(namespace));
-            ps.setString(2, pattern);
+            ps.setString(2, parameter);
             ps.setInt(3, limit);
             ps.setInt(4, Math.max(offset, 0));
             try (ResultSet rs = ps.executeQuery()) {

@@ -15,45 +15,8 @@
  */
 package io.agentscope.extensions.mysql.store;
 
-import java.sql.ResultSet;
-import java.sql.SQLException;
-import java.util.ArrayList;
-import java.util.HashSet;
-import java.util.List;
-
 /** MySQL / MariaDB dialect for {@link JdbcStore}. */
 public class MysqlJdbcStoreDialect implements JdbcStoreDialect {
-
-    @Override
-    public BatchSelect batchSelect(String table, String namespacePath, List<String> keys) {
-        // A PAD SPACE comparison can match a different stored spelling. Map back by
-        // request index so even connection result transcoding cannot change the key.
-        List<String> parameters = new ArrayList<>(keys.size() + 1);
-        var seen = new HashSet<String>();
-        var requests = new StringBuilder("SELECT 0 AS request_index, ? AS item_key");
-        parameters.add(keys.get(0));
-        seen.add(keys.get(0));
-        for (int i = 1; i < keys.size(); i++) {
-            if (seen.add(keys.get(i))) {
-                requests.append(" UNION ALL SELECT ").append(i).append(", ?");
-                parameters.add(keys.get(i));
-            }
-        }
-        String sql =
-                "SELECT requested.request_index, item.value_json, item.version FROM "
-                        + table
-                        + " AS item JOIN ("
-                        + requests
-                        + ") AS requested ON item.item_key = requested.item_key"
-                        + " WHERE item.namespace_path = ?";
-        parameters.add(namespacePath);
-        return new BatchSelect(sql, parameters);
-    }
-
-    @Override
-    public String batchResultKey(ResultSet row, List<String> keys) throws SQLException {
-        return keys.get(row.getInt(1));
-    }
 
     @Override
     public String getCreateTableSql() {
