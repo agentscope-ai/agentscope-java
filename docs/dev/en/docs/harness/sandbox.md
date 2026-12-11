@@ -225,20 +225,49 @@ The image must provide:
 |----------|-------------|---------|
 | Shell | POSIX-compatible `sh` (`[ ]`, `&&`, pipes, redirection, heredocs) | every file tool, the `execute` tool |
 | Core utils | `mkdir` `dirname` `rm` `mv` `test` `printf` `sort` | individual file operations |
-| Text/search | `sed`, `grep` (with `-rHnF`, `--include`), `find` | `read_file` pagination, `grep_files`, `glob_files` |
+| Text/search | `sed`, `grep` (with `-rHnF`, `-e`, `--`), `find` (with `-H`, `-name`, `-exec ... {} +`) | `read_file` pagination, `grep_files`, `glob_files` |
 | Metadata | GNU-style `stat -c` (not BSD `stat -f`) | `list_files`, `glob_files` |
 | Archive/encoding | `tar`, `base64` (encode + `-d` decode) | snapshot persist/hydrate, file upload/download |
-| Interpreter | `python3` | `edit_file` (exact string replacement) |
+| Interpreter | Optional `python3`; otherwise edit downloads, replaces in Java, and re-uploads | `edit_file` (exact string replacement) |
 | Filesystem | writable workspace root (default `/workspace`) | everything |
 
-Images based on `ubuntu:24.04` or `debian` qualify out of the box (`python3` may need installing); `alpine` (BusyBox `stat` / `grep` behave differently) and distroless images do **not**.
+Ubuntu/Debian and Alpine BusyBox can provide these utilities. Glob-filtered searches use
+`find -H` rather than GNU-only `grep --include`, following a symlink at the search root but
+not links encountered below it. Check the actual image; distroless images generally lack
+the required shell and utilities.
 
 Quick conformance check (run inside the image; all must succeed):
 
 ```bash
-sh -c 'echo ok' && python3 --version && tar --version \
-  && printf x | base64 | base64 -d && stat -c %Y /tmp && grep -rHnF --include='*.txt' x /tmp; true
+set -eu
+probe=$(mktemp -d)
+trap 'rm -rf "$probe"' EXIT
+printf 'x\n' > "$probe/sample.txt"
+base64 "$probe/sample.txt" > "$probe/encoded"
+decoded=$(base64 -d "$probe/encoded")
+[ "$decoded" = x ]
+stat -c %Y "$probe"
+sed -n '1p' "$probe/sample.txt"
+grep -rHnF -e x -- "$probe/sample.txt"
+find -H "$probe" -type f -name '*.txt' -exec grep -HnF -e x -- {} +
+tar -cf "$probe/check.tar" -C "$probe" sample.txt
+tar -tf "$probe/check.tar"
 ```
+
+Sandbox file tools distinguish an empty search from a failed `grep` or `find` command.
+Text reads require a per-command completion frame, even when the backend returns only
+text without an exit code. An interrupted or incomplete read fails instead of returning
+partial content; JSON and marker-like file contents remain ordinary text. Missing files
+and empty files are reported separately from an empty page beyond the last line.
+`list_files` includes hidden entries, excluding `.` and `..`. If the execution backend
+truncates the output used by file reads, listings, or searches, those file operations fail
+explicitly; narrow the directory or read fewer lines before retrying. Plain `execute`
+continues to expose its output and truncation flag separately.
+Docker retains at most 512 KiB per output stream, measured in UTF-8 bytes, and continues
+draining output after the limit so a large response cannot block the command. The flag
+is set only when additional bytes are discarded.
+Line offsets must be less than `Integer.MAX_VALUE`, since sandbox `sed` commands use
+one-based signed 32-bit addresses.
 
 ### Additional contract for Kubernetes (agent-sandbox)
 

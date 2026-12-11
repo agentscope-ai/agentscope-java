@@ -31,7 +31,17 @@ public record ReadResult(String error, FileData fileData) {
         return new ReadResult(error, null);
     }
 
+    /** A missing file, as distinct from a failed read of an existing file. */
+    public static ReadResult notFound(String path) {
+        return fail("File '" + path + "' not found");
+    }
+
     public boolean isSuccess() {
         return error == null;
+    }
+
+    /** Whether the backend reported that the requested file is missing. */
+    public boolean isNotFound() {
+        return error != null && error.startsWith("File '") && error.endsWith("' not found");
     }
 }
