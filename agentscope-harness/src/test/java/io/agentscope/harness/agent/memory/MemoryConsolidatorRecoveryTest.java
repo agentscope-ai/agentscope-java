@@ -490,23 +490,31 @@ class MemoryConsolidatorRecoveryTest {
     @Test
     void cancellationDuringRecoveryDoesNotCommit() throws Exception {
         InMemoryStore store = new InMemoryStore();
-        AtomicBoolean cancelled = new AtomicBoolean();
         CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch cancelled = new CountDownLatch(1);
         ScriptedModel model =
                 new ScriptedModel(
                         output("partial", "length"),
                         Flux.<ChatResponse>never()
                                 .doOnSubscribe(ignored -> started.countDown())
-                                .doOnCancel(() -> cancelled.set(true)));
+                                .doOnCancel(cancelled::countDown));
         try (WorkspaceManager wsm = memory(store, OLD, "x".repeat(80_000))) {
-            Disposable subscription =
-                    new MemoryConsolidator(wsm, model, 20).consolidate(RC).subscribe();
+            MemoryConsolidator consolidator = new MemoryConsolidator(wsm, model, 20);
+            Disposable subscription = consolidator.consolidate(RC).subscribe();
+            try {
+                assertTrue(
+                        started.await(5, TimeUnit.SECONDS),
+                        "recovery must start before cancellation");
+                assertEquals(2, model.inputs.size());
+            } finally {
+                subscription.dispose();
+            }
+            // The upstream subscription may still be handing off when dispose() returns.
             assertTrue(
-                    started.await(5, TimeUnit.SECONDS), "recovery must start before cancellation");
-            assertEquals(2, model.inputs.size());
-            subscription.dispose();
-            assertTrue(cancelled.get());
+                    cancelled.await(5, TimeUnit.SECONDS),
+                    "cancellation must reach the recovery model");
             assertEquals(OLD, wsm.readMemoryMd(RC));
+            assertEquals(MemoryConsolidator.ConsolidationState.INITIAL, consolidator.readState(RC));
         }
     }
 
