@@ -153,7 +153,7 @@ class BackendAssemblyTest {
         boolean windows = data.getFileSystem().getSeparator().equals("\\");
         Reference written;
         Reference fileReference = null;
-        Reference databaseReference = null;
+        Reference databaseReference;
         byte[] fileContent = {1};
         byte[] databaseContent = {2};
         try (var local = LocalBackend.open(data)) {
@@ -167,23 +167,23 @@ class BackendAssemblyTest {
             var objects = data.resolve("objects");
             assertEquals(!windows, Files.isRegularFile(objects.resolve(written.key())));
             if (windows) {
-                // Legacy file objects and SQLite-backed "files" ids must both remain readable.
+                // Legacy file objects remain readable when new objects are stored in SQLite.
                 fileReference = ObjectStore.reference("files", written.scope(), fileContent);
                 var file = objects.resolve(fileReference.key());
                 Files.createDirectories(file.getParent());
                 Files.write(file, fileContent);
-                new RecordObjectStore(local.localStorage().orElseThrow().records())
-                        .put(written.scope(), databaseContent);
-                databaseReference =
-                        ObjectStore.reference("files", written.scope(), databaseContent);
             }
+            // A directory written on Windows can contain SQLite objects with the public "files" id.
+            new RecordObjectStore(local.localStorage().orElseThrow().records())
+                    .put(written.scope(), databaseContent);
+            databaseReference = ObjectStore.reference("files", written.scope(), databaseContent);
         }
         try (var reopened = LocalBackend.open(data)) {
             assertArrayEquals(content, reopened.readObject(session, written));
             if (windows) {
                 assertArrayEquals(fileContent, reopened.readObject(session, fileReference));
-                assertArrayEquals(databaseContent, reopened.readObject(session, databaseReference));
             }
+            assertArrayEquals(databaseContent, reopened.readObject(session, databaseReference));
         }
     }
 
