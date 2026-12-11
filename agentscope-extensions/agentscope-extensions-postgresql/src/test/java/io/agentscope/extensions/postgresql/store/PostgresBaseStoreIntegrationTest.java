@@ -1,0 +1,456 @@
+/*
+ * Copyright 2024-2026 the original author or authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.agentscope.extensions.postgresql.store;
+
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.agentscope.extensions.postgresql.PostgresDistributedStore;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import javax.sql.DataSource;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.postgresql.PGConnection;
+import org.postgresql.ds.PGSimpleDataSource;
+
+/** Requires a UTF-8 PostgreSQL 12+ test database and permission to create schemas. */
+@EnabledIfEnvironmentVariable(named = "AGENTSCOPE_TEST_POSTGRES_URL", matches = ".+")
+class PostgresBaseStoreIntegrationTest {
+
+    private static final List<String> NAMESPACE = List.of("ws");
+    private static final String TABLE = "Store";
+    private static final String INDEX = "Store_key_prefix_idx";
+
+    private PGSimpleDataSource dataSource;
+    private String schema;
+    private String qualifiedTable;
+    private String runtimeRole;
+
+    @BeforeEach
+    void setUp() throws Exception {
+        dataSource = new PGSimpleDataSource();
+        dataSource.setUrl(System.getenv("AGENTSCOPE_TEST_POSTGRES_URL"));
+        schema = "store_test_" + UUID.randomUUID().toString().replace("-", "");
+        qualifiedTable = schema + ".\"" + TABLE + "\"";
+        execute("CREATE SCHEMA " + schema);
+    }
+
+    @AfterEach
+    void tearDown() throws Exception {
+        execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
+        if (runtimeRole != null) {
+            execute("DROP ROLE " + runtimeRole);
+        }
+    }
+
+    @Test
+    void optedInInitializationDoesNotAddAnIndexToAnExistingTable() throws Exception {
+        createLegacyTable();
+        PostgresBaseStore legacy = storeBuilder(dataSource).build();
+        legacy.put(NAMESPACE, "/notes/a", Map.of("content", "keep"));
+        assertEquals(List.of("/notes/a"), legacy.listKeys(NAMESPACE, "/notes/", 10, 0));
+        assertEquals(1, indexCount());
+
+        storeBuilder(dataSource).initializeSchema(true).build();
+        PostgresBaseStore reopened = storeBuilder(dataSource).initializeSchema(true).build();
+
+        assertEquals(1, indexCount());
+        assertEquals(List.of("/notes/a"), reopened.listKeys(NAMESPACE, "/notes/", 10, 0));
+        assertEquals("keep", reopened.get(NAMESPACE, "/notes/a").value().get("content"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @SuppressWarnings("removal")
+    void legacyStoreCanInitializeWithDmlOnlyRuntimeRole(boolean distributed) throws Exception {
+        createLegacyTable();
+        execute("ALTER TABLE " + qualifiedTable + " RENAME TO agentscope_store");
+        var legacy = PostgresBaseStore.builder(dataSource).schemaName(schema).build();
+        legacy.put(NAMESPACE, "/notes/legacy", Map.of("content", "keep"));
+
+        DataSource runtime = runtimeDataSource(schema + ".agentscope_store");
+        var reopened =
+                assertDoesNotThrow(
+                        () ->
+                                distributed
+                                        ? PostgresDistributedStore.create(runtime).baseStore()
+                                        : PostgresBaseStore.builder(runtime)
+                                                .schemaName(schema)
+                                                .initializeSchema(true)
+                                                .build());
+        reopened.put(NAMESPACE, "/notes/new", Map.of());
+        assertEquals(
+                List.of("/notes/legacy", "/notes/new"),
+                reopened.listKeys(NAMESPACE, "/notes/", 10, 0));
+        assertEquals("keep", reopened.get(NAMESPACE, "/notes/legacy").value().get("content"));
+        assertEquals(1, indexCount("agentscope_store"));
+    }
+
+    @Test
+    @SuppressWarnings("removal")
+    void migratedStoreCanInitializeWithoutTableOwnership() throws Exception {
+        createLegacyTable();
+        execute("ALTER TABLE " + qualifiedTable + " RENAME TO agentscope_store");
+        String table = schema + ".agentscope_store";
+        execute(
+                "CREATE INDEX CONCURRENTLY agentscope_store_key_prefix_idx ON "
+                        + table
+                        + " (namespace_path, item_key COLLATE \"C\")");
+        DataSource runtime = runtimeDataSource(table);
+
+        var wrapped = PostgresDistributedStore.create(runtime).baseStore();
+        wrapped.put(NAMESPACE, "/notes/a", Map.of());
+        assertEquals(List.of("/notes/a"), wrapped.listKeys(NAMESPACE, "/notes/", 10, 0));
+
+        // An equivalent migration does not have to use the automatically generated name.
+        execute(
+                "ALTER INDEX "
+                        + schema
+                        + ".agentscope_store_key_prefix_idx RENAME TO migrated_prefix");
+        execute("CREATE TABLE " + schema + ".agentscope_store_key_prefix_idx (id int)");
+        PostgresBaseStore qualified =
+                PostgresBaseStore.builder(runtime)
+                        .schemaName(schema)
+                        .initializeSchema(true)
+                        .build();
+        assertEquals(List.of("/notes/a"), qualified.listKeys(NAMESPACE, "/notes/", 10, 0));
+    }
+
+    private DataSource runtimeDataSource(String table) throws Exception {
+        try (Connection c = dataSource.getConnection();
+                Statement st = c.createStatement();
+                ResultSet rs =
+                        st.executeQuery(
+                                "SELECT rolcreaterole OR rolsuper FROM pg_roles"
+                                        + " WHERE rolname = current_user")) {
+            assumeTrue(rs.next() && rs.getBoolean(1), "fixture cannot create a runtime role");
+        }
+        String role = schema + "_runtime";
+        execute("CREATE ROLE " + role);
+        runtimeRole = role;
+        execute("GRANT " + role + " TO CURRENT_USER");
+        execute("GRANT USAGE ON SCHEMA " + schema + " TO " + role);
+        execute("GRANT SELECT, INSERT, UPDATE, DELETE ON " + table + " TO " + role);
+
+        DataSource runtime = mock(DataSource.class);
+        when(runtime.getConnection())
+                .thenAnswer(
+                        call -> {
+                            Connection c = dataSource.getConnection();
+                            try (Statement st = c.createStatement()) {
+                                st.execute("SET ROLE " + role);
+                                st.execute("SET search_path TO " + schema);
+                            } catch (SQLException e) {
+                                c.close();
+                                throw e;
+                            }
+                            return c;
+                        });
+
+        return runtime;
+    }
+
+    @Test
+    void initializationDoesNotIndexATableCreatedByAnotherConnection() throws Exception {
+        try (Connection connection = dataSource.getConnection()) {
+            Connection opener = mock(Connection.class, delegatesTo(connection));
+            doAnswer(
+                            call -> {
+                                // The table was absent at lookup; another session wins the CREATE.
+                                createLegacyTable();
+                                return connection.createStatement();
+                            })
+                    .doAnswer(call -> connection.createStatement())
+                    .when(opener)
+                    .createStatement();
+            DataSource racingDataSource = mock(DataSource.class);
+            when(racingDataSource.getConnection()).thenReturn(opener);
+
+            assertDoesNotThrow(() -> storeBuilder(racingDataSource).initializeSchema(true).build());
+        }
+        assertEquals(1, indexCount());
+    }
+
+    @Test
+    void failedIndexCreationRollsBackTheNewTable() throws Exception {
+        String conflictingTable = schema + ".\"" + INDEX + "\"";
+        execute("CREATE TABLE " + conflictingTable + " (id int)");
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> storeBuilder(dataSource).initializeSchema(true).build());
+        assertEquals(0, indexCount());
+
+        execute("DROP TABLE " + conflictingTable);
+        storeBuilder(dataSource).initializeSchema(true).build();
+        assertEquals(2, indexCount());
+    }
+
+    @Test
+    void genericJdbcPlanUsesBothIndexBounds() throws Exception {
+        createLegacyTable();
+        // Apply the production migration separately from the default, no-DDL builder.
+        execute(
+                "CREATE INDEX CONCURRENTLY \""
+                        + INDEX
+                        + "\" ON "
+                        + qualifiedTable
+                        + " (namespace_path, item_key COLLATE \"C\")");
+        execute(
+                "INSERT INTO "
+                        + qualifiedTable
+                        + " SELECT 'ws' || chr(31), '/other/' || n, repeat('x', 256), 1, 0"
+                        + " FROM generate_series(1, 20000) n");
+        PostgresBaseStore store = storeBuilder(dataSource).build();
+        store.put(NAMESPACE, "/notes/a", Map.of());
+        execute("ANALYZE " + qualifiedTable);
+
+        try (Connection connection = dataSource.getConnection();
+                Statement statement = connection.createStatement()) {
+            statement.execute("SET plan_cache_mode = force_generic_plan");
+            connection.unwrap(PGConnection.class).setPrepareThreshold(1);
+            // Borrow the same physical connection so its JDBC prepared statement can be inspected.
+            Connection borrowed = mock(Connection.class);
+            when(borrowed.prepareStatement(anyString()))
+                    .thenAnswer(
+                            call -> connection.prepareStatement(call.getArgument(0, String.class)));
+            DataSource reuse = mock(DataSource.class);
+            when(reuse.getConnection()).thenReturn(borrowed);
+            PostgresBaseStore preparedStore = storeBuilder(reuse).build();
+
+            assertEquals(List.of("/notes/a"), preparedStore.listKeys(NAMESPACE, "/notes/", 1, 0));
+            assertEquals(List.of(), preparedStore.listKeys(NAMESPACE, "/absent/", 1, 0));
+            JsonNode plan = explainGenericListKeysPlan(statement);
+            assertTrue(plan.findValuesAsText("Index Name").contains(INDEX), plan::toPrettyString);
+            assertTrue(
+                    plan.findValuesAsText("Index Cond").stream()
+                            .map(cond -> cond.replaceAll("[()]|::text", ""))
+                            .anyMatch(
+                                    cond ->
+                                            cond.contains("namespace_path = $1")
+                                                    && cond.contains("item_key >= $2")
+                                                    && cond.contains("item_key < $3")),
+                    plan::toPrettyString);
+        }
+    }
+
+    @Test
+    void listKeysPreservesLiteralUnicodePrefixesAndColumnOrder() throws Exception {
+        execute("DROP SCHEMA " + schema);
+        PostgresBaseStore store = storeBuilder(dataSource).initializeSchema(true).build();
+        assertEquals(2, indexCount());
+        String max = "\uDBFF\uDFFF";
+        String emoji = "\uD83D\uDE00";
+        String literal = "/%_!\\";
+        String beforeSurrogates = "\uD7FF";
+        String beforeSupplementary = "\uFFFF";
+        for (String key :
+                List.of(
+                        literal,
+                        literal + "a",
+                        literal + "A",
+                        literal + "\u00E4",
+                        literal + emoji,
+                        "/xy!\\not-a-match",
+                        "/%_!not-a-match",
+                        "/UPPER",
+                        "/upper",
+                        emoji,
+                        emoji + max + "tail",
+                        "\uD83D\uDE01",
+                        beforeSurrogates + "tail",
+                        "\uE000",
+                        beforeSupplementary + "tail",
+                        "\uD800\uDC00",
+                        "a" + max + "tail",
+                        "b",
+                        max,
+                        max + max + "tail")) {
+            store.put(NAMESPACE, key, Map.of());
+        }
+        store.put(List.of("ws", "child"), literal + "child", Map.of());
+        store.put(List.of("sibling"), literal + "sibling", Map.of());
+        // Key listing must not deserialize a value, even if it is not valid JSON.
+        execute("UPDATE " + qualifiedTable + " SET value_json = 'not-json'");
+
+        List<String> ordered = new ArrayList<>();
+        try (Connection c = dataSource.getConnection();
+                Statement st = c.createStatement();
+                ResultSet rs =
+                        st.executeQuery(
+                                "SELECT item_key FROM "
+                                        + qualifiedTable
+                                        + " WHERE namespace_path = 'ws' || chr(31) ORDER BY"
+                                        + " item_key")) {
+            while (rs.next()) {
+                ordered.add(rs.getString(1));
+            }
+        }
+        for (String prefix :
+                List.of(
+                        literal,
+                        "/upper",
+                        emoji,
+                        beforeSurrogates,
+                        beforeSupplementary,
+                        "a" + max,
+                        max)) {
+            List<String> expected = ordered.stream().filter(key -> key.startsWith(prefix)).toList();
+            assertEquals(expected, store.listKeys(NAMESPACE, prefix, 100, 0), prefix);
+            assertEquals(expected.subList(0, 1), store.listKeys(NAMESPACE, prefix, 1, -1), prefix);
+            assertEquals(
+                    expected.subList(1, expected.size()),
+                    store.listKeys(NAMESPACE, prefix, 100, 1),
+                    prefix);
+        }
+        assertEquals(ordered, store.listKeys(NAMESPACE, null, 100, 0));
+        assertEquals(ordered, store.listKeys(NAMESPACE, "", 100, 0));
+        assertEquals(List.of(), store.listKeys(NAMESPACE, literal, 1, 100));
+    }
+
+    @Test
+    void listKeysSortsAndPagesByNonBytewiseColumnCollation() throws Exception {
+        String collation = nonBytewiseCollation();
+        assumeTrue(collation != null, "fixture has no deterministic collation sorting a before Z");
+        createLegacyTable();
+        execute(
+                "ALTER TABLE "
+                        + qualifiedTable
+                        + " ALTER COLUMN item_key TYPE VARCHAR(255) COLLATE "
+                        + collation);
+        PostgresBaseStore store = storeBuilder(dataSource).initializeSchema(true).build();
+        store.put(NAMESPACE, "/notes/Z", Map.of());
+        store.put(NAMESPACE, "/notes/a", Map.of());
+
+        // Bytewise order puts Z first, but the output and pagination use the column's collation.
+        assertEquals(List.of("/notes/a", "/notes/Z"), store.listKeys(NAMESPACE, "/notes/", 10, 0));
+        assertEquals(List.of("/notes/Z"), store.listKeys(NAMESPACE, "/notes/", 1, 1));
+    }
+
+    private String nonBytewiseCollation() throws SQLException {
+        try (Connection c = dataSource.getConnection();
+                Statement st = c.createStatement();
+                Statement compare = c.createStatement();
+                ResultSet candidates =
+                        st.executeQuery(
+                                """
+                                SELECT format('pg_catalog.%I', collname)
+                                FROM pg_catalog.pg_collation
+                                WHERE collnamespace = 'pg_catalog'::regnamespace
+                                  AND collisdeterministic
+                                  AND collencoding IN (-1, pg_char_to_encoding('UTF8'))
+                                ORDER BY CASE collname WHEN 'default' THEN 0
+                                                       WHEN 'und-x-icu' THEN 1 ELSE 2 END, collname
+                                """)) {
+            while (candidates.next()) {
+                String collation = candidates.getString(1);
+                try (ResultSet result =
+                        compare.executeQuery("SELECT 'a' COLLATE " + collation + " < 'Z'")) {
+                    if (result.next() && result.getBoolean(1)) {
+                        return collation;
+                    }
+                }
+            }
+            return null;
+        }
+    }
+
+    private PostgresBaseStore.Builder storeBuilder(DataSource source) {
+        return PostgresBaseStore.builder(source).schemaName(schema).tableName(TABLE);
+    }
+
+    private void createLegacyTable() throws Exception {
+        execute(
+                """
+                CREATE TABLE %s (
+                    namespace_path VARCHAR(2048) NOT NULL,
+                    item_key VARCHAR(255) NOT NULL,
+                    value_json TEXT NOT NULL,
+                    version BIGINT NOT NULL,
+                    updated_at BIGINT NOT NULL,
+                    PRIMARY KEY (namespace_path, item_key)
+                )
+                """
+                        .formatted(qualifiedTable));
+    }
+
+    private void execute(String sql) throws Exception {
+        try (Connection c = dataSource.getConnection();
+                Statement st = c.createStatement()) {
+            st.execute(sql);
+        }
+    }
+
+    private int indexCount() throws Exception {
+        return indexCount(TABLE);
+    }
+
+    private int indexCount(String table) throws Exception {
+        try (Connection c = dataSource.getConnection();
+                var ps =
+                        c.prepareStatement(
+                                "SELECT count(*) FROM pg_indexes WHERE schemaname = ? AND tablename"
+                                        + " = ?")) {
+            ps.setString(1, schema);
+            ps.setString(2, table);
+            try (ResultSet rs = ps.executeQuery()) {
+                assertTrue(rs.next());
+                return rs.getInt(1);
+            }
+        }
+    }
+
+    private static JsonNode explainGenericListKeysPlan(Statement statement) throws Exception {
+        String explain;
+        try (ResultSet rs =
+                statement.executeQuery(
+                        """
+                        SELECT name, cardinality(parameter_types) FROM pg_prepared_statements
+                        WHERE NOT from_sql
+                        AND statement LIKE 'SELECT item_key FROM %'
+                        """)) {
+            assertTrue(rs.next(), "listKeys did not create a server-side JDBC prepared statement");
+            String args = String.join(", ", Collections.nCopies(rs.getInt(2), "NULL"));
+            explain = "EXPLAIN (FORMAT JSON) EXECUTE \"" + rs.getString(1) + "\"(" + args + ")";
+        }
+        try (ResultSet rs = statement.executeQuery(explain)) {
+            assertTrue(rs.next());
+            return new ObjectMapper().readTree(rs.getString(1));
+        }
+    }
+}

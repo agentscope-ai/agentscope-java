@@ -18,8 +18,9 @@ package io.agentscope.extensions.postgresql.store;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
-import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
+import io.agentscope.harness.agent.filesystem.remote.store.KeyBatches;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -28,8 +29,10 @@ import java.sql.SQLIntegrityConstraintViolationException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.regex.Pattern;
 import javax.sql.DataSource;
 import org.slf4j.Logger;
@@ -51,16 +54,29 @@ import org.slf4j.LoggerFactory;
  * )
  * }</pre>
  *
- * <p>The optional {@code Builder#initializeSchema(true)} flag runs
- * {@code CREATE TABLE IF NOT EXISTS} on construction.
+ * <p>Prefix queries use a separate B-tree index so they can restrict the scan even when
+ * PostgreSQL reuses a generic prepared plan. The index does not change the table's primary
+ * key or the existing {@code ORDER BY item_key} collation.
+ *
+ * <pre>{@code
+ * CREATE INDEX CONCURRENTLY agentscope_store_key_prefix_idx
+ *     ON agentscope_store (namespace_path, item_key COLLATE pg_catalog."C");
+ * }</pre>
+ *
+ * <p>To speed up prefix queries on an existing table, create the index explicitly (using
+ * the actual schema and table name). Run {@code CREATE INDEX CONCURRENTLY} outside a
+ * transaction block and verify the index is valid if the build is interrupted. An existing
+ * table still works without the index, but prefix queries may scan more rows.
+ *
+ * <p>{@link Builder#initializeSchema(boolean) Schema initialization} creates the schema if
+ * needed and installs the index only on a table it creates. It does not change an existing
+ * table or require that the runtime role own it.
  *
  * <h2>Namespace encoding</h2>
  *
- * <p>To preserve the prefix-search behaviour of {@link InMemoryStore},
- * the namespace components are joined with the ASCII unit-separator {@code 0x1F} and stored with a
- * trailing separator. Searching by namespace {@code [a, b]} translates into
- * {@code WHERE namespace_path LIKE 'ab%' ESCAPE '!'}, which matches both that exact
- * namespace and any deeper sub-namespace. Namespace segments that contain {@code 0x1F} are
+ * <p>The namespace components are joined with the ASCII unit-separator {@code 0x1F} and stored
+ * with a trailing separator, so {@code namespace_path = 'a<0x1F>b<0x1F>'} names exactly one
+ * namespace and a child namespace is a different key. Segments containing {@code 0x1F} are
  * rejected.
  *
  * <h2>CAS</h2>
@@ -85,10 +101,12 @@ public class PostgresBaseStore implements BaseStore {
     public static final String DEFAULT_TABLE_NAME = "agentscope_store";
 
     private static final Pattern VALID_IDENTIFIER = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
+    private static final int MAX_IDENTIFIER_LENGTH = 63;
+    private static final String PREFIX_INDEX_SUFFIX = "_key_prefix_idx";
 
     private static final String CREATE_TABLE_SQL =
             """
-            CREATE TABLE IF NOT EXISTS %s (
+            CREATE TABLE %s (
                 namespace_path VARCHAR(2048) NOT NULL,
                 item_key       VARCHAR(255)  NOT NULL,
                 value_json     TEXT          NOT NULL,
@@ -96,6 +114,15 @@ public class PostgresBaseStore implements BaseStore {
                 updated_at     BIGINT        NOT NULL,
                 PRIMARY KEY (namespace_path, item_key)
             )
+            """;
+
+    private static final String CREATE_PREFIX_INDEX_SQL =
+            "CREATE INDEX \"%s\" ON %s (namespace_path, item_key COLLATE pg_catalog.\"C\")";
+
+    private static final String TABLE_STATUS_SQL =
+            """
+            SELECT pg_catalog.to_regclass(?) IS NOT NULL,
+                   pg_catalog.to_regnamespace(?) IS NOT NULL
             """;
 
     private static final String SELECT_SQL =
@@ -132,9 +159,32 @@ public class PostgresBaseStore implements BaseStore {
     private static final String SEARCH_SQL =
             """
             SELECT item_key, value_json, version FROM %s
-            WHERE namespace_path LIKE ? ESCAPE '!'
+            WHERE namespace_path = ?
             ORDER BY item_key
             LIMIT ? OFFSET ?
+            """;
+
+    private static final String LIST_KEYS_SQL =
+            """
+            SELECT item_key FROM %s
+            WHERE namespace_path = ?%s
+            ORDER BY item_key
+            LIMIT ? OFFSET ?
+            """;
+
+    private static final String KEY_RANGE_PREDICATE =
+            "\n"
+                    + "AND item_key COLLATE pg_catalog.\"C\" >= ? AND item_key COLLATE"
+                    + " pg_catalog.\"C\" < ?";
+
+    private static final String KEY_LIKE_PREDICATE =
+            "\nAND item_key COLLATE pg_catalog.\"C\" LIKE ? ESCAPE '!'";
+
+    private static final String GET_MANY_SQL =
+            """
+            SELECT item_key, value_json, version FROM %s
+            WHERE namespace_path = ?
+            AND item_key IN (%s)
             """;
 
     private final DataSource dataSource;
@@ -149,6 +199,9 @@ public class PostgresBaseStore implements BaseStore {
     private final String casUpdateSql;
     private final String deleteSql;
     private final String searchSql;
+    private final String listKeysSql;
+    private final String listKeysByRangeSql;
+    private final String listKeysByLikeSql;
 
     private PostgresBaseStore(Builder b) {
         this.dataSource = b.dataSource;
@@ -162,6 +215,9 @@ public class PostgresBaseStore implements BaseStore {
         this.casUpdateSql = String.format(CAS_UPDATE_SQL, qualifiedTableName);
         this.deleteSql = String.format(DELETE_SQL, qualifiedTableName);
         this.searchSql = String.format(SEARCH_SQL, qualifiedTableName);
+        this.listKeysSql = LIST_KEYS_SQL.formatted(qualifiedTableName, "");
+        this.listKeysByRangeSql = LIST_KEYS_SQL.formatted(qualifiedTableName, KEY_RANGE_PREDICATE);
+        this.listKeysByLikeSql = LIST_KEYS_SQL.formatted(qualifiedTableName, KEY_LIKE_PREDICATE);
         if (b.initializeSchema) {
             initializeSchema();
         }
@@ -173,18 +229,87 @@ public class PostgresBaseStore implements BaseStore {
     }
 
     private void initializeSchema() {
-        String ddl = String.format(CREATE_TABLE_SQL, qualifiedTableName);
-        try (Connection c = dataSource.getConnection();
-                Statement st = c.createStatement()) {
-            if (schemaName != null) {
-                st.executeUpdate("CREATE SCHEMA IF NOT EXISTS \"" + schemaName + "\"");
-            }
-            st.executeUpdate(ddl);
+        try (Connection c = dataSource.getConnection()) {
+            initializeTable(c);
         } catch (SQLException e) {
             throw new IllegalStateException(
                     "Failed to initialize PostgresBaseStore schema for table " + qualifiedTableName,
                     e);
         }
+    }
+
+    private void initializeTable(Connection c) throws SQLException {
+        for (int attempt = 0; ; attempt++) {
+            boolean createSchema;
+            try (PreparedStatement ps = c.prepareStatement(TABLE_STATUS_SQL)) {
+                ps.setString(1, qualifiedTableName);
+                ps.setString(2, schemaName == null ? null : "\"" + schemaName + "\"");
+                try (ResultSet rs = ps.executeQuery()) {
+                    rs.next();
+                    if (rs.getBoolean(1)) {
+                        return;
+                    }
+                    createSchema = schemaName != null && !rs.getBoolean(2);
+                }
+            }
+
+            boolean autoCommit = c.getAutoCommit();
+            if (autoCommit) {
+                c.setAutoCommit(false);
+            }
+            boolean creatingTable = true;
+            boolean retry = false;
+            try {
+                try (Statement st = c.createStatement()) {
+                    if (createSchema) {
+                        st.executeUpdate("CREATE SCHEMA IF NOT EXISTS \"" + schemaName + "\"");
+                    }
+                    // Plain CREATE guarantees this transaction owns the new table before indexing
+                    // it.
+                    st.executeUpdate(CREATE_TABLE_SQL.formatted(qualifiedTableName));
+                    creatingTable = false;
+                    st.executeUpdate(
+                            CREATE_PREFIX_INDEX_SQL.formatted(
+                                    prefixIndexName(), qualifiedTableName));
+                }
+                c.commit();
+            } catch (SQLException e) {
+                try {
+                    c.rollback();
+                } catch (SQLException rollbackFailure) {
+                    e.addSuppressed(rollbackFailure);
+                    throw e;
+                }
+                // A concurrent schema/table creator can win either a relation-name or catalog
+                // uniqueness check. Recheck after rollback rather than assuming which name won.
+                if (attempt != 0 || !creatingTable || !isSchemaOrTableConflict(e)) {
+                    throw e;
+                }
+                retry = true;
+            }
+
+            if (autoCommit) {
+                c.setAutoCommit(true);
+            }
+            if (!retry) {
+                return;
+            }
+        }
+    }
+
+    private static boolean isSchemaOrTableConflict(SQLException e) {
+        String state = e.getSQLState();
+        return "42P06".equals(state) || "42P07".equals(state) || "23505".equals(state);
+    }
+
+    private String prefixIndexName() {
+        String name = schemaName == null ? tableName.toLowerCase(Locale.ROOT) : tableName;
+        if (name.length() + PREFIX_INDEX_SUFFIX.length() > MAX_IDENTIFIER_LENGTH) {
+            // Derive the name from the actual relation name, not the truncated index name.
+            name = name.substring(0, Math.min(name.length(), MAX_IDENTIFIER_LENGTH));
+            name = "as_" + UUID.nameUUIDFromBytes(name.getBytes(StandardCharsets.US_ASCII));
+        }
+        return name + PREFIX_INDEX_SUFFIX;
     }
 
     private static String getQualifiedTableName(String schemaName, String tableName) {
@@ -238,6 +363,11 @@ public class PostgresBaseStore implements BaseStore {
     }
 
     @Override
+    public boolean supportsNativeKeyListing() {
+        return true;
+    }
+
+    @Override
     public boolean putIfVersion(
             List<String> namespace, String key, Map<String, Object> value, long expectedVersion) {
         validateKey(key);
@@ -285,11 +415,11 @@ public class PostgresBaseStore implements BaseStore {
             return List.of();
         }
         int safeOffset = Math.max(offset, 0);
-        String pattern = likePrefixPattern(namespace);
+        String nsPath = namespacePath(namespace);
         List<StoreItem> result = new ArrayList<>();
         try (Connection c = dataSource.getConnection();
                 PreparedStatement ps = c.prepareStatement(searchSql)) {
-            ps.setString(1, pattern);
+            ps.setString(1, nsPath);
             ps.setInt(2, limit);
             ps.setInt(3, safeOffset);
             try (ResultSet rs = ps.executeQuery()) {
@@ -302,6 +432,90 @@ public class PostgresBaseStore implements BaseStore {
             }
         } catch (SQLException e) {
             throw new IllegalStateException("PostgresBaseStore search failed", e);
+        }
+        return result;
+    }
+
+    @Override
+    public List<String> listKeys(List<String> namespace, String prefix, int limit, int offset) {
+        if (limit <= 0) {
+            return List.of();
+        }
+        String nsPath = namespacePath(namespace);
+        boolean hasPrefix = prefix != null && !prefix.isEmpty();
+        String upper = hasPrefix ? prefixUpperBound(prefix) : null;
+        List<String> result = new ArrayList<>();
+        try (Connection c = dataSource.getConnection()) {
+            // ASCII successors work in every server encoding. Other scalar successors are
+            // ordered and representable under C in UTF-8, but not necessarily in older encodings.
+            boolean range = upper != null && (upper.charAt(upper.length() - 1) < 0x80 || isUtf8(c));
+            String sql = range ? listKeysByRangeSql : hasPrefix ? listKeysByLikeSql : listKeysSql;
+            try (PreparedStatement ps = c.prepareStatement(sql)) {
+                int i = 1;
+                ps.setString(i++, nsPath);
+                if (range) {
+                    ps.setString(i++, prefix);
+                    ps.setString(i++, upper);
+                } else if (hasPrefix) {
+                    ps.setString(i++, likeKeyPattern(prefix));
+                }
+                ps.setInt(i++, limit);
+                ps.setInt(i, Math.max(offset, 0));
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        result.add(rs.getString(1));
+                    }
+                }
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("PostgresBaseStore listKeys failed", e);
+        }
+        return result;
+    }
+
+    @Override
+    public List<StoreItem> getMany(List<String> namespace, List<String> keys) {
+        if (keys == null || keys.isEmpty()) {
+            return List.of();
+        }
+        List<StoreItem> result = new ArrayList<>(keys.size());
+        for (List<String> batch : KeyBatches.of(keys)) {
+            result.addAll(readChunk(namespace, batch));
+        }
+        return result;
+    }
+
+    private List<StoreItem> readChunk(List<String> namespace, List<String> keys) {
+        StringBuilder placeholders = new StringBuilder(keys.size() * 2);
+        for (int i = 0; i < keys.size(); i++) {
+            placeholders.append(i == 0 ? "?" : ",?");
+        }
+        String sql = String.format(GET_MANY_SQL, qualifiedTableName, placeholders);
+        Map<String, StoreItem> found = new java.util.HashMap<>();
+        try (Connection c = dataSource.getConnection();
+                PreparedStatement ps = c.prepareStatement(sql)) {
+            int index = 1;
+            ps.setString(index++, namespacePath(namespace));
+            for (String key : keys) {
+                ps.setString(index++, key);
+            }
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    found.put(
+                            rs.getString(1),
+                            new StoreItem(
+                                    rs.getString(1), deserialize(rs.getString(2)), rs.getLong(3)));
+                }
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("PostgresBaseStore getMany failed", e);
+        }
+        List<StoreItem> result = new ArrayList<>(keys.size());
+        for (String key : keys) {
+            StoreItem item = found.get(key);
+            if (item != null) {
+                result.add(item);
+            }
         }
         return result;
     }
@@ -355,10 +569,39 @@ public class PostgresBaseStore implements BaseStore {
         return sb.toString();
     }
 
-    private String likePrefixPattern(List<String> namespace) {
+    /** Finds the first UTF-8 bytewise key after the entire prefix range, if one exists. */
+    private static String prefixUpperBound(String prefix) {
+        for (int end = prefix.length(); end > 0; ) {
+            int cp = prefix.codePointBefore(end);
+            end -= Character.charCount(cp);
+            if (cp == Character.MAX_CODE_POINT) {
+                continue;
+            }
+            if (cp >= Character.MIN_SURROGATE && cp <= Character.MAX_SURROGATE) {
+                return null;
+            }
+            int successor =
+                    cp == Character.MIN_SURROGATE - 1 ? Character.MAX_SURROGATE + 1 : cp + 1;
+            return new StringBuilder(end + 2)
+                    .append(prefix, 0, end)
+                    .appendCodePoint(successor)
+                    .toString();
+        }
+        return null;
+    }
+
+    private static boolean isUtf8(Connection c) throws SQLException {
+        try (Statement st = c.createStatement();
+                ResultSet rs = st.executeQuery("SHOW server_encoding")) {
+            return rs.next() && "UTF8".equals(rs.getString(1));
+        }
+    }
+
+    /** Escapes a literal key prefix and appends the LIKE wildcard. */
+    private static String likeKeyPattern(String prefix) {
         char esc = '!';
-        StringBuilder sb = new StringBuilder();
-        for (char ch : namespacePath(namespace).toCharArray()) {
+        StringBuilder sb = new StringBuilder(prefix.length() + 2);
+        for (char ch : prefix.toCharArray()) {
             if (ch == esc || ch == '%' || ch == '_') {
                 sb.append(esc);
             }
@@ -425,9 +668,9 @@ public class PostgresBaseStore implements BaseStore {
         }
 
         /**
-         * When {@code true}, runs {@code CREATE TABLE IF NOT EXISTS} during construction.
-         * Defaults to {@code false} — production deployments usually own their schema via
-         * migration tooling.
+         * When {@code true}, creates a missing table with its prefix index during construction.
+         * Existing tables are left unchanged. Defaults to {@code false}; use an explicit
+         * {@code CREATE INDEX CONCURRENTLY} migration to index an existing table.
          */
         public Builder initializeSchema(boolean initializeSchema) {
             this.initializeSchema = initializeSchema;

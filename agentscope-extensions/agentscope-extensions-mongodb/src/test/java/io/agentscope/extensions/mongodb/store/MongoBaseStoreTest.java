@@ -19,14 +19,18 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -37,17 +41,27 @@ import com.mongodb.MongoWriteException;
 import com.mongodb.ServerAddress;
 import com.mongodb.WriteError;
 import com.mongodb.client.FindIterable;
+import com.mongodb.client.ListIndexesIterable;
 import com.mongodb.client.MongoCollection;
+import com.mongodb.client.MongoCursor;
 import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.model.Collation;
+import com.mongodb.client.model.DeleteOptions;
+import com.mongodb.client.model.Filters;
 import com.mongodb.client.model.FindOneAndUpdateOptions;
+import com.mongodb.client.model.IndexOptions;
+import com.mongodb.client.model.ReturnDocument;
+import com.mongodb.client.model.UpdateOptions;
 import com.mongodb.client.result.DeleteResult;
 import com.mongodb.client.result.UpdateResult;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Stream;
 import org.bson.BsonDocument;
 import org.bson.BsonInt32;
 import org.bson.BsonString;
@@ -56,6 +70,13 @@ import org.bson.conversions.Bson;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import org.mockito.stubbing.Answer;
@@ -77,8 +98,10 @@ class MongoBaseStoreTest {
     void setUp() {
         mocks = MockitoAnnotations.openMocks(this);
         when(mongoDatabase.getCollection(anyString())).thenReturn(collection);
+        mockIndexes(new Document("name", "_id_"));
 
         when(collection.find(any(Bson.class))).thenReturn(findIterable);
+        when(findIterable.collation(any())).thenReturn(findIterable);
         when(findIterable.projection(any())).thenReturn(findIterable);
         when(findIterable.sort(any())).thenReturn(findIterable);
         when(findIterable.skip(anyInt())).thenReturn(findIterable);
@@ -94,7 +117,8 @@ class MongoBaseStoreTest {
 
         DeleteResult deleteResult = mock(DeleteResult.class);
         when(deleteResult.wasAcknowledged()).thenReturn(true);
-        when(collection.deleteOne(any(Bson.class))).thenReturn(deleteResult);
+        when(collection.deleteOne(any(Bson.class), any(DeleteOptions.class)))
+                .thenReturn(deleteResult);
 
         store = new MongoBaseStore(mongoDatabase, "test_base");
     }
@@ -112,10 +136,135 @@ class MongoBaseStoreTest {
         verify(mongoDatabase).getCollection("test_base");
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void simpleCollectionsDoNotGetRedundantIndexes(boolean explicitCollation) {
+        Document idIndex = new Document("name", "_id_");
+        if (explicitCollation) {
+            idIndex.append("collation", new Document("locale", "simple"));
+        }
+        mockIndexes(idIndex);
+        clearInvocations(collection);
+
+        new MongoBaseStore(mongoDatabase, "test_base");
+
+        verify(collection).listIndexes();
+        verify(collection).createIndex(any(Bson.class), any(IndexOptions.class));
+        verify(collection, never()).dropIndex(anyString());
+    }
+
+    @Test
+    void nonSimpleCollectionsGetNamedNonUniqueSimpleCompoundIndexes() {
+        mockIndexes(
+                new Document("name", "namespace_1_key_1"),
+                new Document("name", "_id_")
+                        .append("collation", new Document("locale", "en").append("strength", 2)));
+        clearInvocations(collection);
+
+        new MongoBaseStore(mongoDatabase, "test_base");
+
+        ArgumentCaptor<Bson> keys = ArgumentCaptor.forClass(Bson.class);
+        ArgumentCaptor<IndexOptions> options = ArgumentCaptor.forClass(IndexOptions.class);
+        InOrder order = inOrder(collection);
+        order.verify(collection).createIndex(keys.capture(), options.capture());
+        order.verify(collection).listIndexes();
+        order.verify(collection, times(2)).createIndex(keys.capture(), options.capture());
+        assertEquals(
+                List.of(
+                        new Document("namespace", 1).append("key", 1),
+                        new Document("_id", 1).append("namespace", 1),
+                        new Document("namespace", 1).append("key", 1).append("_id", 1)),
+                keys.getAllValues().stream()
+                        .map(key -> Document.parse(key.toBsonDocument().toJson()))
+                        .toList());
+        assertNull(options.getAllValues().get(0).getCollation());
+        assertEquals(
+                List.of("store_simple_id_namespace", "store_simple_namespace_key_id"),
+                options.getAllValues().subList(1, 3).stream().map(IndexOptions::getName).toList());
+        for (IndexOptions auxiliary : options.getAllValues().subList(1, 3)) {
+            assertEquals("simple", auxiliary.getCollation().getLocale());
+            assertFalse(auxiliary.isUnique());
+        }
+        verify(collection, never()).dropIndex(anyString());
+        verify(collection, never()).dropIndex(any(Bson.class));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"store_simple_id_namespace", "store_simple_namespace_key_id"})
+    void auxiliaryIndexConflictsFailWithoutMigration(String indexName) {
+        mockIndexes(
+                new Document("name", "_id_")
+                        .append("collation", new Document("locale", "en").append("strength", 2)));
+        MongoCommandException conflict =
+                new MongoCommandException(
+                        new BsonDocument("code", new BsonInt32(85))
+                                .append("errmsg", new BsonString("IndexOptionsConflict")),
+                        new ServerAddress());
+        when(collection.createIndex(any(Bson.class), any(IndexOptions.class)))
+                .thenAnswer(
+                        invocation -> {
+                            IndexOptions options = invocation.getArgument(1);
+                            if (indexName.equals(options.getName())) {
+                                throw conflict;
+                            }
+                            return options.getName();
+                        });
+
+        assertSame(
+                conflict,
+                assertThrows(
+                        MongoCommandException.class,
+                        () -> new MongoBaseStore(mongoDatabase, "test_base")));
+        verify(collection, never()).dropIndex(anyString());
+        verify(collection, never()).dropIndex(any(Bson.class));
+    }
+
+    @Test
+    void indexMetadataFailuresAreNotIgnored() {
+        MongoCommandException denied =
+                new MongoCommandException(
+                        new BsonDocument("code", new BsonInt32(13))
+                                .append("errmsg", new BsonString("Unauthorized")),
+                        new ServerAddress());
+        when(collection.listIndexes()).thenThrow(denied);
+
+        assertSame(
+                denied,
+                assertThrows(
+                        MongoCommandException.class,
+                        () -> new MongoBaseStore(mongoDatabase, "test_base")));
+    }
+
+    @Test
+    void missingIdIndexMetadataFailsExplicitly() {
+        mockIndexes(new Document("name", "namespace_1_key_1"));
+
+        assertThrows(
+                IllegalStateException.class, () -> new MongoBaseStore(mongoDatabase, "test_base"));
+    }
+
+    @SuppressWarnings("unchecked")
+    private void mockIndexes(Document... metadata) {
+        ListIndexesIterable<Document> indexes = mock(ListIndexesIterable.class);
+        when(collection.listIndexes()).thenReturn(indexes);
+        when(indexes.iterator())
+                .thenAnswer(
+                        invocation -> {
+                            var iterator = Arrays.asList(metadata).iterator();
+                            MongoCursor<Document> cursor = mock(MongoCursor.class);
+                            when(cursor.hasNext()).thenAnswer(ignored -> iterator.hasNext());
+                            when(cursor.next()).thenAnswer(ignored -> iterator.next());
+                            return cursor;
+                        });
+    }
+
     @Test
     void getReturnsNullWhenNotFound() {
         StoreItem item = store.get(List.of("ns"), "key");
         assertNull(item);
+        ArgumentCaptor<Collation> collation = ArgumentCaptor.forClass(Collation.class);
+        verify(findIterable).collation(collation.capture());
+        assertEquals("simple", collation.getValue().getLocale());
     }
 
     @Test
@@ -137,7 +286,11 @@ class MongoBaseStoreTest {
     @Test
     void putStoresItem() {
         store.put(List.of("ns"), "key", Map.of("data", "value"));
-        verify(collection).updateOne(any(Bson.class), any(Bson.class), any());
+        ArgumentCaptor<UpdateOptions> options = ArgumentCaptor.forClass(UpdateOptions.class);
+        verify(collection).updateOne(any(Bson.class), any(Bson.class), options.capture());
+        assertTrue(options.getValue().isUpsert());
+        assertNotNull(options.getValue().getCollation());
+        assertEquals("simple", options.getValue().getCollation().getLocale());
     }
 
     @Test
@@ -182,6 +335,12 @@ class MongoBaseStoreTest {
         boolean result = store.putIfVersion(List.of("ns"), "key", Map.of("data", "v"), 5L);
 
         assertFalse(result);
+        ArgumentCaptor<FindOneAndUpdateOptions> options =
+                ArgumentCaptor.forClass(FindOneAndUpdateOptions.class);
+        verify(collection).findOneAndUpdate(any(Bson.class), any(Bson.class), options.capture());
+        assertNotNull(options.getValue().getCollation());
+        assertEquals("simple", options.getValue().getCollation().getLocale());
+        assertEquals(ReturnDocument.AFTER, options.getValue().getReturnDocument());
     }
 
     @Test
@@ -273,12 +432,123 @@ class MongoBaseStoreTest {
         assertEquals(2, items.size());
         assertEquals("a", items.get(0).key());
         assertEquals("b", items.get(1).key());
+
+        // One namespace, exact match: a child namespace must not leak into the page.
+        ArgumentCaptor<Bson> filter = ArgumentCaptor.forClass(Bson.class);
+        verify(collection).find(filter.capture());
+        String rendered = filter.getValue().toBsonDocument().toJson();
+        assertTrue(rendered.contains("\"namespace\""), rendered);
+        assertFalse(rendered.contains("$gte"), rendered);
+        ArgumentCaptor<Collation> collation = ArgumentCaptor.forClass(Collation.class);
+        verify(findIterable).collation(collation.capture());
+        assertEquals("simple", collation.getValue().getLocale());
+    }
+
+    @Test
+    void listKeysReturnsKeysFromIdPrefixRange() {
+        ArrayList<Document> docs =
+                new ArrayList<>(
+                        List.of(
+                                new Document("key", "/memory/a.md"),
+                                new Document("key", "/memory/b.md")));
+        when(findIterable.into(any())).thenReturn(docs);
+
+        List<String> keys = store.listKeys(List.of("ws"), "/memory/", 100, 0);
+
+        assertEquals(List.of("/memory/a.md", "/memory/b.md"), keys);
+    }
+
+    @ParameterizedTest
+    @MethodSource("listKeysPrefixBounds")
+    void listKeysUsesExactUtf8PrefixRange(
+            List<String> namespace, String namespacePath, String prefix, String upper) {
+        store.listKeys(namespace, prefix, 10, 0);
+
+        ArgumentCaptor<Bson> filter = ArgumentCaptor.forClass(Bson.class);
+        verify(collection).find(filter.capture());
+        Bson namespaceFilter = Filters.eq("namespace", namespacePath);
+        Bson lower = Filters.gte("_id", namespacePath + (prefix == null ? "" : prefix));
+        Bson expected =
+                upper == null
+                        ? Filters.and(namespaceFilter, lower)
+                        : Filters.and(namespaceFilter, lower, Filters.lt("_id", upper));
+        assertEquals(expected.toBsonDocument(), filter.getValue().toBsonDocument());
+
+        ArgumentCaptor<Collation> collation = ArgumentCaptor.forClass(Collation.class);
+        verify(findIterable).collation(collation.capture());
+        assertEquals("simple", collation.getValue().getLocale());
+    }
+
+    private static Stream<Arguments> listKeysPrefixBounds() {
+        String max = "\uDBFF\uDFFF";
+        List<String> ns = List.of("ws");
+        String nsPath = "ws\u001F";
+        return Stream.of(
+                Arguments.of(ns, nsPath, "/memory/", nsPath + "/memory0"),
+                Arguments.of(ns, nsPath, "/memory/" + max + max, nsPath + "/memory0"),
+                Arguments.of(ns, nsPath, "\uD7FF", nsPath + "\uE000"),
+                Arguments.of(ns, nsPath, "\uFFFF", nsPath + "\uD800\uDC00"),
+                Arguments.of(ns, nsPath, "\uD800\uDC00", nsPath + "\uD800\uDC01"),
+                Arguments.of(ns, nsPath, max, "ws "),
+                Arguments.of(List.of(), "\u001F", "", " "),
+                Arguments.of(List.of(""), "", max + max, null),
+                Arguments.of(List.of(""), "", "", null),
+                Arguments.of(List.of(""), "", null, null));
+    }
+
+    @Test
+    void getManyUsesExactNamespaceAndIds() {
+        store.getMany(List.of("ws", "session"), List.of("a", "B"));
+
+        ArgumentCaptor<Bson> filter = ArgumentCaptor.forClass(Bson.class);
+        verify(collection).find(filter.capture());
+        String nsPath = "ws\u001Fsession\u001F";
+        Bson expected =
+                Filters.and(
+                        Filters.eq("namespace", nsPath),
+                        Filters.in("_id", List.of(nsPath + "a", nsPath + "B")));
+        assertEquals(expected.toBsonDocument(), filter.getValue().toBsonDocument());
+
+        ArgumentCaptor<Collation> collation = ArgumentCaptor.forClass(Collation.class);
+        verify(findIterable).collation(collation.capture());
+        assertEquals("simple", collation.getValue().getLocale());
+    }
+
+    @ParameterizedTest
+    @NullAndEmptySource
+    @ValueSource(strings = "\u001F")
+    void getManyRejectsInvalidKeyBeforeQuery(String key) {
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> store.getMany(List.of("ws"), Arrays.asList("valid", key)));
+        verify(collection, never()).find(any(Bson.class));
+    }
+
+    @Test
+    void getManyPreservesOrderAndDuplicatesAndSkipsMissing() {
+        ArrayList<Document> docs =
+                new ArrayList<>(
+                        List.of(
+                                new Document("key", "a")
+                                        .append("value", new Document("x", "1"))
+                                        .append("version", 3L),
+                                new Document("key", "b")
+                                        .append("value", new Document("x", "2"))
+                                        .append("version", 4L)));
+        when(findIterable.into(any())).thenReturn(docs);
+
+        List<StoreItem> items = store.getMany(List.of("ws"), List.of("b", "missing", "a", "b"));
+
+        assertEquals(List.of("b", "a", "b"), items.stream().map(StoreItem::key).toList());
+        assertEquals(4L, items.get(0).version());
     }
 
     @Test
     void deleteRemovesItem() {
         store.delete(List.of("ns"), "key");
-        verify(collection).deleteOne(any(Bson.class));
+        ArgumentCaptor<DeleteOptions> options = ArgumentCaptor.forClass(DeleteOptions.class);
+        verify(collection).deleteOne(any(Bson.class), options.capture());
+        assertEquals("simple", options.getValue().getCollation().getLocale());
     }
 
     @Test
@@ -343,13 +613,16 @@ class MongoBaseStoreTest {
                         .append("value", escapedValue)
                         .append("version", 1L);
         reset(collection, findIterable);
+        mockIndexes(new Document("name", "_id_"));
         when(collection.createIndex(any(Bson.class), any())).thenReturn("_id_");
         when(collection.find(any(Bson.class))).thenReturn(findIterable);
+        when(findIterable.collation(any())).thenReturn(findIterable);
         when(findIterable.projection(any())).thenReturn(findIterable);
         when(findIterable.first()).thenReturn(doc);
         when(collection.updateOne(any(Bson.class), any(Bson.class), any()))
                 .thenReturn(mock(UpdateResult.class));
-        when(collection.deleteOne(any(Bson.class))).thenReturn(mock(DeleteResult.class));
+        when(collection.deleteOne(any(Bson.class), any(DeleteOptions.class)))
+                .thenReturn(mock(DeleteResult.class));
 
         MongoBaseStore freshStore = new MongoBaseStore(mongoDatabase, "test_base");
         StoreItem item = freshStore.get(List.of("ns"), "k");

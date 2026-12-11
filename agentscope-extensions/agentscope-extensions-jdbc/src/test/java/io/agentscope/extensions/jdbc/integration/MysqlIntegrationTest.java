@@ -35,6 +35,7 @@ import io.agentscope.harness.agent.sandbox.snapshot.RemoteSnapshotClient;
 import java.io.ByteArrayInputStream;
 import java.sql.Connection;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -65,6 +66,56 @@ class MysqlIntegrationTest {
             new MySQLContainer<>("mysql:8.0").withDatabaseName("agentscope");
 
     record TestState(String value) implements State {}
+
+    @Test
+    @DisplayName("00: KV literal prefix paging and ordered batched reads")
+    void kvPrefixAndBatchReadContracts() {
+        var store = JdbcDistributedStore.create(createDataSource()).baseStore();
+        List<String> ns = List.of("prefix-contract");
+        String prefix = "/%_!\\";
+        List<String> keys = List.of(prefix + "A", prefix + "a", prefix + "\u00e4");
+        for (String key : keys) {
+            store.put(ns, key, Map.of("key", key));
+        }
+        store.put(ns, "/xy!\\wrong", Map.of());
+        store.put(List.of("prefix-contract", "child"), prefix + "child", Map.of());
+        assertEquals(keys, store.listKeys(ns, prefix, Integer.MAX_VALUE, 0));
+        assertEquals(List.of(keys.get(1)), store.listKeys(ns, prefix, 1, 1));
+        assertEquals(List.of(keys.get(0)), store.listKeys(ns, prefix, 1, -1));
+        assertEquals(List.of(), store.listKeys(ns, prefix, Integer.MAX_VALUE, Integer.MAX_VALUE));
+        assertEquals(List.of(), store.listKeys(ns, prefix, 0, 0));
+        List<String> requested = new ArrayList<>();
+        for (int i = 0; i < 1001; i++) {
+            requested.add(i % 4 == 0 ? "missing" : keys.get(i % 3));
+        }
+        var found = store.getMany(ns, requested);
+        assertEquals(
+                requested.stream().filter(key -> !key.equals("missing")).toList(),
+                found.stream().map(StoreItem::key).toList());
+        for (StoreItem item : found) {
+            assertEquals(item.key(), item.value().get("key"));
+            assertEquals(1L, item.version());
+        }
+        assertEquals(List.of(), store.getMany(ns, List.of()));
+    }
+
+    @Test
+    @DisplayName("00: KV batch and point reads agree for padded key comparisons")
+    void kvBatchUsesPointReadKeyMatching() {
+        var store = JdbcDistributedStore.create(createDataSource()).baseStore();
+        List<String> ns = List.of("padded-batch");
+        store.put(ns, "note", Map.of("v", 1));
+        store.put(ns, "note ", Map.of("v", 2));
+        store.put(ns, "文本", Map.of("v", 3));
+        var requested = List.of("note ", "missing", "note", "文本", "note ");
+        var expected =
+                requested.stream()
+                        .map(key -> store.get(ns, key))
+                        .filter(item -> item != null)
+                        .toList();
+        assertEquals(4, expected.size());
+        assertEquals(expected, store.getMany(ns, requested));
+    }
 
     @Test
     @DisplayName("01: AbstractJdbcDialect.from detects MySQL")
@@ -137,12 +188,24 @@ class MysqlIntegrationTest {
             stmt.execute("ALTER TABLE agentscope_sessions DROP COLUMN version");
         }
 
-        IllegalStateException exception =
-                assertThrows(
-                        IllegalStateException.class, () -> AbstractJdbcDialect.from(ds).build());
+        try {
+            IllegalStateException exception =
+                    assertThrows(
+                            IllegalStateException.class,
+                            () -> AbstractJdbcDialect.from(ds).build());
 
-        assertTrue(exception.getMessage().contains("version"), exception.getMessage());
-        assertTrue(exception.getMessage().contains("agentscope_sessions"), exception.getMessage());
+            assertTrue(exception.getMessage().contains("version"), exception.getMessage());
+            assertTrue(
+                    exception.getMessage().contains("agentscope_sessions"), exception.getMessage());
+        } finally {
+            // The container is shared by all tests; restore even if an assertion fails.
+            try (Connection conn = ds.getConnection();
+                    Statement stmt = conn.createStatement()) {
+                stmt.execute(
+                        "ALTER TABLE agentscope_sessions ADD COLUMN version BIGINT NOT NULL DEFAULT"
+                                + " 0");
+            }
+        }
     }
 
     @Test

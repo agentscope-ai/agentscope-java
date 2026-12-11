@@ -20,17 +20,20 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
-import io.agentscope.extensions.mongodb.testutil.RequireDocker;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.stream.Collectors;
+import org.bson.Document;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
@@ -38,23 +41,21 @@ import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
+import org.testcontainers.DockerClientFactory;
 import org.testcontainers.containers.MongoDBContainer;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
 
 /**
  * Contract tests for {@link BaseStore} semantics against a real MongoDB instance.
  *
  * <p>Mirrors the canonical contract defined in {@code BaseStoreContractTest} (agentscope-harness).
- * Uses Testcontainers to spin up a real MongoDB instance, making the tests runnable in CI.
+ * Uses {@code AGENTSCOPE_TEST_MONGO_URL} when supplied, otherwise Testcontainers to spin up a real
+ * MongoDB instance, making the tests runnable in CI.
  */
-@Testcontainers
-@RequireDocker
 @DisplayName("BaseStore contract — MongoDB")
 @TestMethodOrder(MethodOrderer.OrderAnnotation.class)
 class MongoBaseStoreContractTest {
 
-    @Container static final MongoDBContainer mongoContainer = new MongoDBContainer("mongo:7");
+    static final MongoDBContainer mongoContainer = new MongoDBContainer("mongo:7");
 
     private static MongoClient client;
     private static MongoDatabase db;
@@ -62,8 +63,18 @@ class MongoBaseStoreContractTest {
 
     @BeforeAll
     static void setUp() {
-        client = MongoClients.create(mongoContainer.getConnectionString());
-        db = client.getDatabase("test_base_contract_" + System.currentTimeMillis());
+        String mongoUrl = System.getenv("AGENTSCOPE_TEST_MONGO_URL");
+        if (mongoUrl == null || mongoUrl.isBlank()) {
+            assumeTrue(
+                    DockerClientFactory.instance().isDockerAvailable(),
+                    "Docker is not available; skipping Testcontainers");
+            mongoContainer.start();
+            mongoUrl = mongoContainer.getConnectionString();
+        }
+        client = MongoClients.create(mongoUrl);
+        db =
+                client.getDatabase(
+                        "test_base_contract_" + UUID.randomUUID().toString().replace("-", ""));
         store = new MongoBaseStore(db, "test_base");
     }
 
@@ -74,6 +85,9 @@ class MongoBaseStoreContractTest {
         }
         if (client != null) {
             client.close();
+        }
+        if (mongoContainer.isRunning()) {
+            mongoContainer.stop();
         }
     }
 
@@ -152,22 +166,30 @@ class MongoBaseStoreContractTest {
 
     @Test
     @Order(6)
-    @DisplayName("search: includes child namespace items (prefix matching)")
-    void search_includesChildNamespaceItems() {
+    @DisplayName("search: stays inside the namespace")
+    void search_staysInsideTheNamespace() {
         store.put(List.of("s"), "inNs", Map.of("where", "s"));
         store.put(List.of("s", "t"), "inChild", Map.of("where", "s/t"));
 
         List<StoreItem> found = store.search(List.of("s"), 100, 0);
         Set<String> keys = found.stream().map(StoreItem::key).collect(Collectors.toSet());
 
-        // MongoBaseStore uses prefix matching via range queries on the namespace field.
-        // search(["s"]) returns items under both ["s"] and ["s","t"].
-        assertEquals(Set.of("inNs", "inChild"), keys);
-        assertEquals(2, found.size());
+        assertEquals(Set.of("inNs"), keys);
     }
 
     @Test
     @Order(7)
+    @DisplayName("empty namespace and one empty segment are different namespaces")
+    void emptyNamespaceDoesNotAliasOneEmptySegment() {
+        store.put(List.of(), "k", Map.of("v", "root"));
+        store.put(List.of(""), "k", Map.of("v", "segment"));
+
+        assertEquals("root", store.get(List.of(), "k").value().get("v"));
+        assertEquals("segment", store.get(List.of(""), "k").value().get("v"));
+    }
+
+    @Test
+    @Order(8)
     @DisplayName("putIfVersion with stale version returns false")
     void putIfVersion_staleVersion_returnsFalse() {
         List<String> ns = List.of("stale");
@@ -182,5 +204,19 @@ class MongoBaseStoreContractTest {
         assertFalse(store.putIfVersion(ns, "k", Map.of("v", 3), currentVersion));
         assertEquals(2, store.get(ns, "k").value().get("v"));
         assertEquals(2L, store.get(ns, "k").version());
+    }
+
+    @Test
+    @Order(9)
+    void reopeningSimpleCollectionKeepsOnlyItsOriginalIndexes() {
+        var collection = db.getCollection("test_base");
+        List<Document> before = collection.listIndexes().into(new ArrayList<>());
+        assertEquals(2, before.size());
+
+        BaseStore reopened = new MongoBaseStore(db, "test_base");
+
+        assertEquals(before, collection.listIndexes().into(new ArrayList<>()));
+        assertEquals(
+                store.get(List.of("ws"), "MEMORY.md"), reopened.get(List.of("ws"), "MEMORY.md"));
     }
 }

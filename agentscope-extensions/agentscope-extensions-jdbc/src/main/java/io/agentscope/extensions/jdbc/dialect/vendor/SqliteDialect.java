@@ -77,6 +77,24 @@ public class SqliteDialect extends AbstractJdbcDialect {
                 timestamp);
     }
 
+    /**
+     * SQLite's {@code LIKE} folds ASCII case and no collation changes that, so the prefix is
+     * compared as bytes, including embedded NULs, before pagination.
+     */
+    @Override
+    public BoundSql storeListKeys(String namespacePath, String keyPrefix, int limit, int offset) {
+        return new BoundSql(
+                "SELECT item_key FROM "
+                        + storeTableName()
+                        + " WHERE namespace_path = ?"
+                        + " AND instr(CAST(item_key AS BLOB), CAST(? AS BLOB)) = 1"
+                        + " ORDER BY item_key LIMIT ? OFFSET ?",
+                namespacePath,
+                keyPrefix,
+                limit,
+                offset);
+    }
+
     // ------------------------------------------------------------------
     //  SessionStateDialect
     // ------------------------------------------------------------------
