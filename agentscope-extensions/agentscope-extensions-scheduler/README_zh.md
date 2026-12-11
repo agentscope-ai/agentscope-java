@@ -116,19 +116,24 @@ AgentConfig agentConfig = AgentConfig.builder()
     .build();
 
 // 【方式二】使用 RuntimeAgentConfig（阶段性方案）
-// 仅当需要绑定工具集时使用。RuntimeAgentConfig 是阶段性产物，主要为了现阶段允许绑定 Tools 工具集
-// 后续版本会调整 toolkit 注入的定义方式
+// 当需要绑定工具集、Hook 或 Skill 等运行时对象时使用
+// 后续版本会调整这些运行时对象的注入方式
 RuntimeAgentConfig agentConfig = RuntimeAgentConfig.builder()
     .name("MyScheduledAgent")  // Agent 名称（将作为 JobHandler 名称）
     .modelConfig(modelConfig)
     .sysPrompt("You are a helpful assistant")
     .toolkit(toolkit)  // 绑定工具集，如：发送通知、报告文件生成、数据清理等
+    .skillRepository(skillRepository)  // 挂载 Skill，可重复调用
     .build();
 
 // 注册 Agent 到调度器，让其能够被定时调度执行
 ScheduleConfig scheduleConfig = ScheduleConfig.builder().build();
 ScheduleAgentTask task = scheduler.schedule(agentConfig, scheduleConfig);
 ```
+
+每次执行创建的新 Agent 都会通过动态 Skill 路径读取配置的 Repository。Repository 由调用方持有并负责关闭，共享 Repository 应支持并发读取；Scheduler 和 Agent 不会自动关闭它。Repository 不会写入 Quartz 或 XXL-Job 的调度元数据，进程重启或其他执行节点需要重新注册包含相同 Repository 的 `RuntimeAgentConfig`。
+
+Repository 读取失败只记录警告并跳过，任务仍可能在没有 Skill 提示的情况下执行完成。定时调用不包含调用方的用户或会话上下文，Repository 返回的 Skill 默认全部可见；`SkillFilter`、`dynamicSkillsEnabled` 和 `skillCodeExecutionEnabled` 沿用 `ReActAgent` 默认值。
 
 > **注意**：注册后，需要在 XXL-Job 管理控制台中配置该 Agent 的调度策略（CRON 表达式、执行频率等），Agent 名称 `MyScheduledAgent` 将作为 JobHandler 名称在控制台中显示。
 

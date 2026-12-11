@@ -14,7 +14,7 @@ The SPI lives in `agentscope-extensions-scheduler-common` so you can plug in oth
 
 ## Shared concepts
 
-- `AgentConfig` (or `RuntimeAgentConfig`): how to construct the Agent — name, model config, system prompt, toolkit.
+- `AgentConfig` (or `RuntimeAgentConfig`): how to construct the Agent — name, model config, system prompt, toolkit, skills.
 - `ScheduleConfig`: scheduling policy — CRON, fixed rate, max parallelism.
 - `AgentScheduler`: the core interface — `schedule(...)` / `pause(...)` / `resume(...)` / `cancel(...)` / `shutdown()`.
 - `ScheduleAgentTask`: handle returned from a registration; represents one scheduled task.
@@ -72,7 +72,7 @@ scheduler.cancel("DailyReportAgent");
 scheduler.shutdown();
 ```
 
-Agent definitions (model, system prompt, toolkit) stay in the memory of the process that called `schedule(...)`; Quartz persists only the job and its triggers. If a trigger fires in a JVM where that scheduler or task is not registered, for example right after a restart with a persistent job store, the run fails with a `JobExecutionException` and an error log instead of being recorded as successful. Quartz neither refires it immediately nor removes its schedule.
+Agent definitions (model, system prompt, toolkit, skill repositories) stay in the memory of the process that called `schedule(...)`; Quartz persists only the job and its triggers. If a trigger fires in a JVM where that scheduler or task is not registered, for example right after a restart with a persistent job store, the run fails with a `JobExecutionException` and an error log instead of being recorded as successful. Quartz neither refires it immediately nor removes its schedule.
 
 ## XXL-Job mode
 
@@ -109,9 +109,9 @@ ScheduleAgentTask task = scheduler.schedule(agentConfig, ScheduleConfig.builder(
 
 After registration, **configure the schedule (CRON, parallelism, routing) in the XXL-Job admin console**. The Agent name `DailyReportAgent` shows up there as the JobHandler.
 
-## Binding tools
+## Binding runtime objects
 
-Use `RuntimeAgentConfig` (a transitional API that may evolve) when you need to bind a Toolkit:
+Use `RuntimeAgentConfig` (a transitional API that may evolve) when you need to bind a Toolkit, Hooks, or Skills:
 
 ```java
 RuntimeAgentConfig agent = RuntimeAgentConfig.builder()
@@ -119,8 +119,17 @@ RuntimeAgentConfig agent = RuntimeAgentConfig.builder()
     .modelConfig(modelConfig)
     .sysPrompt("Run health checks and send alerts.")
     .toolkit(toolkit)
+    .skillRepository(skillRepository)  // Call repeatedly to add repositories
     .build();
 ```
+
+Each fresh Agent created for a trigger reads the configured repositories through the dynamic Skill path. Repositories are owned and closed by the caller, not by the Scheduler or Agent. Shared repositories must support concurrent reads. Close them after the Quartz task is cancelled or the XXL-Job scheduler is shut down, and no execution is still running.
+
+Repositories are not written to Quartz or XXL-Job scheduling metadata, persisted with the task configuration, or automatically distributed across nodes. After a restart, and on every additional execution node, register a `RuntimeAgentConfig` containing the same repositories again.
+
+A repository read failure is logged as a warning and skipped, and the task still runs. If no Skill is available, that execution has no Skill prompt.
+
+Scheduled calls do not accept a caller `RuntimeContext` and carry no user or session identity. A `RuntimeContextSkillRepository` cannot rely on user context for isolation, and all skills returned by a repository are visible by default. Use a fixed-scope repository for each task in multi-tenant scenarios. The Scheduler currently passes only repositories; `SkillFilter`, `dynamicSkillsEnabled`, and `skillCodeExecutionEnabled` retain their `ReActAgent` defaults of `all`, `true`, and `false`, respectively.
 
 ## Choosing one
 

@@ -101,7 +101,8 @@ public class BaseScheduleAgentTask implements ScheduleAgentTask<Msg> {
     /**
      * Constructor for BaseScheduleAgentTask.
      *
-     * @param agentConfig The runtime agent configuration containing model, toolkit, and hooks
+     * @param agentConfig The runtime agent configuration containing model, toolkit, hooks, and
+     *     skill repositories
      * @param scheduleConfig The schedule configuration defining timing and execution policies
      * @param scheduler The scheduler managing this task
      */
@@ -209,8 +210,9 @@ public class BaseScheduleAgentTask implements ScheduleAgentTask<Msg> {
     /**
      * Get the runtime agent configuration.
      *
-     * <p>Returns the {@link RuntimeAgentConfig} containing all configuration including
-     * runtime objects (Model, Toolkit, Hooks) used to create agent instances for this task.
+     * <p>Returns the {@link RuntimeAgentConfig} containing all configuration including runtime
+     * objects (Model, Toolkit, Hooks, Skill Repositories) used to create agent instances for this
+     * task.
      *
      * @return The RuntimeAgentConfig instance
      */
@@ -223,7 +225,8 @@ public class BaseScheduleAgentTask implements ScheduleAgentTask<Msg> {
      *
      * <p>This method is intended for internal use by the scheduler. It creates a new ReActAgent
      * instance with clean state for each execution, using the configuration from RuntimeAgentConfig.
-     * The agent is built with the configured model, toolkit (if provided), and hooks (if provided).
+     * The agent is built with the configured model, toolkit (if provided), hooks (if provided), and
+     * skill repositories.
      *
      * @return A new ReActAgent instance
      * @throws IllegalArgumentException if name, sysPrompt, or model is missing
@@ -251,6 +254,7 @@ public class BaseScheduleAgentTask implements ScheduleAgentTask<Msg> {
         if (hooks != null) {
             builder.hooks(hooks);
         }
+        builder.skillRepositories(this.agentConfig.getSkillRepositories());
 
         return builder.build();
     }

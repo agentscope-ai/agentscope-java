@@ -20,14 +20,29 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
+import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.model.ChatModelBase;
+import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.ToolSchema;
+import io.agentscope.core.skill.AgentSkill;
+import io.agentscope.core.skill.repository.AgentSkillRepository;
 import io.agentscope.extensions.scheduler.config.DashScopeModelConfig;
+import io.agentscope.extensions.scheduler.config.ModelConfig;
 import io.agentscope.extensions.scheduler.config.RuntimeAgentConfig;
 import io.agentscope.extensions.scheduler.config.ScheduleConfig;
+import java.util.ArrayList;
+import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import reactor.core.publisher.Flux;
 
 /** Unit tests for {@link BaseScheduleAgentTask}. */
 class BaseScheduleAgentTaskTest {
@@ -149,6 +164,47 @@ class BaseScheduleAgentTaskTest {
     }
 
     @Test
+    void testRunLoadsConfiguredSkillsForEveryExecution() {
+        CapturingModel model = new CapturingModel();
+        ModelConfig modelConfig = mock(ModelConfig.class);
+        when(modelConfig.createModel()).thenReturn(model);
+        AgentSkillRepository repository = mock(AgentSkillRepository.class);
+        AgentSkill skill =
+                new AgentSkill(
+                        "scheduled-skill",
+                        "SCHEDULED_SKILL_MARKER",
+                        "# Scheduled skill instructions",
+                        null);
+        when(repository.getAllSkills()).thenReturn(List.of(skill));
+        RuntimeAgentConfig config =
+                RuntimeAgentConfig.builder()
+                        .name("SkillAgent")
+                        .modelConfig(modelConfig)
+                        .sysPrompt("You are a test assistant")
+                        .skillRepository(repository)
+                        .build();
+        BaseScheduleAgentTask task =
+                new BaseScheduleAgentTask(config, scheduleConfig, mockScheduler);
+
+        Msg first = task.run().block();
+        Msg second = task.run().block();
+
+        assertNotNull(first);
+        assertNotNull(second);
+        assertEquals("ok", first.getTextContent());
+        assertEquals("ok", second.getTextContent());
+        verify(repository, atLeast(2)).getAllSkills();
+        assertEquals(2, model.inputs.size());
+        for (int i = 0; i < model.inputs.size(); i++) {
+            assertTrue(
+                    model.inputs.get(i).get(0).getTextContent().contains("SCHEDULED_SKILL_MARKER"));
+            assertTrue(
+                    model.toolSchemas.get(i).stream()
+                            .anyMatch(tool -> "load_skill_through_path".equals(tool.getName())));
+        }
+    }
+
+    @Test
     void testGetIdUniqueness() {
         BaseScheduleAgentTask task1 =
                 new BaseScheduleAgentTask(runtimeAgentConfig, scheduleConfig, mockScheduler);
@@ -156,5 +212,26 @@ class BaseScheduleAgentTaskTest {
                 new BaseScheduleAgentTask(runtimeAgentConfig, scheduleConfig, mockScheduler);
 
         assertFalse(task1.getId().equals(task2.getId()));
+    }
+
+    private static final class CapturingModel extends ChatModelBase {
+        private final List<List<Msg>> inputs = new ArrayList<>();
+        private final List<List<ToolSchema>> toolSchemas = new ArrayList<>();
+
+        @Override
+        public String getModelName() {
+            return "capturing";
+        }
+
+        @Override
+        protected Flux<ChatResponse> doStream(
+                List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+            inputs.add(List.copyOf(messages));
+            toolSchemas.add(tools != null ? List.copyOf(tools) : List.of());
+            return Flux.just(
+                    ChatResponse.builder()
+                            .content(List.<ContentBlock>of(TextBlock.builder().text("ok").build()))
+                            .build());
+        }
     }
 }
