@@ -19,9 +19,9 @@ en_link: /dev/en/docs/harness/memory
 
 **长期记忆默认关闭。** 不调用 `.enableLongTermMemory()`（或显式传入 `.memory(MemoryConfig)`）时，Harness 不注册任何 `memory_*` 工具、不跑 flush / consolidation，也不注入 `MEMORY.md`。原生 Thread 日志（`thread_search` / `thread_history` / `thread_list`）与这个开关无关，只要启用日志就照常可用。
 
-## 三处 LLM 调用的全景
+## 三类 LLM 操作的全景
 
-记忆管线里有 **三处独立的 LLM 调用**，每一处都有自己的 prompt 和触发时机。这是定制时最容易混淆的地方：
+记忆管线里有 **三类独立的 LLM 操作**，每一类都有自己的 prompt 和触发时机。这是定制时最容易混淆的地方：
 
 | # | 操作 | 写入目标 | Prompt 默认值 | 定制入口 |
 |---|------|----------|---------------|----------|
@@ -29,7 +29,7 @@ en_link: /dev/en/docs/harness/memory
 | 2 | **Consolidation** —— 把每日流水账合并到 `MEMORY.md` | `MEMORY.md`（整体重写） | `MemoryConsolidator.DEFAULT_CONSOLIDATION_PROMPT` | `MemoryConfig.builder().consolidationPrompt(...)` |
 | 3 | **Compaction summary** —— 把对话前缀蒸馏成一条摘要消息 | 注入到当前上下文 | `CompactionConfig.DEFAULT_SUMMARY_PROMPT` | `CompactionConfig.builder().summaryPrompt(...)` |
 
-前两个是"沉淀长期记忆"，由 `MemoryConfig` 管；第三个是"压缩当下上下文"，由 `CompactionConfig` 管。三处 LLM 调用默认共享 agent 主模型，但 `MemoryConfig` 和 `CompactionConfig` 各自支持 `.model(...)` 覆盖，允许用更轻量的模型执行这些辅助操作。
+前两个是"沉淀长期记忆"，由 `MemoryConfig` 管；第三个是"压缩当下上下文"，由 `CompactionConfig` 管。三类操作默认共享 agent 主模型，但 `MemoryConfig` 和 `CompactionConfig` 各自支持 `.model(...)` 覆盖，允许用更轻量的模型执行这些辅助操作。
 
 ## 两层记忆是怎么工作的
 
@@ -116,7 +116,7 @@ CompactionConfig.builder()
 
 ## 定制 Memory pipeline：`MemoryConfig`
 
-`MemoryConfig` 集中管理 flush / consolidation 两条路径的 prompt、节流、保留时长，以及 per-call flush 的触发策略。所有字段都有默认值，不调 `.memory(...)` 时与历史行为完全一致。
+`MemoryConfig` 集中管理 flush / consolidation 两条路径的 prompt、节流、保留时长、有界整合恢复，以及 per-call flush 的触发策略。所有字段都有默认值。长期记忆仍需显式开启；开启后，整合恢复默认启用。
 
 Per-call flush 与后台 consolidation 使用两套独立的节流窗口。两者第一次符合条件的 `call()` 都会立即放行；最小间隔只限制后续运行，不表示首次运行前需要等待。
 
@@ -170,7 +170,8 @@ HarnessAgent.builder()
 .memory(MemoryConfig.builder()
     .consolidationPrompt("""
         You are merging daily memory ledgers into MEMORY.md.
-        Keep within %d tokens (~%d chars). Output the complete file in markdown.
+        Keep within %d estimated tokens (%d UTF-16 code units).
+        Output the complete file in markdown.
         ... your custom rules ...
         """)
     .build())
@@ -184,7 +185,7 @@ HarnessAgent.builder()
 .memory(MemoryConfig.builder()
     .consolidationMinGap(Duration.ofHours(2))   // 首次可立即运行，之后至少间隔 2 小时
     .dailyFileRetentionDays(30)                 // 30 天就归档
-    .consolidationMaxTokens(8_000)              // MEMORY.md 上限放宽到 8K tokens
+    .consolidationMaxTokens(8_000)              // MEMORY.md 正文预算：32,000 个 UTF-16 字符单元
     .build())
 ```
 
@@ -206,6 +207,31 @@ HarnessAgent.builder()
 
 `model(String)` 走 `ModelRegistry.resolve()`，也可以传 `Model` 实例。不设则 fallback 到 agent 主模型。
 
+### 例 7：调整有界整合恢复
+
+恢复默认使用 `maxOutputTokens = 8192`，整个恢复生成链的总超时为 10 分钟，不是每次调用各有 10 分钟。最多允许 **3 次额外模型调用**，仅压缩旧记忆生成草稿的调用也计入其中；这个次数上限固定。每个恢复请求把框架的 `maxAttempts` 设为 `1`，正常整合请求仍保留所配置模型的默认设置。供应商内部重试和自定义请求正文参数的覆盖行为仍取决于具体适配器。
+
+请设置能在模型上下文窗口中为提示词留出空间的输出上限。如果恢复合并未通过本地上下文检查，整合会尝试更小的账本批次再发送模型请求。恢复使用适配器对 `GenerateOptions.maxTokens` 的映射；若端点要求其他输出字段，请选择支持该上限的记忆模型，或关闭恢复。
+
+```java
+.memory(MemoryConfig.builder()
+    .consolidationRecovery(MemoryConfig.ConsolidationRecovery.bounded(
+        12_288, Duration.ofMinutes(5)))
+    .build())
+```
+
+模型输出上限与最终 `MEMORY.md` 的字符预算相互独立，提高 `maxOutputTokens` 不会放宽正文预算。
+
+### 例 8：关闭整合恢复
+
+```java
+.memory(MemoryConfig.builder()
+    .consolidationRecovery(MemoryConfig.ConsolidationRecovery.disabled())
+    .build())
+```
+
+这只关闭额外恢复调用，正常整合、输出校验及台账的准确续读仍然启用。
+
 ### `MemoryConfig` 字段速查
 
 | 字段 | 默认 | 作用 |
@@ -213,10 +239,13 @@ HarnessAgent.builder()
 | `model` | `null`（使用 agent 主模型） | flush / consolidation 使用的独立模型；支持 `Model` 实例或 `"provider:model"` 字符串 |
 | `flushPrompt` | `null`（使用 `DEFAULT_FLUSH_PROMPT`） | 路径 1 的 SYSTEM prompt |
 | `consolidationPrompt` | `null`（使用 `DEFAULT_CONSOLIDATION_PROMPT`） | 路径 2 的 prompt 模板（必须含两个 `%d`） |
-| `consolidationMaxTokens` | `4_000` | `MEMORY.md` token 上限 |
+| `consolidationMaxTokens` | `4_000` | token 估算目标；完整 `MEMORY.md` 正文受该值 × 4 个 UTF-16 字符单元的上限约束，不是精确 token 数 |
+| `consolidationRecovery` | `ConsolidationRecovery.defaults()` | 有界恢复策略：默认启用，`maxOutputTokens = 8192`，总超时 `10 min` |
 | `consolidationMinGap` | `30 min` | 后台维护运行间隔；第一次符合条件的 call 立即放行 |
 | `dailyFileRetentionDays` | `90` | 多少天后把日流水账归档到 `memory/archive/` |
 | `flushTrigger` | `FlushTrigger.always()` | `ALWAYS` / `NEVER` / `THROTTLED(Duration)` |
+
+`MemoryConfig.consolidationRecovery()` 返回嵌套的 `MemoryConfig.ConsolidationRecovery` 配置值。工厂方法为 `defaults()`、`disabled()` 和 `bounded(int maxOutputTokens, Duration timeout)`；读取方法为 `enabled()`、`maxOutputTokens()` 和 `timeout()`。通过 `MemoryConfig.Builder.consolidationRecovery(MemoryConfig.ConsolidationRecovery)` 设置。
 
 ## 大工具结果卸载
 
@@ -298,11 +327,21 @@ Memory 的记录边界为一行，Session 的记录边界为一条 entry，不�
 
 进入维护流程不一定会调用模型：如果自上次成功合并以来没有新增日流水账内容，consolidation 会跳过 LLM 请求。`FlushTrigger.never()` 不会关闭这条维护路径。
 
-Consolidation 仍要求结果完整、非空、仅含文字，并在配置的记忆正文预算内，才会替换 `MEMORY.md`。写入后还需回读确认，才会推进标记已处理台账的 watermark。若确认失败，正文可能已经写入，但 watermark 不变，下一次维护会重试这些台账。不能仅凭一次写入尝试就认定合并已完成。
+Consolidation 保留 Markdown 存储，正常路径仍要求完整重写 `MEMORY.md`。最终正文必须完整、非空、仅含文字，并且包括 Markdown 标题在内，不超过 `consolidationMaxTokens * 4` 个 UTF-16 字符单元（默认 16,000）。这是字符预算估算，不是精确 token 数，对中文也不是精确 token 上限。恢复输出流还受独立的累计上限约束：`max(consolidationMaxTokens * 4, maxOutputTokens * 4)` 个 UTF-16 字符单元。越界会取消并拒绝该响应，绝不会把部分响应裁剪后当作成功正文保存。
 
-Consolidation 的输入同样有上限。当前 `MEMORY.md` 只取开头 60,000 字符（上限不低于其正文目标，正常体积的文件不会被裁）。新增台账按最旧优先合并，每次最多 60,000 字符；单条超过上限的条目只合并其开头。若上限截断了本批，watermark 保持不动，状态记录每个台账已读到的位置，后续维护从这些位置继续合并剩余条目——包括期间追加到任意台账的新内容——然后才推进 watermark。没有条目会被跳过，只是推迟到后续轮次。
+只有明确因输出上限终止，或完整正文超过该预算，才会触发自动恢复。恢复可以缩小台账批次，必要时先把有界的旧记忆输入压缩成临时草稿，再请求完整重写。草稿只用于本次调用的输入，不得单独保存或推进进度。异常、取消、工具块、空输出，以及非输出上限原因的 `incomplete` 都不会触发恢复，也不会写入。恢复在提交前失败或耗尽限额时，已保存的正文和进度保持不变。
 
-所有阈值都可以通过 `.memory(MemoryConfig.builder()...)` 调，绝大多数项目不需要碰。
+旧记忆输入只取开头最多 `max(60_000, consolidationMaxTokens * 4)` 个 UTF-16 字符单元，因此预算内的正文不会被裁。待处理台账按最旧优先选择，60,000 个 UTF-16 字符单元的输入预算包含台账标题和分隔包装。恢复通过减半该台账预算重选更小批次，始终从已提交进度开始，不沿用未提交尝试的进度。已尝试的相同台账区间不重复调用；首次得到更小的旧记忆草稿时，允许对同一区间重试一次。
+
+超长单条会跨轮次续读，偏移按原文的 UTF-16 字符单元计算，不按裁剪或包装后的片段计算。提交确认后，从第一个未消费字符继续，不跳过尾部。仍有待处理内容时，时间 watermark 保持不动，由每个台账的 offset 记录进度；后续轮次消费剩余内容及期间追加的内容后，才推进 watermark。
+
+写入前，consolidation 会比较 `MEMORY.md` 正文和整合状态是否仍与本次调用开始时的快照一致；任一变化就放弃候选结果。写入后还需回读 `MEMORY.md` 确认正文，才会推进状态。回读未确认时，正文可能已改变，但进度不变，因此不能仅凭写入尝试认定合并完成。正文与状态写入**不是事务**，共享同一 memory 范围的协作写者必须串行写入；多写者的事务支持需要另行设计。
+
+<Warning>
+
+`memory/.consolidation_state` 的物理格式不变：首行是 timestamp，后面可有 `path<TAB>offset` 行。新 reader 可读旧状态，但旧 reader 遇到新状态中的条目内部 offset 时，会跳过该条目的剩余内容。共享同一 memory 范围的所有 reader 和 writer 必须统一升级，不得新旧混跑。若旧轮次已跳过超长条目的尾部，需重置整合进度（watermark 和 offset）并重放相关台账；仅升级无法找回已跳过的尾部。
+
+</Warning>
 
 ## 开启与关闭
 
