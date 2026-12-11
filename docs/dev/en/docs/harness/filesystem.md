@@ -108,6 +108,21 @@ namespace. Custom JDBC dialects that override the old `storeSearch` SQL should o
 `storeSearchExact` to customize the new exact-namespace query. The new hook takes a literal
 namespace, not a `LIKE` pattern.
 
+For the dedicated JDBC extension (`agentscope-extensions-mysql`), override
+`getSearchExactSql` instead of the legacy `getSearchSql`; it also takes a literal namespace.
+JDBC batch reads preserve the database's point-read matching rules and return the requested
+key spelling, including repeated keys.
+
+MongoDB uses simple (binary) collation for address comparisons in point reads, batch reads,
+searches, writes and deletes. Case aliases no longer match an existing address in a collection
+with a non-simple default collation. Existing non-simple unique indexes can still reject an
+alias insert; an explicit duplicate-key error leaves the original item intact. This change
+does not rewrite stored documents or replace existing indexes. Initialization requires
+index metadata access (`listIndexes`); non-simple collections receive two auxiliary simple
+indexes for address lookup and key ordering, requiring `createIndex`. Building and maintaining
+these indexes has storage and write costs. A conflicting index definition fails initialization
+instead of silently falling back to a collection scan.
+
 The dedicated `PostgresBaseStore` uses a prefix range query. An existing table can still
 open without the prefix index, but the database may scan more rows. Add the index using
 your actual schema and table name, outside a transaction:

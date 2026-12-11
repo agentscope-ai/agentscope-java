@@ -19,8 +19,10 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.mongodb.MongoCommandException;
 import com.mongodb.MongoWriteException;
 import com.mongodb.client.MongoCollection;
+import com.mongodb.client.MongoCursor;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.Collation;
+import com.mongodb.client.model.DeleteOptions;
 import com.mongodb.client.model.Filters;
 import com.mongodb.client.model.FindOneAndUpdateOptions;
 import com.mongodb.client.model.IndexOptions;
@@ -55,6 +57,11 @@ import org.bson.conversions.Bson;
  *
  * <p>Supports optimistic concurrency via a {@code version} field. Value serialization uses
  * {@link JsonCodec#convertValue} to avoid an intermediate JSON string round-trip.
+ *
+ * <p>Address comparisons use simple (binary) collation, independently of the collection default.
+ * Existing non-simple unique indexes may still reject case aliases; the collation overrides do
+ * not change index uniqueness or migrate stored data. Non-simple collections receive auxiliary
+ * simple indexes for address lookup and key ordering without replacing their existing indexes.
  */
 public class MongoBaseStore implements BaseStore {
 
@@ -105,6 +112,7 @@ public class MongoBaseStore implements BaseStore {
         Document doc =
                 collection
                         .find(Filters.eq(id))
+                        .collation(SIMPLE_COLLATION)
                         .projection(Projections.include(FIELD_VALUE, FIELD_VERSION))
                         .first();
         if (doc == null) {
@@ -128,9 +136,8 @@ public class MongoBaseStore implements BaseStore {
                         Updates.setOnInsert(FIELD_ID, id),
                         Updates.setOnInsert(FIELD_KEY, key),
                         Updates.setOnInsert(FIELD_NAMESPACE, nsKey));
-        // A duplicate-key error (11000) can only occur on the very first concurrent insert of a
-        // brand-new item — two writers upserting the same _id — so retry once; on the second
-        // attempt the document already exists and the upsert degrades to a plain update.
+        // Retry a concurrent first insert once so the loser can update the existing _id.
+        // A conflict from a non-simple unique index remains a duplicate-key error on retry.
         int attempt = 0;
         while (true) {
             try {
@@ -197,7 +204,9 @@ public class MongoBaseStore implements BaseStore {
                     collection.findOneAndUpdate(
                             filter,
                             update,
-                            new FindOneAndUpdateOptions().returnDocument(ReturnDocument.AFTER));
+                            new FindOneAndUpdateOptions()
+                                    .collation(SIMPLE_COLLATION)
+                                    .returnDocument(ReturnDocument.AFTER));
         }
 
         return result != null;
@@ -207,7 +216,8 @@ public class MongoBaseStore implements BaseStore {
      * Searches for items in one namespace, by key order.
      *
      * <p>The namespace is matched exactly, so a child namespace is a different container and does
-     * not leak into the result. Sorting by {@code key} rides the {@code (namespace, key)} index.
+     * not leak into the result. Sorting by {@code key} can use the {@code (namespace, key)} index
+     * when its collation matches.
      */
     @Override
     public List<StoreItem> search(List<String> namespace, int limit, int offset) {
@@ -218,6 +228,7 @@ public class MongoBaseStore implements BaseStore {
         List<Document> docs =
                 collection
                         .find(Filters.eq(FIELD_NAMESPACE, nsKey))
+                        .collation(SIMPLE_COLLATION)
                         .sort(Sorts.ascending(FIELD_KEY))
                         .skip(Math.max(offset, 0))
                         .limit(limit)
@@ -309,7 +320,7 @@ public class MongoBaseStore implements BaseStore {
     public void delete(List<String> namespace, String key) {
         validateKey(key);
         String id = itemDocId(namespace, key);
-        collection.deleteOne(Filters.eq(id));
+        collection.deleteOne(Filters.eq(id), new DeleteOptions().collation(SIMPLE_COLLATION));
     }
 
     // ────────────────── Internal Helpers ──────────────────
@@ -320,6 +331,32 @@ public class MongoBaseStore implements BaseStore {
                 Indexes.compoundIndex(
                         Indexes.ascending(FIELD_NAMESPACE), Indexes.ascending(FIELD_KEY)),
                 new IndexOptions());
+        try (MongoCursor<Document> indexes = collection.listIndexes().iterator()) {
+            while (indexes.hasNext()) {
+                Document index = indexes.next();
+                if (!"_id_".equals(index.getString("name"))) {
+                    continue;
+                }
+                Document collation = index.get("collation", Document.class);
+                if (collation != null && !"simple".equals(collation.getString("locale"))) {
+                    // Distinct compound patterns avoid _id index restrictions and legacy conflicts.
+                    // Do not migrate these indexes: a conflict must fail without dropping indexes.
+                    collection.createIndex(
+                            Indexes.ascending(FIELD_ID, FIELD_NAMESPACE),
+                            new IndexOptions()
+                                    .name("store_simple_id_namespace")
+                                    .collation(SIMPLE_COLLATION));
+                    collection.createIndex(
+                            Indexes.ascending(FIELD_NAMESPACE, FIELD_KEY, FIELD_ID),
+                            new IndexOptions()
+                                    .name("store_simple_namespace_key_id")
+                                    .collation(SIMPLE_COLLATION));
+                }
+                return;
+            }
+        }
+        throw new IllegalStateException(
+                "Cannot determine store collection collation: missing _id_ index");
     }
 
     private static void validateKey(String key) {
@@ -405,6 +442,6 @@ public class MongoBaseStore implements BaseStore {
     }
 
     private static UpdateOptions upsert() {
-        return new UpdateOptions().upsert(true);
+        return new UpdateOptions().upsert(true).collation(SIMPLE_COLLATION);
     }
 }
