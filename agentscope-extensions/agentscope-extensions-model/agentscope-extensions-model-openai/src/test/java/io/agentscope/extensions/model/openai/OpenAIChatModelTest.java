@@ -289,6 +289,38 @@ class OpenAIChatModelTest {
     }
 
     @Test
+    void outputLimitOverrideKeepsConfiguredCompletionTokenField() throws Exception {
+        OpenAIChatModel completionModel =
+                OpenAIChatModel.builder()
+                        .apiKey("test-api-key")
+                        .baseUrl(mockServer.url("/").toString())
+                        .modelName("o3")
+                        .stream(false)
+                        .generateOptions(
+                                GenerateOptions.builder().maxCompletionTokens(4000).build())
+                        .httpTransport(transport)
+                        .build();
+        mockServer.enqueue(
+                new MockResponse()
+                        .setHeader("Content-Type", "application/json")
+                        .setBody(
+                                """
+                                {"choices":[{"index":0,"message":{"role":"assistant",
+                                "content":"Done"},"finish_reason":"stop"}]}
+                                """));
+        List<Msg> messages = List.of(Msg.builder().role(MsgRole.USER).textContent("Hello").build());
+        GenerateOptions limit = completionModel.outputLimitOptions(8192).build();
+        completionModel.stream(messages, List.of(), limit).blockLast(Duration.ofSeconds(5));
+
+        RecordedRequest request = mockServer.takeRequest(1, TimeUnit.SECONDS);
+        assertNotNull(request);
+        JsonNode body =
+                JsonUtils.getJsonCodec().fromJson(request.getBody().readUtf8(), JsonNode.class);
+        assertEquals(8192, body.path("max_completion_tokens").asInt());
+        assertFalse(body.has("max_tokens"));
+    }
+
+    @Test
     @DisplayName("Model-level strict JSON schema default respects request-scoped strict")
     void testStrictJsonSchemaDefault() throws Exception {
         List<Msg> messages =
