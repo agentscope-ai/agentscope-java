@@ -2841,6 +2841,24 @@ public class HarnessAgent implements Agent, AutoCloseable {
         }
 
         /**
+         * Chooses how skill paths are rewritten for the shell that will run them.
+         *
+         * <p>{@link OverlayFilesystem#of} with a sandbox upper returns a shell-aware overlay.
+         * That shape is sandbox-backed and uses {@link ShellPathPolicy#sandbox(String)}; a local
+         * shell upper keeps {@link ShellPathPolicy#localWithShell}.
+         */
+        static ShellPathPolicy selectShellPathPolicy(
+                boolean disableShellTool,
+                AbstractFilesystem filesystem,
+                Path resolvedWorkspace,
+                SandboxContext defaultSandboxContext) {
+            if (disableShellTool) {
+                return ShellPathPolicy.noShell();
+            }
+            return skillShellPolicy(filesystem, defaultSandboxContext, resolvedWorkspace);
+        }
+
+        /**
          * Builds a fresh runtime from this reusable configuration. Configure the builder before
          * sharing it; builds are serialized, while the resulting agents can execute concurrently.
          * If a build fails, auto-wired state-store and filesystem configuration is restored so
@@ -3489,8 +3507,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                 && ToolFilter.isAllowed(ShellExecuteTool.NAME, resolvedToolsConfig);
                 ShellPathPolicy shellPolicy =
                         shellToolAvailable
-                                ? skillShellPolicy(
-                                        filesystem, defaultSandboxContext, resolvedWorkspace)
+                                ? selectShellPathPolicy(
+                                        false, filesystem, resolvedWorkspace, defaultSandboxContext)
                                 : ShellPathPolicy.noShell();
 
                 HarnessSkillMiddleware skillMiddleware =
@@ -3600,7 +3618,9 @@ public class HarnessAgent implements Agent, AutoCloseable {
         if (runsOnHostShell(backend)) {
             return ShellPathPolicy.localWithShell(workspace);
         }
-        if (backend instanceof AbstractSandboxFilesystem) {
+        // Overlays are not themselves sandbox filesystems. Classify by the upper layer, and fail
+        // closed when the wrapper chain is deeper than the walk allows.
+        if (FilesystemUtils.isSandboxBacked(backend)) {
             String workspacePrefix =
                     sandboxContext != null && sandboxContext.getClientOptions() != null
                             ? sandboxContext.getClientOptions().getWorkspaceRoot()
