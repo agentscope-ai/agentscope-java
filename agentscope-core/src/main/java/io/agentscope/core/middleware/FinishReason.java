@@ -17,9 +17,11 @@ package io.agentscope.core.middleware;
 
 /**
  * Which of the final-answer exits produced this output; how to treat it is up to the
- * {@link MiddlewareBase#onFinalAnswer} implementation. Interrupt-like exits —
- * HITL suspension ({@code suspended}) and {@code ACTING_STOP_REQUESTED} — are not final
- * answers and never pass the gate.
+ * {@link MiddlewareBase#onFinalAnswer} implementation. Interrupt-like exits never pass the
+ * gate: HITL suspension ({@code suspended}) and the stops a hook or middleware requests
+ * ({@code REASONING_STOP_REQUESTED}, {@code ACTING_STOP_REQUESTED}). The one exception is the
+ * acting stop that ends a successful {@code generate_response} call: its payload is the final
+ * answer and passes with {@link #FINAL_ANSWER}.
  *
  * @author shanhongyu
  */

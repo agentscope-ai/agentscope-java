@@ -16,7 +16,10 @@
 package io.agentscope.core.agent;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.test.MockModel;
@@ -25,9 +28,11 @@ import io.agentscope.core.event.AgentResultEvent;
 import io.agentscope.core.event.TextBlockDeltaEvent;
 import io.agentscope.core.journal.InMemoryThreadJournalStore;
 import io.agentscope.core.journal.ModelInvocation;
+import io.agentscope.core.journal.ThreadHistory;
 import io.agentscope.core.message.AssistantMessage;
 import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.UserMessage;
 import io.agentscope.core.middleware.FinalAnswerDecision;
@@ -105,6 +110,9 @@ class ReActAgentFinalAnswerGateHandoffTest {
         /** Whether the resumed call has been continued already. */
         private final AtomicBoolean resumed = new AtomicBoolean();
 
+        /** The request of every model call this host was consulted about, in order. */
+        private final List<List<Msg>> requests = new CopyOnWriteArrayList<>();
+
         private ScriptedHost(
                 String resumeCallId, ChatResponse resumeResponse, boolean shouldHandOffOthers) {
             this.resumeCallId = resumeCallId;
@@ -137,6 +145,15 @@ class ReActAgentFinalAnswerGateHandoffTest {
             return handedOff.get();
         }
 
+        /**
+         * Whether the host saw a model request whose user and assistant texts are exactly
+         * {@code texts}. A call may be routed through the host more than once (the recorded
+         * model is wrapped at two layers), so requests are matched, not counted.
+         */
+        boolean carried(List<String> texts) {
+            return requests.stream().anyMatch(request -> texts.equals(texts(request)));
+        }
+
         @Override
         public Flux<ChatResponse> stream(
                 String model,
@@ -145,6 +162,7 @@ class ReActAgentFinalAnswerGateHandoffTest {
                 List<ToolSchema> tools,
                 GenerateOptions options,
                 Function<String, Flux<ChatResponse>> next) {
+            requests.add(List.copyOf(messages));
             boolean isResuming = resumeCallId != null && resumed.compareAndSet(false, true);
             // The resumed call keeps the identity it was handed off under.
             return next.apply(isResuming ? resumeCallId : UUID.randomUUID().toString());
@@ -316,23 +334,112 @@ class ReActAgentFinalAnswerGateHandoffTest {
         RecordingGate gate = new RecordingGate(vetting());
         ScriptedHost first = handOff(model, store, false, gate);
 
-        // The veto's retry round is handed off in turn, so the run suspends again with
-        // the rejected draft already in memory.
+        // The veto's retry round is handed off in turn, so the run suspends again with the
+        // retry transcript pending on the thread's state.
         ScriptedHost second = ScriptedHost.resumeAndHandOff(first.handedOff(), text("bad draft"));
         try (ReActAgent agent = agent(model, store, gate)) {
             Msg paused = call(agent, List.of(), ctx(TURN, second), false);
             assertEquals(GenerateReason.HOST_PAUSED, paused.getGenerateReason());
+            assertEquals(
+                    List.of("bad draft", "Please fix the answer."),
+                    texts(agent.getAgentState(ctx(TURN, second)).getFinalAnswerRetry()),
+                    "the transcript is pending when the run suspends");
+            assertEquals(
+                    List.of("hi"),
+                    texts(agent.getAgentState(ctx(TURN, second)).getContext()),
+                    "the conversation itself holds the question only");
         }
+        assertTrue(
+                second.carried(List.of("hi", "bad draft", "Please fix the answer.")),
+                "the request handed off for the retry round carries the transcript: "
+                        + second.requests);
 
         Msg certified;
+        List<Msg> settled;
         ScriptedHost third = ScriptedHost.resumeThenDirect(second.handedOff(), text("fixed"));
         try (ReActAgent agent = agent(model, store, gate)) {
             certified = call(agent, List.of(), ctx(TURN, third), false);
+            settled = List.copyOf(agent.getAgentState(ctx(TURN, third)).getContext());
+            assertNull(
+                    agent.getAgentState(ctx(TURN, third)).getFinalAnswerRetry(),
+                    "the answer certified on resume clears the transcript");
         }
 
         assertEquals("fixed", certified.getTextContent());
         assertEquals(List.of("bad draft", "fixed"), gate.candidates());
         assertEquals(0, model.getCallCount());
+        assertTrue(
+                third.carried(List.of("hi", "bad draft", "Please fix the answer.")),
+                "the resumed call rebuilds the retry round's request with the transcript it"
+                        + " restored from the journal: "
+                        + third.requests);
+        assertFalse(third.requests.isEmpty(), "the resumed retry round went through the host");
+        assertEquals(
+                List.of("hi", "fixed"),
+                texts(settled),
+                "the conversation holds the question and the answer only");
+    }
+
+    @Test
+    @DisplayName(
+            "the fuse counts per turn: with every model call handed off, the 11th veto fails"
+                    + " closed")
+    void fuseCountsAcrossHandedOffCalls() {
+        InMemoryThreadJournalStore store = new InMemoryThreadJournalStore();
+        MockModel model = new MockModel(DIRECT_ANSWER);
+        RecordingGate gate =
+                new RecordingGate(input -> FinalAnswerDecision.retry(reminder("more")));
+        ScriptedHost host = handOff(model, store, false, gate);
+
+        // Every wake-up answers the handed-off call with a draft the gate rejects, and hands
+        // the retry round off in turn.
+        for (int round = 1; round <= 10; round++) {
+            host = ScriptedHost.resumeAndHandOff(host.handedOff(), text("draft " + round));
+            try (ReActAgent agent = agent(model, store, gate)) {
+                Msg paused = call(agent, List.of(), ctx(TURN, host), false);
+                assertEquals(GenerateReason.HOST_PAUSED, paused.getGenerateReason());
+            }
+        }
+        ScriptedHost last = ScriptedHost.resumeThenDirect(host.handedOff(), text("draft 11"));
+        try (ReActAgent agent = agent(model, store, gate)) {
+            IllegalStateException error =
+                    assertThrows(
+                            IllegalStateException.class,
+                            () -> call(agent, List.of(), ctx(TURN, last), false));
+            assertTrue(error.getMessage().contains("retry limit"), error.getMessage());
+        }
+
+        assertEquals(
+                List.of(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10),
+                gate.retryCounts(),
+                "a wake-up is a new call, but the turn's retries add up");
+    }
+
+    @Test
+    @DisplayName("a retry never enters the thread transcript")
+    void aRetryNeverEntersTheThreadTranscript() {
+        InMemoryThreadJournalStore store = new InMemoryThreadJournalStore();
+        // Vetoed once, then accepted: the certified answer repeats the rejected draft's words.
+        MockModel model = new MockModel("bad draft");
+        RecordingGate gate = new RecordingGate(vetting());
+        RuntimeContext context = ctx(TURN, null);
+
+        try (ReActAgent agent = agent(model, store, gate)) {
+            Msg certified = call(agent, List.of(new UserMessage("hi")), context, false);
+            assertEquals("bad draft", certified.getTextContent());
+            assertEquals(List.of("bad draft", "bad draft"), gate.candidates());
+            assertEquals(
+                    List.of("hi", "bad draft"),
+                    texts(ThreadHistory.transcript(agent.threadJournal(context)).messages()),
+                    "history views see the question and the answer only");
+            StringBuilder recorded = new StringBuilder();
+            for (var event : agent.threadJournal(context).readAfter(0, 10_000)) {
+                recorded.append(event.toString());
+            }
+            assertTrue(
+                    recorded.toString().contains("final_answer.rejected"),
+                    "the audit itself keeps the rejected draft");
+        }
     }
 
     // ==== Gate policies ====
@@ -353,6 +460,18 @@ class ReActAgentFinalAnswerGateHandoffTest {
     }
 
     // ==== Helpers ====
+
+    /** Texts of the user and assistant messages, in order; messages without text are left out. */
+    private static List<String> texts(List<Msg> messages) {
+        return messages.stream()
+                .filter(
+                        message ->
+                                message.getRole() == MsgRole.USER
+                                        || message.getRole() == MsgRole.ASSISTANT)
+                .map(Msg::getTextContent)
+                .filter(text -> !text.isEmpty())
+                .toList();
+    }
 
     /**
      * Hands the first reasoning call of {@link #TURN} off on a fresh agent.

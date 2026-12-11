@@ -423,13 +423,13 @@ By contrast, `next.apply(input).doOnNext(...)` inside `onAgent` observes **strea
 
 Compliance review, PII redaction, format validation, fallback rewriting — they all want a look at the final answer *before* it ships. `onFinalAnswer` is that checkpoint: whenever an output is about to become this call's final answer, the gate middleware is consulted first and has the last word on what gets delivered.
 
-All three exits pass the gate — normal finish, the forced summary after maxIters, and a returnDirect short-circuit — distinguished by `input.finishReason()` (`FINAL_ANSWER` / `MAX_ITERATIONS` / `RETURN_DIRECT`). Interrupt-like exits (HITL suspension, acting stops) never pass it. A returnDirect candidate is identifiable both by the input's finish reason and by the `TOOL_RETURN_DIRECT` generate reason on the candidate message itself — a gate that trusts its own tool code can skip such candidates by finish reason.
+All three exits pass the gate — normal finish, the forced summary after maxIters, and a returnDirect short-circuit — distinguished by `input.finishReason()` (`FINAL_ANSWER` / `MAX_ITERATIONS` / `RETURN_DIRECT`). Stops requested by a hook or middleware — an acting stop included — never pass it, nor does the error summary the framework writes when the summary model itself fails. A returnDirect candidate is identifiable both by the input's finish reason and by the `TOOL_RETURN_DIRECT` generate reason on the candidate message itself — a gate that trusts its own tool code can skip such candidates by finish reason.
 
 The decision is entirely yours:
 
 - `FinalAnswerDecision.accept()` — the candidate counts; deliver it unchanged;
-- `FinalAnswerDecision.accept(replacement)` — deliver the given message instead: it is fed forward to later gates and, if accepted, memorized and delivered as the chain's output;
-- `FinalAnswerDecision.retry(msgs)` — the candidate does not count: the model's original draft plus your feedback enters the context and reasoning re-runs. A gate completing empty counts as a plain accept.
+- `FinalAnswerDecision.accept(replacement)` — deliver the given assistant message instead: it is fed forward to later gates and, if accepted, memorized and delivered as the chain's output;
+- `FinalAnswerDecision.retry(msgs)` — the candidate does not count: the model's original draft is handed back to it with your feedback (user-role messages) and reasoning re-runs. A gate completing empty counts as a plain accept.
 
 ```java
 public class ComplianceGate implements MiddlewareBase {
@@ -457,33 +457,38 @@ public class ComplianceGate implements MiddlewareBase {
 
 #### Activation and certified delivery
 
-`ON_FINAL_ANSWER` is a mode-switching extension point: the moment any middleware participates there, the agent switches to **certified delivery**. Participation is never vacuous — auto-detection lights up exactly the classes that factually implement `onFinalAnswer`, and the only other path is an explicit declaration; a gate is simply a `MiddlewareBase` overriding the hook, following the same `activePoints()` contract as every other point. The hook never receives the agent, so a stateless gate is a pure function whose single instance safely serves any number of agents and concurrent calls; cross-round state belongs in `RuntimeContext` attributes, never in gate fields.
+`ON_FINAL_ANSWER` is a mode-switching extension point: the moment any middleware participates there, the agent switches to **certified delivery**. Participation takes the hook, not just the declaration: auto-detection lights up exactly the classes that implement `onFinalAnswer`, and an explicit declaration without the hook — an `EnumSet.allOf(ExtensionPoint.class)` written before this point existed, say — changes nothing. A gate is simply a `MiddlewareBase` overriding the hook, following the same `activePoints()` contract as every other point. The hook never receives the agent, so a stateless gate is a pure function whose single instance safely serves any number of agents and concurrent calls; cross-round state belongs in `RuntimeContext` attributes, never in gate fields.
 
 Under certified delivery, the public event stream behaves as follows:
 
 - Live `TextBlock*` / `ThinkingBlock*` events of every round are withheld from the public stream — dropped, not buffered, so nothing can leak on cancel or error. Real-time streaming is consciously sacrificed; drive a "reviewing…" placeholder UI from the content-free `final_answer.reviewing` custom event.
-- The tool-result **content** of a returnDirect-bound batch is withheld too — those outputs are the final-answer candidate. Tool lifecycle events (`ToolResultStart` / `ToolResultEnd`) still stream, and so does the content of batches that cannot short-circuit. An external returnDirect resume ships its `ExternalExecutionResultEvent` only past the verdict.
-- After the verdict, the certified message (the chain's output — thinking first, then text) is projected in one burst; rejected candidates never reach the public stream — they go to memory for self-correction and to the invocation-journal audit only.
+- The tool-result **content** of a returnDirect-bound batch is withheld too — those outputs are the final-answer candidate. The decision is made up-front from the tool's declaration, so a batch whose tool fails leaves without streamed content. Tool lifecycle events (`ToolResultStart` / `ToolResultEnd`) still stream, and so does the content of batches that cannot short-circuit. An external returnDirect resume records its results in the session journal when they arrive, and ships its `ExternalExecutionResultEvent` only past the verdict.
+- When `call(msgs, MyClass.class)` falls back to the `generate_response` tool, that call's arguments are the candidate, so none of its tool events reach the public stream; the certified payload arrives as the projected text.
+- After the verdict, the certified message (the chain's output — thinking first, then text) is projected in one burst; rejected candidates never reach the public stream — a session journal, when one is enabled, keeps them for audit.
 - `ModelCallEndEvent` still fires live (usage only) and may precede the certified content — assemble text on `TextBlockEnd` / `AgentResultEvent`, never on `ModelCallEnd`.
 - Agents without a gate are byte-for-byte unchanged: live token streaming stays, no gate events appear.
 
 The `final_answer.retry` telemetry event carries only `retryCount` and `finishReason`, never candidate text. The `CUSTOM` channel always bypasses the guard, so by convention it carries narrative progress only — never answer content.
 
+#### Retry transcript and history
+
+A retry puts the rejected draft and the gate's feedback pending on the call's state — execution state, not conversation. Every model request of the retry carries them, appended behind the request and marked synthetic (`agentscope_synthetic`) like the structured-output reminder, so the request still ends with a user turn. The context never holds them and no `onReasoning` middleware sees them; a context builder counts them as fixed input. The certified answer clears them, so the session history holds what was delivered: the question, the tool rounds, the answer. They stay pending only while the turn is unfinished: after a suspension (a hook or middleware stop included), a cancel, or a shutdown, the call that goes on with the turn still carries them. A call that ends any other way — completed, failed, or interrupted by the user — clears them, as does a user message passed to a call.
+
 #### Interaction with structured output
 
-`call(msgs, MyClass.class)` exits pass the gate like any other, and the exit's JSON contract always survives the verdict: a gate error fails the whole structured call (never a silent fallback re-run of the model), whatever is accepted — the model's payload or a gate replacement — is re-validated against the schema (a replacement breaking the contract fails the call), and a retry round must produce the structured answer again, so a plain-text round can never settle as the typed result.
+`call(msgs, MyClass.class)` exits pass the gate like any other, and the exit's JSON contract always survives the verdict: a gate error fails the whole structured call (never a silent fallback re-run of the model), and a gate replacement is validated against the schema — a replacement breaking the contract fails the call. A retry round must produce the structured answer again, so a plain-text round can never settle as the typed result.
 
 #### Chain semantics
 
 Multiple gates stack, consulted sequentially in `order()` sequence (higher first; registration order within ties):
 
 - **Working draft feeds forward.** Each gate receives the current working draft: the chain head sees the model's original, later gates see their predecessors' replacements.
-- **Vetoes never short-circuit.** Every gate is consulted — including on the round that trips the fuse — and all feedback of a round is collected in chain order; one round with multiple vetoes counts as a single retry. The retry writes the model's **original** draft plus the merged feedback to memory, and re-enters reasoning ignoring `maxIters`.
+- **Vetoes never short-circuit.** Every gate is consulted — including on the round that trips the fuse — and all feedback of a round is collected in chain order; one round with multiple vetoes counts as a single retry. The retry leaves the model's **original** draft plus the merged feedback pending for the retry round, and re-enters reasoning ignoring `maxIters`.
 - **Dead rounds are discarded whole.** A replacement accepted by a later gate on a vetoed round is fed forward for judging but thrown away at round end.
 - **Two valid orderings — not both at once.** Transforms first + veto gates last: the veto certifies exactly what ships (best for compliance sign-off). Veto gates first + transforms last: the veto judges the model's own words (cleanest correction loop; transforms must then be deterministic assembly, not semantic rewrites). Mixing both would need unbounded re-review loops; the framework does not offer them.
-- **Fail closed.** A gate error fails the whole call — never a silent pass. The framework fuse honors at most 10 retries per call (not configurable): the 11th veto terminates the call with an error and zero delivery. Graceful exhaustion fallback comes from a gate managing its own budget via `input.retryCount()`.
+- **Fail closed.** A gate error fails the whole call — never a silent pass. The framework fuse honors at most 10 retries per turn (not configurable): the 11th veto terminates the call with an error and zero delivery. The count survives the suspensions and handed-off model calls a turn may span. Graceful exhaustion fallback comes from a gate managing its own budget via `input.retryCount()`. The framework bounds a gate's retries, not its latency: a gate bounds its own, and an interrupt requested while a gate deliberates is honored at the verdict boundary.
 
-Purely observational uses (logging, metrics, audit) should not implement the hook — the event stream and invocation journal already serve them, and becoming a gate sacrifices real-time streaming for nothing. If you only want intermediate-round text suppressed without a verdict, register [`FinalAnswerFilterMiddleware`](#finalanswerfiltermiddleware) on a gate-free agent. `input.retryCount()` reports the retries already honored in this call (reset across calls; parallel calls keep separate budgets), and `input.cumulativeUsage()` sums the token usage of every attempt.
+Purely observational uses (logging, metrics, audit) should not implement the hook — the event stream and invocation journal already serve them, and becoming a gate sacrifices real-time streaming for nothing. If you only want intermediate-round text suppressed without a verdict, register [`FinalAnswerFilterMiddleware`](#finalanswerfiltermiddleware) on a gate-free agent. `input.retryCount()` reports the retries the turn already honored, and `input.cumulativeUsage()` sums the token usage of this call's attempts.
 
 ### Reading RuntimeContext
 

@@ -28,9 +28,10 @@ import io.agentscope.core.model.ChatUsage;
  *                        embedded in the same assistant message, which is equally a
  *                        candidate; the returnDirect exit's candidate is the closing
  *                        message assembled by the framework (may contain non-text blocks)
- * @param retryCount      retries already honored in this call; 0 for the first candidate,
- *                        +1 per honored retry (a round with multiple vetoes counts once),
- *                        reset across calls
+ * @param retryCount      retries the turn already honored; 0 for the first candidate,
+ *                        +1 per honored retry (a round with multiple vetoes counts once). The
+ *                        count carries across the suspensions and handed-off model calls a turn
+ *                        may span, and resets when a new user message starts a turn
  * @param cumulativeUsage usage accumulated over all attempts of this call, not lost across
  *                        retries; {@code null} when the provider reports none
  * @param finishReason    which exit produced this output, see {@link FinishReason}

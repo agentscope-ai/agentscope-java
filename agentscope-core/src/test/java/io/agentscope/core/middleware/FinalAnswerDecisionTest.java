@@ -44,6 +44,13 @@ class FinalAnswerDecisionTest {
                 .build();
     }
 
+    private static Msg msg(MsgRole role, String text) {
+        return Msg.builder()
+                .role(role)
+                .content(List.of(TextBlock.builder().text(text).build()))
+                .build();
+    }
+
     @Test
     @DisplayName("accept() is a shared plain accept without replacement")
     void plainAcceptIsSharedSingleton() {
@@ -58,11 +65,40 @@ class FinalAnswerDecisionTest {
     @Test
     @DisplayName("accept(replacement) carries the replacement")
     void acceptWithReplacementCarriesIt() {
-        Msg replacement = msg("rewritten");
+        Msg replacement = msg(MsgRole.ASSISTANT, "rewritten");
         FinalAnswerDecision decision = FinalAnswerDecision.accept(replacement);
         assertEquals(FinalAnswerDecision.Kind.ACCEPT, decision.kind());
         assertSame(replacement, decision.replacement());
         assertTrue(decision.retryMessages().isEmpty());
+    }
+
+    @Test
+    @DisplayName("factories reject a message that would break the transcript's roles")
+    void factoriesRejectMessagesOfAnotherRole() {
+        // The replacement is memorized as the turn's answer: it must be the assistant's.
+        for (MsgRole role : List.of(MsgRole.USER, MsgRole.SYSTEM, MsgRole.TOOL)) {
+            IllegalArgumentException error =
+                    assertThrows(
+                            IllegalArgumentException.class,
+                            () -> FinalAnswerDecision.accept(msg(role, "x")));
+            assertTrue(
+                    error.getMessage().contains("ASSISTANT"),
+                    "the failure names the required role: " + error.getMessage());
+        }
+        // Feedback stands between the rejected draft and the model's next turn: it must be
+        // the user's, or two assistant turns (or an orphan tool message) would sit in a row.
+        for (MsgRole role : List.of(MsgRole.ASSISTANT, MsgRole.SYSTEM, MsgRole.TOOL)) {
+            IllegalArgumentException single =
+                    assertThrows(
+                            IllegalArgumentException.class,
+                            () -> FinalAnswerDecision.retry(msg(role, "x")));
+            assertTrue(single.getMessage().contains("USER"));
+            IllegalArgumentException list =
+                    assertThrows(
+                            IllegalArgumentException.class,
+                            () -> FinalAnswerDecision.retry(List.of(msg("fine"), msg(role, "x"))));
+            assertTrue(list.getMessage().contains("USER"));
+        }
     }
 
     @Test

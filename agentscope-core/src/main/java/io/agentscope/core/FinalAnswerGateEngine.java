@@ -23,9 +23,19 @@ import io.agentscope.core.event.TextBlockStartEvent;
 import io.agentscope.core.event.ThinkingBlockDeltaEvent;
 import io.agentscope.core.event.ThinkingBlockEndEvent;
 import io.agentscope.core.event.ThinkingBlockStartEvent;
+import io.agentscope.core.event.ToolCallDeltaEvent;
+import io.agentscope.core.event.ToolCallEndEvent;
+import io.agentscope.core.event.ToolCallStartEvent;
+import io.agentscope.core.event.ToolProgressEvent;
+import io.agentscope.core.event.ToolResultDataDeltaEvent;
+import io.agentscope.core.event.ToolResultEndEvent;
+import io.agentscope.core.event.ToolResultStartEvent;
+import io.agentscope.core.event.ToolResultTextDeltaEvent;
 import io.agentscope.core.journal.InvocationRecorder;
 import io.agentscope.core.message.GenerateReason;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.middleware.FinalAnswerDecision;
@@ -34,6 +44,7 @@ import io.agentscope.core.middleware.FinishReason;
 import io.agentscope.core.middleware.MiddlewareBase;
 import io.agentscope.core.model.ChatUsage;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -47,8 +58,8 @@ import reactor.core.publisher.Mono;
  * Per-call terminal stage of every agent call: referees the registered gate
  * chain — never itself a gate, hosting the accept landing for all three exits
  * (an empty chain releases immediately). Carries the chain's per-call state
- * and logic — retry count, cumulative usage, round correlation, and the
- * certified-delivery pipeline (chain consultation, retry re-entry, audit,
+ * and logic — the turn's retry count, cumulative usage, round correlation, and the
+ * certified-delivery pipeline (chain consultation, retry re-entry and its transcript, audit,
  * projection).
  *
  * <p>Holds exactly two dependencies, both explicit at construction: the frozen gate
@@ -87,15 +98,6 @@ final class FinalAnswerGateEngine {
      */
     private final ReActAgent.CallExecution execution;
 
-    /**
-     * Retries honored in this call (a round with multiple vetoes counts once). The
-     * 11th veto trips the fuse and fails the whole call closed — zero delivery,
-     * the rejected draft still reaching the journal audit — so a looping
-     * gate can never spin the call forever nor force uncertified content out. Not
-     * configurable on purpose; graceful exhaustion fallback is a gate's own job.
-     */
-    int retryCount;
-
     /** Usage accumulated across all model calls of this call, fed to the gates. */
     ChatUsage cumulativeUsage;
 
@@ -105,7 +107,23 @@ final class FinalAnswerGateEngine {
      */
     String lastReplyId;
 
-    /** Hard cap on honored retries per call; the 11th veto fails closed. */
+    /**
+     * Whether this call exposes the synthetic structured-output tool: the fallback path of a
+     * typed call, where that tool's call arguments are the final-answer candidate.
+     */
+    private boolean structuredOutputTool;
+
+    /**
+     * Marks this call as exposing the synthetic structured-output tool, whose lifecycle is then
+     * kept off the public stream like any answer content.
+     *
+     * @param exposed whether the tool takes part in this call
+     */
+    void structuredOutputTool(boolean exposed) {
+        this.structuredOutputTool = exposed;
+    }
+
+    /** Hard cap on honored retries per turn; the 11th veto fails closed. */
     private static final int RETRY_LIMIT = 10;
 
     /** Placeholder event emitted at the start of each final-answer consultation. */
@@ -142,23 +160,64 @@ final class FinalAnswerGateEngine {
     }
 
     /**
-     * Forwards one event to the public stream, withholding live answer content while
-     * the gate is active: {@code TextBlock*} / {@code ThinkingBlock*} events are
-     * dropped, not buffered — nothing can leak on cancel or error, and no round
-     * (terminal or intermediate) is distinguishable at publish time. Certified content
-     * reaches the public stream only through the post-verdict projection ({@link
-     * #project}), which publishes via the underlying {@code execution.publishEvent}
-     * directly, not through this guard. {@code CustomEvent}s pass through: by
-     * convention the {@code CUSTOM} channel carries narrative progress only, never
-     * answer content.
+     * Forwards one event to the public stream, withholding what certified delivery keeps off it
+     * while the gate is active. Live answer content — the {@code TextBlock*} / {@code
+     * ThinkingBlock*} lifecycle of every round — is dropped, not buffered: nothing can leak on
+     * cancel or error, and no round (terminal or intermediate) is distinguishable at publish
+     * time. On the fallback path of a typed call the synthetic structured-output tool is
+     * internal: its call arguments are the candidate, so none of its tool events ship. Certified
+     * content reaches the public stream only through the post-verdict projection ({@link
+     * #project}), which publishes via the underlying {@code execution.publishEvent} directly,
+     * not through this guard. {@code CustomEvent}s pass through: by convention the {@code
+     * CUSTOM} channel carries narrative progress only, never answer content.
      *
      * @param event the event about to reach the public stream
      */
     void publishEvent(AgentEvent event) {
-        if (active() && isLiveAnswerContent(event)) {
+        if (active() && withheld(event)) {
             return;
         }
         execution.publishEvent(event);
+    }
+
+    /** What a gate-active call keeps off the public stream. */
+    private boolean withheld(AgentEvent event) {
+        return isLiveAnswerContent(event)
+                || (structuredOutputTool
+                        && ReActAgent.STRUCTURED_OUTPUT_TOOL_NAME.equals(toolCallName(event)));
+    }
+
+    /**
+     * The tool call name a tool lifecycle event reports, or {@code null} for any other event.
+     *
+     * @param event the event to read
+     */
+    private static String toolCallName(AgentEvent event) {
+        if (event instanceof ToolCallStartEvent toolCall) {
+            return toolCall.getToolCallName();
+        }
+        if (event instanceof ToolCallDeltaEvent toolCall) {
+            return toolCall.getToolCallName();
+        }
+        if (event instanceof ToolCallEndEvent toolCall) {
+            return toolCall.getToolCallName();
+        }
+        if (event instanceof ToolResultStartEvent toolResult) {
+            return toolResult.getToolCallName();
+        }
+        if (event instanceof ToolResultTextDeltaEvent toolResult) {
+            return toolResult.getToolCallName();
+        }
+        if (event instanceof ToolResultDataDeltaEvent toolResult) {
+            return toolResult.getToolCallName();
+        }
+        if (event instanceof ToolResultEndEvent toolResult) {
+            return toolResult.getToolCallName();
+        }
+        if (event instanceof ToolProgressEvent progress) {
+            return progress.getToolCallName();
+        }
+        return null;
     }
 
     /**
@@ -193,23 +252,24 @@ final class FinalAnswerGateEngine {
      * {@link #RETRY_LIMIT} retries are already honored, a vetoed round fails the
      * call closed (every gate still consulted; the rejected draft still reaches
      * the audit trail).
-     *
-     * @param candidate the final-answer candidate to consult about
-     * @param finishReason which exit produced the candidate
-     * @return the round's combined decision: retry with the merged feedback, or
-     *     accept of the chain's working draft (carried as the replacement when
-     *     any gate transformed it)
      */
     private Mono<FinalAnswerDecision> ask(Msg candidate, FinishReason finishReason) {
         if (!active()) {
             return Mono.just(FinalAnswerDecision.accept());
         }
         execution.publishEvent(new CustomEvent(REVIEWING_EVENT));
-        // Defer so a gate throwing synchronously surfaces as onError inside the
-        // returned chain (fail-closed through the callers' error mapping), not as
-        // an assembly-time exception that bypasses it.
         return Mono.defer(
-                () -> consult(0, candidate, false, new ArrayList<>(), candidate, finishReason));
+                        () ->
+                                consult(
+                                        0,
+                                        candidate,
+                                        false,
+                                        new ArrayList<>(),
+                                        candidate,
+                                        finishReason))
+                // Verdict boundary: an interrupt issued while a gate deliberated is honored before
+                // anything is applied or ships.
+                .flatMap(decision -> execution.checkInterrupted().thenReturn(decision));
     }
 
     /**
@@ -218,7 +278,7 @@ final class FinalAnswerGateEngine {
      * @param working the working draft the next gate receives
      * @param vetoed whether an earlier gate already vetoed this round
      * @param feedback retry messages collected so far, in chain order
-     * @param original the model's original draft; what a retry writes to memory
+     * @param original the model's original draft; what a retry hands back to the model
      */
     private Mono<FinalAnswerDecision> consult(
             int index,
@@ -229,12 +289,9 @@ final class FinalAnswerGateEngine {
             FinishReason finishReason) {
         if (index >= gates.size()) {
             if (vetoed) {
-                // The fuse is checked only after the whole chain has been consulted —
-                // vetoes never short-circuit, so the failing round still collected
-                // every gate's feedback first.
-                if (retryCount >= RETRY_LIMIT) {
+                if (retriesHonored() >= RETRY_LIMIT) {
                     log.warn("Final-answer retry limit ({}) reached; failing closed", RETRY_LIMIT);
-                    observeRejected(original);
+                    observeRejected(original, retriesHonored());
                     return Mono.error(
                             new IllegalStateException(
                                     "Final-answer retry limit ("
@@ -249,14 +306,16 @@ final class FinalAnswerGateEngine {
                             : FinalAnswerDecision.accept(working));
         }
         FinalAnswerInput input =
-                new FinalAnswerInput(working, retryCount, cumulativeUsage, finishReason);
-        return gates.get(index)
-                .onFinalAnswer(execution.rc, input)
+                new FinalAnswerInput(working, retriesHonored(), cumulativeUsage, finishReason);
+        // Deferred, so a gate throwing before returning its Mono — a decision built with a
+        // message of the wrong role does — fails inside this chain and is audited like any
+        // other gate failure.
+        return Mono.defer(() -> gates.get(index).onFinalAnswer(execution.rc, input))
                 .onErrorResume(
                         error -> {
                             // A failing gate leaves the same audit trace as a veto or a
                             // tripped fuse: the candidate it was certifying.
-                            observeRejected(original);
+                            observeRejected(original, retriesHonored());
                             return Mono.error(error);
                         })
                 .defaultIfEmpty(FinalAnswerDecision.accept())
@@ -277,26 +336,19 @@ final class FinalAnswerGateEngine {
     }
 
     /**
-     * Applies the final-answer gate: on accept the chain's output (normalized for
-     * the exit) is written to memory, its certified content is projected to the
-     * public stream, and the message is returned; on retry the original candidate
-     * plus the merged feedback are written and reasoning re-enters with {@code
-     * ignoreMaxIters} — the retry fuse is the framework's only iteration bound on
-     * that path. Gate errors fail the call (fail closed).
-     *
-     * <p>An async transform is applied to the accepted message before it is memorized,
-     * projected, and returned, and a {@code replyId} correlates the certified projection
-     * (the returnDirect exit passes its own; {@code null} means the current round's
-     * model-call reply id). Gate errors are marked per the exit's default policy ({@link
-     * #marksGateErrors}).
+     * Applies the final-answer gate. On accept the chain's output, normalized for the exit by
+     * {@code acceptTransform}, is written to memory, the pending retry transcript is cleared, and
+     * the certified content is projected; on retry the rejected draft plus the merged feedback are
+     * left pending on the state and reasoning re-enters with {@code ignoreMaxIters}. Gate errors
+     * fail the call.
      *
      * @param candidate the final-answer candidate
-     * @param iter the reasoning iteration the candidate came from; a retry
-     *     re-enters at {@code iter + 1}
+     * @param iter the reasoning iteration the candidate came from; a retry re-enters at {@code
+     *     iter + 1}
      * @param finishReason which exit produced the candidate
-     * @param acceptTransform async transform of the accepted message; emits
-     *     exactly one message
-     * @param replyId reply id correlating the certified projection, or {@code null}
+     * @param acceptTransform async transform of the accepted message; emits exactly one message
+     * @param replyId reply id correlating the certified projection, or {@code null} for the
+     *     current round's model-call reply id
      * @return the accepted (transformed, possibly replaced) message
      */
     Mono<Msg> gate(
@@ -315,31 +367,18 @@ final class FinalAnswerGateEngine {
     }
 
     /**
-     * Same as {@link #gate(Msg, int, FinishReason, Function, String)}, with the
-     * gate-error marking decided by the caller instead of the exit's default
-     * policy. The transform runs after the verdict, before the memory write: the
-     * returnDirect exit stamps its close contract onto the message, the summary
-     * exit runs its PostSummary hook and re-stamps the exit's {@code
-     * GenerateReason}; the transformed message — not the raw accepted one — is
-     * what the session keeps, the public stream is projected, and the caller
-     * receives.
-     *
-     * <p>Gate-raised failures (consultation and retry re-entry) are marked as
-     * gate errors where a downstream fallback would otherwise consume them: the
-     * {@code MAX_ITERATIONS} exit marks by default so {@code handleSummaryError}
-     * rethrows instead of degrading the call into an error summary, and the
-     * native structured-output exit marks explicitly so its synthetic-tool
-     * fallback rethrows instead of re-running the model. Transform failures are
-     * never marked: they keep their exit's own error semantics.
+     * Same as {@link #gate(Msg, int, FinishReason, Function, String)}, with the gate-error
+     * marking decided by the caller instead of the exit's default policy. A {@link GateError} is
+     * what tells an exit's fallback — {@code handleSummaryError}, the native structured-output
+     * fallback — to rethrow a gate failure instead of consuming it.
      *
      * @param candidate the final-answer candidate
      * @param iter the reasoning iteration the candidate came from
      * @param finishReason which exit produced the candidate
-     * @param acceptTransform async transform of the accepted message; emits
-     *     exactly one message
+     * @param acceptTransform async transform of the accepted message; emits exactly one message
      * @param replyId reply id correlating the certified projection, or {@code null}
-     * @param markGateErrors whether gate-raised failures are wrapped as {@link
-     *     GateError} for the exit's error consumers
+     * @param markGateErrors whether gate-raised failures are wrapped as {@link GateError} for the
+     *     exit's error consumers
      * @return the accepted (transformed, possibly replaced) message
      */
     Mono<Msg> gate(
@@ -353,32 +392,16 @@ final class FinalAnswerGateEngine {
     }
 
     /**
-     * Same as {@link #gate(Msg, int, FinishReason, Function, String, boolean)},
-     * additionally reporting each settled round to {@code reasoningApplied} once its
-     * outcome is in memory: the landed message on accept, {@code null} on retry — only
-     * the rejected draft and feedback were written. A report precedes everything that
-     * follows from its round (the certified projection, the retry re-entry), so the
-     * exit's bookkeeping never runs ahead of what the session keeps, nor behind a model
-     * call it may have to release. {@code null} disables the report.
+     * Same as {@link #gate(Msg, int, FinishReason, Function, String, boolean)}, additionally
+     * reporting each settled round to {@code reasoningApplied} — the landed message on accept,
+     * {@code null} on retry — before anything follows from it (the certified projection, the
+     * retry re-entry). Only the reasoning loop's own terminal exit reports: its rounds are model
+     * decisions, and the report is what settles a resumed (handed-off) model call. {@code null}
+     * disables the report.
      *
-     * <p>Only the reasoning loop's own terminal exit passes its bookkeeping here: its
-     * rounds are model decisions, so the report settles a resumed (handed-off) model
-     * call — on accept it checkpoints the call with, and preserves, the certified
-     * message rather than the pre-verdict candidate; on a veto it releases the call
-     * before the retry round needs the model again. The other exits are not model
-     * answers.
-     *
-     * @param candidate the final-answer candidate
-     * @param iter the reasoning iteration the candidate came from
-     * @param finishReason which exit produced the candidate
-     * @param acceptTransform async transform of the accepted message; emits
-     *     exactly one message
-     * @param replyId reply id correlating the certified projection, or {@code null}
-     * @param markGateErrors whether gate-raised failures are wrapped as {@link
-     *     GateError} for the exit's error consumers
-     * @param reasoningApplied the exit's round bookkeeping — its reasoning iteration and
-     *     settled outcome — or {@code null} to disable the report
-     * @return the accepted (transformed, possibly replaced) message
+     * <p>A failing {@code acceptTransform} counts as a gate error when the accepted message is a
+     * gate replacement — a replacement breaking the exit's contract fails closed. The model's own
+     * candidate keeps the exit's error semantics, so an invalid model output may still fall back.
      */
     Mono<Msg> gate(
             Msg candidate,
@@ -388,14 +411,7 @@ final class FinalAnswerGateEngine {
             String replyId,
             boolean markGateErrors,
             BiFunction<Integer, Msg, Mono<Void>> reasoningApplied) {
-        // Verdict boundary: an interrupt issued while a gate deliberated is honored here,
-        // before any verdict is applied or anything ships.
-        return markedForExit(
-                        ask(candidate, finishReason)
-                                .flatMap(
-                                        decision ->
-                                                execution.checkInterrupted().thenReturn(decision)),
-                        markGateErrors)
+        return markedForExit(ask(candidate, finishReason), markGateErrors)
                 .flatMap(
                         decision -> {
                             if (decision.isRetry()) {
@@ -408,18 +424,15 @@ final class FinalAnswerGateEngine {
                                                 reasoningApplied),
                                         markGateErrors);
                             }
-                            Msg accepted =
-                                    decision.replacement() != null
-                                            ? decision.replacement()
-                                            : candidate;
+                            boolean replaced = decision.replacement() != null;
                             return acceptTransform
-                                    .apply(accepted)
+                                    .apply(replaced ? decision.replacement() : candidate)
+                                    .onErrorMap(
+                                            error ->
+                                                    replaced && markGateErrors
+                                                            ? new GateError(error)
+                                                            : error)
                                     .flatMap(
-                                            // The landing is gate-owned: where the exit
-                                            // requires it, its failures are marked so no
-                                            // fallback consumes them. Transform failures
-                                            // stay unmarked and keep the exit's own
-                                            // semantics.
                                             result ->
                                                     markedForExit(
                                                             land(
@@ -433,10 +446,11 @@ final class FinalAnswerGateEngine {
     }
 
     /**
-     * Lands an accepted message — the single accept landing of every exit: writes it
-     * to memory, reports the settled round to the exit's bookkeeping, projects its
-     * certified content, and returns it. The report sits between the two by design: the
-     * bookkeeping sees the message the session keeps, and nothing ships ahead of it.
+     * Lands an accepted message — the single accept landing of every exit: clears the
+     * pending retry transcript it settles, writes the message to memory, reports the settled
+     * round to the exit's bookkeeping, projects its certified content, and returns it.
+     * The report sits between the two by design: the bookkeeping sees the message the
+     * session keeps, and nothing ships ahead of it.
      *
      * @param result the transformed accepted message to land
      * @param iter the reasoning iteration the round came from
@@ -453,6 +467,9 @@ final class FinalAnswerGateEngine {
             BiFunction<Integer, Msg, Mono<Void>> reasoningApplied) {
         return Mono.defer(
                 () -> {
+                    // The certified answer settles the retry it took: nothing of it stays
+                    // pending, and what was delivered is what the session keeps.
+                    execution.state.setFinalAnswerRetry(null);
                     execution.state.contextMutable().add(result);
                     // Chained, not thenReturn: the projection must wait for the report.
                     return roundApplied(reasoningApplied, iter, result)
@@ -490,13 +507,9 @@ final class FinalAnswerGateEngine {
     }
 
     /**
-     * Returns whether gate-raised errors at this exit are marked as {@link
-     * GateError} by default: the {@code MAX_ITERATIONS} exit is the only one
-     * whose errors a fallback ({@code handleSummaryError}) would otherwise
-     * consume into an error summary; the other exits have no such handler, so
-     * their errors keep propagating unwrapped. The native structured-output
-     * exit overrides this explicitly — its fallback must not re-run the model
-     * past a gate verdict.
+     * Returns whether gate-raised errors at this exit are marked as {@link GateError} by default.
+     * Only the {@code MAX_ITERATIONS} exit has a fallback that would otherwise consume them into
+     * an error summary; the exits in a native structured call mark explicitly instead.
      */
     private static boolean marksGateErrors(FinishReason finishReason) {
         return finishReason == FinishReason.MAX_ITERATIONS;
@@ -508,18 +521,10 @@ final class FinalAnswerGateEngine {
     }
 
     /**
-     * Applies a retry decision: counts the retry (a multi-veto round counts
-     * once), emits the observation event, audits the rejected original to the
-     * invocation journal, writes the original — never a gate's rewrite — plus
-     * the merged feedback (chain order) to memory, reports the settled round to
-     * the exit's bookkeeping, and re-enters reasoning.
-     *
-     * @param candidate the rejected final-answer candidate
-     * @param decision the retry decision carrying the merged feedback
-     * @param iter the reasoning iteration to re-enter from
-     * @param finishReason exit that produced the rejected candidate
-     * @param reasoningApplied the exit's round bookkeeping, or {@code null}
-     * @return the final answer produced by the re-entered reasoning
+     * Applies a retry decision: emits the observation event, audits the rejected draft, leaves it
+     * — never a gate's rewrite — plus the merged feedback pending on the state, reports the
+     * settled round, and re-enters reasoning. The transcript is execution state, not
+     * conversation: every model request of the retry carries it, the context never does.
      */
     private Mono<Msg> applyRetry(
             Msg candidate,
@@ -527,20 +532,107 @@ final class FinalAnswerGateEngine {
             int iter,
             FinishReason finishReason,
             BiFunction<Integer, Msg, Mono<Void>> reasoningApplied) {
-        retryCount++;
+        int retry = retriesHonored() + 1;
         log.info(
                 "Final answer rejected by gate middleware (retry {}, finishReason={})",
-                retryCount,
+                retry,
                 finishReason);
         execution.publishEvent(
                 new CustomEvent(
                         RETRY_EVENT,
-                        Map.of("retryCount", retryCount, "finishReason", finishReason.name())));
-        observeRejected(candidate);
-        execution.state.contextMutable().add(candidate);
-        execution.state.contextMutable().addAll(decision.retryMessages());
+                        Map.of("retryCount", retry, "finishReason", finishReason.name())));
+        observeRejected(candidate, retry);
+        execution.state.setFinalAnswerRetry(pendingTranscript(candidate, decision));
         return roundApplied(reasoningApplied, iter, null)
                 .then(execution.retryFromReasoning(iter + 1));
+    }
+
+    /**
+     * Returns the retries the turn already cost: one transcript round per honored veto, across
+     * every call that went on with the turn. A resumed call continues the count, so the fuse
+     * cannot be outwaited by handing work off, and the retry count a gate sees stays meaningful.
+     */
+    private int retriesHonored() {
+        List<Msg> pending = execution.state.getFinalAnswerRetry();
+        return pending == null
+                ? 0
+                : (int)
+                        pending.stream()
+                                .filter(message -> message.getRole() == MsgRole.ASSISTANT)
+                                .count();
+    }
+
+    /**
+     * Returns the transcript this veto leaves pending: the rounds already pending, then this
+     * round's rejected draft and its merged feedback (chain order). A round without feedback
+     * carries a bare rejection notice, so every retry request still ends with a user turn.
+     */
+    private List<Msg> pendingTranscript(Msg candidate, FinalAnswerDecision decision) {
+        List<Msg> transcript = new ArrayList<>();
+        List<Msg> pending = execution.state.getFinalAnswerRetry();
+        if (pending != null) {
+            transcript.addAll(pending);
+        }
+        transcript.add(rejectedDraft(candidate));
+        List<Msg> feedback = decision.retryMessages();
+        if (feedback.isEmpty()) {
+            transcript.add(
+                    injectedFeedback(
+                            Msg.builder()
+                                    .role(MsgRole.USER)
+                                    .name("system")
+                                    .textContent(
+                                            "<system-reminder>\n"
+                                                    + "Your previous answer was rejected by"
+                                                    + " the final-answer gate and was not"
+                                                    + " delivered. Answer the user's request"
+                                                    + " again.\n"
+                                                    + "</system-reminder>")
+                                    .build()));
+        } else {
+            feedback.forEach(message -> transcript.add(injectedFeedback(message)));
+        }
+        return List.copyOf(transcript);
+    }
+
+    /**
+     * Returns {@code candidate} as the request carries it while the retry is pending. A
+     * returnDirect closing message also loses the exit's marks — rejected, it is no longer a
+     * delivered tool result.
+     *
+     * @param candidate the rejected final-answer candidate
+     * @return a request-only copy of the candidate
+     */
+    private static Msg rejectedDraft(Msg candidate) {
+        Map<String, Object> metadata = new HashMap<>(candidate.getMetadata());
+        metadata.remove(MessageMetadataKeys.TOOL_RETURN_DIRECT);
+        metadata.remove(Msg.METADATA_GENERATE_REASON);
+        return requestOnly(candidate, metadata);
+    }
+
+    /**
+     * Returns {@code feedback} as the request carries it while the retry is pending: the
+     * framework writes it into the request, not the user.
+     *
+     * @param feedback a message the gate injected behind the rejected draft
+     * @return a request-only copy of the feedback
+     */
+    private static Msg injectedFeedback(Msg feedback) {
+        return requestOnly(feedback, new HashMap<>(feedback.getMetadata()));
+    }
+
+    /**
+     * Returns {@code message} with {@code metadata} and the synthetic mark: like every
+     * framework reminder, the transcript belongs to the request alone, never to the
+     * conversation, and consumers that separate the two read the mark.
+     *
+     * @param message the message to copy
+     * @param metadata the copy's metadata
+     * @return the request-only copy
+     */
+    private static Msg requestOnly(Msg message, Map<String, Object> metadata) {
+        metadata.put(Msg.METADATA_SYNTHETIC, true);
+        return message.withMetadata(metadata);
     }
 
     /**
@@ -561,12 +653,14 @@ final class FinalAnswerGateEngine {
     }
 
     /**
-     * Audits a rejected candidate to the journal only — the public
-     * stream and telemetry payloads never carry it.
+     * Audits a rejected candidate to the journal only — the public stream and telemetry payloads
+     * never carry it.
      *
      * @param candidate the rejected final-answer candidate
+     * @param retry the turn's retry it belongs to: the one just honored, or the one a tripped fuse
+     *     or failing gate cut short
      */
-    private void observeRejected(Msg candidate) {
+    private void observeRejected(Msg candidate, int retry) {
         InvocationRecorder recorder = InvocationRecorder.from(execution.rc);
         if (recorder == null) {
             return;
@@ -575,7 +669,7 @@ final class FinalAnswerGateEngine {
         recorder.observe(
                 new CustomEvent(
                         REJECTED_EVENT,
-                        Map.of("retryCount", retryCount, "text", text == null ? "" : text)));
+                        Map.of("retryCount", retry, "text", text == null ? "" : text)));
     }
 
     /**
@@ -656,23 +750,18 @@ final class FinalAnswerGateEngine {
     }
 
     /**
-     * Marks a summary-path error as gate-raised so {@code handleSummaryError}
-     * rethrows it instead of degrading the call into an error summary.
-     * Idempotent: a gate-raised error (middleware failure, tripped fuse, failed
-     * retry re-entry) is never wrapped twice.
+     * Marks a failure as raised by the gate (consultation, retry re-entry, or a gate
+     * replacement's failed transform). An exit's fallback rethrows a marked failure instead of
+     * consuming it into its own outcome. Idempotent.
      *
      * @param error the error to mark
-     * @return the same error when already gate-raised, otherwise the wrapped error
+     * @return the same error when already marked, otherwise the wrapped error
      */
     private static Throwable markGateError(Throwable error) {
         return error instanceof GateError ? error : new GateError(error);
     }
 
-    /**
-     * Wraps errors raised by the gate at the summary exit so {@code
-     * handleSummaryError} rethrows them instead of degrading the call into an
-     * error summary.
-     */
+    /** Wraps a failure the gate raised, for the exit's fallback to rethrow rather than consume. */
     static final class GateError extends RuntimeException {
         /** Wraps the gate-raised cause. */
         GateError(Throwable cause) {

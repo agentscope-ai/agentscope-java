@@ -423,13 +423,13 @@ public class EventObservationMiddleware implements MiddlewareBase {
 
 合规审查、PII 脱敏、格式校验、兜底改写——都想在最终答案**交付之前**过目。`onFinalAnswer` 就是这道关卡：每当一个输出即将成为本次调用的最终答案，门禁 middleware 会被先行问询，并对「交付什么」持有终审权。
 
-三个出口都会过门禁——正常结束、maxIters 之后的强制摘要、以及 returnDirect 直出——通过 `input.finishReason()` 区分（`FINAL_ANSWER` / `MAX_ITERATIONS` / `RETURN_DIRECT`）。中断类出口（HITL 挂起、acting 停止）从不过门禁。returnDirect 候选既可由入参的 finish reason 识别，也可由候选消息自身的 `TOOL_RETURN_DIRECT` 生成原因识别——信任自己工具代码的门可以按出口直接放行。
+三个出口都会过门禁——正常结束、maxIters 之后的强制摘要、以及 returnDirect 直出——通过 `input.finishReason()` 区分（`FINAL_ANSWER` / `MAX_ITERATIONS` / `RETURN_DIRECT`）。钩子或中间件请求的停止（含 acting 停止）从不过门禁，摘要模型自身失败时框架写出的错误摘要也不过。returnDirect 候选既可由入参的 finish reason 识别，也可由候选消息自身的 `TOOL_RETURN_DIRECT` 生成原因识别——信任自己工具代码的门可以按出口直接放行。
 
 决定权完全在你：
 
 - `FinalAnswerDecision.accept()` —— 候选成立，原样交付；
-- `FinalAnswerDecision.accept(replacement)` —— 交付给定的消息：replacement 会前喂给后续门禁，若本轮被接受，则作为链产出写入记忆并交付；
-- `FinalAnswerDecision.retry(msgs)` —— 候选不成立：模型的原稿加上你的反馈进入上下文，推理重跑。门禁空完成按纯 accept 计。
+- `FinalAnswerDecision.accept(replacement)` —— 交付给定的 assistant 消息：replacement 会前喂给后续门禁，若本轮被接受，则作为链产出写入记忆并交付；
+- `FinalAnswerDecision.retry(msgs)` —— 候选不成立：模型的原稿连同你的反馈（user 角色消息）回给模型，推理重跑。门禁空完成按纯 accept 计。
 
 ```java
 public class ComplianceGate implements MiddlewareBase {
@@ -457,33 +457,38 @@ public class ComplianceGate implements MiddlewareBase {
 
 #### 激活与认证交付
 
-`ON_FINAL_ANSWER` 是模式切换型扩展点：只要有任意 middleware 参与该点，agent 即切换为**认证交付**。参与从不空洞——自动检测只点亮事实上实现了 `onFinalAnswer` 的类，唯一另一条路是显式声明；门就是覆写该钩子的普通 `MiddlewareBase`，参与遵循与其他扩展点相同的 `activePoints()` 契约。该钩子不接收 agent，无状态门因此是纯函数，其实例可安全服务任意多个 agent 与并发调用；跨轮状态应放在 `RuntimeContext` attributes，绝不在门禁字段里。
+`ON_FINAL_ANSWER` 是模式切换型扩展点：只要有任意 middleware 参与该点，agent 即切换为**认证交付**。参与要的是钩子，而不只是声明：自动检测只点亮实现了 `onFinalAnswer` 的类，只有声明而没有钩子（例如该点出现之前写下的 `EnumSet.allOf(ExtensionPoint.class)`）不产生任何影响。门就是覆写该钩子的普通 `MiddlewareBase`，参与遵循与其他扩展点相同的 `activePoints()` 契约。该钩子不接收 agent，无状态门因此是纯函数，其实例可安全服务任意多个 agent 与并发调用；跨轮状态应放在 `RuntimeContext` attributes，绝不在门禁字段里。
 
 认证交付下，公共事件流的行为如下：
 
 - 每一轮的实时 `TextBlock*` / `ThinkingBlock*` 事件被截留——丢弃而非缓冲，取消/出错时无物可泄漏。实时流式是有意牺牲的；用无内容的 `final_answer.reviewing` 自定义事件驱动「审查中…」占位 UI。
-- returnDirect 绑定批次的**工具结果内容**同样被截留——这些输出就是最终答案候选。工具生命周期事件（`ToolResultStart` / `ToolResultEnd`）照常流出，不能短路的批次内容也照常流出。外部 returnDirect 恢复的 `ExternalExecutionResultEvent` 同样只在裁决后发布。
-- 裁决后，认证消息（链产出——思考在前、文本在后）一次性投影；被否决的候选绝不进入公共流——只进入记忆供自我纠正、以及调用日志审计。
+- returnDirect 绑定批次的**工具结果内容**同样被截留——这些输出就是最终答案候选。这个判定按工具的声明提前做出，因此工具失败的批次不会有流式内容补发。工具生命周期事件（`ToolResultStart` / `ToolResultEnd`）照常流出，不能短路的批次内容也照常流出。外部 returnDirect 恢复在结果到达时即记入会话日志，其 `ExternalExecutionResultEvent` 同样只在裁决后发布。
+- `call(msgs, MyClass.class)` 回退到 `generate_response` 工具时，该工具的调用参数就是候选，因此它的工具事件一条都不进公共流；认证后的 payload 以投影文本到达。
+- 裁决后，认证消息（链产出——思考在前、文本在后）一次性投影；被否决的候选绝不进入公共流——启用会话日志时由其审计留存。
 - `ModelCallEndEvent` 仍实时发出（仅用量），可能早于认证内容——文本拼装请依赖 `TextBlockEnd` / `AgentResultEvent`，不要依赖 `ModelCallEnd`。
 - 无门禁的 agent 逐字节不变：实时 token 流保留，不出现门禁事件。
 
 `final_answer.retry` 遥测事件只携带 `retryCount` 与 `finishReason`，绝不携带候选文本。`CUSTOM` 通道始终绕过守卫，因此按约定只承载叙事性进度——绝不承载答案内容。
 
+#### 重试记录与历史
+
+重试把被拒原稿和门禁反馈留在本次调用的状态上——这是执行状态，不是会话。重试期间的每个模型请求都带着它们，附加在请求之后，并像结构化输出提醒一样标记为 synthetic（`agentscope_synthetic`），因此请求仍然以一条 user 消息结尾。上下文里从来没有它们，`onReasoning` 中间件也看不到；上下文构建器把它们算作固定输入。认证答案落地后即清除，因此会话历史只保留已交付的内容：问题、工具轮次、答案。只有尚未结束的一轮会让它们保持待定：挂起（含被钩子或中间件请求停止）、取消或关停之后，继续这一轮的调用仍带着它们。调用以其它任何方式结束——完成、失败、被用户中断——都会清除它们，传给调用的用户消息同样清除。
+
 #### 与结构化输出的交互
 
-`call(msgs, MyClass.class)` 的出口同样过门禁，且出口的 JSON 契约始终在裁决后成立：门禁错误使整个结构化调用失败（绝不静默 fallback 重跑模型）；被接受的内容——模型自己的 payload 或门的 replacement——都会被重新按 schema 校验（破坏契约的 replacement 使调用失败）；重试轮必须重新产出结构化答案，普通文本轮绝不可能作为类型化结果收场。
+`call(msgs, MyClass.class)` 的出口同样过门禁，且出口的 JSON 契约始终在裁决后成立：门禁错误使整个结构化调用失败（绝不静默 fallback 重跑模型）；门的 replacement 会按 schema 校验（破坏契约的 replacement 使调用失败）。重试轮必须重新产出结构化答案，普通文本轮绝不可能作为类型化结果收场。
 
 #### 链式语义
 
 多个门禁叠加时，按 `order()` 顺序（大者在前；同序按注册顺序）依次问询：
 
 - **工作稿前喂。** 每个门收到当前工作稿：链首见模型原稿，后续门见其前驱的 replacement。
-- **否决从不短路。** 每个门都会被咨询——包括触发保险丝的那一轮——本轮全部反馈按链序收集；一轮多个否决只计一次重试。重试写入的是模型**原稿**加合并反馈，并忽略 `maxIters` 重入推理。
+- **否决从不短路。** 每个门都会被咨询——包括触发保险丝的那一轮——本轮全部反馈按链序收集；一轮多个否决只计一次重试。重试把模型**原稿**加合并反馈留作重试轮的待定记录，并忽略 `maxIters` 重入推理。
 - **死轮整体作废。** 被否决轮上后位门接受的 replacement 只前喂评审、轮末丢弃。
 - **两种合法排序——不可兼得。** 头部变换 + 尾部否决：否决门认证的正是要交付的内容（最适合合规签发）。头部否决 + 尾部变换：否决门评审的是模型原话（纠错回路最干净；此时变换必须是确定性拼装，而非语义改写）。两者并存需要无收敛保证的复审循环；框架不提供。
-- **失败闭合。** 门禁错误使整个调用失败——绝不静默放行。框架保险丝每次调用最多兑现 10 次重试（不可配置）：第 11 次否决以错误终止调用、零交付。优雅耗尽兜底来自门禁通过 `input.retryCount()` 自管预算。
+- **失败闭合。** 门禁错误使整个调用失败——绝不静默放行。框架保险丝每一轮最多兑现 10 次重试（不可配置）：第 11 次否决以错误终止调用、零交付。这一轮跨越的挂起和模型调用交接不会让计数归零。优雅耗尽兜底来自门禁通过 `input.retryCount()` 自管预算。框架约束的是门禁的重试次数，而不是它的时延：门禁自管时延；门禁审议期间请求的中断在裁决边界兑现。
 
-纯观察用途（日志、指标、审计）不应实现该钩子——事件流与调用日志已经服务它们，当门用的代价是白白牺牲实时流式。若只需要压制中间轮文本而不需要裁决，请在无门 agent 上注册 [`FinalAnswerFilterMiddleware`](#finalanswerfiltermiddleware)。`input.retryCount()` 报告本次调用已兑现的重试次数（跨调用重置；同一 agent 上的并行调用各自独立计数），`input.cumulativeUsage()` 汇总每次尝试的 token 用量。
+纯观察用途（日志、指标、审计）不应实现该钩子——事件流与调用日志已经服务它们，当门用的代价是白白牺牲实时流式。若只需要压制中间轮文本而不需要裁决，请在无门 agent 上注册 [`FinalAnswerFilterMiddleware`](#finalanswerfiltermiddleware)。`input.retryCount()` 报告这一轮已兑现的重试次数，`input.cumulativeUsage()` 汇总本次调用各次尝试的 token 用量。
 
 ### 读取 RuntimeContext
 

@@ -17,6 +17,7 @@ package io.agentscope.core.agent;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -25,6 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentResultEvent;
+import io.agentscope.core.event.ConfirmResult;
 import io.agentscope.core.event.CustomEvent;
 import io.agentscope.core.event.ExceedMaxItersEvent;
 import io.agentscope.core.event.ExternalExecutionResultEvent;
@@ -40,14 +42,17 @@ import io.agentscope.core.event.ToolResultStartEvent;
 import io.agentscope.core.event.ToolResultTextDeltaEvent;
 import io.agentscope.core.hook.Hook;
 import io.agentscope.core.hook.HookEvent;
+import io.agentscope.core.hook.PostActingEvent;
 import io.agentscope.core.hook.PostReasoningEvent;
 import io.agentscope.core.hook.PostSummaryEvent;
 import io.agentscope.core.journal.InMemoryThreadJournalStore;
+import io.agentscope.core.journal.ThreadInteractions;
 import io.agentscope.core.message.AssistantMessage;
 import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.SystemMessage;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolResultBlock;
@@ -60,6 +65,8 @@ import io.agentscope.core.middleware.FinalAnswerDecision;
 import io.agentscope.core.middleware.FinalAnswerInput;
 import io.agentscope.core.middleware.FinishReason;
 import io.agentscope.core.middleware.MiddlewareBase;
+import io.agentscope.core.middleware.ModelCallInput;
+import io.agentscope.core.middleware.ReasoningInput;
 import io.agentscope.core.model.ChatModelBase;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.ChatUsage;
@@ -67,6 +74,10 @@ import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.permission.PermissionContextState;
 import io.agentscope.core.permission.PermissionDecision;
+import io.agentscope.core.state.AgentState;
+import io.agentscope.core.state.ConflictPolicy;
+import io.agentscope.core.state.InMemoryAgentStateStore;
+import io.agentscope.core.state.State;
 import io.agentscope.core.tool.ToolBase;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.Toolkit;
@@ -90,6 +101,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
 import reactor.core.scheduler.Schedulers;
 
 /**
@@ -260,15 +272,19 @@ class ReActAgentFinalAnswerGateTest {
         }
     }
 
-    /** returnDirect tool whose execution suspends, deferring the result to the caller. */
+    /** Tool whose execution suspends, deferring the result to the caller. */
     private static final class SuspendingTool extends ToolBase {
-        SuspendingTool(String name) {
+        SuspendingTool(String name, boolean returnDirect) {
             super(
                     ToolBase.builder()
                             .name(name)
                             .description(name)
                             .inputSchema(schemaFor())
-                            .returnDirect(true));
+                            .returnDirect(returnDirect));
+        }
+
+        SuspendingTool(String name) {
+            this(name, true);
         }
 
         @Override
@@ -469,39 +485,496 @@ class ReActAgentFinalAnswerGateTest {
     // ==== Retry semantics ====
 
     @Test
-    @DisplayName("rejected candidate and injected reminder enter context; reasoning re-runs")
-    void retryReEntersReasoningWithInjectedMessages() {
-        ScriptedModel model =
-                new ScriptedModel(
-                        List.of(
-                                () -> Flux.just(textResponse("bad answer")),
-                                () -> Flux.just(textResponse("good answer"))));
-        GateRecorder gate = GateRecorder.rejecting("bad", 1);
+    @DisplayName(
+            "the retry transcript reaches the model's requests only — never the conversation —"
+                    + " and is cleared once the answer lands")
+    void retryTranscriptReachesTheModelRequestsOnly() {
+        GeneratorModel model =
+                new GeneratorModel(
+                        messages ->
+                                messages.size() == 1
+                                        ? Flux.just(textResponse("bad answer"))
+                                        : Flux.just(textResponse("good answer")));
+        // What the call's state held at each consultation, in order.
+        List<List<Msg>> pendingAtConsultation = new CopyOnWriteArrayList<>();
+        List<Integer> conversationSizeAtConsultation = new CopyOnWriteArrayList<>();
+        MiddlewareBase gate =
+                new MiddlewareBase() {
+                    @Override
+                    public Mono<FinalAnswerDecision> onFinalAnswer(
+                            RuntimeContext ctx, FinalAnswerInput input) {
+                        pendingAtConsultation.add(ctx.getAgentState().getFinalAnswerRetry());
+                        conversationSizeAtConsultation.add(ctx.getAgentState().getContext().size());
+                        return Mono.just(
+                                "bad answer".equals(input.candidate().getTextContent())
+                                        ? FinalAnswerDecision.retry(
+                                                reminder("Please fix the answer."))
+                                        : FinalAnswerDecision.accept());
+                    }
+                };
         ReActAgent agent = baseBuilder(model).middleware(gate).build();
 
         Msg result = agent.call(List.of(new UserMessage("hi"))).block(TIMEOUT);
 
         assertEquals("good answer", result.getTextContent());
-        assertEquals(2, model.callCount());
-        assertEquals(List.of(0, 1), gate.retryCounts());
+        assertEquals(2, model.rounds.size());
+        assertNull(
+                pendingAtConsultation.get(0),
+                "nothing is pending while the first candidate is judged");
         assertEquals(
-                List.of(FinishReason.FINAL_ANSWER, FinishReason.FINAL_ANSWER),
-                gate.finishReasons());
+                List.of("bad answer", "Please fix the answer."),
+                texts(pendingAtConsultation.get(1)),
+                "the veto leaves the rejected draft and the feedback pending on the call's state");
+        assertEquals(
+                List.of(1, 1),
+                conversationSizeAtConsultation,
+                "while the retry is pending, the conversation still holds the question only");
+        List<Msg> retryRound = model.rounds.get(1);
+        assertEquals(
+                List.of("hi", "bad answer", "Please fix the answer."),
+                texts(retryRound),
+                "the retry round's request carries the transcript behind the conversation");
+        assertEquals(
+                Boolean.TRUE,
+                messageWithText(retryRound, "Please fix the answer.")
+                        .getMetadata()
+                        .get(Msg.METADATA_SYNTHETIC),
+                "the transcript is request-only, like every framework reminder");
+        assertEquals(
+                List.of("hi", "good answer"),
+                texts(agent.getAgentState().getContext()),
+                "the conversation holds what was delivered");
+        assertNull(
+                agent.getAgentState().getFinalAnswerRetry(),
+                "the certified answer clears the transcript");
+    }
+
+    @Test
+    @DisplayName("a retry transcript survives a suspended call: the resumed round still sees it")
+    void retryTranscriptSurvivesASuspendedCall() {
+        AtomicInteger modelCalls = new AtomicInteger();
+        // "draft" (vetoed), then a tool that needs permission (the call suspends), then "fixed".
+        GeneratorModel model =
+                new GeneratorModel(
+                        messages -> {
+                            int call = modelCalls.getAndIncrement();
+                            return Flux.just(
+                                    call == 0
+                                            ? textResponse("draft")
+                                            : call == 1
+                                                    ? toolUseResponse("t1", "guarded")
+                                                    : textResponse("fixed"));
+                        });
+        GateRecorder gate = GateRecorder.rejecting("draft", 1);
+        ReActAgent agent =
+                baseBuilder(model)
+                        .toolkit(toolkitWith(new AskingTool("guarded")))
+                        .middleware(gate)
+                        .build();
+
+        Msg asking = agent.call(List.of(new UserMessage("hi"))).block(TIMEOUT);
+
+        assertEquals(GenerateReason.PERMISSION_ASKING, asking.getGenerateReason());
+        assertEquals(
+                List.of("draft", "Please fix the answer."),
+                texts(agent.getAgentState().getFinalAnswerRetry()),
+                "the transcript is pending when the call suspends");
+        assertEquals(
+                List.of("hi"),
+                texts(agent.getAgentState().getContext()),
+                "and the conversation still holds the question only");
+
+        Msg resumed = agent.call(List.of(approvalOf(asking))).block(TIMEOUT);
+
+        assertEquals("fixed", resumed.getTextContent());
+        assertEquals(
+                List.of("hi", "draft", "Please fix the answer."),
+                texts(model.rounds.get(2)),
+                "the request built by the resumed call carries the transcript again, behind"
+                        + " the tool exchange");
+        assertEquals(
+                List.of("hi", "fixed"),
+                texts(agent.getAgentState().getContext()),
+                "the conversation holds the question and the certified answer");
+        assertNull(agent.getAgentState().getFinalAnswerRetry());
+    }
+
+    @Test
+    @DisplayName("a veto in a resumed call adds its round behind the earlier ones")
+    void aVetoInAResumedCallKeepsTheEarlierRounds() {
+        AtomicInteger modelCalls = new AtomicInteger();
+        // "draft" (vetoed), a tool needing permission (the call suspends), "draft" again
+        // (vetoed in the resumed call), then "fixed".
+        GeneratorModel model =
+                new GeneratorModel(
+                        messages -> {
+                            int call = modelCalls.getAndIncrement();
+                            return Flux.just(
+                                    call == 1
+                                            ? toolUseResponse("t1", "guarded")
+                                            : call == 3
+                                                    ? textResponse("fixed")
+                                                    : textResponse("draft"));
+                        });
+        GateRecorder gate =
+                new GateRecorder(
+                        input ->
+                                "draft".equals(input.candidate().getTextContent())
+                                        ? FinalAnswerDecision.retry(reminder("cite a source"))
+                                        : FinalAnswerDecision.accept());
+        ReActAgent agent =
+                baseBuilder(model)
+                        .toolkit(toolkitWith(new AskingTool("guarded")))
+                        .middleware(gate)
+                        .build();
+
+        Msg asking = agent.call(List.of(new UserMessage("hi"))).block(TIMEOUT);
+        assertEquals(GenerateReason.PERMISSION_ASKING, asking.getGenerateReason());
+
+        Msg certified = agent.call(List.of(approvalOf(asking))).block(TIMEOUT);
+
+        assertEquals("fixed", certified.getTextContent());
+        assertEquals(
+                List.of("hi", "draft", "cite a source", "draft", "cite a source"),
+                texts(model.rounds.get(3)),
+                "the round after the resumed call's own veto sees both rejected rounds");
+        assertEquals(
+                List.of("hi", "fixed"),
+                texts(agent.getAgentState().getContext()),
+                "the conversation holds the question and the certified answer only");
+        assertNull(agent.getAgentState().getFinalAnswerRetry());
+    }
+
+    @Test
+    @DisplayName("a new user message drops a pending transcript, even while tools are pending")
+    void aNewUserMessageDropsTheTranscriptWhileToolsArePending() {
+        AtomicInteger modelCalls = new AtomicInteger();
+        // "draft" (vetoed), then a tool the caller executes (the call suspends), then "answer".
+        GeneratorModel model =
+                new GeneratorModel(
+                        messages -> {
+                            int call = modelCalls.getAndIncrement();
+                            return Flux.just(
+                                    call == 0
+                                            ? textResponse("draft")
+                                            : call == 1
+                                                    ? toolUseResponse("t1", "ext")
+                                                    : textResponse("answer"));
+                        });
+        GateRecorder gate = GateRecorder.rejecting("draft", 1);
+        ReActAgent agent =
+                baseBuilder(model)
+                        .toolkit(toolkitWith(new SuspendingTool("ext")))
+                        .enablePendingToolRecovery(true)
+                        .middleware(gate)
+                        .build();
+
+        Msg suspended = agent.call(List.of(new UserMessage("hi"))).block(TIMEOUT);
+        assertEquals(GenerateReason.TOOL_SUSPENDED, suspended.getGenerateReason());
+        assertEquals(
+                2, agent.getAgentState().getFinalAnswerRetry().size(), "pending while suspended");
+
+        Msg answered = agent.call(List.of(new UserMessage("a new question"))).block(TIMEOUT);
+
+        assertEquals("answer", answered.getTextContent());
+        assertEquals(
+                List.of("hi", "a new question"),
+                texts(model.rounds.get(2)),
+                "the new question's first request carries nothing of the abandoned retry");
+        assertNull(agent.getAgentState().getFinalAnswerRetry());
+    }
+
+    @Test
+    @DisplayName(
+            "a new user message arriving together with the pending tool results also drops the"
+                    + " transcript")
+    void aNewUserMessageArrivingWithToolResultsDropsTheTranscript() {
+        AtomicInteger modelCalls = new AtomicInteger();
+        // "draft" (vetoed), then a tool the caller executes (the call suspends), then "answer".
+        GeneratorModel model =
+                new GeneratorModel(
+                        messages -> {
+                            int call = modelCalls.getAndIncrement();
+                            return Flux.just(
+                                    call == 0
+                                            ? textResponse("draft")
+                                            : call == 1
+                                                    ? toolUseResponse("t1", "ext")
+                                                    : textResponse("answer"));
+                        });
+        GateRecorder gate = GateRecorder.rejecting("draft", 1);
+        ReActAgent agent =
+                baseBuilder(model)
+                        .toolkit(toolkitWith(new SuspendingTool("ext", false)))
+                        .middleware(gate)
+                        .build();
+
+        Msg suspended = agent.call(List.of(new UserMessage("hi"))).block(TIMEOUT);
+        assertEquals(GenerateReason.TOOL_SUSPENDED, suspended.getGenerateReason());
+        assertEquals(
+                2, agent.getAgentState().getFinalAnswerRetry().size(), "pending while suspended");
+
+        // The caller delivers the result the agent asked for, and writes a message with it.
+        Msg answered =
+                agent.call(
+                                List.of(
+                                        externalResultMsg(
+                                                successResult("t1", "ext", "raw-ext-result")),
+                                        new UserMessage("a new question")))
+                        .block(TIMEOUT);
+
+        assertEquals("answer", answered.getTextContent());
+        assertEquals(
+                List.of("hi", "a new question"),
+                texts(model.rounds.get(2)),
+                "whatever a user writes counts as a new message: nothing of the abandoned retry"
+                        + " reaches the model");
+        assertNull(agent.getAgentState().getFinalAnswerRetry());
+    }
+
+    @Test
+    @DisplayName(
+            "a failed call leaves its transcript behind: a re-run starts over, not from its"
+                    + " feedback")
+    void failedCallLeavesItsTranscriptBehind() {
+        GeneratorModel model = new GeneratorModel(messages -> Flux.just(textResponse("draft")));
+        GateRecorder gate = new GateRecorder(input -> FinalAnswerDecision.retry(reminder("more")));
+        ReActAgent agent = baseBuilder(model).middleware(gate).build();
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> agent.call(List.of(new UserMessage("hi"))).block(TIMEOUT));
+        assertNull(agent.getAgentState().getFinalAnswerRetry());
+        assertThrows(IllegalStateException.class, () -> agent.call(List.of()).block(TIMEOUT));
+
+        assertEquals(
+                List.of("hi"),
+                texts(model.rounds.get(11)),
+                "the re-run's first request carries none of the failed call's feedback");
+    }
+
+    @Test
+    @DisplayName("a turn that ends in an error summary leaves no transcript pending")
+    void anErrorSummaryEndsTheTurnWithNoTranscriptPending() {
+        ScriptedModel model =
+                new ScriptedModel(
+                        List.of(
+                                () -> Flux.just(toolUseResponse("t1", "search")),
+                                () -> Flux.just(textResponse("bad summary")),
+                                () -> Flux.just(toolUseResponse("t3", "search")),
+                                () -> Flux.error(new IllegalStateException("summary model down"))));
+        GateRecorder gate = GateRecorder.rejecting("bad", 1);
+        ReActAgent agent =
+                baseBuilder(model)
+                        .toolkit(toolkitWith(new LocalTool("search", false)))
+                        .maxIters(2)
+                        .middleware(gate)
+                        .build();
+
+        Msg result = agent.call(List.of(new UserMessage("hi"))).block(TIMEOUT);
+
+        assertNotNull(result);
+        assertEquals(GenerateReason.MAX_ITERATIONS, result.getGenerateReason());
+        assertTrue(result.getTextContent().contains("summary model down"), result.getTextContent());
+        assertNull(
+                agent.getAgentState().getFinalAnswerRetry(),
+                "the turn is over, although its answer never passed the gate");
+    }
+
+    @Test
+    @DisplayName(
+            "a stop in the retry round, resumed with no input, takes the summary exit — the"
+                    + " resumed step is not the retry's first one")
+    void aStopInARetryRoundResumesBoundedByMaxIters() {
+        ScriptedModel model =
+                new ScriptedModel(
+                        List.of(
+                                () -> Flux.just(textResponse("draft")),
+                                () -> Flux.just(toolUseResponse("t1", "search")),
+                                () -> Flux.just(textResponse("summary"))));
+        GateRecorder gate = GateRecorder.rejecting("draft", 1);
+        ReActAgent agent =
+                baseBuilder(model)
+                        .toolkit(toolkitWith(new LocalTool("search", false)))
+                        .maxIters(1)
+                        // The journal is what makes the resumed call start past maxIters.
+                        .threadJournalStore(new InMemoryThreadJournalStore())
+                        .middleware(gate)
+                        .hook(
+                                new Hook() {
+                                    @Override
+                                    public <T extends HookEvent> Mono<T> onEvent(T event) {
+                                        if (event instanceof PostActingEvent post) {
+                                            post.stopAgent();
+                                        }
+                                        return Mono.just(event);
+                                    }
+                                })
+                        .build();
+        RuntimeContext ctx = rc("u1", "s1");
+
+        Msg stopped = agent.call(List.of(new UserMessage("hi")), ctx).block(TIMEOUT);
+        assertEquals(GenerateReason.ACTING_STOP_REQUESTED, stopped.getGenerateReason());
+
+        Msg resumed = agent.call(List.of(), ctx).block(TIMEOUT);
+
+        assertEquals(GenerateReason.MAX_ITERATIONS, resumed.getGenerateReason());
+        assertEquals(
+                List.of(FinishReason.FINAL_ANSWER, FinishReason.MAX_ITERATIONS),
+                gate.finishReasons(),
+                "maxIters bounds the resumed step again, so the gate is consulted once more");
+    }
+
+    @Test
+    @DisplayName("a stop a hook requests in the retry round keeps the transcript: the turn goes on")
+    void aHookStopKeepsTheRetryPending() {
+        AtomicInteger calls = new AtomicInteger();
+        List<String> replies = List.of("draft", "half", "fixed");
+        GeneratorModel model =
+                new GeneratorModel(
+                        messages -> Flux.just(textResponse(replies.get(calls.getAndIncrement()))));
+        GateRecorder gate = GateRecorder.rejecting("draft", 1);
+        ReActAgent agent =
+                baseBuilder(model)
+                        .middleware(gate)
+                        .hook(
+                                new Hook() {
+                                    @Override
+                                    public <T extends HookEvent> Mono<T> onEvent(T event) {
+                                        if (event instanceof PostReasoningEvent pre
+                                                && pre.getReasoningMessage() != null
+                                                && "half"
+                                                        .equals(
+                                                                pre.getReasoningMessage()
+                                                                        .getTextContent())) {
+                                            pre.stopAgent();
+                                        }
+                                        return Mono.just(event);
+                                    }
+                                })
+                        .build();
+
+        Msg stopped = agent.call(List.of(new UserMessage("hi"))).block(TIMEOUT);
+
+        assertEquals(GenerateReason.REASONING_STOP_REQUESTED, stopped.getGenerateReason());
+
+        Msg resumed = agent.call(List.of()).block(TIMEOUT);
+
+        assertEquals("fixed", resumed.getTextContent());
+        assertEquals(
+                List.of("hi", "half", "draft", "Please fix the answer."),
+                texts(model.rounds.get(2)),
+                "a stop counts as a suspension: the call that goes on with the turn still carries"
+                        + " the retry");
+        assertNull(agent.getAgentState().getFinalAnswerRetry());
+    }
+
+    @Test
+    @DisplayName(
+            "an append-merge conflict while the turn is suspended keeps its pending transcript")
+    void anAppendMergeConflictKeepsThePendingTranscript() {
+        InMemoryAgentStateStore store = new InMemoryAgentStateStore();
+        store.save(
+                "u1",
+                "s1",
+                "agent_state",
+                AgentState.builder().userId("u1").sessionId("s1").build());
+        AtomicInteger consultations = new AtomicInteger();
+        MiddlewareBase gate =
+                new MiddlewareBase() {
+                    @Override
+                    public Mono<FinalAnswerDecision> onFinalAnswer(
+                            RuntimeContext ctx, FinalAnswerInput input) {
+                        if (consultations.getAndIncrement() == 0) {
+                            // Another writer saves the same session mid-call: the suspension's
+                            // save runs into a version conflict.
+                            store.save(
+                                    "u1",
+                                    "s1",
+                                    "agent_state",
+                                    AgentState.builder()
+                                            .userId("u1")
+                                            .sessionId("s1")
+                                            .addMessage(new UserMessage("concurrent input"))
+                                            .build());
+                        }
+                        return Mono.just(
+                                "draft".equals(input.candidate().getTextContent())
+                                        ? FinalAnswerDecision.retry(reminder("more"))
+                                        : FinalAnswerDecision.accept());
+                    }
+                };
+        ScriptedModel model =
+                new ScriptedModel(
+                        List.of(
+                                () -> Flux.just(textResponse("draft")),
+                                () -> Flux.just(toolUseResponse("t1", "guarded")),
+                                () -> Flux.just(textResponse("fixed"))));
+        ReActAgent agent =
+                baseBuilder(model)
+                        .toolkit(toolkitWith(new AskingTool("guarded")))
+                        .stateStore(store)
+                        .conflictPolicy(ConflictPolicy.APPEND_MERGE)
+                        .middleware(gate)
+                        .build();
+        RuntimeContext ctx = rc("u1", "s1");
+
+        Msg asking = agent.call(List.of(new UserMessage("hi")), ctx).block(TIMEOUT);
+
+        assertEquals(GenerateReason.PERMISSION_ASKING, asking.getGenerateReason());
+        AgentState saved = store.get("u1", "s1", "agent_state", AgentState.class).orElseThrow();
+        assertEquals(
+                List.of("concurrent input", "hi"),
+                texts(saved.getContext()),
+                "the merged conversation holds the other writer's message and this call's");
+        assertEquals(
+                List.of("draft", "more"),
+                texts(saved.getFinalAnswerRetry()),
+                "and the merged state keeps the suspended turn's transcript");
+    }
+
+    @Test
+    @DisplayName("a request preparer receives the retry transcript as request-only messages")
+    void retryTranscriptReachesTheRequestPreparerAsRequestOnlyMessages() {
+        GeneratorModel model =
+                new GeneratorModel(
+                        messages ->
+                                messages.size() == 1
+                                        ? Flux.just(textResponse("bad answer"))
+                                        : Flux.just(textResponse("good answer")));
+        List<ModelCallInput> preparedRequests = new CopyOnWriteArrayList<>();
+        GateRecorder gate = GateRecorder.rejecting("bad", 1);
+        ReActAgent agent =
+                baseBuilder(model)
+                        .middleware(gate)
+                        .modelRequestPreparer(
+                                (a, rc, input, id, purpose) -> {
+                                    preparedRequests.add(input);
+                                    return Mono.just(input);
+                                })
+                        .build();
+
+        Msg result = agent.call(List.of(new UserMessage("hi"))).block(TIMEOUT);
+
+        assertEquals("good answer", result.getTextContent());
+        assertEquals(
+                List.of("hi"),
+                texts(preparedRequests.get(0).messages()),
+                "the first request is the conversation alone");
+        List<Msg> retryRequest = preparedRequests.get(1).messages();
+        assertEquals(
+                List.of("hi", "bad answer", "Please fix the answer."),
+                texts(retryRequest),
+                "the retry request is the conversation with the transcript behind it");
         assertTrue(
-                agent.getAgentState().getContext().stream()
-                        .anyMatch(
-                                m ->
-                                        m.getRole() == MsgRole.USER
-                                                && "Please fix the answer."
-                                                        .equals(m.getTextContent())),
-                "reminder must be written to memory");
-        assertTrue(
-                agent.getAgentState().getContext().stream()
-                        .anyMatch(
-                                m ->
-                                        m.getRole() == MsgRole.ASSISTANT
-                                                && "bad answer".equals(m.getTextContent())),
-                "rejected candidate must be written to memory");
+                retryRequest.stream()
+                        .filter(message -> !"hi".equals(message.getTextContent()))
+                        .allMatch(
+                                message ->
+                                        Boolean.TRUE.equals(
+                                                message.getMetadata().get(Msg.METADATA_SYNTHETIC))),
+                "every transcript message is request-only, so a context builder keeps it out"
+                        + " of the canonical history");
     }
 
     @Test
@@ -538,6 +1011,10 @@ class ReActAgentFinalAnswerGateTest {
                 agent.getAgentState().getContext().stream()
                         .noneMatch(m -> "draft 3".equals(m.getTextContent())),
                 "the never-accepted third draft must not be memorized");
+        assertTrue(
+                agent.getAgentState().getContext().stream()
+                        .noneMatch(m -> "again".equals(m.getTextContent())),
+                "the feedback of the vetoed rounds is cleared with them");
     }
 
     @Test
@@ -730,14 +1207,29 @@ class ReActAgentFinalAnswerGateTest {
         assertEquals(
                 List.of(FinishReason.RETURN_DIRECT, FinishReason.FINAL_ANSWER),
                 gate.finishReasons());
-        assertTrue(
-                model.rounds.get(1).stream()
-                        .anyMatch(m -> "tool-output".equals(m.getTextContent())),
-                "the closing candidate must be replayed to the model");
-        assertTrue(
-                model.rounds.get(1).stream()
-                        .anyMatch(m -> "rewrite please".equals(m.getTextContent())),
-                "the injected reminder must be replayed to the model");
+        List<Msg> retryRound = model.rounds.get(1);
+        Msg replayed = messageWithText(retryRound, "tool-output");
+        Msg feedback = messageWithText(retryRound, "rewrite please");
+        assertNotNull(replayed, "the closing candidate must be replayed to the model");
+        assertNotNull(feedback, "the injected reminder must be replayed to the model");
+        assertNull(
+                replayed.getMetadata().get(MessageMetadataKeys.TOOL_RETURN_DIRECT),
+                "a rejected closing message is no longer a delivered tool result");
+        assertNotEquals(
+                GenerateReason.TOOL_RETURN_DIRECT,
+                replayed.getGenerateReason(),
+                "nor does it keep the exit's reason");
+        assertEquals(
+                Boolean.TRUE,
+                feedback.getMetadata().get(Msg.METADATA_SYNTHETIC),
+                "the feedback is request-only, not the user's words");
+        assertEquals(
+                List.of("hi", "regenerated"),
+                texts(agent.getAgentState().getContext()),
+                "the conversation holds the question and the certified answer");
+        assertNull(
+                agent.getAgentState().getFinalAnswerRetry(),
+                "nothing of the retry is left pending");
     }
 
     // ==== Interrupt-like exits never pass the gate ====
@@ -839,11 +1331,12 @@ class ReActAgentFinalAnswerGateTest {
     @Test
     @DisplayName("vetoes do not short-circuit: one round, all feedback merged in chain order")
     void vetoesMergeFeedbackInOneRound() {
-        ScriptedModel model =
-                new ScriptedModel(
-                        List.of(
-                                () -> Flux.just(textResponse("draft")),
-                                () -> Flux.just(textResponse("fixed"))));
+        GeneratorModel model =
+                new GeneratorModel(
+                        messages ->
+                                messages.size() == 1
+                                        ? Flux.just(textResponse("draft"))
+                                        : Flux.just(textResponse("fixed")));
         GateRecorder head =
                 new GateRecorder(
                         input ->
@@ -883,29 +1376,26 @@ class ReActAgentFinalAnswerGateTest {
                                                 && "final_answer.retry".equals(ce.getName()))
                         .count(),
                 "one round with two vetoes counts as a single retry");
-        List<Msg> reminders =
-                agent.getAgentState().getContext().stream()
-                        .filter(
-                                m ->
-                                        m.getRole() == MsgRole.USER
-                                                && m.getTextContent() != null
-                                                && m.getTextContent().startsWith("fix-"))
-                        .toList();
         assertEquals(
-                List.of("fix-A", "fix-B"),
-                reminders.stream().map(Msg::getTextContent).toList(),
-                "both gates' feedback enters memory in chain order in the same round");
+                List.of("hi", "draft", "fix-A", "fix-B"),
+                texts(model.rounds.get(1)),
+                "both gates' feedback enters the retry round in chain order behind the draft");
+        assertEquals(
+                List.of("hi", "fixed"),
+                texts(agent.getAgentState().getContext()),
+                "the conversation holds what was delivered; nothing of the retry enters it");
     }
 
     @Test
     @DisplayName(
             "dead round: a veto after a transform discards the transform and retries the original")
     void deadRoundDiscardsTransformAndRetriesOriginal() {
-        ScriptedModel model =
-                new ScriptedModel(
-                        List.of(
-                                () -> Flux.just(textResponse("bad draft")),
-                                () -> Flux.just(textResponse("good draft"))));
+        GeneratorModel model =
+                new GeneratorModel(
+                        messages ->
+                                messages.size() == 1
+                                        ? Flux.just(textResponse("bad draft"))
+                                        : Flux.just(textResponse("good draft")));
         GateRecorder sanitizer = GateRecorder.transforming(text -> "sanitized<" + text + ">");
         GateRecorder checker =
                 new GateRecorder(
@@ -925,15 +1415,16 @@ class ReActAgentFinalAnswerGateTest {
                 List.of("sanitized<bad draft>", "sanitized<good draft>"),
                 checker.candidates(),
                 "the veto gate judges the transformed working draft");
-        assertTrue(
-                agent.getAgentState().getContext().stream()
-                        .anyMatch(m -> "bad draft".equals(m.getTextContent())),
-                "the retry writes the model's original draft to memory");
-        assertTrue(
-                agent.getAgentState().getContext().stream()
-                        .noneMatch(m -> "sanitized<bad draft>".equals(m.getTextContent())),
-                "the dead round's transform must not be memorized");
-        assertEquals(2, model.callCount(), "one retry round only");
+        assertEquals(
+                List.of("hi", "bad draft", "rewrite"),
+                texts(model.rounds.get(1)),
+                "the retry round gets the model's original draft, never the dead round's"
+                        + " transform");
+        assertEquals(
+                List.of("hi", "sanitized<good draft>"),
+                texts(agent.getAgentState().getContext()),
+                "the conversation holds what was delivered; nothing of the retry enters it");
+        assertEquals(2, model.rounds.size(), "one retry round only");
     }
 
     @Test
@@ -1333,8 +1824,8 @@ class ReActAgentFinalAnswerGateTest {
     @Test
     @DisplayName("recovered returnDirect turn: a veto re-enters reasoning past maxIters")
     void recoveredReturnDirectVetoReEntersReasoning() {
-        ScriptedModel model =
-                new ScriptedModel(List.of(() -> Flux.just(textResponse("regenerated"))));
+        GeneratorModel model =
+                new GeneratorModel(messages -> Flux.just(textResponse("regenerated")));
         GateRecorder gate =
                 new GateRecorder(
                         input ->
@@ -1356,14 +1847,17 @@ class ReActAgentFinalAnswerGateTest {
         assertEquals(
                 List.of(FinishReason.RETURN_DIRECT, FinishReason.FINAL_ANSWER),
                 gate.finishReasons());
-        assertEquals(1, model.callCount(), "only the retry round reaches the model");
+        assertEquals(1, model.rounds.size(), "only the retry round reaches the model");
+        assertEquals(
+                List.of("hi", "tool-output", "rewrite please"),
+                texts(model.rounds.get(0)),
+                "rejected closing message, then the reminder, reach the retry round");
         List<Msg> context = agent.getAgentState(ctx).getContext();
         assertEquals(
-                List.of("tool-output", "rewrite please", "regenerated"),
-                context.subList(context.size() - 3, context.size()).stream()
-                        .map(Msg::getTextContent)
-                        .toList(),
-                "rejected closing message, then the reminder, then the certified answer");
+                List.of("hi", "regenerated"),
+                texts(context),
+                "the certified answer closes the turn; nothing of the retry is in the"
+                        + " conversation");
     }
 
     /**
@@ -1708,13 +2202,14 @@ class ReActAgentFinalAnswerGateTest {
     }
 
     @Test
-    @DisplayName("retry with an empty list re-enters reasoning without an injected message")
+    @DisplayName(
+            "retry with an empty list: nothing enters the conversation, the request still ends"
+                    + " with a user turn")
     void emptyRetryListReEntersWithoutReminder() {
-        ScriptedModel model =
-                new ScriptedModel(
-                        List.of(
-                                () -> Flux.just(textResponse("draft")),
-                                () -> Flux.just(textResponse("fixed"))));
+        GeneratorModel model =
+                new GeneratorModel(
+                        messages ->
+                                Flux.just(textResponse(messages.size() == 1 ? "draft" : "fixed")));
         GateRecorder gate =
                 new GateRecorder(
                         input ->
@@ -1726,14 +2221,120 @@ class ReActAgentFinalAnswerGateTest {
         Msg result = agent.call(List.of(new UserMessage("hi"))).block(TIMEOUT);
 
         assertEquals("fixed", result.getTextContent());
-        assertEquals(2, model.callCount());
+        assertEquals(2, model.rounds.size());
         assertTrue(
                 agent.getAgentState().getContext().stream()
                         .noneMatch(
                                 m ->
                                         m.getRole() == MsgRole.USER
                                                 && !"hi".equals(m.getTextContent())),
-                "no reminder is injected on an empty retry");
+                "no reminder is injected into the conversation on an empty retry");
+        List<Msg> retryRequest = model.rounds.get(1);
+        assertEquals("draft", retryRequest.get(1).getTextContent());
+        assertEquals(
+                MsgRole.USER,
+                retryRequest.get(retryRequest.size() - 1).getRole(),
+                "the retry request still ends with a user turn — a bare rejection notice —"
+                        + " so no provider reads the rejected draft as a prefix to continue");
+    }
+
+    @Test
+    @DisplayName("the transcript rides a re-summary request behind the summary instruction")
+    void summaryRetryCarriesTheTranscriptBehindTheInstruction() {
+        AtomicInteger modelCalls = new AtomicInteger();
+        // Two tool rounds reach maxIters, the summary is vetoed, the retry round acts and
+        // re-hits maxIters, the second summary passes.
+        GeneratorModel model =
+                new GeneratorModel(
+                        messages -> {
+                            int call = modelCalls.getAndIncrement();
+                            return Flux.just(
+                                    call == 2
+                                            ? textResponse("bad summary")
+                                            : call == 4
+                                                    ? textResponse("final summary")
+                                                    : toolUseResponse("t" + call, "search"));
+                        });
+        GateRecorder gate = GateRecorder.rejecting("bad", 1);
+        ReActAgent agent =
+                baseBuilder(model)
+                        .toolkit(toolkitWith(new LocalTool("search", false)))
+                        .maxIters(2)
+                        .middleware(gate)
+                        .build();
+
+        Msg result = agent.call(List.of(new UserMessage("hi"))).block(TIMEOUT);
+
+        assertEquals("final summary", result.getTextContent());
+        List<String> seen = texts(model.rounds.get(4));
+        int instruction =
+                seen.indexOf(
+                        seen.stream()
+                                .filter(text -> text.startsWith("You have failed to generate"))
+                                .findFirst()
+                                .orElseThrow());
+        assertEquals(
+                List.of("bad summary", "Please fix the answer."),
+                seen.subList(seen.size() - 2, seen.size()),
+                "the transcript closes the request");
+        assertTrue(
+                instruction >= 0 && instruction < seen.size() - 2,
+                "behind the summary instruction: " + seen);
+    }
+
+    // ==== Retry transcript ====
+
+    @Test
+    @DisplayName(
+            "a failed call leaves nothing pending outside the conversation; a new user message"
+                    + " starts clean")
+    void aFailedCallStaysOutOfTheConversationAndANewMessageStartsClean() {
+        AtomicInteger modelCalls = new AtomicInteger();
+        GeneratorModel model =
+                new GeneratorModel(
+                        messages ->
+                                Flux.just(
+                                        textResponse(
+                                                modelCalls.getAndIncrement() == 12
+                                                        ? "good"
+                                                        : "draft")));
+        GateRecorder gate =
+                new GateRecorder(
+                        input ->
+                                "draft".equals(input.candidate().getTextContent())
+                                        ? FinalAnswerDecision.retry(reminder("more"))
+                                        : FinalAnswerDecision.accept());
+        ReActAgent agent = baseBuilder(model).middleware(gate).build();
+
+        // The first call trips the fuse: nothing is delivered and the call fails.
+        IllegalStateException error =
+                assertThrows(
+                        IllegalStateException.class,
+                        () -> agent.call(List.of(new UserMessage("hi"))).block(TIMEOUT));
+        assertTrue(error.getMessage().contains("retry limit"), error.getMessage());
+
+        assertEquals(
+                List.of("hi"),
+                texts(agent.getAgentState().getContext()),
+                "nothing of the failed episode is in the conversation");
+        assertNull(agent.getAgentState().getFinalAnswerRetry(), "or left pending on the state");
+
+        Msg result = agent.call(List.of(new UserMessage("again"))).block(TIMEOUT);
+
+        assertEquals("good", result.getTextContent());
+        assertEquals(
+                List.of("hi", "again"),
+                texts(model.rounds.get(11)),
+                "the new turn's first request carries nothing of the failed one");
+        assertEquals(
+                List.of("hi", "again", "draft", "more"),
+                texts(model.rounds.get(12)),
+                "this call's own veto starts a fresh transcript");
+        assertEquals(
+                List.of("hi", "again", "good"),
+                texts(agent.getAgentState().getContext()),
+                "the certified answer leaves nothing behind, in the conversation or the state");
+        assertNull(agent.getAgentState().getFinalAnswerRetry());
     }
 
     // ==== Legacy hook interplay ====
@@ -1813,6 +2414,262 @@ class ReActAgentFinalAnswerGateTest {
         assertEquals("fixed", gate.inputs.get(0).candidate().getTextContent());
     }
 
+    // ==== Review of 2026-12-11 ====
+
+    @Test
+    @DisplayName(
+            "without a gate, an interrupt raised after the reasoning stream still delivers the"
+                    + " answer")
+    void plainAgentInterruptedAfterReasoningDeliversTheAnswer() {
+        ScriptedModel model = new ScriptedModel(List.of(() -> Flux.just(textResponse("plain"))));
+        AtomicReference<ReActAgent> self = new AtomicReference<>();
+        // Same point as GracefulShutdownMiddleware: the interrupt lands once the reasoning
+        // stream has completed.
+        MiddlewareBase interruptAfterReasoning =
+                new MiddlewareBase() {
+                    @Override
+                    public Flux<AgentEvent> onReasoning(
+                            Agent agent,
+                            RuntimeContext ctx,
+                            ReasoningInput input,
+                            Function<ReasoningInput, Flux<AgentEvent>> next) {
+                        return next.apply(input).doOnComplete(() -> self.get().interrupt(ctx));
+                    }
+                };
+        ReActAgent agent = baseBuilder(model).middleware(interruptAfterReasoning).build();
+        self.set(agent);
+
+        Msg result = agent.call(List.of(new UserMessage("hi")), rc("u1", "s1")).block(TIMEOUT);
+
+        assertEquals("plain", result.getTextContent());
+        assertEquals(
+                List.of("hi", "plain"), texts(agent.getAgentState(rc("u1", "s1")).getContext()));
+    }
+
+    @Test
+    @DisplayName(
+            "fallback structured output: an explicit null for an optional field is accepted, as on"
+                    + " main")
+    void fallbackStructuredOutputAcceptsExplicitNullOptionalField() {
+        Map<String, Object> response = new HashMap<>();
+        response.put("location", "Paris");
+        response.put("temperature", "21C");
+        response.put("condition", null);
+        ScriptedModel model =
+                new ScriptedModel(
+                        List.of(
+                                () ->
+                                        Flux.just(
+                                                soToolResponse(
+                                                        "so1", Map.of("response", response)))));
+        ReActAgent agent = baseBuilder(model).build();
+
+        Msg result =
+                agent.call(List.of(new UserMessage("hi")), WeatherResponse.class).block(TIMEOUT);
+
+        assertNotNull(
+                result.getStructuredData(WeatherResponse.class),
+                "the tool input already passed validation: re-validating the output rejects what it"
+                        + " allowed");
+    }
+
+    @Test
+    @DisplayName("external returnDirect resume: a veto still resolves the journal interaction")
+    void externalReturnDirectVetoResolvesTheJournalInteraction() {
+        InMemoryThreadJournalStore store = new InMemoryThreadJournalStore();
+        ScriptedModel model =
+                new ScriptedModel(
+                        List.of(
+                                () -> Flux.just(toolUseResponse("tc1", "ext")),
+                                () -> Flux.just(textResponse("regenerated"))));
+        GateRecorder gate =
+                new GateRecorder(
+                        input ->
+                                input.candidate().getTextContent().contains("raw-ext-result")
+                                        ? FinalAnswerDecision.retry(reminder("rewrite please"))
+                                        : FinalAnswerDecision.accept());
+        ReActAgent agent =
+                baseBuilder(model)
+                        .toolkit(toolkitWith(new SuspendingTool("ext")))
+                        .threadJournalStore(store)
+                        .middleware(gate)
+                        .build();
+        RuntimeContext ctx = rc("u1", "s1");
+
+        Msg suspended = agent.call(List.of(new UserMessage("hi")), ctx).block(TIMEOUT);
+        assertEquals(GenerateReason.TOOL_SUSPENDED, suspended.getGenerateReason());
+        assertEquals(
+                1, ThreadInteractions.pending(agent.threadJournal(ctx)).size(), "result awaited");
+
+        List<AgentEvent> events =
+                agent.streamEvents(
+                                List.of(
+                                        externalResultMsg(
+                                                successResult("tc1", "ext", "raw-ext-result"))),
+                                ctx)
+                        .collectList()
+                        .block(TIMEOUT);
+
+        assertEquals(
+                -1,
+                indexOf(events, ExternalExecutionResultEvent.class),
+                "the raw result still never reaches the public stream");
+        assertTrue(
+                ThreadInteractions.pending(agent.threadJournal(ctx)).isEmpty(),
+                "but the supplied result did resolve the interaction, whatever the verdict");
+    }
+
+    @Test
+    @DisplayName(
+            "native structured output: a gate error at the maxIters exit fails without fallback")
+    void nativeGateErrorAtMaxItersExitFailsWithoutFallback() {
+        NativeScriptedModel model =
+                new NativeScriptedModel(
+                        List.of(
+                                () -> Flux.just(toolUseResponse("t1", "search")),
+                                () -> Flux.just(toolUseResponse("t2", "search")),
+                                () ->
+                                        Flux.just(
+                                                textResponse(
+                                                        "{\"location\":\"Paris\",\"temperature\":"
+                                                                + "\"21C\"}"))));
+        MiddlewareBase bomb =
+                new MiddlewareBase() {
+                    @Override
+                    public Mono<FinalAnswerDecision> onFinalAnswer(
+                            RuntimeContext ctx, FinalAnswerInput input) {
+                        return Mono.error(new IllegalStateException("gate down"));
+                    }
+                };
+        ReActAgent agent =
+                baseBuilder(model)
+                        .toolkit(toolkitWith(new LocalTool("search", false)))
+                        .maxIters(2)
+                        .middleware(bomb)
+                        .build();
+
+        IllegalStateException error =
+                assertThrows(
+                        IllegalStateException.class,
+                        () ->
+                                agent.call(List.of(new UserMessage("hi")), WeatherResponse.class)
+                                        .block(TIMEOUT));
+
+        assertEquals("gate down", error.getMessage());
+        assertEquals(3, model.callCount(), "a gate verdict must never trigger the fallback re-run");
+    }
+
+    @Test
+    @DisplayName(
+            "native structured output: a replacement breaking the JSON contract fails the call")
+    void nativeInvalidReplacementFailsClosed() {
+        NativeScriptedModel model =
+                new NativeScriptedModel(
+                        List.of(
+                                () ->
+                                        Flux.just(
+                                                textResponse(
+                                                        "{\"location\":\"Paris\",\"temperature\":"
+                                                                + "\"21C\"}"))));
+        GateRecorder gate =
+                new GateRecorder(input -> FinalAnswerDecision.accept(assistantText("not json")));
+        ReActAgent agent = baseBuilder(model).middleware(gate).build();
+
+        IllegalArgumentException error =
+                assertThrows(
+                        IllegalArgumentException.class,
+                        () ->
+                                agent.call(List.of(new UserMessage("hi")), WeatherResponse.class)
+                                        .block(TIMEOUT));
+
+        assertTrue(error.getMessage().contains("not valid JSON"), error.getMessage());
+        assertEquals(1, model.callCount(), "a replacement breaking the contract fails closed");
+    }
+
+    @Test
+    @DisplayName("a user interrupt ends the turn: nothing of the retry stays pending")
+    void userInterruptEndsTheTurnWithNothingPending() {
+        AtomicReference<ReActAgent> self = new AtomicReference<>();
+        RuntimeContext ctx = rc("u1", "s1");
+        ScriptedModel model =
+                new ScriptedModel(
+                        List.of(
+                                () -> Flux.just(textResponse("draft")),
+                                () ->
+                                        Flux.defer(
+                                                () -> {
+                                                    self.get().interrupt(ctx);
+                                                    return Flux.just(textResponse("half"));
+                                                })));
+        GateRecorder gate = GateRecorder.rejecting("draft", 1);
+        ReActAgent agent = baseBuilder(model).middleware(gate).build();
+        self.set(agent);
+
+        Msg result = agent.call(List.of(new UserMessage("hi")), ctx).block(TIMEOUT);
+
+        assertEquals(GenerateReason.INTERRUPTED, result.getGenerateReason());
+        assertNull(
+                agent.getAgentState(ctx).getFinalAnswerRetry(),
+                "the turn is over: a later call must not pick up its feedback");
+    }
+
+    @Test
+    @DisplayName("a turn that ends without a certified landing leaves no transcript in the store")
+    void endedTurnLeavesNoTranscriptInTheStateStore() {
+        AtomicInteger modelCalls = new AtomicInteger();
+        GeneratorModel model =
+                new GeneratorModel(
+                        messages -> {
+                            int call = modelCalls.getAndIncrement();
+                            if (call == 0) return Flux.just(textResponse("draft"));
+                            if (call == 1) return Flux.just(toolUseResponse("t1", "search"));
+                            if (call == 2)
+                                return Flux.error(new IllegalStateException("summary model down"));
+                            return Flux.just(textResponse("answer"));
+                        });
+        GateRecorder gate = GateRecorder.rejecting("draft", 1);
+        ReActAgent agent =
+                baseBuilder(model)
+                        .toolkit(toolkitWith(new LocalTool("search", false)))
+                        .maxIters(2)
+                        .stateStore(new SerializingStore())
+                        .middleware(gate)
+                        .build();
+        RuntimeContext ctx = rc("u1", "s1");
+
+        Msg result = agent.call(List.of(new UserMessage("hi")), ctx).block(TIMEOUT);
+
+        assertEquals(GenerateReason.MAX_ITERATIONS, result.getGenerateReason());
+
+        // Every call reloads the saved state: the transcript must not come back with it.
+        agent.call(List.of(), ctx).block(TIMEOUT);
+
+        assertEquals(
+                List.of("hi", result.getTextContent()),
+                texts(model.rounds.get(3)),
+                "the call that went on after the finished turn saw none of its retry");
+    }
+
+    /** A store that really serializes, so a later call cannot see later in-memory mutations. */
+    private static final class SerializingStore extends InMemoryAgentStateStore {
+        private static State copy(State value) {
+            return value instanceof AgentState state
+                    ? AgentState.fromJsonString(state.toJson())
+                    : value;
+        }
+
+        @Override
+        public void save(String userId, String sessionId, String key, State value) {
+            super.save(userId, sessionId, key, copy(value));
+        }
+
+        @Override
+        public long saveIfVersion(
+                String userId, String sessionId, String key, State value, long expectedVersion) {
+            return super.saveIfVersion(userId, sessionId, key, copy(value), expectedVersion);
+        }
+    }
+
     // ==== Helpers ====
 
     private static int indexOf(List<AgentEvent> events, Class<?> type) {
@@ -1843,6 +2700,47 @@ class ReActAgentFinalAnswerGateTest {
 
     private static ReActAgent.Builder baseBuilder(ChatModelBase model) {
         return ReActAgent.builder().name("asst").model(model).toolkit(new Toolkit()).maxIters(10);
+    }
+
+    /** The message a caller sends to approve the tool calls an asking result carries. */
+    private static Msg approvalOf(Msg asking) {
+        Map<String, Object> metadata = new HashMap<>();
+        metadata.put(
+                Msg.METADATA_CONFIRM_RESULTS,
+                List.of(
+                        new ConfirmResult(
+                                true,
+                                asking.getContentBlocks(ToolUseBlock.class).get(0),
+                                null,
+                                null)));
+        return Msg.builder()
+                .name("user")
+                .role(MsgRole.USER)
+                .textContent("[confirm]")
+                .metadata(metadata)
+                .build();
+    }
+
+    /** Texts of the user and assistant messages, in order; messages without text are left out. */
+    private static List<String> texts(List<Msg> messages) {
+        return messages.stream()
+                .filter(m -> m.getRole() == MsgRole.USER || m.getRole() == MsgRole.ASSISTANT)
+                .map(Msg::getTextContent)
+                .filter(text -> !text.isEmpty())
+                .toList();
+    }
+
+    /** The first message whose text is {@code text}, or {@code null}. */
+    private static Msg messageWithText(List<Msg> messages, String text) {
+        return messages.stream()
+                .filter(m -> text.equals(m.getTextContent()))
+                .findFirst()
+                .orElse(null);
+    }
+
+    /** The event as a client receives it. */
+    private static String json(AgentEvent event) {
+        return JsonUtils.getJsonCodec().toJson(event);
     }
 
     // ==== Regression anchors for the audit-fix waves ====
@@ -1892,6 +2790,71 @@ class ReActAgentFinalAnswerGateTest {
         assertEquals(2, gate.inputs.size(), "completion + retry-round consultations");
         assertEquals(List.of(0, 1), gate.retryCounts(), "the completion path consulted the gate");
         assertEquals(FinishReason.FINAL_ANSWER, gate.finishReasons().get(0));
+    }
+
+    @Test
+    @DisplayName(
+            "fallback structured output: the synthetic tool's arguments never reach the public"
+                    + " stream ahead of the verdict")
+    void fallbackStructuredToolIsInvisibleUnderAGate() {
+        ScriptedModel model =
+                new ScriptedModel(
+                        List.of(
+                                () ->
+                                        Flux.just(
+                                                soToolResponse(
+                                                        "so1",
+                                                        Map.of(
+                                                                "response",
+                                                                Map.of(
+                                                                        "location",
+                                                                        "Paris",
+                                                                        "temperature",
+                                                                        "21C")))),
+                                () ->
+                                        Flux.just(
+                                                soToolResponse(
+                                                        "so2",
+                                                        Map.of(
+                                                                "response",
+                                                                Map.of(
+                                                                        "location",
+                                                                        "Rome",
+                                                                        "temperature",
+                                                                        "25C"))))));
+        GateRecorder gate =
+                new GateRecorder(
+                        input ->
+                                input.retryCount() == 0
+                                        ? FinalAnswerDecision.retry(reminder("Please fix it."))
+                                        : FinalAnswerDecision.accept());
+        ReActAgent agent = baseBuilder(model).middleware(gate).build();
+
+        List<AgentEvent> events =
+                agent.streamEvents(
+                                List.of(new UserMessage("hi")),
+                                WeatherResponse.class,
+                                RuntimeContext.empty())
+                        .collectList()
+                        .block(TIMEOUT);
+
+        assertNotNull(events);
+        List<AgentEvent> stream =
+                events.stream().filter(e -> !(e instanceof AgentResultEvent)).toList();
+        assertTrue(
+                stream.stream().noneMatch(e -> json(e).contains("Paris")),
+                "the rejected payload is nowhere on the public stream");
+        assertEquals(
+                List.of(TextBlockDeltaEvent.class),
+                stream.stream()
+                        .filter(e -> json(e).contains("Rome"))
+                        .map(AgentEvent::getClass)
+                        .toList(),
+                "the certified payload arrives as the projection only");
+        assertTrue(
+                stream.stream().noneMatch(e -> json(e).contains("generate_response")),
+                "the synthetic structured-output tool stays off the public stream");
+        assertEquals(2, gate.inputs.size(), "completion and retry round were both consulted");
     }
 
     @Test
@@ -1958,6 +2921,38 @@ class ReActAgentFinalAnswerGateTest {
                 1,
                 model.callCount(),
                 "a gate verdict must never trigger the synthetic-tool fallback re-run");
+    }
+
+    @Test
+    @DisplayName(
+            "native structured output: a gate failure keeps the conversation, like the untyped"
+                    + " path")
+    void nativeGateFailureKeepsTheConversationState() {
+        String answer = "{\"location\":\"Paris\",\"temperature\":\"21C\"}";
+        List<Supplier<Flux<ChatResponse>>> scripts = new ArrayList<>();
+        for (int i = 0; i < 11; i++) {
+            scripts.add(() -> Flux.just(textResponse(answer)));
+        }
+        NativeScriptedModel model = new NativeScriptedModel(scripts);
+        GateRecorder gate = new GateRecorder(input -> FinalAnswerDecision.retry(reminder("more")));
+        ReActAgent agent = baseBuilder(model).middleware(gate).build();
+
+        IllegalStateException error =
+                assertThrows(
+                        IllegalStateException.class,
+                        () ->
+                                agent.call(List.of(new UserMessage("hi")), WeatherResponse.class)
+                                        .block(TIMEOUT));
+        assertTrue(error.getMessage().contains("retry limit"), error.getMessage());
+
+        assertEquals(
+                List.of("hi"),
+                texts(agent.getAgentState().getContext()),
+                "the caller's message stays; the retry transcript never entered the"
+                        + " conversation");
+        assertNull(
+                agent.getAgentState().getFinalAnswerRetry(),
+                "the failed call leaves nothing pending, as on the untyped path");
     }
 
     @Test
@@ -2064,18 +3059,19 @@ class ReActAgentFinalAnswerGateTest {
     @DisplayName("an interrupt issued while a gate deliberates is honored before anything ships")
     void interruptDuringConsultationIsHonoredBeforeDelivery() throws Exception {
         CountDownLatch consulted = new CountDownLatch(1);
-        MiddlewareBase slowGate =
+        // The test releases the verdict, so the interrupt is sure to land mid-consultation.
+        Sinks.One<FinalAnswerDecision> verdict = Sinks.one();
+        MiddlewareBase deliberatingGate =
                 new MiddlewareBase() {
                     @Override
                     public Mono<FinalAnswerDecision> onFinalAnswer(
                             RuntimeContext ctx, FinalAnswerInput input) {
                         consulted.countDown();
-                        return Mono.just(FinalAnswerDecision.accept())
-                                .delayElement(Duration.ofMillis(400));
+                        return verdict.asMono();
                     }
                 };
         ScriptedModel model = new ScriptedModel(List.of(() -> Flux.just(textResponse("secret"))));
-        ReActAgent agent = baseBuilder(model).middleware(slowGate).build();
+        ReActAgent agent = baseBuilder(model).middleware(deliberatingGate).build();
 
         RuntimeContext ctx = rc("u1", "s1");
         List<AgentEvent> events = new CopyOnWriteArrayList<>();
@@ -2091,21 +3087,23 @@ class ReActAgentFinalAnswerGateTest {
                         terminated::countDown);
         assertTrue(consulted.await(2, TimeUnit.SECONDS), "gate consulted");
         agent.interrupt(ctx);
+        verdict.tryEmitValue(FinalAnswerDecision.accept());
 
-        assertTrue(
-                terminated.await(2, TimeUnit.SECONDS),
-                "the interrupted stream terminates instead of hanging on the gate");
-        // The security property: whatever way the interrupt is honored (upstream
-        // cancellation or the engine's verdict-boundary check), nothing ships.
+        assertTrue(terminated.await(2, TimeUnit.SECONDS), "the interrupted stream terminates");
         assertEquals(
                 0,
                 liveAnswerContentEvents(events),
-                "nothing ships: the interrupt beats the delayed accept");
-        if (terminal.get() != null) {
-            assertTrue(
-                    terminal.get() instanceof InterruptedException,
-                    "when the stream errors, it errors as an interrupt: " + terminal.get());
-        }
+                "nothing ships: the interrupt beats the accept");
+        Msg returned =
+                events.stream()
+                        .filter(AgentResultEvent.class::isInstance)
+                        .map(e -> ((AgentResultEvent) e).getResult())
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals(
+                GenerateReason.INTERRUPTED,
+                returned.getGenerateReason(),
+                "the call returns the interrupt recovery, never the candidate");
     }
 
     // ==== Coverage anchors (audit findings) ====
@@ -2226,9 +3224,47 @@ class ReActAgentFinalAnswerGateTest {
     }
 
     @Test
-    @DisplayName("an explicit activePoints() declaration activates the guard with default accept")
-    void explicitDeclarationActivatesGuardWithDefaultAccept() {
+    @DisplayName("a decision carrying a message of the wrong role fails the call, audited")
+    void wrongRoleDecisionFailsClosedAndIsAudited() {
+        InMemoryThreadJournalStore store = new InMemoryThreadJournalStore();
+        ScriptedModel model = new ScriptedModel(List.of(() -> Flux.just(textResponse("draft"))));
+        // Built eagerly, so the factory throws inside the hook itself.
+        MiddlewareBase systemReminder =
+                new MiddlewareBase() {
+                    @Override
+                    public Mono<FinalAnswerDecision> onFinalAnswer(
+                            RuntimeContext ctx, FinalAnswerInput input) {
+                        return Mono.just(FinalAnswerDecision.retry(new SystemMessage("fix it")));
+                    }
+                };
+        ReActAgent agent =
+                baseBuilder(model).middleware(systemReminder).threadJournalStore(store).build();
+        RuntimeContext ctx = rc("u1", "s1");
+
+        IllegalArgumentException error =
+                assertThrows(
+                        IllegalArgumentException.class,
+                        () -> agent.call(List.of(new UserMessage("hi")), ctx).block(TIMEOUT));
+
+        assertTrue(error.getMessage().contains("USER"), error.getMessage());
+        assertTrue(
+                agent.getAgentState().getContext().stream()
+                        .noneMatch(m -> "draft".equals(m.getTextContent())),
+                "nothing of the candidate is memorized");
+        StringBuilder recorded = new StringBuilder();
+        for (var event : agent.threadJournal(ctx).readAfter(0, 10_000)) {
+            recorded.append(event.toString());
+        }
+        assertTrue(
+                recorded.toString().contains("final_answer.rejected"),
+                "the candidate the gate failed on is audited like a veto");
+    }
+
+    @Test
+    @DisplayName("a declaration without the hook never activates the guard")
+    void declarationWithoutTheHookNeverActivatesTheGuard() {
         ScriptedModel model = new ScriptedModel(List.of(() -> Flux.just(textResponse("plain"))));
+        // Declares every point, as written before ON_FINAL_ANSWER existed; implements no gate.
         MiddlewareBase allOf =
                 new MiddlewareBase() {
                     @Override
@@ -2243,13 +3279,53 @@ class ReActAgentFinalAnswerGateTest {
 
         assertNotNull(events);
         assertTrue(
+                agent.middlewaresAt(MiddlewareBase.ExtensionPoint.ON_FINAL_ANSWER).isEmpty(),
+                "a middleware that implements no gate is no gate");
+        assertTrue(
+                events.stream()
+                        .noneMatch(
+                                e ->
+                                        e instanceof CustomEvent ce
+                                                && ce.getName().startsWith("final_answer.")),
+                "no gate events without an implemented gate");
+        assertTrue(
+                indexOf(events, TextBlockDeltaEvent.class)
+                        < indexOf(events, ModelCallEndEvent.class),
+                "the text streams live, ahead of the model call's end");
+        assertEquals(List.of("plain"), textDeltas(events));
+    }
+
+    @Test
+    @DisplayName("an implemented hook declared explicitly is a gate")
+    void declaredHookActivatesTheGuard() {
+        ScriptedModel model = new ScriptedModel(List.of(() -> Flux.just(textResponse("plain"))));
+        MiddlewareBase gate =
+                new MiddlewareBase() {
+                    @Override
+                    public Set<MiddlewareBase.ExtensionPoint> activePoints() {
+                        return EnumSet.of(MiddlewareBase.ExtensionPoint.ON_FINAL_ANSWER);
+                    }
+
+                    @Override
+                    public Mono<FinalAnswerDecision> onFinalAnswer(
+                            RuntimeContext ctx, FinalAnswerInput input) {
+                        return Mono.just(FinalAnswerDecision.accept());
+                    }
+                };
+        ReActAgent agent = baseBuilder(model).middleware(gate).build();
+
+        List<AgentEvent> events =
+                agent.streamEvents(List.of(new UserMessage("hi"))).collectList().block(TIMEOUT);
+
+        assertNotNull(events);
+        assertTrue(
                 events.stream()
                         .anyMatch(
                                 e ->
                                         e instanceof CustomEvent ce
                                                 && "final_answer.reviewing".equals(ce.getName())),
-                "the declaration lights the guard");
-        assertEquals(List.of("plain"), textDeltas(events), "default accept delivers as-is");
+                "the declaration lights the guard once the hook is behind it");
+        assertEquals(List.of("plain"), textDeltas(events), "accept delivers as-is");
     }
 
     @Test
@@ -2311,6 +3387,46 @@ class ReActAgentFinalAnswerGateTest {
                 IllegalStateException.class,
                 () -> agent.call(List.of(new UserMessage("hi"))).block(TIMEOUT),
                 "fail closed at the returnDirect exit too");
+    }
+
+    @Test
+    @DisplayName(
+            "native structured output: a gate error at the returnDirect exit fails the call"
+                    + " without the fallback re-run")
+    void nativeGateErrorAtReturnDirectExitFailsWithoutFallback() {
+        NativeScriptedModel model =
+                new NativeScriptedModel(List.of(() -> Flux.just(toolUseResponse("t1", "direct"))));
+        MiddlewareBase bomb =
+                new MiddlewareBase() {
+                    @Override
+                    public Mono<FinalAnswerDecision> onFinalAnswer(
+                            RuntimeContext ctx, FinalAnswerInput input) {
+                        return Mono.error(new IllegalStateException("gate down"));
+                    }
+                };
+        ReActAgent agent =
+                baseBuilder(model)
+                        .toolkit(toolkitWith(new LocalTool("direct", true)))
+                        .middleware(bomb)
+                        .build();
+
+        IllegalStateException error =
+                assertThrows(
+                        IllegalStateException.class,
+                        () ->
+                                agent.call(List.of(new UserMessage("hi")), WeatherResponse.class)
+                                        .block(TIMEOUT));
+
+        assertEquals("gate down", error.getMessage());
+        assertEquals(
+                1,
+                model.callCount(),
+                "a gate verdict must never trigger the synthetic-tool fallback re-run");
+        List<Msg> context = agent.getAgentState().getContext();
+        assertEquals("hi", context.get(0).getTextContent(), "the conversation is kept");
+        assertTrue(
+                context.stream().noneMatch(m -> "tool-output".equals(m.getTextContent())),
+                "the candidate the gate failed on is not memorized");
     }
 
     @Test
@@ -2479,5 +3595,6 @@ class ReActAgentFinalAnswerGateTest {
     static class WeatherResponse {
         public String location;
         public String temperature;
+        public String condition;
     }
 }

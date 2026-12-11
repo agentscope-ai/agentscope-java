@@ -39,8 +39,8 @@ import java.util.Map;
  *   {@code TextBlock*}/{@code ThinkingBlock*} events, so never treat {@code ModelCallEnd} as
  *   the end of a round's text</li>
  *   <li>{@code "final_answer.retry"} — a final-answer gate rejected the candidate; the
- *   value carries {@code retryCount} (1-based: the retry just honored) and {@code
- *   finishReason}, never the candidate text</li>
+ *   value carries {@code retryCount} (1-based within the turn: the retry just honored) and
+ *   {@code finishReason}, never the candidate text</li>
  *   <li>{@code "final_answer.rejected"} — session-recording audit only, never the public
  *   stream: the rejected draft's text and retry count, observed when a candidate is
  *   discarded (retry, fuse, or gate error)</li>

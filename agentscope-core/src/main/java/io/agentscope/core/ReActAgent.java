@@ -589,6 +589,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 .toolContext(state.getToolContext())
                 .tasksContext(state.getTasksContext())
                 .planModeContext(state.getPlanModeContext())
+                .finalAnswerRetry(state.getFinalAnswerRetry())
                 .build();
     }
 
@@ -719,6 +720,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         if (ExceptionUtils.containsInterruptedException(callFailure)) {
             return Mono.error(callFailure);
         }
+        // A failed call ends its turn; a host pause is a suspension and keeps it.
+        if (!(callFailure instanceof AgentExecutionHost.Paused)) {
+            scope.state.setFinalAnswerRetry(null);
+        }
         return saveStateToSession(scope)
                 .onErrorResume(
                         saveFailure -> {
@@ -824,6 +829,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     baseline.contextMutable().addAll(appended);
                 }
                 baseline.setPermissionContext(toSave.getPermissionContext());
+                // The running call's pending retry transcript goes with its messages.
+                baseline.setFinalAnswerRetry(toSave.getFinalAnswerRetry());
                 long merged =
                         stateStore.saveIfVersion(
                                 userId, sessionId, entry, baseline, latest.version());
@@ -1267,11 +1274,18 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
     @Override
     protected Mono<Void> beforeCallComplete(Object scope, Msg result) {
         if (!(scope instanceof CallExecution execution)) return Mono.empty();
-        InvocationRecorder recorder = InvocationRecorder.from(execution.rc);
-        if (recorder != null
-                && RunOutcome.fromResult(result).status() == RunOutcome.Status.COMPLETED)
-            recorder.finalizationStep();
+        RunOutcome.Status status = RunOutcome.fromResult(result).status();
         Mono<Void> completion = Mono.empty();
+        // A turn that ends in anything but a suspension leaves no retry pending. doCall saved
+        // ahead of this point, so save again: without it a state store would revive the
+        // transcript on the next call.
+        if (execution.state.getFinalAnswerRetry() != null
+                && status != RunOutcome.Status.SUSPENDED) {
+            execution.state.setFinalAnswerRetry(null);
+            completion = saveStateToSession(execution);
+        }
+        InvocationRecorder recorder = InvocationRecorder.from(execution.rc);
+        if (recorder != null && status == RunOutcome.Status.COMPLETED) recorder.finalizationStep();
         for (var middleware : middlewaresAt(MiddlewareBase.ExtensionPoint.ON_AGENT_FINISH)) {
             completion =
                     completion.then(
@@ -2094,11 +2108,20 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                             .then(Mono.<Msg>empty())))
                             .doOnError(
                                     e -> {
+                                        scope.nativeResponseFormat = null;
+                                        if (e instanceof FinalAnswerGateEngine.GateError gateError
+                                                && !(gateError.getCause()
+                                                        instanceof AgentExecutionHost.Paused)) {
+                                            // A gate verdict fails the call without the
+                                            // fallback re-run, so the conversation keeps what
+                                            // this call wrote; the turn's retry does not.
+                                            scope.state.setFinalAnswerRetry(null);
+                                            return;
+                                        }
                                         List<Msg> ctx = scope.state.contextMutable();
                                         while (ctx.size() > contextSizeBefore) {
                                             ctx.remove(ctx.size() - 1);
                                         }
-                                        scope.nativeResponseFormat = null;
                                     });
                 });
     }
@@ -2128,6 +2151,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     }
 
                     scope.soTool = createStructuredOutputTool(jsonSchema);
+                    // On this path the tool's call arguments are the final-answer candidate:
+                    // under a gate its lifecycle stays off the public stream.
+                    scope.finalAnswerGateEngine.structuredOutputTool(true);
 
                     return scope.doCallInner(msgs)
                             .onErrorResume(error -> saveStateAfterCallFailure(scope, error))
@@ -2168,24 +2194,15 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
     }
 
     /**
-     * Certifies the fallback structured-output completion, recursively across gate
-     * retries. Extracts the structured result from the completed {@code
-     * generate_response} call, resets the completion markers (a vetoed round
-     * re-enters reasoning and must be forced to call the tool again — {@code
-     * soCompleted} gates the forcing at finish, so a retry can never settle for a
-     * plain-text round as the structured result), and consults the gate with the
-     * exit's JSON contract enforced on whatever is accepted: the accept transform
-     * re-parses, validates, and stamps the payload, so a replacement breaking the
-     * schema fails closed instead of shipping as the typed result.
+     * Certifies the fallback structured-output completion: extracts the payload of the completed
+     * {@code generate_response} call, resets the completion markers so a vetoed round must call the
+     * tool again, and consults the gate. The model's own payload is delivered as the tool produced
+     * it — its input was already validated when the tool ran; re-validating the output would
+     * reject what that validation allowed. Only a gate replacement is parsed and validated against
+     * the schema, so a replacement breaking the contract fails closed.
      *
-     * <p>A gate retry re-enters reasoning inside the gate itself, so a retry round
-     * that re-completes {@code generate_response} surfaces as the gate's own return
-     * value (its acting-stop terminal) — such a terminal is certified again by these
-     * same rules rather than returned raw. Bounded by the gate's retry fuse.
-     *
-     * @param scope the call's execution carrying the completed structured markers
-     * @param jsonSchema the structured-output schema of this call
-     * @return the certified (possibly replaced) structured result
+     * <p>A retry that re-completes {@code generate_response} surfaces here again and is certified
+     * by the same rules. Bounded by the gate's retry fuse.
      */
     private Mono<Msg> certifyFallbackCompletion(
             CallExecution scope, Map<String, Object> jsonSchema) {
@@ -2204,7 +2221,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                         scope.lastSessionIteration,
                         FinishReason.FINAL_ANSWER,
                         accepted ->
-                                Mono.fromCallable(() -> wrapStructuredResult(accepted, exitSchema)),
+                                accepted == out
+                                        ? Mono.just(out)
+                                        : Mono.fromCallable(
+                                                () -> wrapStructuredResult(accepted, exitSchema)),
                         null)
                 .flatMap(
                         gated -> {
@@ -2212,9 +2232,6 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                     && scope.soResultMsg != null
                                     && gated.getGenerateReason()
                                             == GenerateReason.ACTING_STOP_REQUESTED) {
-                                // The retry round re-completed generate_response: its
-                                // terminal returns through the gate, so certify it by the
-                                // same rules instead of returning it raw.
                                 return certifyFallbackCompletion(scope, jsonSchema);
                             }
                             return Mono.just(gated);
@@ -2222,13 +2239,12 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
     }
 
     /**
-     * Holds the structured-output contract at a final-answer exit: whatever the gate
-     * accepts — the model's own candidate or a gate replacement — is parsed as JSON,
-     * validated against the exit's schema, and stamped with the {@code
-     * STRUCTURED_OUTPUT} metadata. Used by both the native exit (model text) and the
-     * fallback completion exit ({@code generate_response} extraction); a failure
-     * fails the round/exit instead of returning a message that breaks the caller's
-     * typed contract.
+     * Holds the structured-output contract: parses the message text as JSON, validates it
+     * against the schema, and stamps the parsed payload as {@code STRUCTURED_OUTPUT} metadata.
+     * Applied to a native response (the model's text or a gate replacement) and to a gate
+     * replacement at the fallback completion exit; the fallback's own {@code
+     * generate_response} payload is delivered as the tool produced it. A failure never
+     * returns a message that breaks the caller's typed contract.
      *
      * @param result the accepted message whose text must be the structured payload
      * @param schema the exit's schema
@@ -2857,6 +2873,13 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 }
             }
 
+            if (opensNewUserTurn(msgs)) {
+                // A user message starts a fresh turn: a retry transcript an earlier call left
+                // pending belonged to the previous one. Tool results and confirmations go on
+                // with the turn instead, wherever the call enters below.
+                state.setFinalAnswerRetry(null);
+            }
+
             Set<String> pendingIds = MessageUtils.pendingToolUseIds(state.contextMutable());
 
             // No pending tools -> normal processing
@@ -3324,14 +3347,14 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * {@code msgs} as the caller supplied them; {@code msgsToPersist} is what lands in
          * context and may differ only on a returnDirect short-circuit, where the tool results
          * are replaced with placeholder-shaped copies. The pending reply id is resolved and
-         * cleared either way; with {@code publishResultEvent} false the result event itself
-         * is withheld (the gate defers it past its verdict on a returnDirect resume).
+         * cleared either way; with {@code publishResultEvent} false the result event is
+         * recorded but not emitted — the caller emits it past a gate's verdict.
          *
          * @param msgs The input messages to validate and publish
          * @param msgsToPersist The messages to add to context (may be placeholder-substituted)
          * @param pendingIds The set of pending tool use IDs
-         * @param publishResultEvent whether the {@link ExternalExecutionResultEvent} may be
-         *     published now; {@code false} defers it to the caller
+         * @param publishResultEvent whether the {@link ExternalExecutionResultEvent} is emitted
+         *     now; {@code false} only records it, for the caller to emit later
          * @throws IllegalStateException if validation fails
          */
         private void validateAndAddToolResults(
@@ -3392,8 +3415,14 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             String replyId =
                     resolvePendingRequestReplyId(Msg.METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID);
             if (!replyId.isEmpty()) {
+                ExternalExecutionResultEvent event =
+                        new ExternalExecutionResultEvent(replyId, results);
+                // A gate defers only the public emission of a returnDirect resume: the journal
+                // must record the supplied results whatever the verdict turns out to be.
                 if (publishResultEvent) {
-                    publishEvent(new ExternalExecutionResultEvent(replyId, results));
+                    publishEvent(event);
+                } else {
+                    recordEvent(event);
                 }
                 clearPendingRequestReplyId(Msg.METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID);
             }
@@ -3455,6 +3484,29 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         }
 
         /**
+         * Whether the caller's input opens a new user turn: it carries a user message that is
+         * neither a tool result nor a confirmation. Such a message — a question handed over
+         * again by a regenerate included — ends whatever retry was still pending; results and
+         * confirmations go on with the turn.
+         *
+         * @param msgs the input of the call about to run
+         * @return whether a user message enters the conversation
+         */
+        private boolean opensNewUserTurn(List<Msg> msgs) {
+            if (msgs == null) {
+                return false;
+            }
+            return msgs.stream().anyMatch(CallExecution::isUserText);
+        }
+
+        private static boolean isUserText(Msg message) {
+            return message.getRole() == MsgRole.USER
+                    && !message.hasContentBlocks(ToolResultBlock.class)
+                    && (message.getMetadata() == null
+                            || !message.getMetadata().containsKey(Msg.METADATA_CONFIRM_RESULTS));
+        }
+
+        /**
          * Add messages to the agent state context if not null.
          *
          * @param msgs The messages to add
@@ -3499,13 +3551,13 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
         /**
          * Re-enters the loop at a reasoning step for a final-answer gate retry and runs it to
-         * this call's terminal message. The step ignores {@code maxIters}: the gate's retry
-         * fuse is the only iteration bound on that path. Package-private on purpose — the
-         * per-call {@code FinalAnswerGateEngine} reaches the loop only through here, because
-         * {@link #reasoning(int, boolean)} yields the phase that follows, not the terminal
-         * message a retry caller needs. A retry consulted inside a running phase starts a
-         * nested loop, bounded by the retry fuse; each loop still subscribes to one phase at
-         * a time.
+         * this call's terminal message. The step ignores {@code maxIters}, so a retry is never
+         * cut short by the iteration budget; the steps after a tool call are bounded again.
+         * Package-private on purpose — the per-call {@code FinalAnswerGateEngine} reaches the
+         * loop only through here, because {@link #reasoning(int, boolean)} yields the phase
+         * that follows, not the terminal message a retry caller needs. A retry consulted
+         * inside a running phase starts a nested loop, bounded by the retry fuse; each loop
+         * still subscribes to one phase at a time.
          *
          * @param iter the reasoning iteration to re-enter at
          * @return the terminal message of the re-entered loop
@@ -3804,52 +3856,27 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                     if (eventMsg == null) {
                                         return Mono.empty();
                                     }
-                                    // Final-answer gate: consult before the terminal message is
-                                    // written to memory so accept(replacement) rewrites what the
-                                    // session keeps. Native structured output wraps (parse /
-                                    // validate / stamp metadata) INSIDE the gate's accept
-                                    // transform, before any landing or projection — a wrap
-                                    // failure fails this round before anything ships and the
-                                    // caller's fallback re-run goes through the gate too; a
-                                    // gate replacement that breaks the exit's JSON contract
-                                    // fails closed instead of silently restarting. Gate-raised
-                                    // failures are marked so the caller's fallback rethrows
-                                    // them instead of re-running the model.
-                                    // The gate reports each round to reasoningApplied once its
-                                    // outcome is in memory, never here: on accept the report
-                                    // follows the landing, so a resumed model call is
-                                    // checkpointed with — and preserves — the certified
-                                    // message instead of the pre-verdict candidate; on a veto
-                                    // it precedes the re-entry, so the settled handoff does
-                                    // not block the retry round's model call.
-                                    // Either way the gate's message is the loop's terminal: the
-                                    // accepted draft, or the terminal a retry re-entry ran to.
-                                    if (nativeResponseFormat != null) {
-                                        return finalAnswerGateEngine
-                                                .gate(
-                                                        eventMsg,
-                                                        iter,
-                                                        FinishReason.FINAL_ANSWER,
-                                                        accepted ->
-                                                                Mono.fromCallable(
-                                                                        () ->
-                                                                                wrapStructuredResult(
-                                                                                        accepted,
-                                                                                        nativeResponseFormat
-                                                                                                .getJsonSchema())),
-                                                        null,
-                                                        true,
-                                                        this::reasoningApplied)
-                                                .map(LoopDone::new);
-                                    }
+                                    // The gate consults before the terminal message lands, so a
+                                    // replacement is what the session keeps. Native structured
+                                    // output is wrapped inside the accept transform: a wrap failure
+                                    // fails the round before anything ships.
+                                    boolean nativeOutput = nativeResponseFormat != null;
                                     return finalAnswerGateEngine
                                             .gate(
                                                     eventMsg,
                                                     iter,
                                                     FinishReason.FINAL_ANSWER,
-                                                    Mono::just,
+                                                    accepted ->
+                                                            nativeOutput
+                                                                    ? Mono.fromCallable(
+                                                                            () ->
+                                                                                    wrapStructuredResult(
+                                                                                            accepted,
+                                                                                            nativeResponseFormat
+                                                                                                    .getJsonSchema()))
+                                                                    : Mono.just(accepted),
                                                     null,
-                                                    false,
+                                                    nativeOutput,
                                                     this::reasoningApplied)
                                             .map(LoopDone::new);
                                 }
@@ -3955,7 +3982,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     () -> {
                         String callId = UUID.randomUUID().toString().replace("-", "");
                         return prepareRequest(
-                                        appendTransientSoToolReminder(mci),
+                                        appendTransientSoToolReminder(appendPendingRetry(mci)),
                                         callId,
                                         ModelRequestPreparer.Purpose.REASONING)
                                 .flatMapMany(
@@ -4057,6 +4084,29 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
             return new ModelCallInput(
                     List.copyOf(messages), List.copyOf(tools), input.options(), input.model());
+        }
+
+        /**
+         * Appends the pending final-answer retry transcript to a request-local copy of the
+         * model input, behind whatever the request ends with. The transcript is execution
+         * state, not conversation: like the structured-output reminder, it reaches the model on
+         * every request while the retry is unresolved and never enters {@code
+         * state.contextMutable()}. It is synthetic, so a context builder treats it as a
+         * request projection rather than conversation, and it is appended here — the innermost
+         * model call — so no {@code ON_REASONING} middleware ever sees it.
+         *
+         * @param input the model call input
+         * @return the input carrying the transcript, or {@code input} when none is pending
+         */
+        private ModelCallInput appendPendingRetry(ModelCallInput input) {
+            List<Msg> transcript = state.getFinalAnswerRetry();
+            if (transcript == null || transcript.isEmpty()) {
+                return input;
+            }
+            List<Msg> messages = new ArrayList<>(input.messages());
+            messages.addAll(transcript);
+            return new ModelCallInput(
+                    List.copyOf(messages), input.tools(), input.options(), input.model());
         }
 
         private Flux<AgentEvent> preparedModelCallStream(
@@ -4533,7 +4583,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 // Every call ungranted: resolve the whole batch without the permission
                 // pipeline (no confirmation can be requested for non-existent tools).
                 resultHolder.set(ungranted);
-                return ungrantedEvents(ungranted, replyId).doOnNext(this::publishEvent);
+                return ungrantedEvents(ungranted, replyId)
+                        .doOnNext(finalAnswerGateEngine::publishEvent);
             }
 
             var host = rc.get(AgentExecutionHost.class);
@@ -4554,7 +4605,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                             .thenReturn(event)
                                             .doOnNext(this::emitEvent);
                                 }
-                                publishEvent(event);
+                                // Through the gate's guard like the reasoning events: it lets
+                                // everything but the structured-output tool's lifecycle pass.
+                                finalAnswerGateEngine.publishEvent(event);
                                 return Mono.just(event);
                             });
         }
@@ -4685,10 +4738,11 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 Msg toolResultMsg =
                         ToolResultMessageBuilder.buildToolResultMsg(errorResult, tc, getName());
                 state.contextMutable().add(toolResultMsg);
-                publishEvent(new ToolResultStartEvent(replyId, tc.getId(), tc.getName()));
-                publishEvent(
+                finalAnswerGateEngine.publishEvent(
+                        new ToolResultStartEvent(replyId, tc.getId(), tc.getName()));
+                finalAnswerGateEngine.publishEvent(
                         new ToolResultTextDeltaEvent(replyId, tc.getId(), tc.getName(), message));
-                publishEvent(
+                finalAnswerGateEngine.publishEvent(
                         new ToolResultEndEvent(
                                         replyId, tc.getId(), tc.getName(), ToolResultState.ERROR)
                                 .withMetadata(errorResult.getMetadata()));
@@ -5631,16 +5685,15 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * by the gate.
          *
          * <p>{@code deferredExternalResults} carries the raw external results of a gated
-         * returnDirect resume, whose {@link ExternalExecutionResultEvent} was withheld
-         * pre-verdict: it ships here, before the certified projection, only when the tool
-         * result itself is accepted — a replacement or retry supersedes it (the journal
-         * audit keeps the original).
+         * returnDirect resume, already recorded in the journal: they are emitted publicly
+         * here, before the certified projection, only when the tool result itself is
+         * accepted — a replacement or retry supersedes them.
          *
          * @param iter the acting iteration; a retry re-enters reasoning at {@code iter + 1}
          * @param pairs the succeeded returnDirect tool call/result pairs
          * @param replyId reply id correlating the projected closing text events
-         * @param deferredExternalResults withheld external results to publish on accept of
-         *     the tool result itself, or {@code null}
+         * @param deferredExternalResults externally supplied results that await the verdict's
+         *     public emission, or {@code null}
          * @return the accepted (possibly replaced) closing message
          */
         private Mono<Msg> finalizeReturnDirect(
@@ -5649,28 +5702,31 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 String replyId,
                 List<ToolResultBlock> deferredExternalResults) {
             Msg result = buildReturnDirectResultMsg(pairs);
+            // Inside a native structured call a gate-raised failure must be told apart from a
+            // failed native attempt: unmarked, it would fall back to the synthetic-tool path
+            // and run the model again past the verdict.
+            boolean nativeStructuredCall = nativeResponseFormat != null;
             return finalAnswerGateEngine.gate(
                     result,
                     iter,
                     FinishReason.RETURN_DIRECT,
                     accepted -> {
+                        // The raw results correlate with the accepted candidate only; a
+                        // replacement or retry supersedes them on the public stream (the
+                        // journal already holds them).
                         if (deferredExternalResults != null && accepted == result) {
-                            // The withheld result event ships with the verdict: the raw
-                            // results correlate with the accepted candidate; a replacement
-                            // or retry supersedes them.
-                            publishEvent(
+                            emitEvent(
                                     new ExternalExecutionResultEvent(
                                             replyId, deferredExternalResults));
                         }
                         if (accepted != result) {
                             return Mono.just(asReturnDirectClose(accepted));
                         }
-                        // Audit only when the tool result itself ships: a replacement or
-                        // retry supersedes it (a retry is logged by the gate).
                         logReturnDirect(pairs);
                         return Mono.just(accepted);
                     },
-                    replyId);
+                    replyId,
+                    nativeStructuredCall);
         }
 
         /**
@@ -5913,7 +5969,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             return Flux.defer(
                     () -> {
                         String callId = UUID.randomUUID().toString().replace("-", "");
-                        return prepareRequest(mci, callId, ModelRequestPreparer.Purpose.SUMMARY)
+                        return prepareRequest(
+                                        appendPendingRetry(mci),
+                                        callId,
+                                        ModelRequestPreparer.Purpose.SUMMARY)
                                 .flatMapMany(
                                         prepared ->
                                                 preparedSummaryModelCallStream(
@@ -6032,7 +6091,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
         private Mono<Msg> handleSummaryError(Throwable error) {
             if (error instanceof FinalAnswerGateEngine.GateError gateError) {
-                return Mono.error(gateError.getCause());
+                // The marker is what a native structured call reads to skip its fallback;
+                // elsewhere callers get the original error.
+                return Mono.error(nativeResponseFormat != null ? gateError : gateError.getCause());
             }
             if (error instanceof InterruptedException) {
                 return Mono.error(error);
@@ -6420,6 +6481,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     // The tool_use written during reasoning would otherwise be persisted with no
                     // matching tool result, leaving the AgentState inconsistent for the next run.
                     scope.synthesizeErrorResultsForPendingToolCalls();
+                    scope.state.setFinalAnswerRetry(null);
                     String recoveryText =
                             "I noticed that you have interrupted me. What can I do for you?";
                     Msg recoveryMsg =
@@ -6799,6 +6861,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         }
         if (state == null) return;
         state.contextMutable().clear();
+        state.setFinalAnswerRetry(null);
         state.setSummary("");
         saveAgentState(context);
     }
@@ -6832,6 +6895,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 "context_cleared",
                 state -> {
                     state.contextMutable().clear();
+                    state.setFinalAnswerRetry(null);
                     state.setSummary("");
                 });
     }

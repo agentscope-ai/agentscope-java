@@ -16,6 +16,7 @@
 package io.agentscope.core.middleware;
 
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
 import java.util.List;
 import java.util.Objects;
 
@@ -25,11 +26,12 @@ import java.util.Objects;
  *
  * <ul>
  *   <li>{@link #accept()} — the candidate counts; output it unchanged and finish
- *   <li>{@link #accept(Msg)} — output the given message instead; the replacement is fed
+ *   <li>{@link #accept(Msg)} — output the given assistant message instead; the replacement is fed
  *       forward to later gates and, if the round is accepted, memorized and delivered as
  *       the chain's output
  *   <li>{@link #retry(List)} / {@link #retry(Msg)} — the candidate does not count; it
- *       enters the context together with the injected messages and reasoning re-runs
+ *       is handed back to the model with the injected user messages — on the retry's
+ *       model requests only, never into the context — and reasoning re-runs
  * </ul>
  *
  * <p>The decision vocabulary may grow through new factory methods in future releases; do
@@ -81,33 +83,65 @@ public final class FinalAnswerDecision {
     /**
      * The candidate counts but {@code replacement} is output (and memorized) instead.
      *
-     * @param replacement the message to output and memorize instead of the candidate
+     * @param replacement the assistant message to output and memorize instead of the candidate
      * @return an accept carrying the replacement
+     * @throws NullPointerException if {@code replacement} is {@code null}
+     * @throws IllegalArgumentException if {@code replacement} is not an assistant message — it
+     *     takes the candidate's place in the conversation, the turn's answer
      */
     public static FinalAnswerDecision accept(Msg replacement) {
-        return new FinalAnswerDecision(Kind.ACCEPT, Objects.requireNonNull(replacement), List.of());
+        Objects.requireNonNull(replacement);
+        return new FinalAnswerDecision(
+                Kind.ACCEPT, requireRole(replacement, MsgRole.ASSISTANT, "replacement"), List.of());
     }
 
     /**
-     * The candidate is rejected; it and {@code msgs} enter the context, then reasoning re-runs.
-     * An empty list is honored but leaves the model with no corrective signal — prefer
-     * injecting at least one message explaining what to fix.
+     * The candidate is rejected; the model gets it back together with {@code msgs} on every
+     * request of the retry — the context itself is left untouched — and reasoning re-runs.
+     * An empty list is honored: the model gets its draft back with a bare rejection notice and
+     * no corrective signal — prefer injecting at least one message explaining what to fix.
      *
-     * @param msgs the messages injected after the rejected candidate
+     * @param msgs the user messages injected after the rejected candidate
      * @return a retry carrying the injected messages
+     * @throws NullPointerException if {@code msgs} or one of its elements is {@code null}
+     * @throws IllegalArgumentException if a message is not a user message — it stands between
+     *     the rejected draft and the model's next turn, where another role would leave two
+     *     assistant turns in a row, or an orphan tool message
      */
     public static FinalAnswerDecision retry(List<Msg> msgs) {
-        return new FinalAnswerDecision(Kind.RETRY, null, List.copyOf(Objects.requireNonNull(msgs)));
+        List<Msg> messages = List.copyOf(Objects.requireNonNull(msgs));
+        messages.forEach(message -> requireRole(message, MsgRole.USER, "retry message"));
+        return new FinalAnswerDecision(Kind.RETRY, null, messages);
     }
 
     /**
-     * The candidate is rejected; it and {@code msg} enter the context, then reasoning re-runs.
+     * The candidate is rejected; the model gets it back together with {@code msg} on every
+     * request of the retry — the context itself is left untouched — and reasoning re-runs.
      *
-     * @param msg the message injected after the rejected candidate
+     * @param msg the user message injected after the rejected candidate
      * @return a retry carrying the injected message
+     * @throws NullPointerException if {@code msg} is {@code null}
+     * @throws IllegalArgumentException if {@code msg} is not a user message
      */
     public static FinalAnswerDecision retry(Msg msg) {
         return retry(List.of(Objects.requireNonNull(msg)));
+    }
+
+    /**
+     * Returns {@code message} when it carries {@code role}: what a decision puts into the
+     * conversation must keep its roles well-formed.
+     */
+    private static Msg requireRole(Msg message, MsgRole role, String what) {
+        if (message.getRole() != role) {
+            throw new IllegalArgumentException(
+                    "A final-answer "
+                            + what
+                            + " must carry the "
+                            + role
+                            + " role, not "
+                            + message.getRole());
+        }
+        return message;
     }
 
     /**

@@ -61,8 +61,8 @@ import reactor.core.publisher.Mono;
  * directly to {@code next}, so subclasses only need to override the hooks they
  * care about; notification hooks default to a no-op; {@link
  * #onAgentFinish} defaults to an immediate empty completion; {@link
- * #onFinalAnswer} defaults to an empty completion that accepts the candidate,
- * reachable only through an explicit {@code ON_FINAL_ANSWER} declaration. Every
+ * #onFinalAnswer} defaults to an empty completion, and a middleware is a
+ * gate only when it overrides the hook. Every
  * implementation should additionally declare the points it participates in via
  * {@link #activePoints()}; an undeclared middleware (returning {@code null})
  * has its participation set inferred from the hooks its class actually
@@ -97,13 +97,15 @@ public interface MiddlewareBase {
      * <p>{@link #ON_FINAL_ANSWER} is the first mode-switching point — activating
      * it changes the whole agent's delivery behavior (live answer content is
      * withheld until the gate chain certifies it). This is safe exactly
-     * because participation is never vacuous: the auto-detected path lights
-     * up only for classes that factually implement {@link #onFinalAnswer}
-     * (writing the hook is writing gate logic), and the only other path is an
-     * explicit declaration — both are statements of intent. A future
-     * point with the same agent-wide effect must preserve this property:
-     * participation must not be reachable without either the fact or the
-     * declaration.
+     * because participation is never vacuous: the point is reached only by a
+     * class that factually implements {@link #onFinalAnswer} (writing the hook
+     * is writing gate logic), whether participation is auto-detected or
+     * explicitly declared. A declaration without the hook — notably an {@code
+     * EnumSet.allOf(ExtensionPoint.class)} written before this point existed —
+     * leaves the point untouched, so upgrading cannot switch an existing
+     * middleware's agents to certified delivery. A future point with the same
+     * agent-wide effect must preserve this property: participation must not be
+     * reachable without the implemented hook.
      *
      * <p>Each constant names the hook method it pairs with; auto-detection of
      * undeclared ({@code null}) middlewares resolves participation from these
@@ -138,7 +140,9 @@ public interface MiddlewareBase {
      * participation switch, not a statement about which methods are
      * overridden: a point declared active but not overridden simply runs its
      * default (pass-through / no-op), and a point omitted is never invoked —
-     * even if overridden.
+     * even if overridden. {@link #ON_FINAL_ANSWER} is the exception: being
+     * mode-switching, it is reached only by a middleware that implements its
+     * hook, declaration or not.
      *
      * <p><b>Every implementation should override this method</b> and declare
      * exactly the points it hooks — e.g. {@code EnumSet.of(ExtensionPoint.ON_REASONING)}
@@ -327,7 +331,8 @@ public interface MiddlewareBase {
      * on what gets delivered. Consulted at every final-answer exit (normal
      * finish, the forced summary after {@code maxIters}, and the
      * return-direct short-circuit, distinguished by {@link FinishReason});
-     * interrupt-like exits never reach this hook.
+     * stops requested by a hook or middleware, and the error summary written
+     * when the summary model itself fails, never reach this hook.
      *
      * <p>Unlike the other hooks, this one never receives the agent: a verdict
      * needs only the per-call context and the gate input, so a single
@@ -339,17 +344,19 @@ public interface MiddlewareBase {
      * and thinking of every round are withheld from the public stream, and
      * only the chain-certified content is projected after the verdict. The
      * tool-result content of a returnDirect-bound batch is withheld too (its
-     * outputs are the final-answer candidate); tool lifecycle events still
-     * stream, and so does the content of batches that cannot short-circuit.
-     * Participation is resolved by the {@link #activePoints()} contract and
-     * is never vacuous (see {@link ExtensionPoint#ON_FINAL_ANSWER}).
+     * outputs are the final-answer candidate, decided up-front by the tool's
+     * declaration); tool lifecycle events still stream, and so does the
+     * content of batches that cannot short-circuit.
+     * On the {@code generate_response} fallback of a typed call the tool's
+     * call arguments are the candidate, so none of its tool events stream.
+     * Participation follows the {@link #activePoints()} contract and takes
+     * the implemented hook (see {@link ExtensionPoint#ON_FINAL_ANSWER}).
      * Purely observational uses (logging, metrics) should not implement this
      * hook — the event stream and session recording already serve them, and
      * a gate sacrifices real-time streaming.
      *
-     * <p>The default completes empty, which counts as accepting the candidate
-     * — reachable only through an explicit {@code ON_FINAL_ANSWER} declaration
-     * without an override.
+     * <p>The default completes empty. It never runs in an agent's chain: a
+     * middleware that does not override this hook is not a gate.
      *
      * <p><b>Chain semantics.</b> Gates are consulted sequentially in {@link
      * #order()} order (higher first; registration order within ties). Each
@@ -357,19 +364,27 @@ public interface MiddlewareBase {
      * model's original, later gates see their predecessors' replacements.
      * Vetoes do not short-circuit: every gate is consulted, all feedback of
      * a round is collected in chain order, and one round with multiple
-     * vetoes counts as a single retry — the retry writes the model's
-     * original draft plus the merged feedback to memory, never a gate's
-     * rewrite. The framework honors at most 10 retries per call (not
-     * configurable): the 11th veto fails the whole call closed — an error,
-     * zero delivery, the rejected draft still reaching the session-recording
-     * audit. Graceful exhaustion fallback is a gate's own job: watch {@link
+     * vetoes counts as a single retry — the retry leaves the model's
+     * original draft plus the merged feedback pending on the call's state,
+     * never a gate's rewrite. That transcript is execution state, not
+     * conversation: every model request of the retry carries it, the context
+     * never does, and only a suspended call keeps it — the certified
+     * answer, any other end of the call, or a new user message clears it.
+     * The framework honors at most 10 retries per turn (not configurable):
+     * the 11th veto fails the whole call closed — an error, zero delivery,
+     * the rejected draft still reaching the session-recording audit. Graceful
+     * exhaustion fallback is a gate's own job: watch {@link
      * FinalAnswerInput#retryCount()} and switch to {@link
      * FinalAnswerDecision#accept(Msg)} with fallback text before hitting the
-     * limit. An {@code accept(replacement)} replacement is memorized and
-     * delivered as the chain's output; at the {@code MAX_ITERATIONS} and
-     * {@code RETURN_DIRECT} exits the framework re-applies the exit's {@code
-     * GenerateReason} onto it. A gate error fails the call, never a silent
-     * pass.
+     * limit. An {@code accept(replacement)} replacement — an assistant
+     * message, as retry feedback must be user messages — is memorized and
+     * delivered as the chain's output; a replacement breaking a structured
+     * exit's JSON contract fails the call. At the {@code MAX_ITERATIONS}
+     * and {@code RETURN_DIRECT} exits the framework re-applies the exit's
+     * {@code GenerateReason} onto it. A gate error fails the call, never a
+     * silent pass. The framework bounds a gate's retries, not its latency: a gate
+     * bounds its own, and an interrupt requested while a gate deliberates is
+     * honored at the verdict boundary.
      *
      * @param ctx per-call runtime context (session, user, attributes)
      * @param input gate input: the working draft this gate receives, retries

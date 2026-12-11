@@ -76,6 +76,40 @@ public final class AgentState implements State {
         returnDirectTurn = turnId;
     }
 
+    private List<Msg> finalAnswerRetry;
+
+    /**
+     * The transcript of a final-answer gate retry that is still unresolved: for every vetoed
+     * round, the model's rejected draft followed by the gate's feedback. It is execution state,
+     * not conversation — appended to each model request while the retry is pending and never
+     * part of {@link #context} — but it lives on the state so that a resumed call (a suspended
+     * run, a handed-off model call) still knows what was rejected. {@code null} once the
+     * certified answer lands, when the call ends — completed, failed, or interrupted by the
+     * user; a suspension, a cancel, or a shutdown leaves it — or when a new user message
+     * starts a fresh turn. It holds at most the fuse's ten rounds.
+     *
+     * <p>Its messages are request-only copies, all marked {@link Msg#METADATA_SYNTHETIC} — the
+     * model's rejected draft included, by design: the mark is what makes a context builder
+     * treat them as request projections rather than as conversation to compact or summarize.
+     *
+     * @return the pending transcript, oldest round first; {@code null} when none is pending
+     */
+    @JsonProperty("final_answer_retry")
+    @com.fasterxml.jackson.annotation.JsonInclude(
+            com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    public List<Msg> getFinalAnswerRetry() {
+        return finalAnswerRetry;
+    }
+
+    /**
+     * Sets the pending final-answer retry transcript.
+     *
+     * @param finalAnswerRetry the transcript, or {@code null} when none is pending
+     */
+    public void setFinalAnswerRetry(List<Msg> finalAnswerRetry) {
+        this.finalAnswerRetry = finalAnswerRetry;
+    }
+
     private int curIter;
     private boolean shutdownInterrupted;
     private PermissionContextState permissionContext;
@@ -108,6 +142,7 @@ public final class AgentState implements State {
                 builder.planModeContext == null
                         ? new PlanModeContextState()
                         : builder.planModeContext;
+        this.finalAnswerRetry = builder.finalAnswerRetry;
     }
 
     @JsonCreator
@@ -302,7 +337,8 @@ public final class AgentState implements State {
                 && Objects.equals(permissionContext, other.permissionContext)
                 && Objects.equals(toolContext, other.toolContext)
                 && Objects.equals(tasksContext, other.tasksContext)
-                && Objects.equals(planModeContext, other.planModeContext);
+                && Objects.equals(planModeContext, other.planModeContext)
+                && Objects.equals(finalAnswerRetry, other.finalAnswerRetry);
     }
 
     @Override
@@ -319,7 +355,8 @@ public final class AgentState implements State {
                 permissionContext,
                 toolContext,
                 tasksContext,
-                planModeContext);
+                planModeContext,
+                finalAnswerRetry);
     }
 
     @Override
@@ -352,6 +389,7 @@ public final class AgentState implements State {
         private ToolContextState toolContext;
         private TaskContextState tasksContext;
         private PlanModeContextState planModeContext;
+        private List<Msg> finalAnswerRetry;
 
         private Builder() {}
 
@@ -419,6 +457,18 @@ public final class AgentState implements State {
 
         public Builder planModeContext(PlanModeContextState planModeContext) {
             this.planModeContext = planModeContext;
+            return this;
+        }
+
+        /**
+         * Carries a pending final-answer retry transcript, as when a state is copied field by
+         * field; {@code null} leaves none pending.
+         *
+         * @param finalAnswerRetry the transcript, oldest round first, or {@code null}
+         * @return this builder
+         */
+        public Builder finalAnswerRetry(List<Msg> finalAnswerRetry) {
+            this.finalAnswerRetry = finalAnswerRetry;
             return this;
         }
 
