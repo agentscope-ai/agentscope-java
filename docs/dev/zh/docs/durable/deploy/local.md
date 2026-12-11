@@ -8,7 +8,7 @@ en_link: /dev/en/docs/durable/deploy/local
 
 ![嵌入式部署架构。示例应用调用进程内的 DurableRuntime，Runtime 驱动 ReActAgent 与离线模型，并通过 LocalBackend 保存状态。](/imgs/durable-deployment/local-zh.svg)
 
-应用在自己的进程中运行 Brain，通过 Session API 提交任务并订阅事件。重启时继续使用同一数据目录。`LocalBackend` 使用 SQLite 保存记录。Windows 上的新对象也保存在 SQLite 中，已有的文件对象仍可读取。其他平台的新对象写入 `objects/`。按照 [快速开始](/dev/zh/docs/durable/quickstart) 运行示例，可以看到两次启动复用同一个 Turn。需要从浏览器访问时，可另外挂载 HTTP 路由。[公共 API 与协议适配](/dev/zh/docs/durable/core/public-api)
+应用在自己的进程中运行 Brain，通过 Session API 提交任务并订阅事件。重启时继续使用同一数据目录。`LocalBackend` 使用 SQLite 保存记录。Windows 将新对象写入 SQLite，其他平台写入 `objects/`。关闭后端并复制完整数据目录后，在任一平台重新打开都能读取这两种格式的对象。按照 [快速开始](/dev/zh/docs/durable/quickstart) 运行示例，可以看到两次启动复用同一个 Turn。需要从浏览器访问时，可另外挂载 HTTP 路由。[公共 API 与协议适配](/dev/zh/docs/durable/core/public-api)
 
 ## 嵌入宿主
 
