@@ -21,6 +21,16 @@ import org.junit.jupiter.api.Test;
 
 class MemoryInputBudgetTest {
 
+    @Test
+    void rawSlicesPreferLinesAndPreserveUnicodeAndCrLfBoundaries() {
+        String content = "中😀𠀀\r\nnext line";
+        assertEquals(1, MemoryInputBudget.sliceEnd(content, 0, 2));
+        assertEquals(3, MemoryInputBudget.sliceEnd(content, 0, 4));
+        assertEquals(5, MemoryInputBudget.sliceEnd(content, 0, 6));
+        assertEquals(7, MemoryInputBudget.sliceEnd(content, 0, 10));
+        assertEquals(content.length(), MemoryInputBudget.sliceEnd(content, 7, content.length()));
+    }
+
     /** "ab", one U+1F600 (two UTF-16 chars), "cd": six chars in total. */
     private static final String CONTENT = "ab\uD83D\uDE00cd";
 

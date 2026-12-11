@@ -338,6 +338,13 @@ public class OpenAIChatModel extends ChatModelBase {
     }
 
     @Override
+    public GenerateOptions.Builder outputLimitOptions(int limit) {
+        return configuredOptions != null && configuredOptions.getMaxCompletionTokens() != null
+                ? GenerateOptions.builder().maxCompletionTokens(limit)
+                : super.outputLimitOptions(limit);
+    }
+
+    @Override
     protected String getProviderName() {
         return OpenAIReasoningReplayPolicy.PROVIDER_OPENAI;
     }

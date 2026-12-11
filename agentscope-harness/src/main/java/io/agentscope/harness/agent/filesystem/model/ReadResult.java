@@ -15,13 +15,33 @@
  */
 package io.agentscope.harness.agent.filesystem.model;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
+
 /**
  * Result from abstract filesystem read operations.
  *
  * @param error error message on failure, {@code null} on success
  * @param fileData file data on success, {@code null} on failure
+ * @param blankText original text when {@code fileData} displays a blank-file notice
  */
-public record ReadResult(String error, FileData fileData) {
+public record ReadResult(String error, FileData fileData, @JsonIgnore String blankText) {
+
+    private static final FileData BLANK_TEXT_NOTICE =
+            new FileData("System reminder: File exists but has empty contents", "utf-8");
+
+    public ReadResult(String error, FileData fileData) {
+        this(error, fileData, null);
+    }
+
+    /** A successful blank-file read that carries the existing file-tool notice. */
+    public static ReadResult blankTextNotice(String original) {
+        return new ReadResult(null, BLANK_TEXT_NOTICE, original);
+    }
+
+    /** Returns the unformatted text on success, without replacing whitespace with a notice. */
+    public String rawText() {
+        return blankText != null ? blankText : fileData == null ? null : fileData.content();
+    }
 
     public static ReadResult success(FileData fileData) {
         return new ReadResult(null, fileData);

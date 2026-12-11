@@ -52,6 +52,10 @@ public final class RecordedModels {
             return delegate.getModelName();
         }
 
+        public GenerateOptions.Builder outputLimitOptions(int limit) {
+            return delegate.outputLimitOptions(limit);
+        }
+
         public boolean supportsNativeStructuredOutput() {
             return delegate.supportsNativeStructuredOutput();
         }

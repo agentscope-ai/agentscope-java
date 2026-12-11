@@ -293,6 +293,7 @@ public class WorkspaceManager implements AutoCloseable {
      * host runtime-data namespace when that backend is the per-call sandbox proxy (memory
      * files are cross-call metadata written by the fire-and-forget flush after the sandbox
      * may be gone, #3110), and a namespace-anchored two-layer read otherwise.
+     * A successful read of an empty file is authoritative; it does not fall back to a host copy.
      *
      * <p><b>Durability assumption:</b> host-side routing presumes the host workspace outlives
      * the process or is shared across replicas. A stateless multi-replica deployment with
@@ -313,7 +314,7 @@ public class WorkspaceManager implements AutoCloseable {
             }
             return readFileQuietly(hostPath);
         }
-        return readNamespacedRuntimeData(rc, normalized);
+        return readNamespacedRuntimeData(rc, normalized, true);
     }
 
     /**
@@ -968,7 +969,7 @@ public class WorkspaceManager implements AutoCloseable {
     private String readWritableWorkspaceRelativeUtf8(RuntimeContext rc, String relativePath) {
         String normalized = requireSafeRelativePath(relativePath);
         if (normalized.isEmpty()) return "";
-        return readNamespacedRuntimeData(rc, normalized);
+        return readNamespacedRuntimeData(rc, normalized, false);
     }
 
     /** Overwrites a workspace-relative UTF-8 file. All writes go through the filesystem. */
@@ -1080,8 +1081,8 @@ public class WorkspaceManager implements AutoCloseable {
      * workspace-root copy. Per-identity data uses {@link #readNamespacedRuntimeData} instead.
      */
     private String readWithOverride(RuntimeContext rc, String relativePath) {
-        String fsContent = readTextThroughFilesystem(rc, relativePath);
-        if (!fsContent.isEmpty()) {
+        String fsContent = readTextThroughFilesystem(rc, relativePath, false);
+        if (fsContent != null && !fsContent.isEmpty()) {
             return fsContent;
         }
         return readFileQuietly(workspace.resolve(relativePath));
@@ -1093,9 +1094,10 @@ public class WorkspaceManager implements AutoCloseable {
      * relative path such as {@code other-user/MEMORY.md} would name a sibling's directory.
      * Contexts without a namespace keep the historical root read.
      */
-    private String readNamespacedRuntimeData(RuntimeContext rc, String relativePath) {
-        String fsContent = readTextThroughFilesystem(rc, relativePath);
-        if (!fsContent.isEmpty()) {
+    private String readNamespacedRuntimeData(
+            RuntimeContext rc, String relativePath, boolean authoritativeEmpty) {
+        String fsContent = readTextThroughFilesystem(rc, relativePath, authoritativeEmpty);
+        if (fsContent != null && (authoritativeEmpty || !fsContent.isEmpty())) {
             return fsContent;
         }
         List<String> ns = namespaceOf(rc);
@@ -1137,16 +1139,16 @@ public class WorkspaceManager implements AutoCloseable {
         }
     }
 
-    private String readTextThroughFilesystem(RuntimeContext rc, String filePath) {
+    private String readTextThroughFilesystem(
+            RuntimeContext rc, String filePath, boolean authoritativeEmpty) {
         if (filesystem == null) {
-            return "";
+            return null;
         }
         ReadResult r = filesystem.read(rc, filePath, 0, 0);
         if (!r.isSuccess() || r.fileData() == null) {
-            return "";
+            return null;
         }
-        String c = r.fileData().content();
-        return c != null ? c : "";
+        return authoritativeEmpty ? r.rawText() : r.fileData().content();
     }
 
     private void appendLocalFile(String relativePath, String content) {
