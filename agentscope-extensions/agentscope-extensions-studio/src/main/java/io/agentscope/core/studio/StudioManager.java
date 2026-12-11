@@ -56,6 +56,7 @@ public class StudioManager {
     private static volatile StudioConfig config;
     private static volatile StudioClient client;
     private static volatile StudioWebSocketClient wsClient;
+    private static volatile StudioMessageHook messageHook;
 
     private StudioManager() {
         // Private constructor to prevent instantiation
@@ -109,7 +110,11 @@ public class StudioManager {
     /**
      * Shuts down Studio integration and releases resources.
      */
-    public static void shutdown() {
+    public static synchronized void shutdown() {
+        if (messageHook != null) {
+            AgentBase.removeSystemHook(messageHook);
+            messageHook = null;
+        }
         if (client != null) {
             client.shutdown();
         }
@@ -120,6 +125,19 @@ public class StudioManager {
         client = null;
         wsClient = null;
         TracerRegistry.resetToNoop();
+    }
+
+    /** Registers a fresh Studio message hook and drops the one from a previous initialization. */
+    static synchronized void registerMessageHook() {
+        StudioClient current = client;
+        if (current == null) {
+            return;
+        }
+        if (messageHook != null) {
+            AgentBase.removeSystemHook(messageHook);
+        }
+        messageHook = new StudioMessageHook(current);
+        AgentBase.addSystemHook(messageHook);
     }
 
     /**
@@ -243,11 +261,7 @@ public class StudioManager {
                                                                             "Studio integration"
                                                                                 + " initialized"
                                                                                 + " successfully"))))
-                    .doOnSuccess(
-                            (v) -> {
-                                AgentBase.addSystemHook(
-                                        new StudioMessageHook(StudioManager.getClient()));
-                            })
+                    .doOnSuccess((v) -> registerMessageHook())
                     .doOnSuccess(
                             (v) -> {
                                 String traceEndpoint =

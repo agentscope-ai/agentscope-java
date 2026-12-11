@@ -15,10 +15,16 @@
  */
 package io.agentscope.core.studio;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.mockito.Mockito.mock;
 
+import io.agentscope.core.agent.AgentBase;
+import io.agentscope.core.hook.Hook;
+import java.lang.reflect.Field;
+import java.util.List;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -124,5 +130,52 @@ class StudioManagerTest {
 
         assertNull(StudioManager.getClient());
         assertFalse(StudioManager.isInitialized());
+    }
+
+    @Test
+    @DisplayName("shutdown() should unregister the StudioMessageHook it registered")
+    void testShutdownRemovesMessageHook() throws Exception {
+        List<Hook> hooks = systemHooks();
+        long before = countStudioHooks(hooks);
+        setClient(mock(StudioClient.class));
+
+        StudioManager.registerMessageHook();
+        StudioManager.registerMessageHook();
+
+        assertEquals(before + 1, countStudioHooks(hooks));
+
+        StudioManager.shutdown();
+
+        assertEquals(before, countStudioHooks(hooks));
+    }
+
+    @Test
+    @DisplayName("registerMessageHook() should not add a hook after shutdown")
+    void testRegisterMessageHookAfterShutdown() throws Exception {
+        List<Hook> hooks = systemHooks();
+        long before = countStudioHooks(hooks);
+        setClient(mock(StudioClient.class));
+
+        StudioManager.shutdown();
+        StudioManager.registerMessageHook();
+
+        assertEquals(before, countStudioHooks(hooks));
+    }
+
+    private static long countStudioHooks(List<Hook> hooks) {
+        return hooks.stream().filter(StudioMessageHook.class::isInstance).count();
+    }
+
+    private static void setClient(StudioClient client) throws Exception {
+        Field field = StudioManager.class.getDeclaredField("client");
+        field.setAccessible(true);
+        field.set(null, client);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<Hook> systemHooks() throws Exception {
+        Field field = AgentBase.class.getDeclaredField("systemHooks");
+        field.setAccessible(true);
+        return (List<Hook>) field.get(null);
     }
 }
