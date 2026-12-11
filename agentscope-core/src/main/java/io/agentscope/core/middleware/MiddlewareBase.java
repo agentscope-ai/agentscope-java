@@ -30,7 +30,7 @@ import reactor.core.publisher.Mono;
  * Middleware provides interception mechanisms at key execution points
  * in the Agent lifecycle.
  *
- * <p><b>Onion Pattern</b> (4 hooks — wrap execution with before/after logic):
+ * <p><b>Onion Pattern</b> (wrap execution with before/after logic):
  * <ul>
  *   <li>{@link #onAgent} — intercepts the entire agent invocation</li>
  *   <li>{@link #onReasoning} — intercepts the reasoning/model-call phase</li>
@@ -38,21 +38,31 @@ import reactor.core.publisher.Mono;
  *   <li>{@link #onModelCall} — intercepts the raw model API call</li>
  * </ul>
  *
- * <p><b>Transformer/Pipeline Pattern</b> (1 hook — sequential transform):
+ * <p><b>Transformer/Pipeline Pattern</b> (sequential transform):
  * <ul>
  *   <li>{@link #onSystemPrompt} — transforms the system prompt string</li>
  * </ul>
  *
- * <p><b>Notification Pattern</b> (one-way synchronous notification, no {@code next}
+ * <p><b>Notification Pattern</b> (one-way notification, no {@code next}
  * delegation):
  * <ul>
  *   <li>{@link #onAgentStateReady} — notified once this call's AgentState is ready</li>
  *   <li>{@link #onAgentEvent} — observes an event at its production boundary</li>
+ *   <li>{@link #onAgentFinish} — notified after a successful call result, before
+ *       the invocation-journal checkpoint commit and writer release</li>
+ * </ul>
+ *
+ * <p><b>Gate Pattern</b> (verdict on the final answer):
+ * <ul>
+ *   <li>{@link #onFinalAnswer} — decides what becomes this call's final answer</li>
  * </ul>
  *
  * <p>Each onion/transformer hook has a default implementation that delegates
  * directly to {@code next}, so subclasses only need to override the hooks they
- * care about; notification hooks default to a no-op. Every
+ * care about; notification hooks default to a no-op; {@link
+ * #onAgentFinish} defaults to an immediate empty completion; {@link
+ * #onFinalAnswer} defaults to an empty completion, and a middleware is a
+ * gate only when it overrides the hook. Every
  * implementation should additionally declare the points it participates in via
  * {@link #activePoints()}; an undeclared middleware (returning {@code null})
  * has its participation set inferred from the hooks its class actually
@@ -82,10 +92,20 @@ public interface MiddlewareBase {
     /**
      * Middleware extension points. Adding a point adds one constant here; the
      * grouping mechanism stays unchanged. A middleware participates at a new
-     * point only when it declares the point or implements the new hook —
-     * which is exactly why a capability whose activation has side effects
-     * beyond the declaring middleware must never be gated on participation
-     * alone: it requires an explicit declaration or an explicit switch.
+     * point only when it declares the point or implements the new hook.
+     *
+     * <p>{@link #ON_FINAL_ANSWER} is the first mode-switching point — activating
+     * it changes the whole agent's delivery behavior (live answer content is
+     * withheld until the gate chain certifies it). This is safe exactly
+     * because participation is never vacuous: the point is reached only by a
+     * class that factually implements {@link #onFinalAnswer} (writing the hook
+     * is writing gate logic), whether participation is auto-detected or
+     * explicitly declared. A declaration without the hook — notably an {@code
+     * EnumSet.allOf(ExtensionPoint.class)} written before this point existed —
+     * leaves the point untouched, so upgrading cannot switch an existing
+     * middleware's agents to certified delivery. A future point with the same
+     * agent-wide effect must preserve this property: participation must not be
+     * reachable without the implemented hook.
      *
      * <p>Each constant names the hook method it pairs with; auto-detection of
      * undeclared ({@code null}) middlewares resolves participation from these
@@ -99,6 +119,7 @@ public interface MiddlewareBase {
         ON_SYSTEM_PROMPT("onSystemPrompt"),
         ON_AGENT_STATE_READY("onAgentStateReady"),
         ON_AGENT_EVENT("onAgentEvent"),
+        ON_FINAL_ANSWER("onFinalAnswer"),
         ON_AGENT_FINISH("onAgentFinish");
 
         private final String hookMethod;
@@ -119,7 +140,9 @@ public interface MiddlewareBase {
      * participation switch, not a statement about which methods are
      * overridden: a point declared active but not overridden simply runs its
      * default (pass-through / no-op), and a point omitted is never invoked —
-     * even if overridden.
+     * even if overridden. {@link #ON_FINAL_ANSWER} is the exception: being
+     * mode-switching, it is reached only by a middleware that implements its
+     * hook, declaration or not.
      *
      * <p><b>Every implementation should override this method</b> and declare
      * exactly the points it hooks — e.g. {@code EnumSet.of(ExtensionPoint.ON_REASONING)}
@@ -302,6 +325,78 @@ public interface MiddlewareBase {
      * @param event the produced event; do not mutate it
      */
     default void onAgentEvent(Agent agent, RuntimeContext ctx, AgentEvent event) {}
+
+    /**
+     * Decide whether an output becomes this call's final answer — the last word
+     * on what gets delivered. Consulted at every final-answer exit (normal
+     * finish, the forced summary after {@code maxIters}, and the
+     * return-direct short-circuit, distinguished by {@link FinishReason});
+     * stops requested by a hook or middleware, and the error summary written
+     * when the summary model itself fails, never reach this hook.
+     *
+     * <p>Unlike the other hooks, this one never receives the agent: a verdict
+     * needs only the per-call context and the gate input, so a single
+     * stateless gate can serve any number of agents and concurrent calls.
+     * Cross-round state belongs in {@link RuntimeContext} attributes.
+     *
+     * <p>This is a <b>mode-switching point</b>: the moment any middleware
+     * participates here, the agent switches to certified delivery — live text
+     * and thinking of every round are withheld from the public stream, and
+     * only the chain-certified content is projected after the verdict. The
+     * tool-result content of a returnDirect-bound batch is withheld too (its
+     * outputs are the final-answer candidate, decided up-front by the tool's
+     * declaration); tool lifecycle events still stream, and so does the
+     * content of batches that cannot short-circuit.
+     * On the {@code generate_response} fallback of a typed call the tool's
+     * call arguments are the candidate, so none of its tool events stream.
+     * Participation follows the {@link #activePoints()} contract and takes
+     * the implemented hook (see {@link ExtensionPoint#ON_FINAL_ANSWER}).
+     * Purely observational uses (logging, metrics) should not implement this
+     * hook — the event stream and session recording already serve them, and
+     * a gate sacrifices real-time streaming.
+     *
+     * <p>The default completes empty. It never runs in an agent's chain: a
+     * middleware that does not override this hook is not a gate.
+     *
+     * <p><b>Chain semantics.</b> Gates are consulted sequentially in {@link
+     * #order()} order (higher first; registration order within ties). Each
+     * gate receives the current working draft: the chain head sees the
+     * model's original, later gates see their predecessors' replacements.
+     * Vetoes do not short-circuit: every gate is consulted, all feedback of
+     * a round is collected in chain order, and one round with multiple
+     * vetoes counts as a single retry — the retry leaves the model's
+     * original draft plus the merged feedback pending on the call's state,
+     * never a gate's rewrite. That transcript is execution state, not
+     * conversation: every model request of the retry carries it, the context
+     * never does, and only a suspended call keeps it — the certified
+     * answer, any other end of the call, or a new user message clears it.
+     * The framework honors at most 10 retries per turn (not configurable):
+     * the 11th veto fails the whole call closed — an error, zero delivery,
+     * the rejected draft still reaching the session-recording audit. Graceful
+     * exhaustion fallback is a gate's own job: watch {@link
+     * FinalAnswerInput#retryCount()} and switch to {@link
+     * FinalAnswerDecision#accept(Msg)} with fallback text before hitting the
+     * limit. An {@code accept(replacement)} replacement — an assistant
+     * message, as retry feedback must be user messages — is memorized and
+     * delivered as the chain's output; a replacement breaking a structured
+     * exit's JSON contract fails the call. At the {@code MAX_ITERATIONS}
+     * and {@code RETURN_DIRECT} exits the framework re-applies the exit's
+     * {@code GenerateReason} onto it. A gate error fails the call, never a
+     * silent pass. The framework bounds a gate's retries, not its latency: a gate
+     * bounds its own, and an interrupt requested while a gate deliberates is
+     * honored at the verdict boundary.
+     *
+     * @param ctx per-call runtime context (session, user, attributes)
+     * @param input gate input: the working draft this gate receives, retries
+     *     already honored, cumulative usage, and the exit that produced the
+     *     candidate
+     * @return exactly one decision — accept (optionally with a replacement)
+     *     or retry with injected feedback; an empty Mono counts as a plain
+     *     accept
+     */
+    default Mono<FinalAnswerDecision> onFinalAnswer(RuntimeContext ctx, FinalAnswerInput input) {
+        return Mono.empty();
+    }
 
     /**
      * Runs after a successful call result, before native checkpoints and writer release.

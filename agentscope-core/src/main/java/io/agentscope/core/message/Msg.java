@@ -98,6 +98,12 @@ public class Msg implements State {
      * and empty-response reminders can be persisted in {@code AgentState.context}. Consumers
      * that separate projections from conversation must also consult the canonical history,
      * matching copies or restored messages by their stable message ID; {@link #isRequestProjection(List)} implements this membership test.
+     *
+     * <p>One exception by design: the pending transcript of a final-answer gate retry
+     * ({@link io.agentscope.core.state.AgentState#getFinalAnswerRetry()}) carries the mark as
+     * a whole, although its drafts are the model's own words. It belongs to the model request
+     * alone — never to the conversation, never to a compaction summary — and the mark is what
+     * keeps context builders from treating it as either.
      */
     public static final String METADATA_SYNTHETIC = "agentscope_synthetic";
 
