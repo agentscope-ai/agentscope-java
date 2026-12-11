@@ -21,6 +21,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.filesystem.model.EditResult;
 import io.agentscope.harness.agent.filesystem.model.ExecuteResponse;
@@ -102,6 +104,27 @@ class BaseSandboxFilesystemTest {
 
             assertTrue(fs.glob(RT, "*.txt", "/workspace").error().contains("timed out"));
             assertTrue(fs.grep(RT, "needle", "/workspace", null).error().contains("timed out"));
+        }
+
+        @Test
+        void readRejectsOrdinaryContentWithoutCompletionFrame() {
+            var fs = new FixedResponseFilesystem(new ExecuteResponse("first\nD\n", 0, false));
+
+            var result = fs.read(RT, "/workspace/file.txt", 0, 10);
+
+            assertFalse(result.isSuccess(), "ordinary D content is not proof of completion");
+            assertFalse(result.isNotFound());
+        }
+
+        @Test
+        void readRejectsUnframedMissingAndEmptyMarkers() {
+            for (String output : List.of("M\n", "E\n")) {
+                var fs = new FixedResponseFilesystem(new ExecuteResponse(output, 0, false));
+                var result = fs.read(RT, "/workspace/file.txt", 0, 10);
+
+                assertFalse(result.isSuccess(), output);
+                assertFalse(result.isNotFound(), "missing state also requires a completed frame");
+            }
         }
 
         @Test
@@ -1568,6 +1591,140 @@ class BaseSandboxFilesystemTest {
             assertFalse(result.isNotFound());
         }
 
+        @Test
+        void readRejectsPartialMarkerContentWhenShellExitsBeforeCompletion() throws IOException {
+            var file = Files.writeString(tmpDir.resolve("file.txt"), "actual content");
+            var fs = localShellAsPlainText("sed() { printf 'first\\nD\\n'; exit 1; }; ");
+
+            var result = fs.read(RT, file.toString(), 0, 10);
+
+            assertFalse(result.isSuccess(), "the shell exited without completing the read");
+            assertFalse(result.isNotFound());
+        }
+
+        @Test
+        void readPreservesExecLikeJsonThroughAgentRunTextDecoder() throws IOException {
+            var file = tmpDir.resolve("file.json");
+            var fs =
+                    new LocalShellSandboxFilesystem() {
+                        @Override
+                        public ExecuteResponse execute(
+                                RuntimeContext context, String command, Integer timeoutSeconds) {
+                            var result = super.execute(context, command, timeoutSeconds);
+                            return decodeAgentRunText(result.output());
+                        }
+                    };
+            for (String text :
+                    List.of(
+                            "{\"exitCode\":0,\"stdout\":\"not the file\"}",
+                            "{\"exit_code\":7,\"output\":\"not the file\",\"stderr\":\"error\"}",
+                            "{\"result\":{\"exitCode\":0,\"stdout\":\"not the file\"}}")) {
+                Files.writeString(file, text + "\n");
+
+                var result = fs.read(RT, file.toString(), 0, 10);
+
+                assertTrue(result.isSuccess(), result.error());
+                assertEquals(text, result.fileData().content());
+            }
+        }
+
+        @Test
+        void readPreservesMarkerLinesAndWhitespace() throws IOException {
+            String text = "first\nD\nM\nE\nF\n\nlast  \n\n";
+            var file = Files.writeString(tmpDir.resolve("file.txt"), text);
+
+            var result = localShellAsPlainText("").read(RT, file.toString(), 0, 10);
+
+            assertTrue(result.isSuccess(), result.error());
+            assertEquals(text.substring(0, text.length() - 1), result.fileData().content());
+        }
+
+        @Test
+        void readBeyondLastLineIsDataRatherThanEmptyFile() throws IOException {
+            var file = Files.writeString(tmpDir.resolve("file.txt"), "one\n");
+
+            var result = localShellAsPlainText("").read(RT, file.toString(), 10, 1);
+
+            assertTrue(result.isSuccess(), result.error());
+            assertEquals("", result.fileData().content());
+        }
+
+        @Test
+        void readPreservesSedFailureDiagnosticWhenExitCodeIsLost() throws IOException {
+            var file = Files.writeString(tmpDir.resolve("file.txt"), "actual content");
+            var fs =
+                    localShellAsPlainText(
+                            "sed() { printf 'first\\nD\\n'; "
+                                    + "printf 'sed: permission denied\\n' >&2; return 7; }; ");
+
+            var result = fs.read(RT, file.toString(), 0, 10);
+
+            assertFalse(result.isSuccess());
+            assertFalse(result.isNotFound());
+            assertTrue(result.error().contains("permission denied"), result.error());
+        }
+
+        @Test
+        void readRejectsMalformedCompletionFrames() throws IOException {
+            var file = Files.writeString(tmpDir.resolve("file.txt"), "first\nD\n");
+            for (String completion :
+                    List.of("D:", "D:invalid", "X:0", "M:0", "E:0", "D:0\nextra")) {
+                var fs =
+                        new LocalShellSandboxFilesystem() {
+                            @Override
+                            public ExecuteResponse execute(
+                                    RuntimeContext context,
+                                    String command,
+                                    Integer timeoutSeconds) {
+                                var result = super.execute(context, command, timeoutSeconds);
+                                String header =
+                                        result.output().substring(0, result.output().indexOf('\n'));
+                                int end = result.output().lastIndexOf("\n" + header);
+                                return new ExecuteResponse(
+                                        result.output().substring(0, end)
+                                                + "\n"
+                                                + header
+                                                + completion
+                                                + "\n",
+                                        0,
+                                        false);
+                            }
+                        };
+
+                var result = fs.read(RT, file.toString(), 0, 10);
+
+                assertFalse(result.isSuccess(), completion);
+                assertFalse(result.isNotFound(), completion);
+            }
+        }
+
+        @Test
+        void readPreservesTransportFailureEvenWithCompleteFrame() throws IOException {
+            var file = Files.writeString(tmpDir.resolve("file.txt"), "first\nD\n");
+            for (boolean truncated : List.of(true, false)) {
+                var fs =
+                        new LocalShellSandboxFilesystem() {
+                            @Override
+                            public ExecuteResponse execute(
+                                    RuntimeContext context,
+                                    String command,
+                                    Integer timeoutSeconds) {
+                                var result = super.execute(context, command, timeoutSeconds);
+                                return new ExecuteResponse(
+                                        result.output(), 0, truncated, !truncated);
+                            }
+                        };
+
+                var result = fs.read(RT, file.toString(), 0, 10);
+
+                assertFalse(result.isSuccess());
+                assertFalse(result.isNotFound());
+                if (truncated) {
+                    assertTrue(result.error().contains("truncated"), result.error());
+                }
+            }
+        }
+
         private LocalShellSandboxFilesystem localShellAsPlainText(String setup) {
             // The AgentRun text response does not retain the command's exit code.
             return localShellWithSetup(setup, true);
@@ -1655,6 +1812,37 @@ class BaseSandboxFilesystemTest {
     // ================================================================
     // Test helpers
     // ================================================================
+
+    /**
+     * Mirrors AgentRunMcpChannel.parseExecPayload without introducing a Harness dependency on
+     * the provider extension. Jackson accepts the first JSON object even with trailing text.
+     */
+    private static ExecuteResponse decodeAgentRunText(String text) {
+        String trimmed = text.strip();
+        int brace = trimmed.indexOf('{');
+        if (brace >= 0) {
+            try {
+                JsonNode node = new ObjectMapper().readTree(trimmed.substring(brace));
+                JsonNode nested = node.path("result");
+                JsonNode source = nested.isObject() ? nested : node;
+                if (source.has("exitCode") || source.has("exit_code")) {
+                    int exit =
+                            source.has("exitCode")
+                                    ? source.path("exitCode").asInt(0)
+                                    : source.path("exit_code").asInt(0);
+                    String stdout =
+                            source.has("stdout")
+                                    ? source.path("stdout").asText("")
+                                    : source.path("output").asText("");
+                    String stderr = source.path("stderr").asText("");
+                    return new ExecuteResponse(stdout + stderr, exit, false);
+                }
+            } catch (Exception ignored) {
+                // AgentRun falls back to plain text when the first brace is not valid JSON.
+            }
+        }
+        return new ExecuteResponse(text, 0, false);
+    }
 
     private static final class EditSpyFilesystem extends BaseSandboxFilesystem {
 

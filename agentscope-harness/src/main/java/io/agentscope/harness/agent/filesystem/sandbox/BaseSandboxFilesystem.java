@@ -71,7 +71,6 @@ import org.slf4j.LoggerFactory;
 public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem {
 
     private static final Logger log = LoggerFactory.getLogger(BaseSandboxFilesystem.class);
-    private static final String READ_DATA_END = "\nD";
 
     @Override
     public abstract String id();
@@ -189,44 +188,70 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
                 limit > 0
                         ? (int) Math.min((long) Math.max(0, offset) + limit, Integer.MAX_VALUE)
                         : Integer.MAX_VALUE;
+        // As with search, a non-JSON header protects content from provider response decoders.
+        // Only the per-command completion frame carries state; file text is never a sentinel.
+        String tag = "{agentscope-read-" + UUID.randomUUID() + "}";
+        String quotedTag = FilesystemUtils.shellQuote(tag);
         String cmd =
-                "if [ ! -f "
+                "{ printf '%s\\n' "
+                        + quotedTag
+                        + "; if [ ! -f "
                         + escapedPath
-                        + " ]; then printf 'M\\n'; "
+                        + " ]; then __state=M; __rc=0; "
                         + "elif [ ! -s "
                         + escapedPath
-                        + " ]; then printf 'E\\n'; "
-                        + "else sed -n '"
+                        + " ]; then __state=E; __rc=0; "
+                        + "else __state=D; sed -n '"
                         + startLine
                         + ","
                         + endLine
                         + "p' "
                         + escapedPath
-                        + "; __rc=$?; if [ \"$__rc\" -eq 0 ]; then printf '\\nD\\n'; "
-                        + "else printf '\\nF\\n'; fi; exit \"$__rc\"; fi";
+                        + "; __rc=$?; fi; printf '\\n%s%s:%s\\n' "
+                        + quotedTag
+                        + " \"$__state\" \"$__rc\"; } 2>&1";
 
         ExecuteResponse result = execute(runtimeContext, cmd, null);
         if (!result.isSuccess() || result.truncated()) {
             return ReadResult.fail(executeFailureMessage(result, "reading", filePath));
         }
-        // Some transports drop the exit code. Commit the data frame only after sed finishes;
-        // on failure append a different footer even if sed already printed partial content.
+        // Let printf's status describe frame delivery, so truncation survives a failed sed.
+        // The framed status remains authoritative when a text transport drops the exit code.
         String output = result.output() != null ? result.output() : "";
-        if (output.endsWith("\n")) {
-            output = output.substring(0, output.length() - 1);
+        String header = tag + "\n";
+        String footer = "\n" + tag;
+        int end = output.lastIndexOf(footer);
+        String incomplete = "Sandbox could not complete reading '" + filePath + "'";
+        if (!output.startsWith(header) || end < header.length()) {
+            return ReadResult.fail(incomplete);
         }
-        if (output.equals("M")) {
+        String completion = output.substring(end + footer.length()).stripTrailing();
+        if (completion.length() < 3 || completion.charAt(1) != ':') {
+            return ReadResult.fail(incomplete);
+        }
+        int status;
+        try {
+            status = Integer.parseInt(completion.substring(2));
+        } catch (NumberFormatException ignored) {
+            return ReadResult.fail(incomplete);
+        }
+        output = output.substring(header.length(), end);
+        if (status != 0) {
+            return ReadResult.fail(
+                    executeFailureMessage(
+                            new ExecuteResponse(output, status, false), "reading", filePath));
+        }
+        char state = completion.charAt(0);
+        if (state == 'M' && output.isEmpty()) {
             return ReadResult.notFound(filePath);
         }
-        if (output.equals("E")) {
+        if (state == 'E' && output.isEmpty()) {
             return ReadResult.success(
                     new FileData("System reminder: File exists but has empty contents", "utf-8"));
         }
-        if (!output.endsWith(READ_DATA_END)) {
-            return ReadResult.fail("Sandbox could not complete reading '" + filePath + "'");
+        if (state != 'D') {
+            return ReadResult.fail(incomplete);
         }
-        output = output.substring(0, output.length() - READ_DATA_END.length());
-
         if (output.endsWith("\n")) {
             output = output.substring(0, output.length() - 1);
         }

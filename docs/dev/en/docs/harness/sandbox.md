@@ -255,6 +255,10 @@ tar -tf "$probe/check.tar"
 ```
 
 Sandbox file tools distinguish an empty search from a failed `grep` or `find` command.
+Text reads require a per-command completion frame, even when the backend returns only
+text without an exit code. An interrupted or incomplete read fails instead of returning
+partial content; JSON and marker-like file contents remain ordinary text. Missing files
+and empty files are reported separately from an empty page beyond the last line.
 `list_files` includes hidden entries, excluding `.` and `..`. If the execution backend
 truncates the output used by file reads, listings, or searches, those file operations fail
 explicitly; narrow the directory or read fewer lines before retrying. Plain `execute`
