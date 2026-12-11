@@ -16,6 +16,9 @@
 package io.agentscope.extensions.jdbc.dialect.table;
 
 import io.agentscope.extensions.jdbc.dialect.BoundSql;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -29,12 +32,8 @@ import java.util.List;
  * <p>Method names are prefixed with {@code store} to avoid collision when the
  * aggregate class implements multiple table-domain interfaces.
  *
- * <p>Secondary index: the {@code namespace_path LIKE 'prefix%'} query in
- * {@link #storeSearch} requires an index on {@code namespace_path} to avoid a full table
- * scan on large stores. Where the database supports it (MySQL), vendors inline
- * {@code INDEX idx_namespace (namespace_path)} in the {@code CREATE TABLE} statement;
- * the others append an idempotent {@code CREATE INDEX IF NOT EXISTS} as a second element
- * of the {@link #storeCreateTableDdls()} list.
+ * <p>Workspace queries match one {@code namespace_path}. The key listing query may also
+ * use a range on {@code item_key}, depending on the database, collation and query plan.
  *
  * @author shanhongyu
  */
@@ -105,7 +104,13 @@ public interface StoreDialect {
                 key);
     }
 
-    /** Namespace-prefix search with pagination. Projection: (item_key, value_json, version). */
+    /**
+     * Legacy namespace-prefix search with an escaped LIKE pattern.
+     *
+     * @deprecated {@code JdbcStore.search()} uses {@link #storeSearchExact} for exact
+     *     namespace isolation. Override that method to customize its SQL.
+     */
+    @Deprecated
     default BoundSql storeSearch(String likePattern, int limit, int offset) {
         return new BoundSql(
                 "SELECT item_key, value_json, version FROM "
@@ -119,7 +124,87 @@ public interface StoreDialect {
                 offset);
     }
 
-    /** Escape character for LIKE patterns in {@link #storeSearch}. */
+    /** Search of one namespace with pagination. Projection: (item_key, value_json, version). */
+    default BoundSql storeSearchExact(String namespacePath, int limit, int offset) {
+        return new BoundSql(
+                "SELECT item_key, value_json, version FROM "
+                        + storeTableName()
+                        + " WHERE namespace_path = ?"
+                        + " ORDER BY item_key LIMIT ? OFFSET ?",
+                namespacePath,
+                limit,
+                offset);
+    }
+
+    /**
+     * Key listing inside one namespace under a key prefix. Projection: (item_key).
+     *
+     * <p>A directory listing needs only the keys, so {@code value_json} is left unread.
+     *
+     * <p>The prefix is passed literally: dialects that cannot express a binary LIKE build their
+     * own predicate.
+     */
+    default BoundSql storeListKeys(String namespacePath, String keyPrefix, int limit, int offset) {
+        return new BoundSql(
+                "SELECT item_key FROM "
+                        + storeTableName()
+                        + " WHERE namespace_path = ?"
+                        + " AND item_key LIKE ? ESCAPE '"
+                        + storeLikeEscapeChar()
+                        + "' ORDER BY item_key LIMIT ? OFFSET ?",
+                namespacePath,
+                likePattern(keyPrefix),
+                limit,
+                offset);
+    }
+
+    /** Escapes a literal key prefix and appends the LIKE wildcard. */
+    default String likePattern(String prefix) {
+        if (prefix == null || prefix.isEmpty()) {
+            return "%";
+        }
+        char esc = storeLikeEscapeChar();
+        StringBuilder sb = new StringBuilder(prefix.length() + 2);
+        for (char ch : prefix.toCharArray()) {
+            if (ch == esc || ch == '%' || ch == '_') {
+                sb.append(esc);
+            }
+            sb.append(ch);
+        }
+        sb.append('%');
+        return sb.toString();
+    }
+
+    /** Batch fetch by key inside one namespace. Projection: (item_key, value_json, version). */
+    default BoundSql storeGetMany(String namespacePath, List<String> keys) {
+        StringBuilder placeholders = new StringBuilder(keys.size() * 2);
+        List<Object> params = new ArrayList<>(keys.size() + 1);
+        params.add(namespacePath);
+        for (int i = 0; i < keys.size(); i++) {
+            placeholders.append(i == 0 ? "?" : ",?");
+            params.add(keys.get(i));
+        }
+        return new BoundSql(
+                "SELECT item_key, value_json, version FROM "
+                        + storeTableName()
+                        + " WHERE namespace_path = ?"
+                        + " AND item_key IN ("
+                        + placeholders
+                        + ")",
+                params);
+    }
+
+    /** Executes the logical batch read; the first column is decoded by {@link #storeBatchResultKey}. */
+    default BoundSql storeBatchSelect(String namespacePath, List<String> keys) {
+        return storeGetMany(namespacePath, keys);
+    }
+
+    /** Resolves the first column of {@link #storeBatchSelect} to a requested key. */
+    default String storeBatchResultKey(ResultSet row, List<String> keys) throws SQLException {
+        return row.getString(1);
+    }
+
+    /** Escape character for LIKE patterns in {@link #storeListKeys}. */
     default char storeLikeEscapeChar() {
         return '!';
     }

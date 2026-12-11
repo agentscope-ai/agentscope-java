@@ -18,7 +18,11 @@ package io.agentscope.extensions.mysql.store;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
 import java.sql.DatabaseMetaData;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import javax.sql.DataSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -116,30 +120,82 @@ public interface JdbcStoreDialect {
     }
 
     /**
-     * Returns the SQL to list items whose namespace_path matches a {@code LIKE} pattern.
+     * Returns the SQL to list the items of one namespace.
      *
-     * <p>Bind parameters in order: {@code (namespace_like_pattern, limit, offset)}. Projection
-     * must be {@code (item_key, value_json, version)} in that column order.
+     * <p>Bind parameters in order: {@code (namespace_path, limit, offset)}. Projection must be
+     * {@code (item_key, value_json, version)} in that column order.
      *
-     * <p>The default uses {@code ESCAPE '!'} (universal across MySQL, PostgreSQL, SQLite, H2 and
-     * avoids the backslash-vs-{@code standard_conforming_strings} pitfalls) and
-     * {@code ORDER BY item_key} to match {@link InMemoryStore}'s
-     * sort behavior. The {@code item_key} sort approximates the in-memory implementation's
-     * compound-key sort closely enough for paging.
+     * <p>The default uses {@code ORDER BY item_key} to match {@link InMemoryStore}'s sort
+     * behavior.
      */
     default String getSearchSql() {
         return "SELECT item_key, value_json, version FROM %s"
-                + " WHERE namespace_path LIKE ? ESCAPE '!'"
+                + " WHERE namespace_path = ?"
                 + " ORDER BY item_key LIMIT ? OFFSET ?";
     }
 
     /**
-     * The escape character paired with {@link #getSearchSql}'s {@code ESCAPE} clause. Callers must
+     * Returns the SQL to list item keys under a namespace and key prefix, without reading values.
+     *
+     * <p>Bind parameters in order:
+     * {@code (namespace_path, encoded_prefix, limit, offset)}. Use {@link #listKeysPrefixParameter}
+     * to encode the prefix for the chosen predicate. Projection must be
+     * {@code (item_key)} in that column order.
+     *
+     * <p>A directory listing only needs the keys under one prefix. Reading {@code value_json} for
+     * every row in the namespace is what made listing grow with the whole workspace instead of with
+     * the directory; {@code item_key LIKE 'prefix%'} is a primary-key prefix range on
+     * {@code (namespace_path, item_key)}.
+     */
+    default String getListKeysSql() {
+        return "SELECT item_key FROM %s"
+                + " WHERE namespace_path = ?"
+                + " AND item_key LIKE ? ESCAPE '!'"
+                + " ORDER BY item_key LIMIT ? OFFSET ?";
+    }
+
+    /**
+     * The escape character paired with {@link #getListKeysSql}'s {@code ESCAPE} clause. Callers must
      * use this when building the {@code LIKE} pattern to escape literal {@code %}, {@code _}, and
      * the escape character itself.
      */
     default char getLikeEscapeChar() {
         return '!';
+    }
+
+    /** Encodes a literal prefix as the bound argument to {@link #getListKeysSql}. */
+    default String listKeysPrefixParameter(String prefix) {
+        char escape = getLikeEscapeChar();
+        StringBuilder pattern = new StringBuilder(prefix.length() + 1);
+        for (char c : prefix.toCharArray()) {
+            if (c == escape || c == '%' || c == '_') {
+                pattern.append(escape);
+            }
+            pattern.append(c);
+        }
+        return pattern.append('%').toString();
+    }
+
+    /** SQL and args for a batch read; columns are a key reference, value_json and version. */
+    record BatchSelect(String sql, List<String> parameters) {}
+
+    default BatchSelect batchSelect(String table, String namespacePath, List<String> keys) {
+        String placeholders = String.join(",", Collections.nCopies(keys.size(), "?"));
+        List<String> parameters = new ArrayList<>(keys.size() + 1);
+        parameters.add(namespacePath);
+        parameters.addAll(keys);
+        return new BatchSelect(
+                "SELECT item_key, value_json, version FROM "
+                        + table
+                        + " WHERE namespace_path = ? AND item_key IN ("
+                        + placeholders
+                        + ")",
+                parameters);
+    }
+
+    /** Resolves the first column returned by {@link #batchSelect} to a requested key. */
+    default String batchResultKey(ResultSet row, List<String> keys) throws SQLException {
+        return row.getString(1);
     }
 
     /**

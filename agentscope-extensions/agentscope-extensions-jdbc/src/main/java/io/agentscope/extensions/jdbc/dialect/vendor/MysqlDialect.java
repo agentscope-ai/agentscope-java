@@ -27,6 +27,8 @@ import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
@@ -83,6 +85,36 @@ public class MysqlDialect extends AbstractJdbcDialect {
                         + "  PRIMARY KEY (namespace_path, item_key),"
                         + "  INDEX idx_namespace (namespace_path)"
                         + ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+    }
+
+    @Override
+    public BoundSql storeBatchSelect(String namespacePath, List<String> keys) {
+        // Join using point-read collation; use request indexes instead of transcoded keys.
+        List<Object> parameters = new ArrayList<>(keys.size() + 1);
+        var seen = new HashSet<String>();
+        var requests = new StringBuilder("SELECT 0 AS request_index, ? AS item_key");
+        parameters.add(keys.get(0));
+        seen.add(keys.get(0));
+        for (int i = 1; i < keys.size(); i++) {
+            if (seen.add(keys.get(i))) {
+                requests.append(" UNION ALL SELECT ").append(i).append(", ?");
+                parameters.add(keys.get(i));
+            }
+        }
+        String sql =
+                "SELECT requested.request_index, item.value_json, item.version FROM "
+                        + storeTableName()
+                        + " AS item JOIN ("
+                        + requests
+                        + ") AS requested ON item.item_key = requested.item_key"
+                        + " WHERE item.namespace_path = ?";
+        parameters.add(namespacePath);
+        return new BoundSql(sql, parameters);
+    }
+
+    @Override
+    public String storeBatchResultKey(ResultSet row, List<String> keys) throws SQLException {
+        return keys.get(row.getInt(1));
     }
 
     @Override

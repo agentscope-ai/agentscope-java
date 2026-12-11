@@ -96,6 +96,26 @@ HarnessAgent agent = HarnessAgent.builder()
 
 这种模式**不提供 shell**——故意的：要 shell 请用模式 2（沙箱）或 3（本机）。
 
+#### Store 查询与 PostgreSQL 前缀索引
+
+`BaseStore.listKeys(namespace, prefix, limit, offset)` 列出一个命名空间内的匹配键。
+`getMany(namespace, keys)` 按请求顺序返回存在的条目。自定义 Store 可以沿用默认实现，
+其中默认的列键仍通过 `search` 读取文件值。
+
+原先会搜索子命名空间的内置 Store，现在只查询指定命名空间。覆盖过旧 `storeSearch`
+SQL 的自定义 JDBC 方言，如需定制精确命名空间查询，请改为覆盖 `storeSearchExact`；
+新方法接收的是命名空间原值，而非 `LIKE` 匹配模式。
+
+专用 `PostgresBaseStore` 按前缀范围查询。存量表没有前缀索引时仍可打开，
+但数据库可能扫描更多记录。请使用实际的 schema 和表名，在事务外添加索引：
+
+```sql
+CREATE INDEX CONCURRENTLY agentscope_store_key_prefix_idx
+    ON agentscope_store (namespace_path, item_key COLLATE pg_catalog."C");
+```
+
+`initializeSchema(true)` 创建新存储表时会同时创建前缀索引。存量表的索引请通过显式迁移管理。
+
 #### `BaseStore` 可用实现
 
 | 实现 | 说明 |
