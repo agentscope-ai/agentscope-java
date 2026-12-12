@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TimeZone;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import org.quartz.CronScheduleBuilder;
 import org.quartz.CronTrigger;
@@ -222,6 +223,7 @@ public class QuartzAgentScheduler implements AgentScheduler {
         }
 
         JobKey jobKey = new JobKey(jobName, "agentscope-quartz");
+        ScheduleMode mode = scheduleConfig.getScheduleMode();
         JobDetail jobDetail =
                 JobBuilder.newJob(AgentQuartzJob.class)
                         .withIdentity(jobKey)
@@ -240,10 +242,18 @@ public class QuartzAgentScheduler implements AgentScheduler {
             }
         }
 
+        String fixedDelayTriggerGroup =
+                mode == ScheduleMode.FIXED_DELAY
+                        ? "agentscope-fixed-delay-" + UUID.randomUUID()
+                        : null;
         QuartzScheduleAgentTask task =
-                new QuartzScheduleAgentTask(runtimeConfig, scheduleConfig, this, jobKey, scheduler);
-
-        ScheduleMode mode = scheduleConfig.getScheduleMode();
+                new QuartzScheduleAgentTask(
+                        runtimeConfig,
+                        scheduleConfig,
+                        this,
+                        jobKey,
+                        scheduler,
+                        fixedDelayTriggerGroup);
         if (mode == ScheduleMode.FIXED_RATE) {
             if (scheduleConfig.getFixedRate() == null || scheduleConfig.getFixedRate() <= 0) {
                 throw new IllegalArgumentException(
@@ -297,10 +307,11 @@ public class QuartzAgentScheduler implements AgentScheduler {
             } else if (mode == ScheduleMode.FIXED_DELAY) {
                 Trigger trigger =
                         TriggerBuilder.newTrigger()
-                                .withIdentity(jobKey.getName(), jobKey.getGroup())
+                                .withIdentity(jobKey.getName(), fixedDelayTriggerGroup)
                                 .startAt(startAt)
                                 .build();
                 jobDetail.getJobDataMap().put("fixedDelay", scheduleConfig.getFixedDelay());
+                jobDetail.getJobDataMap().put("fixedDelayTriggerGroup", fixedDelayTriggerGroup);
                 scheduler.scheduleJob(jobDetail, trigger);
             }
 
@@ -336,6 +347,11 @@ public class QuartzAgentScheduler implements AgentScheduler {
         try {
             scheduler.deleteJob(task.getJobKey());
             tasks.remove(name);
+            try {
+                task.clearFixedDelayPause();
+            } catch (SchedulerException e) {
+                logger.warn("Failed to clear trigger group pause for cancelled task '{}'", name, e);
+            }
             logger.info("Successfully cancelled task '{}'", name);
             return true;
         } catch (SchedulerException e) {
@@ -445,7 +461,7 @@ public class QuartzAgentScheduler implements AgentScheduler {
             return false;
         }
         try {
-            scheduler.pauseJob(task.getJobKey());
+            task.pause();
             logger.info("Successfully paused task '{}'", name);
             return true;
         } catch (SchedulerException e) {
@@ -470,7 +486,7 @@ public class QuartzAgentScheduler implements AgentScheduler {
             return false;
         }
         try {
-            scheduler.resumeJob(task.getJobKey());
+            task.resume();
             logger.info("Successfully resumed task '{}'", name);
             return true;
         } catch (SchedulerException e) {
@@ -507,25 +523,30 @@ public class QuartzAgentScheduler implements AgentScheduler {
     /**
      * Reschedules the task for the next execution based on the fixed delay.
      *
-     * @param jobKey The JobKey of the task
+     * @param task The task that just finished executing
+     * @param previousTrigger the trigger for the completed firing
      * @param delay  The delay in milliseconds
      */
-    void rescheduleNextFixedDelay(JobKey jobKey, long delay) {
+    void rescheduleNextFixedDelay(
+            QuartzScheduleAgentTask task, TriggerKey previousTrigger, long delay) {
+        if (task.isCancelled() || tasks.get(task.getName()) != task) {
+            return;
+        }
         Date next = new Date(System.currentTimeMillis() + delay);
-        TriggerKey triggerKey = new TriggerKey(jobKey.getName(), jobKey.getGroup());
         Trigger trigger =
                 TriggerBuilder.newTrigger()
-                        .withIdentity(triggerKey)
-                        .forJob(jobKey)
+                        // Keep the registration's pause group, but give each firing a new key
+                        // so completion cleanup for this firing cannot delete its successor.
+                        .withIdentity(UUID.randomUUID().toString(), previousTrigger.getGroup())
+                        .forJob(task.getJobKey())
                         .startAt(next)
                         .build();
         try {
-            if (scheduler.rescheduleJob(triggerKey, trigger) == null) {
-                scheduler.scheduleJob(trigger);
-            }
-            logger.debug("Rescheduled fixed delay task '{}' at {}", jobKey.getName(), next);
+            // Replace only this registration's trigger. A deleted trigger must not be recreated
+            // against a job that may have been registered again with the same name.
+            scheduler.rescheduleJob(previousTrigger, trigger);
         } catch (SchedulerException e) {
-            logger.error("Failed to reschedule fixed delay task '{}'", jobKey.getName(), e);
+            logger.error("Failed to reschedule fixed delay task '{}'", task.getName(), e);
             throw new RuntimeException(e);
         }
     }
@@ -544,10 +565,8 @@ public class QuartzAgentScheduler implements AgentScheduler {
         if (task == null) {
             return null;
         }
-        TriggerKey triggerKey =
-                new TriggerKey(task.getJobKey().getName(), task.getJobKey().getGroup());
         try {
-            return scheduler.getTriggerState(triggerKey);
+            return task.getTriggerState();
         } catch (SchedulerException e) {
             logger.error("Failed to get status for task '{}'", name, e);
             throw new RuntimeException(e);
@@ -575,7 +594,12 @@ public class QuartzAgentScheduler implements AgentScheduler {
             // Reconstruct ScheduleConfig from Trigger
             List<? extends Trigger> triggers = scheduler.getTriggersOfJob(jobKey);
             ScheduleConfig scheduleConfig = null;
-            if (triggers != null && !triggers.isEmpty()) {
+            if (jobDetail.getJobDataMap().containsKey("fixedDelay")) {
+                scheduleConfig =
+                        ScheduleConfig.builder()
+                                .fixedDelay(jobDetail.getJobDataMap().getLongValue("fixedDelay"))
+                                .build();
+            } else if (triggers != null && !triggers.isEmpty()) {
                 Trigger trigger = triggers.get(0);
                 if (trigger instanceof CronTrigger ct) {
                     scheduleConfig =
@@ -616,7 +640,12 @@ public class QuartzAgentScheduler implements AgentScheduler {
                             .build();
 
             return new QuartzScheduleAgentTask(
-                    agentConfig, scheduleConfig, this, jobKey, scheduler);
+                    agentConfig,
+                    scheduleConfig,
+                    this,
+                    jobKey,
+                    scheduler,
+                    jobDetail.getJobDataMap().getString("fixedDelayTriggerGroup"));
 
         } catch (SchedulerException e) {
             logger.error("Failed to load task '{}' from Quartz", name, e);

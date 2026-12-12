@@ -17,10 +17,12 @@ package io.agentscope.extensions.scheduler.quartz;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -52,6 +54,7 @@ class AgentQuartzJobTest {
     private JobDetail mockJobDetail;
     private JobDataMap mockJobDataMap;
     private QuartzScheduleAgentTask mockTask;
+    private final TriggerKey triggerKey = new TriggerKey("test-trigger");
     private final String schedulerId = "test-scheduler-id";
     private final String taskName = "test-task-name";
 
@@ -69,6 +72,10 @@ class AgentQuartzJobTest {
         when(mockJobDetail.getJobDataMap()).thenReturn(mockJobDataMap);
         when(mockJobDataMap.getString("schedulerId")).thenReturn(schedulerId);
         when(mockJobDataMap.getString("taskName")).thenReturn(taskName);
+        when(mockTask.matchesRegistration(null)).thenReturn(true);
+        Trigger trigger = mock(Trigger.class);
+        when(trigger.getKey()).thenReturn(triggerKey);
+        when(mockContext.getTrigger()).thenReturn(trigger);
 
         // Register mock scheduler
         QuartzAgentSchedulerRegistry.register(schedulerId, mockScheduler);
@@ -100,7 +107,7 @@ class AgentQuartzJobTest {
 
         // Verify
         verify(mockTask, times(1)).run();
-        verify(mockScheduler, never()).rescheduleNextFixedDelay(any(), anyLong());
+        verify(mockScheduler, never()).rescheduleNextFixedDelay(any(), any(), anyLong());
     }
 
     @Test
@@ -114,6 +121,7 @@ class AgentQuartzJobTest {
 
         // Setup task on default scheduler
         QuartzScheduleAgentTask defaultTask = mock(QuartzScheduleAgentTask.class);
+        when(defaultTask.matchesRegistration(null)).thenReturn(true);
         when(defaultScheduler.getScheduledAgent(taskName)).thenReturn(defaultTask);
         when(defaultTask.run())
                 .thenReturn(
@@ -176,10 +184,22 @@ class AgentQuartzJobTest {
     }
 
     @Test
+    void staleFixedDelayFiringDoesNotDispatchToReplacementTask() throws JobExecutionException {
+        when(mockScheduler.getScheduledAgent(taskName)).thenReturn(mockTask);
+        when(mockJobDataMap.getString("fixedDelayTriggerGroup")).thenReturn("old-registration");
+
+        agentQuartzJob.execute(mockContext);
+
+        verify(mockTask, never()).run();
+        verify(mockScheduler, never()).rescheduleNextFixedDelay(any(), any(), anyLong());
+    }
+
+    @Test
     void testExecuteWithException() {
         // Setup task to throw exception
         when(mockScheduler.getScheduledAgent(taskName)).thenReturn(mockTask);
         when(mockTask.run()).thenThrow(new RuntimeException("Execution failed"));
+        when(mockTask.getScheduleConfig()).thenReturn(ScheduleConfig.builder().build());
 
         // Verify JobExecutionException is thrown
         assertThrows(JobExecutionException.class, () -> agentQuartzJob.execute(mockContext));
@@ -204,15 +224,54 @@ class AgentQuartzJobTest {
         // Setup fixed delay value in JobDataMap
         long delay = 1000L;
         when(mockJobDataMap.getLongValue("fixedDelay")).thenReturn(delay);
-        JobKey jobKey = new JobKey(taskName);
-        when(mockJobDetail.getKey()).thenReturn(jobKey);
 
         // Execute
         agentQuartzJob.execute(mockContext);
 
         // Verify run called and reschedule called
         verify(mockTask, times(1)).run();
-        verify(mockScheduler, times(1)).rescheduleNextFixedDelay(jobKey, delay);
+        verify(mockScheduler, times(1)).rescheduleNextFixedDelay(mockTask, triggerKey, delay);
+    }
+
+    @Test
+    void testFailedFixedDelayPreservesExecutionErrorIfReschedulingAlsoFails() {
+        var executionFailure = new IllegalStateException("model failed");
+        var rescheduleFailure = new IllegalStateException("Quartz store failed");
+        configureFailedFixedDelay(executionFailure);
+        doThrow(rescheduleFailure)
+                .when(mockScheduler)
+                .rescheduleNextFixedDelay(mockTask, triggerKey, 1000L);
+
+        JobExecutionException error =
+                assertThrows(
+                        JobExecutionException.class, () -> agentQuartzJob.execute(mockContext));
+
+        assertSame(executionFailure, error.getCause());
+        assertSame(
+                rescheduleFailure,
+                java.util.Arrays.stream(error.getSuppressed()).findFirst().orElse(null));
+    }
+
+    @Test
+    void testCancelledFixedDelayFailureDoesNotReschedule() {
+        var executionFailure = new IllegalStateException("model failed");
+        configureFailedFixedDelay(executionFailure);
+        when(mockTask.isCancelled()).thenReturn(true);
+
+        JobExecutionException error =
+                assertThrows(
+                        JobExecutionException.class, () -> agentQuartzJob.execute(mockContext));
+
+        assertSame(executionFailure, error.getCause());
+        verify(mockScheduler, never()).rescheduleNextFixedDelay(any(), any(), anyLong());
+    }
+
+    private void configureFailedFixedDelay(RuntimeException failure) {
+        when(mockScheduler.getScheduledAgent(taskName)).thenReturn(mockTask);
+        when(mockTask.getScheduleConfig())
+                .thenReturn(ScheduleConfig.builder().fixedDelay(1000L).build());
+        when(mockTask.run()).thenReturn(Mono.error(failure));
+        when(mockJobDataMap.getLongValue("fixedDelay")).thenReturn(1000L);
     }
 
     @Test
@@ -229,25 +288,27 @@ class AgentQuartzJobTest {
         agentQuartzJob.interrupt();
         agentQuartzJob.execute(mockContext);
         verify(mockTask, never()).run();
-        verify(mockScheduler, never()).rescheduleNextFixedDelay(any(), anyLong());
+        verify(mockScheduler, never()).rescheduleNextFixedDelay(any(), any(), anyLong());
     }
 
     @Test
-    void testExecuteInterruptedSkipsRescheduleFixedDelay() throws JobExecutionException {
-        when(mockScheduler.getScheduledAgent(taskName)).thenReturn(mockTask);
-        ScheduleConfig scheduleConfig = mock(ScheduleConfig.class);
-        when(scheduleConfig.getScheduleMode()).thenReturn(ScheduleMode.FIXED_DELAY);
-        when(mockTask.getScheduleConfig()).thenReturn(scheduleConfig);
-        long delay = 1000L;
-        when(mockJobDataMap.getLongValue("fixedDelay")).thenReturn(delay);
-        JobKey jobKey = new JobKey(taskName);
-        when(mockJobDetail.getKey()).thenReturn(jobKey);
+    void testInterruptDuringFailedRunSkipsReschedule() {
+        var failure = new IllegalStateException("model failed");
+        configureFailedFixedDelay(failure);
+        when(mockTask.run())
+                .thenReturn(
+                        Mono.defer(
+                                () -> {
+                                    agentQuartzJob.interrupt();
+                                    return Mono.error(failure);
+                                }));
 
-        agentQuartzJob.interrupt();
-        agentQuartzJob.execute(mockContext);
+        JobExecutionException error =
+                assertThrows(
+                        JobExecutionException.class, () -> agentQuartzJob.execute(mockContext));
 
-        verify(mockTask, never()).run();
-        verify(mockScheduler, never()).rescheduleNextFixedDelay(any(), anyLong());
+        assertSame(failure, error.getCause());
+        verify(mockScheduler, never()).rescheduleNextFixedDelay(any(), any(), anyLong());
     }
 
     @Test

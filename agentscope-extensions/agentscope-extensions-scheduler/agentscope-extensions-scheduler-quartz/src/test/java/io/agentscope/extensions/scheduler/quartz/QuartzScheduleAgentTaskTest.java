@@ -46,7 +46,7 @@ class QuartzScheduleAgentTaskTest {
 
         task =
                 new QuartzScheduleAgentTask(
-                        agentConfig, scheduleConfig, scheduler, jobKey, mockQuartzScheduler);
+                        agentConfig, scheduleConfig, scheduler, jobKey, mockQuartzScheduler, null);
     }
 
     @Test
@@ -63,7 +63,7 @@ class QuartzScheduleAgentTaskTest {
     @Test
     void testPauseWithException() throws SchedulerException {
         doThrow(new SchedulerException("Pause failed")).when(mockQuartzScheduler).pauseJob(jobKey);
-        assertThrows(RuntimeException.class, () -> task.pause());
+        assertThrows(SchedulerException.class, () -> task.pause());
     }
 
     @Test
@@ -77,6 +77,6 @@ class QuartzScheduleAgentTaskTest {
         doThrow(new SchedulerException("Resume failed"))
                 .when(mockQuartzScheduler)
                 .resumeJob(jobKey);
-        assertThrows(RuntimeException.class, () -> task.resume());
+        assertThrows(SchedulerException.class, () -> task.resume());
     }
 }

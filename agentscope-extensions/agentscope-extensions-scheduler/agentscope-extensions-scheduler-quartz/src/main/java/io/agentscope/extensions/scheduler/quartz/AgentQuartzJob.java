@@ -17,7 +17,6 @@ package io.agentscope.extensions.scheduler.quartz;
 
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.util.JsonUtils;
-import io.agentscope.extensions.scheduler.ScheduleAgentTask;
 import io.agentscope.extensions.scheduler.config.ScheduleMode;
 import org.quartz.InterruptableJob;
 import org.quartz.JobExecutionContext;
@@ -25,6 +24,7 @@ import org.quartz.JobExecutionException;
 import org.quartz.JobKey;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import reactor.core.publisher.Mono;
 
 /**
  * Quartz Job implementation that executes an AgentScope agent task.
@@ -69,8 +69,12 @@ public class AgentQuartzJob implements InterruptableJob {
                     taskName,
                     "its task is not registered with the scheduler");
         }
+        String triggerGroup =
+                context.getJobDetail().getJobDataMap().getString("fixedDelayTriggerGroup");
+        if (!task.matchesRegistration(triggerGroup)) {
+            return;
+        }
 
-        ScheduleAgentTask<Msg> t = task;
         Msg inputMsg = null;
         String msgJson = context.getJobDetail().getJobDataMap().getString("inputMsg");
 
@@ -96,29 +100,47 @@ public class AgentQuartzJob implements InterruptableJob {
             }
         }
 
+        Mono<Msg> execution;
         try {
-            // Blocking is acceptable here because Quartz jobs run in their own dedicated thread
-            // pool
-            // and are executed synchronously; we need to wait for the reactive pipeline to
-            // complete.
-            if (inputMsg != null) {
-                t.run(inputMsg).block();
-            } else {
-                t.run().block();
-            }
+            execution = inputMsg != null ? task.run(inputMsg) : task.run();
         } catch (Exception e) {
-            logger.error("Error executing scheduled agent task: {}", taskName, e);
-            throw new JobExecutionException(e);
+            // A task rejected before execution (for example, an invalid agent configuration)
+            // keeps the existing behavior and does not get another one-shot trigger.
+            throw executionFailed(taskName, e);
         }
 
-        if (interrupted) {
-            return;
+        JobExecutionException executionFailure = null;
+        try {
+            // Quartz jobs run synchronously on a dedicated thread pool.
+            execution.block();
+        } catch (Exception e) {
+            executionFailure = executionFailed(taskName, e);
         }
-        ScheduleMode mode = task.getScheduleConfig().getScheduleMode();
-        if (mode == ScheduleMode.FIXED_DELAY) {
-            long delay = context.getJobDetail().getJobDataMap().getLongValue("fixedDelay");
-            scheduler.rescheduleNextFixedDelay(context.getJobDetail().getKey(), delay);
+
+        try {
+            // A fixed-delay trigger fires once. A failed run still needs a successor unless
+            // the task was stopped.
+            if (!interrupted
+                    && !Thread.currentThread().isInterrupted()
+                    && !task.isCancelled()
+                    && task.getScheduleConfig().getScheduleMode() == ScheduleMode.FIXED_DELAY) {
+                long delay = context.getJobDetail().getJobDataMap().getLongValue("fixedDelay");
+                scheduler.rescheduleNextFixedDelay(task, context.getTrigger().getKey(), delay);
+            }
+        } catch (RuntimeException e) {
+            if (executionFailure == null) {
+                throw new JobExecutionException(e);
+            }
+            executionFailure.addSuppressed(e);
         }
+        if (executionFailure != null) {
+            throw executionFailure;
+        }
+    }
+
+    private static JobExecutionException executionFailed(String taskName, Exception cause) {
+        logger.error("Error executing scheduled agent task: {}", taskName, cause);
+        return new JobExecutionException(cause);
     }
 
     /**
