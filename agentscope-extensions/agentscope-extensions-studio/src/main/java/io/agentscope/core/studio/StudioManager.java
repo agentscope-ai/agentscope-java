@@ -57,6 +57,7 @@ public class StudioManager {
     private static volatile StudioClient client;
     private static volatile StudioWebSocketClient wsClient;
     private static volatile StudioMessageHook messageHook;
+    private static volatile boolean hookRegistered;
 
     private StudioManager() {
         // Private constructor to prevent instantiation
@@ -112,8 +113,11 @@ public class StudioManager {
      */
     public static synchronized void shutdown() {
         if (messageHook != null) {
-            AgentBase.removeSystemHook(messageHook);
-            messageHook = null;
+            messageHook.deactivate();
+            if (hookRegistered) {
+                AgentBase.removeSystemHook(messageHook);
+                hookRegistered = false;
+            }
         }
         if (client != null) {
             client.shutdown();
@@ -127,17 +131,24 @@ public class StudioManager {
         TracerRegistry.resetToNoop();
     }
 
-    /** Registers a fresh Studio message hook and drops the one from a previous initialization. */
+    /**
+     * Registers the Studio message hook, reusing one instance so agents that copied it earlier
+     * follow client changes instead of going stale.
+     */
     static synchronized void registerMessageHook() {
         StudioClient current = client;
         if (current == null) {
             return;
         }
-        if (messageHook != null) {
-            AgentBase.removeSystemHook(messageHook);
+        if (messageHook == null) {
+            messageHook = new StudioMessageHook(current);
+        } else {
+            messageHook.updateClient(current);
         }
-        messageHook = new StudioMessageHook(current);
-        AgentBase.addSystemHook(messageHook);
+        if (!hookRegistered) {
+            AgentBase.addSystemHook(messageHook);
+            hookRegistered = true;
+        }
     }
 
     /**
