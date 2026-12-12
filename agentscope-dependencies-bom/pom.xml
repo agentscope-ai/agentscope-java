@@ -119,7 +119,7 @@
         <jgit.version>7.6.0.202603022253-r</jgit.version>
         <fabric8.kubernetes-client.version>7.8.0</fabric8.kubernetes-client.version>
         <netty.version>4.2.15.Final</netty.version>
-        <protobuf.java.version>4.35.0</protobuf.java.version>
+        <protobuf.java.version>4.37.0</protobuf.java.version>
 
         <spotless.version>3.4.0</spotless.version>
         <maven-gpg-plugin.version>3.2.8</maven-gpg-plugin.version>
