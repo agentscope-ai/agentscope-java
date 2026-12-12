@@ -21,6 +21,8 @@ en_link: /dev/en/integration/infrastructure/scheduler
 
 每次任务触发时，调度器会"现造"一个新的 Agent 实例并执行，避免状态串台。
 
+使用 `AgentConfig` 或 `RuntimeAgentConfig` 时，如果不需要系统提示词，可以省略 `sysPrompt` 或传入空字符串。
+
 ## Quartz 模式（单机/集群）
 
 ### 添加依赖
