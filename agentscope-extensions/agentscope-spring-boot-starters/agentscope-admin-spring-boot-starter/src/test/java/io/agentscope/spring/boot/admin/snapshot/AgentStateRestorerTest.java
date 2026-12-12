@@ -117,7 +117,7 @@ class AgentStateRestorerTest {
     }
 
     @Test
-    void restoresNullShutdownInputIdsOverStaleLiveIds() {
+    void restoresNullShutdownInputIdsWithoutDiscardingNewInput() {
         AgentState snapshot =
                 AgentState.builder().sessionId("sess-1").shutdownInterrupted(true).build();
         AgentState live =
@@ -132,8 +132,8 @@ class AgentStateRestorerTest {
         assertThat(
                         GracefulShutdownManager.getInstance()
                                 .checkAndClearShutdownInterruptedForState(
-                                        live, List.of(textMsg(MsgRole.USER, "user", "retry"))))
-                .isTrue();
+                                        live, List.of(textMsg(MsgRole.USER, "user", "new input"))))
+                .isFalse();
         assertThat(live.isShutdownInterrupted()).isFalse();
         assertThat(live.getShutdownInputMessageIds()).isNull();
     }
