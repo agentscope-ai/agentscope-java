@@ -135,6 +135,8 @@ ScheduleAgentTask task = scheduler.schedule(agentConfig, scheduleConfig);
 
 定时 Agent 通过 `load_skill_through_path` 直接从内存或 Skill 原始目录读取资源，不会为代码执行创建临时副本。
 
+配置 Skill Repository 后，请将 `load_skill_through_path` 留给 Core 运行时加载器。Agent 会在自己的 Toolkit 上安装加载器，或复用已启用的运行时加载器。如果静态 `SkillBox` 加载器或自定义工具（包括 Hook 提供的工具）占用了这个名称，任务会在首次调用模型前失败。混用静态 `SkillHook`，或将运行时加载器仅放在未启用的工具组中，也会导致执行失败。请移除冲突的注册项、重命名自定义工具或启用加载器所在的工具组。调用方的 Toolkit 保持不变。
+
 Repository 读取失败只记录警告并跳过，任务仍可能在没有 Skill 提示的情况下执行完成。定时调用不包含调用方的用户或会话上下文，Repository 返回的 Skill 默认全部可见；`SkillFilter`、`dynamicSkillsEnabled` 和 `skillCodeExecutionEnabled` 沿用 `ReActAgent` 默认值。
 
 > **注意**：注册后，需要在 XXL-Job 管理控制台中配置该 Agent 的调度策略（CRON 表达式、执行频率等），Agent 名称 `MyScheduledAgent` 将作为 JobHandler 名称在控制台中显示。

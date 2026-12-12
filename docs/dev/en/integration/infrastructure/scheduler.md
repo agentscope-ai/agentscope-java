@@ -129,6 +129,8 @@ Repositories are not written to Quartz or XXL-Job scheduling metadata, persisted
 
 Scheduled agents use `load_skill_through_path` to read resources directly from memory or the original Skill directory. They do not create temporary copies for code execution.
 
+When you configure Skill repositories, leave `load_skill_through_path` available for the Core runtime loader. The agent installs it on its own Toolkit or reuses an existing active runtime loader. A static `SkillBox` loader, a custom tool with the same name (including one supplied by a Hook), a static `SkillHook`, or a runtime loader hidden in inactive tool groups causes the run to fail before the first model call. Remove the conflicting registration, rename the custom tool, or activate the loader’s group. The caller’s Toolkit is unchanged.
+
 A repository read failure is logged as a warning and skipped, and the task still runs. If no Skill is available, that execution has no Skill prompt.
 
 Scheduled calls do not accept a caller `RuntimeContext` and carry no user or session identity. A `RuntimeContextSkillRepository` cannot rely on user context for isolation, and all skills returned by a repository are visible by default. Use a fixed-scope repository for each task in multi-tenant scenarios. The Scheduler currently passes only repositories; `SkillFilter`, `dynamicSkillsEnabled`, and `skillCodeExecutionEnabled` retain their `ReActAgent` defaults of `all`, `true`, and `false`, respectively.

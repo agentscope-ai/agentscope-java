@@ -136,6 +136,8 @@ Each fresh Agent created for an execution reads the configured repositories thro
 
 Scheduled agents use `load_skill_through_path` to read resources directly from memory or the original Skill directory. They do not create temporary copies for code execution.
 
+When you configure Skill repositories, leave `load_skill_through_path` available for the Core runtime loader. The agent installs it on its own Toolkit or reuses an existing active runtime loader. A static `SkillBox` loader, a custom tool with the same name (including one supplied by a Hook), a static `SkillHook`, or a runtime loader hidden in inactive tool groups causes the run to fail before the first model call. Remove the conflicting registration, rename the custom tool, or activate the loader’s group. The caller’s Toolkit is unchanged.
+
 A repository read failure is logged as a warning and skipped, so a task may still complete without a Skill prompt. Scheduled calls carry no caller user or session context, and all skills returned by a repository are visible by default. `SkillFilter`, `dynamicSkillsEnabled`, and `skillCodeExecutionEnabled` retain their `ReActAgent` defaults.
 
 > **Note**: After registration, you need to configure the Agent's scheduling strategy (CRON expression, execution frequency, etc.) in the XXL-Job admin console. The Agent name `MyScheduledAgent` will be displayed as the JobHandler name in the console.

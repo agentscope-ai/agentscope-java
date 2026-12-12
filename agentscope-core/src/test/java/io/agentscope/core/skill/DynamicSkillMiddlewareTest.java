@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.ReActAgent;
@@ -474,8 +475,9 @@ class DynamicSkillMiddlewareTest {
     @Test
     void registerSkillToolsIsANoopWhenLoadToolIsAlreadyPresent() {
         Toolkit toolkit = new Toolkit();
-        io.agentscope.core.tool.AgentTool preexisting = SkillToolFactory.createRuntimeLoadTool();
-        toolkit.registration().agentTool(preexisting).apply();
+        DynamicSkillMiddleware.toolOnly(List.of()).registerSkillTools(toolkit);
+        var preexisting = toolkit.getTool(SkillToolFactory.LOAD_TOOL_NAME);
+        assertNotNull(preexisting);
 
         DynamicSkillMiddleware mw = new DynamicSkillMiddleware(List.of(new StubRepo(List.of())));
         mw.registerSkillTools(toolkit);
@@ -490,6 +492,18 @@ class DynamicSkillMiddlewareTest {
                         .filter(s -> SkillToolFactory.LOAD_TOOL_NAME.equals(s.getName()))
                         .count(),
                 "the load tool must not be registered twice");
+    }
+
+    @Test
+    void toolOnlyRejectsStaticLoaderWhileDefaultRegistrationPreservesIt() {
+        Toolkit toolkit = new Toolkit();
+        new SkillBox(toolkit).registerSkillLoadTool();
+        var original = toolkit.getTool(SkillToolFactory.LOAD_TOOL_NAME);
+        new DynamicSkillMiddleware(List.of()).registerSkillTools(toolkit);
+        assertSame(original, toolkit.getTool(SkillToolFactory.LOAD_TOOL_NAME));
+        var strict = DynamicSkillMiddleware.toolOnly(List.of());
+        assertThrows(IllegalStateException.class, () -> strict.registerSkillTools(toolkit));
+        assertSame(original, toolkit.getTool(SkillToolFactory.LOAD_TOOL_NAME));
     }
 
     @Test
