@@ -23,6 +23,8 @@ Each trigger creates a fresh Agent instance for execution to avoid leaked state.
 
 For manual execution, subscribe to the `Mono` returned by `task.run(...)`, for example with `task.run(input).block()` in blocking application code. Each subscription, including a retry, creates a fresh Agent and increments the execution count when the agent call starts. Preparing a publisher without subscribing does not count as an execution. Cancelling the task prevents subsequent subscriptions from starting, including subscriptions to a publisher prepared before cancellation; it does not by itself interrupt an agent call already in progress.
 
+`run(...)` validates the required name, system prompt, and model before returning the publisher. It also captures hook membership and tool registrations at that point, so resubscribing or retrying the same publisher does not pick up later registration changes. A separate call to `run(...)` captures the updated configuration. Model, hook, and tool objects remain application-owned and are not deep-copied; configure their mutable state safely before use.
+
 ## Quartz mode
 
 ### Add the dependency

@@ -18,6 +18,8 @@ package io.agentscope.extensions.scheduler;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
@@ -33,15 +35,21 @@ import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.Model;
+import io.agentscope.core.tool.AgentTool;
+import io.agentscope.core.tool.Toolkit;
 import io.agentscope.extensions.scheduler.config.ModelConfig;
 import io.agentscope.extensions.scheduler.config.RuntimeAgentConfig;
 import io.agentscope.extensions.scheduler.config.ScheduleConfig;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
@@ -108,6 +116,128 @@ class BaseScheduleAgentTaskSubscriptionTest {
         assertEquals(0, task.getExecutionCount());
         assertTrue(executions.isEmpty());
         assertTrue(modelInputs.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"name", "prompt", "model"})
+    void invalidConfigurationFailsBeforeSubscription(String missing) {
+        RuntimeAgentConfig config = mock(RuntimeAgentConfig.class);
+        when(config.getName()).thenReturn("validation-test");
+        when(config.getSysPrompt()).thenReturn("test prompt");
+        when(config.getModel()).thenReturn(model);
+        if (missing.equals("name")) when(config.getName()).thenReturn("");
+        if (missing.equals("prompt")) when(config.getSysPrompt()).thenReturn("");
+        if (missing.equals("model")) when(config.getModel()).thenReturn(null);
+        var invalid =
+                new BaseScheduleAgentTask(
+                        config, ScheduleConfig.builder().build(), mock(AgentScheduler.class));
+
+        assertThrows(IllegalArgumentException.class, () -> invalid.run(input));
+        assertEquals(0, invalid.getExecutionCount());
+        assertTrue(modelInputs.isEmpty());
+    }
+
+    @Test
+    void oneRunRetainsHooksAcrossSubscriptionsWhileNextRunSeesChanges() {
+        AtomicInteger originalCalls = new AtomicInteger();
+        AtomicInteger replacementCalls = new AtomicInteger();
+        Hook original = countingHook(originalCalls);
+        Hook replacement = countingHook(replacementCalls);
+        task.getAgentConfig().getHooks().add(original);
+        Mono<Msg> run = task.run(input);
+        task.getAgentConfig().getHooks().remove(original);
+        task.getAgentConfig().getHooks().add(replacement);
+
+        assertNotNull(run.block(Duration.ofSeconds(5)));
+        assertNotNull(run.block(Duration.ofSeconds(5)));
+        assertEquals(2, originalCalls.get());
+        assertEquals(0, replacementCalls.get());
+        assertNotSame(executions.get(0), executions.get(1));
+
+        assertNotNull(task.run(input).block(Duration.ofSeconds(5)));
+        assertEquals(2, originalCalls.get());
+        assertEquals(1, replacementCalls.get());
+        assertEquals(3, task.getExecutionCount());
+    }
+
+    @Test
+    void retryRetainsTheRunHookSnapshot() {
+        AtomicInteger originalCalls = new AtomicInteger();
+        AtomicInteger replacementCalls = new AtomicInteger();
+        Hook original = countingHook(originalCalls);
+        Hook replacement = countingHook(replacementCalls);
+        task.getAgentConfig().getHooks().add(original);
+        AtomicInteger attempts = new AtomicInteger();
+        when(model.stream(anyList(), anyList(), any()))
+                .thenAnswer(
+                        invocation -> {
+                            if (attempts.getAndIncrement() == 0) {
+                                task.getAgentConfig().getHooks().remove(original);
+                                task.getAgentConfig().getHooks().add(replacement);
+                                return Flux.error(new IllegalStateException("retry"));
+                            }
+                            return Flux.just(response);
+                        });
+
+        assertNotNull(task.run(input).retry(1).block(Duration.ofSeconds(5)));
+        assertEquals(2, originalCalls.get());
+        assertEquals(0, replacementCalls.get());
+        assertNotSame(executions.get(0), executions.get(1));
+        assertEquals(2, task.getExecutionCount());
+    }
+
+    @Test
+    void oneRunRetainsToolRegistrationsWhileNextRunSeesChanges() {
+        Toolkit toolkit = new Toolkit();
+        AgentTool original = tool("original");
+        AgentTool replacement = tool("replacement");
+        toolkit.registerAgentTool(original);
+        ModelConfig modelConfig = mock(ModelConfig.class);
+        when(modelConfig.createModel()).thenReturn(model);
+        RuntimeAgentConfig config =
+                RuntimeAgentConfig.builder()
+                        .name("tool-snapshot-test")
+                        .modelConfig(modelConfig)
+                        .sysPrompt("test prompt")
+                        .hooks(task.getAgentConfig().getHooks())
+                        .toolkit(toolkit)
+                        .build();
+        var toolTask =
+                new BaseScheduleAgentTask(
+                        config, ScheduleConfig.builder().build(), mock(AgentScheduler.class));
+        Mono<Msg> run = toolTask.run(input);
+        toolkit.replaceAgentTool(replacement);
+
+        assertNotNull(run.block(Duration.ofSeconds(5)));
+        assertSame(original, executions.get(0).getToolkit().getTool("snapshot_tool"));
+        toolkit.removeTool("snapshot_tool");
+        assertNotNull(run.block(Duration.ofSeconds(5)));
+        assertSame(original, executions.get(1).getToolkit().getTool("snapshot_tool"));
+        assertNotSame(executions.get(0), executions.get(1));
+        assertNotSame(executions.get(0).getToolkit(), executions.get(1).getToolkit());
+
+        toolkit.registerAgentTool(replacement);
+        assertNotNull(toolTask.run(input).block(Duration.ofSeconds(5)));
+        assertSame(replacement, executions.get(2).getToolkit().getTool("snapshot_tool"));
+        assertEquals(3, toolTask.getExecutionCount());
+    }
+
+    private static Hook countingHook(AtomicInteger calls) {
+        return new Hook() {
+            @Override
+            public <T extends HookEvent> Mono<T> onEvent(T event) {
+                if (event instanceof PreCallEvent) calls.incrementAndGet();
+                return Mono.just(event);
+            }
+        };
+    }
+
+    private static AgentTool tool(String description) {
+        AgentTool tool = mock(AgentTool.class);
+        when(tool.getName()).thenReturn("snapshot_tool");
+        when(tool.getDescription()).thenReturn(description);
+        when(tool.getParameters()).thenReturn(Map.of("type", "object", "properties", Map.of()));
+        return tool;
     }
 
     @Test
