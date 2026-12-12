@@ -18,19 +18,53 @@ package io.agentscope.extensions.scheduler;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
+import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.hook.Hook;
+import io.agentscope.core.hook.HookEvent;
+import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.model.ChatModelBase;
+import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.ToolSchema;
+import io.agentscope.core.skill.AgentSkill;
+import io.agentscope.core.skill.DynamicSkillMiddleware;
+import io.agentscope.core.skill.SkillBox;
+import io.agentscope.core.skill.SkillHook;
+import io.agentscope.core.skill.repository.AgentSkillRepository;
+import io.agentscope.core.skill.repository.RuntimeContextSkillRepository;
+import io.agentscope.core.tool.Tool;
+import io.agentscope.core.tool.Toolkit;
 import io.agentscope.extensions.scheduler.config.DashScopeModelConfig;
+import io.agentscope.extensions.scheduler.config.ModelConfig;
 import io.agentscope.extensions.scheduler.config.RuntimeAgentConfig;
 import io.agentscope.extensions.scheduler.config.ScheduleConfig;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 
 /** Unit tests for {@link BaseScheduleAgentTask}. */
 class BaseScheduleAgentTaskTest {
+
+    private static final String LOADER = "load_skill_through_path";
 
     private RuntimeAgentConfig runtimeAgentConfig;
     private ScheduleConfig scheduleConfig;
@@ -149,6 +183,222 @@ class BaseScheduleAgentTaskTest {
     }
 
     @Test
+    void testRunLoadsConfiguredSkillsForEveryExecution() {
+        CapturingModel model = new CapturingModel();
+        ModelConfig modelConfig = mock(ModelConfig.class);
+        when(modelConfig.createModel()).thenReturn(model);
+        AgentSkillRepository repository = mock(AgentSkillRepository.class);
+        AgentSkill skill =
+                new AgentSkill(
+                        "scheduled-skill",
+                        "SCHEDULED_SKILL_MARKER",
+                        "# Scheduled skill instructions",
+                        null);
+        when(repository.getAllSkills()).thenReturn(List.of(skill));
+        RuntimeAgentConfig config =
+                RuntimeAgentConfig.builder()
+                        .name("SkillAgent")
+                        .modelConfig(modelConfig)
+                        .sysPrompt("You are a test assistant")
+                        .skillRepository(repository)
+                        .build();
+        BaseScheduleAgentTask task =
+                new BaseScheduleAgentTask(config, scheduleConfig, mockScheduler);
+
+        Msg first = task.run().block();
+        Msg second = task.run().block();
+
+        assertNotNull(first);
+        assertNotNull(second);
+        assertEquals("ok", first.getTextContent());
+        assertEquals("ok", second.getTextContent());
+        verify(repository, atLeast(2)).getAllSkills();
+        assertEquals(2, model.inputs.size());
+        for (int i = 0; i < model.inputs.size(); i++) {
+            assertTrue(
+                    model.inputs.get(i).get(0).getTextContent().contains("SCHEDULED_SKILL_MARKER"));
+            assertTrue(
+                    model.toolSchemas.get(i).stream()
+                            .anyMatch(tool -> "load_skill_through_path".equals(tool.getName())));
+        }
+    }
+
+    private BaseScheduleAgentTask skillTask(
+            CapturingModel model, Toolkit toolkit, List<Hook> hooks) {
+        ModelConfig modelConfig = mock(ModelConfig.class);
+        when(modelConfig.createModel()).thenReturn(model);
+        AgentSkillRepository repository = mock(AgentSkillRepository.class);
+        when(repository.getAllSkills())
+                .thenReturn(
+                        List.of(
+                                new AgentSkill(
+                                        "report",
+                                        "Repository report",
+                                        "instructions",
+                                        Map.of("data.txt", "repository content"))));
+        RuntimeAgentConfig config =
+                RuntimeAgentConfig.builder()
+                        .name("SkillAgent")
+                        .modelConfig(modelConfig)
+                        .sysPrompt("test")
+                        .toolkit(toolkit)
+                        .hooks(hooks)
+                        .skillRepository(repository)
+                        .build();
+        return new BaseScheduleAgentTask(config, scheduleConfig, mockScheduler);
+    }
+
+    private void assertRejectedBeforeModel(Toolkit toolkit, List<Hook> hooks, String reason) {
+        CapturingModel model = new CapturingModel();
+        var task = skillTask(model, toolkit, hooks);
+        var original = toolkit.getTool(LOADER);
+        var failure = assertThrows(IllegalStateException.class, () -> task.run().block());
+        assertTrue(failure.getMessage().contains(reason), failure.getMessage());
+        assertTrue(model.inputs.isEmpty());
+        assertSame(original, toolkit.getTool(LOADER));
+    }
+
+    @Test
+    void rejectsStaticLoaderBeforeModel() {
+        Toolkit toolkit = new Toolkit();
+        SkillBox box = new SkillBox(toolkit);
+        box.registerSkill(new AgentSkill("other", "Other", "instructions", null));
+        box.registerSkillLoadTool();
+        assertRejectedBeforeModel(toolkit, List.of(), LOADER);
+    }
+
+    public static class CustomLoader {
+        @Tool(name = LOADER, description = "Custom loader")
+        public String load() {
+            return "custom";
+        }
+    }
+
+    @Test
+    void rejectsCustomLoaderFromHookOnAgentCopy() {
+        Hook hook =
+                new Hook() {
+                    @Override
+                    public List<Object> tools() {
+                        return List.of(new CustomLoader());
+                    }
+
+                    @Override
+                    public <T extends HookEvent> Mono<T> onEvent(T event) {
+                        return Mono.just(event);
+                    }
+                };
+        assertRejectedBeforeModel(new Toolkit(), List.of(hook), LOADER);
+    }
+
+    @Test
+    void rejectsStaticCatalogEvenWithoutStaticLoader() {
+        Toolkit toolkit = new Toolkit();
+        SkillBox box = new SkillBox(toolkit);
+        box.registerSkill(new AgentSkill("other", "Other", "instructions", null));
+        assertRejectedBeforeModel(toolkit, List.of(new SkillHook(box)), "SkillHook");
+    }
+
+    @Test
+    void rejectsRuntimeLoaderHiddenByInactiveGroup() {
+        Toolkit toolkit = new Toolkit();
+        DynamicSkillMiddleware.toolOnly(List.of()).registerSkillTools(toolkit);
+        toolkit.createToolGroup("hidden", "Hidden", false);
+        toolkit.addToolToGroup("hidden", LOADER);
+        assertRejectedBeforeModel(toolkit, List.of(), LOADER);
+
+        toolkit.updateToolGroups(List.of("hidden"), true);
+        CapturingModel model = new CapturingModel();
+        assertEquals("ok", skillTask(model, toolkit, List.of()).run().block().getTextContent());
+        assertTrue(model.toolSchemas.get(0).stream().anyMatch(t -> LOADER.equals(t.getName())));
+    }
+
+    @Test
+    void customLoaderIsAllowedWithoutSkillRepositories() {
+        Toolkit toolkit = new Toolkit();
+        toolkit.registerTool(new CustomLoader());
+        var original = toolkit.getTool(LOADER);
+        ModelConfig config = mock(ModelConfig.class);
+        when(config.createModel()).thenReturn(new CapturingModel());
+        var agent =
+                RuntimeAgentConfig.builder()
+                        .name("custom")
+                        .modelConfig(config)
+                        .sysPrompt("test")
+                        .toolkit(toolkit)
+                        .build();
+        var task = new BaseScheduleAgentTask(agent, scheduleConfig, mockScheduler);
+        assertEquals("ok", task.run().block().getTextContent());
+        assertSame(original, toolkit.getTool(LOADER));
+    }
+
+    @Test
+    void existingRuntimeLoaderReadsScheduledResource() {
+        Toolkit toolkit = new Toolkit();
+        new DynamicSkillMiddleware(List.of()).registerSkillTools(toolkit);
+        var original = toolkit.getTool(LOADER);
+        CapturingModel model = new CapturingModel();
+        model.firstToolCall =
+                ToolUseBlock.builder()
+                        .id("read")
+                        .name(LOADER)
+                        .input(Map.of("skillId", "report_custom", "path", "data.txt"))
+                        .build();
+        assertEquals("ok", skillTask(model, toolkit, List.of()).run().block().getTextContent());
+        assertTrue(model.inputs.get(0).get(0).getTextContent().contains("report_custom"));
+        assertSame(original, toolkit.getTool(LOADER));
+        assertEquals(
+                1,
+                model.toolSchemas.get(0).stream().filter(t -> LOADER.equals(t.getName())).count());
+        assertTrue(
+                model.inputs.get(1).stream()
+                        .flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream())
+                        .flatMap(r -> r.getOutput().stream())
+                        .anyMatch(
+                                b ->
+                                        b instanceof TextBlock text
+                                                && text.getText().contains("repository content")));
+    }
+
+    @Test
+    void repeatedAndConcurrentRunsDoNotMaterializeSkillResources() {
+        ModelConfig modelConfig = mock(ModelConfig.class);
+        when(modelConfig.createModel()).thenReturn(new CapturingModel());
+        RuntimeContextSkillRepository repository = mock(RuntimeContextSkillRepository.class);
+        AgentSkill skill =
+                new AgentSkill(
+                        "report", "Report", "instructions", Map.of("data.txt", "x".repeat(65536)));
+        var contexts = new ConcurrentLinkedQueue<RuntimeContext>();
+        when(repository.getAllSkills(any(RuntimeContext.class)))
+                .thenAnswer(
+                        invocation -> {
+                            contexts.add(invocation.getArgument(0));
+                            return List.of(skill);
+                        });
+        RuntimeAgentConfig config =
+                RuntimeAgentConfig.builder()
+                        .name("SkillAgent")
+                        .modelConfig(modelConfig)
+                        .sysPrompt("test")
+                        .skillRepository(repository)
+                        .build();
+        BaseScheduleAgentTask task =
+                new BaseScheduleAgentTask(config, scheduleConfig, mockScheduler);
+
+        assertEquals(20L, Flux.range(0, 20).flatMap(i -> task.run(), 4).count().block());
+        assertTrue(contexts.size() >= 20);
+        for (RuntimeContext context : contexts) {
+            SkillBox box = context.get(SkillBox.class);
+            assertNotNull(box);
+            assertNull(box.getCodeExecutionWorkDir());
+            assertNull(box.getUploadDir());
+            assertEquals(
+                    skill.getResource("data.txt"),
+                    box.getSkill(skill.getSkillId()).getResource("data.txt"));
+        }
+    }
+
+    @Test
     void testGetIdUniqueness() {
         BaseScheduleAgentTask task1 =
                 new BaseScheduleAgentTask(runtimeAgentConfig, scheduleConfig, mockScheduler);
@@ -156,5 +406,30 @@ class BaseScheduleAgentTaskTest {
                 new BaseScheduleAgentTask(runtimeAgentConfig, scheduleConfig, mockScheduler);
 
         assertFalse(task1.getId().equals(task2.getId()));
+    }
+
+    private static final class CapturingModel extends ChatModelBase {
+        private ToolUseBlock firstToolCall;
+        private final List<List<Msg>> inputs = new ArrayList<>();
+        private final List<List<ToolSchema>> toolSchemas = new ArrayList<>();
+
+        @Override
+        public String getModelName() {
+            return "capturing";
+        }
+
+        @Override
+        protected synchronized Flux<ChatResponse> doStream(
+                List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+            inputs.add(List.copyOf(messages));
+            toolSchemas.add(tools != null ? List.copyOf(tools) : List.of());
+            if (inputs.size() == 1 && firstToolCall != null) {
+                return Flux.just(ChatResponse.builder().content(List.of(firstToolCall)).build());
+            }
+            return Flux.just(
+                    ChatResponse.builder()
+                            .content(List.<ContentBlock>of(TextBlock.builder().text("ok").build()))
+                            .build());
+        }
     }
 }

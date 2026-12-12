@@ -14,7 +14,7 @@ en_link: /dev/en/integration/infrastructure/scheduler
 
 ## 共享概念
 
-- `AgentConfig`（或 `RuntimeAgentConfig`）：定义 Agent 怎么"造"出来——名字、模型配置、system prompt、工具集等。
+- `AgentConfig`（或 `RuntimeAgentConfig`）：定义 Agent 怎么"造"出来——名字、模型配置、system prompt、工具集、Skill 等。
 - `ScheduleConfig`：定义调度策略——CRON、固定速率、最大并发等。
 - `AgentScheduler`：核心接口，`schedule(...)` / `pause(...)` / `resume(...)` / `cancel(...)` / `shutdown()`。
 - `ScheduleAgentTask`：一次注册返回的"被调度的 Agent 任务"句柄。
@@ -72,7 +72,7 @@ scheduler.cancel("DailyReportAgent");
 scheduler.shutdown();
 ```
 
-Agent 定义（模型、system prompt、工具集）只保存在调用 `schedule(...)` 的进程内存里，Quartz 只持久化 job 和 trigger。如果 trigger 在没有注册对应调度器或任务的 JVM 中触发（例如使用持久化 JobStore 时进程刚重启），这次执行会以 `JobExecutionException` 失败并打印 error 日志，而不会被记为成功；Quartz 不会立即重试，也不会移除该调度。
+Agent 定义（模型、system prompt、工具集、Skill Repository）只保存在调用 `schedule(...)` 的进程内存里，Quartz 只持久化 job 和 trigger。如果 trigger 在没有注册对应调度器或任务的 JVM 中触发（例如使用持久化 JobStore 时进程刚重启），这次执行会以 `JobExecutionException` 失败并打印 error 日志，而不会被记为成功；Quartz 不会立即重试，也不会移除该调度。
 
 ## XXL-Job 模式（分布式）
 
@@ -109,9 +109,9 @@ ScheduleAgentTask task = scheduler.schedule(agentConfig, ScheduleConfig.builder(
 
 之后，**调度策略（CRON、并发、路由）在 XXL-Job 控制台配置**，Agent 名 `DailyReportAgent` 会作为 JobHandler 显示。
 
-## 工具绑定
+## 运行时对象绑定
 
-绑定 Toolkit 时使用 `RuntimeAgentConfig`（过渡 API，未来可能调整）：
+绑定 Toolkit、Hook 或 Skill 时使用 `RuntimeAgentConfig`（过渡 API，未来可能调整）：
 
 ```java
 RuntimeAgentConfig agent = RuntimeAgentConfig.builder()
@@ -119,8 +119,21 @@ RuntimeAgentConfig agent = RuntimeAgentConfig.builder()
     .modelConfig(modelConfig)
     .sysPrompt("巡检并发送告警")
     .toolkit(toolkit)
+    .skillRepository(skillRepository)  // 可重复调用，挂载多个 Repository
     .build();
 ```
+
+每次触发创建的新 Agent 都会通过动态 Skill 路径读取配置的 Repository。Repository 由调用方持有并负责关闭，Scheduler 和 Agent 不会自动关闭它；共享 Repository 应支持并发读取。Quartz 任务取消或 XXL-Job 调度器关闭后，且没有执行中的调用时，再由调用方关闭 Repository。
+
+Repository 不会写入 Quartz 或 XXL-Job 的调度元数据，不支持随任务配置持久化或跨节点自动分发。进程重启或其他执行节点需要重新注册包含相同 Repository 的 `RuntimeAgentConfig`。
+
+定时 Agent 通过 `load_skill_through_path` 直接从内存或 Skill 原始目录读取资源，不会为代码执行创建临时副本。
+
+配置 Skill Repository 后，请将 `load_skill_through_path` 留给 Core 运行时加载器。Agent 会在自己的 Toolkit 上安装加载器，或复用已启用的运行时加载器。如果静态 `SkillBox` 加载器或自定义工具（包括 Hook 提供的工具）占用了这个名称，任务会在首次调用模型前失败。混用静态 `SkillHook`，或将运行时加载器仅放在未启用的工具组中，也会导致执行失败。请移除冲突的注册项、重命名自定义工具或启用加载器所在的工具组。调用方的 Toolkit 保持不变。
+
+Repository 读取失败时只记录警告并跳过，任务仍会继续执行；如果没有可用 Skill，本次执行不会注入 Skill 提示。
+
+定时调用不接收调用方 `RuntimeContext`，不包含用户或会话身份。`RuntimeContextSkillRepository` 不能依赖用户上下文做隔离，Repository 返回的 Skill 默认全部可见；多租户场景应为每个任务配置固定作用域的 Repository。当前 Scheduler 只透传 Repository，`SkillFilter`、`dynamicSkillsEnabled` 和 `skillCodeExecutionEnabled` 分别保持 `all`、`true`、`false` 的默认值。
 
 ## 选型建议
 

@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.ReActAgent;
@@ -28,9 +29,12 @@ import io.agentscope.core.agent.CapabilitySurface;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.skill.repository.AgentSkillRepository;
 import io.agentscope.core.skill.repository.AgentSkillRepositoryInfo;
+import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.Toolkit;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -197,6 +201,46 @@ class DynamicSkillMiddlewareTest {
         mw.onSystemPrompt(agent, rc, "base").block();
         assertNull(
                 rc.get(SkillBox.class), "a reused RuntimeContext must have its stale box cleared");
+    }
+
+    @Test
+    void toolOnlyReadsMemoryAndOriginWithoutCreatingDirectories() throws Exception {
+        Path origin = Files.createDirectory(workDir.resolve("origin"));
+        Files.writeString(origin.resolve("guide.txt"), "from disk");
+        AgentSkill memory =
+                new AgentSkill(
+                        "memory", "Memory", "instructions", Map.of("guide.txt", "from memory"));
+        AgentSkill disk =
+                new AgentSkill(
+                        Map.of("name", "disk", "description", "Disk"),
+                        "instructions",
+                        Map.of(),
+                        "local",
+                        origin);
+        var middleware =
+                DynamicSkillMiddleware.toolOnly(List.of(new StubRepo(List.of(memory, disk))));
+        RuntimeContext rc = grantRc();
+        middleware.onSystemPrompt(agent, rc, "").block();
+        SkillBox box = rc.get(SkillBox.class);
+        assertNull(box.getCodeExecutionWorkDir());
+        assertNull(box.getUploadDir());
+        for (AgentSkill skill : List.of(memory, disk)) {
+            String result =
+                    box.loadSkillResource(
+                            ToolCallParam.builder()
+                                    .input(
+                                            Map.of(
+                                                    "skillId",
+                                                    skill.getSkillId(),
+                                                    "path",
+                                                    "guide.txt"))
+                                    .runtimeContext(rc)
+                                    .build());
+            assertTrue(result.contains("from " + skill.getName()), result);
+        }
+        try (var entries = Files.list(workDir)) {
+            assertEquals(List.of(origin), entries.toList());
+        }
     }
 
     @Test
@@ -431,8 +475,9 @@ class DynamicSkillMiddlewareTest {
     @Test
     void registerSkillToolsIsANoopWhenLoadToolIsAlreadyPresent() {
         Toolkit toolkit = new Toolkit();
-        io.agentscope.core.tool.AgentTool preexisting = SkillToolFactory.createRuntimeLoadTool();
-        toolkit.registration().agentTool(preexisting).apply();
+        DynamicSkillMiddleware.toolOnly(List.of()).registerSkillTools(toolkit);
+        var preexisting = toolkit.getTool(SkillToolFactory.LOAD_TOOL_NAME);
+        assertNotNull(preexisting);
 
         DynamicSkillMiddleware mw = new DynamicSkillMiddleware(List.of(new StubRepo(List.of())));
         mw.registerSkillTools(toolkit);
@@ -447,6 +492,18 @@ class DynamicSkillMiddlewareTest {
                         .filter(s -> SkillToolFactory.LOAD_TOOL_NAME.equals(s.getName()))
                         .count(),
                 "the load tool must not be registered twice");
+    }
+
+    @Test
+    void toolOnlyRejectsStaticLoaderWhileDefaultRegistrationPreservesIt() {
+        Toolkit toolkit = new Toolkit();
+        new SkillBox(toolkit).registerSkillLoadTool();
+        var original = toolkit.getTool(SkillToolFactory.LOAD_TOOL_NAME);
+        new DynamicSkillMiddleware(List.of()).registerSkillTools(toolkit);
+        assertSame(original, toolkit.getTool(SkillToolFactory.LOAD_TOOL_NAME));
+        var strict = DynamicSkillMiddleware.toolOnly(List.of());
+        assertThrows(IllegalStateException.class, () -> strict.registerSkillTools(toolkit));
+        assertSame(original, toolkit.getTool(SkillToolFactory.LOAD_TOOL_NAME));
     }
 
     @Test

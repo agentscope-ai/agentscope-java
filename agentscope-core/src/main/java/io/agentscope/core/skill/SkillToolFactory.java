@@ -76,38 +76,21 @@ class SkillToolFactory {
         this.toolkit = toolkit;
     }
 
-    /**
-     * Whether a {@code load_skill_through_path} tool is already present on the given toolkit,
-     * regardless of which path registered it (dynamic middleware, static {@code SkillBox},
-     * or any caller).
-     *
-     * @param toolkit the toolkit to inspect
-     * @return {@code true} when a same-named load tool is already registered
-     */
-    static boolean isRuntimeLoadToolRegistered(Toolkit toolkit) {
-        return toolkit.getTool(LOAD_TOOL_NAME) != null;
-    }
+    // Stateless. Toolkit.copy() preserves tool identity, so even a custom tool with the
+    // same schema cannot be mistaken for the loader that resolves this call's SkillBox.
+    private static final AgentTool RUNTIME_LOAD_TOOL = createRuntimeLoadTool();
 
-    /**
-     * Registers the shared, runtime-resolving {@code load_skill_through_path} tool on the given
-     * toolkit. Used by the dynamic-skill path: the tool is registered once at build time and
-     * resolves the current per-call {@link SkillBox} from the {@link RuntimeContext} at invocation
-     * time, so the shared toolkit is never mutated per call.
-     *
-     * @param toolkit the shared toolkit to register the load tool on
-     */
-    static void registerRuntimeLoadTool(Toolkit toolkit) {
-        if (isRuntimeLoadToolRegistered(toolkit)) {
-            // Already registered by another path (e.g. the static skillBox); never overwrite.
-            // Mixing static and dynamic skill configuration is unsupported, so surface it.
-            logger.warn(
-                    "load_skill_through_path already registered; skipping (a same-named tool is"
-                            + " already present on this toolkit)");
-            return;
+    static void registerRuntimeLoadTool(Toolkit toolkit, boolean requireRuntimeLoader) {
+        AgentTool existing = toolkit.getTool(LOAD_TOOL_NAME);
+        if (existing == null) {
+            toolkit.registration().agentTool(RUNTIME_LOAD_TOOL).apply();
+        } else if (requireRuntimeLoader && existing != RUNTIME_LOAD_TOOL) {
+            throw new IllegalStateException(
+                    "Skill repositories require the runtime loader '"
+                            + LOAD_TOOL_NAME
+                            + "'. Remove the static SkillBox loader or rename the conflicting tool"
+                            + " in the Toolkit or Hook.");
         }
-        // Registered ungrouped so it is always visible/callable and is never dropped by the
-        // META-scoped reset_equipped_tools replacement (like reset_equipped_tools itself).
-        toolkit.registration().agentTool(createRuntimeLoadTool()).apply();
     }
 
     /**
@@ -116,7 +99,7 @@ class SkillToolFactory {
      * tool carries no per-box state, so a single instance is safe to share across concurrent
      * sessions.
      */
-    static AgentTool createRuntimeLoadTool() {
+    private static AgentTool createRuntimeLoadTool() {
         return new AgentTool() {
             @Override
             public String getName() {
