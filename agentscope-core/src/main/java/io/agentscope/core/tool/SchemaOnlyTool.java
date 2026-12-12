@@ -18,7 +18,7 @@ package io.agentscope.core.tool;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.model.ToolSchema;
 import java.util.Collections;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import reactor.core.publisher.Mono;
@@ -116,7 +116,8 @@ public class SchemaOnlyTool extends ToolBase {
                                 Objects.requireNonNull(description, "description cannot be null"))
                         .inputSchema(
                                 parameters != null
-                                        ? Collections.unmodifiableMap(new HashMap<>(parameters))
+                                        ? Collections.unmodifiableMap(
+                                                new LinkedHashMap<>(parameters))
                                         : Collections.emptyMap())
                         .externalTool(true)
                         .readOnly(false)

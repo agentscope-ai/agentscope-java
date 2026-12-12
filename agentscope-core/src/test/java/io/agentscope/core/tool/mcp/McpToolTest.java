@@ -34,6 +34,7 @@ import io.modelcontextprotocol.spec.McpSchema;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -120,6 +121,32 @@ class McpToolTest {
         assertNotNull(tool.getOutputSchema());
         assertEquals("object", tool.getOutputSchema().get("type"));
         assertTrue(tool.getOutputSchema().containsKey("properties"));
+    }
+
+    @Test
+    void testConstructor_PreservesOutputSchemaOrder() {
+        Map<String, Object> outputProperties = new LinkedHashMap<>();
+        outputProperties.put("zeta", Map.of("type", "string"));
+        outputProperties.put("alpha", Map.of("type", "integer"));
+
+        Map<String, Object> outputSchema = new LinkedHashMap<>();
+        outputSchema.put("properties", outputProperties);
+        outputSchema.put("type", "object");
+
+        McpTool tool =
+                new McpTool(
+                        "test-tool",
+                        "A test tool",
+                        parameters,
+                        outputSchema,
+                        mockClientWrapper,
+                        null);
+
+        assertEquals(
+                List.of("properties", "type"), new ArrayList<>(tool.getOutputSchema().keySet()));
+        assertEquals(
+                List.of("zeta", "alpha"),
+                new ArrayList<>(((Map<?, ?>) tool.getOutputSchema().get("properties")).keySet()));
     }
 
     @Test
@@ -397,6 +424,28 @@ class McpToolTest {
         assertEquals(properties, result.get("properties"));
         assertEquals(required, result.get("required"));
         assertEquals(true, result.get("additionalProperties"));
+    }
+
+    @Test
+    void testConvertMcpSchemaToParameters_PreservesSchemaKeyOrder() {
+        Map<String, Object> properties = new LinkedHashMap<>();
+        properties.put("zeta", Map.of("type", "string"));
+        properties.put("alpha", Map.of("type", "integer"));
+
+        Map<String, Object> schema = new LinkedHashMap<>();
+        schema.put("$schema", "https://json-schema.org/draft/2020-12/schema");
+        schema.put("type", "object");
+        schema.put("properties", properties);
+        schema.put("required", List.of("zeta"));
+
+        Map<String, Object> result = McpTool.convertMcpSchemaToParameters(schema, null);
+
+        assertEquals(
+                List.of("$schema", "type", "properties", "required"),
+                new ArrayList<>(result.keySet()));
+        assertEquals(
+                List.of("zeta", "alpha"),
+                new ArrayList<>(((Map<?, ?>) result.get("properties")).keySet()));
     }
 
     @Test
