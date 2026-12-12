@@ -125,6 +125,12 @@ public class WorkspaceTaskRepository implements TaskRepository {
      */
     private final Map<LocalTaskKey, RuntimeContext> localTaskContexts = new ConcurrentHashMap<>();
 
+    /**
+     * Threads currently executing a local task supplier, so {@link #cancelTask} can interrupt a
+     * subagent run that is already in progress.
+     */
+    private final Map<LocalTaskKey, Thread> runningLocalSuppliers = new ConcurrentHashMap<>();
+
     private final ExecutorService executor;
     private final boolean ownsExecutor;
     private final ScheduledExecutorService maintenanceScheduler;
@@ -389,16 +395,23 @@ public class WorkspaceTaskRepository implements TaskRepository {
             String taskId,
             String subAgentId,
             TaskRunSpec.LocalTaskRunSpec local) {
-        Optional<TaskRecord> latest =
-                workspaceManager.readTaskRecord(rc, parentAgentId, sessionId, taskId);
-        if (latest.isPresent() && latest.get().isCancelRequested()) {
+        LocalTaskKey key = localKey(rc, sessionId, taskId);
+        Thread worker = Thread.currentThread();
+        if (!startLocalRun(rc, sessionId, taskId, key, worker)) {
             markCancelled(rc, sessionId, taskId);
             return null;
         }
-
-        updateStatus(rc, sessionId, taskId, TaskStatus.RUNNING, null, null);
         try {
-            String result = local.execution().get();
+            String result;
+            try {
+                result = local.execution().get();
+            } finally {
+                // A missing registration means cancelTask interrupted this thread. Clear the flag
+                // before touching the workspace again and before the executor reuses the thread.
+                if (!runningLocalSuppliers.remove(key, worker)) {
+                    Thread.interrupted();
+                }
+            }
             Optional<TaskRecord> afterRun =
                     workspaceManager.readTaskRecord(rc, parentAgentId, sessionId, taskId);
             if (afterRun.isPresent() && afterRun.get().isCancelRequested()) {
@@ -660,6 +673,7 @@ public class WorkspaceTaskRepository implements TaskRepository {
 
             // Completion listeners must observe durable cancellation, never a still-running record.
             if (local != null) local.cancel(true);
+            interruptLocalRun(localKey(effRc, sessionId, taskId));
 
             if (agentProtocol) {
                 try {
@@ -675,6 +689,7 @@ public class WorkspaceTaskRepository implements TaskRepository {
         }
 
         if (local != null) local.cancel(true);
+        interruptLocalRun(localKey(effRc, sessionId, taskId));
         return found;
     }
 
@@ -917,6 +932,40 @@ public class WorkspaceTaskRepository implements TaskRepository {
                     sessionId,
                     e.getMessage());
         }
+    }
+
+    /**
+     * Checks for an earlier cancellation and registers the worker under the same lock as {@link
+     * #persistCancellation}: either the cancellation lands first and the task never starts, or
+     * the worker is registered first and the following {@link #cancelTask} interrupts it.
+     *
+     * @return false when cancellation was already requested and the supplier must not run
+     */
+    private synchronized boolean startLocalRun(
+            RuntimeContext rc, String sessionId, String taskId, LocalTaskKey key, Thread worker) {
+        Optional<TaskRecord> latest =
+                workspaceManager.readTaskRecord(rc, parentAgentId, sessionId, taskId);
+        if (latest.isPresent() && latest.get().isCancelRequested()) {
+            return false;
+        }
+        updateStatus(rc, sessionId, taskId, TaskStatus.RUNNING, null, null);
+        runningLocalSuppliers.put(key, worker);
+        return true;
+    }
+
+    /**
+     * Interrupts the worker running a local task. A subagent blocked in {@code Mono.block()}
+     * cancels its upstream subscription when interrupted, so it stops issuing model and tool
+     * calls. Interrupting and unregistering are atomic per key, so the interrupt cannot reach a
+     * later task that reuses the executor thread.
+     */
+    private void interruptLocalRun(LocalTaskKey key) {
+        runningLocalSuppliers.computeIfPresent(
+                key,
+                (k, worker) -> {
+                    worker.interrupt();
+                    return null;
+                });
     }
 
     // Serialize local status changes with cancellation. Otherwise a worker starting between

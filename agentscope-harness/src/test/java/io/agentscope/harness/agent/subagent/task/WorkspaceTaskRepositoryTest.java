@@ -63,6 +63,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import reactor.core.publisher.Mono;
 
 /**
  * Tests for {@link WorkspaceTaskRepository}:
@@ -477,9 +478,9 @@ class WorkspaceTaskRepositoryTest {
                         new TaskRunSpec.LocalTaskRunSpec(
                                 () -> {
                                     started.countDown();
-                                    // The supplier is not interrupted on cancel — it can only
-                                    // observe cancellation after its own failure, which must not
-                                    // be reported as FAILED.
+                                    // Cancel interrupts the supplier, which then fails with the
+                                    // interrupt flag still set. That failure must not be
+                                    // reported as FAILED.
                                     try {
                                         release.await(10, TimeUnit.SECONDS);
                                     } catch (InterruptedException e) {
@@ -500,6 +501,52 @@ class WorkspaceTaskRepositoryTest {
                 workspaceManager
                         .readTaskRecord(
                                 RuntimeContext.empty(), "test-agent", "session", "local-cancel")
+                        .orElseThrow();
+        assertEquals(TaskStatus.CANCELLED, record.getStatus());
+    }
+
+    @Test
+    @DisplayName("cancelTask stops a local supplier that is already blocked on its subagent run")
+    void cancelTaskStopsRunningLocalSupplier() throws Exception {
+        CompletableFuture<TaskDelivery> callback = new CompletableFuture<>();
+        repo.setCompletionCallback(
+                (TaskRepository.TaskSettledCallback)
+                        (rc, taskId, subAgentId, sessionId, status, result, errorMessage, wake) ->
+                                callback.complete(
+                                        new TaskDelivery(
+                                                taskId,
+                                                subAgentId,
+                                                status,
+                                                result,
+                                                errorMessage,
+                                                null)));
+        CountDownLatch subscribed = new CountDownLatch(1);
+        CountDownLatch upstreamCancelled = new CountDownLatch(1);
+        // 与 AgentSpawnTool 的异步 subagent 一致：supplier 在执行线程上 block() 等待子 agent 的 Mono。
+        BackgroundTask task =
+                repo.putTask(
+                        RuntimeContext.empty(),
+                        "running-cancel",
+                        "worker",
+                        "session",
+                        new TaskRunSpec.LocalTaskRunSpec(
+                                () ->
+                                        Mono.<String>never()
+                                                .doOnSubscribe(s -> subscribed.countDown())
+                                                .doOnCancel(upstreamCancelled::countDown)
+                                                .block()));
+
+        assertTrue(subscribed.await(5, TimeUnit.SECONDS));
+        assertTrue(repo.cancelTask(RuntimeContext.empty(), "session", "running-cancel"));
+
+        assertTrue(
+                upstreamCancelled.await(5, TimeUnit.SECONDS), "running subagent was not cancelled");
+        assertTrue(task.waitForCompletion(5_000), "task did not settle within 5 seconds");
+        assertEquals(TaskStatus.CANCELLED, callback.get(5, TimeUnit.SECONDS).status());
+        var record =
+                workspaceManager
+                        .readTaskRecord(
+                                RuntimeContext.empty(), "test-agent", "session", "running-cancel")
                         .orElseThrow();
         assertEquals(TaskStatus.CANCELLED, record.getStatus());
     }
