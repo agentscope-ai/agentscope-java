@@ -175,9 +175,9 @@ public final class GracefulShutdownManager {
      * while consuming the interruption marker for this session.
      *
      * <p>New checkpoints compare the complete ordered list of message IDs, so batches and
-     * multimodal messages are deduplicated without content inspection. A missing or null message
-     * ID is never considered a match. States written by older versions have no captured ID list;
-     * those retain the legacy one-time discard behavior for backward compatibility.
+     * multimodal messages are deduplicated without content inspection. Null or blank message IDs
+     * are never considered a match. If an older checkpoint has no captured ID list, consume the
+     * marker without dropping the current input.
      *
      * @param state the resolved state for the current call
      * @param inputs the inputs accepted for the recovery call
@@ -192,16 +192,12 @@ public final class GracefulShutdownManager {
         state.setShutdownInterrupted(false);
         state.setShutdownInputMessageIds(null);
 
-        if (interruptedInputIds == null) {
-            return true;
-        }
-
-        List<String> currentInputIds = inputMessageIds(inputs);
-        if (interruptedInputIds.stream().anyMatch(java.util.Objects::isNull)
-                || currentInputIds.stream().anyMatch(java.util.Objects::isNull)) {
+        if (interruptedInputIds == null
+                || interruptedInputIds.stream().anyMatch(id -> id == null || id.isBlank())) {
             return false;
         }
-        return interruptedInputIds.equals(currentInputIds);
+
+        return interruptedInputIds.equals(inputMessageIds(inputs));
     }
 
     private static List<String> inputMessageIds(List<Msg> inputs) {

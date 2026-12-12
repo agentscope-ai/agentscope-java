@@ -2726,8 +2726,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             // interrupted input was applied before the checkpoint.
             List<String> interruptedInputIds = state.getShutdownInputMessageIds();
             if (shutdownManager.checkAndClearShutdownInterruptedForState(state, msgs)
-                    && (interruptedInputIds == null
-                            || containsInOrder(interruptedInputIds, state.contextMutable()))) {
+                    && interruptedInputIds != null
+                    && containsInOrder(interruptedInputIds, state.contextMutable())) {
                 log.info(
                         "Detected shutdown-interrupted session for agent {}, discarding duplicate"
                                 + " input",

@@ -295,12 +295,12 @@ class SubAgentToolStateRecoveryTest {
         CapturingModel model = new CapturingModel();
         SubAgentTool tool = tool(store, model, List.of("stale-live-id"));
 
-        tool.callAsync(continuedCall("legacy retry")).block(Duration.ofSeconds(5));
+        tool.callAsync(continuedCall("new request")).block(Duration.ofSeconds(5));
 
-        assertFalse(
+        assertTrue(
                 model.receivedMessages.stream()
-                        .anyMatch(msg -> "legacy retry".equals(msg.getTextContent())),
-                "a legacy checkpoint must retain its one-time input discard behavior");
+                        .anyMatch(msg -> "new request".equals(msg.getTextContent())),
+                "a legacy checkpoint has no saved IDs to prove the input is a retry");
         AgentState saved = savedState(store);
         assertFalse(saved.isShutdownInterrupted());
         assertNull(saved.getShutdownInputMessageIds());

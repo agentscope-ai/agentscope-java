@@ -731,12 +731,13 @@ class GracefulShutdownTest {
         }
 
         @Test
-        void legacyInterruptedStateRetainsOneTimeDiscardBehavior() {
+        void legacyInterruptedStateClearsMarkerWithoutDroppingInput() {
             AgentState state = AgentState.builder().shutdownInterrupted(true).build();
             Msg input = Msg.builder().role(MsgRole.USER).textContent("new").build();
 
-            assertTrue(manager.checkAndClearShutdownInterruptedForState(state, List.of(input)));
+            assertFalse(manager.checkAndClearShutdownInterruptedForState(state, List.of(input)));
             assertFalse(state.isShutdownInterrupted());
+            assertNull(state.getShutdownInputMessageIds());
         }
 
         @Test

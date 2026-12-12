@@ -16,7 +16,9 @@
 package io.agentscope.core.shutdown;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -36,12 +38,16 @@ import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.InMemoryAgentStateStore;
+import io.agentscope.core.state.JsonFileAgentStateStore;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -130,6 +136,49 @@ class ShutdownCaptureProbeTest {
             task.dispose();
             old.close();
             mgr.resetForTesting();
+        }
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"", " \t"})
+    void restoredCheckpointWithoutReliableInputIdsKeepsNewInput(String savedId, @TempDir Path dir) {
+        String user = "owner";
+        String session = "recovery";
+        String inputId = savedId == null ? "new-input" : savedId;
+        Msg savedInput = input(savedId == null ? "old-input" : savedId, "FIRST");
+        var store = new JsonFileAgentStateStore(dir);
+        store.save(
+                user,
+                session,
+                "agent_state",
+                AgentState.builder()
+                        .sessionId(session)
+                        .addMessage(savedInput)
+                        .shutdownInterrupted(true)
+                        .shutdownInputMessageIds(savedId == null ? null : List.of(savedId))
+                        .build());
+
+        var model = new MockModel("OK");
+        try (var agent =
+                ReActAgent.builder()
+                        .name("probe")
+                        .stateStore(new JsonFileAgentStateStore(dir))
+                        .model(model)
+                        .build()) {
+            var context = RuntimeContext.builder().userId(user).sessionId(session).build();
+            assertNotNull(
+                    agent.call(List.of(input(inputId, "SECOND")), context)
+                            .block(Duration.ofSeconds(6)));
+            assertEquals(
+                    List.of("FIRST", "SECOND"),
+                    model.getLastMessages().stream()
+                            .filter(m -> m.getRole() == MsgRole.USER)
+                            .map(Msg::getTextContent)
+                            .toList());
+            var restored = agent.getAgentState(user, session);
+            assertFalse(restored.isShutdownInterrupted());
+            assertNull(restored.getShutdownInputMessageIds());
         }
     }
 
