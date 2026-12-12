@@ -12,7 +12,7 @@
     <artifactId>agentscope-extensions-durable-jdbc</artifactId>
     <name>AgentScope Durable - JDBC</name>
     <properties>
-        <sqlite.version>3.47.1.0</sqlite.version>
+        <sqlite.version>3.55.0.0</sqlite.version>
     </properties>
     <dependencies>
         <dependency><groupId>io.agentscope</groupId><artifactId>agentscope-durable-runtime</artifactId><version>${revision}</version><type>test-jar</type><scope>test</scope></dependency>
