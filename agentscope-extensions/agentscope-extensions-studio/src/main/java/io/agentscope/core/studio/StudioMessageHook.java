@@ -66,8 +66,8 @@ public class StudioMessageHook implements Hook {
 
     /** Disables forwarding. Agents that already copied this hook keep the same instance. */
     synchronized void deactivate() {
-        this.studioClient = null;
         this.active = false;
+        this.studioClient = null;
     }
 
     /**
@@ -87,14 +87,16 @@ public class StudioMessageHook implements Hook {
             // Get the agent's output message
             Msg msg = e.getFinalMessage();
 
+            if (!active) {
+                return Mono.just(event);
+            }
+
             StudioClient studioClient = this.studioClient;
             if (studioClient == null) {
-                if (active) {
-                    logger.warn(
-                            "StudioMessageHook has null studioClient. Initialize StudioManager"
-                                    + " before creating hooks, or remove this hook from the agent"
-                                    + " configuration. Skipping message forwarding.");
-                }
+                logger.warn(
+                        "StudioMessageHook has null studioClient. Initialize StudioManager before"
+                                + " creating hooks, or remove this hook from the agent"
+                                + " configuration. Skipping message forwarding.");
                 return Mono.just(event);
             }
 
