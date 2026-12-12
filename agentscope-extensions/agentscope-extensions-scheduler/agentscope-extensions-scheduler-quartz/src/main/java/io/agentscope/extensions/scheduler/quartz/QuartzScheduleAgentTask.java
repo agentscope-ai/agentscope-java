@@ -21,6 +21,8 @@ import io.agentscope.extensions.scheduler.config.ScheduleConfig;
 import org.quartz.JobKey;
 import org.quartz.Scheduler;
 import org.quartz.SchedulerException;
+import org.quartz.TriggerKey;
+import org.quartz.impl.matchers.GroupMatcher;
 
 /**
  * Implementation of {@link io.agentscope.extensions.scheduler.ScheduleAgentTask} for Quartz.
@@ -32,6 +34,7 @@ class QuartzScheduleAgentTask extends BaseScheduleAgentTask {
 
     private final JobKey jobKey;
     private final Scheduler quartzScheduler;
+    private final String fixedDelayTriggerGroup;
 
     /**
      * Constructs a new QuartzScheduleAgentTask.
@@ -41,16 +44,19 @@ class QuartzScheduleAgentTask extends BaseScheduleAgentTask {
      * @param scheduler      The parent QuartzAgentScheduler
      * @param jobKey         The Quartz JobKey
      * @param quartzScheduler The Quartz Scheduler instance
+     * @param fixedDelayTriggerGroup the dedicated trigger group, or null for a legacy or other job
      */
     QuartzScheduleAgentTask(
             RuntimeAgentConfig agentConfig,
             ScheduleConfig scheduleConfig,
             QuartzAgentScheduler scheduler,
             JobKey jobKey,
-            Scheduler quartzScheduler) {
+            Scheduler quartzScheduler,
+            String fixedDelayTriggerGroup) {
         super(agentConfig, scheduleConfig, scheduler);
         this.jobKey = jobKey;
         this.quartzScheduler = quartzScheduler;
+        this.fixedDelayTriggerGroup = fixedDelayTriggerGroup;
     }
 
     /**
@@ -62,25 +68,42 @@ class QuartzScheduleAgentTask extends BaseScheduleAgentTask {
         return jobKey;
     }
 
+    TriggerKey getTriggerKey() {
+        return TriggerKey.triggerKey(
+                jobKey.getName(),
+                fixedDelayTriggerGroup == null ? jobKey.getGroup() : fixedDelayTriggerGroup);
+    }
+
     /**
      * Pause the Quartz job associated with this task.
      */
-    void pause() {
-        try {
+    void pause() throws SchedulerException {
+        if (fixedDelayTriggerGroup == null) {
             quartzScheduler.pauseJob(jobKey);
-        } catch (SchedulerException e) {
-            throw new RuntimeException(e);
+        } else {
+            // Quartz remembers paused trigger groups and applies that state to replacements.
+            quartzScheduler.pauseTriggers(GroupMatcher.triggerGroupEquals(fixedDelayTriggerGroup));
+            // Cancellation may have removed this registration while the pause was being applied.
+            if (!quartzScheduler.checkExists(getTriggerKey())) {
+                clearFixedDelayPause();
+            }
         }
     }
 
     /**
      * Resume the Quartz job associated with this task.
      */
-    void resume() {
-        try {
+    void resume() throws SchedulerException {
+        if (fixedDelayTriggerGroup == null) {
             quartzScheduler.resumeJob(jobKey);
-        } catch (SchedulerException e) {
-            throw new RuntimeException(e);
+        } else {
+            clearFixedDelayPause();
+        }
+    }
+
+    void clearFixedDelayPause() throws SchedulerException {
+        if (fixedDelayTriggerGroup != null) {
+            quartzScheduler.resumeTriggers(GroupMatcher.triggerGroupEquals(fixedDelayTriggerGroup));
         }
     }
 }

@@ -22,9 +22,11 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -904,12 +906,13 @@ class QuartzAgentSchedulerTest {
         QuartzAgentScheduler mockAgentScheduler =
                 QuartzAgentScheduler.builder().scheduler(mockScheduler).build();
 
-        JobKey jobKey = new JobKey("testJob", "testGroup");
+        QuartzScheduleAgentTask task = scheduleFixedDelayTestTask(mockAgentScheduler);
         long delay = 1000L;
 
-        mockAgentScheduler.rescheduleNextFixedDelay(jobKey, delay);
+        mockAgentScheduler.rescheduleNextFixedDelay(task, delay);
 
-        verify(mockScheduler).scheduleJob(any(Trigger.class));
+        verify(mockScheduler).rescheduleJob(eq(task.getTriggerKey()), any(Trigger.class));
+        verify(mockScheduler, never()).scheduleJob(any(Trigger.class));
 
         mockAgentScheduler.shutdown();
     }
@@ -921,17 +924,28 @@ class QuartzAgentSchedulerTest {
         QuartzAgentScheduler mockAgentScheduler =
                 QuartzAgentScheduler.builder().scheduler(mockScheduler).build();
 
-        JobKey jobKey = new JobKey("testJob", "testGroup");
+        QuartzScheduleAgentTask task = scheduleFixedDelayTestTask(mockAgentScheduler);
 
         doThrow(new SchedulerException("Reschedule failed"))
                 .when(mockScheduler)
-                .scheduleJob(any(Trigger.class));
+                .rescheduleJob(eq(task.getTriggerKey()), any(Trigger.class));
 
         assertThrows(
                 RuntimeException.class,
-                () -> mockAgentScheduler.rescheduleNextFixedDelay(jobKey, 1000L));
+                () -> mockAgentScheduler.rescheduleNextFixedDelay(task, 1000L));
 
         mockAgentScheduler.shutdown();
+    }
+
+    private QuartzScheduleAgentTask scheduleFixedDelayTestTask(QuartzAgentScheduler scheduler) {
+        var config =
+                RuntimeAgentConfig.builder()
+                        .name("testJob")
+                        .modelConfig(STUB_MODEL_CONFIG)
+                        .sysPrompt("test")
+                        .build();
+        return (QuartzScheduleAgentTask)
+                scheduler.schedule(config, ScheduleConfig.builder().fixedDelay(1000L).build());
     }
 
     @Test
