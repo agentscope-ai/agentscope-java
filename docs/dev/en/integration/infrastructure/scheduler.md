@@ -109,6 +109,8 @@ ScheduleAgentTask task = scheduler.schedule(agentConfig, ScheduleConfig.builder(
 
 After registration, **configure the schedule (CRON, parallelism, routing) in the XXL-Job admin console**. The Agent name `DailyReportAgent` shows up there as the JobHandler.
 
+XXL-Job captures Agent reasoning output in the job log through a hook owned by each scheduled task. Reusing a `RuntimeAgentConfig` does not modify its hook list.
+
 ## Binding tools
 
 Use `RuntimeAgentConfig` (a transitional API that may evolve) when you need to bind a Toolkit:

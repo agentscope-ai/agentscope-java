@@ -109,6 +109,8 @@ ScheduleAgentTask task = scheduler.schedule(agentConfig, ScheduleConfig.builder(
 
 之后，**调度策略（CRON、并发、路由）在 XXL-Job 控制台配置**，Agent 名 `DailyReportAgent` 会作为 JobHandler 显示。
 
+XXL-Job 通过每个定时任务自己的 Hook 将 Agent 的推理输出写入任务日志。复用 `RuntimeAgentConfig` 不会改动配置中的 Hook 列表。
+
 ## 工具绑定
 
 绑定 Toolkit 时使用 `RuntimeAgentConfig`（过渡 API，未来可能调整）：
