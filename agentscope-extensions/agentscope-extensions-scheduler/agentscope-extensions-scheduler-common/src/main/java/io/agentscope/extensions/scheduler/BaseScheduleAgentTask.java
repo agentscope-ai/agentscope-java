@@ -146,26 +146,38 @@ public class BaseScheduleAgentTask implements ScheduleAgentTask<Msg> {
     /**
      * Execute the scheduled task immediately.
      *
-     * <p>This method creates a fresh Agent instance and executes it with the provided input messages.
-     * Each execution increments the execution count for tracking purposes.
+     * <p>Each subscription creates a fresh Agent instance and executes it with the provided input
+     * messages. The execution count tracks subscribed attempts, including failed attempts, rather
+     * than calls to this method. A task cancelled before subscription will not execute.
+     * Configuration is validated here, and hook membership and tool registrations are captured
+     * for all subscriptions to the returned publisher. A later run captures the latest configuration.
      *
      * @param msgs The input messages to pass to the agent (optional, can be empty or null)
      * @return A Mono that emits the agent's response message when execution completes
      * @throws IllegalStateException if the task has been cancelled
+     * @throws IllegalArgumentException if name, sysPrompt, or model is missing
      */
     @Override
     public Mono<Msg> run(Msg... msgs) {
         if (cancelled.get()) {
             throw new IllegalStateException("Cannot run a cancelled task: " + getName());
         }
-        // Create a fresh Agent instance for this execution
-        Agent agent = createAgent();
-
-        Mono<Msg> result =
-                agent.call(msgs == null || msgs.length == 0 ? List.of() : Arrays.asList(msgs));
-        // Increment execution count for tracking
-        incrementExecutionCount();
-        return result;
+        ReActAgent.Builder agentBuilder = createAgentBuilder();
+        return Mono.defer(
+                () -> {
+                    if (cancelled.get()) {
+                        throw new IllegalStateException(
+                                "Cannot run a cancelled task: " + getName());
+                    }
+                    Agent agent = agentBuilder.build();
+                    Mono<Msg> result =
+                            agent.call(
+                                    msgs == null || msgs.length == 0
+                                            ? List.of()
+                                            : Arrays.asList(msgs));
+                    incrementExecutionCount();
+                    return result;
+                });
     }
 
     /**
@@ -219,16 +231,16 @@ public class BaseScheduleAgentTask implements ScheduleAgentTask<Msg> {
     }
 
     /**
-     * Create and return a fresh Agent instance.
+     * Validate and capture configuration for one run without constructing an Agent.
      *
-     * <p>This method is intended for internal use by the scheduler. It creates a new ReActAgent
-     * instance with clean state for each execution, using the configuration from RuntimeAgentConfig.
-     * The agent is built with the configured model, toolkit (if provided), and hooks (if provided).
+     * <p>The builder captures hook membership and an isolated toolkit registry at run time.
+     * Building from it creates fresh agents while retaining application-owned model, hook,
+     * and tool instances. The builder itself is not modified after this method returns.
      *
-     * @return A new ReActAgent instance
+     * @return A builder containing this run's configuration snapshot
      * @throws IllegalArgumentException if name, sysPrompt, or model is missing
      */
-    private Agent createAgent() {
+    private ReActAgent.Builder createAgentBuilder() {
         String name = Optional.ofNullable(this.agentConfig.getName()).orElse("");
         String sysPrompt = Optional.ofNullable(this.agentConfig.getSysPrompt()).orElse("");
 
@@ -239,27 +251,28 @@ public class BaseScheduleAgentTask implements ScheduleAgentTask<Msg> {
         ReActAgent.Builder builder = ReActAgent.builder().name(name).sysPrompt(sysPrompt);
         Model model = this.agentConfig.getModel();
         if (model != null) {
-            builder.model(this.agentConfig.getModel());
+            builder.model(model);
         } else {
             throw new IllegalArgumentException("Model cannot be null.");
         }
         Toolkit toolkit = this.agentConfig.getToolkit();
         if (toolkit != null) {
-            builder.toolkit(toolkit);
+            builder.toolkit(toolkit.copy());
         }
         List<Hook> hooks = this.agentConfig.getHooks();
         if (hooks != null) {
             builder.hooks(hooks);
         }
 
-        return builder.build();
+        return builder;
     }
 
     /**
      * Get the total number of times this task has been executed.
      *
      * <p>This count includes both scheduled executions and manual executions via {@link #run(Msg...)}.
-     * It tracks successful executions; if execution fails with an exception, the count is still incremented.
+     * Each subscription that starts an agent call increments the count, including failed attempts.
+     * Creating a publisher without subscribing does not increment the count.
      *
      * @return The total execution count (starts at 0)
      */
