@@ -15,13 +15,32 @@
  */
 package io.agentscope.core.studio;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
+import io.agentscope.core.agent.Agent;
+import io.agentscope.core.agent.AgentBase;
+import io.agentscope.core.hook.Hook;
+import io.agentscope.core.hook.PostCallEvent;
+import io.agentscope.core.interruption.InterruptContext;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.TextBlock;
+import java.lang.reflect.Field;
+import java.util.List;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import reactor.core.publisher.Mono;
+import reactor.test.StepVerifier;
 
 @DisplayName("StudioManager Tests")
 class StudioManagerTest {
@@ -124,5 +143,148 @@ class StudioManagerTest {
 
         assertNull(StudioManager.getClient());
         assertFalse(StudioManager.isInitialized());
+    }
+
+    @Test
+    @DisplayName("shutdown() should unregister the StudioMessageHook it registered")
+    void testShutdownRemovesMessageHook() throws Exception {
+        List<Hook> hooks = systemHooks();
+        long before = countStudioHooks(hooks);
+        setClient(mock(StudioClient.class));
+
+        StudioManager.registerMessageHook();
+        StudioManager.registerMessageHook();
+
+        assertEquals(before + 1, countStudioHooks(hooks));
+
+        StudioManager.shutdown();
+
+        assertEquals(before, countStudioHooks(hooks));
+    }
+
+    @Test
+    @DisplayName("registerMessageHook() should not add a hook after shutdown")
+    void testRegisterMessageHookAfterShutdown() throws Exception {
+        List<Hook> hooks = systemHooks();
+        long before = countStudioHooks(hooks);
+        setClient(mock(StudioClient.class));
+
+        StudioManager.shutdown();
+        StudioManager.registerMessageHook();
+
+        assertEquals(before, countStudioHooks(hooks));
+    }
+
+    @Test
+    @DisplayName("shutdown() should stop forwarding from hooks held by existing agents")
+    void testShutdownDeactivatesHookHeldByExistingAgent() throws Exception {
+        StudioClient client = mock(StudioClient.class);
+        when(client.pushMessage(any(Msg.class))).thenReturn(Mono.empty());
+        setClient(client);
+        StudioManager.registerMessageHook();
+        StudioMessageHook agentHook = studioHookOf(new TestAgent());
+
+        StudioManager.shutdown();
+
+        PostCallEvent event = postCallEvent();
+        StepVerifier.create(agentHook.onEvent(event)).expectNext(event).verifyComplete();
+        verify(client, never()).pushMessage(any(Msg.class));
+    }
+
+    @Test
+    @DisplayName("registerMessageHook() should reuse one hook and point it at the new client")
+    void testRegisterMessageHookReusesHookAndUpdatesClient() throws Exception {
+        StudioClient first = mock(StudioClient.class);
+        setClient(first);
+        StudioManager.registerMessageHook();
+        StudioMessageHook hook = singleStudioHook();
+        long count = countStudioHooks(systemHooks());
+
+        StudioClient second = mock(StudioClient.class);
+        when(second.pushMessage(any(Msg.class))).thenReturn(Mono.empty());
+        setClient(second);
+        StudioManager.registerMessageHook();
+
+        assertEquals(count, countStudioHooks(systemHooks()));
+        assertSame(hook, singleStudioHook());
+        assertSame(hook, studioHookOf(new TestAgent()));
+
+        PostCallEvent event = postCallEvent();
+        StepVerifier.create(hook.onEvent(event)).expectNext(event).verifyComplete();
+        verify(second).pushMessage(any(Msg.class));
+        verify(first, never()).pushMessage(any(Msg.class));
+    }
+
+    @Test
+    @DisplayName("registerMessageHook() should restore a hook removed from the registry")
+    void testRegisterMessageHookAfterExplicitRemoval() throws Exception {
+        setClient(mock(StudioClient.class));
+        StudioManager.registerMessageHook();
+        StudioMessageHook hook = singleStudioHook();
+
+        AgentBase.removeSystemHook(hook);
+        StudioManager.registerMessageHook();
+
+        assertSame(hook, singleStudioHook());
+        assertSame(hook, studioHookOf(new TestAgent()));
+    }
+
+    private static StudioMessageHook singleStudioHook() throws Exception {
+        return systemHooks().stream()
+                .filter(StudioMessageHook.class::isInstance)
+                .map(StudioMessageHook.class::cast)
+                .findFirst()
+                .orElseThrow();
+    }
+
+    private static StudioMessageHook studioHookOf(AgentBase agent) {
+        return agent.getHooks().stream()
+                .filter(StudioMessageHook.class::isInstance)
+                .map(StudioMessageHook.class::cast)
+                .findFirst()
+                .orElseThrow();
+    }
+
+    private static PostCallEvent postCallEvent() {
+        Msg msg =
+                Msg.builder()
+                        .name("agent")
+                        .role(MsgRole.ASSISTANT)
+                        .content(TextBlock.builder().text("hello").build())
+                        .build();
+        return new PostCallEvent(mock(Agent.class), msg);
+    }
+
+    private static final class TestAgent extends AgentBase {
+        TestAgent() {
+            super("studio-test-agent", "test", List.of());
+        }
+
+        @Override
+        protected Mono<Msg> doCall(List<Msg> msgs) {
+            return Mono.empty();
+        }
+
+        @Override
+        protected Mono<Msg> handleInterrupt(InterruptContext context, Msg... originalArgs) {
+            return Mono.empty();
+        }
+    }
+
+    private static long countStudioHooks(List<Hook> hooks) {
+        return hooks.stream().filter(StudioMessageHook.class::isInstance).count();
+    }
+
+    private static void setClient(StudioClient client) throws Exception {
+        Field field = StudioManager.class.getDeclaredField("client");
+        field.setAccessible(true);
+        field.set(null, client);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<Hook> systemHooks() throws Exception {
+        Field field = AgentBase.class.getDeclaredField("systemHooks");
+        field.setAccessible(true);
+        return (List<Hook>) field.get(null);
     }
 }

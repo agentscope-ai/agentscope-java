@@ -42,7 +42,8 @@ import reactor.core.publisher.Mono;
 public class StudioMessageHook implements Hook {
     private static final Logger logger = LoggerFactory.getLogger(StudioMessageHook.class);
 
-    private final StudioClient studioClient;
+    private volatile StudioClient studioClient;
+    private volatile boolean active = true;
 
     /**
      * Creates a new Studio message hook.
@@ -51,6 +52,22 @@ public class StudioMessageHook implements Hook {
      */
     public StudioMessageHook(StudioClient studioClient) {
         this.studioClient = studioClient;
+    }
+
+    /**
+     * Points the hook at a new client and re-enables forwarding.
+     *
+     * @param studioClient The client of the current initialization
+     */
+    synchronized void updateClient(StudioClient studioClient) {
+        this.studioClient = studioClient;
+        this.active = true;
+    }
+
+    /** Disables forwarding. Agents that already copied this hook keep the same instance. */
+    synchronized void deactivate() {
+        this.active = false;
+        this.studioClient = null;
     }
 
     /**
@@ -70,12 +87,16 @@ public class StudioMessageHook implements Hook {
             // Get the agent's output message
             Msg msg = e.getFinalMessage();
 
-            // Check if Studio client is available
+            if (!active) {
+                return Mono.just(event);
+            }
+
+            StudioClient studioClient = this.studioClient;
             if (studioClient == null) {
                 logger.warn(
                         "StudioMessageHook has null studioClient. Initialize StudioManager before"
-                            + " creating hooks, or remove this hook from the agent configuration."
-                            + " Skipping message forwarding.");
+                                + " creating hooks, or remove this hook from the agent"
+                                + " configuration. Skipping message forwarding.");
                 return Mono.just(event);
             }
 
