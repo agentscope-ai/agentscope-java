@@ -95,6 +95,7 @@ public class BaseScheduleAgentTask implements ScheduleAgentTask<Msg> {
     private final RuntimeAgentConfig agentConfig;
     private final ScheduleConfig scheduleConfig;
     private final AgentScheduler scheduler;
+    private final List<Hook> taskHooks;
     private final AtomicBoolean cancelled;
     private final AtomicLong executionCount;
 
@@ -109,10 +110,27 @@ public class BaseScheduleAgentTask implements ScheduleAgentTask<Msg> {
             RuntimeAgentConfig agentConfig,
             ScheduleConfig scheduleConfig,
             AgentScheduler scheduler) {
+        this(agentConfig, scheduleConfig, scheduler, List.of());
+    }
+
+    /**
+     * Creates a task with backend hooks that are added to each execution's agent.
+     *
+     * @param agentConfig the caller's runtime agent configuration
+     * @param scheduleConfig the scheduling configuration
+     * @param scheduler the scheduler managing the task
+     * @param taskHooks backend hooks added after the caller's hooks
+     */
+    protected BaseScheduleAgentTask(
+            RuntimeAgentConfig agentConfig,
+            ScheduleConfig scheduleConfig,
+            AgentScheduler scheduler,
+            List<Hook> taskHooks) {
         this.id = UUID.randomUUID().toString();
         this.agentConfig = agentConfig;
         this.scheduleConfig = scheduleConfig;
         this.scheduler = scheduler;
+        this.taskHooks = List.copyOf(taskHooks);
         this.cancelled = new AtomicBoolean(false);
         this.executionCount = new AtomicLong(0);
     }
@@ -251,6 +269,7 @@ public class BaseScheduleAgentTask implements ScheduleAgentTask<Msg> {
         if (hooks != null) {
             builder.hooks(hooks);
         }
+        builder.hooks(taskHooks);
 
         return builder.build();
     }

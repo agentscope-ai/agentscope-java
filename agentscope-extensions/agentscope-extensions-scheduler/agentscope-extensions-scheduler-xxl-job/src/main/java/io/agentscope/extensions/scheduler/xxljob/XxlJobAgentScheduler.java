@@ -185,24 +185,8 @@ public class XxlJobAgentScheduler implements AgentScheduler {
                             .build();
         }
 
-        // Add XXL-Job logging hook to capture agent output
-        runtimeAgentConfig
-                .getHooks()
-                .add(
-                        new Hook() {
-                            @Override
-                            public <T extends HookEvent> Mono<T> onEvent(T event) {
-                                if (event instanceof PostReasoningEvent postReasoningEvent) {
-                                    Msg msg = postReasoningEvent.getReasoningMessage();
-                                    XxlJobHelper.log(msg.getTextContent());
-                                }
-                                return Mono.just(event);
-                            }
-                        });
-
-        // Create ScheduleAgent (implements ScheduleAgentTask)
         BaseScheduleAgentTask scheduleAgentTask =
-                new BaseScheduleAgentTask(runtimeAgentConfig, scheduleConfig, this);
+                new XxlJobScheduleAgentTask(runtimeAgentConfig, scheduleConfig, this);
 
         try {
             // Register JobHandler to XXL-Job with version compatibility
@@ -229,6 +213,26 @@ public class XxlJobAgentScheduler implements AgentScheduler {
         } catch (Exception e) {
             logger.error("Failed to register task '{}' as XXL-Job handler", jobName, e);
             throw new RuntimeException("Failed to schedule task: " + jobName, e);
+        }
+    }
+
+    private static final class XxlJobScheduleAgentTask extends BaseScheduleAgentTask {
+        private static final Hook LOGGING_HOOK =
+                new Hook() {
+                    @Override
+                    public <T extends HookEvent> Mono<T> onEvent(T event) {
+                        if (event instanceof PostReasoningEvent reasoningEvent) {
+                            XxlJobHelper.log(reasoningEvent.getReasoningMessage().getTextContent());
+                        }
+                        return Mono.just(event);
+                    }
+                };
+
+        private XxlJobScheduleAgentTask(
+                RuntimeAgentConfig config,
+                ScheduleConfig schedule,
+                XxlJobAgentScheduler scheduler) {
+            super(config, schedule, scheduler, List.of(LOGGING_HOOK));
         }
     }
 
