@@ -643,7 +643,8 @@ public class ConversationCompactor {
                                 .content(TextBlock.builder().text(prompt).build())
                                 .build());
 
-        return ContextModelCalls.auxiliary(model, summarizationInput)
+        return ContextModelCalls.auxiliary(
+                        model, summarizationInput, config.getSummaryGenerateOptions())
                 .reduce(
                         new SummaryCollection(),
                         (collection, resp) -> {
