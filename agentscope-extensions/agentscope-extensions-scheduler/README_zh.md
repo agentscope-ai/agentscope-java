@@ -133,6 +133,8 @@ ScheduleAgentTask task = scheduler.schedule(agentConfig, scheduleConfig);
 
 每次执行创建的新 Agent 都会通过动态 Skill 路径读取配置的 Repository。Repository 由调用方持有并负责关闭，共享 Repository 应支持并发读取；Scheduler 和 Agent 不会自动关闭它。Repository 不会写入 Quartz 或 XXL-Job 的调度元数据，进程重启或其他执行节点需要重新注册包含相同 Repository 的 `RuntimeAgentConfig`。
 
+定时 Agent 通过 `load_skill_through_path` 直接从内存或 Skill 原始目录读取资源，不会为代码执行创建临时副本。
+
 Repository 读取失败只记录警告并跳过，任务仍可能在没有 Skill 提示的情况下执行完成。定时调用不包含调用方的用户或会话上下文，Repository 返回的 Skill 默认全部可见；`SkillFilter`、`dynamicSkillsEnabled` 和 `skillCodeExecutionEnabled` 沿用 `ReActAgent` 默认值。
 
 > **注意**：注册后，需要在 XXL-Job 管理控制台中配置该 Agent 的调度策略（CRON 表达式、执行频率等），Agent 名称 `MyScheduledAgent` 将作为 JobHandler 名称在控制台中显示。

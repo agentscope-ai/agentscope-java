@@ -134,6 +134,8 @@ ScheduleAgentTask task = scheduler.schedule(agentConfig, scheduleConfig);
 
 Each fresh Agent created for an execution reads the configured repositories through the dynamic Skill path. Repositories are owned and closed by the caller, not by the Scheduler or Agent; shared repositories must support concurrent reads. Repositories are not written to Quartz or XXL-Job scheduling metadata. After a restart, and on every additional execution node, register a `RuntimeAgentConfig` containing the same repositories again.
 
+Scheduled agents use `load_skill_through_path` to read resources directly from memory or the original Skill directory. They do not create temporary copies for code execution.
+
 A repository read failure is logged as a warning and skipped, so a task may still complete without a Skill prompt. Scheduled calls carry no caller user or session context, and all skills returned by a repository are visible by default. `SkillFilter`, `dynamicSkillsEnabled`, and `skillCodeExecutionEnabled` retain their `ReActAgent` defaults.
 
 > **Note**: After registration, you need to configure the Agent's scheduling strategy (CRON expression, execution frequency, etc.) in the XXL-Job admin console. The Agent name `MyScheduledAgent` will be displayed as the JobHandler name in the console.

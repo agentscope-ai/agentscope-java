@@ -20,6 +20,7 @@ import io.agentscope.core.agent.Agent;
 import io.agentscope.core.hook.Hook;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.model.Model;
+import io.agentscope.core.skill.DynamicSkillMiddleware;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.extensions.scheduler.config.AgentConfig;
 import io.agentscope.extensions.scheduler.config.RuntimeAgentConfig;
@@ -254,7 +255,9 @@ public class BaseScheduleAgentTask implements ScheduleAgentTask<Msg> {
         if (hooks != null) {
             builder.hooks(hooks);
         }
-        builder.skillRepositories(this.agentConfig.getSkillRepositories());
+        if (!agentConfig.getSkillRepositories().isEmpty()) {
+            builder.middleware(DynamicSkillMiddleware.toolOnly(agentConfig.getSkillRepositories()));
+        }
 
         return builder.build();
     }

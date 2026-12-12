@@ -18,13 +18,16 @@ package io.agentscope.extensions.scheduler;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.TextBlock;
@@ -33,13 +36,17 @@ import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.skill.AgentSkill;
+import io.agentscope.core.skill.SkillBox;
 import io.agentscope.core.skill.repository.AgentSkillRepository;
+import io.agentscope.core.skill.repository.RuntimeContextSkillRepository;
 import io.agentscope.extensions.scheduler.config.DashScopeModelConfig;
 import io.agentscope.extensions.scheduler.config.ModelConfig;
 import io.agentscope.extensions.scheduler.config.RuntimeAgentConfig;
 import io.agentscope.extensions.scheduler.config.ScheduleConfig;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import reactor.core.publisher.Flux;
@@ -205,6 +212,44 @@ class BaseScheduleAgentTaskTest {
     }
 
     @Test
+    void repeatedAndConcurrentRunsDoNotMaterializeSkillResources() {
+        ModelConfig modelConfig = mock(ModelConfig.class);
+        when(modelConfig.createModel()).thenReturn(new CapturingModel());
+        RuntimeContextSkillRepository repository = mock(RuntimeContextSkillRepository.class);
+        AgentSkill skill =
+                new AgentSkill(
+                        "report", "Report", "instructions", Map.of("data.txt", "x".repeat(65536)));
+        var contexts = new ConcurrentLinkedQueue<RuntimeContext>();
+        when(repository.getAllSkills(any(RuntimeContext.class)))
+                .thenAnswer(
+                        invocation -> {
+                            contexts.add(invocation.getArgument(0));
+                            return List.of(skill);
+                        });
+        RuntimeAgentConfig config =
+                RuntimeAgentConfig.builder()
+                        .name("SkillAgent")
+                        .modelConfig(modelConfig)
+                        .sysPrompt("test")
+                        .skillRepository(repository)
+                        .build();
+        BaseScheduleAgentTask task =
+                new BaseScheduleAgentTask(config, scheduleConfig, mockScheduler);
+
+        assertEquals(20L, Flux.range(0, 20).flatMap(i -> task.run(), 4).count().block());
+        assertTrue(contexts.size() >= 20);
+        for (RuntimeContext context : contexts) {
+            SkillBox box = context.get(SkillBox.class);
+            assertNotNull(box);
+            assertNull(box.getCodeExecutionWorkDir());
+            assertNull(box.getUploadDir());
+            assertEquals(
+                    skill.getResource("data.txt"),
+                    box.getSkill(skill.getSkillId()).getResource("data.txt"));
+        }
+    }
+
+    @Test
     void testGetIdUniqueness() {
         BaseScheduleAgentTask task1 =
                 new BaseScheduleAgentTask(runtimeAgentConfig, scheduleConfig, mockScheduler);
@@ -224,7 +269,7 @@ class BaseScheduleAgentTaskTest {
         }
 
         @Override
-        protected Flux<ChatResponse> doStream(
+        protected synchronized Flux<ChatResponse> doStream(
                 List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
             inputs.add(List.copyOf(messages));
             toolSchemas.add(tools != null ? List.copyOf(tools) : List.of());

@@ -127,6 +127,8 @@ Each fresh Agent created for a trigger reads the configured repositories through
 
 Repositories are not written to Quartz or XXL-Job scheduling metadata, persisted with the task configuration, or automatically distributed across nodes. After a restart, and on every additional execution node, register a `RuntimeAgentConfig` containing the same repositories again.
 
+Scheduled agents use `load_skill_through_path` to read resources directly from memory or the original Skill directory. They do not create temporary copies for code execution.
+
 A repository read failure is logged as a warning and skipped, and the task still runs. If no Skill is available, that execution has no Skill prompt.
 
 Scheduled calls do not accept a caller `RuntimeContext` and carry no user or session identity. A `RuntimeContextSkillRepository` cannot rely on user context for isolation, and all skills returned by a repository are visible by default. Use a fixed-scope repository for each task in multi-tenant scenarios. The Scheduler currently passes only repositories; `SkillFilter`, `dynamicSkillsEnabled`, and `skillCodeExecutionEnabled` retain their `ReActAgent` defaults of `all`, `true`, and `false`, respectively.

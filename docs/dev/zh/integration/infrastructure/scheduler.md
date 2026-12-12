@@ -127,6 +127,8 @@ RuntimeAgentConfig agent = RuntimeAgentConfig.builder()
 
 Repository 不会写入 Quartz 或 XXL-Job 的调度元数据，不支持随任务配置持久化或跨节点自动分发。进程重启或其他执行节点需要重新注册包含相同 Repository 的 `RuntimeAgentConfig`。
 
+定时 Agent 通过 `load_skill_through_path` 直接从内存或 Skill 原始目录读取资源，不会为代码执行创建临时副本。
+
 Repository 读取失败时只记录警告并跳过，任务仍会继续执行；如果没有可用 Skill，本次执行不会注入 Skill 提示。
 
 定时调用不接收调用方 `RuntimeContext`，不包含用户或会话身份。`RuntimeContextSkillRepository` 不能依赖用户上下文做隔离，Repository 返回的 Skill 默认全部可见；多租户场景应为每个任务配置固定作用域的 Repository。当前 Scheduler 只透传 Repository，`SkillFilter`、`dynamicSkillsEnabled` 和 `skillCodeExecutionEnabled` 分别保持 `all`、`true`、`false` 的默认值。

@@ -72,7 +72,7 @@ import reactor.core.scheduler.Schedulers;
  *       ({@link Agent#getToolkit()}) flows into box construction, its filter baseline and
  *       its stable work directory ({@link Agent#getSkillWorkDir()}) drive filtering and
  *       materialisation. Instances hold no per-agent runtime references.</li>
- *   <li>Same-signature cache hits share one materialised directory: skill-side modifications
+ *   <li>By default, same-signature cache hits share one materialised directory: skill-side modifications
  *       stay visible to later calls with the same content; changed content materialises a
  *       fresh, isolated directory.</li>
  *   <li>The framework creates a fresh {@link RuntimeContext} per call; every pass overwrites
@@ -91,6 +91,7 @@ public class DynamicSkillMiddleware implements MiddlewareBase {
     private final List<AgentSkillRepository> repositories;
 
     private final boolean codeExecutionEnabled;
+    private final boolean materializeResources;
 
     /**
      * JVM-wide fallback root for materialising {@link SkillBox} directories when the invoking
@@ -128,6 +129,26 @@ public class DynamicSkillMiddleware implements MiddlewareBase {
      */
     public DynamicSkillMiddleware(
             List<AgentSkillRepository> repositories, boolean codeExecutionEnabled) {
+        this(repositories, codeExecutionEnabled, true);
+    }
+
+    /**
+     * Creates middleware for agents that only access resources via {@code load_skill_through_path}.
+     * The tool reads from the skill's resource map or origin directory. No working directory
+     * or file copies are created, and code execution instructions are disabled.
+     *
+     * @param repositories repositories in order of increasing priority
+     * @return middleware with resource materialization disabled
+     */
+    public static DynamicSkillMiddleware toolOnly(List<AgentSkillRepository> repositories) {
+        return new DynamicSkillMiddleware(repositories, false, false);
+    }
+
+    private DynamicSkillMiddleware(
+            List<AgentSkillRepository> repositories,
+            boolean codeExecutionEnabled,
+            boolean materializeResources) {
+        this.materializeResources = materializeResources;
         this.repositories = repositories != null ? List.copyOf(repositories) : List.of();
         this.codeExecutionEnabled = codeExecutionEnabled;
     }
@@ -349,14 +370,18 @@ public class DynamicSkillMiddleware implements MiddlewareBase {
 
     private SkillBox buildBox(Agent agent, List<AgentSkill> visible, String signature) {
         SkillBox box = new SkillBox(agent != null ? agent.getToolkit() : null);
-        // Each materialization owns its directory. After eviction, rebuilding the same
-        // signature must not truncate files that an earlier request may still be reading.
-        try {
-            Path root = ensureStableWorkDir(agent);
-            Files.createDirectories(root);
-            box.setWorkDir(Files.createTempDirectory(root, signature + "-"));
-        } catch (IOException e) {
-            throw new IllegalStateException("Failed to allocate skill resource directory", e);
+        if (materializeResources) {
+            // Each materialization owns its directory. After eviction, rebuilding the same
+            // signature must not truncate files that an earlier request may still be reading.
+            try {
+                Path root = ensureStableWorkDir(agent);
+                Files.createDirectories(root);
+                box.setWorkDir(Files.createTempDirectory(root, signature + "-"));
+            } catch (IOException e) {
+                throw new IllegalStateException("Failed to allocate skill resource directory", e);
+            }
+        } else {
+            box.setAutoUploadSkill(false);
         }
         for (AgentSkill skill : visible) {
             box.registerSkill(skill);

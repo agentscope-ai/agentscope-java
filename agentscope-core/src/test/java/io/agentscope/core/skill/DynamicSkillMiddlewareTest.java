@@ -28,9 +28,12 @@ import io.agentscope.core.agent.CapabilitySurface;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.skill.repository.AgentSkillRepository;
 import io.agentscope.core.skill.repository.AgentSkillRepositoryInfo;
+import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.Toolkit;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -197,6 +200,46 @@ class DynamicSkillMiddlewareTest {
         mw.onSystemPrompt(agent, rc, "base").block();
         assertNull(
                 rc.get(SkillBox.class), "a reused RuntimeContext must have its stale box cleared");
+    }
+
+    @Test
+    void toolOnlyReadsMemoryAndOriginWithoutCreatingDirectories() throws Exception {
+        Path origin = Files.createDirectory(workDir.resolve("origin"));
+        Files.writeString(origin.resolve("guide.txt"), "from disk");
+        AgentSkill memory =
+                new AgentSkill(
+                        "memory", "Memory", "instructions", Map.of("guide.txt", "from memory"));
+        AgentSkill disk =
+                new AgentSkill(
+                        Map.of("name", "disk", "description", "Disk"),
+                        "instructions",
+                        Map.of(),
+                        "local",
+                        origin);
+        var middleware =
+                DynamicSkillMiddleware.toolOnly(List.of(new StubRepo(List.of(memory, disk))));
+        RuntimeContext rc = grantRc();
+        middleware.onSystemPrompt(agent, rc, "").block();
+        SkillBox box = rc.get(SkillBox.class);
+        assertNull(box.getCodeExecutionWorkDir());
+        assertNull(box.getUploadDir());
+        for (AgentSkill skill : List.of(memory, disk)) {
+            String result =
+                    box.loadSkillResource(
+                            ToolCallParam.builder()
+                                    .input(
+                                            Map.of(
+                                                    "skillId",
+                                                    skill.getSkillId(),
+                                                    "path",
+                                                    "guide.txt"))
+                                    .runtimeContext(rc)
+                                    .build());
+            assertTrue(result.contains("from " + skill.getName()), result);
+        }
+        try (var entries = Files.list(workDir)) {
+            assertEquals(List.of(origin), entries.toList());
+        }
     }
 
     @Test
