@@ -70,10 +70,13 @@ import io.agentscope.durable.DurableTypes.TurnProgress;
 import io.agentscope.durable.DurableTypes.TurnReceipt;
 import io.agentscope.durable.DurableTypes.TurnStatus;
 import io.agentscope.durable.DurableTypes.TurnView;
+import io.agentscope.durable.DurableUsage;
 import io.agentscope.durable.ExecutionMessages;
 import io.agentscope.durable.Executor;
 import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.SessionResources;
+import io.agentscope.durable.ThreadState;
+import io.agentscope.durable.TurnTaskGraph;
 import io.agentscope.durable.store.ObjectStore.Reference;
 import java.net.URI;
 import java.time.Duration;
@@ -121,6 +124,39 @@ public final class HttpSessionBackend implements SessionBackend {
     @Override
     public ThreadView createThread(ThreadSpec specification) {
         return as(call("createThread", "definition", specification), ThreadView.class);
+    }
+
+    @Override
+    public DurableUsage usage(
+            SessionKey session,
+            String threadId,
+            String turnId,
+            String runId,
+            boolean includeTools) {
+        return as(
+                call(
+                        "usage",
+                        "session",
+                        session,
+                        "threadId",
+                        threadId,
+                        "turnId",
+                        turnId,
+                        "runId",
+                        runId,
+                        "includeTools",
+                        includeTools),
+                DurableUsage.class);
+    }
+
+    @Override
+    public TurnTaskGraph taskGraph(ThreadKey key, String turnId) {
+        return as(call("taskGraph", "thread", key, "turnId", turnId), TurnTaskGraph.class);
+    }
+
+    @Override
+    public ThreadState.Stored threadState(ThreadKey key, String name) {
+        return as(call("threadState", "thread", key, "name", name), ThreadState.Stored.class);
     }
 
     @Override

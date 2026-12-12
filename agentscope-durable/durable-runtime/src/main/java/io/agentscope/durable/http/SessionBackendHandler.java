@@ -126,6 +126,16 @@ public final class SessionBackendHandler {
             case "create" -> result = backend.create(get(p, "definition", SessionSpec.class));
             case "createThread" ->
                     result = backend.createThread(get(p, "definition", ThreadSpec.class));
+            case "usage" ->
+                    result =
+                            backend.usage(
+                                    key,
+                                    text(p, "threadId"),
+                                    text(p, "turnId"),
+                                    text(p, "runId"),
+                                    p.required("includeTools").asBoolean());
+            case "taskGraph" -> result = backend.taskGraph(thread, p.required("turnId").asText());
+            case "threadState" -> result = backend.threadState(thread, p.required("name").asText());
             case "thread" -> result = backend.thread(thread);
             case "threads" ->
                     result = backend.threads(key, text(p, "cursor"), p.path("limit").asInt());
