@@ -670,6 +670,16 @@ public abstract class AgentBase implements Agent {
         systemHooks.add(hook);
     }
 
+    /**
+     * Checks whether a hook is currently in the system hook registry.
+     *
+     * @param hook hook to check
+     * @return true if the hook is registered
+     */
+    public static boolean hasSystemHook(Hook hook) {
+        return systemHooks.contains(hook);
+    }
+
     public static void removeSystemHook(Hook hook) {
         systemHooks.remove(hook);
     }

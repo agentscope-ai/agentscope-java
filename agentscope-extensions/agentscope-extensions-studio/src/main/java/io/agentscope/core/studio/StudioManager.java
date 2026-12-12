@@ -57,7 +57,6 @@ public class StudioManager {
     private static volatile StudioClient client;
     private static volatile StudioWebSocketClient wsClient;
     private static volatile StudioMessageHook messageHook;
-    private static volatile boolean hookRegistered;
 
     private StudioManager() {
         // Private constructor to prevent instantiation
@@ -114,10 +113,7 @@ public class StudioManager {
     public static synchronized void shutdown() {
         if (messageHook != null) {
             messageHook.deactivate();
-            if (hookRegistered) {
-                AgentBase.removeSystemHook(messageHook);
-                hookRegistered = false;
-            }
+            AgentBase.removeSystemHook(messageHook);
         }
         if (client != null) {
             client.shutdown();
@@ -145,9 +141,8 @@ public class StudioManager {
         } else {
             messageHook.updateClient(current);
         }
-        if (!hookRegistered) {
+        if (!AgentBase.hasSystemHook(messageHook)) {
             AgentBase.addSystemHook(messageHook);
-            hookRegistered = true;
         }
     }
 

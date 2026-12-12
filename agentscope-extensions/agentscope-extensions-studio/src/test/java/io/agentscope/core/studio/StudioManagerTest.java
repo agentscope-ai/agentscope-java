@@ -215,6 +215,20 @@ class StudioManagerTest {
         verify(first, never()).pushMessage(any(Msg.class));
     }
 
+    @Test
+    @DisplayName("registerMessageHook() should restore a hook removed from the registry")
+    void testRegisterMessageHookAfterExplicitRemoval() throws Exception {
+        setClient(mock(StudioClient.class));
+        StudioManager.registerMessageHook();
+        StudioMessageHook hook = singleStudioHook();
+
+        AgentBase.removeSystemHook(hook);
+        StudioManager.registerMessageHook();
+
+        assertSame(hook, singleStudioHook());
+        assertSame(hook, studioHookOf(new TestAgent()));
+    }
+
     private static StudioMessageHook singleStudioHook() throws Exception {
         return systemHooks().stream()
                 .filter(StudioMessageHook.class::isInstance)
