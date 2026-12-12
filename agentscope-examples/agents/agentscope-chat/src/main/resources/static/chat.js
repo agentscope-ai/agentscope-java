@@ -1,4 +1,4 @@
-import { activeTurn, pendingInteractions, items } from './chat-view.mjs';
+import { activeTurn, pendingInteractions, items, appendMessagePreview } from './chat-view.mjs';
 
 const $ = id => document.getElementById(id);
 const labels = {
@@ -8,8 +8,12 @@ const labels = {
     DISPATCHED: '已派发', SUCCESS: '已完成', ERROR: '执行失败', DENIED: '已拒绝', UNKNOWN: '结果待核实',
     SUSPENDED: '等待补充', INTERRUPTED: '已停止', completed: '已完成', generating: '生成中'
 };
+const identity = await request('/api/identity');
+const storageKey = key => identity.user ? `session-chat.${identity.user}.${key}` : `session-chat.${key}`;
+const storage = identity.user ? sessionStorage : localStorage;
 let session = new URLSearchParams(location.search).get('session')
-    || localStorage.getItem('session-chat.selected');
+    || storage.getItem(storageKey('selected'));
+let messagePreview;
 let source, snapshot, sequence = 0n, eventSequence = 0n, trace = new Map();
 const toolPreviews = new Map();
 let previewRenderPending = false;
@@ -20,23 +24,31 @@ const path = () => `/api/sessions/${encodeURIComponent(session)}`;
 const turnPath = turnId => `${path()}/turns/${encodeURIComponent(turnId)}`;
 
 async function request(url, body) {
-    const response = await fetch(url, body === undefined ? {} : {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
-    });
+    const options = {};
+    if (body !== undefined) {
+        options.method = 'POST';
+        options.headers = { 'Content-Type': 'application/json' };
+        if (identity.header) options.headers[identity.header] = identity.token;
+        options.body = JSON.stringify(body);
+    }
+    const response = await fetch(url, options);
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || data.message || `HTTP ${response.status}`);
     return data;
 }
 // A retry of an unacknowledged operation retains its ID and complete target/payload.
 async function mutate(url, payload) {
-    const key = 'session-chat.pending-command';
+    const key = storageKey('pending-command');
     let saved;
-    try { saved = JSON.parse(localStorage.getItem(key)); } catch { /* No saved command. */ }
-    const digest = JSON.stringify({ url, payload });
+    try { saved = JSON.parse(storage.getItem(key)); } catch { /* No saved command. */ }
+    const encoded = JSON.stringify({ url, payload });
+    const digest = identity.user
+        ? Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(encoded)))).join('.')
+        : encoded;
     const command = saved?.digest === digest ? saved : { digest, requestId: crypto.randomUUID() };
-    localStorage.setItem(key, JSON.stringify(command));
+    storage.setItem(key, JSON.stringify(command));
     const result = await request(url, { ...payload, requestId: command.requestId });
-    if (localStorage.getItem(key) === JSON.stringify(command)) localStorage.removeItem(key);
+    if (storage.getItem(key) === JSON.stringify(command)) storage.removeItem(key);
     return result;
 }
 function notice(error) { $('notice').textContent = error?.message || error || ''; }
@@ -68,6 +80,9 @@ function receiveToolPreview(delta) {
     toolPreviews.delete(key);
     toolPreviews.set(key, preview);
     if (toolPreviews.size > 64) toolPreviews.delete(toolPreviews.keys().next().value);
+    schedulePreview();
+}
+function schedulePreview() {
     if (!previewRenderPending) {
         previewRenderPending = true;
         requestAnimationFrame(() => { previewRenderPending = false; render(); });
@@ -153,7 +168,7 @@ function render() {
         row.append(' ', cancel);
         return row;
     }));
-    const nodes = items(snapshot).map(renderItem);
+    const nodes = items(snapshot, messagePreview).map(renderItem);
     const messages = $('messages');
     const atBottom = messages.scrollHeight - messages.scrollTop - messages.clientHeight < 80;
     const scrollTop = messages.scrollTop;
@@ -215,6 +230,13 @@ async function connect() {
     events.onopen = () => { if (source === events) { $('connection').textContent = '事件已连接'; scheduleSnapshot(); } };
     events.onerror = () => { if (source === events) $('connection').textContent = '连接中断，自动重连中'; };
     events.addEventListener('reset', () => { if (source === events) connect().catch(notice); });
+    events.addEventListener('message-delta', message => {
+        if (selected !== session || source !== events) return;
+        try {
+            messagePreview = appendMessagePreview(messagePreview, JSON.parse(message.data));
+            schedulePreview();
+        } catch (error) { notice(error); }
+    });
     events.addEventListener('tool-output', message => {
         if (selected === session && source === events) {
             try { receiveToolPreview(JSON.parse(message.data)); } catch (error) { notice(error); }
@@ -233,7 +255,7 @@ async function connect() {
 async function loadList() {
     const version = selectionVersion, data = await request('/api/sessions');
     if (version !== selectionVersion) return;
-    $('model').textContent = data.model;
+    $('model').textContent = identity.user ? `${identity.user} · ${data.model}` : data.model;
     const list = $('sessions'), scrollTop = list.scrollTop;
     list.replaceChildren(...data.sessions.map(id => {
         const option = document.createElement('option'); option.value = id; option.textContent = id; return option;
@@ -245,7 +267,8 @@ async function select(id) {
     clearTimeout(reloadTimer); reloadTimer = undefined; refreshAgain = false;
     session = id; sequence = 0n; eventSequence = 0n; snapshot = undefined; trace.clear();
     toolPreviews.clear();
-    localStorage.setItem('session-chat.selected', session);
+    messagePreview = undefined;
+    storage.setItem(storageKey('selected'), session);
     history.replaceState(null, '', `?session=${encodeURIComponent(session)}`);
     notice(''); render(); await loadList(); await connect();
 }

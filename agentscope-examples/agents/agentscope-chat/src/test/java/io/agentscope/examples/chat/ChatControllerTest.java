@@ -29,7 +29,10 @@ import io.agentscope.extensions.durable.jdbc.LocalBackend;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -37,8 +40,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.core.env.MapPropertySource;
 import org.springframework.http.MediaType;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.context.ReactiveSecurityContextHolder;
 import org.springframework.test.web.reactive.server.WebTestClient;
+import org.springframework.web.reactive.config.DelegatingWebFluxConfiguration;
+import reactor.util.context.Context;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class ChatControllerTest {
@@ -137,6 +146,128 @@ class ChatControllerTest {
                     .expectBody()
                     .jsonPath("$.items.length()")
                     .isEqualTo(1);
+        }
+    }
+
+    @Test
+    void configuredAccountsProtectReadsAndRequireCsrfForWrites() {
+        String password = UUID.randomUUID().toString();
+        try (var host = new ChatSessions(workspace, new DemoChatModel());
+                var context = new AnnotationConfigApplicationContext()) {
+            context.getEnvironment()
+                    .getPropertySources()
+                    .addFirst(
+                            new MapPropertySource(
+                                    "test", Map.of("chat.users", "alice:" + password)));
+            context.register(DelegatingWebFluxConfiguration.class, ChatApplication.Accounts.class);
+            context.registerBean(ChatController.class, () -> new ChatController(host));
+            context.refresh();
+            var web = WebTestClient.bindToApplicationContext(context).build();
+            web.get()
+                    .uri("/api/sessions")
+                    .accept(MediaType.APPLICATION_JSON)
+                    .exchange()
+                    .expectStatus()
+                    .isUnauthorized();
+            var alice =
+                    web.mutate()
+                            .defaultHeaders(headers -> headers.setBasicAuth("alice", password))
+                            .build();
+            alice.get()
+                    .uri("/api/identity")
+                    .exchange()
+                    .expectStatus()
+                    .isOk()
+                    .expectBody()
+                    .jsonPath("$.user")
+                    .isEqualTo("alice")
+                    .jsonPath("$.token")
+                    .isNotEmpty();
+            alice.post().uri("/api/sessions/conversation").exchange().expectStatus().isForbidden();
+        }
+    }
+
+    private static Context signedIn(String name) {
+        return ReactiveSecurityContextHolder.withAuthentication(
+                UsernamePasswordAuthenticationToken.authenticated(name, null, List.of()));
+    }
+
+    @Test
+    void eachAccountOwnsItsSessionListAndCanReuseAnotherAccountsSessionId() throws Exception {
+        try (var host = new ChatSessions(workspace, new DemoChatModel())) {
+            var api = new ChatController(host);
+            var alice = signedIn("alice");
+            var bob = signedIn("bob");
+            api.create("conversation").contextWrite(alice).block();
+            assertTrue(api.list().contextWrite(alice).block().contains("conversation"));
+            assertFalse(api.list().contextWrite(bob).block().contains("conversation"));
+            api.create("conversation").contextWrite(bob).block();
+            api.submit("conversation", new ChatController.InputRequest("req", "alice-only"))
+                    .contextWrite(alice)
+                    .block();
+            assertTrue(
+                    api.snapshot("conversation")
+                            .contextWrite(alice)
+                            .block()
+                            .contains("alice-only"));
+            assertFalse(
+                    api.snapshot("conversation").contextWrite(bob).block().contains("alice-only"));
+            assertTrue(host.list().isEmpty());
+            ChatSessionsTest.await(
+                    host.forUser("alice"),
+                    view ->
+                            view.turns().stream()
+                                    .anyMatch(turn -> turn.status() == TurnStatus.SUCCEEDED));
+        }
+    }
+
+    @Test
+    void twoDevicesReceiveTheSameCommittedEventAndCanResumeIndependently() throws Exception {
+        try (var host = new ChatSessions(workspace, new DemoChatModel())) {
+            var api = new ChatController(host);
+            var user = signedIn("owner");
+            api.create("conversation").contextWrite(user).block();
+            String cursor =
+                    DurableJson.parse(api.snapshot("conversation").contextWrite(user).block())
+                            .path("cursor")
+                            .asText();
+            var connected = new CountDownLatch(2);
+            var stream =
+                    api.stream("conversation", cursor, null)
+                            .doOnNext(
+                                    event -> {
+                                        if ("connected".equals(event.comment()))
+                                            connected.countDown();
+                                    })
+                            .contextWrite(user);
+            var first = stream.filter(event -> "committed".equals(event.event())).next().toFuture();
+            var second =
+                    stream.filter(event -> "committed".equals(event.event())).next().toFuture();
+            var preview =
+                    stream.filter(event -> "message-delta".equals(event.event())).next().toFuture();
+            assertTrue(connected.await(10, TimeUnit.SECONDS));
+            api.submit("conversation", new ChatController.InputRequest("send", "hello"))
+                    .contextWrite(user)
+                    .block();
+            var event = first.get(10, TimeUnit.SECONDS);
+            assertEquals(event.id(), second.get(10, TimeUnit.SECONDS).id());
+            var resumed =
+                    api.stream("conversation", cursor, event.id())
+                            .filter(value -> "committed".equals(value.event()))
+                            .next()
+                            .contextWrite(user)
+                            .block(Duration.ofSeconds(10));
+            assertNotNull(resumed);
+            assertFalse(event.id().equals(resumed.id()));
+            var delta = preview.get(15, TimeUnit.SECONDS);
+            assertNull(delta.id());
+            assertFalse(
+                    DurableJson.parse(delta.data()).path("data").path("text").asText().isEmpty());
+            ChatSessionsTest.await(
+                    host.forUser("owner"),
+                    view ->
+                            view.turns().stream()
+                                    .anyMatch(turn -> turn.status() == TurnStatus.SUCCEEDED));
         }
     }
 
