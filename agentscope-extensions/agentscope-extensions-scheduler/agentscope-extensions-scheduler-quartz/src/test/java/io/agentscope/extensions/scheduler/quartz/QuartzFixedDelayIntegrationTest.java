@@ -49,7 +49,7 @@ import org.quartz.listeners.JobListenerSupport;
 class QuartzFixedDelayIntegrationTest {
 
     private static final String TASK = "FixedDelayAgent";
-    private static final String CRON = "0 0 0 1 1 ?";
+    private static final String CRON = "0/1 * * * * ?";
     private static final long DELAY_MS = 200;
 
     private final LinkedBlockingQueue<Outcome> outcomes = new LinkedBlockingQueue<>();
@@ -83,6 +83,7 @@ class QuartzFixedDelayIntegrationTest {
                                 outcomes.add(
                                         new Outcome(
                                                 context.getFireInstanceId(),
+                                                context.getTrigger().getKey(),
                                                 context.getRefireCount(),
                                                 error));
                             }
@@ -130,6 +131,7 @@ class QuartzFixedDelayIntegrationTest {
             assertNull(second.error());
             assertEquals(0, second.refireCount());
             assertNotEquals(first.fireId(), second.fireId());
+            assertNotEquals(first.trigger(), second.trigger());
         } finally {
             task.cancel();
         }
@@ -138,20 +140,21 @@ class QuartzFixedDelayIntegrationTest {
     @Test
     void failedRunDoesNotReplaceNewScheduleAfterCancellation() throws Exception {
         var model = new BlockedFailure();
+        var replacementRan = new CountDownLatch(1);
         var oldTask = scheduleFixedDelay(model.config(), "test");
         try {
             quartz.start();
             assertTrue(model.started.await(5, TimeUnit.SECONDS));
             assertTrue(scheduler.cancel(TASK));
             scheduler.schedule(
-                    config(new StubModelConfig(), "test"),
+                    config(new StubModelConfig(replacementRan::countDown), "test"),
                     ScheduleConfig.builder().cron(CRON).build());
             model.finish.countDown();
-            assertNotNull(nextOutcome().error());
 
             var key = oldTask.getJobKey();
             var trigger = quartz.getTrigger(TriggerKey.triggerKey(key.getName(), key.getGroup()));
             assertEquals(CRON, assertInstanceOf(CronTrigger.class, trigger).getCronExpression());
+            assertTrue(replacementRan.await(5, TimeUnit.SECONDS), "replacement cron must fire");
         } finally {
             model.finish.countDown();
             scheduler.cancel(TASK);
@@ -224,11 +227,13 @@ class QuartzFixedDelayIntegrationTest {
         var task = scheduleFixedDelay(new StubModelConfig(), "test");
         try {
             quartz.start();
-            assertNull(nextOutcome().error());
+            var first = nextOutcome();
+            assertNull(first.error());
             assertTrue(completing.await(5, TimeUnit.SECONDS));
-            assertNull(outcomes.poll(DELAY_MS * 2, TimeUnit.MILLISECONDS));
+            var second = nextOutcome();
+            assertNull(second.error());
+            assertNotEquals(first.trigger(), second.trigger());
             release.countDown();
-            assertNull(nextOutcome().error());
             assertNull(nextOutcome().error());
         } finally {
             release.countDown();
@@ -253,7 +258,8 @@ class QuartzFixedDelayIntegrationTest {
         return outcome;
     }
 
-    private record Outcome(String fireId, int refireCount, JobExecutionException error) {}
+    private record Outcome(
+            String fireId, TriggerKey trigger, int refireCount, JobExecutionException error) {}
 
     private static void awaitRelease(CountDownLatch latch) {
         try {

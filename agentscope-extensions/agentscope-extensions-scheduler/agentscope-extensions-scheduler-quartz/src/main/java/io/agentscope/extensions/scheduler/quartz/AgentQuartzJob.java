@@ -18,7 +18,6 @@ package io.agentscope.extensions.scheduler.quartz;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.extensions.scheduler.config.ScheduleMode;
-import org.quartz.DisallowConcurrentExecution;
 import org.quartz.InterruptableJob;
 import org.quartz.JobExecutionContext;
 import org.quartz.JobExecutionException;
@@ -39,13 +38,6 @@ public class AgentQuartzJob implements InterruptableJob {
     private static final Logger logger = LoggerFactory.getLogger(AgentQuartzJob.class);
 
     private volatile boolean interrupted;
-
-    /**
-     * Quartz must finish the previous trigger's completion bookkeeping before it can acquire
-     * the replacement, which uses the same key. Other scheduling modes keep their own concurrency.
-     */
-    @DisallowConcurrentExecution
-    public static class FixedDelay extends AgentQuartzJob {}
 
     /**
      * Executes the agent task.
@@ -76,6 +68,11 @@ public class AgentQuartzJob implements InterruptableJob {
                     schedulerId,
                     taskName,
                     "its task is not registered with the scheduler");
+        }
+        String triggerGroup =
+                context.getJobDetail().getJobDataMap().getString("fixedDelayTriggerGroup");
+        if (!task.matchesRegistration(triggerGroup)) {
+            return;
         }
 
         Msg inputMsg = null;
@@ -128,7 +125,7 @@ public class AgentQuartzJob implements InterruptableJob {
                     && !task.isCancelled()
                     && task.getScheduleConfig().getScheduleMode() == ScheduleMode.FIXED_DELAY) {
                 long delay = context.getJobDetail().getJobDataMap().getLongValue("fixedDelay");
-                scheduler.rescheduleNextFixedDelay(task, delay);
+                scheduler.rescheduleNextFixedDelay(task, context.getTrigger().getKey(), delay);
             }
         } catch (RuntimeException e) {
             if (executionFailure == null) {

@@ -51,6 +51,7 @@ import org.quartz.SchedulerException;
 import org.quartz.Trigger;
 import org.quartz.Trigger.TriggerState;
 import org.quartz.TriggerBuilder;
+import org.quartz.TriggerKey;
 import org.quartz.UnableToInterruptJobException;
 
 /**
@@ -907,11 +908,12 @@ class QuartzAgentSchedulerTest {
                 QuartzAgentScheduler.builder().scheduler(mockScheduler).build();
 
         QuartzScheduleAgentTask task = scheduleFixedDelayTestTask(mockAgentScheduler);
+        TriggerKey previous = TriggerKey.triggerKey("previous");
         long delay = 1000L;
 
-        mockAgentScheduler.rescheduleNextFixedDelay(task, delay);
+        mockAgentScheduler.rescheduleNextFixedDelay(task, previous, delay);
 
-        verify(mockScheduler).rescheduleJob(eq(task.getTriggerKey()), any(Trigger.class));
+        verify(mockScheduler).rescheduleJob(eq(previous), any(Trigger.class));
         verify(mockScheduler, never()).scheduleJob(any(Trigger.class));
 
         mockAgentScheduler.shutdown();
@@ -925,14 +927,15 @@ class QuartzAgentSchedulerTest {
                 QuartzAgentScheduler.builder().scheduler(mockScheduler).build();
 
         QuartzScheduleAgentTask task = scheduleFixedDelayTestTask(mockAgentScheduler);
+        TriggerKey previous = TriggerKey.triggerKey("previous");
 
         doThrow(new SchedulerException("Reschedule failed"))
                 .when(mockScheduler)
-                .rescheduleJob(eq(task.getTriggerKey()), any(Trigger.class));
+                .rescheduleJob(eq(previous), any(Trigger.class));
 
         assertThrows(
                 RuntimeException.class,
-                () -> mockAgentScheduler.rescheduleNextFixedDelay(task, 1000L));
+                () -> mockAgentScheduler.rescheduleNextFixedDelay(task, previous, 1000L));
 
         mockAgentScheduler.shutdown();
     }

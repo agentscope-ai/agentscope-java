@@ -18,9 +18,12 @@ package io.agentscope.extensions.scheduler.quartz;
 import io.agentscope.extensions.scheduler.BaseScheduleAgentTask;
 import io.agentscope.extensions.scheduler.config.RuntimeAgentConfig;
 import io.agentscope.extensions.scheduler.config.ScheduleConfig;
+import io.agentscope.extensions.scheduler.config.ScheduleMode;
+import java.util.Objects;
 import org.quartz.JobKey;
 import org.quartz.Scheduler;
 import org.quartz.SchedulerException;
+import org.quartz.Trigger.TriggerState;
 import org.quartz.TriggerKey;
 import org.quartz.impl.matchers.GroupMatcher;
 
@@ -68,10 +71,26 @@ class QuartzScheduleAgentTask extends BaseScheduleAgentTask {
         return jobKey;
     }
 
-    TriggerKey getTriggerKey() {
-        return TriggerKey.triggerKey(
-                jobKey.getName(),
-                fixedDelayTriggerGroup == null ? jobKey.getGroup() : fixedDelayTriggerGroup);
+    boolean matchesRegistration(String triggerGroup) {
+        return Objects.equals(fixedDelayTriggerGroup, triggerGroup);
+    }
+
+    TriggerState getTriggerState() throws SchedulerException {
+        if (getScheduleConfig().getScheduleMode() != ScheduleMode.FIXED_DELAY) {
+            return quartzScheduler.getTriggerState(
+                    TriggerKey.triggerKey(jobKey.getName(), jobKey.getGroup()));
+        }
+        TriggerKey triggerKey = findFixedDelayTrigger();
+        return triggerKey == null ? TriggerState.NONE : quartzScheduler.getTriggerState(triggerKey);
+    }
+
+    private TriggerKey findFixedDelayTrigger() throws SchedulerException {
+        String group = fixedDelayTriggerGroup == null ? jobKey.getGroup() : fixedDelayTriggerGroup;
+        return quartzScheduler.getTriggersOfJob(jobKey).stream()
+                .map(trigger -> trigger.getKey())
+                .filter(key -> group.equals(key.getGroup()))
+                .findFirst()
+                .orElse(null);
     }
 
     /**
@@ -84,7 +103,7 @@ class QuartzScheduleAgentTask extends BaseScheduleAgentTask {
             // Quartz remembers paused trigger groups and applies that state to replacements.
             quartzScheduler.pauseTriggers(GroupMatcher.triggerGroupEquals(fixedDelayTriggerGroup));
             // Cancellation may have removed this registration while the pause was being applied.
-            if (!quartzScheduler.checkExists(getTriggerKey())) {
+            if (findFixedDelayTrigger() == null) {
                 clearFixedDelayPause();
             }
         }
