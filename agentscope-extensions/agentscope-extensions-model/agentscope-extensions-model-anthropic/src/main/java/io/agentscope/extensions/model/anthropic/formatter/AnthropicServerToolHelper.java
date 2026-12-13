@@ -69,7 +69,8 @@ final class AnthropicServerToolHelper {
             toolUse.getInput()
                     .forEach(
                             (key, value) ->
-                                    inputBuilder.putAdditionalProperty(key, JsonValue.from(value)));
+                                    inputBuilder.putAdditionalProperty(
+                                            key, AnthropicJson.from(value)));
         }
         return ServerToolUseBlockParam.builder()
                 .id(toolUse.getId())

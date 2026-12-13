@@ -19,7 +19,10 @@ import com.anthropic.models.messages.Message;
 import com.anthropic.models.messages.MessageParam;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.extensions.model.anthropic.internal.AnthropicFormatterCacheHooks;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -30,7 +33,7 @@ import java.util.List;
  *
  * <ul>
  *   <li>Only the first message can be a system message (handled via system parameter)
- *   <li>Tool results must be in separate user messages
+ *   <li>All results for a tool batch must be in one following user message
  *   <li>Supports thinking blocks natively (extended thinking feature)
  * </ul>
  */
@@ -38,7 +41,25 @@ public class AnthropicChatFormatter extends AnthropicBaseFormatter {
 
     @Override
     public List<MessageParam> doFormat(List<Msg> msgs) {
-        return messageConverter.convert(msgs);
+        if (!AnthropicFormatterCacheHooks.usesRequestScopedCacheControl(this)) {
+            return messageConverter.convert(msgs);
+        }
+        return formatWithCacheControl(msgs, null, 0);
+    }
+
+    @Override
+    protected List<MessageParam> doFormat(List<Msg> msgs, GenerateOptions options) {
+        if (AnthropicFormatterCacheHooks.usesLegacyDoFormat(this)) {
+            return doFormat(msgs);
+        }
+        return formatWithCacheControl(msgs, options, reservedCacheMarkers());
+    }
+
+    private List<MessageParam> formatWithCacheControl(
+            List<Msg> msgs, GenerateOptions options, int reservedMarkers) {
+        List<Boolean> cacheDirectives = new ArrayList<>();
+        List<MessageParam> formatted = messageConverter.convert(msgs, cacheDirectives);
+        return applyCacheControlPolicy(formatted, cacheDirectives, options, reservedMarkers);
     }
 
     @Override

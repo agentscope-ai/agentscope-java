@@ -18,6 +18,7 @@ package io.agentscope.extensions.sandbox.agentrun;
 import io.agentscope.harness.agent.filesystem.spec.SandboxFilesystemSpec;
 import io.agentscope.harness.agent.sandbox.SandboxClient;
 import io.agentscope.harness.agent.sandbox.SandboxClientOptions;
+import io.agentscope.harness.agent.sandbox.SandboxReleasePolicy;
 import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
 import io.agentscope.harness.agent.sandbox.snapshot.NoopSnapshotSpec;
 import io.agentscope.harness.agent.sandbox.snapshot.SandboxSnapshotSpec;
@@ -29,6 +30,12 @@ public class AgentRunFilesystemSpec extends SandboxFilesystemSpec {
     private final AgentRunSandboxClientOptions options = new AgentRunSandboxClientOptions();
     private SandboxSnapshotSpec snapshotSpec = new NoopSnapshotSpec();
     private WorkspaceSpec defaultWorkspaceSpec = new WorkspaceSpec();
+
+    @Override
+    public AgentRunFilesystemSpec releasePolicy(SandboxReleasePolicy policy) {
+        super.releasePolicy(policy);
+        return this;
+    }
 
     public AgentRunFilesystemSpec client(SandboxClient<?> client) {
         this.client = client;
@@ -87,6 +94,7 @@ public class AgentRunFilesystemSpec extends SandboxFilesystemSpec {
 
     public AgentRunFilesystemSpec workspaceRoot(String workspaceRoot) {
         options.setWorkspaceRoot(workspaceRoot);
+        defaultWorkspaceSpec.setRoot(workspaceRoot);
         return this;
     }
 
@@ -132,6 +140,11 @@ public class AgentRunFilesystemSpec extends SandboxFilesystemSpec {
 
     @Override
     protected WorkspaceSpec workspaceSpec() {
-        return defaultWorkspaceSpec;
+        WorkspaceSpec effective =
+                defaultWorkspaceSpec != null ? defaultWorkspaceSpec.copy() : new WorkspaceSpec();
+        if (!effective.isRootExplicitlySet()) {
+            effective.setRoot(options.getWorkspaceRoot());
+        }
+        return effective;
     }
 }

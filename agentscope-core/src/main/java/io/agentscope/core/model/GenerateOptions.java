@@ -16,6 +16,8 @@
 
 package io.agentscope.core.model;
 
+import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
+import com.fasterxml.jackson.databind.annotation.JsonPOJOBuilder;
 import io.agentscope.core.formatter.ResponseFormat;
 import java.util.Collections;
 import java.util.HashMap;
@@ -29,6 +31,7 @@ import java.util.function.BiConsumer;
  * <p>This class holds both per-request generation parameters (temperature, maxTokens, etc.)
  * and connection-level configuration (apiKey, baseUrl, modelName, stream).
  */
+@JsonDeserialize(builder = GenerateOptions.Builder.class)
 public class GenerateOptions {
     // Connection-level configuration
     private final String apiKey;
@@ -46,6 +49,7 @@ public class GenerateOptions {
     private final Double presencePenalty;
     private final Integer thinkingBudget;
     private final String reasoningEffort;
+    private final Boolean includeThoughts;
     private final ExecutionConfig executionConfig;
     private final ToolChoice toolChoice;
     private final Integer topK;
@@ -76,6 +80,7 @@ public class GenerateOptions {
         this.presencePenalty = builder.presencePenalty;
         this.thinkingBudget = builder.thinkingBudget;
         this.reasoningEffort = builder.reasoningEffort;
+        this.includeThoughts = builder.includeThoughts;
         this.executionConfig = builder.executionConfig;
         this.toolChoice = builder.toolChoice;
         this.topK = builder.topK;
@@ -246,6 +251,19 @@ public class GenerateOptions {
     }
 
     /**
+     * Gets whether thoughts should be included in the model response.
+     *
+     * <p>Tri-state option for providers that support a thinking mode (e.g., Gemini). When null,
+     * the option is omitted from the request and the model default applies. When true, thinking
+     * is enabled; when false, thinking is explicitly disabled.
+     *
+     * @return true to include thoughts, false to disable them, or null if not set
+     */
+    public Boolean getIncludeThoughts() {
+        return includeThoughts;
+    }
+
+    /**
      * Gets the reasoning effort level for o1 models.
      *
      * <p>This parameter controls how much effort the model spends on reasoning.
@@ -403,6 +421,8 @@ public class GenerateOptions {
      * <p><b>Merge Behavior:</b>
      * <ul>
      *   <li>Primitive fields (temperature, topP, etc.): primary != null ? primary : fallback</li>
+     *   <li>Output limits: maxTokens and maxCompletionTokens are one override group, so a primary
+     *       value in either field replaces both fallback limits</li>
      *   <li>Map fields (additionalHeaders, etc.): merges both maps, with primary values overriding fallback</li>
      *   <li>If primary is null, returns fallback directly</li>
      *   <li>If fallback is null, returns primary directly</li>
@@ -454,11 +474,10 @@ public class GenerateOptions {
         builder.temperature(
                 primary.temperature != null ? primary.temperature : fallback.temperature);
         builder.topP(primary.topP != null ? primary.topP : fallback.topP);
-        builder.maxTokens(primary.maxTokens != null ? primary.maxTokens : fallback.maxTokens);
+        boolean outputOverride = primary.maxTokens != null || primary.maxCompletionTokens != null;
+        builder.maxTokens(outputOverride ? primary.maxTokens : fallback.maxTokens);
         builder.maxCompletionTokens(
-                primary.maxCompletionTokens != null
-                        ? primary.maxCompletionTokens
-                        : fallback.maxCompletionTokens);
+                outputOverride ? primary.maxCompletionTokens : fallback.maxCompletionTokens);
         builder.frequencyPenalty(
                 primary.frequencyPenalty != null
                         ? primary.frequencyPenalty
@@ -473,6 +492,10 @@ public class GenerateOptions {
                 primary.reasoningEffort != null
                         ? primary.reasoningEffort
                         : fallback.reasoningEffort);
+        builder.includeThoughts(
+                primary.includeThoughts != null
+                        ? primary.includeThoughts
+                        : fallback.includeThoughts);
         builder.executionConfig(
                 ExecutionConfig.mergeConfigs(primary.executionConfig, fallback.executionConfig));
         builder.toolChoice(primary.toolChoice != null ? primary.toolChoice : fallback.toolChoice);
@@ -487,8 +510,8 @@ public class GenerateOptions {
         builder.responseFormat(
                 primary.responseFormat != null ? primary.responseFormat : fallback.responseFormat);
 
-        // Merge map fields: fallback first, then override with primary
-        mergeMaps(fallback.additionalHeaders, primary.additionalHeaders, builder::additionalHeader);
+        // HTTP header names are case-insensitive, while body and query keys retain their case.
+        mergeHeaders(fallback.additionalHeaders, primary.additionalHeaders, builder);
         mergeMaps(
                 fallback.additionalBodyParams,
                 primary.additionalBodyParams,
@@ -499,6 +522,27 @@ public class GenerateOptions {
                 builder::additionalQueryParam);
 
         return builder.build();
+    }
+
+    private static void mergeHeaders(
+            Map<String, String> fallback, Map<String, String> primary, Builder builder) {
+        if (fallback != null) {
+            fallback.forEach(
+                    (name, value) -> {
+                        if (primary == null
+                                || primary.keySet().stream()
+                                        .noneMatch(
+                                                key ->
+                                                        name == null
+                                                                ? key == null
+                                                                : name.equalsIgnoreCase(key))) {
+                            builder.additionalHeader(name, value);
+                        }
+                    });
+        }
+        if (primary != null) {
+            primary.forEach(builder::additionalHeader);
+        }
     }
 
     private static <V> void mergeMaps(
@@ -515,6 +559,7 @@ public class GenerateOptions {
         }
     }
 
+    @JsonPOJOBuilder(withPrefix = "")
     public static class Builder {
         // Connection-level configuration
         private String apiKey;
@@ -532,6 +577,7 @@ public class GenerateOptions {
         private Double presencePenalty;
         private Integer thinkingBudget;
         private String reasoningEffort;
+        private Boolean includeThoughts;
         private ExecutionConfig executionConfig;
         private ToolChoice toolChoice;
         private Integer topK;
@@ -697,6 +743,21 @@ public class GenerateOptions {
          */
         public Builder thinkingBudget(Integer thinkingBudget) {
             this.thinkingBudget = thinkingBudget;
+            return this;
+        }
+
+        /**
+         * Sets whether thoughts should be included in the model response.
+         *
+         * <p>Tri-state option for providers that support a thinking mode (e.g., Gemini). When
+         * null, the option is omitted from the request and the model default applies. When true,
+         * thinking is enabled; when false, thinking is explicitly disabled.
+         *
+         * @param includeThoughts true to include thoughts, false to disable them, null to omit
+         * @return this builder
+         */
+        public Builder includeThoughts(Boolean includeThoughts) {
+            this.includeThoughts = includeThoughts;
             return this;
         }
 

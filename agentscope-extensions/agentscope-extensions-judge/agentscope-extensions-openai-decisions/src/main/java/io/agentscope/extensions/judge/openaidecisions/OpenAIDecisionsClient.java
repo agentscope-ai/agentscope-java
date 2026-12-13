@@ -30,6 +30,7 @@ import com.openai.models.decisions.DecisionChoiceOption;
 import com.openai.models.decisions.DecisionChoiceValue;
 import com.openai.models.decisions.DecisionCreateParams;
 import com.openai.models.decisions.DecisionInputImage;
+import com.openai.models.decisions.DecisionInputItem;
 import com.openai.models.decisions.DecisionInputMessage;
 import com.openai.models.decisions.DecisionInputPart;
 import com.openai.models.decisions.DecisionInputText;
@@ -42,15 +43,17 @@ import java.util.List;
 import java.util.Objects;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
+import reactor.util.retry.Retry;
 
 /**
  * OpenAI Decisions client backed by the official OpenAI Java SDK.
  *
  * <p>Each subscription performs a blocking SDK call on boundedElastic. Timeout and cancellation
  * interrupt the executing task; the SDK transport determines when in-flight network I/O stops.
- * Clients created by this wrapper have automatic retries disabled and
- * are closed by {@link #close()}. An injected SDK client is borrowed and retains its own retry and
- * resource ownership policies.
+ * Clients created by this wrapper have SDK automatic retries disabled and are closed by
+ * {@link #close()}. Wrapper retries are opt-in through {@link Builder#retryPolicy}. An injected
+ * SDK client is borrowed and retains its own retry and resource ownership policies; disable its
+ * retries before enabling wrapper retries to avoid multiplying attempts.
  */
 public final class OpenAIDecisionsClient implements AutoCloseable {
     public static final String DEFAULT_BASE_URL = "https://api.openai.com/v1";
@@ -62,6 +65,7 @@ public final class OpenAIDecisionsClient implements AutoCloseable {
     private final boolean ownsClient;
     private final String model;
     private final Duration timeout;
+    private final OpenAIDecisionsRetryPolicy retryPolicy;
 
     private OpenAIDecisionsClient(Builder builder) {
         model = Objects.requireNonNull(builder.model, "model");
@@ -69,6 +73,7 @@ public final class OpenAIDecisionsClient implements AutoCloseable {
             throw new IllegalArgumentException("model must not be blank");
         }
         timeout = Objects.requireNonNull(builder.timeout, "timeout");
+        retryPolicy = Objects.requireNonNull(builder.retryPolicy, "retryPolicy");
         if (timeout.isNegative() || timeout.isZero()) {
             throw new IllegalArgumentException("timeout must be positive");
         }
@@ -128,7 +133,15 @@ public final class OpenAIDecisionsClient implements AutoCloseable {
                         Mono.error(
                                 () ->
                                         new OpenAIDecisionsException(
-                                                "Decisions request timed out", null, true)));
+                                                "Decisions request timed out", null, true)))
+                .retryWhen(
+                        Retry.backoff(retryPolicy.maxRetries(), retryPolicy.initialBackoff())
+                                .jitter(0.2)
+                                .filter(
+                                        error ->
+                                                error instanceof OpenAIDecisionsException failure
+                                                        && failure.isRetryable())
+                                .onRetryExhaustedThrow((spec, signal) -> signal.failure()));
     }
 
     /** Blocking convenience method; do not call from a reactive event-loop thread. */
@@ -166,8 +179,13 @@ public final class OpenAIDecisionsClient implements AutoCloseable {
                         DecisionInputPart.ofInputImage(
                                 DecisionInputImage.builder().imageUrl(image).build()));
             }
-            params.inputOfDecisionInputMessages(
-                    List.of(DecisionInputMessage.builder().contentOfParts(parts).build()));
+            params.inputOfDecisionInputItems(
+                    List.of(
+                            DecisionInputItem.ofDecisionInputMessage(
+                                    DecisionInputMessage.ofUser(
+                                            DecisionInputMessage.User.builder()
+                                                    .contentOfParts(parts)
+                                                    .build()))));
         }
         request.questions()
                 .forEach(
@@ -229,8 +247,8 @@ public final class OpenAIDecisionsClient implements AutoCloseable {
             if (response == null) {
                 throw invalid("Decisions response must be an object");
             }
-            String responseModel = response.model();
-            List<Decision.Answer> answers = response.answers();
+            String responseModel = response.modelOrThrow();
+            List<Decision.Answer> answers = response.answersOrThrow();
             if (answers.size() != request.questions().size()) {
                 throw invalid("Decisions response must answer every question");
             }
@@ -313,7 +331,8 @@ public final class OpenAIDecisionsClient implements AutoCloseable {
             return new DecisionAnswer.Refusal();
         }
         if (question instanceof DecisionQuestion.Predicate && answer.isPredicate()) {
-            return new DecisionAnswer.Predicate(probability(answer.asPredicate().probability()));
+            return new DecisionAnswer.Predicate(
+                    probability(answer.asPredicate().probabilityOrThrow()));
         }
         if (question instanceof DecisionQuestion.Choice choice && answer.isChoice()) {
             return parseChoice(choice, answer.asChoice());
@@ -328,19 +347,19 @@ public final class OpenAIDecisionsClient implements AutoCloseable {
             DecisionQuestion.Choice question, Decision.Answer.Choice answer) {
         var expected = new HashSet<Object>();
         question.choices().forEach(option -> expected.add(option.value()));
-        Object selected = choiceValue(answer.choice());
-        if (answer.probabilities().size() != expected.size()) {
+        Object selected = choiceValue(answer.choiceOrThrow());
+        if (answer.probabilitiesOrThrow().size() != expected.size()) {
             throw invalid("Probability distribution must contain every option");
         }
         List<DecisionAnswer.ChoiceProbability> probabilities = new ArrayList<>();
         var seen = new HashSet<Object>();
         double sum = 0;
-        for (var entry : answer.probabilities()) {
+        for (var entry : answer.probabilitiesOrThrow()) {
             if (entry == null) {
                 throw invalid("Choice probability must not be null");
             }
-            Object value = choiceValue(entry.value());
-            double p = probability(entry.probability());
+            Object value = choiceValue(entry.valueOrThrow());
+            double p = probability(entry.probabilityOrThrow());
             if (!expected.contains(value) || !seen.add(value)) {
                 throw invalid("Unknown or duplicate choice probability");
             }
@@ -351,44 +370,46 @@ public final class OpenAIDecisionsClient implements AutoCloseable {
         if (!seen.contains(selected)) {
             throw invalid("Selected choice must be one of the supplied options");
         }
-        return new DecisionAnswer.Choice(selected, probability(answer.confidence()), probabilities);
+        return new DecisionAnswer.Choice(
+                selected, probability(answer.confidenceOrThrow()), probabilities);
     }
 
     private static DecisionAnswer.Score parseScore(
             DecisionQuestion.Score question, Decision.Answer.Score answer) {
-        if (answer.probabilities().size() != question.levels().size()) {
+        if (answer.probabilitiesOrThrow().size() != question.levels().size()) {
             throw invalid("Probability distribution must contain every level");
         }
         var seen = new HashSet<Long>();
         List<DecisionAnswer.ScoreProbability> probabilities = new ArrayList<>();
         double sum = 0;
         double expectation = 0;
-        for (var entry : answer.probabilities()) {
+        for (var entry : answer.probabilitiesOrThrow()) {
             if (entry == null) {
                 throw invalid("Score probability must not be null");
             }
-            long index = entry.value();
-            String label = entry.label();
+            long index = entry.valueOrThrow();
+            String label = entry.labelOrThrow();
             if (index < 0
                     || index >= question.levels().size()
                     || !seen.add(index)
                     || !question.levels().get((int) index).label().equals(label)) {
                 throw invalid("Unknown, duplicate or mismatched score level");
             }
-            double p = probability(entry.probability());
+            double p = probability(entry.probabilityOrThrow());
             sum += p;
             expectation += index * p;
             probabilities.add(new DecisionAnswer.ScoreProbability((int) index, label, p));
         }
         validateSum(sum, question.levels().size());
-        double score = answer.score();
+        double score = answer.scoreOrThrow();
         if (!Double.isFinite(score)
                 || score < 0
                 || score > question.levels().size() - 1
                 || Math.abs(score - expectation) > TOLERANCE * question.levels().size()) {
             throw invalid("Score must match the probability-weighted level indices");
         }
-        return new DecisionAnswer.Score(score, probability(answer.confidence()), probabilities);
+        return new DecisionAnswer.Score(
+                score, probability(answer.confidenceOrThrow()), probabilities);
     }
 
     private static void validateSum(double sum, int size) {
@@ -438,6 +459,7 @@ public final class OpenAIDecisionsClient implements AutoCloseable {
         private String baseUrl = DEFAULT_BASE_URL;
         private String model = DEFAULT_MODEL;
         private Duration timeout = DEFAULT_TIMEOUT;
+        private OpenAIDecisionsRetryPolicy retryPolicy = OpenAIDecisionsRetryPolicy.disabled();
         private OpenAIClient client;
 
         private Builder() {}
@@ -460,6 +482,12 @@ public final class OpenAIDecisionsClient implements AutoCloseable {
 
         public Builder timeout(Duration timeout) {
             this.timeout = timeout;
+            return this;
+        }
+
+        /** Optional wrapper retries; disabled by default to preserve single-attempt behavior. */
+        public Builder retryPolicy(OpenAIDecisionsRetryPolicy retryPolicy) {
+            this.retryPolicy = retryPolicy;
             return this;
         }
 
