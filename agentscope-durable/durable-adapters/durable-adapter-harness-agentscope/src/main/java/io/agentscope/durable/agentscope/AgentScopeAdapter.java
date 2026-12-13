@@ -25,6 +25,7 @@ import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.ConfirmResult;
 import io.agentscope.core.journal.JournalProjection;
+import io.agentscope.core.journal.ModelCallPolicy;
 import io.agentscope.core.journal.ModelInvocation;
 import io.agentscope.core.journal.ThreadInteractions;
 import io.agentscope.core.journal.ThreadJournal;
@@ -39,6 +40,7 @@ import io.agentscope.core.message.ToolResultMessage;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.UserMessage;
+import io.agentscope.core.model.ChatUsage;
 import io.agentscope.core.model.ExecutionConfig;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.tool.ToolCallParam;
@@ -95,6 +97,28 @@ public final class AgentScopeAdapter implements HarnessAdapter {
 
     private record InvocationBinding(Binding binding, ThreadJournalStore journalStore) {}
 
+    private record ModelBudget(HarnessContext owner) implements ModelCallPolicy {
+        @Override
+        public void beforeCall(String callId, String model, RuntimeContext context) {
+            owner.checkModelBudget();
+        }
+
+        @Override
+        public boolean hasAfterCall() {
+            return false;
+        }
+
+        @Override
+        public void afterCall(
+                String callId,
+                String model,
+                String status,
+                ChatUsage usage,
+                RuntimeContext context) {
+            // Accounting comes from the committed journal, including incomplete attempts.
+        }
+    }
+
     private interface NativeAgent extends AutoCloseable {
         Toolkit toolkit();
 
@@ -144,6 +168,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
     private final ModelExecutions modelExecutions;
     private final String modelRoute;
     private final Duration replyTimeout;
+    private final Map<String, DurableTool> durableTools;
     private final AgentScopeToolHooks toolHooks;
 
     private AgentScopeAdapter(
@@ -160,7 +185,8 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 AgentScopeToolHooks.NONE,
                 ThinkingPolicy.DISABLED,
                 Map.of(),
-                null);
+                null,
+                Map.of());
     }
 
     private AgentScopeAdapter(
@@ -173,7 +199,9 @@ public final class AgentScopeAdapter implements HarnessAdapter {
             AgentScopeToolHooks toolHooks,
             ThinkingPolicy thinking,
             Map<String, NativeToolRecovery.Replay> replay,
-            NativeToolRecovery.ModelCheck modelCheck) {
+            NativeToolRecovery.ModelCheck modelCheck,
+            Map<String, DurableTool> durableTools) {
+        this.durableTools = Map.copyOf(durableTools);
         this.replay = Map.copyOf(replay);
         this.modelCheck = modelCheck;
         this.thinking = Objects.requireNonNull(thinking);
@@ -184,6 +212,30 @@ public final class AgentScopeAdapter implements HarnessAdapter {
         this.executors = Map.copyOf(executors);
         this.bindings = Map.copyOf(bindings);
         this.toolHooks = Objects.requireNonNull(toolHooks);
+    }
+
+    /** Register tools that re-enter their own code after a durable wait. */
+    public AgentScopeAdapter withDurableTools(DurableTool... definitions) {
+        var tools = new LinkedHashMap<>(durableTools);
+        for (var definition : definitions) {
+            var name = definition.schema().getName();
+            if (executors.containsKey(name)
+                    || replay.containsKey(name)
+                    || tools.putIfAbsent(name, definition) != null)
+                throw new IllegalArgumentException("Conflicting durable tool: " + name);
+        }
+        return new AgentScopeAdapter(
+                factory,
+                executors,
+                bindings,
+                modelExecutions,
+                modelRoute,
+                replyTimeout,
+                toolHooks,
+                thinking,
+                replay,
+                modelCheck,
+                tools);
     }
 
     /** Configure durable tool hooks for this adapter's pinned Harness definition. */
@@ -198,7 +250,8 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 hooks,
                 thinking,
                 replay,
-                modelCheck);
+                modelCheck,
+                durableTools);
     }
 
     public AgentScopeAdapter withThinking(ThinkingPolicy policy) {
@@ -212,13 +265,15 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 toolHooks,
                 policy,
                 replay,
-                modelCheck);
+                modelCheck,
+                durableTools);
     }
 
     /** Configure native dispatches by tool name. Unlisted tools default to NEVER. */
     public AgentScopeAdapter withNativeToolRecovery(
             Map<String, NativeToolRecovery.Replay> policies, NativeToolRecovery.ModelCheck check) {
-        if (policies.keySet().stream().anyMatch(executors::containsKey))
+        if (policies.keySet().stream()
+                .anyMatch(name -> executors.containsKey(name) || durableTools.containsKey(name)))
             throw new IllegalArgumentException("Replay policies apply only to native tools");
         return new AgentScopeAdapter(
                 factory,
@@ -230,7 +285,8 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 toolHooks,
                 thinking,
                 policies,
-                check);
+                check,
+                durableTools);
     }
 
     /** Hand off reasoning to a lease-based Model Worker. */
@@ -252,7 +308,8 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 toolHooks,
                 thinking,
                 replay,
-                modelCheck);
+                modelCheck,
+                durableTools);
     }
 
     /** Registers schemas from the same immutable definitions used by the remote worker. */
@@ -469,7 +526,9 @@ public final class AgentScopeAdapter implements HarnessAdapter {
         var turnId = context.lease().turnId();
         BackendThreadJournal log;
         try (var timing = PreparationTiming.start("journal.restore", turnId)) {
-            log = new BackendThreadJournal(context, executors, bindings, thinking, replay);
+            log =
+                    new BackendThreadJournal(
+                            context, executors, bindings, thinking, replay, durableTools);
         }
         var nativeCalls = new HashSet<String>();
         var dispatches = new ArrayList<NativeToolRecovery.Dispatch>();
@@ -520,6 +579,34 @@ public final class AgentScopeAdapter implements HarnessAdapter {
             var call =
                     JsonUtils.getJsonCodec()
                             .convertValue(request.data().get("call"), ToolUseBlock.class);
+            if (request.data().get("phaseBinding") instanceof String pinned) {
+                var tool = durableTools.get(call.getName());
+                if (tool == null || !tool.binding().equals(pinned))
+                    throw new DurableException(
+                            DurableException.Code.INCOMPATIBLE,
+                            "Recoverable tool definition changed: " + call.getName());
+            }
+            if ("external_execution".equals(request.data().get("kind"))
+                    && request.data().containsKey("phaseBinding")) {
+                var tool = durableTools.get(call.getName());
+                var previous = frame.toolPhases().get(call.getId());
+                if (previous == null || previous.result() == null) {
+                    ToolPhaseRunner.advance(context, preserveCheckpoint(log), tool, call, previous);
+                    return;
+                }
+                var value = DurableJson.value(previous.result());
+                results.add(
+                        normalizeExternalResult(
+                                log,
+                                hooks,
+                                turnId,
+                                TransactionalSessionBackend.executionId(
+                                        frame.definition().key(), turnId, call.getId()),
+                                call,
+                                manualToolResult(call, value),
+                                DurableJson.hash(value)));
+                continue;
+            }
             var execution =
                     frame.tools().stream()
                             .filter(t -> t.request().call().callId().equals(call.getId()))
@@ -613,6 +700,8 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                         .put(AgentExecutionHost.class, host)
                         .put(ModelInvocation.class, host)
                         .build();
+        if (context.settings().hasModelLimits())
+            runtimeContext.put(ModelCallPolicy.CONTEXT_KEY, new ModelBudget(context));
         ThreadJournalStore logs =
                 (key, ignored) -> {
                     if (!Objects.equals(
@@ -644,6 +733,13 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 throw new DurableException(
                         DurableException.Code.INCOMPATIBLE,
                         "Adapter did not install the invocation journal");
+            for (var tool : durableTools.values()) {
+                if (agent.toolkit().getTool(tool.schema().getName()) != null)
+                    throw new DurableException(
+                            DurableException.Code.INCOMPATIBLE,
+                            "Duplicate Toolkit registration: " + tool.schema().getName());
+                agent.toolkit().registerSchema(tool.schema());
+            }
             host.toolkit(agent.toolkit());
             if (!nativeCalls.isEmpty()) {
                 for (var dispatch : dispatches) {
@@ -739,6 +835,8 @@ public final class AgentScopeAdapter implements HarnessAdapter {
             var call =
                     JsonUtils.getJsonCodec()
                             .convertValue(request.data().get("call"), ToolUseBlock.class);
+            if ("external_execution".equals(request.data().get("kind"))
+                    && request.data().containsKey("phaseBinding")) return;
             boolean automatic =
                     "external_execution".equals(request.data().get("kind"))
                             && executors.containsKey(call.getName());
@@ -1083,7 +1181,9 @@ public final class AgentScopeAdapter implements HarnessAdapter {
             throw new DurableException(
                     DurableException.Code.CONFLICT,
                     "External tool outcome requires reconciliation");
-        var log = new BackendThreadJournal(context, executors, bindings, thinking, replay);
+        var log =
+                new BackendThreadJournal(
+                        context, executors, bindings, thinking, replay, durableTools);
         var projection = JournalProjection.read(log);
         String turnId = context.lease().turnId();
         var thread = context.lease().thread();
@@ -1139,6 +1239,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                             .convertValue(request.data().get("call"), ToolUseBlock.class);
             calls.put(call.getId(), call);
             if ("external_execution".equals(request.data().get("kind"))
+                    && !request.data().containsKey("phaseBinding")
                     && !executions.containsKey(call.getId())) {
                 String signalKey = "interaction:" + request.data().get("requestId");
                 frame.signals().stream()
@@ -1146,10 +1247,12 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                         .findFirst()
                         .ifPresent(signal -> responses.put(call.getId(), signal));
             }
+            var phase = frame.toolPhases().get(call.getId());
             boolean resolved =
                     completed.contains(call.getId())
                             || executions.containsKey(call.getId())
-                            || responses.containsKey(call.getId());
+                            || responses.containsKey(call.getId())
+                            || phase != null && phase.result() != null;
             facts.add(
                     Map.entry(
                             "interaction/resolved",
@@ -1167,7 +1270,9 @@ public final class AgentScopeAdapter implements HarnessAdapter {
             var execution = executions.get(callId);
             var response = responses.get(callId);
             ToolResultBlock result;
-            boolean synthetic = execution == null && response == null;
+            var phase = frame.toolPhases().get(callId);
+            var decided = phase == null ? null : phase.result();
+            boolean synthetic = execution == null && response == null && decided == null;
             if (execution != null) {
                 var provider = execution.result();
                 result =
@@ -1179,7 +1284,8 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                                 call,
                                 AgentScopeToolResults.convert(call, provider),
                                 DurableJson.hash(provider));
-            } else if (response != null) {
+            } else if (response != null || decided != null) {
+                var value = decided == null ? response.value() : DurableJson.value(decided);
                 result =
                         normalizeExternalResult(
                                 log,
@@ -1187,12 +1293,20 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                                 turnId,
                                 TransactionalSessionBackend.executionId(thread, turnId, callId),
                                 call,
-                                manualToolResult(call, response.value()),
-                                DurableJson.hash(response.value()));
+                                manualToolResult(call, value),
+                                DurableJson.hash(value));
             } else {
                 result =
                         ToolResultBlock.text(
-                                        "Tool did not execute because the Turn was " + reason + ".")
+                                        phase != null
+                                                ? "Tool stopped at phase "
+                                                        + phase.phase()
+                                                        + " because the Turn was "
+                                                        + reason
+                                                        + "."
+                                                : "Tool did not execute because the Turn was "
+                                                        + reason
+                                                        + ".")
                                 .withIdAndName(callId, call.getName())
                                 .withState(ToolResultState.INTERRUPTED);
             }

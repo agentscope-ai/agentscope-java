@@ -147,59 +147,56 @@
               },
               {
                 "tab": "Durable",
-                "groups": [
-                  {
-                    "group": "Getting started",
-                    "pages": [
-                      "dev/en/docs/durable/index",
-                      "dev/en/docs/durable/quickstart"
-                    ]
-                  },
+                "pages": [
+                  "dev/en/docs/durable/index",
+                  "dev/en/docs/durable/quickstart",
                   {
                     "group": "Core features",
                     "pages": [
-                      "dev/en/docs/durable/core/execution-model",
-                      "dev/en/docs/durable/core/turn-controls",
-                      "dev/en/docs/durable/core/interactions",
-                      "dev/en/docs/durable/core/events",
-                      "dev/en/docs/durable/core/async-tools",
-                      "dev/en/docs/durable/core/tool-bindings",
-                      "dev/en/docs/durable/core/checkpoints",
-                      "dev/en/docs/durable/core/model-execution",
-                      "dev/en/docs/durable/core/public-api",
-                      "dev/en/docs/durable/core/retry"
+                      "dev/en/docs/durable/features/durable-execution",
+                      "dev/en/docs/durable/features/interruption-recovery",
+                      "dev/en/docs/durable/features/session-events",
+                      "dev/en/docs/durable/features/tool-execution",
+                      "dev/en/docs/durable/features/multi-client",
+                      "dev/en/docs/durable/features/context-compaction",
+                      "dev/en/docs/durable/features/quotas-and-usage"
                     ]
                   },
                   {
-                    "group": "Super Agent",
+                    "group": "Framework adapters",
                     "pages": [
-                      "dev/en/docs/durable/super-agent/orchestration",
-                      "dev/en/docs/durable/super-agent/jobs",
-                      "dev/en/docs/durable/super-agent/remote-workers"
+                      "dev/en/docs/durable/adapters/agentscope",
+                      "dev/en/docs/durable/adapters/spring-ai",
+                      "dev/en/docs/durable/adapters/spring-ai-alibaba",
+                      "dev/en/docs/durable/adapters/langchain4j"
                     ]
                   },
                   {
-                    "group": "Deployment architecture",
+                    "group": "Production deployment",
                     "pages": [
-                      "dev/en/docs/durable/deployment",
-                      "dev/en/docs/durable/deploy/local",
-                      "dev/en/docs/durable/deploy/http",
-                      "dev/en/docs/durable/deploy/rocketmq",
-                      "dev/en/docs/durable/deploy/storage",
-                      "dev/en/docs/durable/deploy/embedding"
+                      "dev/en/docs/durable/deployment/in-process",
+                      "dev/en/docs/durable/deployment/brain-and-hands",
+                      "dev/en/docs/durable/deployment/sse-and-mq"
                     ]
                   },
                   {
-                    "group": "Failure recovery",
+                    "group": "Application scenarios",
                     "pages": [
-                      "dev/en/docs/durable/recovery"
+                      "dev/en/docs/durable/applications/managed-agents",
+                      "dev/en/docs/durable/applications/super-agent",
+                      "dev/en/docs/durable/applications/personal-agent"
                     ]
                   },
                   {
-                    "group": "Example applications",
+                    "group": "How it works",
                     "pages": [
-                      "dev/en/docs/durable/examples/support-ticket",
-                      "dev/en/docs/durable/examples/catalog"
+                      "dev/en/docs/durable/internals/checkpoints",
+                      "dev/en/docs/durable/internals/commits-and-leases",
+                      "dev/en/docs/durable/internals/turn-scheduling",
+                      "dev/en/docs/durable/internals/model-recovery",
+                      "dev/en/docs/durable/internals/tool-recovery",
+                      "dev/en/docs/durable/internals/brain-and-hands",
+                      "dev/en/docs/durable/internals/rocketmq-routing"
                     ]
                   }
                 ]
@@ -3684,59 +3681,56 @@
               },
               {
                 "tab": "Durable",
-                "groups": [
-                  {
-                    "group": "入门",
-                    "pages": [
-                      "dev/zh/docs/durable/index",
-                      "dev/zh/docs/durable/quickstart"
-                    ]
-                  },
+                "pages": [
+                  "dev/zh/docs/durable/index",
+                  "dev/zh/docs/durable/quickstart",
                   {
                     "group": "核心功能",
                     "pages": [
-                      "dev/zh/docs/durable/core/execution-model",
-                      "dev/zh/docs/durable/core/turn-controls",
-                      "dev/zh/docs/durable/core/interactions",
-                      "dev/zh/docs/durable/core/events",
-                      "dev/zh/docs/durable/core/async-tools",
-                      "dev/zh/docs/durable/core/tool-bindings",
-                      "dev/zh/docs/durable/core/checkpoints",
-                      "dev/zh/docs/durable/core/model-execution",
-                      "dev/zh/docs/durable/core/public-api",
-                      "dev/zh/docs/durable/core/retry"
+                      "dev/zh/docs/durable/features/durable-execution",
+                      "dev/zh/docs/durable/features/interruption-recovery",
+                      "dev/zh/docs/durable/features/session-events",
+                      "dev/zh/docs/durable/features/tool-execution",
+                      "dev/zh/docs/durable/features/multi-client",
+                      "dev/zh/docs/durable/features/context-compaction",
+                      "dev/zh/docs/durable/features/quotas-and-usage"
                     ]
                   },
                   {
-                    "group": "Super Agent",
+                    "group": "框架适配",
                     "pages": [
-                      "dev/zh/docs/durable/super-agent/orchestration",
-                      "dev/zh/docs/durable/super-agent/jobs",
-                      "dev/zh/docs/durable/super-agent/remote-workers"
+                      "dev/zh/docs/durable/adapters/agentscope",
+                      "dev/zh/docs/durable/adapters/spring-ai",
+                      "dev/zh/docs/durable/adapters/spring-ai-alibaba",
+                      "dev/zh/docs/durable/adapters/langchain4j"
                     ]
                   },
                   {
-                    "group": "部署架构",
+                    "group": "生产部署架构",
                     "pages": [
-                      "dev/zh/docs/durable/deployment",
-                      "dev/zh/docs/durable/deploy/local",
-                      "dev/zh/docs/durable/deploy/http",
-                      "dev/zh/docs/durable/deploy/rocketmq",
-                      "dev/zh/docs/durable/deploy/storage",
-                      "dev/zh/docs/durable/deploy/embedding"
+                      "dev/zh/docs/durable/deployment/in-process",
+                      "dev/zh/docs/durable/deployment/brain-and-hands",
+                      "dev/zh/docs/durable/deployment/sse-and-mq"
                     ]
                   },
                   {
-                    "group": "故障恢复",
+                    "group": "应用场景",
                     "pages": [
-                      "dev/zh/docs/durable/recovery"
+                      "dev/zh/docs/durable/applications/managed-agents",
+                      "dev/zh/docs/durable/applications/super-agent",
+                      "dev/zh/docs/durable/applications/personal-agent"
                     ]
                   },
                   {
-                    "group": "示例应用",
+                    "group": "工作原理",
                     "pages": [
-                      "dev/zh/docs/durable/examples/support-ticket",
-                      "dev/zh/docs/durable/examples/catalog"
+                      "dev/zh/docs/durable/internals/checkpoints",
+                      "dev/zh/docs/durable/internals/commits-and-leases",
+                      "dev/zh/docs/durable/internals/turn-scheduling",
+                      "dev/zh/docs/durable/internals/model-recovery",
+                      "dev/zh/docs/durable/internals/tool-recovery",
+                      "dev/zh/docs/durable/internals/brain-and-hands",
+                      "dev/zh/docs/durable/internals/rocketmq-routing"
                     ]
                   }
                 ]
@@ -7235,7 +7229,7 @@
     },
     {
       "source": "/dev/en/docs/harness/durable-deployment",
-      "destination": "/dev/en/docs/durable/deployment",
+      "destination": "/dev/en/docs/durable/deployment/in-process",
       "permanent": true
     },
     {
@@ -7255,7 +7249,7 @@
     },
     {
       "source": "/dev/zh/docs/harness/durable-deployment",
-      "destination": "/dev/zh/docs/durable/deployment",
+      "destination": "/dev/zh/docs/durable/deployment/in-process",
       "permanent": true
     },
     {
@@ -11992,6 +11986,236 @@
     {
       "source": "/v2/zh/blogs/best-practices/session-chat.html",
       "destination": "/dev/zh/blogs/best-practices/session-chat",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/core/execution-model",
+      "destination": "/dev/en/docs/durable/features/durable-execution",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/core/interactions",
+      "destination": "/dev/en/docs/durable/features/interruption-recovery",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/core/retry",
+      "destination": "/dev/en/docs/durable/features/interruption-recovery",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/recovery",
+      "destination": "/dev/en/docs/durable/features/interruption-recovery",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/features/spring-ai",
+      "destination": "/dev/en/docs/durable/adapters/spring-ai",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/core/turn-controls",
+      "destination": "/dev/en/docs/durable/features/multi-client",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/core/events",
+      "destination": "/dev/en/docs/durable/features/session-events",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/core/model-execution",
+      "destination": "/dev/en/docs/durable/features/quotas-and-usage",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/core/async-tools",
+      "destination": "/dev/en/docs/durable/features/tool-execution",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/core/tool-bindings",
+      "destination": "/dev/en/docs/durable/features/tool-execution",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/core/public-api",
+      "destination": "/dev/en/docs/durable/applications/managed-agents",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/core/checkpoints",
+      "destination": "/dev/en/docs/durable/internals/checkpoints",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/deploy/embedding",
+      "destination": "/dev/en/docs/durable/deployment/in-process",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/deploy/local",
+      "destination": "/dev/en/docs/durable/features/durable-execution",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/deployment",
+      "destination": "/dev/en/docs/durable/deployment/in-process",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/deploy/http",
+      "destination": "/dev/en/docs/durable/deployment/sse-and-mq#worker-initiated-sse",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/deploy/rocketmq",
+      "destination": "/dev/en/docs/durable/deployment/sse-and-mq#rocketmq-execution",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/deploy/storage",
+      "destination": "/dev/en/docs/durable/deployment/in-process",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/super-agent/orchestration",
+      "destination": "/dev/en/docs/durable/applications/super-agent",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/super-agent/jobs",
+      "destination": "/dev/en/docs/durable/applications/super-agent",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/super-agent/remote-workers",
+      "destination": "/dev/en/docs/durable/applications/super-agent",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/examples/support-ticket",
+      "destination": "/dev/en/docs/durable/applications/super-agent",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/examples/catalog",
+      "destination": "/dev/en/docs/durable/deployment/brain-and-hands",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/core/execution-model",
+      "destination": "/dev/zh/docs/durable/features/durable-execution",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/core/interactions",
+      "destination": "/dev/zh/docs/durable/features/interruption-recovery",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/core/retry",
+      "destination": "/dev/zh/docs/durable/features/interruption-recovery",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/recovery",
+      "destination": "/dev/zh/docs/durable/features/interruption-recovery",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/features/spring-ai",
+      "destination": "/dev/zh/docs/durable/adapters/spring-ai",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/core/turn-controls",
+      "destination": "/dev/zh/docs/durable/features/multi-client",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/core/events",
+      "destination": "/dev/zh/docs/durable/features/session-events",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/core/model-execution",
+      "destination": "/dev/zh/docs/durable/features/quotas-and-usage",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/core/async-tools",
+      "destination": "/dev/zh/docs/durable/features/tool-execution",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/core/tool-bindings",
+      "destination": "/dev/zh/docs/durable/features/tool-execution",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/core/public-api",
+      "destination": "/dev/zh/docs/durable/applications/managed-agents",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/core/checkpoints",
+      "destination": "/dev/zh/docs/durable/internals/checkpoints",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/deploy/embedding",
+      "destination": "/dev/zh/docs/durable/deployment/in-process",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/deploy/local",
+      "destination": "/dev/zh/docs/durable/features/durable-execution",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/deployment",
+      "destination": "/dev/zh/docs/durable/deployment/in-process",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/deploy/http",
+      "destination": "/dev/zh/docs/durable/deployment/sse-and-mq#worker-主动连接的-sse",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/deploy/rocketmq",
+      "destination": "/dev/zh/docs/durable/deployment/sse-and-mq#rocketmq-执行",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/deploy/storage",
+      "destination": "/dev/zh/docs/durable/deployment/in-process",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/super-agent/orchestration",
+      "destination": "/dev/zh/docs/durable/applications/super-agent",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/super-agent/jobs",
+      "destination": "/dev/zh/docs/durable/applications/super-agent",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/super-agent/remote-workers",
+      "destination": "/dev/zh/docs/durable/applications/super-agent",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/examples/support-ticket",
+      "destination": "/dev/zh/docs/durable/applications/super-agent",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/examples/catalog",
+      "destination": "/dev/zh/docs/durable/deployment/brain-and-hands",
       "permanent": true
     }
   ]

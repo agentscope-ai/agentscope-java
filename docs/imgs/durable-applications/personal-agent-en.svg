@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="484" viewBox="0 0 1200 484" font-family="PingFang SC, Helvetica Neue, sans-serif" role="img" aria-labelledby="title">
+<title id="title">Personal assistant with cloud agents and an authorized device</title>
+<defs>
+<marker id="navy" viewBox="0 0 10 10" refX="9.2" refY="5" markerWidth="5.3" markerHeight="5.3" orient="auto-start-reverse">
+<path d="M0 0 L10 5 L0 10 Z" fill="#365e78"/>
+</marker>
+<marker id="teal" viewBox="0 0 10 10" refX="9.2" refY="5" markerWidth="5.3" markerHeight="5.3" orient="auto-start-reverse">
+<path d="M0 0 L10 5 L0 10 Z" fill="#147268"/>
+</marker>
+</defs>
+<rect width="1200" height="484" fill="#fbfdfe"/>
+<rect x="18" y="23" width="209" height="74" fill="#fff" stroke="#9db5c5" stroke-width="1.7" rx="11"/>
+<text x="122.5" y="58" text-anchor="middle" fill="#1a394d" font-size="20" font-weight="650">Owner / Guests</text>
+<text x="122.5" y="82" text-anchor="middle" fill="#4d687a" font-size="16" font-weight="500">Role-based access</text>
+<path d="M 229 60 H 328" stroke="#365e78" stroke-linejoin="round" fill="none" stroke-width="2.3" marker-end="url(#navy)" marker-start="url(#navy)"/>
+<text x="279" y="47" text-anchor="middle" fill="#365e78" font-size="16" font-weight="540">Use</text>
+<rect x="330" y="23" width="282" height="74" fill="#e7f1f8" stroke="#97b5c8" stroke-width="1.7" rx="11"/>
+<text x="471" y="58" text-anchor="middle" fill="#1a394d" font-size="20" font-weight="650">Mobile · Desktop · Chat</text>
+<text x="471" y="82" text-anchor="middle" fill="#4d687a" font-size="16" font-weight="500">Device-specific views</text>
+<path d="M 614 60 H 791" stroke="#365e78" stroke-linejoin="round" fill="none" stroke-width="2.3" marker-end="url(#navy)" marker-start="url(#navy)"/>
+<text x="701" y="47" text-anchor="middle" fill="#365e78" font-size="16" font-weight="540">Updates</text>
+<rect x="793" y="23" width="386" height="74" fill="#e7f1f8" stroke="#97b5c8" stroke-width="1.7" rx="11"/>
+<text x="986" y="58" text-anchor="middle" fill="#1a394d" font-size="20" font-weight="650">Personal assistant app</text>
+<text x="986" y="82" text-anchor="middle" fill="#4d687a" font-size="16" font-weight="500">Identity · Channels · Visibility</text>
+<rect x="18" y="147" width="510" height="309" fill="#edf4f9" stroke="#9ab6c7" stroke-width="1.7" rx="14"/>
+<text x="42" y="184" text-anchor="start" fill="#365e78" font-size="23" font-weight="665">Cloud Super Agent</text>
+<text x="503" y="182" text-anchor="end" fill="#365e78" font-size="17" font-weight="520">One Session</text>
+<rect x="43" y="204" width="460" height="72" fill="#fff" stroke="#9db5c5" stroke-width="1.7" rx="11"/>
+<text x="273" y="238" text-anchor="middle" fill="#1a394d" font-size="20" font-weight="650">Main agent · Router</text>
+<text x="273" y="262" text-anchor="middle" fill="#4d687a" font-size="16" font-weight="500">Main Thread · Chat and summary</text>
+<rect x="43" y="352" width="214" height="78" fill="#fff" stroke="#9db5c5" stroke-width="1.7" rx="11"/>
+<text x="150" y="389" text-anchor="middle" fill="#1a394d" font-size="20" font-weight="650">Worker A</text>
+<text x="150" y="413" text-anchor="middle" fill="#4d687a" font-size="16" font-weight="500">Child Thread</text>
+<rect x="289" y="352" width="214" height="78" fill="#fff" stroke="#9db5c5" stroke-width="1.7" rx="11"/>
+<text x="396" y="389" text-anchor="middle" fill="#1a394d" font-size="20" font-weight="650">Worker B</text>
+<text x="396" y="413" text-anchor="middle" fill="#4d687a" font-size="16" font-weight="500">Child Thread</text>
+<path d="M 273 277 V 316" fill="none" stroke="#365e78" stroke-width="2.3"/>
+<path d="M 273 316 H 153 V 350" stroke="#365e78" stroke-linejoin="round" fill="none" stroke-width="2.3" marker-end="url(#navy)" />
+<path d="M 273 316 H 393 V 350" stroke="#365e78" stroke-linejoin="round" fill="none" stroke-width="2.3" marker-end="url(#navy)" />
+<text x="287" y="303" text-anchor="start" fill="#365e78" font-size="16" font-weight="550">Delegate in parallel</text>
+<rect x="677" y="184" width="258" height="252" fill="#10645e" stroke="#10645e" stroke-width="1.7" rx="14"/>
+<text x="806" y="222" text-anchor="middle" fill="white" font-size="24" font-weight="650">Durable Runtime</text>
+<rect x="697" y="242" width="218" height="46" fill="#20766e" stroke="#55978f" stroke-width="1.7" rx="8"/>
+<text x="806" y="272" text-anchor="middle" fill="#ffffff" font-size="18" font-weight="540">Session events</text>
+<rect x="697" y="302" width="218" height="46" fill="#20766e" stroke="#55978f" stroke-width="1.7" rx="8"/>
+<text x="806" y="332" text-anchor="middle" fill="#ffffff" font-size="18" font-weight="540">Jobs and notifications</text>
+<rect x="697" y="362" width="218" height="46" fill="#20766e" stroke="#55978f" stroke-width="1.7" rx="8"/>
+<text x="806" y="392" text-anchor="middle" fill="#ffffff" font-size="18" font-weight="540">Tool calls and results</text>
+<path d="M 874 99 V 182" stroke="#147268" stroke-linejoin="round" fill="none" stroke-width="2.3" marker-end="url(#teal)" marker-start="url(#teal)"/>
+<text x="891" y="147" text-anchor="start" fill="#147268" font-size="16" font-weight="550">Session API</text>
+<path d="M 529 240 H 675" stroke="#147268" stroke-linejoin="round" fill="none" stroke-width="2.3" marker-end="url(#teal)" marker-start="url(#teal)"/>
+<text x="603" y="226" text-anchor="middle" fill="#147268" font-size="16" font-weight="540">Delegate / Collect</text>
+<path d="M 529 389 H 675" stroke="#147268" stroke-linejoin="round" fill="none" stroke-width="2.3" marker-end="url(#teal)" marker-start="url(#teal)"/>
+<text x="603" y="376" text-anchor="middle" fill="#147268" font-size="16" font-weight="540">Claim / Report</text>
+<rect x="1030" y="278" width="151" height="111" fill="#e4f3ef" stroke="#8ab9b0" stroke-width="1.7" rx="11"/>
+<text x="1105.5" y="331.5" text-anchor="middle" fill="#105f58" font-size="20" font-weight="650">Local Hands</text>
+<text x="1105.5" y="355.5" text-anchor="middle" fill="#36655f" font-size="16" font-weight="500">Paired device</text>
+<path d="M 937 334 H 1028" stroke="#147268" stroke-linejoin="round" fill="none" stroke-width="2.3" marker-end="url(#teal)" marker-start="url(#teal)"/>
+<text x="983" y="321" text-anchor="middle" fill="#147268" font-size="16" font-weight="540">Call</text>
+<text x="983" y="360" text-anchor="middle" fill="#147268" font-size="16" font-weight="540">Result</text>
+</svg>
