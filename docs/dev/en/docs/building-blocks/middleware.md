@@ -74,21 +74,49 @@ ReActAgent agent =
 
 ## Built-in middlewares
 
+The six middleware classes in `agentscope-core` have different setup requirements when using `ReActAgent`.
+
+| Middleware | What it does | How to enable it |
+| --- | --- | --- |
+| `GracefulShutdownMiddleware` | Checks for a shutdown request after reasoning and tool execution so the agent can stop between phases. | Installed automatically. |
+| `TaskReminderMiddleware` | Keeps current todos or proposed requirements available to the model. | Enable `enableTaskList(true)` or `enableTaskRequirements(true)`. |
+| `DynamicSkillMiddleware` | Builds the skill prompt from the repositories and skills visible to the current request. | Configure at least one repository with `skillRepository(...)` or `skillRepositories(...)`. Dynamic skills are enabled by default. |
+| `ToolSearchMiddleware` | Lets the model discover tools on demand with `tool_search` within the request's allowed tools. | Pass the same `Toolkit` to `.toolkit(toolkit)` and `.middleware(new ToolSearchMiddleware(toolkit))`. |
+| `OtelTracingMiddleware` | Records agent, model and tool spans with OpenTelemetry. | Add `.middleware(new OtelTracingMiddleware())`. |
+| `FinalAnswerFilterMiddleware` | Streams answer text only from the final reasoning round. | Add `.middleware(new FinalAnswerFilterMiddleware())`. |
+
+<Accordion title="Harness and integration middleware">
+
+`HarnessAgent` wires middleware according to its feature settings. Configure the feature on the builder.
+
+| Feature | Implementations |
+| --- | --- |
+| [Workspace](/dev/en/docs/harness/workspace) and [sandbox](/dev/en/docs/harness/sandbox) | `WorkspaceContextMiddleware`, `AtPathExpansionMiddleware`, `SandboxLifecycleMiddleware` |
+| [Context management](/dev/en/docs/harness/context) | `ContextConventionsMiddleware`, `CompactionMiddleware`, `ToolResultEvictionMiddleware` |
+| [Long-term memory](/dev/en/docs/harness/memory) | `MemoryFlushMiddleware`, `MemoryMaintenanceMiddleware` |
+| [Skills](/dev/en/docs/harness/skill) and [planning](/dev/en/docs/harness/plan-mode) | `HarnessSkillMiddleware`, `SkillUsageMiddleware`, `SkillCuratorMiddleware`, `PlanModeMiddleware` |
+| [Subagents](/dev/en/docs/harness/subagent), messaging and async tools | `SubagentsMiddleware`, `DynamicSubagentsMiddleware`, `TeamsMiddleware`, `InboxMiddleware`, `AsyncToolMiddleware` |
+| [Tracing and repeated tool failures](/dev/en/docs/harness/architecture) | `AgentTraceMiddleware`, `RepeatedFailureGuard` |
+
+For protocol and judge integrations, see [AG-UI input deduplication](/dev/en/integration/protocol/agui), [JEV](/dev/en/docs/harness/jev/index) and [OpenAI Decisions](/dev/en/integration/judge/openai-decisions).
+
+</Accordion>
+
 ### OtelTracingMiddleware
 
 `OtelTracingMiddleware` (`io.agentscope.core.tracing`) wires up [OpenTelemetry](https://opentelemetry.io/docs/specs/semconv/gen-ai/) tracing for the agent lifecycle. It instruments `onAgent`, `onModelCall`, `onActing`, producing nested spans:
 
 - `invoke_agent <name>` — wraps a full reply
 - `chat <model>` — wraps each model API call
-- `execute_tool <name>` — wraps each tool execution
+- `execute_tool <name>` — wraps an acting step. If the step contains multiple calls, the span name includes the first tool name and the number of additional calls.
 
-When no OpenTelemetry SDK is configured (only the default no-op provider), every hook short-circuits to `next.apply(input)` — near-zero overhead.
+With the default no-op provider, the hooks still run and the agent proceeds normally. Configure an SDK and exporter to collect spans.
 
 By default, `OtelTracingMiddleware` reads the process-wide `GlobalOpenTelemetry` instance. The no-argument constructor looks that instance up lazily, when a hook runs, so the middleware can be constructed before the global SDK is registered. Applications that export spans themselves need the OpenTelemetry SDK and OTLP exporter in addition to AgentScope. Keep their versions aligned through the OpenTelemetry BOM (the version below matches the one currently used by AgentScope):
 
 ```xml
 <properties>
-    <opentelemetry.version>1.61.0</opentelemetry.version>
+    <opentelemetry.version>1.68.0</opentelemetry.version>
 </properties>
 
 <dependencyManagement>
@@ -201,28 +229,20 @@ Passing `appSdk` does not replace `GlobalOpenTelemetry` and does not change `Stu
 
 Constructing `OtelTracingMiddleware` — either `new OtelTracingMiddleware()` or `new OtelTracingMiddleware(appSdk)` — also registers a JVM-wide Reactor hook, `ContextPropagationOperator.registerOnEachOperator()`, the first time any instance is created. From then on, the hook wraps each `Flux` and `Mono` operator as it is assembled, in any code in the process, so parent spans survive `publishOn` / `subscribeOn` hops. It cannot reach chains that were assembled before it was registered: a publisher built earlier and reused later does not gain propagation, so construct the middleware before assembling pipelines that need it. It is independent of which SDK records spans: an application-owned SDK isolates tracer lookup from `GlobalOpenTelemetry`, not this instrumentation side effect. The hook is installed at most once per JVM and is not removed when the middleware or the SDK is closed.
 
-Each reply produces a nested span tree with attributes such as agent name, session ID, model name, token counts, tool name, and inputs.
+Recorded spans include the agent and model names, message counts, tool names and token usage when the model reports it.
 
 ### TaskReminderMiddleware
 
-`TaskReminderMiddleware` (`io.agentscope.core.middleware`) pairs with the built-in `TodoTools`: before every reasoning step it renders the current `AgentState.tasksContext` as a `<system-reminder>` and injects it into the context, keeping long-running tasks aligned with the plan.
-
-Enable it together with `TodoTools` via `enableTaskList(true)`:
+`enableTaskList(true)` registers both `todo_write` and the reminder middleware. The model sees the latest full tool result when available, or a transient `<TASK_STATE>` when needed. The reminder stays out of conversation history.
 
 ```java
 import io.agentscope.core.ReActAgent;
-import io.agentscope.core.tool.Toolkit;
-import io.agentscope.core.tool.builtin.TodoTools;
-
-Toolkit toolkit = new Toolkit();
-toolkit.registerTool(new TodoTools());
 
 ReActAgent agent =
         ReActAgent.builder()
                 .name("planner")
                 .sysPrompt("You plan tasks step by step.")
                 .model(model)
-                .toolkit(toolkit)
                 .enableTaskList(true)
                 .build();
 ```

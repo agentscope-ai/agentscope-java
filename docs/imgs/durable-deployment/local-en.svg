@@ -14,14 +14,14 @@
     </marker>
   </defs>
   <rect x="0" y="0" width="1220" height="490" rx="0" fill="#ffffff" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
-  <text x="50" y="50" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="33" font-weight="600" fill="#1d3043">Local quickstart</text>
-  <text x="50" y="80" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="18" font-weight="400" fill="#465b6b">One Spring Boot process with a reusable data directory</text>
+  <text x="50" y="50" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="33" font-weight="600" fill="#1d3043">Embedded deployment</text>
+  <text x="50" y="80" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="18" font-weight="400" fill="#465b6b">The application reopens the same data directory after a restart</text>
   <rect x="40" y="111" width="1140" height="180" rx="14" fill="#f0f5fa" stroke="#c3d3df" stroke-width="1.5" stroke-dasharray="none" />
-  <text x="62" y="141" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="18" font-weight="600" fill="#236a9b">Spring Boot JVM</text>
+  <text x="62" y="141" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="18" font-weight="600" fill="#236a9b">Application process</text>
   <rect x="70" y="168" width="235" height="80" rx="10" fill="#eaf2f9" stroke="#a3c2d8" stroke-width="1.5" stroke-dasharray="none" />
   <rect x="83" y="182" width="4" height="17" rx="2" fill="#236a9b" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
   <text x="96" y="196" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="600" fill="#1d3043">Application</text>
-  <text x="86" y="221" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">Java Session API</text>
+  <text x="86" y="221" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">Session API</text>
   <rect x="468" y="168" width="245" height="80" rx="10" fill="#eaf2f9" stroke="#a3c2d8" stroke-width="1.5" stroke-dasharray="none" />
   <rect x="481" y="182" width="4" height="17" rx="2" fill="#236a9b" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
   <text x="494" y="196" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="600" fill="#1d3043">DurableRuntime</text>

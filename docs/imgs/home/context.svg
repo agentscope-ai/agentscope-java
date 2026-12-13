@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 540 328">
+  <defs>
+    <linearGradient id="chip" x2="0" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#ffffff"/><stop offset="1" stop-color="#eaf3ff"/>
+    </linearGradient>
+    <marker id="arrow" markerWidth="7" markerHeight="7" refX="5" refY="3" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="m1 0 4 3-4 3" fill="none" stroke="#5075ae" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+  <style>
+    text { font: 18px ui-monospace, Menlo, Consolas, monospace; fill: #203d67; text-anchor: middle; }
+    .node { fill: url(#chip); stroke: #83a3cf; }
+    .core { fill: #1855c9; stroke: #164ab3; }
+    .core-text { fill: #ffffff; }
+    .wire { fill: none; stroke: #6281b4; stroke-width: 1.4; marker-end: url(#arrow); }
+    .port { fill: #3e6ac1; stroke: #eff7ff; stroke-width: 2; }
+  </style>
+  <g class="wire">
+    <path d="M146 108h35q17 0 30 15l26 29"/>
+    <path d="M146 232h32q19 0 29-15l30-41"/>
+    <path d="M319 164h34"/>
+  </g>
+  <g>
+    <rect class="node" x="27" y="60" width="119" height="85" rx="7"/>
+    <g stroke="#648abf" stroke-width="3" stroke-linecap="round">
+      <path d="M42 79h71m-71 14h85m-85 14h55m-55 14h75"/>
+    </g>
+    <text x="86" y="171">History</text>
+    <path class="node" d="M27 214q0-5 5-5h33l9 8h67q5 0 5 5v41q0 5-5 5H32q-5 0-5-5Z"/>
+    <text x="86" y="296">Tool results</text>
+    <rect class="core" x="204" y="142" width="115" height="44" rx="22"/>
+    <text class="core-text" x="261.5" y="170">Compact</text>
+    <rect class="node" x="359" y="75" width="161" height="178" rx="9"/>
+    <path d="M359 113h161" stroke="#83a3cf"/>
+    <text x="440" y="101">Context</text>
+    <rect x="372" y="130" width="135" height="38" rx="4" fill="#dae7ff"/>
+    <text x="440" y="155">Summary</text>
+    <path d="M375 190h112m-112 14h93m-93 14h103m-103 14h67" stroke="#6389be" stroke-width="3" stroke-linecap="round"/>
+  </g>
+</svg>

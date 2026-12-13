@@ -26,7 +26,11 @@ import io.agentscope.core.state.Task;
 import io.agentscope.core.state.TaskContextState;
 import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.ToolParam;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -106,38 +110,23 @@ public class TodoTools {
                                             + " entirely.")
                     List<TodoItem> todos,
             AgentState state) {
+        return writeTodos(todos, state, false);
+    }
+
+    /** Compatibility entry point that renders the full structured checklist. */
+    public String todoWrite(List<TodoItem> todos, AgentState state) {
+        return ((TextBlock) writeTodos(todos, state, true).getOutput().get(0)).getText();
+    }
+
+    private ToolResultBlock writeTodos(List<TodoItem> todos, AgentState state, boolean checklist) {
         if (state == null) {
             return ToolResultBlock.error("agent state unavailable; cannot persist todo list.");
         }
-        List<TodoItem> items = todos == null ? List.of() : todos;
-
-        // Validate the single-in_progress invariant before mutating anything (reject, don't
-        // downgrade): the model is responsible for keeping exactly one active task.
-        int inProgress = 0;
-        for (TodoItem item : items) {
-            if (item == null) return ToolResultBlock.error("todos must not contain null items.");
-            Task.State parsed = parseState(item.getStatus());
-            if (parsed == null) {
-                return ToolResultBlock.error(
-                        "invalid status '"
-                                + item.getStatus()
-                                + "' for todo '"
-                                + safe(item.getContent())
-                                + "'. Allowed: pending, in_progress, completed.");
-            }
-            if (parsed == Task.State.IN_PROGRESS) {
-                inProgress++;
-            }
-            if (item.getContent() == null || item.getContent().isBlank()) {
-                return ToolResultBlock.error("every todo must have non-blank content.");
-            }
+        NormalizedTodos normalized = normalizeTodos(todos == null ? List.of() : todos);
+        if (normalized.error() != null) {
+            return ToolResultBlock.error(normalized.error());
         }
-        if (inProgress > 1) {
-            return ToolResultBlock.error(
-                    "at most one task may be in_progress at a time, but "
-                            + inProgress
-                            + " were provided. Keep exactly one in_progress.");
-        }
+        List<NormalizedTodo> items = normalized.items();
 
         TaskContextState ctx = state.getTasksContext();
         TaskContextState snapshot = ctx.snapshot();
@@ -149,22 +138,20 @@ public class TodoTools {
         }
 
         List<Task> rebuilt = new ArrayList<>(items.size());
-        for (TodoItem item : items) {
-            Task.State parsed = parseState(item.getStatus());
-            Task prior = byContent.get(item.getContent());
+        for (NormalizedTodo item : items) {
+            Task prior = byContent.get(item.content());
             Map<String, Object> metadata = new LinkedHashMap<>();
             if (prior != null && prior.getMetadata() != null) {
                 metadata.putAll(prior.getMetadata());
             }
-            String priority = normalizePriority(item.getPriority());
-            if (priority != null) {
-                metadata.put("priority", priority);
+            if (item.priority() != null) {
+                metadata.put("priority", item.priority());
             }
             Task.Builder b =
                     Task.builder()
-                            .subject(item.getContent())
-                            .description(item.getContent())
-                            .state(parsed)
+                            .subject(item.content())
+                            .description(item.content())
+                            .state(item.state())
                             .metadata(metadata.isEmpty() ? null : metadata);
             if (prior != null) {
                 b.id(prior.getId()).createdAt(prior.getCreatedAt());
@@ -173,22 +160,138 @@ public class TodoTools {
         }
 
         ctx.replaceTasks(rebuilt, snapshot.getRevision());
-
+        long revision = ctx.getRevision();
+        String text = checklist ? render(rebuilt) : receipt(revision, rebuilt);
         return ToolResultBlock.of(
-                        TextBlock.builder().text(render(rebuilt)).build(),
+                        TextBlock.builder().text(text).build(),
                         Map.of(
                                 "context.state_key",
                                 "tasksContext",
                                 "context.state_revision",
-                                ctx.getRevision(),
+                                revision,
                                 "context.representation",
-                                "full"))
+                                checklist ? "full" : "receipt",
+                                "context.args_digest",
+                                digest(items)))
                 .withState(ToolResultState.SUCCESS);
     }
 
-    /** Compatibility entry point that renders the structured update receipt. */
-    public String todoWrite(List<TodoItem> todos, AgentState state) {
-        return ((TextBlock) write(todos, state).getOutput().get(0)).getText();
+    /**
+     * Digest of the todo arguments a write accepted, or {@code null} for any other shape. Only the
+     * supplied fields take part, so nothing carried over from an earlier revision can make a
+     * replayed call look different from the one its receipt was issued for.
+     */
+    public static String argsDigest(Object todos) {
+        if (!(todos instanceof List<?> items)) {
+            return null;
+        }
+        NormalizedTodos normalized = normalizeTodos(items);
+        return normalized.error() != null ? null : digest(normalized.items());
+    }
+
+    private static String digest(List<NormalizedTodo> items) {
+        StringBuilder canonical = new StringBuilder();
+        for (NormalizedTodo item : items) {
+            appendField(canonical, item.state().name());
+            appendField(canonical, item.content());
+            appendField(canonical, item.priority());
+        }
+        try {
+            return HexFormat.of()
+                    .formatHex(
+                            MessageDigest.getInstance("SHA-256")
+                                    .digest(canonical.toString().getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 is not available", e);
+        }
+    }
+
+    /** Validates and normalizes candidate todo items once for both persistence and digests. */
+    private static NormalizedTodos normalizeTodos(List<?> items) {
+        // Validate the single-in_progress invariant before mutating anything (reject, don't
+        // downgrade): the model is responsible for keeping exactly one active task.
+        int inProgress = 0;
+        List<NormalizedTodo> normalized = new ArrayList<>(items.size());
+        for (Object item : items) {
+            if (item == null) {
+                return NormalizedTodos.invalid("todos must not contain null items.");
+            }
+            Object contentObj;
+            Object statusObj;
+            Object priorityObj;
+            if (item instanceof Map<?, ?> args) {
+                contentObj = args.get("content");
+                statusObj = args.get("status");
+                priorityObj = args.get("priority");
+            } else if (item instanceof TodoItem todo) {
+                contentObj = todo.getContent();
+                statusObj = todo.getStatus();
+                priorityObj = todo.getPriority();
+            } else {
+                return NormalizedTodos.invalid("todos items must be TodoItem or Map.");
+            }
+            if (!(contentObj == null || contentObj instanceof String)
+                    || !(statusObj == null || statusObj instanceof String)
+                    || !(priorityObj == null || priorityObj instanceof String)) {
+                return NormalizedTodos.invalid("todo fields must be strings.");
+            }
+            String content = (String) contentObj;
+            String status = (String) statusObj;
+            String priority = (String) priorityObj;
+            Task.State parsed = parseState(status);
+            if (parsed == null) {
+                return NormalizedTodos.invalid(
+                        "invalid status '"
+                                + status
+                                + "' for todo '"
+                                + safe(content)
+                                + "'. Allowed: pending, in_progress, completed.");
+            }
+            if (parsed == Task.State.IN_PROGRESS) {
+                inProgress++;
+            }
+            if (content == null || content.isBlank()) {
+                return NormalizedTodos.invalid("every todo must have non-blank content.");
+            }
+            normalized.add(new NormalizedTodo(content, parsed, normalizePriority(priority)));
+        }
+        if (inProgress > 1) {
+            return NormalizedTodos.invalid(
+                    "at most one task may be in_progress at a time, but "
+                            + inProgress
+                            + " were provided. Keep exactly one in_progress.");
+        }
+        return NormalizedTodos.ok(normalized);
+    }
+
+    private record NormalizedTodo(String content, Task.State state, String priority) {}
+
+    private record NormalizedTodos(List<NormalizedTodo> items, String error) {
+        static NormalizedTodos ok(List<NormalizedTodo> items) {
+            return new NormalizedTodos(items, null);
+        }
+
+        static NormalizedTodos invalid(String error) {
+            return new NormalizedTodos(null, error);
+        }
+    }
+
+    /** Appends {@code value} length-prefixed, or {@code -} for null, so no value can forge a field. */
+    private static void appendField(StringBuilder canonical, String value) {
+        if (value == null) {
+            canonical.append('-');
+        } else {
+            canonical.append(value.length()).append(':').append(value);
+        }
+    }
+
+    /** Formats the immutable tool receipt for a given task revision and list. */
+    public static String receipt(long revision, List<Task> tasks) {
+        if (tasks == null || tasks.isEmpty()) {
+            return "Todo list cleared (revision " + revision + ").";
+        }
+        long open = tasks.stream().filter(t -> t.getState() != Task.State.COMPLETED).count();
+        return "Todo list updated (revision " + revision + "; " + open + " open).";
     }
 
     public static String render(List<Task> tasks) {

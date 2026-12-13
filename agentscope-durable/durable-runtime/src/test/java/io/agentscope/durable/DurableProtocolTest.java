@@ -59,6 +59,33 @@ class DurableProtocolTest {
     }
 
     @Test
+    void usageRequiresAnUnambiguousScopeAndPositiveBudgets() {
+        var session = new SessionKey("tenant", "session");
+        var endpoint = DurableProtocol.Endpoint.USER;
+        DurableProtocol.request(endpoint, "getUsage", Map.of("session", session));
+        assertThrows(
+                DurableException.class,
+                () ->
+                        DurableProtocol.request(
+                                endpoint,
+                                "getUsage",
+                                Map.of("session", session, "turnId", "turn")));
+        assertThrows(
+                DurableException.class,
+                () ->
+                        DurableProtocol.request(
+                                endpoint,
+                                "getUsage",
+                                Map.of("session", session, "threadId", "main", "runId", "run")));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> DurableSettings.builder().maxTokensPerTurn(0).build());
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> DurableSettings.builder().maxModelCallsPerTurn(-1).build());
+    }
+
+    @Test
     void toolExecutionLookupRequiresExactlyOneSelector() {
         var session = new SessionKey("tenant", "session");
         var endpoint = DurableProtocol.Endpoint.USER;

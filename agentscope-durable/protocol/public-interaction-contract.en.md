@@ -3,7 +3,7 @@
 [中文](public-interaction-contract.md)
 
 Executable formats are in [schema.json](schema.json); the
-[Java usage guide](../../docs/dev/en/docs/harness/durable.md) covers application integration.
+[Java usage guide](../../docs/dev/en/docs/durable/index.md) covers application integration.
 Only the current contract is supported: no old entry points, conversion, dual protocol or
 compatibility paths. Reject version mismatches while preserving idempotency, fencing and recovery.
 
@@ -58,6 +58,9 @@ entries can appear on subsequent pages.
 | listTurns / history | session, threadId, cursor, limit | TurnPage / HistoryPage, Thread admission order / first-message order |
 | submit | session, threadId, requestId, input | TurnReceipt(thread, requestId, turnId) |
 | getTurn | session, threadId, turnId | TurnView |
+| getThreadState | session, threadId, name | Latest Thread-owned business value, definition version and revision, or null before its first write |
+| getUsage | session, optionally narrowed by threadId, turnId and runId | Calls, requests, retries and known tokens by provider, model and purpose, with tool reports kept separate |
+| getTaskGraph | session, threadId, turnId | Blockers, Runs, Steps, model calls, tool positions and delegation links at one committed revision |
 | getTurnProgress | session, threadId, turnId | TurnProgress with a consistent cursor, blockers and retained verification facts |
 | getJob | session, parent threadId, jobId, nullable turnId | JobView with the child Turn, waits and interaction IDs. Remote jobs include the last observed remote state and its confirmation flag |
 | listJobs | session, parent threadId, nullable status, cursor, limit | JobPage scoped to the originating Thread. Status filters local child Turns |
@@ -93,6 +96,10 @@ use `forkSession` for a new destination. It commits the Session and its baseline
 The original request can be retried against that destination after a lost response.
 Authorize namespace listings and every Session operation; fork
 checks source and target separately. Cursors do not replace authorization.
+
+`getUsage` reads a committed snapshot. `total` and `models` cover the same consumption.
+A `model.call.started` event with `collecting=true` receives a queued reply. The dispatch Run owns the call count and the receiving Run owns the reported tokens.
+`tools` counts each tool call once by name and takes the latest `usage` reported via `tool.call.updated`, separately from model totals.
 
 Model calls are diagnostic records under Run/Step, with no new scheduling or control object.
 `model.call.started/ended` describe logical calls; `model.request.started/usage/ended` describe

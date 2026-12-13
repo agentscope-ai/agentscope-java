@@ -4,13 +4,13 @@ description: Read messages and Run/Step facts, persist checkpoints and explicitl
 zh_link: /dev/zh/docs/harness/session-log
 ---
 
-HarnessAgent records execution facts and checkpoints in a native Thread journal by default. This supports continuous conversations, history and explicit recovery. Use [Durable](/dev/en/docs/harness/durable) for background queues, pause, persistent controls and autonomous takeover. A journal does not start a task scheduler.
+HarnessAgent records execution facts and checkpoints in a native Thread journal by default. This supports continuous conversations, history and explicit recovery. Use [Durable](/dev/en/docs/durable/index) for background queues, pause, persistent controls and autonomous takeover. A journal does not start a task scheduler.
 
 ## Choose the invocation model
 
 Direct `agent.call(input, ctx)` and `agent.streamEvents(input, ctx)` leave subscription and invocation lifetime to the application. Calls on the same Thread reuse context, while each new invocation gets a new Run. Native `turnId` may be absent; journaling does not create persistent tasks.
 
-Background applications obtain Sessions through `runtime` and submit Turns on the primary or another Thread. Controls target the Turn; Run/Step describe actual execution. The following assumes a Runtime configured using the [Durable guide](/dev/en/docs/harness/durable):
+Background applications obtain Sessions through `runtime` and submit Turns on the primary or another Thread. Controls target the Turn; Run/Step describe actual execution. The following assumes a Runtime configured using the [Durable guide](/dev/en/docs/durable/index):
 
 ```java
 var session = runtime.getSession(sessionKey);

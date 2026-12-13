@@ -28,6 +28,7 @@ import static org.mockito.Mockito.spy;
 
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.agent.test.MockModel;
+import io.agentscope.core.journal.InMemoryThreadJournalStore;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.state.InMemoryAgentStateStore;
@@ -314,6 +315,14 @@ class HarnessGatewayRuntimeContextMergeTest {
         assertEquals("s1", ctx.getSessionId());
     }
 
+    /**
+     * The agent runs on an ephemeral {@link InMemoryThreadJournalStore}: the test asserts which
+     * state slot the turn is persisted to, not journal persistence. On windows-latest, where the
+     * default workspace journal is SQLite, it took 0.39-1.48s when green against at most 0.23s on
+     * ubuntu, and #3304 (2026-12-03) and #3570 (2026-12-04) used up {@code block(TIMEOUT)} at
+     * 30.38s and 31.56s with no logged cause, while sibling classes on the default journal in the
+     * same jobs stayed near their medians. The journal is the suspected cause, not a proven one.
+     */
     @Test
     @DisplayName("a real follow-up turn persists state under (alice, s1), never an anonymous slot")
     void runSubagentPersistsTurnStateInOwningUserSlot() {
@@ -329,6 +338,7 @@ class HarnessGatewayRuntimeContextMergeTest {
                         .sysPrompt("be brief")
                         .model(new MockModel("done"))
                         .workspace(workspace.resolve("coder"))
+                        .threadJournalStore(new InMemoryThreadJournalStore())
                         .distributedStore(distributedStore)
                         .build();
         agents.add(subagent);

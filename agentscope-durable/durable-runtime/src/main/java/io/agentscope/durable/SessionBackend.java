@@ -137,6 +137,14 @@ public interface SessionBackend extends AutoCloseable {
 
     ThreadView createThread(ThreadSpec specification);
 
+    /** Read committed consumption in one scope. Model admission skips tool projections. */
+    DurableUsage usage(
+            SessionKey session, String threadId, String turnId, String runId, boolean includeTools);
+
+    TurnTaskGraph taskGraph(ThreadKey key, String turnId);
+
+    ThreadState.Stored threadState(ThreadKey key, String name);
+
     ThreadView thread(ThreadKey key);
 
     ThreadPage threads(SessionKey session, String cursor, int limit);
@@ -272,6 +280,20 @@ public interface SessionBackend extends AutoCloseable {
 
     default ClaimOutcome claimOutcome(TurnDispatch dispatch, String owner, Duration duration) {
         throw new UnsupportedOperationException("This backend does not host execution");
+    }
+
+    /** Claims using the recovery policy pinned when a Turn first starts. */
+    default ClaimOutcome claimOutcome(
+            ThreadKey thread, String owner, Duration duration, DurableTypes.RecoveryPolicy policy) {
+        return claimOutcome(thread, owner, duration);
+    }
+
+    default ClaimOutcome claimOutcome(
+            TurnDispatch dispatch,
+            String owner,
+            Duration duration,
+            DurableTypes.RecoveryPolicy policy) {
+        return claimOutcome(dispatch, owner, duration);
     }
 
     /** Indexed backlog of dispatches whose publication is not yet confirmed. */
@@ -480,6 +502,9 @@ public interface SessionBackend extends AutoCloseable {
     }
 
     void acceptResult(ThreadKey session, String executionId, ExecutionResult result);
+
+    /** Persist a nonterminal direct executor observation under the active Brain lease. */
+    void acceptResult(Lease lease, String executionId, ExecutionResult result);
 
     void signal(ThreadKey session, String turnId, Signal signal);
 

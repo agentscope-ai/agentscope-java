@@ -276,9 +276,9 @@ Spring Boot 完整示例见 `agentscope-examples/documentation/.../streaming/Str
 
 ## 会话应用的执行控制
 
-需要后台执行、持久任务排队和恢复时，使用 [Durable](/dev/zh/docs/harness/durable)。Core/Harness 负责单次调用和原生状态，不再提供第二套任务调度器。普通对话或自行管理 HITL 的应用仍可直接调用。
+需要后台执行、持久任务排队和恢复时，使用 [Durable](/dev/zh/docs/durable/index)。Core/Harness 负责单次调用和原生状态，不再提供第二套任务调度器。普通对话或自行管理 HITL 的应用仍可直接调用。
 
-通过 DurableSession 或 DurableThread 的 `submit` 创建 Turn；通过该 Turn 的 `steer`、`inject` 和 `respond` 补充信息或回答交互。Runtime 管理后台执行，前端通过 [Durable API](/dev/zh/docs/harness/durable) 读取公共快照和已提交事件。
+通过 DurableSession 或 DurableThread 的 `submit` 创建 Turn；通过该 Turn 的 `steer`、`inject` 和 `respond` 补充信息或回答交互。Runtime 管理后台执行，前端通过 [Durable API](/dev/zh/docs/durable/index) 读取公共快照和已提交事件。
 
 同一个会话选择直接调用或会话操作来驱动任务；只读历史查询可以共用。已经 `submit` 的任务应通过读取事件观察，不能再调用 `streamEvents` 来订阅它，否则会发起另一次执行。
 
@@ -403,7 +403,7 @@ Msg result = agent.call(List.of(new UserMessage("Hi.")), ctx).block();
 
 ## 人机交互
 
-下文展示直接调用时如何处理确认和外部结果，请求与答案沿用同一上下文。需要持久交互时，使用 [DurableTurn.respond](/dev/zh/docs/harness/durable) 并指定待办交互身份，由 Durable 续接所属 Turn。
+下文展示直接调用时如何处理确认和外部结果，请求与答案沿用同一上下文。需要持久交互时，使用 [DurableTurn.respond](/dev/zh/docs/durable/index) 并指定待办交互身份，由 Durable 续接所属 Turn。
 
 当智能体遇到以下两种情况时，会暂停执行并发出特殊事件：需要**用户确认**的工具调用（权限系统返回 ASK），或标记为**外部执行**的工具（结果必须来自智能体外部）。两种情况下，都可以通过把结果事件再次喂给 agent 的下一次 `call` 来恢复执行。
 
