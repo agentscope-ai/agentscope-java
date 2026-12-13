@@ -82,6 +82,10 @@ public class StudioMessageHook implements Hook {
      */
     @Override
     public <T extends HookEvent> Mono<T> onEvent(T event) {
+        return Mono.defer(() -> forwardEvent(event));
+    }
+
+    private <T extends HookEvent> Mono<T> forwardEvent(T event) {
         if (event instanceof PostCallEvent) {
             PostCallEvent e = (PostCallEvent) event;
             // Get the agent's output message

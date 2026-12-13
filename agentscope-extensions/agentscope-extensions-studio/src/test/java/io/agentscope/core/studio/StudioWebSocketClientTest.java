@@ -91,6 +91,27 @@ class StudioWebSocketClientTest {
     }
 
     @Test
+    void testCloseDisconnectsSocketWhileConnectionIsPending() {
+        Socket socket = Mockito.mock(Socket.class);
+        StudioWebSocketClient pending = new StudioWebSocketClient(config, socket);
+
+        pending.close();
+
+        Mockito.verify(socket).disconnect();
+        Mockito.verify(socket).close();
+    }
+
+    @Test
+    void testConnectAfterCloseDoesNotCreateSocket() {
+        client.close();
+
+        StepVerifier.create(client.connect())
+                .expectError(IllegalStateException.class)
+                .verify(Duration.ofSeconds(2));
+        assertFalse(client.isConnected());
+    }
+
+    @Test
     @DisplayName("waitForInput should create pending request")
     void testWaitForInput() {
         String requestId = "test-request-123";

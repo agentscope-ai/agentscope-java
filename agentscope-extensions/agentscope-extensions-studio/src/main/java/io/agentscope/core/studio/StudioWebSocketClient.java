@@ -50,6 +50,7 @@ public class StudioWebSocketClient {
 
     private final StudioConfig config;
     private Socket socket;
+    private boolean closed;
     private final Map<String, Sinks.One<UserInputData>> pendingRequests = new ConcurrentHashMap<>();
 
     /**
@@ -84,52 +85,58 @@ public class StudioWebSocketClient {
         return Mono.<Void>create(
                         sink -> {
                             try {
-                                // Configure Socket.IO options
-                                IO.Options options = new IO.Options();
-                                options.forceNew = true;
-                                options.reconnection = true;
-                                options.reconnectionAttempts = config.getReconnectAttempts();
-                                options.reconnectionDelay = config.getReconnectDelay().toMillis();
-                                options.reconnectionDelayMax =
-                                        config.getReconnectMaxDelay().toMillis();
+                                synchronized (this) {
+                                    if (closed) {
+                                        throw new IllegalStateException(
+                                                "Studio WebSocket client is closed");
+                                    }
+                                    // Configure Socket.IO options
+                                    IO.Options options = new IO.Options();
+                                    options.forceNew = true;
+                                    options.reconnection = true;
+                                    options.reconnectionAttempts = config.getReconnectAttempts();
+                                    options.reconnectionDelay =
+                                            config.getReconnectDelay().toMillis();
+                                    options.reconnectionDelayMax =
+                                            config.getReconnectMaxDelay().toMillis();
 
-                                // Set authentication credentials
-                                Map<String, String> auth = new HashMap<>();
-                                auth.put("run_id", config.getRunId());
-                                options.auth = auth;
+                                    // Set authentication credentials
+                                    Map<String, String> auth = new HashMap<>();
+                                    auth.put("run_id", config.getRunId());
+                                    options.auth = auth;
 
-                                // Connect to /python namespace
-                                String socketUrl = config.getStudioUrl() + "/python";
-                                socket = IO.socket(socketUrl, options);
+                                    // Connect to /python namespace
+                                    String socketUrl = config.getStudioUrl() + "/python";
+                                    socket = IO.socket(socketUrl, options);
 
-                                // Use one-time listeners for connection result
-                                socket.once(
-                                        Socket.EVENT_CONNECT,
-                                        args -> {
-                                            logger.info(
-                                                    "Connected to Studio WebSocket (/python"
-                                                            + " namespace) with run_id: {}",
-                                                    config.getRunId());
-                                            sink.success();
-                                        });
+                                    // Use one-time listeners for connection result
+                                    socket.once(
+                                            Socket.EVENT_CONNECT,
+                                            args -> {
+                                                logger.info(
+                                                        "Connected to Studio WebSocket (/python"
+                                                                + " namespace) with run_id: {}",
+                                                        config.getRunId());
+                                                sink.success();
+                                            });
 
-                                socket.once(
-                                        Socket.EVENT_CONNECT_ERROR,
-                                        args -> {
-                                            logger.error(
-                                                    "Failed to connect to Studio WebSocket: {}",
-                                                    Arrays.toString(args));
-                                            sink.error(
-                                                    new RuntimeException(
-                                                            "WebSocket connection failed"));
-                                        });
+                                    socket.once(
+                                            Socket.EVENT_CONNECT_ERROR,
+                                            args -> {
+                                                logger.error(
+                                                        "Failed to connect to Studio WebSocket: {}",
+                                                        Arrays.toString(args));
+                                                sink.error(
+                                                        new RuntimeException(
+                                                                "WebSocket connection failed"));
+                                            });
 
-                                // Register ongoing event handlers
-                                setupEventHandlers();
+                                    // Register ongoing event handlers
+                                    setupEventHandlers();
 
-                                // Connect
-                                socket.connect();
-
+                                    // Connect
+                                    socket.connect();
+                                }
                             } catch (URISyntaxException e) {
                                 sink.error(
                                         new RuntimeException(
@@ -340,8 +347,9 @@ public class StudioWebSocketClient {
     /**
      * Closes the WebSocket connection and releases resources.
      */
-    public void close() {
-        if (socket != null && socket.connected()) {
+    public synchronized void close() {
+        closed = true;
+        if (socket != null) {
             socket.disconnect();
             socket.close();
         }
@@ -352,7 +360,7 @@ public class StudioWebSocketClient {
      *
      * @return true if connected, false otherwise
      */
-    public boolean isConnected() {
+    public synchronized boolean isConnected() {
         return socket != null && socket.connected();
     }
 

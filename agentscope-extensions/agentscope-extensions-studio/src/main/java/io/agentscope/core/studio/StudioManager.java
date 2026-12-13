@@ -43,7 +43,6 @@ import reactor.core.publisher.Mono;
  * ReActAgent agent = ReActAgent.builder()
  *     .name("Assistant")
  *     .model(model)
- *     .hook(new StudioMessageHook(StudioManager.getClient()))
  *     .build();
  *
  * // Agent calls automatically send messages to Studio
@@ -131,9 +130,8 @@ public class StudioManager {
      * Registers the Studio message hook, reusing one instance so agents that copied it earlier
      * follow client changes instead of going stale.
      */
-    static synchronized void registerMessageHook() {
-        StudioClient current = client;
-        if (current == null) {
+    static synchronized void registerMessageHook(StudioClient current) {
+        if (current == null || client != current) {
             return;
         }
         if (messageHook == null) {
@@ -143,6 +141,16 @@ public class StudioManager {
         }
         if (!AgentBase.hasSystemHook(messageHook)) {
             AgentBase.addSystemHook(messageHook);
+        }
+    }
+
+    private static synchronized void cleanupInitialization(
+            StudioClient initializedClient, StudioWebSocketClient initializedWsClient) {
+        if (client == initializedClient) {
+            shutdown();
+        } else {
+            initializedClient.shutdown();
+            initializedWsClient.close();
         }
     }
 
@@ -236,55 +244,79 @@ public class StudioManager {
          * @return A Mono that completes when initialization succeeds
          */
         public Mono<Void> initialize() {
-            return Mono.fromRunnable(
+            return Mono.defer(
                             () -> {
-                                // Build configuration
-                                config = configBuilder.build();
-
-                                // Create clients
-                                client = new StudioClient(config);
-                                wsClient = new StudioWebSocketClient(config);
-                            })
-                    .then(
-                            Mono.defer(
-                                    () ->
-                                            // Register run with Studio
-                                            client.registerRun()
-                                                    .doOnSuccess(
-                                                            v ->
-                                                                    logger.info(
-                                                                            "Registered run with"
-                                                                                    + " Studio: {}",
-                                                                            config.getRunId()))))
-                    .then(
-                            Mono.defer(
-                                    () ->
-                                            // Connect WebSocket
-                                            wsClient.connect()
-                                                    .doOnSuccess(
-                                                            v ->
-                                                                    logger.info(
-                                                                            "Studio integration"
-                                                                                + " initialized"
-                                                                                + " successfully"))))
-                    .doOnSuccess((v) -> registerMessageHook())
-                    .doOnSuccess(
-                            (v) -> {
-                                String traceEndpoint =
-                                        URI.create(config.getStudioUrl()).getPath() + "/v1/traces";
-                                if (config.getTracingUrl() != null) {
-                                    traceEndpoint = config.getTracingUrl();
+                                StudioConfig initializedConfig = configBuilder.build();
+                                StudioClient initializedClient =
+                                        new StudioClient(initializedConfig);
+                                StudioWebSocketClient initializedWsClient =
+                                        new StudioWebSocketClient(initializedConfig);
+                                synchronized (StudioManager.class) {
+                                    config = initializedConfig;
+                                    client = initializedClient;
+                                    wsClient = initializedWsClient;
                                 }
-                                TracerRegistry.register(
-                                        TelemetryTracer.builder().endpoint(traceEndpoint).build());
+                                return initializedClient
+                                        .registerRun()
+                                        .doOnSuccess(
+                                                v ->
+                                                        logger.info(
+                                                                "Registered run with Studio: {}",
+                                                                initializedConfig.getRunId()))
+                                        .then(
+                                                Mono.defer(
+                                                        () -> {
+                                                            synchronized (StudioManager.class) {
+                                                                if (client != initializedClient) {
+                                                                    return Mono.empty();
+                                                                }
+                                                            }
+                                                            return initializedWsClient.connect();
+                                                        }))
+                                        .doOnSuccess(
+                                                v -> {
+                                                    synchronized (StudioManager.class) {
+                                                        if (client != initializedClient) {
+                                                            cleanupInitialization(
+                                                                    initializedClient,
+                                                                    initializedWsClient);
+                                                            return;
+                                                        }
+                                                        registerMessageHook(initializedClient);
+                                                        String traceEndpoint =
+                                                                URI.create(
+                                                                                        initializedConfig
+                                                                                                .getStudioUrl())
+                                                                                .getPath()
+                                                                        + "/v1/traces";
+                                                        if (initializedConfig.getTracingUrl()
+                                                                != null) {
+                                                            traceEndpoint =
+                                                                    initializedConfig
+                                                                            .getTracingUrl();
+                                                        }
+                                                        TracerRegistry.register(
+                                                                TelemetryTracer.builder()
+                                                                        .endpoint(traceEndpoint)
+                                                                        .build());
+                                                        logger.info(
+                                                                "Studio integration initialized"
+                                                                        + " successfully");
+                                                    }
+                                                })
+                                        .doOnCancel(
+                                                () ->
+                                                        cleanupInitialization(
+                                                                initializedClient,
+                                                                initializedWsClient))
+                                        .onErrorResume(
+                                                e -> {
+                                                    cleanupInitialization(
+                                                            initializedClient, initializedWsClient);
+                                                    return Mono.error(e);
+                                                });
                             })
-                    .doOnError(e -> logger.error("Failed to initialize Studio", e))
-                    .onErrorResume(
-                            e -> {
-                                // Clean up on error
-                                shutdown();
-                                return Mono.error(e);
-                            });
+                    .doOnError(e -> logger.error("Failed to initialize Studio", e));
         }
     }
 }

@@ -20,8 +20,10 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -34,12 +36,32 @@ import io.agentscope.core.interruption.InterruptContext;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.tracing.Tracer;
+import io.agentscope.core.tracing.TracerRegistry;
+import io.agentscope.core.util.JsonUtils;
+import io.socket.client.Manager;
+import io.socket.client.Socket;
 import java.lang.reflect.Field;
+import java.time.Duration;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import okhttp3.mockwebserver.Dispatcher;
+import okhttp3.mockwebserver.MockResponse;
+import okhttp3.mockwebserver.MockWebServer;
+import okhttp3.mockwebserver.RecordedRequest;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedConstruction;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
+import reactor.core.scheduler.Schedulers;
 import reactor.test.StepVerifier;
 
 @DisplayName("StudioManager Tests")
@@ -152,8 +174,8 @@ class StudioManagerTest {
         long before = countStudioHooks(hooks);
         setClient(mock(StudioClient.class));
 
-        StudioManager.registerMessageHook();
-        StudioManager.registerMessageHook();
+        StudioManager.registerMessageHook(StudioManager.getClient());
+        StudioManager.registerMessageHook(StudioManager.getClient());
 
         assertEquals(before + 1, countStudioHooks(hooks));
 
@@ -170,7 +192,7 @@ class StudioManagerTest {
         setClient(mock(StudioClient.class));
 
         StudioManager.shutdown();
-        StudioManager.registerMessageHook();
+        StudioManager.registerMessageHook(StudioManager.getClient());
 
         assertEquals(before, countStudioHooks(hooks));
     }
@@ -181,7 +203,7 @@ class StudioManagerTest {
         StudioClient client = mock(StudioClient.class);
         when(client.pushMessage(any(Msg.class))).thenReturn(Mono.empty());
         setClient(client);
-        StudioManager.registerMessageHook();
+        StudioManager.registerMessageHook(StudioManager.getClient());
         StudioMessageHook agentHook = studioHookOf(new TestAgent());
 
         StudioManager.shutdown();
@@ -196,14 +218,14 @@ class StudioManagerTest {
     void testRegisterMessageHookReusesHookAndUpdatesClient() throws Exception {
         StudioClient first = mock(StudioClient.class);
         setClient(first);
-        StudioManager.registerMessageHook();
+        StudioManager.registerMessageHook(StudioManager.getClient());
         StudioMessageHook hook = singleStudioHook();
         long count = countStudioHooks(systemHooks());
 
         StudioClient second = mock(StudioClient.class);
         when(second.pushMessage(any(Msg.class))).thenReturn(Mono.empty());
         setClient(second);
-        StudioManager.registerMessageHook();
+        StudioManager.registerMessageHook(StudioManager.getClient());
 
         assertEquals(count, countStudioHooks(systemHooks()));
         assertSame(hook, singleStudioHook());
@@ -219,14 +241,355 @@ class StudioManagerTest {
     @DisplayName("registerMessageHook() should restore a hook removed from the registry")
     void testRegisterMessageHookAfterExplicitRemoval() throws Exception {
         setClient(mock(StudioClient.class));
-        StudioManager.registerMessageHook();
+        StudioManager.registerMessageHook(StudioManager.getClient());
         StudioMessageHook hook = singleStudioHook();
 
         AgentBase.removeSystemHook(hook);
-        StudioManager.registerMessageHook();
+        StudioManager.registerMessageHook(StudioManager.getClient());
 
         assertSame(hook, singleStudioHook());
         assertSame(hook, studioHookOf(new TestAgent()));
+    }
+
+    @Test
+    void testOlderInitializationDoesNotBindPendingClient() throws Exception {
+        try (LocalStudio first = new LocalStudio();
+                LocalStudio older = new LocalStudio();
+                LocalStudio newer = new LocalStudio()) {
+            CompletableFuture<Void> firstInit = first.initialize();
+            first.acknowledgeConnection();
+            firstInit.get(5, TimeUnit.SECONDS);
+            String firstRunId = StudioManager.getConfig().getRunId();
+            Tracer firstTracer = TracerRegistry.get();
+            TestAgent agent = new TestAgent();
+
+            CompletableFuture<Void> olderInit = older.initialize();
+            CompletableFuture<Void> newerInit = newer.initialize();
+            String newerRunId = StudioManager.getConfig().getRunId();
+
+            older.acknowledgeConnection();
+            olderInit.get(5, TimeUnit.SECONDS);
+            assertSame(firstTracer, TracerRegistry.get());
+            older.assertDisconnected();
+            agent.call(postCallEvent().getFinalMessage()).block(Duration.ofSeconds(5));
+            first.assertMessageRunId(firstRunId);
+            assertEquals(0, newer.messages.size());
+
+            newer.acknowledgeConnection();
+            newerInit.get(5, TimeUnit.SECONDS);
+            agent.call(postCallEvent().getFinalMessage()).block(Duration.ofSeconds(5));
+            newer.assertMessageRunId(newerRunId);
+        }
+    }
+
+    @Test
+    void testOlderFailureDoesNotShutDownNewerInitialization() throws Exception {
+        try (LocalStudio older = new LocalStudio();
+                LocalStudio newer = new LocalStudio()) {
+            CompletableFuture<Void> olderInit = older.initialize();
+            CompletableFuture<Void> newerInit = newer.initialize();
+            StudioClient newerClient = StudioManager.getClient();
+            String newerRunId = StudioManager.getConfig().getRunId();
+            newer.acknowledgeConnection();
+            newerInit.get(5, TimeUnit.SECONDS);
+            Tracer newerTracer = TracerRegistry.get();
+            TestAgent agent = new TestAgent();
+
+            older.rejectConnection();
+            StepVerifier.create(Mono.fromFuture(olderInit)).expectError().verify();
+
+            assertSame(newerClient, StudioManager.getClient());
+            assertSame(newerTracer, TracerRegistry.get());
+            older.assertDisconnected();
+            agent.call(postCallEvent().getFinalMessage()).block(Duration.ofSeconds(5));
+            newer.assertMessageRunId(newerRunId);
+        }
+    }
+
+    @Test
+    void testOlderSuccessDoesNotReplaceCompletedNewerInitialization() throws Exception {
+        try (LocalStudio older = new LocalStudio();
+                LocalStudio newer = new LocalStudio()) {
+            CompletableFuture<Void> olderInit = older.initialize();
+            CompletableFuture<Void> newerInit = newer.initialize();
+            StudioClient newerClient = StudioManager.getClient();
+            String newerRunId = StudioManager.getConfig().getRunId();
+            newer.acknowledgeConnection();
+            newerInit.get(5, TimeUnit.SECONDS);
+            Tracer newerTracer = TracerRegistry.get();
+            TestAgent agent = new TestAgent();
+
+            older.acknowledgeConnection();
+            olderInit.get(5, TimeUnit.SECONDS);
+
+            assertSame(newerClient, StudioManager.getClient());
+            assertSame(newerTracer, TracerRegistry.get());
+            older.assertDisconnected();
+            agent.call(postCallEvent().getFinalMessage()).block(Duration.ofSeconds(5));
+            newer.assertMessageRunId(newerRunId);
+            assertEquals(0, older.messages.size());
+        }
+    }
+
+    @Test
+    void testOlderCancellationDoesNotShutDownNewerInitialization() throws Exception {
+        try (LocalStudio older = new LocalStudio();
+                LocalStudio newer = new LocalStudio()) {
+            CompletableFuture<Void> olderInit = older.initialize();
+            CompletableFuture<Void> newerInit = newer.initialize();
+            StudioClient newerClient = StudioManager.getClient();
+            String newerRunId = StudioManager.getConfig().getRunId();
+            newer.acknowledgeConnection();
+            newerInit.get(5, TimeUnit.SECONDS);
+            Tracer newerTracer = TracerRegistry.get();
+            TestAgent agent = new TestAgent();
+
+            assertTrue(olderInit.cancel(true));
+
+            assertSame(newerClient, StudioManager.getClient());
+            assertSame(newerTracer, TracerRegistry.get());
+            older.assertDisconnected();
+            agent.call(postCallEvent().getFinalMessage()).block(Duration.ofSeconds(5));
+            newer.assertMessageRunId(newerRunId);
+        }
+    }
+
+    @Test
+    void testCurrentCancellationDeactivatesExistingAgentHook() throws Exception {
+        try (LocalStudio first = new LocalStudio();
+                LocalStudio pending = new LocalStudio()) {
+            CompletableFuture<Void> firstInit = first.initialize();
+            first.acknowledgeConnection();
+            firstInit.get(5, TimeUnit.SECONDS);
+            TestAgent agent = new TestAgent();
+            CompletableFuture<Void> pendingInit = pending.initialize();
+
+            assertTrue(pendingInit.cancel(true));
+            pending.assertDisconnected();
+
+            assertNull(StudioManager.getClient());
+            assertNull(StudioManager.getConfig());
+            assertEquals(0, countStudioHooks(systemHooks()));
+            agent.call(postCallEvent().getFinalMessage()).block(Duration.ofSeconds(5));
+            assertEquals(0, first.messages.size());
+            assertEquals(0, pending.messages.size());
+        }
+    }
+
+    @Test
+    void testInitializationCompletionAfterShutdownDoesNotRestoreHook() throws Exception {
+        Sinks.One<Void> connection = Sinks.one();
+        try (LocalStudio studio = new LocalStudio();
+                MockedConstruction<StudioWebSocketClient> clients =
+                        mockConstruction(
+                                StudioWebSocketClient.class,
+                                (ws, context) ->
+                                        when(ws.connect()).thenReturn(connection.asMono()))) {
+            CompletableFuture<Void> initialization = studio.initialization().toFuture();
+            StudioManager.shutdown();
+            connection.tryEmitEmpty();
+            initialization.get(5, TimeUnit.SECONDS);
+            verify(clients.constructed().get(0), org.mockito.Mockito.atLeastOnce()).close();
+
+            assertNull(StudioManager.getClient());
+            assertEquals(0, countStudioHooks(systemHooks()));
+            new TestAgent().call(postCallEvent().getFinalMessage()).block(Duration.ofSeconds(5));
+            assertEquals(0, studio.messages.size());
+        }
+    }
+
+    @Test
+    void testHttpRegistrationCompletionAfterShutdownDoesNotConnect() throws Exception {
+        try (LocalStudio studio = new LocalStudio(true)) {
+            CompletableFuture<Void> initialization = studio.initializeWithPendingRegistration();
+            StudioManager.shutdown();
+
+            studio.acknowledgeConnection();
+            studio.releaseRegistration.countDown();
+            initialization.get(5, TimeUnit.SECONDS);
+
+            assertEquals(0, studio.socketRequests.get());
+            assertNull(StudioManager.getClient());
+            assertEquals(0, countStudioHooks(systemHooks()));
+        }
+    }
+
+    @Test
+    void testSupersededHttpRegistrationDoesNotConnect() throws Exception {
+        try (LocalStudio older = new LocalStudio(true);
+                LocalStudio newer = new LocalStudio()) {
+            CompletableFuture<Void> olderInit = older.initializeWithPendingRegistration();
+            CompletableFuture<Void> newerInit = newer.initialize();
+            StudioClient newerClient = StudioManager.getClient();
+            newer.acknowledgeConnection();
+            newerInit.get(5, TimeUnit.SECONDS);
+
+            older.acknowledgeConnection();
+            older.releaseRegistration.countDown();
+            olderInit.get(5, TimeUnit.SECONDS);
+
+            assertEquals(0, older.socketRequests.get());
+            assertSame(newerClient, StudioManager.getClient());
+        }
+    }
+
+    @Test
+    void testConnectionTimeoutReleasesPendingSocket() throws Exception {
+        try (LocalStudio pending = new LocalStudio()) {
+            CompletableFuture<Void> initialization = pending.initialize();
+
+            StepVerifier.create(Mono.fromFuture(initialization))
+                    .expectError(java.util.concurrent.TimeoutException.class)
+                    .verify(Duration.ofSeconds(15));
+
+            pending.assertDisconnected();
+            assertNull(StudioManager.getClient());
+            assertEquals(0, countStudioHooks(systemHooks()));
+        }
+    }
+
+    private static final class LocalStudio implements AutoCloseable {
+        private final MockWebServer server = new MockWebServer();
+        private final CountDownLatch registrationRequested = new CountDownLatch(1);
+        private final CountDownLatch releaseRegistration = new CountDownLatch(1);
+        private final AtomicInteger socketRequests = new AtomicInteger();
+        private final CountDownLatch connectionRequested = new CountDownLatch(1);
+        private final CountDownLatch connectionClosed = new CountDownLatch(1);
+        private final BlockingQueue<String> packets = new LinkedBlockingQueue<>();
+        private final BlockingQueue<String> messages = new LinkedBlockingQueue<>();
+        private StudioClient client;
+        private StudioWebSocketClient wsClient;
+        private volatile boolean closed;
+
+        LocalStudio() throws Exception {
+            this(false);
+        }
+
+        LocalStudio(boolean holdRegistration) throws Exception {
+            server.setDispatcher(
+                    new Dispatcher() {
+                        @Override
+                        public MockResponse dispatch(RecordedRequest request)
+                                throws InterruptedException {
+                            String path = request.getRequestUrl().encodedPath();
+                            if (path.equals("/trpc/registerRun")) {
+                                registrationRequested.countDown();
+                                if (holdRegistration
+                                        && !releaseRegistration.await(5, TimeUnit.SECONDS)) {
+                                    return new MockResponse().setResponseCode(504);
+                                }
+                                return new MockResponse().setBody("{}");
+                            }
+                            if (path.equals("/v1/traces")) {
+                                return new MockResponse().setBody("{}");
+                            }
+                            if (path.equals("/trpc/pushMessage")) {
+                                messages.add(request.getBody().readUtf8());
+                                return new MockResponse().setBody("{}");
+                            }
+                            if (!path.equals("/socket.io/")) {
+                                return new MockResponse().setResponseCode(404);
+                            }
+                            socketRequests.incrementAndGet();
+                            if ("POST".equals(request.getMethod())) {
+                                String packet = request.getBody().readUtf8();
+                                if (packet.startsWith("40/python,")) {
+                                    connectionRequested.countDown();
+                                }
+                                return new MockResponse().setBody("ok");
+                            }
+                            if (request.getRequestUrl().queryParameter("sid") == null) {
+                                return new MockResponse()
+                                        .setBody(
+                                                "0{\"sid\":\"test-session\",\"upgrades\":[],"
+                                                        + "\"pingInterval\":25000,"
+                                                        + "\"pingTimeout\":20000}");
+                            }
+                            if (closed) {
+                                return new MockResponse().setBody("1");
+                            }
+                            String packet = packets.poll(5, TimeUnit.SECONDS);
+                            return new MockResponse().setBody(packet == null ? "2" : packet);
+                        }
+                    });
+            server.start();
+        }
+
+        Mono<Void> initialization() {
+            return StudioManager.init()
+                    .studioUrl(server.url("").toString().replaceAll("/$", ""))
+                    .tracingUrl(server.url("/v1/traces").toString())
+                    .project("test")
+                    .runName("test")
+                    .maxRetries(0)
+                    .reconnectAttempts(0)
+                    .initialize();
+        }
+
+        CompletableFuture<Void> initializeWithPendingRegistration() throws Exception {
+            CompletableFuture<Void> result =
+                    initialization().subscribeOn(Schedulers.boundedElastic()).toFuture();
+            assertTrue(registrationRequested.await(5, TimeUnit.SECONDS));
+            client = StudioManager.getClient();
+            wsClient = StudioManager.getWebSocketClient();
+            return result;
+        }
+
+        CompletableFuture<Void> initialize() throws Exception {
+            CompletableFuture<Void> result = initialization().toFuture();
+            client = StudioManager.getClient();
+            wsClient = StudioManager.getWebSocketClient();
+            assertTrue(
+                    connectionRequested.await(5, TimeUnit.SECONDS),
+                    "Socket.IO namespace connection was not requested");
+            Field socketField = StudioWebSocketClient.class.getDeclaredField("socket");
+            socketField.setAccessible(true);
+            Socket socket = (Socket) socketField.get(wsClient);
+            Field engineField = Manager.class.getDeclaredField("engine");
+            engineField.setAccessible(true);
+            io.socket.engineio.client.Socket engine =
+                    (io.socket.engineio.client.Socket) engineField.get(socket.io());
+            engine.once(
+                    io.socket.engineio.client.Socket.EVENT_CLOSE,
+                    args -> connectionClosed.countDown());
+            return result;
+        }
+
+        void assertDisconnected() throws Exception {
+            assertTrue(
+                    connectionClosed.await(5, TimeUnit.SECONDS),
+                    "Socket.IO connection was not closed");
+            assertFalse(wsClient.isConnected());
+        }
+
+        void acknowledgeConnection() {
+            packets.add("40/python,{\"sid\":\"test-namespace\"}");
+        }
+
+        void rejectConnection() {
+            packets.add("44/python,{\"message\":\"connection rejected\"}");
+        }
+
+        void assertMessageRunId(String runId) throws Exception {
+            String message = messages.poll(2, TimeUnit.SECONDS);
+            assertNotNull(message, "Agent did not forward its message to the expected Studio");
+            assertEquals(runId, JsonUtils.getJsonCodec().fromJson(message, Map.class).get("runId"));
+        }
+
+        @Override
+        public void close() throws Exception {
+            releaseRegistration.countDown();
+            StudioManager.shutdown();
+            closed = true;
+            packets.offer("1");
+            if (wsClient != null) {
+                wsClient.close();
+            }
+            if (client != null) {
+                client.shutdown();
+            }
+            server.shutdown();
+        }
     }
 
     private static StudioMessageHook singleStudioHook() throws Exception {
@@ -262,7 +625,7 @@ class StudioManagerTest {
 
         @Override
         protected Mono<Msg> doCall(List<Msg> msgs) {
-            return Mono.empty();
+            return Mono.just(msgs.get(0));
         }
 
         @Override
