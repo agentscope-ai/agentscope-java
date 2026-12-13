@@ -44,6 +44,8 @@ Flux<ChatCompletionsChunk> stream = adapter.stream(agent, request);
 
 ## 消息内容
 
+消息转换器识别请求角色时不区分大小写。响应始终使用协议规定的小写角色名，不受服务端区域设置影响。
+
 `messages[].content` 支持 OpenAI 协议的两种写法：字符串，或 content part 数组。数组里的每个 part 按顺序转成一个 AgentScope 内容块：
 
 | content part | 转换结果 |

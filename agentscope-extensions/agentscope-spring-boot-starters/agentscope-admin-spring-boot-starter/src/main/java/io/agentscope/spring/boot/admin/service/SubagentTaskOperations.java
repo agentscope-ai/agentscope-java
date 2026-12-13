@@ -22,6 +22,7 @@ import io.agentscope.harness.agent.subagent.task.TaskStatus;
 import io.agentscope.spring.boot.admin.dto.SubagentTaskView;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import org.springframework.beans.factory.ObjectProvider;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
@@ -83,7 +84,7 @@ public final class SubagentTaskOperations {
     private static TaskStatus parseStatus(String raw) {
         if (raw == null || raw.isBlank()) return null;
         try {
-            return TaskStatus.valueOf(raw.trim().toUpperCase());
+            return TaskStatus.valueOf(raw.trim().toUpperCase(Locale.ROOT));
         } catch (IllegalArgumentException e) {
             return null;
         }

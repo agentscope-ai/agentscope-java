@@ -32,6 +32,7 @@ import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.URLSource;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.stream.Collectors;
@@ -262,7 +263,7 @@ public class ChatMessageConverter {
      * @throws IllegalArgumentException if the role is not supported
      */
     private MsgRole convertRole(String roleStr) {
-        return switch (roleStr.toLowerCase()) {
+        return switch (roleStr.toLowerCase(Locale.ROOT)) {
             case "user" -> MsgRole.USER;
             case "assistant" -> MsgRole.ASSISTANT;
             case "system" -> MsgRole.SYSTEM;

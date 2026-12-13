@@ -44,6 +44,8 @@ The adapter converts AgentScope's `Event` stream (including `REASONING` and `TOO
 
 ## Message content
 
+The message converter recognizes request roles regardless of case. Responses use lowercase role names regardless of the server's locale.
+
 `messages[].content` accepts both forms of the OpenAI API: a string, or an array of content parts. Each part becomes one AgentScope content block, in order:
 
 | Content part | Converted to |

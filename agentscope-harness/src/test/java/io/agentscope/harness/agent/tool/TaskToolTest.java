@@ -16,6 +16,8 @@
 package io.agentscope.harness.agent.tool;
 
 import static io.agentscope.harness.agent.tool.ToolResultAssertions.assertText;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -32,17 +34,76 @@ import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.tool.ToolkitConfig;
 import io.agentscope.harness.agent.subagent.task.BackgroundTask;
 import io.agentscope.harness.agent.subagent.task.TaskRepository;
+import io.agentscope.harness.agent.subagent.task.TaskStatus;
 import java.time.Duration;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.parallel.Isolated;
 
+@Isolated
 class TaskToolTest {
     private final RuntimeContext context = RuntimeContext.empty();
     private final TaskRepository repository = mock(TaskRepository.class);
     private final TaskTool tool = new TaskTool(repository);
+
+    @Test
+    void runningFilterAndStatusTextAreStableUnderTurkishLocale() {
+        String session = context.getSessionId();
+        var running = new BackgroundTask("running-task", "agent", new CompletableFuture<>());
+        var completed =
+                new BackgroundTask(
+                        "completed-task", "agent", CompletableFuture.completedFuture("done"));
+        var failed =
+                new BackgroundTask(
+                        "failed-task",
+                        "agent",
+                        CompletableFuture.failedFuture(new IllegalStateException()));
+        when(repository.listTasks(context, session, TaskStatus.RUNNING))
+                .thenReturn(List.of(running));
+        when(repository.listTasks(context, session, null)).thenReturn(List.of(running, completed));
+        when(repository.getTask(context, session, "running-task")).thenReturn(running);
+        when(repository.getTask(context, session, "failed-task")).thenReturn(failed);
+
+        Locale original = Locale.getDefault();
+        Locale display = Locale.getDefault(Locale.Category.DISPLAY);
+        Locale format = Locale.getDefault(Locale.Category.FORMAT);
+        try {
+            Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+            String filtered =
+                    assertText(tool.taskList(context, " running "), ToolResultState.SUCCESS);
+            assertTrue(filtered.contains("task_id: running-task"), filtered);
+            assertFalse(filtered.contains("task_id: completed-task"), filtered);
+            assertTrue(filtered.contains("status: running"), filtered);
+
+            for (String unfiltered : new String[] {null, " ", "all"}) {
+                String output =
+                        assertText(tool.taskList(context, unfiltered), ToolResultState.SUCCESS);
+                assertTrue(output.contains("task_id: completed-task"), output);
+            }
+            String details =
+                    assertText(
+                            tool.taskOutput(context, "running-task", false, null),
+                            ToolResultState.SUCCESS);
+            assertTrue(details.contains("\nstatus: Running\n"), details);
+            String cancel =
+                    assertText(tool.taskCancel(context, "failed-task"), ToolResultState.SUCCESS);
+            assertTrue(cancel.contains("\nstatus: failed\n"), cancel);
+
+            when(repository.listTasks(context, session, TaskStatus.RUNNING)).thenReturn(List.of());
+            assertEquals(
+                    "No background tasks tracked with status 'running'.",
+                    assertText(tool.taskList(context, "RUNNING"), ToolResultState.SUCCESS));
+        } finally {
+            Locale.setDefault(original);
+            Locale.setDefault(Locale.Category.DISPLAY, display);
+            Locale.setDefault(Locale.Category.FORMAT, format);
+        }
+    }
 
     @Test
     void readsFullPartialResultAndMarksDelivered() {

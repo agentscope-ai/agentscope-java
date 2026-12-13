@@ -21,14 +21,23 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Agent;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.state.AgentState;
 import io.agentscope.spring.boot.admin.properties.AdminProperties;
 import io.agentscope.spring.boot.admin.registry.InMemoryAgentRegistry;
+import io.agentscope.spring.boot.admin.snapshot.SnapshotStore;
+import java.util.List;
+import java.util.Locale;
 import java.util.NoSuchElementException;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Isolated;
 import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
 
+@Isolated
 class SessionOperationsTest {
 
     private final SummarizationStrategy noopSummarizer =
@@ -68,6 +77,37 @@ class SessionOperationsTest {
                                         .isInstanceOf(NoSuchElementException.class)
                                         .hasMessageContaining("unknown"))
                 .verify();
+    }
+
+    @Test
+    void markdownUsesStableAssistantRoleUnderTurkishLocale() {
+        Msg reply =
+                Msg.builder().role(MsgRole.ASSISTANT).name("worker").textContent("reply").build();
+        Msg missingRole = Msg.builder().role(null).textContent("unattributed").build();
+        ReActAgent agent = mock(ReActAgent.class);
+        when(agent.getAgentId()).thenReturn("agent-1");
+        when(agent.getAgentState())
+                .thenReturn(
+                        AgentState.builder()
+                                .sessionId("sess")
+                                .context(List.of(reply, missingRole))
+                                .build());
+        InMemoryAgentRegistry registry = new InMemoryAgentRegistry();
+        registry.register(agent);
+        SessionOperations ops = ops(registry, new SnapshotStore());
+
+        Locale original = Locale.getDefault();
+        Locale display = Locale.getDefault(Locale.Category.DISPLAY);
+        Locale format = Locale.getDefault(Locale.Category.FORMAT);
+        try {
+            Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+            assertThat(ops.exportMarkdown("agent-1").block())
+                    .contains("### assistant", "### ?", "reply");
+        } finally {
+            Locale.setDefault(original);
+            Locale.setDefault(Locale.Category.DISPLAY, display);
+            Locale.setDefault(Locale.Category.FORMAT, format);
+        }
     }
 
     @Test

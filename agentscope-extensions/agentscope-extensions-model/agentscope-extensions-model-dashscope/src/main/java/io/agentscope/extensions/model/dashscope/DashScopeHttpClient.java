@@ -34,6 +34,7 @@ import java.util.Base64;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.StringJoiner;
@@ -138,7 +139,7 @@ public class DashScopeHttpClient {
         Set<String> normalized = new LinkedHashSet<>();
         for (String pattern : patterns) {
             if (pattern != null && !pattern.isBlank()) {
-                normalized.add(pattern.trim().toLowerCase());
+                normalized.add(pattern.trim().toLowerCase(Locale.ROOT));
             }
         }
         return normalized;
@@ -435,7 +436,7 @@ public class DashScopeHttpClient {
         if (modelName == null) {
             return false;
         }
-        String lowerModelName = modelName.toLowerCase();
+        String lowerModelName = modelName.toLowerCase(Locale.ROOT);
         // Reverse exclusions: text-only models whose prefix would otherwise match.
         if (lowerModelName.equals("qwen3.6-max-preview")
                 || lowerModelName.startsWith("qwen3.7-max")
@@ -500,7 +501,7 @@ public class DashScopeHttpClient {
         if (modelName == null || userMultimodalPatterns.isEmpty()) {
             return false;
         }
-        String lowerModelName = modelName.trim().toLowerCase();
+        String lowerModelName = modelName.trim().toLowerCase(Locale.ROOT);
         for (String pattern : userMultimodalPatterns) {
             if (lowerModelName.contains(pattern)) {
                 return true;

@@ -26,6 +26,7 @@ import io.agentscope.harness.agent.subagent.task.TaskStatus;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.Collection;
+import java.util.Locale;
 import java.util.Objects;
 
 /**
@@ -171,7 +172,7 @@ public class TaskTool {
                     "task_id: "
                             + taskId
                             + "\nstatus: "
-                            + currentStatus.name().toLowerCase()
+                            + currentStatus.name().toLowerCase(Locale.ROOT)
                             + "\nnote: Task already in terminal state, cannot cancel.");
         }
 
@@ -205,7 +206,9 @@ public class TaskTool {
 
         if (tasks.isEmpty()) {
             String filterDesc =
-                    filter != null ? " with status '" + filter.name().toLowerCase() + "'" : "";
+                    filter != null
+                            ? " with status '" + filter.name().toLowerCase(Locale.ROOT) + "'"
+                            : "";
             return ToolResultBlock.success("No background tasks tracked" + filterDesc + ".");
         }
 
@@ -216,7 +219,7 @@ public class TaskTool {
             if (task.getAgentId() != null) {
                 sb.append("  agent: ").append(task.getAgentId());
             }
-            sb.append("  status: ").append(task.getTaskStatus().name().toLowerCase());
+            sb.append("  status: ").append(task.getTaskStatus().name().toLowerCase(Locale.ROOT));
             sb.append("  created: ").append(ISO_FORMATTER.format(task.getCreatedAt()));
             sb.append('\n');
         }
@@ -228,7 +231,7 @@ public class TaskTool {
             return null;
         }
         try {
-            return TaskStatus.valueOf(filter.trim().toUpperCase());
+            return TaskStatus.valueOf(filter.trim().toUpperCase(Locale.ROOT));
         } catch (IllegalArgumentException e) {
             return null;
         }

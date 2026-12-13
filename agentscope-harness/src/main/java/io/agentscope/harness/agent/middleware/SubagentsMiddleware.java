@@ -49,6 +49,7 @@ import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -684,7 +685,7 @@ public class SubagentsMiddleware implements HarnessRuntimeMiddleware {
             case COMPLETED -> "completed";
             case FAILED -> "error";
             case CANCELLED -> "cancelled";
-            default -> status.name().toLowerCase();
+            default -> status.name().toLowerCase(Locale.ROOT);
         };
     }
 
@@ -894,7 +895,7 @@ public class SubagentsMiddleware implements HarnessRuntimeMiddleware {
             if (task.getAgentId() != null) {
                 sb.append("  agent: ").append(task.getAgentId());
             }
-            sb.append("  status: ").append(task.getTaskStatus().name().toLowerCase());
+            sb.append("  status: ").append(task.getTaskStatus().name().toLowerCase(Locale.ROOT));
             sb.append("  started: ").append(ISO_SHORT.format(task.getCreatedAt()));
             sb.append('\n');
             count++;
