@@ -132,7 +132,9 @@ ScheduleConfig scheduleConfig = ScheduleConfig.builder().build();
 ScheduleAgentTask task = scheduler.schedule(agentConfig, scheduleConfig);
 ```
 
-Each fresh Agent created for an execution reads the configured repositories through the dynamic Skill path. Repositories are owned and closed by the caller, not by the Scheduler or Agent; shared repositories must support concurrent reads. Repositories are not written to Quartz or XXL-Job scheduling metadata. After a restart, and on every additional execution node, register a `RuntimeAgentConfig` containing the same repositories again.
+Each fresh Agent created for an execution reads the configured repositories through the dynamic Skill path. Repositories are owned and closed by the caller, not by the Scheduler or Agent; shared repositories must support concurrent reads. Repositories are not written to Quartz or XXL-Job scheduling metadata. Repository instances are available only in the JVM that holds the task’s `RuntimeAgentConfig`.
+
+With a persistent Quartz JobStore, calling `schedule(...)` after a restart does not rebind an existing job to a new `RuntimeAgentConfig`. Reusing the same job name can cause Quartz to throw `ObjectAlreadyExistsException`. Triggering the stored job does not restore the model or repositories.
 
 Scheduled agents use `load_skill_through_path` to read resources directly from memory or the original Skill directory. They do not create temporary copies for code execution.
 

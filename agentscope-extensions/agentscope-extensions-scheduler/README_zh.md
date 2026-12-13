@@ -131,7 +131,9 @@ ScheduleConfig scheduleConfig = ScheduleConfig.builder().build();
 ScheduleAgentTask task = scheduler.schedule(agentConfig, scheduleConfig);
 ```
 
-每次执行创建的新 Agent 都会通过动态 Skill 路径读取配置的 Repository。Repository 由调用方持有并负责关闭，共享 Repository 应支持并发读取；Scheduler 和 Agent 不会自动关闭它。Repository 不会写入 Quartz 或 XXL-Job 的调度元数据，进程重启或其他执行节点需要重新注册包含相同 Repository 的 `RuntimeAgentConfig`。
+每次执行创建的新 Agent 都会通过动态 Skill 路径读取配置的 Repository。Repository 由调用方持有并负责关闭，共享 Repository 应支持并发读取；Scheduler 和 Agent 不会自动关闭它。Repository 不会写入 Quartz 或 XXL-Job 的调度元数据。只有持有任务 `RuntimeAgentConfig` 的 JVM 才能访问其中的 Repository 实例。
+
+使用持久化的 Quartz JobStore 时，重启后调用 `schedule(...)` 不会将已有任务重新绑定到新的 `RuntimeAgentConfig`。使用相同的任务名可能导致 Quartz 抛出 `ObjectAlreadyExistsException`。触发已持久化的任务也不会恢复模型或 Repository。
 
 定时 Agent 通过 `load_skill_through_path` 直接从内存或 Skill 原始目录读取资源，不会为代码执行创建临时副本。
 
