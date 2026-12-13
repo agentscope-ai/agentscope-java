@@ -78,7 +78,7 @@ public final class AgentStateRestorer {
         live.setCurIter(snap.getCurIter());
         live.setShutdownInterrupted(snap.isShutdownInterrupted());
         live.setShutdownInputMessageIds(snap.getShutdownInputMessageIds());
-        live.setShutdownAppliedInputMessages(snap.getShutdownAppliedInputMessages());
+        live.setShutdownAppliedInputs(snap.getShutdownAppliedInputs());
         live.contextMutable().clear();
         live.contextMutable().addAll(snap.getContext());
     }

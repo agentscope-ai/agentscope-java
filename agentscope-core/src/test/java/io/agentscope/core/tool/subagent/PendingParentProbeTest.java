@@ -61,6 +61,21 @@ class PendingParentProbeTest {
         var payload = Map.<String, Object>of("session_id", "child-s", "message", "FIRST");
         var first =
                 ToolUseBlock.builder().name(tool.getName()).id("saved-call").input(payload).build();
+        var firstReply =
+                Msg.builder()
+                        .id("assistant-reply")
+                        .name("parent")
+                        .role(MsgRole.ASSISTANT)
+                        .content(first)
+                        .build();
+        var firstContext =
+                RuntimeContext.builder(rc)
+                        .agentState(
+                                AgentState.builder()
+                                        .sessionId("parent-s")
+                                        .addMessage(firstReply)
+                                        .build())
+                        .build();
         try (var firstParent =
                 ReActAgent.builder().name("parent").model(new MockModel("unused")).build()) {
             assertNotNull(
@@ -69,7 +84,7 @@ class PendingParentProbeTest {
                                             .toolUseBlock(first)
                                             .input(payload)
                                             .agent(firstParent)
-                                            .runtimeContext(rc)
+                                            .runtimeContext(firstContext)
                                             .emitter(mock(ToolEmitter.class))
                                             .build())
                             .block(Duration.ofSeconds(5)));
@@ -110,11 +125,14 @@ class PendingParentProbeTest {
                         .context(
                                 List.of(
                                         new UserMessage("PARENT"),
-                                        Msg.builder()
-                                                .role(MsgRole.ASSISTANT)
-                                                .name("parent")
-                                                .content(pending)
-                                                .build()))
+                                        same
+                                                ? firstReply
+                                                : Msg.builder()
+                                                        .id("other-reply")
+                                                        .role(MsgRole.ASSISTANT)
+                                                        .name("parent")
+                                                        .content(pending)
+                                                        .build()))
                         .build();
         store.save("real-owner", "parent-s", "agent_state", parent);
         var replayStore = new JsonFileAgentStateStore(slots);

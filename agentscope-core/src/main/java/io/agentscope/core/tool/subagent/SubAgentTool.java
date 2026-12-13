@@ -47,6 +47,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -262,17 +263,52 @@ public class SubAgentTool implements AgentTool {
             return UUID.randomUUID().toString();
         }
 
-        StringBuilder identity = new StringBuilder("subagent-input-v2");
+        var invocation = parentInvocation(parent, toolCall);
+        if (invocation == null) {
+            return UUID.randomUUID().toString();
+        }
+
+        StringBuilder identity = new StringBuilder("subagent-input-v3");
         appendIdentityPart(identity, parentThread.userId());
         appendIdentityPart(identity, parentThread.agentId());
         appendIdentityPart(identity, parentThread.sessionId());
         appendIdentityPart(identity, parentThread.threadId());
+        appendIdentityPart(identity, invocation.replyMessageId());
+        appendIdentityPart(identity, Integer.toString(invocation.position()));
         appendIdentityPart(identity, toolCall.getName());
         appendIdentityPart(identity, toolCall.getId());
         appendIdentityPart(identity, sessionId);
         appendIdentityPart(identity, message);
         return UUID.nameUUIDFromBytes(identity.toString().getBytes(StandardCharsets.UTF_8))
                 .toString();
+    }
+
+    private record ParentInvocation(String replyMessageId, int position) {}
+
+    private static ParentInvocation parentInvocation(RuntimeContext parent, ToolUseBlock tool) {
+        AgentState state = parent.getAgentState();
+        if (state == null) return null;
+        List<Msg> messages = state.getContext();
+        for (int m = messages.size() - 1; m >= 0; m--) {
+            Msg message = messages.get(m);
+            if (message.getRole() != MsgRole.ASSISTANT
+                    || !message.hasContentBlocks(ToolUseBlock.class)) continue;
+            int position = -1;
+            var content = message.getContent();
+            for (int i = 0; i < content.size(); i++) {
+                if (content.get(i) instanceof ToolUseBlock block
+                        && tool.getId().equals(block.getId())
+                        && Objects.equals(tool.getName(), block.getName())) {
+                    if (position >= 0) return null;
+                    position = i;
+                }
+            }
+            String id = message.getId();
+            return position < 0 || id == null || id.isBlank()
+                    ? null
+                    : new ParentInvocation(id, position);
+        }
+        return null;
     }
 
     private static void appendIdentityPart(StringBuilder identity, String value) {
@@ -361,7 +397,7 @@ public class SubAgentTool implements AgentTool {
         live.setCurIter(loaded.getCurIter());
         live.setShutdownInterrupted(loaded.isShutdownInterrupted());
         live.setShutdownInputMessageIds(loaded.getShutdownInputMessageIds());
-        live.setShutdownAppliedInputMessages(loaded.getShutdownAppliedInputMessages());
+        live.setShutdownAppliedInputs(loaded.getShutdownAppliedInputs());
         live.getToolContext().setActivatedGroups(loaded.getToolContext().getActivatedGroups());
     }
 

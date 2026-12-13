@@ -226,7 +226,12 @@ class SubAgentToolStateRecoveryTest {
 
         toolkit.callTool(
                         ToolCallParam.builder()
-                                .runtimeContext(parent("parent-session", "run-1"))
+                                .runtimeContext(
+                                        parent(
+                                                "parent-session",
+                                                "run-1",
+                                                "assistant-1",
+                                                parentCall))
                                 .toolUseBlock(parentCall)
                                 .build())
                 .block(Duration.ofSeconds(5));
@@ -235,7 +240,12 @@ class SubAgentToolStateRecoveryTest {
 
         toolkit.callTool(
                         ToolCallParam.builder()
-                                .runtimeContext(parent("parent-session", "run-1"))
+                                .runtimeContext(
+                                        parent(
+                                                "parent-session",
+                                                "run-1",
+                                                "assistant-1",
+                                                parentCall))
                                 .toolUseBlock(parentCall)
                                 .build())
                 .block(Duration.ofSeconds(5));
@@ -244,7 +254,12 @@ class SubAgentToolStateRecoveryTest {
         rewrittenMessage.set("effective request 2");
         toolkit.callTool(
                         ToolCallParam.builder()
-                                .runtimeContext(parent("parent-session", "run-1"))
+                                .runtimeContext(
+                                        parent(
+                                                "parent-session",
+                                                "run-1",
+                                                "assistant-1",
+                                                parentCall))
                                 .toolUseBlock(parentCall)
                                 .build())
                 .block(Duration.ofSeconds(5));
@@ -359,21 +374,33 @@ class SubAgentToolStateRecoveryTest {
     private static ToolCallParam continuedCall(
             String sessionId, String message, String toolCallId) {
         Map<String, Object> input = Map.of("session_id", sessionId, "message", message);
+        var action =
+                ToolUseBlock.builder()
+                        .id(toolCallId)
+                        .name("call_state_recovery_sub_agent")
+                        .input(input)
+                        .build();
         return ToolCallParam.builder()
-                .runtimeContext(parent("parent-session", "run-1"))
-                .toolUseBlock(
-                        ToolUseBlock.builder()
-                                .id(toolCallId)
-                                .name("call_state_recovery_sub_agent")
-                                .input(input)
-                                .build())
+                .runtimeContext(parent("parent-session", "run-1", "assistant-1", action))
+                .toolUseBlock(action)
                 .input(input)
                 .build();
     }
 
-    private static RuntimeContext parent(String session, String runId) {
+    private static RuntimeContext parent(
+            String session, String runId, String replyMessageId, ToolUseBlock action) {
         return RuntimeContext.builder()
                 .sessionId(session)
+                .agentState(
+                        AgentState.builder()
+                                .sessionId(session)
+                                .addMessage(
+                                        Msg.builder()
+                                                .id(replyMessageId)
+                                                .role(MsgRole.ASSISTANT)
+                                                .content(action)
+                                                .build())
+                                .build())
                 .put(
                         ExecutionIdentity.CONTEXT_KEY,
                         new ExecutionIdentity("parent-agent", session, "main", null, runId))
@@ -381,34 +408,23 @@ class SubAgentToolStateRecoveryTest {
     }
 
     @Test
-    void inputIdentityDependsOnParentThreadButNotExecutionRun() {
-        var call = ToolUseBlock.builder().id("call-1").name("child").build();
-        String first =
-                SubAgentTool.inputMessageId(
-                        ToolCallParam.builder()
-                                .runtimeContext(parent("one", "run-1"))
-                                .toolUseBlock(call)
-                                .build(),
-                        SESSION_ID,
-                        "input");
-        assertEquals(
-                first,
-                SubAgentTool.inputMessageId(
-                        ToolCallParam.builder()
-                                .runtimeContext(parent("one", "run-2"))
-                                .toolUseBlock(call)
-                                .build(),
-                        SESSION_ID,
-                        "input"));
-        assertNotEquals(
-                first,
-                SubAgentTool.inputMessageId(
-                        ToolCallParam.builder()
-                                .runtimeContext(parent("two", "run-3"))
-                                .toolUseBlock(call)
-                                .build(),
-                        SESSION_ID,
-                        "input"));
+    void inputIdentityDependsOnOriginatingReplyButNotExecutionRun() {
+        var action = ToolUseBlock.builder().id("call-1").name("child").build();
+        String first = childInputId(action, "one", "run-1", "assistant-1");
+        assertEquals(first, childInputId(action, "one", "run-2", "assistant-1"));
+        assertNotEquals(first, childInputId(action, "one", "run-3", "assistant-2"));
+        assertNotEquals(first, childInputId(action, "two", "run-4", "assistant-1"));
+    }
+
+    private static String childInputId(
+            ToolUseBlock action, String session, String runId, String replyId) {
+        return SubAgentTool.inputMessageId(
+                ToolCallParam.builder()
+                        .runtimeContext(parent(session, runId, replyId, action))
+                        .toolUseBlock(action)
+                        .build(),
+                SESSION_ID,
+                "input");
     }
 
     private static AgentState savedState(InMemoryAgentStateStore store) {

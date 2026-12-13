@@ -26,7 +26,6 @@ import io.agentscope.durable.DurableTypes.EventPage;
 import io.agentscope.durable.DurableTypes.Interaction;
 import io.agentscope.durable.DurableTypes.ModelCallPage;
 import io.agentscope.durable.DurableTypes.ModelCallView;
-import io.agentscope.durable.DurableTypes.OutputPage;
 import io.agentscope.durable.DurableTypes.RunPage;
 import io.agentscope.durable.DurableTypes.RunView;
 import io.agentscope.durable.DurableTypes.SessionKey;
@@ -74,15 +73,25 @@ public final class DurableTurn {
                 ToolExecutionView.class);
     }
 
-    public OutputPage toolOutput(String executionId, long offset) {
-        return DurableJson.convert(
-                thread.call(
-                        "toolOutput", "turnId", id, "executionId", executionId, "offset", offset),
-                OutputPage.class);
-    }
-
     public ThreadKey threadKey() {
         return thread.key();
+    }
+
+    /** Reads model, tool, dependency and recovery positions at one committed Turn revision. */
+    public TurnTaskGraph taskGraph() {
+        return DurableJson.convert(thread.call("getTaskGraph", "turnId", id), TurnTaskGraph.class);
+    }
+
+    /** Committed consumption across all Runs in this Turn. */
+    public DurableUsage usage() {
+        return DurableJson.convert(thread.call("getUsage", "turnId", id), DurableUsage.class);
+    }
+
+    /** Consumption attributed to one Run of this Turn. */
+    public DurableUsage usage(String runId) {
+        return DurableJson.convert(
+                thread.call("getUsage", "turnId", id, "runId", DurableJson.text(runId, "runId")),
+                DurableUsage.class);
     }
 
     public TurnView status() {

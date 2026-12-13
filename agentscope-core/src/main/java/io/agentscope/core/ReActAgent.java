@@ -99,6 +99,7 @@ import io.agentscope.core.message.ToolCallState;
 import io.agentscope.core.message.ToolErrorKind;
 import io.agentscope.core.message.ToolErrorMetadata;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultMessage;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.UserMessage;
@@ -165,16 +166,23 @@ import io.agentscope.core.util.ExceptionUtils;
 import io.agentscope.core.util.JsonSchemaUtils;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.core.util.MessageUtils;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.HexFormat;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
@@ -584,7 +592,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 .curIter(state.getCurIter())
                 .shutdownInterrupted(state.isShutdownInterrupted())
                 .shutdownInputMessageIds(state.getShutdownInputMessageIds())
-                .shutdownAppliedInputMessages(state.getShutdownAppliedInputMessages())
+                .shutdownAppliedInputs(state.getShutdownAppliedInputs())
                 .permissionContext(state.getPermissionContext())
                 .toolContext(state.getToolContext())
                 .tasksContext(state.getTasksContext())
@@ -651,7 +659,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 .subscribeOn(JournalSchedulers.commits());
     }
 
-    private void mirrorMainThreadState(RuntimeContext context, AgentState state) {
+    private void mirrorMainThreadState(
+            RuntimeContext context, AgentState state, long expectedVersion) {
         ThreadKey key = threadKey(context);
         if (!usesStandaloneMainStateStore(context, key)) return;
         persistAgentStateCas(
@@ -659,7 +668,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 context.getUserId(),
                 key.sessionId(),
                 state,
-                slotVersions.getOrDefault(key.storagePath(), AgentStateStore.UNVERSIONED),
+                expectedVersion,
                 state.getContext().size());
     }
 
@@ -871,13 +880,13 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         InvocationRecorder activeRecorder = InvocationRecorder.from(context);
         if (activeRecorder != null) {
             loaded = activeRecorder.initial().restore();
-            if (loaded == null && usesStandaloneMainStateStore(context, key)) {
+            if (usesStandaloneMainStateStore(context, key)) {
                 VersionedState<AgentState> stored =
                         loadStoredAgentState(stateStore, key, context.getUserId(), key.sessionId());
-                if (stored.isPresent()) {
+                loadedVersion = stored.version();
+                slotVersions.put(slot, loadedVersion);
+                if (loaded == null && stored.isPresent()) {
                     loaded = stored.value();
-                    loadedVersion = stored.version();
-                    slotVersions.put(slot, loadedVersion);
                     activeRecorder.importBaseline(
                             loaded, "agentscope-2.0-agent-state", stored.version());
                 }
@@ -2085,9 +2094,13 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                             .flatMap(
                                     result -> {
                                         Msg out =
-                                                wrapNativeStructuredResult(
-                                                        result,
-                                                        scope.nativeResponseFormat.getJsonSchema());
+                                                result.getGenerateReason()
+                                                                == GenerateReason.TOOL_SUSPENDED
+                                                        ? result
+                                                        : wrapNativeStructuredResult(
+                                                                result,
+                                                                scope.nativeResponseFormat
+                                                                        .getJsonSchema());
                                         return saveStateToSession(scope).thenReturn(out);
                                     })
                             .switchIfEmpty(
@@ -2604,6 +2617,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
         String shutdownRequestId;
         List<Msg> restoredRetryInputs = List.of();
+        final Map<Msg, String> restoredCallbackDigests = new IdentityHashMap<>();
+        List<Msg> deferredRetryEnrichment = List.of();
 
         /**
          * Per-call event sink for {@code streamEvents}. Bound in {@link ReActAgent#doCall(List)}
@@ -2749,23 +2764,99 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
         private List<Msg> removePersistedRetryInputs(List<Msg> messages) {
             if (!shutdownManager.matchesShutdownInputs(state, preHookInputs)) return messages;
-            List<Msg> previous = state.getShutdownAppliedInputMessages();
-            if (previous == null) previous = preHookInputs;
-            restoredRetryInputs = findInputsInOrder(previous, state.contextMutable());
-            if (restoredRetryInputs.size() != previous.size()) return messages;
+            var refs = state.getShutdownAppliedInputs();
+            if (refs == null) {
+                // Legacy marker: match only raw caller messages confirmed in the restored buffer.
+                restoredRetryInputs = findInputsInOrder(preHookInputs, state.contextMutable());
+                if (restoredRetryInputs.size() != preHookInputs.size()) return messages;
+            } else {
+                List<Msg> context = state.contextMutable();
+                List<Msg> restored = new ArrayList<>(refs.size());
+                for (var ref : refs) {
+                    int index = ref.contextIndex();
+                    if (index < 0 || index >= context.size()) continue;
+                    Msg saved = context.get(index);
+                    if (ref.messageId() == null || !ref.messageId().equals(saved.getId())) continue;
+                    restored.add(saved);
+                    if (ref.callbackDigest() != null) {
+                        restoredCallbackDigests.put(saved, ref.callbackDigest());
+                    }
+                }
+                restoredRetryInputs = restored;
+            }
+            List<Msg> previous = restoredRetryInputs;
             boolean[] used = new boolean[previous.size()];
             List<Msg> remaining = new ArrayList<>(messages.size());
             for (Msg message : messages) {
                 int i = 0;
                 for (; i < previous.size(); i++) {
-                    if (!used[i] && sameRetryMessage(message, previous.get(i))) {
+                    Msg saved = previous.get(i);
+                    if (!used[i]
+                            && (sameRetryMessage(message, saved)
+                                    || matchesAppliedCallback(message, saved))) {
                         used[i] = true;
                         break;
                     }
                 }
-                if (i == previous.size()) remaining.add(message);
+                if (i == previous.size()) {
+                    if (message.hasContentBlocks(ToolResultBlock.class)
+                            && restoredCallbackDigests.keySet().stream()
+                                    .anyMatch(
+                                            saved ->
+                                                    Objects.equals(
+                                                            saved.getId(), message.getId()))) {
+                        throw new IllegalStateException(
+                                "The retry conflicts with an already applied external tool"
+                                        + " result.");
+                    }
+                    remaining.add(message);
+                }
             }
             return remaining;
+        }
+
+        private boolean matchesAppliedCallback(Msg message, Msg saved) {
+            String digest = restoredCallbackDigests.get(saved);
+            return digest != null
+                    && Objects.equals(message.getId(), saved.getId())
+                    && digest.equals(callbackDigest(message))
+                    && sameRetryMessage(placeholderToolResultMsgs(List.of(message)).get(0), saved);
+        }
+
+        private static String callbackDigest(Msg message) {
+            Map<String, Object> value = new LinkedHashMap<>();
+            value.put("id", message.getId());
+            value.put("name", message.getName());
+            value.put("role", message.getRole());
+            value.put("content", message.getContent());
+            value.put("metadata", message.getMetadata());
+            value.put("usage", message.getUsage());
+            var codec = JsonUtils.getJsonCodec();
+            JsonNode json = codec.fromJson(codec.toJson(value), JsonNode.class);
+            String canonical = codec.toJson(canonicalJson(json));
+            try {
+                return HexFormat.of()
+                        .formatHex(
+                                MessageDigest.getInstance("SHA-256")
+                                        .digest(canonical.getBytes(StandardCharsets.UTF_8)));
+            } catch (NoSuchAlgorithmException ex) {
+                throw new IllegalStateException("SHA-256 is not available", ex);
+            }
+        }
+
+        private static Object canonicalJson(JsonNode node) {
+            if (node.isObject()) {
+                Map<String, Object> sorted = new TreeMap<>();
+                node.fields()
+                        .forEachRemaining(e -> sorted.put(e.getKey(), canonicalJson(e.getValue())));
+                return sorted;
+            }
+            if (node.isArray()) {
+                List<Object> ordered = new ArrayList<>();
+                node.forEach(child -> ordered.add(canonicalJson(child)));
+                return ordered;
+            }
+            return node;
         }
 
         private void applyCallInputs(List<Msg> messages) {
@@ -2775,10 +2866,46 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     shutdownRequestId,
                     preHookInputs,
                     applied,
+                    restoredCallbackDigests,
                     () -> {
                         state.contextMutable().addAll(messages);
                         shutdownManager.checkAndClearShutdownInterruptedForState(state);
                     });
+        }
+
+        private boolean shouldDeferRetryEnrichment(List<Msg> messages) {
+            if (messages.isEmpty()
+                    || preHookInputs.isEmpty()
+                    || findInputsInOrder(preHookInputs, restoredRetryInputs).isEmpty()) {
+                return false;
+            }
+            // The original batch is already present. Only plain hook-added context may move
+            // after the pending tool results; never treat caller input or a tool reply as context.
+            return messages.stream()
+                    .allMatch(
+                            message ->
+                                    (message.getRole() == MsgRole.USER
+                                                    || message.getRole() == MsgRole.ASSISTANT)
+                                            && message.getContent().stream()
+                                                    .allMatch(TextBlock.class::isInstance)
+                                            && (message.getMetadata() == null
+                                                    || message.getMetadata().isEmpty())
+                                            && preHookInputs.stream()
+                                                    .noneMatch(
+                                                            input ->
+                                                                    Objects.equals(
+                                                                            input.getId(),
+                                                                            message.getId())));
+        }
+
+        private void applyDeferredRetryEnrichment() {
+            if (!deferredRetryEnrichment.isEmpty()
+                    && !interruption.isInterrupted()
+                    && MessageUtils.pendingToolUseIds(state.contextMutable()).isEmpty()) {
+                var enrichment = deferredRetryEnrichment;
+                deferredRetryEnrichment = List.of();
+                applyCallInputs(enrichment);
+            }
         }
 
         private Mono<Msg> doCallInner(List<Msg> msgs) {
@@ -2788,6 +2915,34 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 if (answer != null) return Mono.just(answer);
             }
             msgs = removePersistedRetryInputs(msgs);
+
+            if (state.getReturnDirectTurn() != null) {
+                boolean resume = state.getReturnDirectTurn().equals(rc.getTurnId());
+                state.setReturnDirectTurn(null);
+                if (resume) {
+                    var messages = state.contextMutable();
+                    var calls = MessageUtils.extractRecentToolCalls(messages, getName());
+                    var results = new java.util.HashMap<String, ToolResultBlock>();
+                    while (!messages.isEmpty()
+                            && messages.get(messages.size() - 1)
+                                    instanceof ToolResultMessage message) {
+                        for (var result : message.getContentBlocks(ToolResultBlock.class))
+                            results.put(result.getId(), result);
+                        messages.remove(messages.size() - 1);
+                    }
+                    var pairs =
+                            calls.stream()
+                                    .map(call -> Map.entry(call, results.get(call.getId())))
+                                    .toList();
+                    for (var pair : pairs)
+                        messages.add(
+                                buildReturnDirectPlaceholderMsg(
+                                        pair.getKey(),
+                                        pair.getValue()
+                                                .withState(pair.getValue().completedState())));
+                    return Mono.just(finalizeReturnDirect(pairs, state.getReplyId()));
+                }
+            }
 
             Set<String> pendingIds = MessageUtils.pendingToolUseIds(state.contextMutable());
 
@@ -2811,6 +2966,11 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 return resumeAgent();
             }
 
+            if (msgs != null && shouldDeferRetryEnrichment(msgs)) {
+                deferredRetryEnrichment = List.copyOf(msgs);
+                msgs = List.of();
+            }
+
             // Pending-tool-call recovery: auto-patch orphaned pending tool calls with synthetic
             // error results so the agent can continue instead of crashing. This must happen after
             // the permission HITL flow so ASKING tool calls are handled by confirmation first.
@@ -2825,7 +2985,17 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
             // Has pending tools but no input -> resume (execute pending tools directly)
             if (msgs == null || msgs.isEmpty()) {
-                return resumeAgent();
+                return resumeAgent()
+                        .doOnNext(
+                                result -> {
+                                    if (!interruption.isInterrupted()
+                                            && RunOutcome.fromResult(result).status()
+                                                    == RunOutcome.Status.COMPLETED) {
+                                        applyDeferredRetryEnrichment();
+                                        shutdownManager.checkAndClearShutdownInterruptedForState(
+                                                state);
+                                    }
+                                });
             }
 
             // Has pending tools + input -> check if user provided tool results
@@ -3310,6 +3480,15 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 publishEvent(new ExternalExecutionResultEvent(replyId, results));
                 clearPendingRequestReplyId(Msg.METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID);
             }
+            if (msgsToPersist != msgs) {
+                for (int i = 0; i < msgsToPersist.size(); i++) {
+                    if (msgs.get(i).hasContentBlocks(ToolResultBlock.class)) {
+                        String digest = callbackDigest(msgs.get(i));
+                        if (digest != null)
+                            restoredCallbackDigests.put(msgsToPersist.get(i), digest);
+                    }
+                }
+            }
             applyCallInputs(msgsToPersist);
             // Capture the acting continuation before the next iteration advances its Step.
             // The host commits this checkpoint with result application, never just receipt.
@@ -3342,7 +3521,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * Build placeholder-shaped copies of the caller-supplied messages for a returnDirect
          * short-circuit: every {@link ToolResultBlock}'s output is replaced with the
          * returnDirect placeholder sentence (id/name preserved, state normalized via {@link
-         * #determineToolResultState(ToolResultBlock)} like the in-framework path) while
+         * ToolResultBlock#completedState()} like the in-framework path) while
          * non-tool-result content passes through unchanged. New {@link Msg}s are built — the
          * caller's objects are never mutated — keeping the context invariant {@code [tool_use,
          * tool_result(placeholder), assistant(full result)]}.
@@ -3364,7 +3543,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 return block;
             }
             return placeholderResultBlock(
-                    result.getId(), result.getName(), determineToolResultState(result));
+                    result.getId(), result.getName(), result.completedState());
         }
 
         /**
@@ -3377,6 +3556,14 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         }
 
         // ==================== Core ReAct Loop ====================
+
+        private sealed interface LoopState permits ReasoningStep, ActingStep, LoopDone {}
+
+        private record ReasoningStep(int iteration, boolean ignoreMaxIters) implements LoopState {}
+
+        private record ActingStep(int iteration) implements LoopState {}
+
+        private record LoopDone(Msg message) implements LoopState {}
 
         /**
          * Entry point for reasoning, optionally continuing a durable host's iteration budget.
@@ -3391,13 +3578,39 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * jumps directly into the acting phase without another reasoning step.
          */
         private Mono<Msg> resumeAgent() {
-            return acting(lastSessionIteration);
+            return runLoop(new ActingStep(lastSessionIteration));
         }
 
         private int lastSessionIteration;
 
         private Mono<Msg> executeIteration(int iter) {
-            return reasoning(iter, false);
+            return runLoop(new ReasoningStep(iter, false));
+        }
+
+        private Mono<Msg> runLoop(LoopState first) {
+            return Mono.defer(
+                    () -> {
+                        AtomicReference<LoopState> current = new AtomicReference<>(first);
+                        // Repeat subscribes to one phase at a time without nesting subscriptions.
+                        return Mono.defer(() -> runPhase(current.get()))
+                                .defaultIfEmpty(new LoopDone(null))
+                                .doOnNext(current::set)
+                                .repeat(() -> !(current.get() instanceof LoopDone))
+                                .ofType(LoopDone.class)
+                                .single()
+                                .flatMap(done -> Mono.justOrEmpty(done.message()));
+                    });
+        }
+
+        private Mono<LoopState> runPhase(LoopState phase) {
+            if (phase instanceof ReasoningStep step) {
+                applyDeferredRetryEnrichment();
+                return reasoning(step.iteration(), step.ignoreMaxIters());
+            }
+            if (phase instanceof ActingStep step) {
+                return acting(step.iteration());
+            }
+            throw new IllegalStateException("Cannot run a completed ReAct loop");
         }
 
         /**
@@ -3409,20 +3622,20 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * @param iter Current iteration number
          * @param ignoreMaxIters If true, skip maxIters check (for gotoReasoning and the
          * structured-output forced retries)
-         * @return Mono containing the final result message
+         * @return Mono containing the next phase or terminal result
          */
-        private Mono<Msg> reasoning(int iter, boolean ignoreMaxIters) {
+        private Mono<LoopState> reasoning(int iter, boolean ignoreMaxIters) {
             return hostBoundary(rc, state, AgentExecutionHost.Boundary.REASONING)
                     .then(Mono.defer(() -> reasoningAtBoundary(iter, ignoreMaxIters)));
         }
 
-        private Mono<Msg> reasoningAtBoundary(int iter, boolean ignoreMaxIters) {
+        private Mono<LoopState> reasoningAtBoundary(int iter, boolean ignoreMaxIters) {
             lastSessionIteration = iter;
             // Check maxIters unless ignoreMaxIters is set
             if (!ignoreMaxIters && iter >= maxIters) {
                 InvocationRecorder recorder = InvocationRecorder.from(rc);
                 if (recorder != null) recorder.finalizationStep();
-                return summarizing();
+                return summarizing().map(LoopDone::new);
             }
 
             InvocationRecorder recorder = InvocationRecorder.from(rc);
@@ -3571,14 +3784,14 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                 == GenerateReason.MIDDLEWARE_STOP_REQUESTED
                                         || msg.getGenerateReason()
                                                 == GenerateReason.PERMISSION_ASKING) {
-                                    return Mono.just(msg);
+                                    return Mono.just(new LoopDone(msg));
                                 }
                                 return runPostReasoningPipeline(msg, iter);
                             });
         }
 
         @SuppressWarnings("deprecation")
-        private Mono<Msg> runPostReasoningPipeline(Msg msg, int iter) {
+        private Mono<LoopState> runPostReasoningPipeline(Msg msg, int iter) {
             return hookDispatcher
                     .firePostReasoning(msg, getModel(rc).getModelName())
                     .flatMap(
@@ -3596,9 +3809,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                     if (eventMsg == null) {
                                         return Mono.empty();
                                     }
-                                    return applied.thenReturn(
+                                    Msg stopped =
                                             eventMsg.withGenerateReason(
-                                                    GenerateReason.REASONING_STOP_REQUESTED));
+                                                    GenerateReason.REASONING_STOP_REQUESTED);
+                                    return applied.thenReturn(new LoopDone(stopped));
                                 }
 
                                 // gotoReasoning requested (e.g., by a PostReasoning hook)
@@ -3607,7 +3821,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                     if (gotoMsgs != null) {
                                         state.contextMutable().addAll(gotoMsgs);
                                     }
-                                    return applied.then(reasoning(iter + 1, true));
+                                    return applied.thenReturn(new ReasoningStep(iter + 1, true));
                                 }
 
                                 // Check finish conditions
@@ -3629,7 +3843,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                             // maxIters=1 caller still gets the pending
                                             // generate_response), and the total extra model
                                             // calls stay bounded by the 3-retry ceiling above.
-                                            return applied.then(reasoning(iter + 1, true));
+                                            return applied.thenReturn(
+                                                    new ReasoningStep(iter + 1, true));
                                         }
                                         log.warn(
                                                 "Structured output tool '{}' not called after {} "
@@ -3642,7 +3857,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                     }
                                     return eventMsg == null
                                             ? Mono.empty()
-                                            : reasoningApplied(iter, eventMsg).thenReturn(eventMsg);
+                                            : reasoningApplied(iter, eventMsg)
+                                                    .thenReturn(new LoopDone(eventMsg));
                                 }
 
                                 // Empty final response: no tool calls and no visible content
@@ -3659,21 +3875,18 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 }
 
                                 // Continue to acting
-                                return applied.then(checkInterrupted()).then(acting(iter));
-                            })
-                    .switchIfEmpty(
-                            Mono.defer(
-                                    () -> {
-                                        // No message was produced
-                                        return Mono.justOrEmpty((Msg) null);
-                                    }));
+                                return applied.then(checkInterrupted())
+                                        .thenReturn(new ActingStep(iter));
+                            });
         }
 
         private Mono<Void> reasoningApplied(int iteration, Msg answer) {
             InvocationRecorder recorder = InvocationRecorder.from(rc);
             if (recorder == null) return Mono.empty();
             boolean deferred = recorder.pendingModelCallId() != null;
-            recorder.reasoningCompleted(iteration, answer);
+            // Only a host that implements model recovery can consume this continuation.
+            recorder.reasoningCompleted(
+                    iteration, rc.get(ModelInvocation.class) == null ? null : answer);
             return deferred ? recorder.checkpoint(state, "model_result_applied") : Mono.empty();
         }
 
@@ -3988,8 +4201,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             }
 
             events.add(
-                    new ToolResultEndEvent(
-                                    replyId, toolId, toolName, determineToolResultState(result))
+                    new ToolResultEndEvent(replyId, toolId, toolName, result.completedState())
                             .withMetadata(eventMetadata));
 
             return events;
@@ -4115,14 +4327,14 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * </ul>
          *
          * @param iter Current iteration number
-         * @return Mono containing the final result message
+         * @return Mono containing the next phase or terminal result
          */
-        private Mono<Msg> acting(int iter) {
+        private Mono<LoopState> acting(int iter) {
             return hostBoundary(rc, state, AgentExecutionHost.Boundary.ACTING)
                     .then(Mono.defer(() -> actingAtBoundary(iter)));
         }
 
-        private Mono<Msg> actingAtBoundary(int iter) {
+        private Mono<LoopState> actingAtBoundary(int iter) {
             InvocationRecorder recorder = InvocationRecorder.from(rc);
             if (recorder != null) recorder.actingStep();
             List<ToolUseBlock> pendingToolCalls =
@@ -4154,7 +4366,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 state.contextMutable(), roundToolCalls)) {
                     return emitAllToolsDeniedThroughMiddleware(roundToolCalls, iter);
                 }
-                return executeIteration(iter + 1);
+                return Mono.just(new ReasoningStep(iter + 1, false));
             }
 
             AtomicReference<List<Map.Entry<ToolUseBlock, ToolResultBlock>>> resultHolder =
@@ -4216,7 +4428,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                             buildStopMsg(
                                                                     orderedResults,
                                                                     events,
-                                                                    rs.getGenerateReason()));
+                                                                    rs.getGenerateReason()))
+                                            .map(LoopDone::new);
                                 }
                                 List<Map.Entry<ToolUseBlock, ToolResultBlock>> successPairs =
                                         results.stream()
@@ -4229,9 +4442,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
                                 if (successPairs.isEmpty()) {
                                     if (!pendingPairs.isEmpty()) {
-                                        return Mono.just(buildSuspendedMsg(pendingPairs));
+                                        return Mono.just(
+                                                new LoopDone(buildSuspendedMsg(pendingPairs)));
                                     }
-                                    return executeIteration(iter + 1);
+                                    return Mono.just(new ReasoningStep(iter + 1, false));
                                 }
 
                                 boolean returnDirect =
@@ -4262,10 +4476,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                 })
                                         .collectList()
                                         .map(this::earliestStopOrLast)
-                                        .flatMap(
+                                        .map(
                                                 event -> {
                                                     if (event.isStopRequested()) {
-                                                        return Mono.just(
+                                                        return new LoopDone(
                                                                 event.getToolResultMsg()
                                                                         .withGenerateReason(
                                                                                 GenerateReason
@@ -4273,17 +4487,17 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                     }
 
                                                     if (returnDirect) {
-                                                        return Mono.just(
+                                                        return new LoopDone(
                                                                 finalizeReturnDirect(
                                                                         successPairs, replyId));
                                                     }
 
                                                     if (!pendingPairs.isEmpty()) {
-                                                        return Mono.just(
+                                                        return new LoopDone(
                                                                 buildSuspendedMsg(pendingPairs));
                                                     }
 
-                                                    return executeIteration(iter + 1);
+                                                    return new ReasoningStep(iter + 1, false);
                                                 });
                             });
         }
@@ -4982,7 +5196,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                         replyId,
                                         call.getId(),
                                         call.getName(),
-                                        determineToolResultState(result))
+                                        result.completedState())
                                 .withMetadata(metadata));
             }
 
@@ -4990,25 +5204,6 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             private ToolResultBlock resolvedResult(ToolUseBlock call) {
                 return combineResolvedResults.get(call.getId());
             }
-        }
-
-        private ToolResultState determineToolResultState(ToolResultBlock result) {
-            if (result.isSuspended()) {
-                return ToolResultState.SUSPENDED;
-            }
-            if (result.getState() != null && result.getState() != ToolResultState.RUNNING) {
-                return result.getState();
-            }
-            if (result.getOutput() != null
-                    && result.getOutput().stream()
-                            .anyMatch(
-                                    b ->
-                                            b instanceof TextBlock tb
-                                                    && tb.getText() != null
-                                                    && tb.getText().startsWith("[ERROR]"))) {
-                return ToolResultState.ERROR;
-            }
-            return ToolResultState.SUCCESS;
         }
 
         /**
@@ -5286,7 +5481,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             // adding to contextMutable(), so that history queries via
             // agent.getAgentState(ctx).contextMutable() reflect the correct
             // final state instead of always showing RUNNING.
-            ToolResultState finalState = determineToolResultState(result);
+            ToolResultState finalState = result.completedState();
             ToolResultBlock updatedResult = result.withState(finalState);
 
             Msg toolMsg =
@@ -5351,7 +5546,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             if (tool == null || !tool.isReturnDirect()) {
                 return false;
             }
-            return determineToolResultState(entry.getValue()) == ToolResultState.SUCCESS;
+            return entry.getValue().completedState() == ToolResultState.SUCCESS;
         }
 
         /** Builds the placeholder tool_result, replacing only the output while keeping id/name/state. */
@@ -5819,7 +6014,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * middlewares the opportunity to emit a {@link RequestStopEvent}. If a stop is requested,
          * the agent returns immediately; otherwise it continues to the next iteration.
          */
-        private Mono<Msg> emitAllToolsDeniedThroughMiddleware(
+        private Mono<LoopState> emitAllToolsDeniedThroughMiddleware(
                 List<ToolUseBlock> deniedToolCalls, int iter) {
             AtomicReference<RequestStopEvent> stopRef = new AtomicReference<>();
 
@@ -5842,7 +6037,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 }
                             })
                     .then(
-                            Mono.defer(
+                            Mono.fromSupplier(
                                     () -> {
                                         RequestStopEvent rs = stopRef.get();
                                         if (rs != null) {
@@ -5854,17 +6049,17 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                             ? rs.getGenerateReason()
                                                             : GenerateReason.ALL_TOOLS_DENIED;
                                             if (lastMsg != null) {
-                                                return Mono.just(
+                                                return new LoopDone(
                                                         lastMsg.withGenerateReason(reason));
                                             }
-                                            return Mono.just(
+                                            return new LoopDone(
                                                     Msg.builder()
                                                             .role(MsgRole.ASSISTANT)
                                                             .textContent("")
                                                             .generateReason(reason)
                                                             .build());
                                         }
-                                        return executeIteration(iter + 1);
+                                        return new ReasoningStep(iter + 1, false);
                                     }));
         }
 
@@ -6316,7 +6511,15 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
     private AgentState nativeWorkingCopy(RuntimeContext ctx) {
         ThreadStateAccess.Snapshot snapshot = inspectThreadState(ctx);
-        nativeStateCopies.put(slotKey(ctx), snapshot);
+        ThreadKey key = threadKey(ctx);
+        String slot = key.storagePath();
+        if (usesStandaloneMainStateStore(ctx, key)) {
+            slotVersions.put(
+                    slot,
+                    loadStoredAgentState(stateStore, key, ctx.getUserId(), key.sessionId())
+                            .version());
+        }
+        nativeStateCopies.put(slot, snapshot);
         return snapshot.state();
     }
 
@@ -6364,10 +6567,27 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         Objects.requireNonNull(mutation, "mutation");
         RuntimeContext ctx = stateContext(context);
         if (journalEnabled()) {
+            ThreadKey key = threadKey(ctx);
+            AtomicLong expectedVersion = new AtomicLong(AgentStateStore.UNVERSIONED);
             ThreadStateAccess.Snapshot result =
                     ThreadStateAccess.update(
-                            threadJournal(ctx), () -> initialState(ctx), reason, mutation);
-            mirrorMainThreadState(ctx, result.state());
+                            threadJournal(ctx),
+                            () -> initialState(ctx),
+                            reason,
+                            state -> {
+                                // Capture before the mutation so intervening mirror writes
+                                // conflict.
+                                if (usesStandaloneMainStateStore(ctx, key))
+                                    expectedVersion.set(
+                                            loadStoredAgentState(
+                                                            stateStore,
+                                                            key,
+                                                            ctx.getUserId(),
+                                                            key.sessionId())
+                                                    .version());
+                                mutation.accept(state);
+                            });
+            mirrorMainThreadState(ctx, result.state(), expectedVersion.get());
             clearStateCache(ctx);
             return result.state();
         }
@@ -6468,8 +6688,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             }
         }
         if (state == null) return;
-        state.contextMutable().clear();
-        state.setSummary("");
+        clearConversationState(state);
         saveAgentState(context);
     }
 
@@ -6497,13 +6716,15 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
     }
 
     private void clearNativeContext(RuntimeContext context) {
-        updateAgentState(
-                context,
-                "context_cleared",
-                state -> {
-                    state.contextMutable().clear();
-                    state.setSummary("");
-                });
+        updateAgentState(context, "context_cleared", ReActAgent::clearConversationState);
+    }
+
+    private static void clearConversationState(AgentState state) {
+        state.contextMutable().clear();
+        state.setSummary("");
+        state.setShutdownInterrupted(false);
+        state.setShutdownInputMessageIds(null);
+        state.setShutdownAppliedInputs(null);
     }
 
     /**
@@ -6637,7 +6858,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     slot,
                     snapshot,
                     new ThreadStateAccess.Snapshot(saved.asOfSeq(), snapshot.state()));
-            mirrorMainThreadState(ctx, saved.state());
+            mirrorMainThreadState(
+                    ctx,
+                    saved.state(),
+                    slotVersions.getOrDefault(slot, AgentStateStore.UNVERSIONED));
         }
     }
 

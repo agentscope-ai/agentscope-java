@@ -23,6 +23,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.doAnswer;
@@ -34,6 +35,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.agentscope.durable.DelegationExecutor;
+import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableRuntime;
 import io.agentscope.durable.DurableTypes.Commit;
@@ -68,6 +70,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 import org.apache.rocketmq.client.apis.ClientConfiguration;
@@ -133,7 +136,7 @@ class RocketMqTurnSchedulerTest {
         var interval = Duration.ofSeconds(2);
         var wait = Duration.ofSeconds(4);
         assertEquals(
-                new RocketMqTurnScheduler.Options(interval, Duration.ofSeconds(5), 32, 32, wait),
+                new RocketMqTurnScheduler.Options(interval, Duration.ofSeconds(5), 64, 64, wait),
                 new RocketMqTurnScheduler.Options(wait));
         var options = new RocketMqTurnScheduler.Options(interval, interval, 1, 1, wait);
         assertEquals(
@@ -334,6 +337,38 @@ class RocketMqTurnSchedulerTest {
     }
 
     @Test
+    void slowVisibilityRenewalDoesNotBlockAnotherDeliveryOrRaceItsOwnAck() throws Exception {
+        var client = mock(SimpleConsumer.class);
+        var first = mock(MessageView.class);
+        var other = mock(MessageView.class);
+        var delayed = new CompletableFuture<Void>();
+        var finish = new CompletableFuture<ConsumeResult>();
+        var received = new LinkedBlockingQueue<List<MessageView>>();
+        received.add(List.of(first, other));
+        when(client.receive(anyInt(), any())).thenAnswer(call -> received.take());
+        when(client.changeInvisibleDurationAsync(eq(first), any())).thenReturn(delayed);
+        when(client.changeInvisibleDurationAsync(eq(other), any()))
+                .thenReturn(CompletableFuture.completedFuture(null));
+        try (var consumer =
+                new RocketMqStageConsumer(
+                        client, view -> finish.join(), 2, 2, Duration.ofMillis(150))) {
+            try {
+                verify(client, timeout(5000)).changeInvisibleDurationAsync(eq(first), any());
+                verify(client, timeout(5000).atLeastOnce())
+                        .changeInvisibleDurationAsync(eq(other), any());
+                finish.complete(ConsumeResult.SUCCESS);
+                verify(client, timeout(5000)).ack(other);
+                verify(client, never()).ack(first);
+                delayed.complete(null);
+                verify(client, timeout(5000)).ack(first);
+            } finally {
+                delayed.complete(null);
+                finish.complete(ConsumeResult.FAILURE);
+            }
+        }
+    }
+
+    @Test
     void stageConsumerRefundsPartialAndEmptyBatchesAndWaitsForOwnership() throws Exception {
         var client = mock(SimpleConsumer.class);
         var first = mock(MessageView.class);
@@ -387,7 +422,7 @@ class RocketMqTurnSchedulerTest {
     }
 
     @Test
-    void unresolvedHandoffIsNotAcknowledgedAndItsDispatchIsRepaired() throws Exception {
+    void unresolvedHandoffLeavesBrokerInChargeOfRedelivery() throws Exception {
         var topology = RocketMqTopology.turns("push-recovery");
         var sent = new LinkedBlockingQueue<Message>();
         var listeners = new ConcurrentHashMap<String, MessageListener>();
@@ -429,9 +464,11 @@ class RocketMqTurnSchedulerTest {
 
             dropped.complete(false);
             assertEquals(ConsumeResult.FAILURE, receipt.get(2, TimeUnit.SECONDS));
-            var replacement = nextDispatch(sent, topology);
-            assertEquals(first.getKeys(), replacement.getKeys());
-            assertEquals(ConsumeResult.SUCCESS, listener.consume(view(replacement)));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (backend.dispatchSchedule(thread.key()).isPresent()
+                    && System.nanoTime() < deadline) Thread.sleep(10);
+            assertTrue(backend.dispatchSchedule(thread.key()).isEmpty());
+            assertEquals(ConsumeResult.SUCCESS, listener.consume(view(first)));
             assertEquals(TurnStatus.RUNNING, turn.status().status());
             assertEquals(2, deliveries.get());
         } finally {
@@ -635,12 +672,12 @@ class RocketMqTurnSchedulerTest {
         var releaseReserve = new CountDownLatch(1);
         var recovering = testDispatch(1);
         var normal = testDispatch(2);
-        when(backend.reserveDispatch(eq(recovering), any()))
+        when(backend.reserveDispatch(eq(recovering), any(), eq(0L)))
                 .thenAnswer(
                         ignored -> {
                             reserveEntered.countDown();
                             assertTrue(releaseReserve.await(10, TimeUnit.SECONDS));
-                            return true;
+                            return System.currentTimeMillis() + 5000;
                         });
         try (var scheduler =
                 transport(
@@ -656,11 +693,73 @@ class RocketMqTurnSchedulerTest {
                 scheduler.handedOff(backend, normal.thread(), new DispatchSchedule(normal, 0));
                 assertTrue(awaitDispatch(sent, topology, normal.id()));
                 assertEquals(1, releaseReserve.getCount());
-                verify(backend, never()).reserveDispatch(eq(normal), any());
+                verify(backend, never()).reserveDispatch(eq(normal), any(), eq(0L));
             } finally {
                 releaseReserve.countDown();
             }
             assertTrue(awaitDispatch(sent, topology, recovering.id()));
+        }
+    }
+
+    @Test
+    void confirmedTurnRetriesOnlyItsReceiptAndAnIndependentConfirmationCanFinish()
+            throws Exception {
+        var topology = RocketMqTopology.turns("receipts");
+        var backend = mock(SessionBackend.class);
+        var first = testDispatch(1);
+        var other = testDispatch(2);
+        var failed = new CountDownLatch(1);
+        var permitRetry = new CountDownLatch(1);
+        var committed = new CountDownLatch(1);
+        var independent = new CountDownLatch(1);
+        var sends = new AtomicInteger();
+        doAnswer(
+                        call -> {
+                            if (permitRetry.getCount() > 0) {
+                                failed.countDown();
+                                throw new DurableException(
+                                        DurableException.Code.UNAVAILABLE,
+                                        "Injected write failure");
+                            }
+                            committed.countDown();
+                            return null;
+                        })
+                .when(backend)
+                .confirmDispatch(first);
+        doAnswer(
+                        call -> {
+                            independent.countDown();
+                            return null;
+                        })
+                .when(backend)
+                .confirmDispatch(other);
+        var producer = mock(Producer.class);
+        when(producer.sendAsync(any()))
+                .thenAnswer(
+                        call -> {
+                            sends.incrementAndGet();
+                            return CompletableFuture.completedFuture(null);
+                        });
+        try (var scheduler =
+                new RocketMqTurnScheduler(
+                        ClientServiceProvider.loadService(),
+                        null,
+                        topology,
+                        producer,
+                        listener -> () -> {},
+                        listener -> () -> {},
+                        route -> listener -> () -> {},
+                        new RocketMqTurnScheduler.Options(
+                                Duration.ofHours(1), Duration.ofMillis(100), 32, 32))) {
+            scheduler.handedOff(backend, first.thread(), new DispatchSchedule(first, 0));
+            assertTrue(failed.await(5, TimeUnit.SECONDS));
+            scheduler.handedOff(backend, other.thread(), new DispatchSchedule(other, 0));
+            assertTrue(independent.await(5, TimeUnit.SECONDS));
+            permitRetry.countDown();
+            assertTrue(committed.await(5, TimeUnit.SECONDS));
+            assertEquals(2, sends.get());
+        } finally {
+            permitRetry.countDown();
         }
     }
 
@@ -671,6 +770,16 @@ class RocketMqTurnSchedulerTest {
         var first = new CompletableFuture<SendReceipt>();
         var others = new CompletableFuture<SendReceipt>();
         var producer = mock(Producer.class);
+        var backend = mock(SessionBackend.class);
+        int sendCredits = 256;
+        var target = testDispatch(sendCredits);
+        var renewed = new CountDownLatch(1);
+        when(backend.reserveDispatch(eq(target), any(), anyLong()))
+                .thenAnswer(
+                        call -> {
+                            renewed.countDown();
+                            return System.currentTimeMillis() + 600;
+                        });
         when(producer.sendAsync(any()))
                 .thenAnswer(
                         invocation -> {
@@ -689,19 +798,45 @@ class RocketMqTurnSchedulerTest {
                         listener -> () -> {},
                         listener -> () -> {},
                         route -> listener -> () -> {},
-                        new RocketMqTurnScheduler.Options(Duration.ofSeconds(1)))) {
-            for (int index = 0; index <= 128; index++) {
+                        new RocketMqTurnScheduler.Options(
+                                Duration.ofHours(1), Duration.ofMillis(600), 32, 32))) {
+            for (int index = 0; index <= sendCredits; index++) {
                 var dispatch = testDispatch(index);
-                scheduler.handedOff(null, dispatch.thread(), new DispatchSchedule(dispatch, 0));
+                scheduler.handedOff(
+                        backend,
+                        dispatch.thread(),
+                        new DispatchSchedule(
+                                dispatch,
+                                0,
+                                dispatch.equals(target) ? System.currentTimeMillis() + 600 : 0));
             }
-            for (int index = 0; index < 128; index++) {
+            for (int index = 0; index < sendCredits; index++) {
                 var message = sent.poll(5, TimeUnit.SECONDS);
                 assertTrue(message != null && message.getKeys().contains(testDispatch(index).id()));
             }
-            assertNull(sent.poll(100, TimeUnit.MILLISECONDS));
+            // All 256 sends are in flight and one item is already queued. Fill the remaining FIFO.
+            int overflow = sendCredits + 2048;
+            for (int index = sendCredits + 1; index < overflow; index++) {
+                var dispatch = testDispatch(index);
+                scheduler.handedOff(backend, dispatch.thread(), new DispatchSchedule(dispatch, 0));
+            }
+            var last = testDispatch(overflow);
+            var entered = new CountDownLatch(1);
+            var waiting =
+                    CompletableFuture.runAsync(
+                            () -> {
+                                entered.countDown();
+                                scheduler.handedOff(
+                                        backend, last.thread(), new DispatchSchedule(last, 0));
+                            });
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            assertThrows(TimeoutException.class, () -> waiting.get(100, TimeUnit.MILLISECONDS));
+            assertTrue(renewed.await(5, TimeUnit.SECONDS));
             first.complete(null);
-            assertTrue(awaitDispatch(sent, topology, testDispatch(128).id()));
+            waiting.get(5, TimeUnit.SECONDS);
+            assertTrue(awaitDispatch(sent, topology, testDispatch(sendCredits).id()));
             others.complete(null);
+            assertTrue(awaitDispatch(sent, topology, last.id()));
         }
     }
 
@@ -760,7 +895,7 @@ class RocketMqTurnSchedulerTest {
                                         return true;
                                     if (attempts.incrementAndGet() > 1) return true;
                                     firstAttempt.countDown();
-                                    return false;
+                                    throw new IllegalStateException("Broker send unconfirmed");
                                 });
                 var backend = LocalBackend.open(directory).withWakeups(scheduler);
                 var api =
@@ -841,6 +976,7 @@ class RocketMqTurnSchedulerTest {
                 var store = LocalBackend.open(directory).withWakeups(scheduler);
                 var runtime =
                         DurableRuntime.builder()
+                                .parallelism(1)
                                 .backend(blockRecovery(store, recovering, loadFrame))
                                 .harness("agent", "v1", adapter)
                                 .build()) {
@@ -867,7 +1003,26 @@ class RocketMqTurnSchedulerTest {
             assertEquals(1L, started.getCount());
             loadFrame.countDown();
             assertTrue(started.await(5, TimeUnit.SECONDS));
+            var independent =
+                    runtime.createSession(new SessionKey("tenant", "other"), "agent")
+                            .mainThread()
+                            .submit("other", "other");
+            var otherMessage = nextDispatch(sent, topology);
+            var otherReceipt =
+                    CompletableFuture.supplyAsync(
+                            () -> listeners.get(topology.dispatch()).consume(view(otherMessage)));
+            assertThrows(
+                    TimeoutException.class, () -> otherReceipt.get(100, TimeUnit.MILLISECONDS));
+            assertEquals(TurnStatus.QUEUED, independent.status().status());
             finish.countDown();
+            assertEquals(ConsumeResult.SUCCESS, otherReceipt.get(5, TimeUnit.SECONDS));
+            assertEquals(
+                    TurnStatus.SUCCEEDED,
+                    independent
+                            .await(Duration.ofSeconds(5))
+                            .toCompletableFuture()
+                            .get(5, TimeUnit.SECONDS)
+                            .status());
             assertEquals(
                     TurnStatus.SUCCEEDED,
                     first.await(Duration.ofSeconds(8))
@@ -885,10 +1040,10 @@ class RocketMqTurnSchedulerTest {
                             .status());
             assertFalse(original.getKeys().equals(next.getKeys()));
             var claims = runtime.schedulingStatistics().claims().get(Source.MQ);
-            assertEquals(2L, claims.outcomes().get(ClaimStatus.ACQUIRED));
-            assertEquals(2, claims.discovery().count());
+            assertEquals(3L, claims.outcomes().get(ClaimStatus.ACQUIRED));
+            assertEquals(3, claims.discovery().count());
             assertEquals(
-                    2, claims.discovery().bucketCounts().stream().mapToLong(Long::longValue).sum());
+                    3, claims.discovery().bucketCounts().stream().mapToLong(Long::longValue).sum());
             assertTrue(runtime.drain(Duration.ofSeconds(5)));
             long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
             while (listeners.containsKey(topology.dispatch()) && System.nanoTime() < until)
@@ -1075,6 +1230,9 @@ class RocketMqTurnSchedulerTest {
             while (scheduler.statistics().repairPublications() == 0 && System.nanoTime() < deadline)
                 Thread.sleep(10);
             assertEquals(1, scheduler.statistics().repairPublications());
+            assertTrue(backend.pendingDispatches(10).isEmpty());
+            assertTrue(backend.dispatchSchedule(thread.key()).isEmpty());
+            assertFalse(backend.reserveDispatch(work, Duration.ofSeconds(1)));
             assertTrue(scheduler.statistics().repairScans() >= 1);
             assertEquals(0, scheduler.statistics().failedPublications());
         }
@@ -1093,7 +1251,7 @@ class RocketMqTurnSchedulerTest {
         var options =
                 new RocketMqTurnScheduler.Options(
                         dropHint ? Duration.ofMillis(200) : Duration.ofSeconds(30),
-                        Duration.ofSeconds(5),
+                        Duration.ofMillis(800),
                         32,
                         32);
         try (var scheduler = transport(topology, sent, listeners, options);
@@ -1162,10 +1320,10 @@ class RocketMqTurnSchedulerTest {
             assertEquals(
                     RocketMqLiteRouting.thread(thread.key()), hint.getLiteTopic().orElseThrow());
             assertEquals(List.of(launched.handle()), List.copyOf(hint.getKeys()));
-            while (!backend.pendingThreadResults(10).isEmpty() && System.nanoTime() < deadline)
-                Thread.sleep(10);
-            assertTrue(
-                    backend.pendingThreadResults(10).isEmpty(), "child result was not delivered");
+            while (backend.frame(owner).tools().get(0).result().state() != ExecutionState.SUCCEEDED
+                    && System.nanoTime() < deadline) Thread.sleep(10);
+            assertEquals(
+                    ExecutionState.SUCCEEDED, backend.frame(owner).tools().get(0).result().state());
             assertEquals("complete", executor.query(request, launched.handle()).result().asText());
             assertEquals(
                     1,

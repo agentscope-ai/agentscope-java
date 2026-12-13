@@ -24,6 +24,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -165,7 +166,7 @@ public final class GracefulShutdownManager {
         if (state != null && state.isShutdownInterrupted()) {
             state.setShutdownInterrupted(false);
             state.setShutdownInputMessageIds(null);
-            state.setShutdownAppliedInputMessages(null);
+            state.setShutdownAppliedInputs(null);
             return true;
         }
         return false;
@@ -265,9 +266,13 @@ public final class GracefulShutdownManager {
 
     /** Apply a request's messages and publish its shutdown evidence as one operation. */
     public void applyRequestInputs(
-            String requestId, List<Msg> inputs, List<Msg> applied, Runnable apply) {
+            String requestId,
+            List<Msg> inputs,
+            List<Msg> applied,
+            Map<Msg, String> digests,
+            Runnable apply) {
         var request = getActiveRequest(requestId);
-        if (request.isPresent()) request.get().applyInputs(inputs, applied, apply);
+        if (request.isPresent()) request.get().applyInputs(inputs, applied, digests, apply);
         else apply.run();
     }
 

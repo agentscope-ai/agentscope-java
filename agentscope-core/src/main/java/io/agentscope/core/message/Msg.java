@@ -222,24 +222,29 @@ public class Msg implements State {
         if (!(o instanceof Msg other)) {
             return false;
         }
-        return equalsIgnoringTimestamp(other) && Objects.equals(timestamp, other.timestamp);
+        return sameMessageFields(other)
+                && ValueEquality.equal(metadata, other.metadata)
+                && Objects.equals(timestamp, other.timestamp);
     }
 
     /**
-     * Compares message values using the same semantics as {@link #equals(Object)}, except for
-     * the timestamp. A caller can reconstruct a retry with a new timestamp without changing
-     * the message value.
+     * Compares message values for checkpoint replay. Timestamps and Java integral metadata width
+     * can change during reconstruction without changing the persisted JSON values.
      *
      * @param other the message to compare
      * @return whether the values match
      */
     public final boolean equalsIgnoringTimestamp(Msg other) {
         return other != null
-                && Objects.equals(id, other.id)
+                && sameMessageFields(other)
+                && ValueEquality.equalCheckpointMetadata(metadata, other.metadata);
+    }
+
+    private boolean sameMessageFields(Msg other) {
+        return Objects.equals(id, other.id)
                 && Objects.equals(name, other.name)
                 && role == other.role
                 && Objects.equals(content, other.content)
-                && ValueEquality.equal(metadata, other.metadata)
                 && Objects.equals(usage, other.usage);
     }
 

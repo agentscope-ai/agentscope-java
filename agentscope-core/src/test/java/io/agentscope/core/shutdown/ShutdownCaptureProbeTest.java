@@ -66,6 +66,8 @@ class ShutdownCaptureProbeTest {
         "same batch, true, none, false, false",
         "binary metadata in call, true, binary, false, false",
         "binary metadata in stream, true, binary, false, true",
+        "integer metadata in call, true, integer, false, false",
+        "integer metadata in stream, true, integer, false, true",
         "same normalized output, true, normalize, false, false",
         "same hook addition, true, stable-append, false, false",
         "fresh hook addition in call, true, append, false, false",
@@ -147,15 +149,14 @@ class ShutdownCaptureProbeTest {
                     }
                 });
         var task =
-                old.call(
-                                List.of(input("request-first", "FIRST", "binary".equals(hookMode))),
-                                runtime)
+                old.call(List.of(input("request-first", "FIRST", hookMode)), runtime)
                         .subscribe(x -> {}, x -> {});
         try {
             reached.get(6, TimeUnit.SECONDS);
             assertTrue(mgr.performGracefulShutdown());
             var snapshot = mapper.readValue(persisted.get(6, TimeUnit.SECONDS), AgentState.class);
             assertTrue(snapshot.isShutdownInterrupted());
+            assertFalse(mapper.readTree(snapshot.toJson()).has("shutdown_applied_input_messages"));
             assertEquals(
                     List.of("normalize".equals(hookMode) ? "TRANSFORMED" : "FIRST"),
                     snapshot.getContext().stream()
@@ -256,7 +257,7 @@ class ShutdownCaptureProbeTest {
                                 .build();
                 var message =
                         same
-                                ? input("request-first", "FIRST", "binary".equals(hookMode))
+                                ? input("request-first", "FIRST", hookMode)
                                 : input("request-second", "SECOND");
                 if (stream) {
                     assertNotNull(
@@ -304,8 +305,10 @@ class ShutdownCaptureProbeTest {
         }
     }
 
-    @Test
-    void persistedHookContextDoesNotBlockPendingToolRecovery(@TempDir Path dir) {
+    @ParameterizedTest(name = "pending recovery, fresh hook context is {0}, stream is {1}")
+    @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+    void persistedHookContextDoesNotBlockPendingToolRecovery(
+            boolean fresh, boolean stream, @TempDir Path dir) {
         var callInput = input("request", "REQUEST");
         var enrichment =
                 Msg.builder()
@@ -313,6 +316,7 @@ class ShutdownCaptureProbeTest {
                         .role(MsgRole.ASSISTANT)
                         .content(TextBlock.builder().text("CONTEXT").build())
                         .build();
+        var freshContext = input("new-enrichment", "NEW CONTEXT");
         var pending =
                 Msg.builder()
                         .id("pending")
@@ -328,7 +332,11 @@ class ShutdownCaptureProbeTest {
                         .context(List.of(callInput, enrichment, pending))
                         .shutdownInterrupted(true)
                         .shutdownInputMessageIds(List.of("request"))
-                        .shutdownAppliedInputMessages(List.of(callInput, enrichment))
+                        .shutdownAppliedInputs(
+                                List.of(
+                                        new AgentState.AppliedInputRef(0, callInput.getId(), null),
+                                        new AgentState.AppliedInputRef(
+                                                1, enrichment.getId(), null)))
                         .build();
         store.save("owner", "pending-session", "agent_state", snapshot);
         Hook hook =
@@ -336,7 +344,7 @@ class ShutdownCaptureProbeTest {
                     @Override
                     public <T extends HookEvent> Mono<T> onEvent(T event) {
                         if (event instanceof PreCallEvent preCall) {
-                            preCall.getInputMessages().add(enrichment);
+                            preCall.getInputMessages().add(fresh ? freshContext : enrichment);
                         }
                         return Mono.just(event);
                     }
@@ -345,18 +353,29 @@ class ShutdownCaptureProbeTest {
         ProbeTool probe = new ProbeTool();
         toolkit.registerTool(probe);
         var runtime = RuntimeContext.builder().userId("owner").sessionId("pending-session").build();
+        var model = new MockModel("OK");
         try (var agent =
                 ReActAgent.builder()
                         .name("probe")
                         .stateStore(store)
-                        .model(new MockModel("OK"))
+                        .model(model)
                         .hook(hook)
                         .toolkit(toolkit)
                         .build()) {
+            var retry = List.of(input("request", "REQUEST"));
             assertNotNull(
-                    agent.call(List.of(input("request", "REQUEST")), runtime)
-                            .block(Duration.ofSeconds(6)));
+                    stream
+                            ? agent.streamEvents(retry, runtime)
+                                    .collectList()
+                                    .block(Duration.ofSeconds(6))
+                            : agent.call(retry, runtime).block(Duration.ofSeconds(6)));
             assertEquals(1, probe.calls.get());
+            var restored =
+                    store.get("owner", "pending-session", "agent_state", AgentState.class)
+                            .orElseThrow();
+            assertFalse(restored.isShutdownInterrupted());
+            assertNull(restored.getShutdownInputMessageIds());
+            assertEquals(fresh, model.getLastMessages().stream().anyMatch(freshContext::equals));
             assertEquals(
                     1,
                     agent.getAgentState(runtime).getContext().stream()
@@ -609,12 +628,17 @@ class ShutdownCaptureProbeTest {
     }
 
     private static Msg input(String id, String text) {
-        return input(id, text, false);
+        return input(id, text, "none");
     }
 
-    private static Msg input(String id, String text, boolean binary) {
+    private static Msg input(String id, String text, String mode) {
         return Msg.builder()
-                .metadata(binary ? Map.of("binary", new byte[] {1, 2, 3}) : null)
+                .metadata(
+                        switch (mode) {
+                            case "binary" -> Map.of("binary", new byte[] {1, 2, 3});
+                            case "integer" -> Map.of("nested", List.of(Map.of("value", 7L)));
+                            default -> null;
+                        })
                 .id(id)
                 .role(MsgRole.USER)
                 .content(TextBlock.builder().text(text).build())

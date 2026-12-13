@@ -16,13 +16,22 @@
 package io.agentscope.core.chat.completions.model;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.JsonMappingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.List;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 /**
  * Unit tests for {@link ChatMessage}.
@@ -55,6 +64,124 @@ class ChatMessageTest {
             assertEquals("Hello world", message.getContent());
             assertNull(message.getToolCalls());
             assertNull(message.getToolCallId());
+        }
+    }
+
+    @Nested
+    @DisplayName("JSON Deserialization")
+    class JsonDeserializationTests {
+
+        private final ObjectMapper mapper = new ObjectMapper();
+
+        @Test
+        @DisplayName("Should keep string content unchanged")
+        void shouldKeepStringContent() throws Exception {
+            ChatMessage message =
+                    mapper.readValue(
+                            "{\"role\": \"user\", \"content\": \"Hello\"}", ChatMessage.class);
+
+            assertEquals("Hello", message.getContent());
+            assertNull(message.getContentParts());
+        }
+
+        @Test
+        @DisplayName("Should accept OpenAI content part array")
+        void shouldAcceptContentPartArray() throws Exception {
+            ChatMessage message =
+                    mapper.readValue(
+                            """
+                            {"role": "user", "content": [
+                              {"type": "text", "text": "first"},
+                              {"type": "image_url", "image_url": {
+                                "url": "https://example.com/cat.png", "detail": "low"}},
+                              {"type": "image_url", "image_url": {
+                                "url": "data:image/png;base64,iVBORw0KGgo="}},
+                              {"type": "text", "text": "second"}
+                            ]}
+                            """,
+                            ChatMessage.class);
+
+            assertEquals("first\nsecond", message.getContent());
+            assertEquals(
+                    List.of(
+                            new ChatContentPart.Text("first"),
+                            new ChatContentPart.RemoteImage("https://example.com/cat.png"),
+                            new ChatContentPart.InlineImage("image/png", "iVBORw0KGgo="),
+                            new ChatContentPart.Text("second")),
+                    message.getContentParts());
+        }
+
+        @Test
+        @DisplayName("Should drop content parts when content is set as a string")
+        void shouldDropContentPartsWhenContentIsSet() throws Exception {
+            ChatMessage message =
+                    mapper.readValue(
+                            "{\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\":"
+                                    + " \"first\"}]}",
+                            ChatMessage.class);
+
+            message.setContent("replaced");
+
+            assertEquals("replaced", message.getContent());
+            assertNull(message.getContentParts());
+        }
+
+        @Test
+        @DisplayName("Should not expose content parts as a JSON property")
+        void shouldNotSerializeContentParts() throws Exception {
+            ChatMessage message =
+                    mapper.readValue(
+                            "{\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\":"
+                                    + " \"first\"}]}",
+                            ChatMessage.class);
+
+            assertEquals(
+                    "{\"role\":\"user\",\"content\":\"first\"}",
+                    mapper.writeValueAsString(message));
+        }
+
+        static Stream<Arguments> unsupportedContents() {
+            return Stream.of(
+                    Arguments.of(
+                            "[{\"type\": \"input_audio\", \"input_audio\": {\"data\": \"AAAA\","
+                                    + " \"format\": \"wav\"}}]",
+                            "Unsupported content part type 'input_audio'"),
+                    Arguments.of("[{\"type\": \"text\"}]", "requires a string 'text' field"),
+                    Arguments.of(
+                            "[{\"type\": \"image_url\", \"image_url\":"
+                                    + " \"https://example.com/cat.png\"}]",
+                            "requires an 'image_url' object"),
+                    Arguments.of(
+                            "[{\"type\": \"image_url\", \"image_url\": {\"url\": \"/etc/hosts\"}}]",
+                            "must be an http(s) URL or a base64 data URL"),
+                    Arguments.of(
+                            "[{\"type\": \"image_url\", \"image_url\": {\"url\":"
+                                    + " \"file:///etc/hosts\"}}]",
+                            "must be an http(s) URL or a base64 data URL"),
+                    Arguments.of(
+                            "[{\"type\": \"image_url\", \"image_url\": {\"url\":"
+                                    + " \"data:image/svg+xml,%3Csvg%3E\"}}]",
+                            "must be an http(s) URL or a base64 data URL"),
+                    Arguments.of("[\"hello\"]", "content part must be a JSON object"),
+                    Arguments.of("42", "content must be a string or an array"));
+        }
+
+        @ParameterizedTest(name = "{0}")
+        @MethodSource("unsupportedContents")
+        @DisplayName("Should reject unsupported content")
+        void shouldRejectUnsupportedContent(String content, String expectedMessage) {
+            String json = "{\"role\": \"user\", \"content\": " + content + "}";
+
+            JsonMappingException e =
+                    assertThrows(
+                            JsonMappingException.class,
+                            () -> mapper.readValue(json, ChatMessage.class));
+
+            IllegalArgumentException cause =
+                    assertInstanceOf(IllegalArgumentException.class, e.getCause());
+            assertTrue(
+                    cause.getMessage().contains(expectedMessage),
+                    () -> "Unexpected message: " + cause.getMessage());
         }
     }
 

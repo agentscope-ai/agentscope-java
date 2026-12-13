@@ -61,9 +61,15 @@ Flush（路径 1）会在以下三个时机被触发：
 
 这三处用的是 **同一份** `flushPrompt`，定制后三处行为一致。
 
+通过 `HarnessAgent.builder().memory(MemoryConfig.builder().flushPrompt(...).build())` 设置。
+无论使用 `call()` 还是 `streamEvents()`，达到阈值触发压缩和上下文溢出恢复时的预提取都会使用这份提示词。
+未设置时使用 `MemoryFlushManager.DEFAULT_FLUSH_PROMPT`；该配置不改变压缩摘要的提示词。
+
 每轮结束后的长期记忆 Flush 在后台执行；压缩前 Flush 属于压缩步骤。原生 Thread 日志 在执行边界提交，不能把它当作异步日志副本：关键事实提交失败会阻止继续执行。
 
 Flush 只在完整的提炼流正常结束后追加提取的文字。明确因输出上限终止（如 `length`）、包含工具块的输出（即使混有文字）、空输出、`NO_REPLY`、模型异常和取消都不会把部分文字追加到日流水账。旧 provider 未报告 finish reason 时仍兼容接受。若有用事实未被保存，应从对话历史取回，并显式保存已确认的事实，不要把部分提炼结果当成持久记忆。
+
+作为去重上下文回放给 Flush 的 `MEMORY.md` 只取开头、当日流水账只取结尾，各不超过 32,000 字符，被裁掉的部分在提示词中以省略标记说明，并记一条 WARN 日志。`MEMORY.md` 本应受 consolidation 的体积约束，但 `memory_save` 直接追加的内容不受该约束；若回放不设上限，文件一旦超过模型输入窗口，Flush 与 consolidation 会一起持续失败，`MEMORY.md` 也就再无法收缩。
 
 <span id="开启压缩" />
 
@@ -297,6 +303,8 @@ Memory 的记录边界为一行，Session 的记录边界为一条 entry，不�
 进入维护流程不一定会调用模型：如果自上次成功合并以来没有新增日流水账内容，consolidation 会跳过 LLM 请求。`FlushTrigger.never()` 不会关闭这条维护路径。
 
 Consolidation 仍要求结果完整、非空、仅含文字，并在配置的记忆正文预算内，才会替换 `MEMORY.md`。写入后还需回读确认，才会推进标记已处理台账的 watermark。若确认失败，正文可能已经写入，但 watermark 不变，下一次维护会重试这些台账。不能仅凭一次写入尝试就认定合并已完成。
+
+Consolidation 的输入同样有上限。当前 `MEMORY.md` 只取开头 60,000 字符（上限不低于其正文目标，正常体积的文件不会被裁）。新增台账按最旧优先合并，每次最多 60,000 字符；单条超过上限的条目只合并其开头。若上限截断了本批，watermark 保持不动，状态记录每个台账已读到的位置，后续维护从这些位置继续合并剩余条目——包括期间追加到任意台账的新内容——然后才推进 watermark。没有条目会被跳过，只是推迟到后续轮次。
 
 所有阈值都可以通过 `.memory(MemoryConfig.builder()...)` 调，绝大多数项目不需要碰。
 

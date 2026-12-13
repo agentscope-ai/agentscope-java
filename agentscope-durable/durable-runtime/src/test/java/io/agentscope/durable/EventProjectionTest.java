@@ -139,7 +139,7 @@ class EventProjectionTest {
     }
 
     @Test
-    void localToolArgumentsAndProgressReplayWithoutInventingRemoteExecution() {
+    void localToolArgumentsAndOutcomeReplayWithoutInventingRemoteExecution() {
         var key = new SessionKey("n", "s");
         var projection = new EventProjection(key);
         var a = EventProjection.toolId("main", "turn", "a");
@@ -155,17 +155,6 @@ class EventProjectionTest {
                 key,
                 "main",
                 "turn",
-                "tool.call.progress",
-                Map.of(
-                        "callId",
-                        "a",
-                        "content",
-                        List.of(Map.of("type", "text", "text", "working"))));
-        emit(
-                projection,
-                key,
-                "main",
-                "turn",
                 "tool.call.updated",
                 Map.of(
                         "callId",
@@ -174,13 +163,6 @@ class EventProjectionTest {
                         "SUCCEEDED",
                         "content",
                         List.of(Map.of("type", "text", "text", "done"))));
-        emit(
-                projection,
-                key,
-                "main",
-                "turn",
-                "tool.call.progress",
-                Map.of("callId", "a", "content", List.of(Map.of("type", "text", "text", "late"))));
         emit(
                 projection,
                 key,
@@ -210,7 +192,7 @@ class EventProjectionTest {
                         Map.of("topic", "complete-only")));
         var data = projection.value().path("tools").path(a).path("data");
         assertEquals("SUCCEEDED", data.path("status").asText());
-        assertEquals(1, data.path("progress").size());
+        assertFalse(data.has("progress"));
         assertEquals("done", data.path("content").get(0).path("text").asText());
         assertFalse(data.has("executionId"));
         assertEquals(3, projection.value().path("tools").size());

@@ -16,6 +16,7 @@
 package io.agentscope.core.state;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonPropertyOrder;
@@ -42,6 +43,7 @@ import java.util.UUID;
  * <p>{@code summary} is modelled as a free-form {@link String}; richer structured forms are left
  * for future iterations once context-compression strategies require them.
  */
+@JsonIgnoreProperties("shutdown_applied_input_messages")
 @JsonPropertyOrder({
     "session_id",
     "thread_id",
@@ -52,7 +54,7 @@ import java.util.UUID;
     "cur_iter",
     "shutdown_interrupted",
     "shutdown_input_message_ids",
-    "shutdown_applied_input_messages",
+    "shutdown_applied_inputs",
     "permission_context",
     "tool_context",
     "tasks_context",
@@ -66,10 +68,23 @@ public final class AgentState implements State {
     private String summary;
     private final List<Msg> context;
     private String replyId;
+    private String returnDirectTurn;
+
+    @JsonProperty("return_direct_turn")
+    @com.fasterxml.jackson.annotation.JsonInclude(
+            com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    public String getReturnDirectTurn() {
+        return returnDirectTurn;
+    }
+
+    public void setReturnDirectTurn(String turnId) {
+        returnDirectTurn = turnId;
+    }
+
     private int curIter;
     private boolean shutdownInterrupted;
     private List<String> shutdownInputMessageIds;
-    private List<Msg> shutdownAppliedInputMessages;
+    private List<AppliedInputRef> shutdownAppliedInputs;
     private PermissionContextState permissionContext;
     private final ToolContextState toolContext;
     private final TaskContextState tasksContext;
@@ -90,7 +105,7 @@ public final class AgentState implements State {
                 builder.shutdownInputMessageIds == null
                         ? null
                         : new ArrayList<>(builder.shutdownInputMessageIds);
-        setShutdownAppliedInputMessages(builder.shutdownAppliedInputMessages);
+        setShutdownAppliedInputs(builder.shutdownAppliedInputs);
         this.permissionContext =
                 builder.permissionContext == null
                         ? PermissionContextState.builder().build()
@@ -118,7 +133,7 @@ public final class AgentState implements State {
             @JsonProperty("cur_iter") Integer curIter,
             @JsonProperty("shutdown_interrupted") Boolean shutdownInterrupted,
             @JsonProperty("shutdown_input_message_ids") List<String> shutdownInputMessageIds,
-            @JsonProperty("shutdown_applied_input_messages") List<Msg> shutdownAppliedInputMessages,
+            @JsonProperty("shutdown_applied_inputs") List<AppliedInputRef> shutdownAppliedInputs,
             @JsonProperty("permission_context") PermissionContextState permissionContext,
             @JsonProperty("tool_context") ToolContextState toolContext,
             @JsonProperty("tasks_context") TaskContextState tasksContext,
@@ -149,7 +164,7 @@ public final class AgentState implements State {
         if (shutdownInputMessageIds != null) {
             b.shutdownInputMessageIds(shutdownInputMessageIds);
         }
-        b.shutdownAppliedInputMessages(shutdownAppliedInputMessages);
+        b.shutdownAppliedInputs(shutdownAppliedInputs);
         if (permissionContext != null) {
             b.permissionContext(permissionContext);
         }
@@ -253,15 +268,21 @@ public final class AgentState implements State {
                 shutdownInputMessageIds == null ? null : new ArrayList<>(shutdownInputMessageIds);
     }
 
-    /** The messages applied by the interrupted request, after pre-call transformations. */
-    @JsonProperty("shutdown_applied_input_messages")
+    /**
+     * A reference into the saved context, not another copy of the message. A digest is only
+     * needed when a return-direct result was replaced by a placeholder before persistence.
+     */
+    public record AppliedInputRef(int contextIndex, String messageId, String callbackDigest) {}
+
+    /** References to the input messages applied by the interrupted request. */
+    @JsonProperty("shutdown_applied_inputs")
     @JsonInclude(JsonInclude.Include.NON_NULL)
-    public List<Msg> getShutdownAppliedInputMessages() {
-        return shutdownAppliedInputMessages;
+    public List<AppliedInputRef> getShutdownAppliedInputs() {
+        return shutdownAppliedInputs;
     }
 
-    public void setShutdownAppliedInputMessages(List<Msg> messages) {
-        shutdownAppliedInputMessages = messages == null ? null : List.copyOf(messages);
+    public void setShutdownAppliedInputs(List<AppliedInputRef> messages) {
+        shutdownAppliedInputs = messages == null ? null : List.copyOf(messages);
     }
 
     @JsonProperty("permission_context")
@@ -329,7 +350,7 @@ public final class AgentState implements State {
         return curIter == other.curIter
                 && shutdownInterrupted == other.shutdownInterrupted
                 && Objects.equals(shutdownInputMessageIds, other.shutdownInputMessageIds)
-                && Objects.equals(shutdownAppliedInputMessages, other.shutdownAppliedInputMessages)
+                && Objects.equals(shutdownAppliedInputs, other.shutdownAppliedInputs)
                 && Objects.equals(sessionId, other.sessionId)
                 && Objects.equals(threadId, other.threadId)
                 && Objects.equals(userId, other.userId)
@@ -354,7 +375,7 @@ public final class AgentState implements State {
                 curIter,
                 shutdownInterrupted,
                 shutdownInputMessageIds,
-                shutdownAppliedInputMessages,
+                shutdownAppliedInputs,
                 permissionContext,
                 toolContext,
                 tasksContext,
@@ -390,7 +411,7 @@ public final class AgentState implements State {
         private int curIter;
         private boolean shutdownInterrupted;
         private List<String> shutdownInputMessageIds;
-        private List<Msg> shutdownAppliedInputMessages;
+        private List<AppliedInputRef> shutdownAppliedInputs;
         private PermissionContextState permissionContext;
         private ToolContextState toolContext;
         private TaskContextState tasksContext;
@@ -445,8 +466,8 @@ public final class AgentState implements State {
             return this;
         }
 
-        public Builder shutdownAppliedInputMessages(List<Msg> messages) {
-            this.shutdownAppliedInputMessages = messages == null ? null : List.copyOf(messages);
+        public Builder shutdownAppliedInputs(List<AppliedInputRef> messages) {
+            this.shutdownAppliedInputs = messages == null ? null : List.copyOf(messages);
             return this;
         }
 

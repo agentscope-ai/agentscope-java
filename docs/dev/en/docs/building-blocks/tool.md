@@ -62,7 +62,7 @@ AgentScope currently ships these built-in tools:
 
 | Tool | Description | Read-only |
 |------|-------------|-----------|
-| `TodoTools.todoWrite` | Maintain a structured task list for the current session (full-list-replace semantics) | no |
+| `TodoTools.todoWrite` | Maintain a structured task list for the current session (full-list-replace semantics; `todo_write` returns an immutable short receipt while `todoWrite(...)` preserves rendered checklist output) | no |
 
 Usage:
 

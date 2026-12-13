@@ -46,6 +46,11 @@ public interface HarnessAdapter extends AutoCloseable {
 
     Capabilities capabilities();
 
+    /** Implementations must enforce or convey a frozen delegation policy before executing work. */
+    default boolean supportsDelegationPolicy() {
+        return false;
+    }
+
     /** Factory and native invocation turn off event loops; all authoritative writes use the context. */
     void execute(HarnessContext context) throws Exception;
 

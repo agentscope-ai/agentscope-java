@@ -35,6 +35,7 @@ import io.agentscope.durable.DurableTypes.Commit;
 import io.agentscope.durable.DurableTypes.EventFilter;
 import io.agentscope.durable.DurableTypes.EventInput;
 import io.agentscope.durable.DurableTypes.Lease;
+import io.agentscope.durable.DurableTypes.PhaseChanges;
 import io.agentscope.durable.DurableTypes.PublicEvent;
 import io.agentscope.durable.DurableTypes.RunChange;
 import io.agentscope.durable.DurableTypes.RunStatus;
@@ -59,6 +60,7 @@ import io.agentscope.durable.SessionEventClient;
 import io.agentscope.durable.SessionStreamEvent;
 import io.agentscope.durable.SessionStreamEvent.Committed;
 import io.agentscope.durable.SessionStreamEvent.SnapshotReset;
+import io.agentscope.durable.ThreadState;
 import io.agentscope.durable.TurnDispatch;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -311,7 +313,16 @@ public abstract class UserApiContract {
         assertEquals(List.of(call), reacquired.listModelCalls(run.runId(), null, null, 10).items());
         assertFalse(call.usageComplete());
         assertEquals(TurnStatus.RUNNING, reacquired.status().status());
+        var consumption = reacquired.usage(run.runId());
+        assertEquals(1, consumption.total().calls());
+        assertEquals(0, consumption.total().requests());
+        assertFalse(consumption.total().complete());
+        assertEquals(consumption, reacquired.usage());
+        assertEquals(consumption, session.mainThread().usage());
+        assertEquals(consumption, session.usage());
         var other = session.submit("different-task", "queued");
+        assertEquals(0, other.usage().total().calls());
+        code(DurableException.Code.NOT_FOUND, () -> other.usage(run.runId()));
         code(DurableException.Code.NOT_FOUND, () -> other.getRun(run.runId()));
         code(DurableException.Code.NOT_FOUND, () -> other.getModelCall(run.runId(), "model"));
     }
@@ -547,6 +558,44 @@ public abstract class UserApiContract {
                         waiting,
                         null,
                         null));
+    }
+
+    @Test
+    void threadStateAndTaskGraphUseTheSameScopedPublicContractOverHttp() {
+        var main = session.mainThread();
+        var other = session.createThread("other", "agent");
+        var state = ThreadState.defineState("case", "1", String.class, "open");
+        assertEquals(new ThreadState.Value<>(0L, "open"), main.state(state));
+        var turn = main.submit("ask", "track");
+        var lease = backend.claim(main.key(), "host", Duration.ofMinutes(1)).orElseThrow();
+        var frame = backend.frame(lease);
+        backend.commit(
+                lease,
+                new Commit(
+                        "store",
+                        frame.turn().revision(),
+                        null,
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        TurnStatus.WAITING,
+                        new WaitCondition("x.receipt", 0),
+                        null,
+                        null,
+                        null,
+                        null,
+                        List.of(),
+                        new PhaseChanges(Map.of(), List.of(state.write(0, "waiting")))));
+        var graph = turn.taskGraph();
+        assertEquals(turn.turnId(), graph.turn().turnId());
+        assertEquals(TurnStatus.WAITING, graph.turn().status());
+        assertEquals("x.receipt", graph.blockers().get(0).targetId());
+        assertEquals(new ThreadState.Value<>(1L, "waiting"), main.state(state));
+        assertEquals(new ThreadState.Value<>(0L, "open"), other.state(state));
+        code(
+                DurableException.Code.INCOMPATIBLE,
+                () -> main.state(ThreadState.defineState("case", "2", String.class, "initial")));
     }
 
     @Test
@@ -864,11 +913,23 @@ public abstract class UserApiContract {
         assertTrue(backend.claim(wrongTurn, "late", Duration.ofSeconds(5)).isEmpty());
         assertEquals(TurnStatus.QUEUED, tail.status().status());
         assertEquals(next, backend.pendingDispatches(10).get(0));
-        assertTrue(backend.reserveDispatch(next, Duration.ofSeconds(5)));
+        long firstReservation = backend.reserveDispatch(next, Duration.ofSeconds(5), 0);
+        assertTrue(firstReservation > 0);
+        assertFalse(backend.reserveDispatch(next, Duration.ofSeconds(5)));
+        long extended = backend.reserveDispatch(next, Duration.ofSeconds(10), firstReservation);
+        assertTrue(extended > firstReservation);
+        assertEquals(0L, backend.reserveDispatch(next, Duration.ofSeconds(5), firstReservation));
+        assertTrue(backend.pendingDispatches(10).isEmpty());
+        backend.confirmDispatch(next);
+        assertTrue(backend.pendingDispatch(thread.key()).isEmpty());
+        assertTrue(backend.pendingDispatches(10).isEmpty());
         assertFalse(backend.reserveDispatch(next, Duration.ofSeconds(5)));
         assertEquals(
                 tail.turnId(),
                 backend.claim(next, "runner", Duration.ofSeconds(5)).orElseThrow().turnId());
+        var recovery = backend.dispatchSchedule(thread.key()).orElseThrow().dispatch();
+        backend.confirmDispatch(next);
+        assertEquals(recovery, backend.dispatchSchedule(thread.key()).orElseThrow().dispatch());
     }
 
     @Test

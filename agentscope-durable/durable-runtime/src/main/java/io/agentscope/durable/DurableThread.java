@@ -23,6 +23,10 @@ import io.agentscope.durable.DurableTypes.CommitReceipt;
 import io.agentscope.durable.DurableTypes.EventFilter;
 import io.agentscope.durable.DurableTypes.EventPage;
 import io.agentscope.durable.DurableTypes.HistoryPage;
+import io.agentscope.durable.DurableTypes.JobCommand;
+import io.agentscope.durable.DurableTypes.JobCommandReceipt;
+import io.agentscope.durable.DurableTypes.JobPage;
+import io.agentscope.durable.DurableTypes.JobView;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.SessionView;
 import io.agentscope.durable.DurableTypes.Snapshot;
@@ -30,6 +34,7 @@ import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.DurableTypes.ThreadView;
 import io.agentscope.durable.DurableTypes.TurnPage;
 import io.agentscope.durable.DurableTypes.TurnReceipt;
+import io.agentscope.durable.DurableTypes.TurnStatus;
 import io.agentscope.durable.DurableTypes.TurnView;
 import java.time.Duration;
 import java.util.List;
@@ -64,8 +69,21 @@ public final class DurableThread {
         return session.call(operation, values);
     }
 
+    /** Committed consumption across all Turns in this Thread. */
+    public DurableUsage usage() {
+        return DurableJson.convert(call("getUsage"), DurableUsage.class);
+    }
+
     public ThreadView view() {
         return DurableJson.convert(call("getThread"), ThreadView.class);
+    }
+
+    /** Latest committed application value for this Thread. */
+    public <T> ThreadState.Value<T> state(ThreadState<T> definition) {
+        return definition.read(
+                DurableJson.convert(
+                        call("getThreadState", "name", definition.name()),
+                        ThreadState.Stored.class));
     }
 
     public ThreadView close() {
@@ -80,6 +98,20 @@ public final class DurableThread {
     public HistoryPage history(String cursor, int limit) {
         return DurableJson.convert(
                 call("history", "cursor", cursor, "limit", limit), HistoryPage.class);
+    }
+
+    public JobView getJob(String jobId, String turnId) {
+        return DurableJson.convert(call("getJob", "jobId", jobId, "turnId", turnId), JobView.class);
+    }
+
+    public JobPage listJobs(TurnStatus status, String cursor, int limit) {
+        return DurableJson.convert(
+                call("listJobs", "status", status, "cursor", cursor, "limit", limit),
+                JobPage.class);
+    }
+
+    public JobCommandReceipt commandJob(JobCommand command) {
+        return DurableJson.convert(call("commandJob", "command", command), JobCommandReceipt.class);
     }
 
     public DurableTurn submit(String requestId, Input input) {
