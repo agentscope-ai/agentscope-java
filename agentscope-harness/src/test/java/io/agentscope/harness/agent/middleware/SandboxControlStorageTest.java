@@ -17,6 +17,7 @@ package io.agentscope.harness.agent.middleware;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
@@ -45,6 +46,7 @@ import io.agentscope.harness.agent.bus.WorkspaceMessageBus;
 import io.agentscope.harness.agent.example.support.InMemorySandboxFilesystemSpec;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -128,6 +130,25 @@ class SandboxControlStorageTest {
             } finally {
                 a.cancel(true);
             }
+        }
+    }
+
+    @Test
+    void filesystemRoutesTakePrecedenceOverSandboxControlStorageDefaults() throws Exception {
+        Path routedBus = Files.createDirectories(workspace.resolve("routed-bus"));
+        var routedFilesystem = new LocalFilesystem(routedBus, true);
+
+        try (var bus = new WorkspaceMessageBus(routedFilesystem, "/");
+                var agent =
+                        builder(model(messages -> Flux.just(done())))
+                                .filesystem(new InMemorySandboxFilesystemSpec())
+                                .filesystemRoute(BUS_ROOT, routedFilesystem)
+                                .build()) {
+            bus.inboxPush("session-a", Map.of("hint", "routed message")).block(TIMEOUT);
+            agent.call("run A", context("alice", "session-a")).block(TIMEOUT);
+
+            assertTrue(Files.exists(routedBus.resolve("queues")));
+            assertFalse(Files.exists(workspace.resolve(BUS_ROOT)));
         }
     }
 

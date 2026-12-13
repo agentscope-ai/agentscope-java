@@ -3082,7 +3082,12 @@ public class HarnessAgent implements Agent, AutoCloseable {
             if (!executionHostHandlesAsyncWork
                     && capturedSandboxFs != null
                     && (messageBus == null || asyncToolRegistry == null)) {
-                controlFilesystem = new LocalFilesystem(resolvedWorkspace, true);
+                AbstractFilesystem hostControlFilesystem =
+                        new LocalFilesystem(resolvedWorkspace, true);
+                controlFilesystem =
+                        filesystemRoutes.isEmpty()
+                                ? hostControlFilesystem
+                                : withFilesystemRoutes(hostControlFilesystem, filesystemRoutes);
             }
             if (!executionHostHandlesAsyncWork && messageBus == null && controlFilesystem != null) {
                 messageBus =
