@@ -18,7 +18,7 @@ package io.agentscope.extensions.mysql.store;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
-import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
+import io.agentscope.harness.agent.filesystem.remote.store.KeyBatches;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -27,6 +27,7 @@ import java.sql.SQLException;
 import java.sql.SQLIntegrityConstraintViolationException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -57,12 +58,9 @@ import org.slf4j.LoggerFactory;
  *
  * <h2>Namespace encoding</h2>
  *
- * <p>To preserve the prefix-search behaviour of {@link InMemoryStore},
- * the namespace components are joined with the ASCII unit-separator {@code 0x1F} and stored with a
- * trailing separator. Searching by namespace {@code [a, b]} translates into
- * {@code WHERE namespace_path LIKE 'ab%' ESCAPE '!'}, which matches both that exact
- * namespace and any deeper sub-namespace. Namespace segments that contain {@code 0x1F} are
- * rejected.
+ * <p>The namespace components are joined with the ASCII unit-separator {@code 0x1F} and stored
+ * with a trailing separator, so one namespace is one exact {@code namespace_path} value and a
+ * child namespace is a different key. Segments containing {@code 0x1F} are rejected.
  *
  * <h2>CAS</h2>
  *
@@ -180,6 +178,11 @@ public class JdbcStore implements BaseStore {
     }
 
     @Override
+    public boolean supportsNativeKeyListing() {
+        return true;
+    }
+
+    @Override
     public boolean putIfVersion(
             List<String> namespace, String key, Map<String, Object> value, long expectedVersion) {
         validateKey(key);
@@ -229,11 +232,11 @@ public class JdbcStore implements BaseStore {
             return List.of();
         }
         int safeOffset = Math.max(offset, 0);
-        String pattern = likePrefixPattern(namespace);
+        String nsPath = namespacePath(namespace);
         List<StoreItem> result = new ArrayList<>();
         try (Connection c = dataSource.getConnection();
                 PreparedStatement ps = c.prepareStatement(searchSql)) {
-            ps.setString(1, pattern);
+            ps.setString(1, nsPath);
             ps.setInt(2, limit);
             ps.setInt(3, safeOffset);
             try (ResultSet rs = ps.executeQuery()) {
@@ -248,6 +251,81 @@ public class JdbcStore implements BaseStore {
             throw new IllegalStateException("JdbcStore search failed", e);
         }
         return result;
+    }
+
+    @Override
+    public List<String> listKeys(List<String> namespace, String prefix, int limit, int offset) {
+        if (limit <= 0) {
+            return List.of();
+        }
+        String sql = String.format(dialect.getListKeysSql(), tableName);
+        List<String> result = new ArrayList<>();
+        try (Connection c = dataSource.getConnection();
+                PreparedStatement ps = c.prepareStatement(sql)) {
+            ps.setString(1, namespacePath(namespace));
+            ps.setString(2, likeKeyPattern(prefix));
+            ps.setInt(3, limit);
+            ps.setInt(4, Math.max(offset, 0));
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    result.add(rs.getString(1));
+                }
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("JdbcStore listKeys failed", e);
+        }
+        return result;
+    }
+
+    @Override
+    public List<StoreItem> getMany(List<String> namespace, List<String> keys) {
+        if (keys == null || keys.isEmpty()) {
+            return List.of();
+        }
+        List<StoreItem> result = new ArrayList<>(keys.size());
+        for (List<String> batch : KeyBatches.of(keys)) {
+            result.addAll(readChunk(namespace, batch));
+        }
+        return result;
+    }
+
+    private List<StoreItem> readChunk(List<String> namespace, List<String> keys) {
+        StringBuilder placeholders = new StringBuilder(keys.size() * 2);
+        for (int i = 0; i < keys.size(); i++) {
+            placeholders.append(i == 0 ? "?" : ",?");
+        }
+        String sql =
+                "SELECT item_key, value_json, version FROM "
+                        + tableName
+                        + " WHERE namespace_path = ?"
+                        + " AND item_key IN ("
+                        + placeholders
+                        + ")";
+        Map<String, StoreItem> found = new HashMap<>();
+        try (Connection c = dataSource.getConnection();
+                PreparedStatement ps = c.prepareStatement(sql)) {
+            int index = 1;
+            ps.setString(index++, namespacePath(namespace));
+            for (String key : keys) {
+                ps.setString(index++, key);
+            }
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String key = rs.getString(1);
+                    found.put(key, new StoreItem(key, deserialize(rs.getString(2)), rs.getLong(3)));
+                }
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("JdbcStore getMany failed", e);
+        }
+        List<StoreItem> ordered = new ArrayList<>(found.size());
+        for (String key : keys) {
+            StoreItem item = found.get(key);
+            if (item != null) {
+                ordered.add(item);
+            }
+        }
+        return ordered;
     }
 
     @Override
@@ -307,10 +385,14 @@ public class JdbcStore implements BaseStore {
         return sb.toString();
     }
 
-    private String likePrefixPattern(List<String> namespace) {
+    /** Escapes a literal key prefix and appends the LIKE wildcard. */
+    private String likeKeyPattern(String prefix) {
+        if (prefix == null || prefix.isEmpty()) {
+            return "%";
+        }
         char esc = dialect.getLikeEscapeChar();
-        StringBuilder sb = new StringBuilder();
-        for (char ch : namespacePath(namespace).toCharArray()) {
+        StringBuilder sb = new StringBuilder(prefix.length() + 4);
+        for (char ch : prefix.toCharArray()) {
             if (ch == esc || ch == '%' || ch == '_') {
                 sb.append(esc);
             }

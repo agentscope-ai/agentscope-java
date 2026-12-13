@@ -168,10 +168,12 @@ public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTra
                             return t;
                         });
 
-        Future<String> stdoutFuture =
-                drainer.submit(() -> readStream(process.getInputStream(), OUTPUT_TRUNCATE_BYTES));
-        Future<String> stderrFuture =
-                drainer.submit(() -> readStream(process.getErrorStream(), OUTPUT_TRUNCATE_BYTES));
+        Future<CapturedOutput> stdoutFuture =
+                drainer.submit(
+                        () -> readCapturedStream(process.getInputStream(), OUTPUT_TRUNCATE_BYTES));
+        Future<CapturedOutput> stderrFuture =
+                drainer.submit(
+                        () -> readCapturedStream(process.getErrorStream(), OUTPUT_TRUNCATE_BYTES));
         drainer.submit(
                 () -> {
                     try (OutputStream stdin = process.getOutputStream()) {
@@ -193,16 +195,18 @@ public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTra
             throw new SandboxException.ExecTimeoutException(command, timeoutSeconds);
         }
 
-        String stdout = stdoutFuture.get();
-        String stderr = stderrFuture.get();
+        CapturedOutput stdout = stdoutFuture.get();
+        CapturedOutput stderr = stderrFuture.get();
         int exitCode = process.exitValue();
 
-        boolean truncated =
-                stdout.length() >= OUTPUT_TRUNCATE_BYTES
-                        || stderr.length() >= OUTPUT_TRUNCATE_BYTES;
-        ExecResult result = new ExecResult(exitCode, stdout, stderr, truncated);
+        ExecResult result =
+                new ExecResult(
+                        exitCode,
+                        stdout.content(),
+                        stderr.content(),
+                        stdout.truncated() || stderr.truncated());
         if (!result.ok()) {
-            throw new SandboxException.ExecException(exitCode, stdout, stderr);
+            throw new SandboxException.ExecException(exitCode, stdout.content(), stderr.content());
         }
         return result;
     }
@@ -781,22 +785,30 @@ public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTra
      */
     private static String readStream(InputStream in, int maxBytes) {
         try {
-            byte[] buf = new byte[maxBytes];
-            int total = 0;
-            int read;
-            while (total < maxBytes && (read = in.read(buf, total, maxBytes - total)) != -1) {
-                total += read;
-            }
-            // Drain remaining bytes to prevent blocking
-            if (total == maxBytes) {
-                //noinspection ResultOfMethodCallIgnored
-                in.skip(Long.MAX_VALUE);
-            }
-            return new String(buf, 0, total, StandardCharsets.UTF_8);
+            return readCapturedStream(in, maxBytes).content();
         } catch (IOException e) {
             return "";
         }
     }
+
+    private static CapturedOutput readCapturedStream(InputStream in, int maxBytes)
+            throws IOException {
+        byte[] buf = new byte[maxBytes];
+        int total = 0;
+        int read;
+        while (total < maxBytes && (read = in.read(buf, total, maxBytes - total)) != -1) {
+            total += read;
+        }
+        String content = new String(buf, 0, total, StandardCharsets.UTF_8);
+        boolean truncated = false;
+        // skip may consume only the current buffer; read to EOF so the writer cannot block.
+        while ((read = in.read(buf)) != -1) {
+            truncated |= read > 0;
+        }
+        return new CapturedOutput(content, truncated);
+    }
+
+    private record CapturedOutput(String content, boolean truncated) {}
 
     /** Container state as determined by {@code docker inspect}. */
     private enum ContainerState {

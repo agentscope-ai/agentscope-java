@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import redis.clients.jedis.Response;
 import redis.clients.jedis.UnifiedJedis;
 
 /**
@@ -40,7 +41,9 @@ import redis.clients.jedis.UnifiedJedis;
  *       {@link #search} via {@code ZRANGEBYLEX} without scanning the keyspace.
  * </ul>
  *
- * <p>{@code <ns>} is the namespace components joined with {@code "\0"}.
+ * <p>{@code <ns>} is the namespace components joined with {@code "\0"}. A segment cannot
+ * contain that separator, and keys must be non-empty and cannot contain it either; the
+ * store rejects both instead of letting two different pairs share one Redis key.
  *
  * <h2>Concurrency</h2>
  *
@@ -60,6 +63,9 @@ public class RedisStore implements BaseStore {
     public static final String DEFAULT_KEY_PREFIX = "agentscope:store:";
 
     private static final String NS_SEPARATOR = "\0";
+
+    /** Page size for prefix walks that filter outside the range client-side. */
+    private static final int LIST_PAGE_SIZE = 1000;
 
     /**
      * Atomic put: increments the version unconditionally, writes value + version + index entry.
@@ -151,6 +157,11 @@ public class RedisStore implements BaseStore {
     }
 
     @Override
+    public boolean supportsNativeKeyListing() {
+        return true;
+    }
+
+    @Override
     public boolean putIfVersion(
             List<String> namespace, String key, Map<String, Object> value, long expectedVersion) {
         validateKey(key);
@@ -188,6 +199,68 @@ public class RedisStore implements BaseStore {
             items.add(toItem(k, hash));
         }
         return items;
+    }
+
+    @Override
+    public List<String> listKeys(List<String> namespace, String prefix, int limit, int offset) {
+        if (limit <= 0) {
+            return List.of();
+        }
+        String effectivePrefix = prefix == null ? "" : prefix;
+        String index = indexKey(namespace);
+        int skip = Math.max(offset, 0);
+        List<String> result = new ArrayList<>();
+        // Redis orders members by their UTF-8 bytes, so an upper bound derived from the prefix in
+        // UTF-16 order is wrong as soon as a key holds a supplementary character. The walk
+        // therefore
+        // stops at the first key that leaves the prefix.
+        String from = effectivePrefix.isEmpty() ? "-" : "[" + effectivePrefix;
+        while (true) {
+            List<String> page = jedis.zrangeByLex(index, from, "+", 0, LIST_PAGE_SIZE);
+            if (page == null || page.isEmpty()) {
+                return result;
+            }
+            for (String key : page) {
+                if (!key.startsWith(effectivePrefix)) {
+                    return result;
+                }
+                if (skip > 0) {
+                    skip--;
+                    continue;
+                }
+                result.add(key);
+                if (result.size() >= limit) {
+                    return result;
+                }
+            }
+            from = "(" + page.get(page.size() - 1);
+        }
+    }
+
+    @Override
+    public List<StoreItem> getMany(List<String> namespace, List<String> keys) {
+        if (keys == null || keys.isEmpty()) {
+            return List.of();
+        }
+        for (String key : keys) {
+            validateKey(key);
+        }
+        List<Response<Map<String, String>>> responses = new ArrayList<>(keys.size());
+        try (var pipeline = jedis.pipelined()) {
+            for (String key : keys) {
+                responses.add(pipeline.hgetAll(itemKey(namespace, key)));
+            }
+            pipeline.sync();
+        }
+        List<StoreItem> result = new ArrayList<>(keys.size());
+        for (int i = 0; i < keys.size(); i++) {
+            Map<String, String> hash = responses.get(i).get();
+            if (hash == null || hash.isEmpty()) {
+                continue;
+            }
+            result.add(toItem(keys.get(i), hash));
+        }
+        return result;
     }
 
     @Override
@@ -251,6 +324,10 @@ public class RedisStore implements BaseStore {
             String segment = namespace.get(i);
             if (segment == null) {
                 throw new IllegalArgumentException("namespace segment must not be null");
+            }
+            if (segment.indexOf(NS_SEPARATOR.charAt(0)) >= 0) {
+                throw new IllegalArgumentException(
+                        "namespace segment must not contain the NUL separator");
             }
             if (i > 0) {
                 sb.append(NS_SEPARATOR);

@@ -25,24 +25,30 @@ import java.util.concurrent.ConcurrentMap;
 /**
  * Thread-safe in-memory implementation of {@link BaseStore}.
  *
- * <p>Items are stored in a ConcurrentHashMap keyed by the concatenation of
- * namespace components and the item key, separated by {@code '\0'}.
+ * <p>Items are stored in a ConcurrentHashMap keyed by an immutable namespace tuple and item key.
+ * Namespace components and keys are opaque strings, including empty strings and {@code '\0'}.
  *
  * <p>Every successful {@link #put} and {@link #putIfVersion} increments the item's
  * {@link StoreItem#version()} counter, enabling optimistic concurrency control.
  */
 public class InMemoryStore implements BaseStore {
 
-    private final ConcurrentMap<String, StoreItem> store = new ConcurrentHashMap<>();
+    private record NamespaceKey(List<String> namespace, String key) {
+        private NamespaceKey {
+            namespace = List.copyOf(namespace);
+        }
+    }
+
+    private final ConcurrentMap<NamespaceKey, StoreItem> store = new ConcurrentHashMap<>();
 
     @Override
     public StoreItem get(List<String> namespace, String key) {
-        return store.get(compoundKey(namespace, key));
+        return store.get(new NamespaceKey(namespace, key));
     }
 
     @Override
     public void put(List<String> namespace, String key, Map<String, Object> value) {
-        String ck = compoundKey(namespace, key);
+        NamespaceKey ck = new NamespaceKey(namespace, key);
         store.compute(
                 ck,
                 (k, existing) -> {
@@ -64,9 +70,14 @@ public class InMemoryStore implements BaseStore {
     }
 
     @Override
+    public boolean supportsNativeKeyListing() {
+        return true;
+    }
+
+    @Override
     public boolean putIfVersion(
             List<String> namespace, String key, Map<String, Object> value, long expectedVersion) {
-        String ck = compoundKey(namespace, key);
+        NamespaceKey ck = new NamespaceKey(namespace, key);
         boolean[] written = {false};
         store.compute(
                 ck,
@@ -83,23 +94,61 @@ public class InMemoryStore implements BaseStore {
 
     @Override
     public List<StoreItem> search(List<String> namespace, int limit, int offset) {
-        String prefix = namespacePrefix(namespace);
+        if (limit <= 0) {
+            return List.of();
+        }
+        List<String> ns = List.copyOf(namespace);
         List<StoreItem> matches = new ArrayList<>();
-        for (Map.Entry<String, StoreItem> entry : store.entrySet()) {
-            if (entry.getKey().startsWith(prefix)) {
+        for (Map.Entry<NamespaceKey, StoreItem> entry : store.entrySet()) {
+            if (entry.getKey().namespace().equals(ns)) {
                 matches.add(entry.getValue());
             }
         }
         Collections.sort(matches, (a, b) -> a.key().compareTo(b.key()));
 
-        int start = Math.min(offset, matches.size());
-        int end = Math.min(start + limit, matches.size());
+        int start = Math.min(Math.max(offset, 0), matches.size());
+        int end = (int) Math.min((long) start + limit, matches.size());
         return matches.subList(start, end);
     }
 
     @Override
+    public List<String> listKeys(List<String> namespace, String prefix, int limit, int offset) {
+        if (limit <= 0) {
+            return List.of();
+        }
+        String effectivePrefix = prefix == null ? "" : prefix;
+        List<String> ns = List.copyOf(namespace);
+        List<String> matches = new ArrayList<>();
+        for (Map.Entry<NamespaceKey, StoreItem> entry : store.entrySet()) {
+            if (entry.getKey().namespace().equals(ns)
+                    && entry.getValue().key().startsWith(effectivePrefix)) {
+                matches.add(entry.getValue().key());
+            }
+        }
+        Collections.sort(matches);
+        int start = Math.min(Math.max(offset, 0), matches.size());
+        int end = (int) Math.min((long) start + limit, matches.size());
+        return List.copyOf(matches.subList(start, end));
+    }
+
+    @Override
+    public List<StoreItem> getMany(List<String> namespace, List<String> keys) {
+        if (keys == null || keys.isEmpty()) {
+            return List.of();
+        }
+        List<StoreItem> result = new ArrayList<>(keys.size());
+        for (String key : keys) {
+            StoreItem item = store.get(new NamespaceKey(namespace, key));
+            if (item != null) {
+                result.add(item);
+            }
+        }
+        return result;
+    }
+
+    @Override
     public void delete(List<String> namespace, String key) {
-        store.remove(compoundKey(namespace, key));
+        store.remove(new NamespaceKey(namespace, key));
     }
 
     /** Returns the number of items currently stored. */
@@ -110,17 +159,5 @@ public class InMemoryStore implements BaseStore {
     /** Removes all items from the store. */
     public void clear() {
         store.clear();
-    }
-
-    private static String compoundKey(List<String> namespace, String key) {
-        return namespacePrefix(namespace) + key;
-    }
-
-    private static String namespacePrefix(List<String> namespace) {
-        StringBuilder sb = new StringBuilder();
-        for (String component : namespace) {
-            sb.append(component).append('\0');
-        }
-        return sb.toString();
     }
 }

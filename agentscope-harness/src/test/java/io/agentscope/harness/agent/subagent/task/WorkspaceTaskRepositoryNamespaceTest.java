@@ -58,12 +58,12 @@ class WorkspaceTaskRepositoryNamespaceTest {
                 new RemoteFilesystemSpec(new InMemoryStore())
                         .isolationScope(scope)
                         .toFilesystem(workspace, "parent", namespaces);
-        return new WorkspaceManager(workspace, filesystem, null, namespaces);
+        return WorkspaceManager.withNamespace(workspace, filesystem, namespaces);
     }
 
     private WorkspaceManager manager(NamespaceFactory namespaces) {
-        return new WorkspaceManager(
-                workspace, new RemoteFilesystem(new InMemoryStore(), namespaces), null, namespaces);
+        return WorkspaceManager.withNamespace(
+                workspace, new RemoteFilesystem(new InMemoryStore(), namespaces), namespaces);
     }
 
     private RuntimeContext context(String user) {
@@ -337,7 +337,7 @@ class WorkspaceTaskRepositoryNamespaceTest {
 
     @Test
     void remoteBackendIsIsolatedWithoutAManagerNamespaceFactory() {
-        var manager = new WorkspaceManager(workspace, manager().getFilesystem(), null);
+        var manager = new WorkspaceManager(workspace, manager().getFilesystem());
         var repository = WorkspaceTaskRepository.forTests(manager, "parent");
         var future = new CompletableFuture<String>();
         try {
@@ -387,7 +387,7 @@ class WorkspaceTaskRepositoryNamespaceTest {
                         .project(workspace)
                         .sharedLocalWorkspace(true)
                         .toFilesystem(workspace, namespaces);
-        var manager = new WorkspaceManager(workspace, filesystem, null, namespaces);
+        var manager = WorkspaceManager.withNamespace(workspace, filesystem, namespaces);
         var repository = WorkspaceTaskRepository.forTests(manager, "parent");
         var future = new CompletableFuture<String>();
         try {

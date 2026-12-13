@@ -33,9 +33,11 @@ import org.junit.jupiter.api.Test;
  * <p>Runs against {@link InMemoryStore} (canonical reference). RedisStore is omitted here because
  * harness does not pull jedis/testcontainers; other backends should match these semantics.
  *
- * <p><b>Search recursion (canonical):</b> {@link InMemoryStore#search} matches by namespace-prefix,
- * so {@code search(["a"])} <em>does</em> return items stored under child namespaces such as
- * {@code ["a","b"]}. Control-plane hosted KV must preserve this behavior.
+ * <p><b>Namespace scope (canonical):</b> a namespace is a container, not a prefix. Every
+ * operation, including {@link InMemoryStore#search} and {@link InMemoryStore#listKeys}, addresses
+ * exactly the given namespace; items under child namespaces such as {@code ["a","b"]} are not
+ * returned. Keys are only unique inside one namespace, so a recursive listing would hand out bare
+ * keys that {@code getMany} cannot resolve.
  */
 class BaseStoreContractTest {
 
@@ -108,7 +110,7 @@ class BaseStoreContractTest {
     }
 
     @Test
-    void search_includesChildNamespaceItems() {
+    void search_staysInsideTheNamespace() {
         BaseStore store = newStore();
 
         store.put(List.of("a"), "parent", Map.of("where", "a"));
@@ -117,10 +119,97 @@ class BaseStoreContractTest {
         List<StoreItem> found = store.search(List.of("a"), 100, 0);
         Set<String> keys = found.stream().map(StoreItem::key).collect(Collectors.toSet());
 
-        // Canonical semantics (InMemoryStore prefix match): search(["a"]) returns both
-        // the item under ["a"] and items under child namespaces such as ["a","b"].
-        assertEquals(Set.of("parent", "child"), keys);
-        assertEquals(2, found.size());
+        assertEquals(Set.of("parent"), keys);
+    }
+
+    @Test
+    void listKeys_returnsMatchingKeysInOrder() {
+        BaseStore store = newStore();
+        List<String> ns = List.of("ws");
+
+        store.put(ns, "/memory/b.md", Map.of("c", 1));
+        store.put(ns, "/memory/a.md", Map.of("c", 2));
+        store.put(ns, "/other/c.md", Map.of("c", 3));
+
+        assertEquals(
+                List.of("/memory/a.md", "/memory/b.md"), store.listKeys(ns, "/memory/", 100, 0));
+    }
+
+    @Test
+    void listKeys_appliesLimitAndOffset() {
+        BaseStore store = newStore();
+        List<String> ns = List.of("ws");
+        for (int i = 0; i < 5; i++) {
+            store.put(ns, "f" + i, Map.of("c", i));
+        }
+
+        assertEquals(List.of("f0", "f1"), store.listKeys(ns, "f", 2, 0));
+        assertEquals(List.of("f2", "f3"), store.listKeys(ns, "f", 2, 2));
+        assertEquals(List.of("f3", "f4"), store.listKeys(ns, "f", 2, 3));
+        assertEquals(List.of(), store.listKeys(ns, "f", 2, 10));
+    }
+
+    @Test
+    void listKeys_emptyPrefixListsOwnNamespaceOnly() {
+        BaseStore store = newStore();
+        store.put(List.of("a"), "parent", Map.of("c", 1));
+        store.put(List.of("a", "b"), "child", Map.of("c", 2));
+
+        assertEquals(List.of("parent"), store.listKeys(List.of("a"), "", 100, 0));
+    }
+
+    @Test
+    void listKeys_staysInsideTheNamespace() {
+        BaseStore store = newStore();
+        store.put(List.of("a"), "memory/x.md", Map.of("c", 1));
+        store.put(List.of("ab"), "memory/y.md", Map.of("c", 2));
+        store.put(List.of("a", "child"), "memory/z.md", Map.of("c", 3));
+
+        assertEquals(List.of("memory/x.md"), store.listKeys(List.of("a"), "memory/", 100, 0));
+        assertEquals(List.of("memory/y.md"), store.listKeys(List.of("ab"), "", 100, 0));
+        assertEquals(List.of(), store.listKeys(List.of("other"), "", 100, 0));
+    }
+
+    @Test
+    void everyListedKeyIsReadableByGetMany() {
+        BaseStore store = newStore();
+        store.put(List.of("a"), "x", Map.of("where", "parent"));
+        store.put(List.of("a", "child"), "x", Map.of("where", "child"));
+
+        List<String> keys = store.listKeys(List.of("a"), "", 100, 0);
+        List<StoreItem> items = store.getMany(List.of("a"), keys);
+
+        assertEquals(List.of("x"), keys);
+        assertEquals(1, items.size());
+        assertEquals("parent", items.get(0).value().get("where"));
+    }
+
+    @Test
+    void listKeys_treatsWildcardCharactersLiterally() {
+        BaseStore store = newStore();
+        List<String> ns = List.of("ws");
+        store.put(ns, "a%b.md", Map.of("c", 1));
+        store.put(ns, "a_b.md", Map.of("c", 2));
+        store.put(ns, "axb.md", Map.of("c", 3));
+
+        // SQL back ends must escape LIKE metacharacters; a prefix scan is a literal prefix scan.
+        assertEquals(List.of("a%b.md"), store.listKeys(ns, "a%", 100, 0));
+        assertEquals(List.of("a_b.md"), store.listKeys(ns, "a_", 100, 0));
+    }
+
+    @Test
+    void getMany_preservesRequestedOrderAndSkipsMissing() {
+        BaseStore store = newStore();
+        List<String> ns = List.of("ws");
+        store.put(ns, "b", Map.of("c", 1));
+        store.put(ns, "a", Map.of("c", 2));
+
+        List<StoreItem> items = store.getMany(ns, List.of("a", "missing", "b"));
+
+        assertEquals(2, items.size());
+        assertEquals("a", items.get(0).key());
+        assertEquals("b", items.get(1).key());
+        assertEquals(List.of(), store.getMany(ns, List.of()));
     }
 
     private static BaseStore newStore() {

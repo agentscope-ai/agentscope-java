@@ -29,6 +29,7 @@ import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
+import io.agentscope.harness.agent.filesystem.remote.store.KeyBatches;
 import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
 import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
@@ -42,11 +43,13 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Supplier;
+import java.util.stream.Stream;
 
 /**
  * {@link AbstractFilesystem} backed by a {@link BaseStore} (persistent, cross-thread).
@@ -69,15 +72,15 @@ public class RemoteFilesystem implements AbstractFilesystem {
         return store.readSnapshot(read);
     }
 
+    /** Page size used when walking a key prefix. */
+    private static final int LIST_PAGE_SIZE = 1000;
+
+    private static final ThreadLocal<Boolean> LEGACY_KEY_SCOPE = new ThreadLocal<>();
+
     private final BaseStore store;
     private final NamespaceFactory namespaceFactory;
-
-    /**
-     * Optional best-effort local index. When non-null, {@code ls}, {@code glob}, {@code exists}
-     * and {@code grep} consult the index first and fall back to the remote store only when the
-     * index has no matching entries.
-     */
-    private WorkspaceIndex index;
+    private final java.util.function.Predicate<RuntimeContext> acceptsContext;
+    private final boolean legacyReplay;
 
     /**
      * Creates a RemoteFilesystem with a {@link NamespaceFactory} that is called on every operation,
@@ -87,6 +90,14 @@ public class RemoteFilesystem implements AbstractFilesystem {
      * @param namespaceFactory factory that returns the namespace tuple per operation
      */
     public RemoteFilesystem(BaseStore store, NamespaceFactory namespaceFactory) {
+        this(store, namespaceFactory, rc -> true);
+    }
+
+    /** Creates a backend that checks the caller identity before resolving a file namespace. */
+    public RemoteFilesystem(
+            BaseStore store,
+            NamespaceFactory namespaceFactory,
+            java.util.function.Predicate<RuntimeContext> acceptsContext) {
         if (store == null) {
             throw new IllegalArgumentException("store must not be null");
         }
@@ -95,6 +106,8 @@ public class RemoteFilesystem implements AbstractFilesystem {
         }
         this.store = store;
         this.namespaceFactory = namespaceFactory;
+        this.acceptsContext = java.util.Objects.requireNonNull(acceptsContext);
+        this.legacyReplay = store.requiresLegacyFilesystemReplay();
     }
 
     /**
@@ -117,27 +130,15 @@ public class RemoteFilesystem implements AbstractFilesystem {
     }
 
     /**
-     * Attaches a best-effort {@link WorkspaceIndex} to accelerate list/glob/exists/grep
-     * operations. The index may be {@code null} (disabled) or become stale.
+     * Retained for compatibility with callers that previously supplied a workspace index.
      *
-     * <p>Fallback semantics differ per operation:
-     *
-     * <ul>
-     *   <li>{@code ls}, {@code glob}, {@code exists} — when the index has no matching prefix
-     *       the operation falls back to a full remote-store scan, so results remain correct
-     *       even if this node's index is stale.
-     *   <li>{@code grep} — when the index is non-{@code null} the operation first enumerates
-     *       candidates from the index. If the index path yields zero matches, the operation
-     *       falls back to a full remote-store scan so that sibling-node writes not yet seen by
-     *       this node's index are not silently missed. Content for each candidate is always
-     *       fetched authoritatively from the remote store.
-     * </ul>
-     *
-     * @param index workspace index; {@code null} disables index-backed fast paths
-     * @return this instance (fluent)
+     * @param index ignored workspace index; may be {@code null}
+     * @return this instance
+     * @deprecated Remove this call. Listings come from the store, and the supplied index is
+     *     neither retained nor closed.
      */
+    @Deprecated
     public RemoteFilesystem withIndex(WorkspaceIndex index) {
-        this.index = index;
         return this;
     }
 
@@ -159,6 +160,32 @@ public class RemoteFilesystem implements AbstractFilesystem {
         return store.supportsAtomicJournalStorage();
     }
 
+    @Override
+    public boolean requiresLegacyFilesystemReplay() {
+        return usesLegacyKeys();
+    }
+
+    /**
+     * Runs a synchronous historical filesystem operation using the original key spelling, even
+     * through wrappers around a non-Durable store. This preserves which mutations run and which
+     * keys they address when one side of a historical move used such a store.
+     */
+    public static <T> T withLegacyKeySemantics(Supplier<T> operation) {
+        if (Boolean.TRUE.equals(LEGACY_KEY_SCOPE.get())) {
+            return operation.get();
+        }
+        LEGACY_KEY_SCOPE.set(true);
+        try {
+            return operation.get();
+        } finally {
+            LEGACY_KEY_SCOPE.remove();
+        }
+    }
+
+    private boolean usesLegacyKeys() {
+        return legacyReplay || Boolean.TRUE.equals(LEGACY_KEY_SCOPE.get());
+    }
+
     /**
      * Registers routing metadata for host-side task maintenance. The registry is a separate
      * store namespace, never a file visible to agent filesystem tools. Each resolved scope has
@@ -166,7 +193,8 @@ public class RemoteFilesystem implements AbstractFilesystem {
      */
     public void registerTaskScope(RuntimeContext rc, String agentId) {
         List<String> namespace = getNamespace(rc);
-        if (namespace.equals(getNamespace(RuntimeContext.empty()))) {
+        if (acceptsContext.test(RuntimeContext.empty())
+                && namespace.equals(getNamespace(RuntimeContext.empty()))) {
             return;
         }
         String key = scopeKey(namespace);
@@ -188,7 +216,9 @@ public class RemoteFilesystem implements AbstractFilesystem {
      */
     public List<RuntimeContext> taskMaintenanceContexts(String agentId) {
         List<RuntimeContext> contexts = new ArrayList<>();
-        contexts.add(RuntimeContext.empty());
+        if (acceptsContext.test(RuntimeContext.empty())) {
+            contexts.add(RuntimeContext.empty());
+        }
         final int pageSize = 64;
         for (int offset = 0; ; offset += pageSize) {
             List<StoreItem> page = store.search(taskScopeNamespace(agentId), pageSize, offset);
@@ -200,7 +230,7 @@ public class RemoteFilesystem implements AbstractFilesystem {
                                 .sessionId((String) value.get("sessionId"))
                                 .build();
                 // Ignore entries from incompatible namespace factories/configurations.
-                if (getNamespace(rc).equals(value.get("namespace"))) {
+                if (acceptsContext.test(rc) && getNamespace(rc).equals(value.get("namespace"))) {
                     contexts.add(rc);
                 }
             }
@@ -212,7 +242,10 @@ public class RemoteFilesystem implements AbstractFilesystem {
 
     private List<String> taskScopeNamespace(String agentId) {
         return List.of(
-                "harness", "task-scopes", scopeKey(getNamespace(RuntimeContext.empty())), agentId);
+                "harness",
+                "task-scopes",
+                scopeKey(namespaceFactory.getNamespace(RuntimeContext.empty())),
+                agentId);
     }
 
     private static String scopeKey(List<String> namespace) {
@@ -236,6 +269,11 @@ public class RemoteFilesystem implements AbstractFilesystem {
     }
 
     private List<String> getNamespace(RuntimeContext rc) {
+        if (!acceptsContext.test(rc)) {
+            throw new IllegalArgumentException(
+                    "Remote workspace requires a valid runtime userId and, for SESSION scope,"
+                            + " a sessionId");
+        }
         List<String> ns = namespaceFactory.getNamespace(rc);
         if (ns == null || ns.isEmpty()) {
             throw new IllegalStateException("NamespaceFactory returned null or empty namespace");
@@ -245,70 +283,41 @@ public class RemoteFilesystem implements AbstractFilesystem {
 
     @Override
     public LsResult ls(RuntimeContext runtimeContext, String path) {
-        String normalizedPath = path.endsWith("/") ? path : path + "/";
-
-        // Fast path: index has entries for this prefix
-        if (index != null && index.hasPrefix(normalizedPath)) {
-            List<String> indexPaths = index.listByPrefix(normalizedPath);
-            List<FileInfo> infos = new ArrayList<>();
-            Set<String> subdirs = new LinkedHashSet<>();
-            for (String p : indexPaths) {
-                String relative = p.substring(normalizedPath.length());
-                if (relative.contains("/")) {
-                    String subdirName = relative.substring(0, relative.indexOf('/'));
-                    subdirs.add(normalizedPath + subdirName + "/");
-                } else {
-                    infos.add(FileInfo.ofFile(p, 0, ""));
-                }
-            }
-            for (String subdir : subdirs) {
-                infos.add(FileInfo.ofDir(subdir, ""));
-            }
-            infos.sort(Comparator.comparing(FileInfo::path));
-            return LsResult.success(infos);
-        }
-
-        // Fallback: full remote scan
-        List<StoreItem> items = searchAllItems(runtimeContext);
+        String normalizedPath = normalizePath(path);
         List<FileInfo> infos = new ArrayList<>();
         Set<String> subdirs = new LinkedHashSet<>();
-
-        for (StoreItem item : items) {
-            if (!item.key().startsWith(normalizedPath)) {
+        List<String> files = new ArrayList<>();
+        for (String key : listAllKeys(runtimeContext, normalizedPath)) {
+            if (!matchesPathPrefix(key, normalizedPath)) {
                 continue;
             }
-
-            String relative = item.key().substring(normalizedPath.length());
-
-            if (relative.contains("/")) {
-                String subdirName = relative.substring(0, relative.indexOf('/'));
-                subdirs.add(normalizedPath + subdirName + "/");
+            String relative = relativeTo(key, normalizedPath);
+            if (relative == null || relative.isEmpty()) {
                 continue;
             }
-
-            FileData fd = convertItemToFileData(item);
-            if (fd == null) {
-                continue;
+            int slash = relative.indexOf('/');
+            if (slash >= 0) {
+                subdirs.add(childPath(normalizedPath, relative.substring(0, slash)) + "/");
+            } else {
+                files.add(key);
             }
-            int size = fd.content() != null ? fd.content().length() : 0;
-            infos.add(
-                    FileInfo.ofFile(
-                            item.key(), size, fd.modifiedAt() != null ? fd.modifiedAt() : ""));
+        }
+        for (StoreItem item : store.getMany(getNamespace(runtimeContext), files)) {
+            infos.add(fileInfoOf(item));
         }
 
         for (String subdir : subdirs) {
             infos.add(FileInfo.ofDir(subdir, ""));
         }
-
         infos.sort(Comparator.comparing(FileInfo::path));
         return LsResult.success(infos);
     }
 
     @Override
     public ReadResult read(RuntimeContext runtimeContext, String filePath, int offset, int limit) {
-        StoreItem item = store.get(getNamespace(runtimeContext), filePath);
+        StoreItem item = getFileItemForCallerPath(getNamespace(runtimeContext), filePath);
         if (item == null) {
-            return ReadResult.fail("File '" + filePath + "' not found");
+            return ReadResult.notFound(filePath);
         }
 
         FileData fileData = convertItemToFileData(item);
@@ -327,7 +336,9 @@ public class RemoteFilesystem implements AbstractFilesystem {
 
         String[] lines = content.split("\n", -1);
         int startIdx = Math.max(0, offset);
-        int endIdx = limit > 0 ? Math.min(startIdx + limit, lines.length) : lines.length;
+        // Historical paging results can affect which mutations execute during replay.
+        long requestedEnd = usesLegacyKeys() ? startIdx + limit : (long) startIdx + limit;
+        int endIdx = limit > 0 ? (int) Math.min(requestedEnd, lines.length) : lines.length;
 
         if (startIdx >= lines.length) {
             return ReadResult.fail(
@@ -352,10 +363,23 @@ public class RemoteFilesystem implements AbstractFilesystem {
 
     @Override
     public WriteResult write(RuntimeContext runtimeContext, String filePath, String content) {
+        if (usesLegacyKeys()) {
+            List<String> ns = getNamespace(runtimeContext);
+            boolean written =
+                    store.putIfVersion(
+                            ns, filePath, fileDataToStoreValue(FileData.create(content)), 0L);
+            return written ? WriteResult.ok(filePath) : WriteResult.alreadyExists(filePath);
+        }
+        AbstractFilesystem.validatePath(filePath);
         List<String> ns = getNamespace(runtimeContext);
-        FileData fileData = FileData.create(content);
-        // CAS create-if-absent: atomic under concurrent writers across nodes.
-        boolean written = store.putIfVersion(ns, filePath, fileDataToStoreValue(fileData), 0L);
+        String key = canonicalKey(filePath);
+        String legacy = legacyKey(key);
+        if (legacy != null && store.get(ns, legacy) != null) {
+            return WriteResult.alreadyExists(filePath);
+        }
+        // Both caller spellings use the same key for atomic create-if-absent.
+        boolean written =
+                store.putIfVersion(ns, key, fileDataToStoreValue(FileData.create(content)), 0L);
         if (!written) {
             return WriteResult.alreadyExists(filePath);
         }
@@ -364,6 +388,37 @@ public class RemoteFilesystem implements AbstractFilesystem {
 
     /** Maximum CAS retry attempts for {@link #edit} under concurrent writers. */
     static final int EDIT_MAX_RETRIES = 5;
+
+    @Override
+    public WriteResult appendText(RuntimeContext runtimeContext, String filePath, String content) {
+        AbstractFilesystem.validatePath(filePath);
+        if (!supportsAtomicUpdates()) {
+            return AbstractFilesystem.super.appendText(runtimeContext, filePath, content);
+        }
+        List<String> ns = getNamespace(runtimeContext);
+        String canonical = canonicalKey(filePath);
+        for (int attempt = 0; attempt < EDIT_MAX_RETRIES; attempt++) {
+            StoreItem existing = getFileItem(ns, canonical);
+            FileData updated;
+            if (existing == null) {
+                updated = FileData.create(content);
+            } else {
+                FileData data = convertItemToFileData(existing);
+                if (data == null || !"utf-8".equalsIgnoreCase(data.encoding())) {
+                    return WriteResult.fail("Cannot append text to '" + filePath + "'");
+                }
+                updated = data.withContent(data.content() + content);
+            }
+            if (store.putIfVersion(
+                    ns,
+                    existing == null ? canonical : existing.key(),
+                    fileDataToStoreValue(updated),
+                    existing == null ? 0L : existing.version())) {
+                return WriteResult.ok(filePath);
+            }
+        }
+        return WriteResult.fail("Append conflict on '" + filePath + "'");
+    }
 
     @Override
     public EditResult edit(
@@ -382,7 +437,7 @@ public class RemoteFilesystem implements AbstractFilesystem {
         // version mismatch. After EDIT_MAX_RETRIES failed CAS attempts we surface a conflict
         // error rather than spinning indefinitely.
         for (int attempt = 0; attempt < EDIT_MAX_RETRIES; attempt++) {
-            StoreItem item = store.get(ns, filePath);
+            StoreItem item = getFileItemForCallerPath(ns, filePath);
             if (item == null) {
                 return EditResult.fail("Error: File '" + filePath + "' not found");
             }
@@ -405,7 +460,11 @@ public class RemoteFilesystem implements AbstractFilesystem {
 
             FileData updated = fileData.withContent(newContent);
             boolean ok =
-                    store.putIfVersion(ns, filePath, fileDataToStoreValue(updated), item.version());
+                    store.putIfVersion(
+                            ns,
+                            usesLegacyKeys() ? filePath : item.key(),
+                            fileDataToStoreValue(updated),
+                            item.version());
             if (ok) {
                 return EditResult.ok(filePath, occurrences);
             }
@@ -425,84 +484,52 @@ public class RemoteFilesystem implements AbstractFilesystem {
         String normalizedPath = normalizePath(path);
 
         PathMatcher globMatcher = null;
+        PathMatcher directGlobMatcher = null;
         if (glob != null && !glob.isBlank()) {
             globMatcher = FileSystems.getDefault().getPathMatcher("glob:" + glob);
+            // "**/" needs a separator to match, so a recursive glob never sees the top level;
+            // the second matcher covers those files.
+            String direct = glob.startsWith("**/") ? glob.substring(3) : glob;
+            directGlobMatcher = FileSystems.getDefault().getPathMatcher("glob:" + direct);
         }
 
-        // Fast path: use the index to enumerate candidate paths under {@code normalizedPath},
-        // then fetch each file's content from the remote store and scan it line-by-line. The
-        // index only narrows the candidate set; content is always read authoritatively from
-        // the store (never from local disk), so stale/missing local copies cannot mask matches.
-        if (index != null) {
-            List<String> candidates =
-                    "/".equals(normalizedPath)
-                            ? index.listByPrefix("")
-                            : index.listByPrefix(normalizedPath);
-            List<GrepMatch> matches = new ArrayList<>();
-            for (String key : candidates) {
-                if (!matchesPathPrefix(key, normalizedPath)) {
-                    continue;
-                }
-                if (globMatcher != null) {
-                    String fileName =
-                            key.contains("/") ? key.substring(key.lastIndexOf('/') + 1) : key;
-                    if (!globMatcher.matches(java.nio.file.Path.of(fileName))) {
-                        continue;
-                    }
-                }
-                StoreItem item = store.get(getNamespace(runtimeContext), key);
-                if (item == null) {
-                    continue;
-                }
-                FileData fd = convertItemToFileData(item);
-                if (fd == null || fd.content() == null) {
-                    continue;
-                }
-                String[] lines = fd.content().split("\n", -1);
-                for (int i = 0; i < lines.length; i++) {
-                    if (lines[i].contains(pattern)) {
-                        matches.add(new GrepMatch(key, i + 1, lines[i]));
-                    }
-                }
-            }
-            // Index returned matches — return them. Otherwise fall through to the authoritative
-            // store scan: on a multi-node deployment, this node's index may not yet know about
-            // files written via another node, and we must not silently miss them.
-            if (!matches.isEmpty()) {
-                return GrepResult.success(matches);
-            }
+        // A path may name a file, a directory, or both; `path` is documented as
+        // "directory or file", so the exact key is a candidate even when the prefix scan
+        // already found children.
+        Set<String> keys = new LinkedHashSet<>(listAllKeys(runtimeContext, normalizedPath));
+        String exactKey = existingKeyAt(runtimeContext, normalizedPath);
+        if (exactKey != null) {
+            keys.add(exactKey);
         }
 
-        // Fallback: full remote scan
-        List<StoreItem> items = searchAllItems(runtimeContext);
-        List<GrepMatch> matches = new ArrayList<>();
-        for (StoreItem item : items) {
-            String key = item.key();
-
+        List<String> candidates = new ArrayList<>();
+        for (String key : keys) {
             if (!matchesPathPrefix(key, normalizedPath)) {
                 continue;
             }
-
             if (globMatcher != null) {
                 String fileName = key.contains("/") ? key.substring(key.lastIndexOf('/') + 1) : key;
-                if (!globMatcher.matches(java.nio.file.Path.of(fileName))) {
+                if (!globMatcher.matches(java.nio.file.Path.of(fileName))
+                        && !directGlobMatcher.matches(java.nio.file.Path.of(fileName))) {
                     continue;
                 }
             }
+            candidates.add(key);
+        }
 
+        List<GrepMatch> matches = new ArrayList<>();
+        for (StoreItem item : store.getMany(getNamespace(runtimeContext), candidates)) {
             FileData fd = convertItemToFileData(item);
             if (fd == null || fd.content() == null) {
                 continue;
             }
-
             String[] lines = fd.content().split("\n", -1);
             for (int i = 0; i < lines.length; i++) {
                 if (lines[i].contains(pattern)) {
-                    matches.add(new GrepMatch(key, i + 1, lines[i]));
+                    matches.add(new GrepMatch(item.key(), i + 1, lines[i]));
                 }
             }
         }
-
         return GrepResult.success(matches);
     }
 
@@ -532,54 +559,24 @@ public class RemoteFilesystem implements AbstractFilesystem {
         PathMatcher directMatcher =
                 FileSystems.getDefault().getPathMatcher("glob:" + directPattern);
 
-        // Fast path: index has entries for this prefix
-        if (index != null && index.hasPrefix(normalizedPath)) {
-            List<String> candidates = index.listByPrefix(normalizedPath);
-            List<FileInfo> results = new ArrayList<>();
-            for (String key : candidates) {
-                if (!matchesPathPrefix(key, normalizedPath)) {
-                    continue;
-                }
-                String relativePath;
-                if ("/".equals(normalizedPath)) {
-                    relativePath = key.startsWith("/") ? key.substring(1) : key;
-                } else {
-                    relativePath = key.substring(normalizedPath.length() + 1);
-                }
-                if (matcher.matches(Path.of(relativePath))
-                        || directMatcher.matches(Path.of(relativePath))) {
-                    results.add(FileInfo.ofFile(key, 0, ""));
-                }
-            }
-            results.sort(Comparator.comparing(FileInfo::path));
-            return GlobResult.success(results);
-        }
-
-        // Fallback: full remote scan
-        List<StoreItem> items = searchAllItems(runtimeContext);
-        List<FileInfo> results = new ArrayList<>();
-        for (StoreItem item : items) {
-            String key = item.key();
+        List<String> matched = new ArrayList<>();
+        for (String key : listAllKeys(runtimeContext, normalizedPath)) {
             if (!matchesPathPrefix(key, normalizedPath)) {
                 continue;
             }
-
-            String relativePath;
-            if ("/".equals(normalizedPath)) {
-                relativePath = key.startsWith("/") ? key.substring(1) : key;
-            } else {
-                relativePath = key.substring(normalizedPath.length() + 1);
+            String relativePath = relativeTo(key, normalizedPath);
+            if (relativePath == null || relativePath.isEmpty()) {
+                continue;
             }
-
-            if (matcher.matches(java.nio.file.Path.of(relativePath))
-                    || directMatcher.matches(java.nio.file.Path.of(relativePath))) {
-                FileData fd = convertItemToFileData(item);
-                int size = (fd != null && fd.content() != null) ? fd.content().length() : 0;
-                String modifiedAt = (fd != null && fd.modifiedAt() != null) ? fd.modifiedAt() : "";
-                results.add(FileInfo.ofFile(key, size, modifiedAt));
+            if (matcher.matches(Path.of(relativePath))
+                    || directMatcher.matches(Path.of(relativePath))) {
+                matched.add(key);
             }
         }
-
+        List<FileInfo> results = new ArrayList<>();
+        for (StoreItem item : store.getMany(getNamespace(runtimeContext), matched)) {
+            results.add(fileInfoOf(item));
+        }
         results.sort(Comparator.comparing(FileInfo::path));
         return GlobResult.success(results);
     }
@@ -587,28 +584,52 @@ public class RemoteFilesystem implements AbstractFilesystem {
     @Override
     public List<FileUploadResponse> uploadFiles(
             RuntimeContext runtimeContext, List<Map.Entry<String, byte[]>> files) {
-        List<String> ns = getNamespace(runtimeContext);
-        List<FileUploadResponse> responses = new ArrayList<>();
-        for (Map.Entry<String, byte[]> entry : files) {
-            String filePath = entry.getKey();
-            byte[] content = entry.getValue();
-
-            String contentStr;
-            String encoding;
-            try {
-                contentStr = FilesystemUtils.decodeUtf8Strict(content);
-                encoding = "utf-8";
-            } catch (CharacterCodingException e) {
-                contentStr = Base64.getEncoder().encodeToString(content);
-                encoding = "base64";
+        if (usesLegacyKeys()) {
+            List<String> ns = getNamespace(runtimeContext);
+            List<FileUploadResponse> responses = new ArrayList<>();
+            for (Map.Entry<String, byte[]> entry : files) {
+                String path = entry.getKey();
+                FileData data = fileDataFromBytes(entry.getValue());
+                store.put(ns, path, fileDataToStoreValue(data));
+                responses.add(FileUploadResponse.success(path));
             }
-
-            FileData fileData = FileData.create(contentStr, encoding);
+            return responses;
+        }
+        List<String> errors = new ArrayList<>();
+        List<String> validKeys = new ArrayList<>();
+        for (Map.Entry<String, byte[]> entry : files) {
+            if (entry == null) {
+                errors.add("File entry must not be null");
+                continue;
+            }
+            String error = transferPathError(entry.getKey());
+            if (error == null && !usesLegacyKeys() && entry.getValue() == null) {
+                error = "File content must not be null";
+            }
+            errors.add(error);
+            if (error == null && !usesLegacyKeys()) {
+                validKeys.add(canonicalKey(entry.getKey()));
+            }
+        }
+        List<String> ns = getNamespace(runtimeContext);
+        Set<String> legacyOnly =
+                usesLegacyKeys() || validKeys.isEmpty()
+                        ? Set.of()
+                        : legacyOnlyKeys(ns, validKeys.stream());
+        List<FileUploadResponse> responses = new ArrayList<>();
+        for (int i = 0; i < files.size(); i++) {
+            Map.Entry<String, byte[]> entry = files.get(i);
+            String filePath = entry == null ? null : entry.getKey();
+            if (errors.get(i) != null) {
+                responses.add(FileUploadResponse.fail(filePath, errors.get(i)));
+                continue;
+            }
+            FileData fileData = fileDataFromBytes(entry.getValue());
             // Last-write-wins: uploadFiles is the snapshot-push API (session mirror, audit-log
-            // rotation, WorkspaceManager.writeUtf8WorkspaceRelative). Callers needing
-            // create-if-absent semantics should use {@link #write} instead, which preserves
-            // CAS-create-if-absent for the tool-surface write path.
-            store.put(ns, filePath, fileDataToStoreValue(fileData));
+            // rotation, WorkspaceManager.writeUtf8WorkspaceRelative).
+            String key =
+                    usesLegacyKeys() ? filePath : overwriteKey(canonicalKey(filePath), legacyOnly);
+            store.put(ns, key, fileDataToStoreValue(fileData));
             responses.add(FileUploadResponse.success(filePath));
         }
         return responses;
@@ -620,7 +641,12 @@ public class RemoteFilesystem implements AbstractFilesystem {
         List<String> ns = getNamespace(runtimeContext);
         List<FileDownloadResponse> responses = new ArrayList<>();
         for (String filePath : paths) {
-            StoreItem item = store.get(ns, filePath);
+            String error = transferPathError(filePath);
+            if (error != null) {
+                responses.add(FileDownloadResponse.fail(filePath, error));
+                continue;
+            }
+            StoreItem item = getFileItemForCallerPath(ns, filePath);
             if (item == null) {
                 responses.add(FileDownloadResponse.fail(filePath, "file_not_found"));
                 continue;
@@ -633,14 +659,33 @@ public class RemoteFilesystem implements AbstractFilesystem {
             }
 
             byte[] contentBytes;
-            if ("base64".equals(fd.encoding())) {
-                contentBytes = Base64.getMimeDecoder().decode(fd.content());
-            } else {
-                contentBytes = fd.content().getBytes(StandardCharsets.UTF_8);
+            try {
+                if ("base64".equals(fd.encoding())) {
+                    contentBytes = Base64.getMimeDecoder().decode(fd.content());
+                } else {
+                    contentBytes = fd.content().getBytes(StandardCharsets.UTF_8);
+                }
+            } catch (IllegalArgumentException invalidContent) {
+                if (usesLegacyKeys()) {
+                    throw invalidContent;
+                }
+                responses.add(FileDownloadResponse.fail(filePath, "invalid file data"));
+                continue;
             }
             responses.add(FileDownloadResponse.success(filePath, contentBytes));
         }
         return responses;
+    }
+
+    private String transferPathError(String path) {
+        if (!usesLegacyKeys()) {
+            try {
+                AbstractFilesystem.validatePath(path);
+            } catch (IllegalArgumentException invalidPath) {
+                return invalidPath.getMessage();
+            }
+        }
+        return null;
     }
 
     @Override
@@ -650,45 +695,27 @@ public class RemoteFilesystem implements AbstractFilesystem {
         }
         String normalized = normalizePath(path);
 
-        // Fast path: consult index first
-        if (index != null) {
-            if (index.exists(normalized)) {
-                return true;
-            }
-            if (index.hasPrefix(normalized + "/")) {
-                return true;
-            }
-            // Index miss — fall through to remote (may not be indexed yet)
-        }
-
         List<String> ns = getNamespace(runtimeContext);
-        if (store.get(ns, normalized) != null) {
+        if (getListedItem(ns, normalized) != null) {
             return true;
         }
-        // Also check if any child exists (directory-like)
-        List<StoreItem> items = searchAllItems(runtimeContext);
-        for (StoreItem item : items) {
-            if (item.key().startsWith(normalized + "/")) {
+        // Directory-like: any key under this prefix makes the path exist. One key is enough.
+        // The root has no parent, so its prefix is the empty one, which covers both key shapes.
+        String directoryPrefix = "/".equals(normalized) ? "/" : normalized + "/";
+        for (String variant : prefixVariants(directoryPrefix)) {
+            if (!store.listKeys(ns, variant, 1, 0).isEmpty()) {
                 return true;
             }
         }
         return false;
     }
 
-    // Also update index on delete/move so entries don't linger
     @Override
     public WriteResult delete(RuntimeContext runtimeContext, String path) {
         AbstractFilesystem.validatePath(path);
         List<String> ns = getNamespace(runtimeContext);
-        List<StoreItem> items = searchAllItems(runtimeContext);
-        String normalizedPath = normalizePath(path);
-        for (StoreItem item : items) {
-            if (item.key().equals(normalizedPath) || item.key().startsWith(normalizedPath + "/")) {
-                store.delete(ns, item.key());
-                if (index != null) {
-                    index.remove(item.key());
-                }
-            }
+        for (String key : keysAtOrUnder(ns, normalizePath(path))) {
+            store.delete(ns, key);
         }
         // idempotent — not found is still success
         return WriteResult.ok(path);
@@ -699,57 +726,195 @@ public class RemoteFilesystem implements AbstractFilesystem {
         AbstractFilesystem.validatePath(fromPath);
         AbstractFilesystem.validatePath(toPath);
         List<String> ns = getNamespace(runtimeContext);
-        List<StoreItem> items = searchAllItems(runtimeContext);
         String normFrom = normalizePath(fromPath);
         String normTo = normalizePath(toPath);
-        boolean found = false;
-        for (StoreItem item : items) {
-            String key = item.key();
-            if (key.equals(normFrom) || key.startsWith(normFrom + "/")) {
-                String newKey = normTo + key.substring(normFrom.length());
-                store.put(ns, newKey, item.value());
+        List<StoreItem> items = store.getMany(ns, keysAtOrUnder(ns, normFrom));
+        if (items.isEmpty()) {
+            return WriteResult.fail("Source does not exist: " + fromPath);
+        }
+        if (usesLegacyKeys()) {
+            // Each PUT/DELETE pair occupies two consecutive finalization receipt slots.
+            for (StoreItem item : items) {
+                String key = item.key();
+                String canonical = key.startsWith("/") ? key : "/" + key;
+                String suffix =
+                        "/".equals(normFrom) ? canonical : canonical.substring(normFrom.length());
+                store.put(ns, moveTarget(normTo, suffix), item.value());
                 store.delete(ns, key);
-                if (index != null) {
-                    index.rename(key, newKey);
-                }
-                found = true;
+            }
+            return WriteResult.ok(toPath);
+        }
+        if (normFrom.equals(normTo)) {
+            return WriteResult.ok(toPath);
+        }
+
+        Map<String, StoreItem> sources = new LinkedHashMap<>();
+        for (StoreItem item : items) {
+            String canonical = canonicalKey(item.key());
+            if (canonical.equals(item.key())) {
+                sources.put(canonical, item);
+            } else {
+                sources.putIfAbsent(canonical, item);
             }
         }
-        if (!found) {
-            return WriteResult.fail("Source does not exist: " + fromPath);
+        Map<String, String> destinations = new LinkedHashMap<>();
+        for (String source : sources.keySet()) {
+            String suffix = "/".equals(normFrom) ? "" : source.substring(normFrom.length());
+            destinations.put(source, canonicalKey(moveTarget(normTo, suffix)));
+        }
+        Set<String> legacyOnly = legacyOnlyKeys(ns, destinations.values().stream());
+        Set<String> targets = new LinkedHashSet<>();
+        for (Map.Entry<String, StoreItem> source : sources.entrySet()) {
+            String targetKey = overwriteKey(destinations.get(source.getKey()), legacyOnly);
+            store.put(ns, targetKey, source.getValue().value());
+            targets.add(targetKey);
+        }
+        // Remove both source aliases, but keep any keys now used by the destination.
+        for (StoreItem item : items) {
+            String sourceKey = store.normalizesKeys() ? canonicalKey(item.key()) : item.key();
+            if (!targets.contains(sourceKey)) {
+                store.delete(ns, item.key());
+            }
         }
         return WriteResult.ok(toPath);
     }
 
     // ==================== Internal helpers ====================
 
-    private List<StoreItem> searchAllItems(RuntimeContext runtimeContext) {
-        List<String> ns = getNamespace(runtimeContext);
-        List<StoreItem> all = new ArrayList<>();
-        int offset = 0;
-        int pageSize = 100;
-        while (true) {
-            List<StoreItem> page = store.search(ns, pageSize, offset);
-            if (page.isEmpty()) {
-                break;
-            }
-            for (StoreItem item : page) {
-                all.add(normalizeItemKey(item));
-            }
-            if (page.size() < pageSize) {
-                break;
-            }
-            offset += pageSize;
-        }
-        return all;
+    private static String moveTarget(String directory, String suffix) {
+        // Moving a subtree to the root must not join into "//child".
+        return "/".equals(directory) && !suffix.isEmpty() ? suffix : directory + suffix;
     }
 
-    private static StoreItem normalizeItemKey(StoreItem item) {
-        String key = item.key();
-        if (key != null && !key.startsWith("/")) {
-            return new StoreItem("/" + key, item.value(), item.version());
+    private StoreItem getFileItemForCallerPath(List<String> namespace, String path) {
+        if (!usesLegacyKeys()) {
+            AbstractFilesystem.validatePath(path);
         }
-        return item;
+        return usesLegacyKeys()
+                ? store.get(namespace, path)
+                : getFileItem(namespace, canonicalKey(path));
+    }
+
+    private StoreItem getListedItem(List<String> namespace, String path) {
+        StoreItem item = store.get(namespace, path);
+        String alternate = item == null ? alternateListedKey(path) : null;
+        return alternate == null ? item : store.get(namespace, alternate);
+    }
+
+    private String alternateListedKey(String path) {
+        if (usesLegacyKeys() && !"/".equals(path) && !store.normalizesKeys()) {
+            return path.substring(1);
+        }
+        return legacyKey(path);
+    }
+
+    /** Normalizing stores strip all leading slashes; verbatim stores keep additional ones. */
+    private String canonicalKey(String key) {
+        if (key == null || key.isEmpty()) {
+            return key;
+        }
+        if (!key.startsWith("/")) {
+            return "/" + key;
+        }
+        if (key.length() > 1 && key.charAt(1) == '/' && store.normalizesKeys()) {
+            int first = 2;
+            while (first < key.length() && key.charAt(first) == '/') {
+                first++;
+            }
+            return "/" + key.substring(first);
+        }
+        return key;
+    }
+
+    private String legacyKey(String canonical) {
+        return hasLegacySpelling(canonical) && !store.normalizesKeys()
+                ? canonical.substring(1)
+                : null;
+    }
+
+    private static boolean hasLegacySpelling(String canonical) {
+        return canonical != null && canonical.length() > 1 && canonical.charAt(1) != '/';
+    }
+
+    private StoreItem getFileItem(List<String> namespace, String canonical) {
+        StoreItem item = store.get(namespace, canonical);
+        if (item != null) {
+            return item;
+        }
+        String legacy = legacyKey(canonical);
+        return legacy == null ? null : store.get(namespace, legacy);
+    }
+
+    private Set<String> legacyOnlyKeys(List<String> namespace, Stream<String> canonicalKeys) {
+        if (store.normalizesKeys()) {
+            return Set.of();
+        }
+        List<String> legacyCandidates =
+                canonicalKeys
+                        .filter(RemoteFilesystem::hasLegacySpelling)
+                        .map(key -> key.substring(1))
+                        .distinct()
+                        .toList();
+        Set<String> legacyOnly = new LinkedHashSet<>();
+        for (List<String> batch : KeyBatches.of(legacyCandidates)) {
+            for (StoreItem item : store.getMany(namespace, batch)) {
+                legacyOnly.add(canonicalKey(item.key()));
+            }
+        }
+        // Canonical keys win, but only read those for which a legacy alias actually exists.
+        for (List<String> batch : KeyBatches.of(new ArrayList<>(legacyOnly))) {
+            for (StoreItem item : store.getMany(namespace, batch)) {
+                legacyOnly.remove(item.key());
+            }
+        }
+        return legacyOnly;
+    }
+
+    private static String overwriteKey(String canonical, Set<String> legacyOnly) {
+        return canonical != null && legacyOnly.contains(canonical)
+                ? canonical.substring(1)
+                : canonical;
+    }
+
+    /**
+     * Keys that name {@code normalizedPath} itself or anything beneath it, in both stored key
+     * shapes. The root is only deleted as a file: removing "/" never removes the namespace.
+     */
+    private List<String> keysAtOrUnder(List<String> ns, String normalizedPath) {
+        Set<String> keys = new LinkedHashSet<>();
+        keys.add(
+                !usesLegacyKeys() && store.normalizesKeys()
+                        ? normalizedPath.substring(1)
+                        : normalizedPath);
+        if ("/".equals(normalizedPath)) {
+            return new ArrayList<>(keys);
+        }
+        String legacy = alternateListedKey(normalizedPath);
+        if (legacy != null) {
+            keys.add(legacy);
+        }
+        for (String variant : prefixVariants(normalizedPath + "/")) {
+            keys.addAll(keysUnderPrefix(ns, variant));
+        }
+        return new ArrayList<>(keys);
+    }
+
+    private List<String> keysUnderPrefix(List<String> namespace, String prefix) {
+        List<String> keys = new ArrayList<>();
+        for (int offset = 0; ; offset += LIST_PAGE_SIZE) {
+            List<String> page = store.listKeys(namespace, prefix, LIST_PAGE_SIZE, offset);
+            keys.addAll(page);
+            if (page.size() < LIST_PAGE_SIZE) {
+                return keys;
+            }
+        }
+    }
+
+    private static FileInfo fileInfoOf(StoreItem item) {
+        FileData data = convertItemToFileData(item);
+        int size = data != null && data.content() != null ? data.content().length() : 0;
+        String modifiedAt = data != null && data.modifiedAt() != null ? data.modifiedAt() : "";
+        return FileInfo.ofFile(item.key(), size, modifiedAt);
     }
 
     private static FileData convertItemToFileData(StoreItem item) {
@@ -788,6 +953,14 @@ public class RemoteFilesystem implements AbstractFilesystem {
         return new FileData(content, encoding, createdAt, modifiedAt);
     }
 
+    private static FileData fileDataFromBytes(byte[] content) {
+        try {
+            return FileData.create(FilesystemUtils.decodeUtf8Strict(content), "utf-8");
+        } catch (CharacterCodingException e) {
+            return FileData.create(Base64.getEncoder().encodeToString(content), "base64");
+        }
+    }
+
     private static Map<String, Object> fileDataToStoreValue(FileData fd) {
         Map<String, Object> result = new HashMap<>();
         result.put("content", fd.content());
@@ -801,21 +974,100 @@ public class RemoteFilesystem implements AbstractFilesystem {
         return result;
     }
 
-    private static String normalizePath(String path) {
-        if (path == null || path.isBlank()) {
+    /**
+     * Lists stored keys under a directory, sorted.
+     *
+     * <p>Both key shapes exist in deployed verbatim stores. Keep the canonical key when both
+     * shapes exist unless replay needs the original listing of both.
+     */
+    private List<String> listAllKeys(RuntimeContext runtimeContext, String normalizedPath) {
+        String prefix = "/".equals(normalizedPath) ? "/" : normalizedPath + "/";
+        List<String> ns = getNamespace(runtimeContext);
+        Set<String> keys = new LinkedHashSet<>();
+        for (String variant : prefixVariants(prefix)) {
+            keys.addAll(keysUnderPrefix(ns, variant));
+        }
+        if (!usesLegacyKeys() && !store.normalizesKeys()) {
+            keys.removeIf(
+                    key ->
+                            !key.isEmpty()
+                                    && !key.startsWith("/")
+                                    && keys.contains(canonicalKey(key)));
+        }
+        List<String> ordered = new ArrayList<>(keys);
+        ordered.sort(Comparator.naturalOrder());
+        return ordered;
+    }
+
+    /**
+     * The stored key for a path that may itself be a file, or {@code null} when nothing lives
+     * there. A path can name both a file and a directory in the store.
+     */
+    private String existingKeyAt(RuntimeContext runtimeContext, String normalizedPath) {
+        if ("/".equals(normalizedPath)) {
+            return null;
+        }
+        StoreItem item = getListedItem(getNamespace(runtimeContext), normalizedPath);
+        return item == null ? null : item.key();
+    }
+
+    /**
+     * Prefixes that name the same place. A store that normalizes key shape has one shape only; at
+     * the root the empty prefix covers both shapes in one scan.
+     */
+    private List<String> prefixVariants(String prefix) {
+        if ("/".equals(prefix)) {
+            return List.of("");
+        }
+        if (store.normalizesKeys()) {
+            return List.of(prefix.substring(1));
+        }
+        String alternate = alternateListedKey(prefix);
+        return alternate == null ? List.of(prefix) : List.of(prefix, alternate);
+    }
+
+    /** Both stored key shapes for a prefix: with and without the leading slash. */
+    private static String childPath(String parent, String name) {
+        return "/".equals(parent) ? "/" + name : parent + "/" + name;
+    }
+
+    private String normalizePath(String path) {
+        if (path == null || path.isBlank() || (!usesLegacyKeys() && ".".equals(path))) {
             return "/";
         }
-        String normalized = path.startsWith("/") ? path : "/" + path;
+        if (!usesLegacyKeys()) {
+            AbstractFilesystem.validatePath(path);
+        }
+        String normalized =
+                usesLegacyKeys() ? (path.startsWith("/") ? path : "/" + path) : canonicalKey(path);
         if (!"/".equals(normalized) && normalized.endsWith("/")) {
             normalized = normalized.substring(0, normalized.length() - 1);
         }
         return normalized;
     }
 
-    private static boolean matchesPathPrefix(String key, String normalizedPath) {
+    private boolean matchesPathPrefix(String key, String normalizedPath) {
+        return key.equals(normalizedPath)
+                || ((usesLegacyKeys() || hasLegacySpelling(normalizedPath))
+                        && key.equals(normalizedPath.substring(1)))
+                || relativeTo(key, normalizedPath) != null;
+    }
+
+    /**
+     * Path of {@code key} relative to a directory, or {@code null} when the key is not inside it.
+     * Accepts both stored shapes: keys with and without the leading slash.
+     */
+    private String relativeTo(String key, String normalizedPath) {
         if ("/".equals(normalizedPath)) {
-            return key.startsWith("/");
+            return key.startsWith("/") ? key.substring(1) : key;
         }
-        return key.equals(normalizedPath) || key.startsWith(normalizedPath + "/");
+        if (key.startsWith(normalizedPath + "/")) {
+            return key.substring(normalizedPath.length() + 1);
+        }
+        if ((usesLegacyKeys() || hasLegacySpelling(normalizedPath))
+                && key.startsWith(normalizedPath.substring(1) + "/")) {
+            return key.substring(normalizedPath.length());
+        }
+        return null;
     }
 }

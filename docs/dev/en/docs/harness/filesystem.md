@@ -31,7 +31,9 @@ Pick one with `filesystem(...)` on `HarnessAgent.Builder` (no call = mode 3 by d
 
 ### Mode 1: shared store (`RemoteFilesystemSpec`)
 
-For "multi-replica, but the user's long-term memory must stay in sync". Pass a `BaseStore` implementation (Redis / JDBC / in-memory) and the framework automatically routes workspace files into the KV store by path prefix:
+Use a `BaseStore` to share files across replicas. By default, hybrid mode sends the paths
+listed below to the store and keeps a local workspace. Enable `remoteOnly()` to store all
+workspace paths remotely.
 
 ```java
 // minimal config (recommended: use DistributedStore for one-line setup)
@@ -52,9 +54,13 @@ HarnessAgent agent = HarnessAgent.builder()
 | Method | Description | Default |
 |--------|-------------|---------|
 | `isolationScope(IsolationScope)` | Namespace isolation dimension (see [IsolationScope](#isolationscope--bucketing-across-users-and-replicas) below) | `USER` |
-| `anonymousUserId(String)` | Fallback identifier when `userId` is absent | `"_default"` |
+| `anonymousUserId(String)` | Hybrid fallback when `userId` is absent; remote-only `USER` and `SESSION` reject the fallback ID | `"_default"` |
 | `addSharedPrefix(String)` | Route additional workspace-relative prefixes to the KV (e.g. `"prompts/"`, `"configs/"`) | none |
-| `workspaceIndex(WorkspaceIndex)` | SQLite index to accelerate remote ls/glob/grep | none (falls back to full store scan) |
+| `remoteOnly()` | Keep all workspace paths and the default Thread journal in the shared store, without a host workspace | off |
+
+Use a trailing slash for directory prefixes. Existing extra prefixes without it still match
+the named file and child paths, preserving their stored keys. Adding a built-in route again
+does not replace its namespace or journal backend.
 
 #### Built-in routing rules
 
@@ -67,12 +73,76 @@ The framework automatically routes the following paths to the shared KV, each in
 | `skills/` | `skills` |
 | `subagents/` | `subagents` |
 | `knowledge/` | `knowledge` |
+| `plans/` | `plans` |
 | `agents/<agentId>/sessions/` | `sessions` |
 | `agents/<agentId>/tasks/` | `tasks` |
 
-Paths not in the table above fall through to a local `LocalFilesystem` (no shell).
+In hybrid mode, unrouted paths stay local (without shell). In remote-only mode, they also
+go to the shared store. The `tools.json` route is a file route, not a startup configuration
+source in remote-only mode.
 
-#### Example: multi-replica customer-service agent
+#### Run without a host workspace
+
+Use `remoteOnly()` when a replica must be able to continue a conversation without mounting a
+workspace. The example uses a shared PostgreSQL store:
+
+```java
+import io.agentscope.extensions.postgresql.store.PostgresBaseStore;
+
+// Initialize the shared table and its prefix index once during deployment.
+BaseStore store = PostgresBaseStore.builder(dataSource).build();
+try (HarnessAgent agent = HarnessAgent.builder()
+        .name("customer-service")
+        .agentId("customer-service")
+        .model(model)
+        .filesystem(new RemoteFilesystemSpec(store).remoteOnly())
+        .build()) {
+    // IDs come from the authenticated application and remain the same on each replica.
+    RuntimeContext context = RuntimeContext.builder()
+            .userId(tenantScopedUserId)
+            .sessionId(sessionId)
+            .build();
+    agent.call("Continue my conversation", context).block();
+}
+```
+
+Set an explicit, stable `agentId` and use the same store and isolation scope on each replica.
+`USER` (the default) requires a user ID and keeps the existing user-scoped remote paths.
+`SESSION` also requires a session ID and scopes it **within the user**. Import older
+session-scoped data explicitly when moving from hybrid mode. `AGENT` and
+`GLOBAL` deliberately share file data. The application must supply trusted IDs; use a user ID
+that includes the tenant when IDs are not already globally unique. Use an adapter from the
+[store matrix](#available-basestore-implementations) below.
+
+Do not pass `.workspace(...)`: the builder rejects a local workspace, and there is no local
+template fallback. Provision `AGENTS.md`, `knowledge/`, and `skills/` in the appropriate
+remote scope before the call, for example with
+`agent.workspaceFor(userId, sessionId).writeUtf8WorkspaceRelative(...)`. Import files that used
+to be local, such as `notes/a.md`, explicitly. Register build-time subagents with `.subagent(...)`
+and configure MCP servers and tool rules with `.toolsConfig(...)`.
+
+Keep the default Thread journal to continue **committed conversations** without a local state
+store. If the journal is disabled, configure a shared `AgentStateStore`.
+
+The workspace provides file tools. Use a sandbox for shell execution. For asynchronous tools or
+takeover of an active task, use the [Durable runtime](../durable/index) with its own execution
+and storage configuration. Remote-only Harness does not use the legacy inbox or Teams configuration.
+
+For an existing PostgreSQL table, create the prefix index before rollout. Run this SQL outside a
+transaction, using your actual table name:
+
+```sql
+CREATE INDEX CONCURRENTLY agentscope_store_key_prefix_idx
+    ON agentscope_store (namespace_path, item_key COLLATE pg_catalog."C");
+```
+
+For a new test database, enable `initializeSchema(true)` on the `PostgresBaseStore` builder
+to create the table and index. Use explicit migrations for tables serving live traffic.
+
+Remote directory listings use the shared store. Remove calls to `workspaceIndex(...)` or
+`withIndex(...)` when upgrading; they no longer attach a local index to remote file operations.
+
+#### Example: hybrid multi-replica customer-service agent
 
 Three pods each running a `HarnessAgent`, sharing one Redis as the `BaseStore`:
 
@@ -99,11 +169,31 @@ This mode **does not provide shell** — on purpose: for shell, use mode 2 (sand
 
 #### Available `BaseStore` implementations
 
-| Implementation | Description |
-|---------------|-------------|
-| `RedisStore` | Jedis-based, for low-latency high-concurrency | `agentscope-extensions-redis` |
-| `JdbcStore` | JDBC-based, for MySQL / PostgreSQL / H2 / SQLite | `agentscope-extensions-jdbc` |
-| `InMemoryStore` | In-memory, for testing | `agentscope-harness` |
+Remote-only workspaces require atomic conditional writes and native prefix key listing. The
+following matrix applies to the workspace `BaseStore`, not to state stores or sandbox snapshots.
+
+| Backend | Adapter or factory | Remote-only workspace |
+|---------|--------------------|-----------------------|
+| Redis | `io.agentscope.extensions.redis.store.RedisStore`, or `RedisDistributedStore.fromJedis(jedis).baseStore()` | Supported |
+| MySQL | `io.agentscope.extensions.mysql.store.JdbcStore.builder(dataSource).build()` | Supported with the MySQL adapter's schema |
+| PostgreSQL | `io.agentscope.extensions.postgresql.store.PostgresBaseStore.builder(dataSource).build()` | Supported with the prefix index above |
+| Unified JDBC | `JdbcDistributedStore.create(dataSource).baseStore()` (`io.agentscope.extensions.jdbc.store.JdbcStore`) | Rejected, including for MySQL and PostgreSQL |
+| In memory | `InMemoryStore` | Tests only; not shared across processes |
+| MongoDB, OSS, COS | Their respective `BaseStore` adapters | Not supported for remote-only workspaces |
+
+The unified JDBC store is still available in hybrid mode. Its MySQL and PostgreSQL paths
+do not guarantee indexed prefix lookup, so `build()` throws `IllegalStateException` when
+its workspace store is used with `.remoteOnly()`. Pass the dedicated adapter to
+`new RemoteFilesystemSpec(store).remoteOnly()` even when using `JdbcDistributedStore` for
+other components.
+
+OSS and COS stores can opt into an exact namespace layout in hybrid mode. On the respective
+`OssBaseStore` or `CosBaseStore` builder, set `keyLayoutVersion(KeyLayoutVersion.V1)` and
+choose a fresh `keyPrefix` that does not overlap any V0 deployment. The default continues
+to read and write the V0 layout. V1 keeps namespace components separate from the item
+path and lists only matching keys. It cannot infer the owner of an ambiguous old key. If you
+need to migrate, copy items using their known namespaces and check the result before switching
+over. V1 does not provide atomic conditional writes and cannot be used for `remoteOnly()`.
 
 ---
 
@@ -395,16 +485,17 @@ Both mode 1 (shared store) and mode 2 (sandbox) use the same `IsolationScope` co
 
 | Scope | Meaning | Namespace key | Typical use |
 |-------|---------|--------------|-------------|
-| `SESSION` | Each sessionId is independent | `agents/<agentId>/sessions/<sessionId>/...` | Multi-user SaaS, each conversation fully isolated |
+| `SESSION` | Each session is independent | `agents/<agentId>/sessions/<sessionId>/...` (hybrid); remote-only scopes sessions within the user | Multi-user SaaS, each conversation fully isolated |
 | `USER` (default) | Same `userId` shares across sessions | `agents/<agentId>/users/<userId>/...` | Same user's multiple sessions share long-term memory |
 | `AGENT` | All users/sessions of this agent share | `agents/<agentId>/shared/...` | Public-knowledge-base type agent |
 | `GLOBAL` | One shared slot for everything | `global/...` | Use with care |
 
-### Fallback rules per scope
+### Fallback rules by mode
 
-- Under `USER` scope, if `RuntimeContext.userId` is absent, falls back to `SESSION` (isolates by sessionId).
-- Under `SESSION` scope, if `RuntimeContext.sessionId` is absent, state lookup is skipped and a fresh environment is created.
-- `AGENT` scope uses the agent name (fixed at build time) as the namespace key — it never degrades due to missing context fields.
+- In sandbox mode, `USER` falls back to `SESSION` when only `sessionId` is present. If no
+  isolation key can be resolved, the sandbox starts fresh.
+- In hybrid shared-store mode, `USER` uses `anonymousUserId(...)` for a missing user ID.
+- In remote-only mode, `USER` and `SESSION` reject missing required IDs instead of falling back.
 
 ### Concurrency in sandbox mode
 
@@ -449,13 +540,16 @@ Both mode 1 (shared store) and mode 2 (sandbox) use the same `IsolationScope` co
 | Shared store | Used as KV namespace prefix `agents/<agentId>/users/<userId>/...` | KV key prefix |
 | Sandbox | Used as sandbox snapshot slot key (paired with `IsolationScope.USER`) | sandbox instance isolation |
 
-Without `userId`, single-tenant default applies and everyone shares one root.
+For a remote-only workspace, provide the IDs required by the
+[selected scope](#run-without-a-host-workspace); there is no anonymous fallback for `USER`
+or `SESSION`.
 
 ### Runtime data vs static assets
 
 **Runtime data** (conversation logs, tasks, memory) follows `IsolationScope` / `userId` and is automatically isolated.
 
-**Static assets** (`AGENTS.md`, `tools.json`, `knowledge/`) are shared across all users and are **not** auto-partitioned by userId. Differentiation is only possible through per-user override directories:
+**Host templates**, such as `AGENTS.md` and `knowledge/` in a hybrid workspace, provide a
+shared baseline. A local workspace can use per-user directories, for example for skill overrides:
 
 ```
 workspace/
@@ -463,6 +557,10 @@ workspace/
 └── alice/
     └── skills/code-reviewer/SKILL.md ← only applies to Alice; overrides shared
 ```
+
+In a remote-only workspace, files such as `AGENTS.md`, `knowledge/`, and `skills/` follow
+the selected store scope too. For example, a `USER`-scoped asset written for Alice is not a
+shared template for Bob.
 
 ---
 
@@ -475,10 +573,14 @@ Harness renders the visible repository skills as a request-only `<available_skil
 | Mode | How skills load |
 |------|----------------|
 | Local | Read directly from `workspace/skills/` on local disk; `<userId>/skills/` for per-user overrides |
-| Shared store | `skills/` routes to KV — checks remote first, falls back to local template. Admin edits take effect on the next reasoning turn across all replicas |
+| Hybrid shared store | `skills/` routes to the store, with a local template fallback |
+| Remote-only shared store | Workspace skills come from the remote `skills/` route for the current scope, with no local fallback |
 | Sandbox | Host `skills/` are injected into the sandbox's `/workspace/skills/` via workspace projection at startup |
 
-The four-layer priority is unchanged (low → high): `projectGlobalSkillsDir` → `skillRepository` → `workspace/skills/` → `<userId>/skills/`.
+With a host workspace, skill priority runs from `projectGlobalSkillsDir` to
+`skillRepository`, then `workspace/skills/` and `<userId>/skills/`. Remote-only mode does
+not accept a host skill directory; use the remote workspace or a repository that does not
+require a host skill directory.
 
 ### File tools (read_file / write_file / edit_file / ...)
 
@@ -487,7 +589,8 @@ All file tools call through the `AbstractFilesystem` interface, passing the curr
 | Mode | Read/write behavior |
 |------|-------------------|
 | Local | `OverlayFilesystem`: writes land in workspace (upper); reads check workspace first, then project (lower). With `projectWritable(true)`, non-metadata writes are routed to the project directory |
-| Shared store | `CompositeFilesystem`: routed paths go through KV overlay (remote upper + local template lower); others go local |
+| Hybrid shared store | Routed paths read from the store first and fall back to local templates; writes to unrouted paths stay local |
+| Remote-only shared store | All workspace reads and writes use the store; local files are never used as a fallback |
 | Sandbox | All file operations forwarded into the sandbox container |
 
 ### Shell execution (execute)
@@ -508,17 +611,53 @@ For other execution backends, already-truncated content cannot be reconstructed 
 
 ### tools.json / MCP servers
 
-`tools.json` is read once from the workspace at `build()` time (through `WorkspaceManager`, supporting two-layer reads), registering MCP servers and applying allow/deny filters. **Behavior is the same across all three modes** — configuration is read at build time, unaffected by the runtime filesystem mode.
+With a host workspace, the builder reads `tools.json` once at `build()` to register MCP servers
+and apply allow/deny rules, unless `.toolsConfig(...)` supplies the configuration explicitly
+or `.disableToolsConfig()` disables it. In hybrid shared-store mode the lookup can fall back to
+the local template. Rebuild the agent after changing the file to apply new settings.
 
-Under shared-store mode, `tools.json` also follows the "remote upper, local template lower" overlay: modifying `tools.json` via an admin console requires **re-building the agent to take effect** (MCP server registration is a one-time operation).
+With `.remoteOnly()`, use `.toolsConfig(...)` in the deployment code. The builder never reads
+`tools.json`, even if the file exists in the remote store. Writing it through a file tool does
+not register MCP servers or change tool rules.
 
 ---
 
-## Two-layer reading in the workspace
+## Local template fallback in hybrid mode
 
-Key files like `AGENTS.md`, `MEMORY.md`, `KNOWLEDGE.md` have a "two-layer fallback" on reads: look in your configured filesystem first, fall back to local disk if not found. This is useful for **"template files" in mode 1 (shared store)**: the first replica's local has the template `AGENTS.md` so it works immediately; later replicas read the up-to-date version from the shared store.
+In hybrid mode, reads for routed files such as `AGENTS.md`, `MEMORY.md`, and
+`knowledge/KNOWLEDGE.md` can fall back to local templates. Writes to routed files go to
+the shared store, so later reads use the stored version. With `.remoteOnly()`, provision
+these assets in the remote store instead; a file missing there has no local fallback.
 
-Writes always go through the configured filesystem store.
+## File operation boundaries
+
+Remote file operations reject null or blank file paths and `..` path segments, including
+backslash spellings. Batch uploads and downloads return one result per input in the same
+order: an invalid path, null upload payload, missing file, or malformed downloaded data
+fails that item while valid items continue. Historical Durable transfers keep their recorded
+key spelling and operation sequence.
+
+Large positive line limits do not overflow when reading local, remote, or sandbox files.
+Local directory-open and recursive-delete I/O errors return failed results. A delete may
+have removed some entries before an I/O failure; it does not roll back those changes.
+
+Composite search results preserve the full routed path so they can be read directly.
+Root glob patterns are checked against that full path, and relevant backend failures
+are returned rather than hidden as empty search results.
+
+## Move compatibility
+
+With direct Harness, `CompositeFilesystem.move` calls must stay within one logical route; they use that
+route's native move operation. A cross-route move returns a failed `WriteResult` before
+changing either path, even when two exact-file routes share the same backend (for example,
+`AGENTS.md` and `MEMORY.md`).
+The filesystem cannot safely delete the source after a copy if another writer replaced or
+recreated it in the meantime.
+
+Keep renames within a route, or migrate files explicitly while coordinating writers. If you
+customize skill draft or archive paths, keep them in the skill route. Filesystems that use
+Durable workspace receipts retain the original move behavior so pending invocations can
+replay their writes in order; the direct Harness restriction does not apply to that adapter.
 
 ## Fully self-managed: `abstractFilesystem(...)`
 

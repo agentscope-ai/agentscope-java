@@ -397,9 +397,18 @@ public class MemoryFlushMiddleware implements HarnessRuntimeMiddleware {
      * </ul>
      */
     String timerKeyFor(RuntimeContext rc) {
-        return switch (isolationScope) {
-            case USER -> blankToEmpty(rc != null ? rc.getUserId() : null);
-            case SESSION -> blankToEmpty(rc != null ? rc.getSessionId() : null);
+        return timerKeyFor(rc, isolationScope, workspaceManager);
+    }
+
+    static String timerKeyFor(RuntimeContext rc, IsolationScope scope, WorkspaceManager workspace) {
+        String userId = blankToEmpty(rc != null ? rc.getUserId() : null);
+        String sessionId = blankToEmpty(rc != null ? rc.getSessionId() : null);
+        return switch (scope) {
+            case USER -> userId;
+            case SESSION ->
+                    workspace != null && workspace.getWorkspace() == null
+                            ? userId.length() + ":" + userId + sessionId
+                            : sessionId;
             case AGENT, GLOBAL -> "";
         };
     }

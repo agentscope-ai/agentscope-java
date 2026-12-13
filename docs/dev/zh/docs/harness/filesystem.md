@@ -30,7 +30,8 @@ en_link: /dev/en/docs/harness/filesystem
 
 ### 模式 1：共享存储（`RemoteFilesystemSpec`）
 
-适合"多副本，但用户的长期记忆要一致"。把一个 `BaseStore` 实现（Redis / JDBC / 内存）传进去，框架自动按路径前缀把工作区文件路由到这个 KV 存储：
+通过 `BaseStore` 在副本之间共享文件。默认使用混合模式，下表中的路径进入共享存储，其他路径仍使用本机工作区。
+开启 `remoteOnly()` 后，所有工作区路径都使用共享存储。
 
 ```java
 // 最小配置（推荐通过 DistributedStore 一键配置）
@@ -51,9 +52,12 @@ HarnessAgent agent = HarnessAgent.builder()
 | 方法 | 说明 | 默认值 |
 |------|------|-------|
 | `isolationScope(IsolationScope)` | 命名空间隔离维度（详见下文 [IsolationScope](#isolationscope--多用户与多副本怎么分桶)） | `USER` |
-| `anonymousUserId(String)` | `userId` 为空时使用的兜底标识 | `"_default"` |
+| `anonymousUserId(String)` | 混合模式中 `userId` 缺失时的兜底标识；全远程 `USER` 和 `SESSION` 不接受该标识 | `"_default"` |
 | `addSharedPrefix(String)` | 额外的工作区相对路径前缀也路由到 KV（例如 `"prompts/"` / `"configs/"`） | 无 |
-| `workspaceIndex(WorkspaceIndex)` | 加速远端 ls/glob/grep 的 SQLite 索引 | 不加索引，走全量扫描 |
+| `remoteOnly()` | 所有文件路径和默认 Thread 日志均使用共享存储，无需宿主工作区 | 关闭 |
+
+目录前缀请使用结尾斜杠。已有的不带斜杠的额外前缀仍匹配同名文件及其子路径，保留原有存储键。
+重复添加内置路由不会替换其命名空间或日志后端。
 
 #### 内置路由规则
 
@@ -66,12 +70,68 @@ HarnessAgent agent = HarnessAgent.builder()
 | `skills/` | `skills` |
 | `subagents/` | `subagents` |
 | `knowledge/` | `knowledge` |
+| `plans/` | `plans` |
 | `agents/<agentId>/sessions/` | `sessions` |
 | `agents/<agentId>/tasks/` | `tasks` |
 
-其余不在上表的路径落到本地 `LocalFilesystem`（无 shell）。
+混合模式下，未命中路由的路径保存在本机（不提供 shell）。全远程模式下，这些路径也使用共享存储。
+`tools.json` 在全远程模式下仍是文件路径，但不会作为启动配置加载。
 
-#### 示例场景：多副本客服 agent
+#### 不挂载宿主工作区
+
+如果任意副本都需要在没有工作区挂载的情况下继续会话，使用 `remoteOnly()`。下面以共享
+PostgreSQL 为例：
+
+```java
+import io.agentscope.extensions.postgresql.store.PostgresBaseStore;
+
+// 部署时初始化共享表和前缀索引。
+BaseStore store = PostgresBaseStore.builder(dataSource).build();
+try (HarnessAgent agent = HarnessAgent.builder()
+        .name("customer-service")
+        .agentId("customer-service")
+        .model(model)
+        .filesystem(new RemoteFilesystemSpec(store).remoteOnly())
+        .build()) {
+    // ID 由应用在鉴权后提供，各副本使用相同的值。
+    RuntimeContext context = RuntimeContext.builder()
+            .userId(tenantScopedUserId)
+            .sessionId(sessionId)
+            .build();
+    agent.call("继续我的会话", context).block();
+}
+```
+
+显式设置稳定的 `agentId`，各副本使用同一个存储和隔离范围。默认 `USER` 要求提供用户 ID，
+并保留现有按用户划分的数据位置。`SESSION` 还要求提供会话 ID，在用户内按会话隔离。从混合模式
+切换时，需要显式导入旧的会话级数据。`AGENT` 和 `GLOBAL` 会共享文件。应用必须传入可信 ID；
+如果不同租户可能有相同的用户 ID，需要在 ID 中包含租户信息。请使用下方[存储支持矩阵](#basestore-可用实现)中的适配器。
+
+不要传 `.workspace(...)`：构建时会拒绝宿主工作区，读取也不会回退到本机模板。在调用前将
+`AGENTS.md`、`knowledge/`、`skills/` 写入对应的远端作用域，例如通过
+`agent.workspaceFor(userId, sessionId).writeUtf8WorkspaceRelative(...)`。`notes/a.md` 这类原本
+落在本机的文件需要显式导入。构建时需要注册的子 Agent 通过 `.subagent(...)` 声明，MCP 服务和
+工具规则通过 `.toolsConfig(...)` 配置。
+
+保留默认 Thread 日志即可接续**已提交会话**，无需本机状态存储；关闭日志时请配置共享 `AgentStateStore`。
+
+工作区提供文件工具，执行 shell 请使用沙箱。异步工具或运行中任务的接管由
+[Durable Runtime](../durable/index) 负责，需单独配置执行和存储。全远程 Harness 不接入旧版收件箱或 Teams 配置。
+
+存量 PostgreSQL 表应在切换前创建前缀索引。请使用实际表名，在事务外执行：
+
+```sql
+CREATE INDEX CONCURRENTLY agentscope_store_key_prefix_idx
+    ON agentscope_store (namespace_path, item_key COLLATE pg_catalog."C");
+```
+
+对于新测试库，可在 `PostgresBaseStore` 构建器上启用 `initializeSchema(true)` 创建表和索引。
+对仍在提供服务的表，请通过显式迁移添加索引。
+
+远程目录统一向共享存储查询。升级时可移除 `workspaceIndex(...)` 或 `withIndex(...)` 调用；
+它们不再为远程文件操作挂载本机索引。
+
+#### 示例场景：混合模式的多副本客服 agent
 
 三个 pod 各跑一个 `HarnessAgent`，用同一个 Redis 做 `BaseStore`：
 
@@ -98,11 +158,26 @@ HarnessAgent agent = HarnessAgent.builder()
 
 #### `BaseStore` 可用实现
 
-| 实现 | 说明 |
-|------|------|
-| `RedisStore` | 基于 Jedis，适合低延迟高并发 | `agentscope-extensions-redis` |
-| `JdbcStore` | 基于 JDBC，适合 MySQL / PostgreSQL / H2 / SQLite | `agentscope-extensions-jdbc` |
-| `InMemoryStore` | 内存实现，适合测试 | `agentscope-harness` |
+全远程工作区需要原子条件写入和原生前缀列键。下表仅适用于工作区 `BaseStore`，不限制会话状态或沙箱快照的存储选型。
+
+| 后端 | 适配器或工厂方法 | 全远程工作区 |
+|------|------------------|--------------|
+| Redis | `io.agentscope.extensions.redis.store.RedisStore`，或 `RedisDistributedStore.fromJedis(jedis).baseStore()` | 支持 |
+| MySQL | `io.agentscope.extensions.mysql.store.JdbcStore.builder(dataSource).build()` | 支持，使用 MySQL 专用适配器的表结构 |
+| PostgreSQL | `io.agentscope.extensions.postgresql.store.PostgresBaseStore.builder(dataSource).build()` | 支持，需创建上文所述的前缀索引 |
+| 统一 JDBC | `JdbcDistributedStore.create(dataSource).baseStore()`（`io.agentscope.extensions.jdbc.store.JdbcStore`） | 不支持，包括连接 MySQL 或 PostgreSQL 时 |
+| 内存 | `InMemoryStore` | 仅供测试，无法跨进程共享 |
+| MongoDB、OSS、COS | 各自的 `BaseStore` 适配器 | 不支持全远程工作区 |
+
+统一 JDBC 存储仍可用于混合模式。其 MySQL 和 PostgreSQL 查询不保证使用索引缩小前缀扫描范围，
+因此用作全远程工作区的存储时，`build()` 会抛出 `IllegalStateException`。即使其他组件仍使用
+`JdbcDistributedStore`，也应把专用适配器传给 `new RemoteFilesystemSpec(store).remoteOnly()`。
+
+混合模式下，OSS 和 COS 可选择精确隔离命名空间的新布局。在对应的 `OssBaseStore` 或
+`CosBaseStore` 构建器上设置 `keyLayoutVersion(KeyLayoutVersion.V1)`，并指定一个与所有
+V0 部署均不重叠的 `keyPrefix`。默认继续读写 V0 布局。V1 分开编码命名空间与文件路径，
+只列出匹配的键。旧对象名有歧义，程序无法据此推断原命名空间；迁移时按已知归属复制文件，
+核对后再切换。V1 不支持原子条件写入，不能用作 `remoteOnly()` 的存储。
 
 ---
 
@@ -394,16 +469,16 @@ agent 可以读写 `/Users/alice/my-project` 和 `/Users/alice/.config` 下的�
 
 | Scope | 含义 | 命名空间键 | 典型场景 |
 |-------|------|-----------|---------|
-| `SESSION` | 每个 sessionId 独立 | `agents/<agentId>/sessions/<sessionId>/...` | 多用户 SaaS，每段对话完全隔离 |
+| `SESSION` | 每个会话独立 | `agents/<agentId>/sessions/<sessionId>/...`（混合模式）；全远程模式在用户内隔离会话 | 多用户 SaaS，每段对话完全隔离 |
 | `USER`（默认） | 同一 `userId` 跨会话共享 | `agents/<agentId>/users/<userId>/...` | 同一用户的多个会话共享长期记忆 |
 | `AGENT` | 该 agent 的所有用户/会话共享 | `agents/<agentId>/shared/...` | 公共知识库型 agent |
 | `GLOBAL` | 全局共享一份 | `global/...` | 谨慎使用 |
 
-### 各 Scope 的降级规则
+### 各模式的兜底规则
 
-- `USER` scope 下，如果 `RuntimeContext.userId` 为空，降级为 `SESSION`（按 sessionId 隔离）。
-- `SESSION` scope 下，如果 `RuntimeContext.sessionId` 为空，跳过状态查找，创建全新环境。
-- `AGENT` scope 的命名空间键由 agent name（build 时固定）决定，不会因缺少上下文字段而降级。
+- 沙箱模式下，如果 `USER` 只收到 `sessionId`，则回退到 `SESSION`。如果无法解析隔离键，则启动新的沙箱。
+- 混合共享存储模式下，如果 `USER` 缺少用户 ID，则使用 `anonymousUserId(...)` 的值。
+- 全远程模式下，`USER` 和 `SESSION` 缺少必需的标识时会拒绝操作，不会兜底。
 
 ### 沙箱模式下的并发行为
 
@@ -448,13 +523,14 @@ agent 可以读写 `/Users/alice/my-project` 和 `/Users/alice/.config` 下的�
 | 共享存储 | 作为 KV 命名空间前缀 `agents/<agentId>/users/<userId>/...` | KV 键前缀 |
 | 沙箱 | 作为沙箱快照 slot key（搭配 `IsolationScope.USER`） | 沙箱实例隔离 |
 
-`userId` 不传的情况下走单租户默认，所有人共享一个根。
+全远程工作区必须提供[所选隔离范围](#不挂载宿主工作区)要求的标识，`USER` 和 `SESSION` 不支持匿名兜底。
 
 ### 运行时数据 vs 静态资产
 
 **运行时数据**（对话日志、tasks、memory）跟着 `IsolationScope` / `userId` 走，自动隔离。
 
-**静态资产**（`AGENTS.md`、`tools.json`、`knowledge/`）对所有用户共享，**不**按 userId 自动分区。差异化只能通过「用户覆盖目录」实现：
+**宿主模板**（例如混合模式中的 `AGENTS.md` 和 `knowledge/`）可提供公共初始内容。本机工作区
+也可以使用用户目录，例如用来覆盖共用技能：
 
 ```
 workspace/
@@ -462,6 +538,9 @@ workspace/
 └── alice/
     └── skills/code-reviewer/SKILL.md ← 只对 alice 生效，覆盖共用版
 ```
+
+在全远程工作区，`AGENTS.md`、`knowledge/`、`skills/` 等文件也遵循所选存储隔离范围。例如，
+在 `USER` 模式下为 Alice 写入的文件不会作为 Bob 的共用模板。
 
 ---
 
@@ -474,10 +553,13 @@ Harness 把仓库中当前可见的技能渲染成仅供本轮请求使用的 `<
 | 模式 | 技能加载方式 |
 |------|------------|
 | 本机 | 从 `workspace/skills/` 直接读本地磁盘；`<userId>/skills/` 做用户覆盖 |
-| 共享存储 | `skills/` 路由到 KV，先查远端再退回本地模板。管理台编辑技能后所有副本下次推理生效 |
+| 混合共享存储 | `skills/` 路由到共享存储，读取可回退到本机模板 |
+| 全远程共享存储 | 从当前作用域的远端 `skills/` 路由读取工作区技能，不回退到本机 |
 | 沙箱 | 宿主 `skills/` 在启动时通过 workspace projection 注入沙箱的 `/workspace/skills/` |
 
-四层优先级不变（低 → 高）：`projectGlobalSkillsDir` → `skillRepository` → `workspace/skills/` → `<userId>/skills/`。
+使用宿主工作区时，优先级从低到高依次为 `projectGlobalSkillsDir`、`skillRepository`、
+`workspace/skills/`、`<userId>/skills/`。全远程模式不接受宿主技能目录，请使用远端工作区或
+不依赖宿主技能目录的技能仓库。
 
 ### 文件工具（read_file / write_file / edit_file / ...）
 
@@ -486,7 +568,8 @@ Harness 把仓库中当前可见的技能渲染成仅供本轮请求使用的 `<
 | 模式 | 读写行为 |
 |------|---------|
 | 本机 | `OverlayFilesystem`：写落 workspace（上层），读先 workspace 后 project（下层）。开启 `projectWritable(true)` 后，非元数据写入路由到项目目录 |
-| 共享存储 | `CompositeFilesystem`：命中路由的路径走 KV overlay（远端上层 + 本地模板下层），其余走本地 |
+| 混合共享存储 | 命中路由的路径先读共享存储，未找到时回退到本机模板；未命中路由的路径仍写在本机 |
+| 全远程共享存储 | 所有工作区读写都使用共享存储，不回退到本机 |
 | 沙箱 | 所有文件操作转发到沙箱容器内 |
 
 ### Shell 执行（execute）
@@ -507,17 +590,44 @@ Harness 把仓库中当前可见的技能渲染成仅供本轮请求使用的 `<
 
 ### tools.json / MCP 服务器
 
-`tools.json` 在 `build()` 时一次性从工作区读取（走 `WorkspaceManager`，支持两层读），注册 MCP server 和 allow/deny 过滤。**三种模式下行为一致**——都是在 build 时读取配置，不受运行时 filesystem 模式影响。
+使用宿主工作区时，构建器在 `build()` 时读取一次 `tools.json`，注册 MCP 服务并应用允许和拒绝规则。
+可用 `.toolsConfig(...)` 显式传入配置，或用 `.disableToolsConfig()` 关闭配置。混合共享存储模式
+可以回退到本机模板；修改文件后需重新构建 Agent 才能使配置生效。
 
-在共享存储模式下，`tools.json` 也走"远端为上层、本地模板为下层"的 overlay：通过管理台修改 `tools.json` 后，**需要重新 build agent 才能生效**（MCP server 注册是一次性的）。
+使用 `.remoteOnly()` 时，请在部署代码中调用 `.toolsConfig(...)`。构建器不会读取 `tools.json`，
+即使远端存储中存在该文件。通过文件工具写入它不会注册 MCP 服务，也不会更改工具规则。
 
 ---
 
-## 工作区里的两层读取
+## 混合模式的本机模板回退
 
-`AGENTS.md`、`MEMORY.md`、`KNOWLEDGE.md` 等关键文件在读取时有"两层兜底"：先看你配的文件系统后端，没有再退回本地磁盘。这对**模式 1（共享存储）下的"模板文件"** 很有用：第一个副本启动时本地有 `AGENTS.md` 模板，立刻可用；后续副本会从共享存储读出最新版本。
+在混合模式下，读取 `AGENTS.md`、`MEMORY.md`、`knowledge/KNOWLEDGE.md` 等命中路由的文件时，
+可以回退到本机模板。对这些文件的写入会进入共享存储，后续读取优先使用存储中的版本。使用
+`.remoteOnly()` 时，应将这些资产放入远端存储；远端没有该文件时不会回退到本机。
 
-写入永远走配置的文件系统后端。
+## 文件操作的边界
+
+远端文件操作拒绝空文件路径，以及包含 `..` 路径段的写法，反斜线形式也会检查。
+批量上传和下载按输入顺序逐项返回结果：非法路径、空上传内容（`null`）、缺失文件或损坏的下载数据
+只使对应项失败，其他有效项继续处理。历史 Durable 传输保留原有键名和操作顺序。
+
+本机、远端及沙箱读取的大正数行数限制不会因整数溢出而丢失结果。
+本机目录打开和递归删除的 I/O 错误会返回失败。递归删除遇到错误前可能已删除部分项，
+不会回滚这些变更。
+
+Composite 搜索结果保留完整路由路径，可直接用于读取。根目录 glob 按完整路径匹配，
+相关后端失败会返回错误，不会被隐藏为空搜索结果。
+
+## 移动操作的兼容性
+
+直接使用 Harness 时，`CompositeFilesystem.move` 必须在同一条逻辑路由内进行，由该路由的后端执行原生移动。
+跨路由移动会在更改任一路径前返回失败的 `WriteResult`。即使两条精确文件路由共用后端
+（例如 `AGENTS.md` 和 `MEMORY.md`），也不能跨路由移动。因为复制后，如果其他写入方替换或重建了源文件，
+文件系统就无法保证安全删除原文件。
+
+请在同一路由内重命名，或协调写入方后显式迁移文件。自定义技能草稿或归档目录时，仍应放在技能路由内。
+使用 Durable 工作区回执的文件系统保留原有移动行为，以便未完成的调用按原顺序回放写入；
+直接 Harness 的跨路由限制不适用于该适配器。
 
 ## 完全自管：`abstractFilesystem(...)`
 

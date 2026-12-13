@@ -17,11 +17,14 @@ package io.agentscope.extensions.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.state.State;
+import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
+import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
 import io.agentscope.harness.agent.sandbox.SandboxExecutionGuard;
 import io.agentscope.harness.agent.sandbox.SandboxIsolationKey;
 import io.agentscope.harness.agent.sandbox.SandboxLease;
@@ -79,6 +82,21 @@ class JdbcDistributedStoreH2Test {
         StoreItem item = baseStore.get(List.of("ns"), "k");
         assertNotNull(item);
         assertEquals(42, item.value().get("v"));
+    }
+
+    @Test
+    @DisplayName("The auto-wired JDBC BaseStore is rejected for a remote-only workspace")
+    void remoteOnlyRejectsAutoWiredBaseStore() {
+        var exception =
+                assertThrows(
+                        IllegalStateException.class,
+                        () ->
+                                HarnessAgent.builder()
+                                        .agentId("jdbc-remote-only-test")
+                                        .distributedStore(distributedStore)
+                                        .filesystem(new RemoteFilesystemSpec().remoteOnly())
+                                        .build());
+        assertTrue(exception.getMessage().contains("native key listing"), exception::getMessage);
     }
 
     @Test

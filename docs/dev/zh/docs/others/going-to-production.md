@@ -11,8 +11,6 @@ en_link: /dev/en/docs/others/going-to-production
 
 ```java
 DistributedStore store = RedisDistributedStore.fromJedis(jedis);
-// 或 JdbcDistributedStore.create(dataSource);
-// 或 OssDistributedStore.create(ossClient, bucket, prefix);
 
 HarnessAgent.builder()
     .distributedStore(store)
@@ -20,14 +18,16 @@ HarnessAgent.builder()
     .build();
 ```
 
-混合 store（如 JDBC 管状态 + Redis 管 sandbox）也行：
+也可以组合使用多个存储。例如，用 JDBC 保存会话状态，用 Redis 保存工作区文件、快照并提供沙箱锁：
 
 ```java
+DistributedStore jdbc = JdbcDistributedStore.create(ds);
+DistributedStore redis = RedisDistributedStore.fromJedis(jedis);
 DistributedStore store = DistributedStore.builder()
-    .agentStateStore(JdbcDistributedStore.create(ds).agentStateStore())
-    .baseStore(JdbcDistributedStore.create(ds).baseStore())
-    .sandboxSnapshotSpec(RedisDistributedStore.fromJedis(jedis).sandboxSnapshotSpec())
-    .sandboxExecutionGuard(RedisDistributedStore.fromJedis(jedis).sandboxExecutionGuard())
+    .agentStateStore(jdbc.agentStateStore())
+    .baseStore(redis.baseStore())
+    .sandboxSnapshotSpec(redis.sandboxSnapshotSpec())
+    .sandboxExecutionGuard(redis.sandboxExecutionGuard())
     .build();
 ```
 
@@ -37,7 +37,7 @@ DistributedStore store = DistributedStore.builder()
 |------|----------------------|----------------|
 | **一键配置** | 不需要 | **`.distributedStore(RedisDistributedStore.fromJedis(jedis))`** |
 | `AgentStateStore` | `JsonFileAgentStateStore`（本地 JSON） | 自动由 `distributedStore` 注入 |
-| Filesystem | `LocalFilesystemSpec`（不配 = 此项） | `RemoteFilesystemSpec` 或 `SandboxFilesystemSpec`（`baseStore` 自动由 store 注入） |
+| Filesystem | `LocalFilesystemSpec`（不配 = 此项） | `RemoteFilesystemSpec`（未指定时注入 `baseStore`）或 `SandboxFilesystemSpec`（使用快照和执行锁） |
 | Sandbox 快照 | `NoopSnapshotSpec` / `LocalSnapshotSpec` | 自动由 `distributedStore` 注入 |
 | 沙箱执行串行化 | 单进程内即可 | 自动由 `distributedStore` 注入 |
 | Skill 来源 | `workspace/skills/` | `GitSkillRepository` / `MysqlSkillRepository` / `NacosSkillRepository` |
@@ -48,10 +48,11 @@ DistributedStore store = DistributedStore.builder()
 | 能力 | Redis (`agentscope-extensions-redis`) | OSS (`agentscope-extensions-oss`) | JDBC (`agentscope-extensions-jdbc`) |
 |------|:-----:|:---:|:-----:|
 | `AgentStateStore` | `RedisAgentStateStore` | `OssAgentStateStore` | `JdbcAgentStateStore` |
-| `BaseStore` | `RedisStore` | `OssBaseStore` | `JdbcStore` |
+| `BaseStore` | `RedisStore` | `OssBaseStore` | `io.agentscope.extensions.jdbc.store.JdbcStore`（仅混合模式） |
 | `SandboxSnapshotSpec` | `RedisSnapshotSpec` | `OssSnapshotSpec` | `JdbcSnapshotSpec` |
 | `SandboxExecutionGuard` | `RedisSandboxExecutionGuard` | — (对象存储不适合做锁) | `JdbcSandboxExecutionGuard` |
 
+上表说明各工厂会提供哪些组件。为 `.remoteOnly()` 选型时，请查阅[工作区存储支持矩阵](/dev/zh/docs/harness/filesystem#basestore-可用实现)。
 这些组件分别解决不同的生产问题：
 
 - `AgentStateStore`：保存 Agent 的运行时会话状态，包括对话历史、压缩摘要、权限规则、Plan Mode 状态和 tool state。它决定一个请求落到另一台机器、或进程重启后，Agent 能不能继续同一个 `(userId, sessionId)`。
@@ -62,7 +63,8 @@ DistributedStore store = DistributedStore.builder()
 > OSS 不提供 `SandboxExecutionGuard`——对象存储不适合做分布式锁。需要 sandbox 并发控制的 OSS 用户，用 `DistributedStore.builder()` 混入 Redis 的 guard 即可。
 
 **核心校验链路：**
-- `filesystem(RemoteFilesystemSpec)` + 没换 `stateStore(...)` 也没配 `distributedStore(...)` → `build()` 抛 `IllegalStateException`。
+- 关闭 Thread 日志时，`RemoteFilesystemSpec` 要求共享 `AgentStateStore`。开启默认日志时，
+  [全远程模式](../harness/filesystem#不挂载宿主工作区)不依赖宿主工作区或本机状态存储，即可继续已提交的会话。
 - `filesystem(SandboxFilesystemSpec)` + 本地 `AgentStateStore` → `build()` 正常通过但打一条 **warning** 日志，提醒你沙箱状态不能跨 JVM 恢复；生产环境务必配 `distributedStore`。
 
 ## 1. 状态存储：先把 `AgentState` 放对地方
@@ -140,36 +142,30 @@ HarnessAgent.builder()
     .build();
 ```
 
-`anonymousUserId` 是个生产细节——很多场景下 `RuntimeContext.userId` 可能为 null（系统任务、调度器触发、admin 操作），fallback 别用空字符串，否则所有匿名调用会聚到一个共享桶。
+上例使用混合模式。[全远程模式](/dev/zh/docs/harness/filesystem#不挂载宿主工作区)中，`USER`
+必须传入有效的运行时 `userId`；`SESSION` 还必须传入 `sessionId`，并在用户内隔离会话文件。两者均不支持匿名兜底。
 
 ## 3. Remote 模式的 BaseStore：KV 选型与"不要把 OSS 当 KV 用"
 
-`RemoteFilesystemSpec` 建在一个 `BaseStore` 接口之上。内置实现两种：
-
-| 实现 | 依赖 | 并发安全 | 适用 |
-|------|------|---------|------|
-| `RedisStore` | `agentscope-extensions-redis` | Lua 实现 CAS putIfVersion，`ZRANGEBYLEX` 做 prefix search | 主推；多副本共享 |
-| `JdbcStore` | `agentscope-extensions-jdbc`；MySQL / PostgreSQL / SQLite / H2 dialect 自动判别 | 单语句 CAS UPDATE | 已有关系型基础设施 / 需要联表 |
-| `InMemoryStore` | — | — | 测试 |
+在生产中部署全远程工作区时，请从[工作区存储支持矩阵](/dev/zh/docs/harness/filesystem#basestore-可用实现)
+选用 `RedisStore` 或专用 SQL 适配器。统一 `JdbcDistributedStore` 无法替代这些适配器：
+即使 `DataSource` 连接 MySQL 或 PostgreSQL，`build()` 也会拒绝将其 `baseStore()` 用于全远程模式。
+统一 JDBC 仍可用于 `agentStateStore()` 等其他组件，也可用于混合模式。
 
 ```java
-// 推荐：DistributedStore 一键配置
-DistributedStore store = RedisDistributedStore.fromJedis(
-        new JedisPooled("redis://prod-redis:6379"));
+import io.agentscope.extensions.mysql.store.JdbcStore;
 
+// 部署前创建 MySQL 专用适配器使用的表。
+BaseStore workspaceStore = JdbcStore.builder(dataSource).build();
 HarnessAgent agent = HarnessAgent.builder()
         .name("multi-tenant-agent")
+        .agentId("multi-tenant-agent")
         .model(model)
-        .workspace(workspace)
-        .distributedStore(store)           // 自动注入 stateStore + baseStore
-        .filesystem(new RemoteFilesystemSpec() // baseStore 由 store 自动注入
-                .isolationScope(IsolationScope.USER)
-                .workspaceIndex(WorkspaceIndex.open(workspace)))  // 加速 ls/glob
+        .filesystem(new RemoteFilesystemSpec(workspaceStore).remoteOnly())
         .build();
-
-// 或者用 JDBC store：
-DistributedStore jdbcStore = JdbcDistributedStore.create(dataSource);
 ```
+
+显式传给 `RemoteFilesystemSpec` 的 `BaseStore` 优先于 `.distributedStore(...)` 提供的工作区存储。
 
 ### 那 OSS / NAS / S3 怎么放进来？
 
@@ -198,19 +194,23 @@ DistributedStore jdbcStore = JdbcDistributedStore.create(dataSource);
 
 每段下面再按 `IsolationScope` 切桶（`USER` → `agents/<agentId>/users/<userId>/`）。Redis key 大致长成 `agentscope:store:item:agents\0X\0users\0alice\0memory\0memory/2026-06-02.md`。
 
-### `CompositeFilesystem`：两层读+写穿透
+### 混合模式模板与全远程资产
 
-`RemoteFilesystemSpec.toFilesystem(...)` 实际产出的是 `CompositeFilesystem`：底层一个不带 shell 的 `LocalFilesystem`（兜底读本地模板），顶层每条路由是一个 `OverlayFilesystem`（上层 `RemoteFilesystem` + 下层只读 `LocalFilesystem` 模板）。
+混合模式下，命中路由的路径先读共享存储，未找到时回退到本机只读模板；写入这些路径时使用共享存储。
+未命中路由的路径仍保存在本机。
 
-效果：**写永远落 Remote，读优先 Remote、没有再退回本地模板**。这就是 [Workspace](/dev/zh/docs/harness/workspace) 文档里讲的"两层读架构"在 Remote 模式下的具体形态——本地 `<workspace>/AGENTS.md` 是种子（团队 git 同步），Remote 一旦写入就接管。
+全远程模式不回退到本机模板。请把 `AGENTS.md`、`knowledge/` 和 `skills/` 放进实际使用它们的
+远端工作区作用域。通过 `.toolsConfig(...)` 配置启动时的 MCP 服务和工具规则；构建器不会从远端
+存储加载 `tools.json`。
 
-### `WorkspaceIndex`：可选 SQLite 索引
+### Remote 模式下列举是怎么走的
 
-```java
-.filesystem(new RemoteFilesystemSpec(store).workspaceIndex(WorkspaceIndex.open(workspace)))
-```
+支持全远程模式的适配器通过原生前缀列键（`BaseStore.listKeys`）执行 `ls`、`glob`、`grep`
+和 `exists(path)`，而不读取整个命名空间中的值。`ls` 和 `glob` 读取返回条目的值来提供文件大小和
+修改时间；`grep` 读取候选文件的内容进行匹配。
 
-加速 Remote 模式下的 `ls` / `glob` / `exists` / `grep`——不开的话每次都全表扫 KV。WorkspaceIndex 是 best-effort 的 SQLite 文件（落在 `<workspace>/.index/`），失败会自动降级，不影响功能。
+在全远程模式下，所有文件都以共享存储为准。其他副本从存储读取已提交的写入；存储故障时会报错，
+不会回退到过时的本机数据。
 
 ## 4. Skill 集中管理：选哪种 SkillRepository
 
@@ -393,7 +393,7 @@ HarnessAgent.builder()
 | 关注点 | 推荐组合 |
 |-------|----------|
 | 会话 / `AgentState` | `RedisDistributedStore` 或混合 `DistributedStore` 注入 `AgentStateStore`；`(userId, sessionId)` 承载租户/用户/agent 维度 |
-| 工作区文件 | `distributedStore(...)` 注入 `BaseStore` + `RemoteFilesystemSpec` + `WorkspaceIndex` + `IsolationScope.USER` |
+| 工作区文件 | `distributedStore(...)` 注入 `BaseStore` + `RemoteFilesystemSpec` + `IsolationScope.USER` |
 | 大对象 / 快照 | 混合 `DistributedStore` 中使用 `OssDistributedStore.sandboxSnapshotSpec()`（不要把大快照写 Redis） |
 | 跨节点 sandbox 共享 | AgentRun + NAS mount，或自管 K8s + `distributedStore(...)` 注入的 `SandboxExecutionGuard` |
 | Skill 治理 | `MysqlSkillRepository(writeable=false)` 或 `NacosSkillRepository`；agent 端禁用 autoPromote |
@@ -466,10 +466,10 @@ try (HarnessAgent agent = agentBuilder.build()) {
 ## 8. 常见坑位
 
 - **忘记传 `RuntimeContext`**——不传 `sessionId` 时所有请求共享 `defaultSessionId` 的状态，造成串台。在多用户场景下，**每次 `call()` 都应通过 `RuntimeContext.builder().userId(...).sessionId(...).build()` 传入**，确保各会话状态隔离。参见 [Agent — 多用户并发](/dev/zh/docs/building-blocks/agent#多用户--多会话并发)。
-- **`java.nio.Files` 写工作区**——在沙箱 / Remote 模式下落到错的位置。永远走 `agent.getWorkspaceManager()`。**例外**：builder 装配时的种子文件（`initWorkspaceIfAbsent` 之类）那时还没有运行时上下文，用 `java.nio.Files` 是 OK 的。
-- **`tools.json` 的 `allow` 会过滤内置工具**——用白名单时务必把 `read_file` / `memory_search` / `agent_spawn` 这些保留下来，否则整套内置工具一起被砍。
+- **`java.nio.Files` 写工作区**：向调用方的共享工作区写入文件时，请使用 `agent.workspaceFor(userId, sessionId)`。仅在部署使用宿主模板时，才用 `java.nio.Files` 写入模板文件。
+- **工具白名单**：保留 Agent 所需且会被过滤的内置工具，如 `read_file`。全远程模式下，通过 `.toolsConfig(...)` 传入白名单，而不是写入工作区配置文件。
 - **`IsolationScope` 改了，旧数据不会自动迁移**——上线前定下来，别上线后改。改了等同于"换了一个命名空间"。
-- **本地 `AgentStateStore` 单机限制**：K8s 多副本部署里如果把分布式文件系统和本地 `JsonFileAgentStateStore` 搭配，第一次 build 就抛 `IllegalStateException`，**这是设计如此**——告诉你别把 agent 状态留在某个 pod 的本地磁盘上。
+- **本地 `AgentStateStore`**：全远程模式拒绝本机状态存储。请保留默认的共享 Thread 日志；如果关闭日志，则必须配置共享 `AgentStateStore`。
 - **`NacosSkillRepository` 不关闭**——会泄露订阅，集群规模大了 Nacos 会喊。Spring 注入用 `@PreDestroy` 或 `destroyMethod="close"`。
 - **OSS / NAS 走完 IAM 再上线**——`OssSnapshotSpec` 的 AK/SK 是平台凭证；用 RAM Role + STS 临时凭证更稳。
 - **本地 `AgentStateStore` + 沙箱模式仅用于开发**——构建时的 warning 日志是故意的，生产环境别忽略。

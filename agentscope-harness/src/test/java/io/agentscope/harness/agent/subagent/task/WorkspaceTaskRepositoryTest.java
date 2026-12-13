@@ -891,7 +891,8 @@ class WorkspaceTaskRepositoryTest {
         Files.createDirectories(ws);
         NamespaceFactory namespace = rc -> List.of(rc.getUserId());
         LocalFilesystem filesystem = new LocalFilesystem(ws, false, 10, namespace);
-        try (WorkspaceManager namespaced = new WorkspaceManager(ws, filesystem, null, namespace)) {
+        try (WorkspaceManager namespaced =
+                WorkspaceManager.withNamespace(ws, filesystem, namespace)) {
             RuntimeContext alice =
                     RuntimeContext.builder().userId("alice").sessionId("s-1").build();
             RuntimeContext bob = RuntimeContext.builder().userId("bob").sessionId("s-2").build();

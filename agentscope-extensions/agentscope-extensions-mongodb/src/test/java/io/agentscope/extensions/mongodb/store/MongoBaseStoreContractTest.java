@@ -152,22 +152,30 @@ class MongoBaseStoreContractTest {
 
     @Test
     @Order(6)
-    @DisplayName("search: includes child namespace items (prefix matching)")
-    void search_includesChildNamespaceItems() {
+    @DisplayName("search: stays inside the namespace")
+    void search_staysInsideTheNamespace() {
         store.put(List.of("s"), "inNs", Map.of("where", "s"));
         store.put(List.of("s", "t"), "inChild", Map.of("where", "s/t"));
 
         List<StoreItem> found = store.search(List.of("s"), 100, 0);
         Set<String> keys = found.stream().map(StoreItem::key).collect(Collectors.toSet());
 
-        // MongoBaseStore uses prefix matching via range queries on the namespace field.
-        // search(["s"]) returns items under both ["s"] and ["s","t"].
-        assertEquals(Set.of("inNs", "inChild"), keys);
-        assertEquals(2, found.size());
+        assertEquals(Set.of("inNs"), keys);
     }
 
     @Test
     @Order(7)
+    @DisplayName("empty namespace and one empty segment are different namespaces")
+    void emptyNamespaceDoesNotAliasOneEmptySegment() {
+        store.put(List.of(), "k", Map.of("v", "root"));
+        store.put(List.of(""), "k", Map.of("v", "segment"));
+
+        assertEquals("root", store.get(List.of(), "k").value().get("v"));
+        assertEquals("segment", store.get(List.of(""), "k").value().get("v"));
+    }
+
+    @Test
+    @Order(8)
     @DisplayName("putIfVersion with stale version returns false")
     void putIfVersion_staleVersion_returnsFalse() {
         List<String> ns = List.of("stale");
