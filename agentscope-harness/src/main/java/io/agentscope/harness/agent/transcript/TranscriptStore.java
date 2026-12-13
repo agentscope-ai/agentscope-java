@@ -31,6 +31,10 @@ import java.util.List;
  * <pre>{@code
  * {tenant}/{agentId}/{sessionId}/events/{seqStart}-{seqEnd}-{writerId}.jsonl
  * }</pre>
+ *
+ * <p>The object store {@link ObjectStoreTranscriptStore#onSessionsRoute} builds is the exception:
+ * its segments are keyed on the workspace's sessions route, {@code
+ * agents/{agentId}/sessions/{sessionId}/events/...}.
  */
 public interface TranscriptStore {
 

@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
@@ -143,6 +144,22 @@ class HarnessAgentTest {
             throws Exception {
         InMemorySandboxFilesystemSpec spec = new InMemorySandboxFilesystemSpec();
         spec.isolationScope(scope);
+        // GLOBAL isolation cannot be combined with subagents: the build rejects it outright.
+        if (scope == IsolationScope.GLOBAL) {
+            IllegalStateException ex =
+                    assertThrows(
+                            IllegalStateException.class,
+                            () ->
+                                    HarnessAgent.builder()
+                                            .name("workspace-view")
+                                            .model(stubModel("done"))
+                                            .workspace(workspace)
+                                            .filesystem(spec)
+                                            .disableMemoryHooks()
+                                            .build());
+            assertTrue(ex.getMessage().contains("cannot be combined with subagents"));
+            return;
+        }
         AtomicReference<HarnessAgent> agentRef = new AtomicReference<>();
         RuntimeContext rc =
                 RuntimeContext.builder().userId("用户 one").sessionId("session one").build();

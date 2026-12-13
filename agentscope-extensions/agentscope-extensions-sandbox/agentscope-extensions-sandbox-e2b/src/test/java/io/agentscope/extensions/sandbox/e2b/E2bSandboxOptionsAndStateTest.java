@@ -25,6 +25,7 @@ import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.sandbox.Sandbox;
@@ -41,6 +42,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
 
@@ -172,7 +175,11 @@ class E2bSandboxOptionsAndStateTest {
         assertEquals("/workspace", manifest.getRoot());
     }
 
+    // The sandbox root has to be an absolute in-sandbox path, which the client insists on. This
+    // test uses a host directory for it so that it can read the materialized files, and a host
+    // directory only passes for an in-sandbox path on a POSIX host (#4460).
     @Test
+    @EnabledOnOs({OS.LINUX, OS.MAC})
     void resumedLegacyStateMaterializesEntriesUnderSavedExecutionRoot(@TempDir Path temp)
             throws Exception {
         Path legacyRoot = temp.resolve("legacy-manifest");
@@ -746,6 +753,7 @@ class E2bSandboxOptionsAndStateTest {
             E2bSandbox sandbox = new E2bSandbox(state, opt);
 
             SessionSandboxStateStore store = mock(SessionSandboxStateStore.class);
+            when(store.getAgentId()).thenReturn("e2b-agent");
             SandboxManager manager = new SandboxManager(client, store, "e2b-agent");
             SandboxAcquireResult acquired = SandboxAcquireResult.selfManaged(sandbox);
 

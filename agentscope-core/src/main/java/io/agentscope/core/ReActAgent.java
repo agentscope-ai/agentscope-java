@@ -84,6 +84,7 @@ import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.UserMessage;
+import io.agentscope.core.middleware.ActingBatch;
 import io.agentscope.core.middleware.ActingInput;
 import io.agentscope.core.middleware.AgentInput;
 import io.agentscope.core.middleware.MiddlewareBase;
@@ -127,6 +128,7 @@ import io.agentscope.core.state.VersionedState;
 import io.agentscope.core.tool.AgentTool;
 import io.agentscope.core.tool.ToolBase;
 import io.agentscope.core.tool.ToolCallParam;
+import io.agentscope.core.tool.ToolExecutionCallback;
 import io.agentscope.core.tool.ToolExecutionContext;
 import io.agentscope.core.tool.ToolRequestConfig;
 import io.agentscope.core.tool.ToolResultMessageBuilder;
@@ -152,7 +154,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -164,6 +165,7 @@ import reactor.core.publisher.FluxSink;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 import reactor.util.context.Context;
+import reactor.util.context.ContextView;
 
 /**
  * ReAct (Reasoning and Acting) Agent implementation.
@@ -433,7 +435,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             return versioned;
         }
         LegacyStateLoader.LegacyLoadResult legacy =
-                LegacyStateLoader.loadFromLegacySessionWithPresence(stateStore, userId, sessionId);
+                LegacyStateLoader.loadFromLegacySessionWithPresence(
+                        stateStore, userId, sessionId, permCtx);
         if (legacy.found()) {
             // Legacy keys have no version; treat as create-if-absent baseline.
             long version = stateStore.supportsVersioning() ? 0L : AgentStateStore.UNVERSIONED;
@@ -2517,11 +2520,19 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
         // ==================== Core ReAct Loop ====================
 
+        private sealed interface LoopState permits ReasoningStep, ActingStep, LoopDone {}
+
+        private record ReasoningStep(int iteration, boolean ignoreMaxIters) implements LoopState {}
+
+        private record ActingStep(int iteration) implements LoopState {}
+
+        private record LoopDone(Msg message) implements LoopState {}
+
         /**
          * Entry point for a fresh agent invocation: kicks off the ReAct loop at iteration 0.
          */
         private Mono<Msg> coreAgent() {
-            return executeIteration(0);
+            return runLoop(new ReasoningStep(0, false));
         }
 
         /**
@@ -2529,11 +2540,32 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * jumps directly into the acting phase without another reasoning step.
          */
         private Mono<Msg> resumeAgent() {
-            return acting(0);
+            return runLoop(new ActingStep(0));
         }
 
-        private Mono<Msg> executeIteration(int iter) {
-            return reasoning(iter, false);
+        private Mono<Msg> runLoop(LoopState first) {
+            return Mono.defer(
+                    () -> {
+                        AtomicReference<LoopState> current = new AtomicReference<>(first);
+                        // Repeat subscribes to one phase at a time without nesting subscriptions.
+                        return Mono.defer(() -> runPhase(current.get()))
+                                .defaultIfEmpty(new LoopDone(null))
+                                .doOnNext(current::set)
+                                .repeat(() -> !(current.get() instanceof LoopDone))
+                                .ofType(LoopDone.class)
+                                .single()
+                                .flatMap(done -> Mono.justOrEmpty(done.message()));
+                    });
+        }
+
+        private Mono<LoopState> runPhase(LoopState phase) {
+            if (phase instanceof ReasoningStep step) {
+                return reasoning(step.iteration(), step.ignoreMaxIters());
+            }
+            if (phase instanceof ActingStep step) {
+                return acting(step.iteration());
+            }
+            throw new IllegalStateException("Cannot run a completed ReAct loop");
         }
 
         /**
@@ -2543,13 +2575,13 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * decides whether to continue to acting or return early (HITL stop, gotoReasoning, or finished).
          *
          * @param iter Current iteration number
-         * @param ignoreMaxIters If true, skip maxIters check (for gotoReasoning)
-         * @return Mono containing the final result message
+         * @param ignoreMaxIters If true, skip maxIters check (for gotoReasoning and forced output)
+         * @return Mono containing the next phase or terminal result
          */
-        private Mono<Msg> reasoning(int iter, boolean ignoreMaxIters) {
+        private Mono<LoopState> reasoning(int iter, boolean ignoreMaxIters) {
             // Check maxIters unless ignoreMaxIters is set
             if (!ignoreMaxIters && iter >= maxIters) {
-                return summarizing();
+                return summarizing().map(LoopDone::new);
             }
 
             AtomicReference<ReasoningContext> attemptContext =
@@ -2690,7 +2722,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                 == GenerateReason.MIDDLEWARE_STOP_REQUESTED
                                         || msg.getGenerateReason()
                                                 == GenerateReason.PERMISSION_ASKING) {
-                                    return Mono.just(msg);
+                                    return Mono.just(new LoopDone(msg));
                                 }
                                 return runPostReasoningPipeline(msg, iter);
                             })
@@ -2703,7 +2735,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         }
 
         @SuppressWarnings("deprecation")
-        private Mono<Msg> runPostReasoningPipeline(Msg msg, int iter) {
+        private Mono<LoopState> runPostReasoningPipeline(Msg msg, int iter) {
             return hookDispatcher
                     .firePostReasoning(msg, model.getModelName())
                     .flatMap(
@@ -2718,9 +2750,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                     if (eventMsg == null) {
                                         return Mono.empty();
                                     }
-                                    return Mono.just(
+                                    Msg stopped =
                                             eventMsg.withGenerateReason(
-                                                    GenerateReason.REASONING_STOP_REQUESTED));
+                                                    GenerateReason.REASONING_STOP_REQUESTED);
+                                    return Mono.just(new LoopDone(stopped));
                                 }
 
                                 // gotoReasoning requested (e.g., by a PostReasoning hook)
@@ -2729,7 +2762,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                     if (gotoMsgs != null) {
                                         state.contextMutable().addAll(gotoMsgs);
                                     }
-                                    return reasoning(iter + 1, true);
+                                    return Mono.just(new ReasoningStep(iter + 1, true));
                                 }
 
                                 // Check finish conditions
@@ -2739,7 +2772,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                             soForceToolChoiceCount++;
                                             // Recovery is independently bounded: maxIters=1 still
                                             // permits up to three forced output requests.
-                                            return reasoning(iter + 1, true);
+                                            return Mono.just(new ReasoningStep(iter + 1, true));
                                         }
                                         log.warn(
                                                 "Structured output tool '{}' not called after {}"
@@ -2749,7 +2782,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                 soForceToolChoiceCount,
                                                 getName());
                                     }
-                                    return Mono.justOrEmpty(eventMsg);
+                                    return Mono.just(new LoopDone(eventMsg));
                                 }
 
                                 // Empty final response: no tool calls and no visible content
@@ -2766,14 +2799,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 }
 
                                 // Continue to acting
-                                return checkInterrupted().then(acting(iter));
-                            })
-                    .switchIfEmpty(
-                            Mono.defer(
-                                    () -> {
-                                        // No message was produced
-                                        return Mono.justOrEmpty((Msg) null);
-                                    }));
+                                return checkInterrupted().thenReturn(new ActingStep(iter));
+                            });
         }
 
         /**
@@ -3092,9 +3119,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * </ul>
          *
          * @param iter Current iteration number
-         * @return Mono containing the final result message
+         * @return Mono containing the next phase or terminal result
          */
-        private Mono<Msg> acting(int iter) {
+        private Mono<LoopState> acting(int iter) {
             List<ToolUseBlock> pendingToolCalls =
                     MessageUtils.extractPendingToolCalls(state.contextMutable(), getName());
             String replyId = UUID.randomUUID().toString().replace("-", "");
@@ -3119,7 +3146,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 state.contextMutable(), recentToolCalls)) {
                     return emitAllToolsDeniedThroughMiddleware(recentToolCalls, iter);
                 }
-                return executeIteration(iter + 1);
+                return Mono.just(new ReasoningStep(iter + 1, false));
             }
 
             AtomicReference<List<Map.Entry<ToolUseBlock, ToolResultBlock>>> resultHolder =
@@ -3130,6 +3157,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     .firePreActing(executableToolCalls, toolkit)
                     .flatMap(
                             toolCalls -> {
+                                ActingBatch actingBatch = new ActingBatch();
                                 Function<ActingInput, Flux<AgentEvent>> actingCore =
                                         ai -> actingStream(ai.toolCalls(), replyId, resultHolder);
                                 Flux<AgentEvent> stream =
@@ -3140,13 +3168,21 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                         MiddlewareBase::onActing,
                                                         actingCore)
                                                 .apply(new ActingInput(toolCalls));
-                                return stream.doOnNext(
+                                Mono<List<Map.Entry<ToolUseBlock, ToolResultBlock>>> batchResults =
+                                        Mono.fromSupplier(
+                                                () ->
+                                                        actingBatch.isOffloaded()
+                                                                ? List.of()
+                                                                : resultHolder.get());
+                                return stream.contextWrite(
+                                                ctx -> ctx.put(ActingBatch.class, actingBatch))
+                                        .doOnNext(
                                                 ev -> {
                                                     if (ev instanceof RequestStopEvent rs) {
                                                         actingStopRequested.compareAndSet(null, rs);
                                                     }
                                                 })
-                                        .then(Mono.defer(() -> Mono.just(resultHolder.get())));
+                                        .then(batchResults);
                             })
                     .flatMap(
                             results -> {
@@ -3161,13 +3197,14 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                 MessageUtils.lastAssistantMessage(
                                                         state.contextMutable());
                                         if (lastAssistant != null) {
-                                            return Mono.just(
+                                            Msg asking =
                                                     lastAssistant.withGenerateReason(
-                                                            GenerateReason.PERMISSION_ASKING));
+                                                            GenerateReason.PERMISSION_ASKING);
+                                            return Mono.just(new LoopDone(asking));
                                         }
                                     }
                                     Msg stopMsg = buildStopMsg(results, rs.getGenerateReason());
-                                    return Mono.just(stopMsg);
+                                    return Mono.just(new LoopDone(stopMsg));
                                 }
                                 List<Map.Entry<ToolUseBlock, ToolResultBlock>> successPairs =
                                         results.stream()
@@ -3180,9 +3217,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
                                 if (successPairs.isEmpty()) {
                                     if (!pendingPairs.isEmpty()) {
-                                        return Mono.just(buildSuspendedMsg(pendingPairs));
+                                        return Mono.just(
+                                                new LoopDone(buildSuspendedMsg(pendingPairs)));
                                     }
-                                    return executeIteration(iter + 1);
+                                    return Mono.just(new ReasoningStep(iter + 1, false));
                                 }
 
                                 boolean returnDirect =
@@ -3213,10 +3251,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                 })
                                         .collectList()
                                         .map(this::earliestStopOrLast)
-                                        .flatMap(
+                                        .map(
                                                 event -> {
                                                     if (event.isStopRequested()) {
-                                                        return Mono.just(
+                                                        return new LoopDone(
                                                                 event.getToolResultMsg()
                                                                         .withGenerateReason(
                                                                                 GenerateReason
@@ -3224,17 +3262,17 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                     }
 
                                                     if (returnDirect) {
-                                                        return Mono.just(
+                                                        return new LoopDone(
                                                                 finalizeReturnDirect(
                                                                         successPairs, replyId));
                                                     }
 
                                                     if (!pendingPairs.isEmpty()) {
-                                                        return Mono.just(
+                                                        return new LoopDone(
                                                                 buildSuspendedMsg(pendingPairs));
                                                     }
 
-                                                    return executeIteration(iter + 1);
+                                                    return new ReasoningStep(iter + 1, false);
                                                 });
                             });
         }
@@ -3432,73 +3470,15 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                             parentCtx ->
                                     Flux.<AgentEvent>create(
                                             sink -> {
-                                                for (ToolUseBlock tool : approved) {
-                                                    sink.next(
-                                                            new ToolResultStartEvent(
-                                                                    replyId,
-                                                                    tool.getId(),
-                                                                    tool.getName()));
-                                                }
-
-                                                Set<String> chunkedToolIds =
-                                                        ConcurrentHashMap.newKeySet();
-
-                                                BiConsumer<ToolUseBlock, ToolResultBlock>
-                                                        internalChunkCallback =
-                                                                (toolUse, chunk) -> {
-                                                                    if (chunk.getOutput() != null
-                                                                            && !chunk.getOutput()
-                                                                                    .isEmpty()) {
-                                                                        chunkedToolIds.add(
-                                                                                toolUse.getId());
-                                                                        for (ContentBlock block :
-                                                                                chunk.getOutput()) {
-                                                                            if (block
-                                                                                    instanceof
-                                                                                    TextBlock tb) {
-                                                                                sink.next(
-                                                                                        new ToolResultTextDeltaEvent(
-                                                                                                        replyId,
-                                                                                                        toolUse
-                                                                                                                .getId(),
-                                                                                                        toolUse
-                                                                                                                .getName(),
-                                                                                                        tb
-                                                                                                                .getText())
-                                                                                                .withMetadata(
-                                                                                                        chunk
-                                                                                                                .getMetadata()));
-                                                                            } else {
-                                                                                sink.next(
-                                                                                        new ToolResultDataDeltaEvent(
-                                                                                                        replyId,
-                                                                                                        toolUse
-                                                                                                                .getId(),
-                                                                                                        toolUse
-                                                                                                                .getName(),
-                                                                                                        block)
-                                                                                                .withMetadata(
-                                                                                                        chunk
-                                                                                                                .getMetadata()));
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                    hookDispatcher
-                                                                            .fireActingChunk(
-                                                                                    toolUse, chunk,
-                                                                                    toolkit)
-                                                                            .contextWrite(
-                                                                                    ctx ->
-                                                                                            ctx
-                                                                                                    .putAll(
-                                                                                                            parentCtx))
-                                                                            .subscribe();
-                                                                };
-
+                                                // Start/progress/result events now come from the
+                                                // executor as it reaches each tool, so
+                                                // ToolResultStartEvent reflects actual execution
+                                                // start instead of batch admission.
+                                                ToolResultCallback callback =
+                                                        new ToolResultCallback(
+                                                                replyId, sink, parentCtx);
                                                 Disposable toolCallsDisposable =
-                                                        executeToolCalls(
-                                                                        approved,
-                                                                        internalChunkCallback)
+                                                        executeToolCalls(approved, callback)
                                                                 .contextWrite(
                                                                         ctx -> {
                                                                             Context merged =
@@ -3546,33 +3526,6 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                                             merged.addAll(results);
                                                                             resultHolder.set(
                                                                                     merged);
-                                                                            for (Map.Entry<
-                                                                                            ToolUseBlock,
-                                                                                            ToolResultBlock>
-                                                                                    entry :
-                                                                                            results) {
-                                                                                emitToolResultDelta(
-                                                                                        sink,
-                                                                                        replyId,
-                                                                                        entry,
-                                                                                        chunkedToolIds);
-                                                                                ToolResultState
-                                                                                        state =
-                                                                                                determineToolResultState(
-                                                                                                        entry
-                                                                                                                .getValue());
-                                                                                sink.next(
-                                                                                        new ToolResultEndEvent(
-                                                                                                        replyId,
-                                                                                                        entry.getKey()
-                                                                                                                .getId(),
-                                                                                                        entry.getKey()
-                                                                                                                .getName(),
-                                                                                                        state)
-                                                                                                .withMetadata(
-                                                                                                        entry.getValue()
-                                                                                                                .getMetadata()));
-                                                                            }
                                                                             List<ToolUseBlock>
                                                                                     suspendedCalls =
                                                                                             getSuspendedToolCalls(
@@ -3693,35 +3646,108 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         }
 
         /**
-         * Emit delta events for tool results that were NOT already streamed via the chunk
-         * callback. For non-streaming tools the chunk callback is never invoked, so the
-         * event stream would otherwise contain only START and END with no content.
+         * Publish start, progress, and result events for locally dispatched tool calls.
+         *
+         * <p>Tracks resolved results per call id: the batch error fallback re-processes every
+         * call, but calls that already resolved must keep their real result and must not receive
+         * a second round of events. The instance is created per batch inside {@code
+         * Flux.create}, so this state never outlives one batch and the shared {@link Toolkit}
+         * stays stateless.
          */
-        private void emitToolResultDelta(
-                FluxSink<AgentEvent> sink,
-                String replyId,
-                Map.Entry<ToolUseBlock, ToolResultBlock> entry,
-                Set<String> chunkedToolIds) {
-            String toolId = entry.getKey().getId();
-            String toolName = entry.getKey().getName();
-            ToolResultBlock toolResult = entry.getValue();
-            if (chunkedToolIds.contains(toolId)) {
-                return;
+        private final class ToolResultCallback implements ToolExecutionCallback {
+            private final String replyId;
+            private final FluxSink<AgentEvent> sink;
+            private final ContextView parentContext;
+            private final ActingBatch actingBatch;
+
+            /** Results resolved before batch settlement, by call id. */
+            private final ConcurrentHashMap<String, ToolResultBlock> resolvedResults =
+                    new ConcurrentHashMap<>();
+
+            /** Ids of calls whose start has been published. */
+            private final Set<String> startedCalls = ConcurrentHashMap.newKeySet();
+
+            /** Ids of calls that already emitted streaming chunks via {@link ToolEmitter}. */
+            private final Set<String> chunkedToolIds = ConcurrentHashMap.newKeySet();
+
+            private ToolResultCallback(
+                    String replyId, FluxSink<AgentEvent> sink, ContextView parentContext) {
+                this.replyId = replyId;
+                this.sink = sink;
+                this.parentContext = parentContext;
+                this.actingBatch = parentContext.getOrDefault(ActingBatch.class, null);
             }
-            List<ContentBlock> output = toolResult.getOutput();
-            if (output == null || output.isEmpty()) {
-                return;
+
+            private void emit(AgentEvent event) {
+                sink.next(event);
             }
-            for (ContentBlock block : output) {
-                if (block instanceof TextBlock tb) {
-                    sink.next(
-                            new ToolResultTextDeltaEvent(replyId, toolId, toolName, tb.getText())
-                                    .withMetadata(toolResult.getMetadata()));
-                } else {
-                    sink.next(
-                            new ToolResultDataDeltaEvent(replyId, toolId, toolName, block)
-                                    .withMetadata(toolResult.getMetadata()));
+
+            @Override
+            public void onStart(ToolUseBlock call) {
+                // Idempotent: the executor fires this once per invocation, and the batch error
+                // fallback calls it defensively for calls that never reached the executor.
+                if (!startedCalls.add(call.getId())) {
+                    return;
                 }
+                emit(new ToolResultStartEvent(replyId, call.getId(), call.getName()));
+            }
+
+            @Override
+            public void onProgress(ToolUseBlock call, ToolResultBlock progress) {
+                onStart(call);
+                if (progress.getOutput() != null && !progress.getOutput().isEmpty()) {
+                    chunkedToolIds.add(call.getId());
+                    for (ContentBlock block : progress.getOutput()) {
+                        AgentEvent event =
+                                block instanceof TextBlock tb
+                                        ? new ToolResultTextDeltaEvent(
+                                                replyId, call.getId(), call.getName(), tb.getText())
+                                        : new ToolResultDataDeltaEvent(
+                                                replyId, call.getId(), call.getName(), block);
+                        emit(event.withMetadata(progress.getMetadata()));
+                    }
+                }
+                hookDispatcher
+                        .fireActingChunk(call, progress, toolkit)
+                        .contextWrite(ctx -> ctx.putAll(parentContext))
+                        .subscribe();
+            }
+
+            @Override
+            public void onResult(ToolUseBlock call, ToolResultBlock result) {
+                // Record before emitting so an earlier resolution (including suspension) survives
+                // the batch error fallback; only the first resolution publishes events.
+                if (resolvedResults.putIfAbsent(call.getId(), result) != null) {
+                    return;
+                }
+                onStart(call);
+                Map<String, Object> metadata = result.getMetadata();
+                if (!chunkedToolIds.contains(call.getId()) && result.getOutput() != null) {
+                    for (ContentBlock block : result.getOutput()) {
+                        AgentEvent event =
+                                block instanceof TextBlock text
+                                        ? new ToolResultTextDeltaEvent(
+                                                replyId,
+                                                call.getId(),
+                                                call.getName(),
+                                                text.getText())
+                                        : new ToolResultDataDeltaEvent(
+                                                replyId, call.getId(), call.getName(), block);
+                        emit(event.withMetadata(metadata));
+                    }
+                }
+                ToolResultState state = determineToolResultState(result);
+                if (actingBatch != null) {
+                    actingBatch.recordResult(call.getId(), result);
+                }
+                emit(
+                        new ToolResultEndEvent(replyId, call.getId(), call.getName(), state)
+                                .withMetadata(metadata));
+            }
+
+            /** Result already resolved for {@code call}, or {@code null} if it never settled. */
+            private ToolResultBlock resolvedResult(ToolUseBlock call) {
+                return resolvedResults.get(call.getId());
             }
         }
 
@@ -3791,15 +3817,17 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          *
          * <p>If tool execution fails (timeout, error, etc.), this method generates error tool results
          * for all pending tool calls instead of propagating the error. This ensures the agent can
-         * continue processing and the model receives proper error feedback.
+         * continue processing and the model receives proper error feedback. Calls that already
+         * resolved keep their real result and are not re-notified; the generated error results
+         * for the remaining calls are passed to the callback, and calls that never started
+         * receive their start notification first.
          *
          * @param toolCalls The list of tool calls (potentially modified by PreActingEvent hooks)
          * @return Mono containing list of (ToolUseBlock, ToolResultBlock) pairs
          */
         private Mono<List<Map.Entry<ToolUseBlock, ToolResultBlock>>> executeToolCalls(
-                List<ToolUseBlock> toolCalls,
-                BiConsumer<ToolUseBlock, ToolResultBlock> internalChunkCallback) {
-            return dispatchToolCalls(toolCalls, internalChunkCallback)
+                List<ToolUseBlock> toolCalls, ToolResultCallback callback) {
+            return dispatchToolCalls(toolCalls, callback)
                     .map(
                             results ->
                                     IntStream.range(0, toolCalls.size())
@@ -3829,12 +3857,32 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                         toolCalls.stream()
                                                 .map(
                                                         toolCall -> {
+                                                            // A call that already resolved keeps
+                                                            // its real result: the event layer
+                                                            // already published it, and telling
+                                                            // the model a finished tool failed
+                                                            // invites pointless retries.
+                                                            ToolResultBlock resolved =
+                                                                    callback.resolvedResult(
+                                                                            toolCall);
+                                                            if (resolved != null) {
+                                                                return Map.entry(
+                                                                        toolCall, resolved);
+                                                            }
+                                                            // No-op for calls the executor
+                                                            // already started; queued calls
+                                                            // (e.g. behind the failure in
+                                                            // sequential mode) get their Start
+                                                            // here so no End arrives orphaned.
+                                                            callback.onStart(toolCall);
                                                             ToolResultBlock errorResult =
                                                                     ToolResultBlock.error(
                                                                             toolCall.getId(),
                                                                             "Tool execution failed:"
                                                                                     + " "
                                                                                     + errorMsg);
+                                                            callback.onResult(
+                                                                    toolCall, errorResult);
                                                             return Map.entry(toolCall, errorResult);
                                                         })
                                                 .toList();
@@ -3846,23 +3894,16 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * Resolve tool results for {@code toolCalls}, in the same order. When this call is a
          * structured-output call, any {@code generate_response} invocations are executed against
          * the per-call {@link #soTool} (never registered on the shared toolkit); all other tools go
-         * through {@link Toolkit#callTools}.
+         * through {@link Toolkit#callToolsWithCallback}.
          */
         private Mono<List<ToolResultBlock>> dispatchToolCalls(
-                List<ToolUseBlock> toolCalls,
-                BiConsumer<ToolUseBlock, ToolResultBlock> internalChunkCallback) {
+                List<ToolUseBlock> toolCalls, ToolResultCallback callback) {
             boolean hasStructured =
                     soTool != null
                             && toolCalls.stream()
                                     .anyMatch(t -> STRUCTURED_OUTPUT_TOOL_NAME.equals(t.getName()));
             if (!hasStructured) {
-                return activeToolkit.callTools(
-                        toolCalls,
-                        toolExecutionConfig,
-                        ReActAgent.this,
-                        buildMergedRuntimeContext(rc),
-                        toolRequestConfig,
-                        internalChunkCallback);
+                return dispatchRegularTools(toolCalls, callback);
             }
 
             List<ToolUseBlock> regular =
@@ -3872,14 +3913,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             Mono<Map<String, ToolResultBlock>> regularResults =
                     regular.isEmpty()
                             ? Mono.just(Map.of())
-                            : activeToolkit
-                                    .callTools(
-                                            regular,
-                                            toolExecutionConfig,
-                                            ReActAgent.this,
-                                            buildMergedRuntimeContext(rc),
-                                            toolRequestConfig,
-                                            internalChunkCallback)
+                            : dispatchRegularTools(regular, callback)
                                     .map(
                                             list -> {
                                                 Map<String, ToolResultBlock> byId = new HashMap<>();
@@ -3895,21 +3929,51 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                             use -> {
                                                 if (STRUCTURED_OUTPUT_TOOL_NAME.equals(
                                                         use.getName())) {
-                                                    return executeStructuredTool(use);
+                                                    return executeStructuredTool(use)
+                                                            .doOnSubscribe(
+                                                                    s -> callback.onStart(use))
+                                                            .doOnNext(
+                                                                    result ->
+                                                                            callback.onResult(
+                                                                                    use, result));
                                                 }
                                                 ToolResultBlock result = byId.get(use.getId());
                                                 if (result == null) {
-                                                    return Mono.just(
+                                                    ToolResultBlock missing =
                                                             ToolResultBlock.error(
                                                                     use.getId(),
                                                                     "Internal error: missing tool"
                                                                             + " result for '"
                                                                             + use.getName()
-                                                                            + "'"));
+                                                                            + "'");
+                                                    callback.onStart(use);
+                                                    callback.onResult(use, missing);
+                                                    return Mono.just(missing);
                                                 }
                                                 return Mono.just(result);
                                             })
                                     .collectList());
+        }
+
+        private Mono<List<ToolResultBlock>> dispatchRegularTools(
+                List<ToolUseBlock> toolCalls, ToolResultCallback callback) {
+            return activeToolkit
+                    .callToolsWithCallback(
+                            toolCalls,
+                            toolExecutionConfig,
+                            ReActAgent.this,
+                            buildMergedRuntimeContext(rc),
+                            toolRequestConfig,
+                            callback)
+                    .doOnNext(
+                            results -> {
+                                // A legacy Toolkit override can return results without lifecycle
+                                // callbacks. The default executor already published them.
+                                int count = Math.min(toolCalls.size(), results.size());
+                                for (int i = 0; i < count; i++) {
+                                    callback.onResult(toolCalls.get(i), results.get(i));
+                                }
+                            });
         }
 
         /**
@@ -4443,7 +4507,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * middlewares the opportunity to emit a {@link RequestStopEvent}. If a stop is requested,
          * the agent returns immediately; otherwise it continues to the next iteration.
          */
-        private Mono<Msg> emitAllToolsDeniedThroughMiddleware(
+        private Mono<LoopState> emitAllToolsDeniedThroughMiddleware(
                 List<ToolUseBlock> deniedToolCalls, int iter) {
             AtomicReference<RequestStopEvent> stopRef = new AtomicReference<>();
 
@@ -4466,7 +4530,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 }
                             })
                     .then(
-                            Mono.defer(
+                            Mono.fromSupplier(
                                     () -> {
                                         RequestStopEvent rs = stopRef.get();
                                         if (rs != null) {
@@ -4478,17 +4542,17 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                             ? rs.getGenerateReason()
                                                             : GenerateReason.ALL_TOOLS_DENIED;
                                             if (lastMsg != null) {
-                                                return Mono.just(
+                                                return new LoopDone(
                                                         lastMsg.withGenerateReason(reason));
                                             }
-                                            return Mono.just(
+                                            return new LoopDone(
                                                     Msg.builder()
                                                             .role(MsgRole.ASSISTANT)
                                                             .textContent("")
                                                             .generateReason(reason)
                                                             .build());
                                         }
-                                        return executeIteration(iter + 1);
+                                        return new ReasoningStep(iter + 1, false);
                                     }));
         }
 

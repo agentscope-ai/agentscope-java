@@ -37,6 +37,10 @@ import org.slf4j.LoggerFactory;
  * {@link TranscriptStore} that writes immutable segment objects through {@link AbstractFilesystem}
  * (S3/OSS/NAS/sandbox backends that implement upload). Each flush uploads a new key — never
  * rewrites an existing object.
+ *
+ * <p>A key is the configured prefix followed by the ref's layout, {@code
+ * {tenant}/{agentId}/{sessionId}/events/...}. The one exception is {@link #onSessionsRoute}, the
+ * store the agent installs for its workspace filesystem.
  */
 public class ObjectStoreTranscriptStore implements TranscriptStore {
 
@@ -47,19 +51,47 @@ public class ObjectStoreTranscriptStore implements TranscriptStore {
     private final AbstractFilesystem filesystem;
     private final RuntimeContext rc;
     private final String rootPrefix;
+    private final boolean onSessionsRoute;
 
     public ObjectStoreTranscriptStore(AbstractFilesystem filesystem) {
-        this(filesystem, RuntimeContext.empty(), "");
+        this(filesystem, RuntimeContext.empty(), "", false);
     }
 
     public ObjectStoreTranscriptStore(
             AbstractFilesystem filesystem, RuntimeContext rc, String rootPrefix) {
+        this(filesystem, rc, rootPrefix, false);
+    }
+
+    private ObjectStoreTranscriptStore(
+            AbstractFilesystem filesystem,
+            RuntimeContext rc,
+            String rootPrefix,
+            boolean onSessionsRoute) {
         this.filesystem = filesystem;
         this.rc = rc != null ? rc : RuntimeContext.empty();
         this.rootPrefix =
                 rootPrefix == null || rootPrefix.isBlank()
                         ? ""
                         : (rootPrefix.endsWith("/") ? rootPrefix : rootPrefix + "/");
+        this.onSessionsRoute = onSessionsRoute;
+    }
+
+    /**
+     * The store {@link io.agentscope.harness.agent.HarnessAgent.Builder} installs when the agent
+     * has a workspace filesystem and no store was supplied. Its segments are keyed on the
+     * workspace's sessions route, {@code agents/{agentId}/sessions/{sessionId}}, so that a {@code
+     * RemoteFilesystemSpec} takes them to the distributed store (#2918).
+     *
+     * <p>The constructors build stores with the tenant layout for callers that supply their own:
+     * those have a prefix and tenants of their own, which that key has no place for.
+     */
+    public static ObjectStoreTranscriptStore onSessionsRoute(AbstractFilesystem filesystem) {
+        return new ObjectStoreTranscriptStore(filesystem, RuntimeContext.empty(), "", true);
+    }
+
+    /** Whether segments are keyed on the workspace's sessions route; see {@link #onSessionsRoute}. */
+    public boolean isOnSessionsRoute() {
+        return onSessionsRoute;
     }
 
     @Override
@@ -67,15 +99,16 @@ public class ObjectStoreTranscriptStore implements TranscriptStore {
         if (rc == null) {
             return this;
         }
-        return new ObjectStoreTranscriptStore(filesystem, rc, rootPrefix);
+        return new ObjectStoreTranscriptStore(filesystem, rc, rootPrefix, onSessionsRoute);
     }
 
     /**
      * Returns a store that writes through {@code filesystem} while preserving this store's runtime
-     * context and root prefix. Used when session mirrors pin a sandbox reference for async upload.
+     * context, root prefix and key layout. Used when session mirrors pin a sandbox reference for
+     * async upload.
      */
     public ObjectStoreTranscriptStore withFilesystem(AbstractFilesystem filesystem) {
-        return new ObjectStoreTranscriptStore(filesystem, rc, rootPrefix);
+        return new ObjectStoreTranscriptStore(filesystem, rc, rootPrefix, onSessionsRoute);
     }
 
     @Override

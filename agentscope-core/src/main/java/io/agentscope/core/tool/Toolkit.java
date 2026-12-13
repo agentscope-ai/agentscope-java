@@ -620,7 +620,19 @@ public class Toolkit {
             RuntimeContext agentRuntimeContext,
             ToolRequestConfig requestConfig,
             BiConsumer<ToolUseBlock, ToolResultBlock> internalChunkCallback) {
-        // Merge execution configs: agent-level > toolkit-level > system default
+        ToolExecutionCallback callback = null;
+        if (internalChunkCallback instanceof LifecycleChunkCallback lifecycle) {
+            callback = lifecycle.callback();
+        } else if (internalChunkCallback != null) {
+            callback =
+                    new ToolExecutionCallback() {
+                        @Override
+                        public void onProgress(ToolUseBlock call, ToolResultBlock chunk) {
+                            internalChunkCallback.accept(call, chunk);
+                        }
+                    };
+        }
+
         ExecutionConfig effectiveConfig =
                 ExecutionConfig.mergeConfigs(
                         agentExecutionConfig,
@@ -638,7 +650,51 @@ public class Toolkit {
                         : agentRuntimeContext == null
                                 ? ToolRequestConfig.NONE
                                 : agentRuntimeContext.getToolRequestConfig(),
-                internalChunkCallback);
+                callback);
+    }
+
+    /**
+     * Execute a batch with start, progress, and final-result notifications before ordered
+     * aggregation. The returned list retains declaration order. {@link
+     * ToolExecutionCallback#onStart} fires when the executor begins each invocation (in
+     * sequential batches, when the call's turn arrives) and results may arrive in completion
+     * order.
+     *
+     * <p>Subclasses overriding the existing six-argument {@code callTools} method still receive
+     * the invocation. An override that forwards the chunk callback to the default executor
+     * retains all lifecycle notifications.
+     *
+     * @param toolCalls List of tool calls to execute
+     * @param agentExecutionConfig Execution config from agent level (may be {@code null})
+     * @param agent The agent making the calls (may be {@code null})
+     * @param agentRuntimeContext The agent-level runtime context (may be {@code null})
+     * @param requestConfig Per-call tool request configuration (may be {@code null})
+     * @param executionCallback Lifecycle callback for start, progress, and result notifications
+     *     (may be {@code null})
+     * @return Mono containing list of tool responses in declaration order
+     */
+    public Mono<List<ToolResultBlock>> callToolsWithCallback(
+            List<ToolUseBlock> toolCalls,
+            ExecutionConfig agentExecutionConfig,
+            Agent agent,
+            RuntimeContext agentRuntimeContext,
+            ToolRequestConfig requestConfig,
+            ToolExecutionCallback executionCallback) {
+        return callTools(
+                toolCalls,
+                agentExecutionConfig,
+                agent,
+                agentRuntimeContext,
+                requestConfig,
+                executionCallback == null ? null : new LifecycleChunkCallback(executionCallback));
+    }
+
+    private record LifecycleChunkCallback(ToolExecutionCallback callback)
+            implements BiConsumer<ToolUseBlock, ToolResultBlock> {
+        @Override
+        public void accept(ToolUseBlock call, ToolResultBlock progress) {
+            callback.onProgress(call, progress);
+        }
     }
 
     // ==================== MCP Client Registration (Delegated) ====================

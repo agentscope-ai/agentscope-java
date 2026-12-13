@@ -262,6 +262,7 @@ class AgentRunSandboxWorkspaceRootTest {
         saved.setWorkspaceProjectionHash("saved-projection");
         saved.setWorkspaceOnNas(true);
         SessionSandboxStateStore store = mock(SessionSandboxStateStore.class);
+        when(store.getAgentId()).thenReturn("agent");
         when(store.load(any())).thenReturn(Optional.of(client.serializeState(saved)));
         WorkspaceSpec newCall = workspaceSpec("/new/call");
         newCall.getEntries().put("notes.txt", new FileEntry("current"));
