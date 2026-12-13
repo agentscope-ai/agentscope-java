@@ -27,6 +27,7 @@ import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultMessage;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.util.JsonUtils;
@@ -54,6 +55,24 @@ class OpenAICacheControlTest {
     @BeforeEach
     void setUp() {
         formatter = new OpenAIChatFormatter();
+    }
+
+    @Test
+    void marksOnlyTheEndOfABatchedToolResult() {
+        Msg batch =
+                new ToolResultMessage(
+                                ToolResultBlock.of(
+                                        "a", "lookup", TextBlock.builder().text("one").build()),
+                                ToolResultBlock.of(
+                                        "b", "lookup", TextBlock.builder().text("two").build()))
+                        .withMetadata(Map.of(MessageMetadataKeys.CACHE_CONTROL, true));
+        GenerateOptions options = GenerateOptions.builder().cacheControl(true).build();
+
+        List<OpenAIMessage> result = formatter.format(List.of(batch), options);
+
+        assertEquals(2, result.size());
+        assertNoMarker(result.get(0));
+        assertMarker(result.get(1), EPHEMERAL);
     }
 
     @Test

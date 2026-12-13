@@ -25,17 +25,23 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonPropertyDescription;
 import io.agentscope.core.formatter.JsonSchema;
 import io.agentscope.core.formatter.ResponseFormat;
+import io.agentscope.core.message.AssistantMessage;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.DocumentBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultMessage;
+import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.URLSource;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.util.JsonSchemaUtils;
+import io.agentscope.extensions.model.openai.compat.deepseek.DeepSeekFormatter;
+import io.agentscope.extensions.model.openai.compat.deepseek.DeepSeekMultiAgentFormatter;
 import io.agentscope.extensions.model.openai.dto.OpenAIChoice;
 import io.agentscope.extensions.model.openai.dto.OpenAIMessage;
 import io.agentscope.extensions.model.openai.dto.OpenAIRequest;
@@ -51,6 +57,8 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 /**
  * Unit tests for OpenAIChatFormatter.
@@ -73,6 +81,41 @@ class OpenAIChatFormatterTest {
     @BeforeEach
     void setUp() {
         formatter = new OpenAIChatFormatter();
+    }
+
+    static List<OpenAIChatFormatter> toolFormatters() {
+        return List.of(
+                new OpenAIChatFormatter(),
+                new OpenAIMultiAgentFormatter(),
+                new DeepSeekFormatter(),
+                new DeepSeekMultiAgentFormatter());
+    }
+
+    @ParameterizedTest
+    @MethodSource("toolFormatters")
+    void preservesBatchedResultsInCompletionOrder(OpenAIChatFormatter chat) {
+        Msg calls =
+                new AssistantMessage(
+                        new ToolUseBlock("a", "lookup", Map.of("key", "one")),
+                        new ToolUseBlock("b", "lookup", Map.of("key", "two")));
+        Msg batch =
+                new ToolResultMessage(
+                        ToolResultBlock.of(
+                                "b", "lookup", TextBlock.builder().text("second").build()),
+                        ToolResultBlock.of(
+                                "a", "lookup", TextBlock.builder().text("first").build()));
+
+        List<OpenAIMessage> result = chat.format(List.of(calls, batch));
+
+        assertEquals(3, result.size());
+        assertEquals(2, result.get(0).getToolCalls().size());
+        assertEquals("tool", result.get(1).getRole());
+        assertEquals("b", result.get(1).getToolCallId());
+        assertEquals("second", result.get(1).getContent());
+        assertEquals("tool", result.get(2).getRole());
+        assertEquals("a", result.get(2).getToolCallId());
+        assertEquals("first", result.get(2).getContent());
+        assertEquals(2, batch.getContentBlocks(ToolResultBlock.class).size());
     }
 
     @Test

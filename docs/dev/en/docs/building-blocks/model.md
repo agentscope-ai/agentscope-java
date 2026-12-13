@@ -521,6 +521,8 @@ Per-provider formatters now live with their provider extension modules:
 | Gemini | `GeminiChatFormatter` | `GeminiMultiAgentFormatter` |
 | Ollama | `OllamaChatFormatter` | `OllamaMultiAgentFormatter` |
 
+OpenAI Chat Completions formatters send one `tool` message per `ToolResultBlock` in a batched `ToolResultMessage`. Each result keeps its own `tool_call_id`, even when parallel calls finish out of order. An explicit cache marker applies to the end of the batch.
+
 If your provider's payload doesn't fit any of these, implement the `Formatter<TReq, TResp, TParams>` interface (`io.agentscope.core.formatter`) and pass it through the same `formatter(...)` builder.
 
 ### Custom provider

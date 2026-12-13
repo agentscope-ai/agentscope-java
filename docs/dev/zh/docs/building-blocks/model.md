@@ -511,6 +511,8 @@ DashScopeChatModel model =
 | Gemini | `GeminiChatFormatter` | `GeminiMultiAgentFormatter` |
 | Ollama | `OllamaChatFormatter` | `OllamaMultiAgentFormatter` |
 
+当一条 `ToolResultMessage` 包含多个 `ToolResultBlock` 时，OpenAI Chat Completions 格式化器会为每个结果发送一条独立的 `tool` 消息。即使并行调用乱序完成，每个结果也会保留对应的 `tool_call_id`。显式缓存标记只作用于整批结果的末尾。
+
 如果提供商的载荷格式不属于以上几种，开发者可以实现 `Formatter<TReq, TResp, TParams>` 接口（位于 `io.agentscope.core.formatter`），并通过同一个 `formatter(...)` 字段传入。
 
 ### 自定义模型提供商

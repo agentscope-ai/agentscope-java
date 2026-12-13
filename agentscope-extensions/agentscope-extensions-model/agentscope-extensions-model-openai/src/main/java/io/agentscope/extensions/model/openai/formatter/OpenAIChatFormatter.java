@@ -16,7 +16,10 @@
 package io.agentscope.extensions.model.openai.formatter;
 
 import io.agentscope.core.formatter.ResponseFormat;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ModelProvenance;
 import io.agentscope.core.model.ToolChoice;
@@ -59,6 +62,7 @@ public class OpenAIChatFormatter extends OpenAIBaseFormatter {
 
     @Override
     protected List<OpenAIMessage> doFormat(List<Msg> msgs, GenerateOptions options) {
+        msgs = expandToolResults(msgs);
         List<OpenAIMessage> result = new ArrayList<>();
         List<Boolean> cacheDirectives = new ArrayList<>();
         int resetIndex = ModelProvenance.lastReasoningReplayResetIndex(msgs);
@@ -74,6 +78,40 @@ public class OpenAIChatFormatter extends OpenAIBaseFormatter {
         }
         applyAutomaticCacheControl(result, cacheDirectives, options);
         return result;
+    }
+
+    /** Chat Completions requires one tool message per call ID, even for batched results. */
+    static List<Msg> expandToolResults(List<Msg> messages) {
+        List<Msg> expanded = null;
+        for (int i = 0; i < messages.size(); i++) {
+            Msg msg = messages.get(i);
+            List<ToolResultBlock> results =
+                    msg.getRole() == MsgRole.TOOL && msg.getContent().size() > 1
+                            ? msg.getContentBlocks(ToolResultBlock.class)
+                            : List.of();
+            if (results.size() < 2) {
+                if (expanded != null) {
+                    expanded.add(msg);
+                }
+                continue;
+            }
+
+            if (expanded == null) {
+                expanded = new ArrayList<>(messages.subList(0, i));
+            }
+            // An explicit cache boundary belongs after the entire batch.
+            Msg prefix = msg;
+            if (Boolean.TRUE.equals(cacheControlDirective(msg))) {
+                Map<String, Object> metadata = new HashMap<>(msg.getMetadata());
+                metadata.put(MessageMetadataKeys.CACHE_CONTROL, false);
+                prefix = msg.withMetadata(metadata);
+            }
+            for (int j = 0; j < results.size(); j++) {
+                Msg source = j == results.size() - 1 ? msg : prefix;
+                expanded.add(source.withContent(List.of(results.get(j))));
+            }
+        }
+        return expanded == null ? messages : expanded;
     }
 
     /**
