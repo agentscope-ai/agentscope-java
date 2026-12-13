@@ -24,6 +24,7 @@ import io.agentscope.core.message.DocumentBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
@@ -623,10 +624,13 @@ public class ConversationCompactor {
     /**
      * Summarizes the prefix and validates the output can replace history.
      *
-     * <p>The summary is rejected when the model emitted tool calls, stopped at an output-token
-     * limit, or produced no text. A missing or unrecognized finish reason is accepted so
-     * providers that do not report one keep working. Rejection yields {@code Optional.empty()}
-     * rather than an error, so already-successful lightweight reductions still apply.
+     * <p>Internal reasoning ({@link ThinkingBlock}) is ignored and excluded from the summary body.
+     * The summary is rejected when the model emits tool blocks ({@link ToolUseBlock} or {@link
+     * ToolResultBlock}), stops at an output-token limit (including split-chunk {@code incomplete}
+     * + {@code max_output_tokens} metadata), or produces no text. A missing or unrecognized finish
+     * reason is accepted so providers that do not report one keep working. Rejection yields {@code
+     * Optional.empty()} rather than an error, so already-successful lightweight reductions still
+     * apply.
      */
     private Mono<Optional<String>> summarizePrefix(List<Msg> prefix, CompactionConfig config) {
         if (prefix.isEmpty()) {
@@ -653,36 +657,71 @@ public class ConversationCompactor {
                 .map(SummaryCollection::toValidatedSummary);
     }
 
-    /** Accumulates one summary call's streamed output together with its terminal state. */
+    /**
+     * Accumulates one summary call's streamed output together with its terminal state.
+     *
+     * <p>Internal reasoning ({@link ThinkingBlock}) is ignored so reasoning-capable models can
+     * produce summaries without leaking chain-of-thought into the summary body, while any tool
+     * block or output-token truncation across streamed chunks vetoes the summary.
+     */
     private static final class SummaryCollection {
         private final StringBuilder text = new StringBuilder();
-        private boolean sawToolUse;
+        private boolean sawToolBlock;
+        private String rejectedBlockType;
         private String finishReason;
-        private Map<String, Object> finishMetadata = Map.of();
+        private final Map<String, Object> finishMetadata = new HashMap<>();
+        private boolean sawIncomplete;
+        private boolean outputLimited;
 
         void accept(ChatResponse response) {
+            if (response == null) {
+                return;
+            }
             if (response.getContent() != null) {
                 for (ContentBlock block : response.getContent()) {
                     if (block instanceof TextBlock tb) {
-                        text.append(tb.getText());
-                    } else if (block instanceof ToolUseBlock) {
-                        sawToolUse = true;
+                        if (tb.getText() != null) {
+                            text.append(tb.getText());
+                        }
+                    } else if (block instanceof ThinkingBlock) {
+                        // Reasoning content is internal to the model and excluded from the summary
+                        // body.
+                    } else if (block instanceof ToolUseBlock || block instanceof ToolResultBlock) {
+                        sawToolBlock = true;
+                        if (rejectedBlockType == null) {
+                            rejectedBlockType = block.getClass().getSimpleName();
+                        }
                     }
                 }
             }
-            if (response.getFinishReason() != null && !response.getFinishReason().isBlank()) {
-                finishReason = response.getFinishReason();
-                finishMetadata = response.getMetadata() == null ? Map.of() : response.getMetadata();
+            if (response.getMetadata() != null && !response.getMetadata().isEmpty()) {
+                finishMetadata.putAll(response.getMetadata());
             }
+            String chunkFinishReason = response.getFinishReason();
+            if (chunkFinishReason != null && !chunkFinishReason.isBlank()) {
+                finishReason = chunkFinishReason;
+                if ("incomplete".equalsIgnoreCase(chunkFinishReason)) {
+                    sawIncomplete = true;
+                }
+            }
+            outputLimited |=
+                    FinishReasons.indicatesOutputLimit(chunkFinishReason, finishMetadata)
+                            || FinishReasons.indicatesOutputLimit(
+                                    sawIncomplete ? "incomplete" : null, finishMetadata);
         }
 
         Optional<String> toValidatedSummary() {
-            if (FinishReasons.indicatesOutputLimit(finishReason, finishMetadata)) {
-                log.warn("Rejected summary: output stopped at the provider token limit");
+            if (outputLimited) {
+                log.warn(
+                        "Rejected summary: output stopped at the provider token limit"
+                                + " (finishReason={})",
+                        finishReason);
                 return Optional.empty();
             }
-            if (sawToolUse) {
-                log.warn("Rejected summary: model returned tool calls");
+            if (sawToolBlock) {
+                log.warn(
+                        "Rejected summary: model returned disallowed tool block ({})",
+                        rejectedBlockType);
                 return Optional.empty();
             }
             String summary = text.toString().strip();
