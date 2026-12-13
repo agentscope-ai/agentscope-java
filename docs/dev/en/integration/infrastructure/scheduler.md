@@ -25,7 +25,9 @@ For manual execution, subscribe to the `Mono` returned by `task.run(...)`, for e
 
 Cancelling the task prevents subsequent subscriptions from starting, including subscriptions to a publisher prepared before cancellation. It does not by itself interrupt an agent call already in progress.
 
-`run(...)` validates the required name, system prompt, and model before returning the publisher. It also captures hook membership and tool registrations at that point, so resubscribing or retrying the same publisher does not pick up later registration changes. A separate call to `run(...)` captures the updated configuration. Model, hook, and tool objects remain application-owned and are not deep-copied; configure their mutable state safely before use.
+`run(...)` validates the required name, system prompt, and model before returning the publisher. It captures the task's configured hooks and tool registrations for all subscriptions and retries of that publisher. Call `run(...)` again to pick up changes to the task configuration.
+
+Each new Agent reads the global system hooks when it is constructed, so a retry of the same publisher can observe changes to those hooks. The application retains ownership of model, hook, and tool objects. Configure their mutable state safely before use because the snapshot does not deep-copy them.
 
 ## Quartz mode
 
