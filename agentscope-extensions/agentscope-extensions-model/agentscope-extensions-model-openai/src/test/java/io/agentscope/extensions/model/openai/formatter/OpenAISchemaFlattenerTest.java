@@ -222,6 +222,41 @@ class OpenAISchemaFlattenerTest {
     }
 
     @Test
+    void rootIdPreservesAbsoluteAndFragmentReferences() {
+        String id = "https://example.org/tool";
+        for (String keyword : List.of("$defs", "definitions")) {
+            String pointer = "#/" + keyword + "/City";
+            Map<String, Object> schema =
+                    obj(
+                            "$id",
+                            id,
+                            "type",
+                            "object",
+                            keyword,
+                            obj("City", obj("type", "string")),
+                            "properties",
+                            obj(
+                                    "city", obj("$ref", id + pointer),
+                                    "destination", obj("$ref", pointer)));
+            assertSame(schema, OpenAISchemaFlattener.flatten(schema));
+            OpenAIRequest request = new OpenAIRequest();
+            ToolSchema tool =
+                    ToolSchema.builder().name("lookup").description("d").parameters(schema).build();
+            new OpenAIChatFormatter().applyTools(request, List.of(tool));
+            Map<String, Object> sent = request.getTools().get(0).getFunction().getParameters();
+            assertEquals(obj("City", obj("type", "string")), sent.get(keyword));
+            assertEquals(schema, sent);
+        }
+    }
+
+    @Test
+    void relativeRootIdPreservesFragmentOnlySchema() {
+        Map<String, Object> schema = addressSchema();
+        schema.put("$id", "tools/lookup");
+        assertSame(schema, OpenAISchemaFlattener.flatten(schema));
+    }
+
+    @Test
     @DisplayName("schemas with $id or anchors keep their definition blocks")
     void namedResourcesUntouched() {
         Map<String, Object> withId =
@@ -332,10 +367,12 @@ class OpenAISchemaFlattenerTest {
                         "properties",
                         obj(
                                 "$ref", obj("type", "string"),
+                                "$id", obj("$ref", "#/$defs/A"),
                                 "$defs", obj("$ref", "#/$defs/A")));
         Map<?, ?> props = (Map<?, ?>) OpenAISchemaFlattener.flatten(schema).get("properties");
         assertEquals(obj("type", "string"), props.get("$ref"));
         assertEquals(obj("type", "string"), props.get("$defs"));
+        assertEquals(obj("type", "string"), props.get("$id"));
     }
 
     @Test

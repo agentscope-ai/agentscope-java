@@ -50,7 +50,7 @@ Use `OpenAIChatModel.httpTransportDefaults()` as a starting point for `.httpTran
 
 Before tools are sent, `OpenAIChatFormatter` checks each tool's parameter schema: when it contains `$defs` / `definitions` blocks, resolvable local `$ref` references are inlined and the definition blocks are removed, because many OpenAI-compatible endpoints reject schemas that contain references. Schemas without definition blocks are sent unchanged. Schemas generated from Java classes (for example by Jackson or victools) commonly use `$defs`, so no manual preprocessing is needed.
 
-Schemas that use `$dynamicRef`, `$recursiveRef`, anchors or nested `$id` are sent unchanged so their references remain valid. For ordinary circular `$ref` chains, the repeated reference becomes a plain object schema. This relaxes validation at that point. Instance values (`default`, `const`, `enum`, `example`, `examples`) and `dependentRequired` are kept verbatim. Formatters that extend `OpenAIChatFormatter` (DeepSeek, Kimi, GLM, MiniMax) inherit the same behavior.
+Schemas that use `$dynamicRef`, `$recursiveRef`, anchors, or a root or nested `$id` are sent unchanged so their references remain valid. For ordinary circular `$ref` chains, the repeated reference becomes a plain object schema. This relaxes validation at that point. Instance values (`default`, `const`, `enum`, `example`, `examples`) and `dependentRequired` are kept verbatim. Formatters that extend `OpenAIChatFormatter` (DeepSeek, Kimi, GLM, MiniMax) inherit the same behavior.
 
 ## Refusal responses
 

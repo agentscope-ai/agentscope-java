@@ -45,9 +45,9 @@ import org.slf4j.LoggerFactory;
  * {@code dependentRequired} maps property names to string arrays and is kept verbatim (the Python
  * reference misreads it as schemas). Circular references degrade to a plain object schema,
  * instance-valued keywords ({@code default/const/enum/example/examples}) are kept verbatim,
- * discriminators whose mapping points into removed definition blocks are dropped, and nested
- * schemas carrying {@code $id} (or any schema carrying anchors, dynamic or recursive references) are left untouched so named
- * resources keep resolving.
+ * discriminators whose mapping points into removed definition blocks are dropped. Schemas
+ * with a root or nested {@code $id}, anchors, or dynamic or recursive references are left
+ * untouched so named resources keep resolving.
  */
 public final class OpenAISchemaFlattener {
 
@@ -91,15 +91,13 @@ public final class OpenAISchemaFlattener {
 
     private static boolean canFlatten(Map<String, Object> schema) {
         boolean[] hasDefs = {false};
-        return scan(schema, schema, hasDefs) && hasDefs[0];
+        return scan(schema, hasDefs) && hasDefs[0];
     }
 
-    private static boolean scan(Object node, Map<String, Object> root, boolean[] hasDefs) {
+    private static boolean scan(Object node, boolean[] hasDefs) {
         if (node instanceof Map<?, ?> map) {
-            if (map != root && map.containsKey("$id")) {
-                return false;
-            }
-            if (map.containsKey("$anchor")
+            if (map.containsKey("$id")
+                    || map.containsKey("$anchor")
                     || map.containsKey("$dynamicAnchor")
                     || map.containsKey("$recursiveAnchor")
                     || map.containsKey("$dynamicRef")
@@ -121,17 +119,17 @@ public final class OpenAISchemaFlattener {
                                 || "definitions".equals(key);
                 if (namedMap && value instanceof Map<?, ?> sub) {
                     for (Object child : sub.values()) {
-                        if (!scan(child, root, hasDefs)) {
+                        if (!scan(child, hasDefs)) {
                             return false;
                         }
                     }
-                } else if (!scan(value, root, hasDefs)) {
+                } else if (!scan(value, hasDefs)) {
                     return false;
                 }
             }
         } else if (node instanceof List<?> list) {
             for (Object item : list) {
-                if (!scan(item, root, hasDefs)) {
+                if (!scan(item, hasDefs)) {
                     return false;
                 }
             }
