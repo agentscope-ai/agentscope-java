@@ -25,6 +25,7 @@ import io.agentscope.core.agent.AgentExecutionHost;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.agent.ThreadKey;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.SystemMessage;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.UserMessage;
 import io.agentscope.core.model.ChatResponse;
@@ -174,11 +175,17 @@ class ReActThreadJournalTest {
         var first = new CaptureModel();
         var a = ReActAgent.builder().name("stable").model(first).threadJournalStore(store).build();
         String large = "input".repeat(1000);
-        a.call(List.of(new UserMessage(large)), context()).block(Duration.ofSeconds(10));
+        String instructions = "Instructions for the first call only";
+        a.call(List.of(new UserMessage(large)), context())
+                .contextWrite(ReActAgent.withRequestSystemMessage(new SystemMessage(instructions)))
+                .block(Duration.ofSeconds(10));
         var second = new CaptureModel();
         var b = ReActAgent.builder().name("stable").model(second).threadJournalStore(store).build();
         b.call(List.of(new UserMessage("continue")), context()).block(Duration.ofSeconds(10));
         assertTrue(second.calls.get(0).stream().anyMatch(m -> large.equals(m.getTextContent())));
+        assertFalse(
+                second.calls.get(0).stream()
+                        .anyMatch(m -> instructions.equals(m.getTextContent())));
         var events =
                 store.open(new ThreadKey("u", "stable", "s", "main"), context()).readAfter(0, 1000);
         assertTrue(
@@ -186,7 +193,8 @@ class ReActThreadJournalTest {
                         .anyMatch(
                                 e ->
                                         e.type().equals("request/prepared")
-                                                && e.payloadJson().contains(large)));
+                                                && e.payloadJson().contains(large)
+                                                && e.payloadJson().contains(instructions)));
         assertEquals(2, events.stream().filter(e -> e.type().equals("run/end")).count());
         assertTrue(
                 JournalProjection.read(

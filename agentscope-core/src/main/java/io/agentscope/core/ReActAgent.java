@@ -195,6 +195,7 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.FluxSink;
 import reactor.core.publisher.Mono;
 import reactor.util.context.Context;
+import reactor.util.context.ContextView;
 
 /**
  * ReAct (Reasoning and Acting) Agent implementation.
@@ -400,6 +401,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
      * field, no race).
      */
     private static final String EVENT_SINK_KEY = "io.agentscope.core.ReActAgent.eventSink";
+
+    private static final Object REQUEST_SYSTEM_MESSAGE_KEY = new Object();
 
     /** Synthetic reminder injected when looping back to reasoning for an empty final response. */
     private static final String EMPTY_RESPONSE_REMINDER_TEXT =
@@ -1240,18 +1243,33 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         }
     }
 
+    private record CallSystemInstructions(SystemMessage message) {}
+
     @Override
-    protected Mono<Msg> seedSystemMsg(Object callExectution) {
-        RuntimeContext rc = callExectution instanceof CallExecution ce ? ce.rc : null;
+    protected Mono<Msg> seedSystemMsg(Object callExecution) {
+        RuntimeContext rc = callExecution instanceof CallExecution ce ? ce.rc : null;
+        CallSystemInstructions instructions =
+                rc == null ? null : rc.get(CallSystemInstructions.class);
         String base = sysPrompt != null ? sysPrompt.trim() : "";
         return applySystemPromptMiddlewares(base, rc)
-                .filter(prompt -> !prompt.isEmpty())
+                .defaultIfEmpty("")
+                .filter(prompt -> !prompt.isEmpty() || instructions != null)
                 .map(
-                        prompt ->
-                                SystemMessage.builder()
+                        prompt -> {
+                            if (instructions == null) {
+                                return SystemMessage.builder()
                                         .name("system")
-                                        .content(TextBlock.builder().text(prompt).build())
-                                        .build());
+                                        .textContent(prompt)
+                                        .build();
+                            }
+                            List<ContentBlock> extra = instructions.message().getContent();
+                            List<ContentBlock> blocks = new ArrayList<>(1 + extra.size());
+                            if (!prompt.isEmpty()) {
+                                blocks.add(TextBlock.builder().text(prompt).build());
+                            }
+                            blocks.addAll(extra);
+                            return SystemMessage.builder().name("system").content(blocks).build();
+                        });
     }
 
     @Override
@@ -1380,6 +1398,18 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
     public Mono<Msg> call(List<Msg> msgs, JsonNode outputSchema, RuntimeContext context) {
         return callInternal(msgs, context, m -> doCall(m, outputSchema));
+    }
+
+    /**
+     * Creates a Reactor context overlay for one agent invocation. Request instruction blocks are
+     * appended after the configured prompt and its middleware, before pre-call hooks. The agent
+     * consumes the overlay at entry; nested calls and conversation history do not inherit it.
+     *
+     * @param instructions request instructions
+     * @return an overlay for {@code publisher.contextWrite(...)}
+     */
+    public static ContextView withRequestSystemMessage(SystemMessage instructions) {
+        return Context.of(REQUEST_SYSTEM_MESSAGE_KEY, Objects.requireNonNull(instructions));
     }
 
     /**
@@ -1585,6 +1615,13 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                             source == null ? null : source.getRunId());
                     RuntimeContext effective =
                             RuntimeContext.builder(source).runId(control.runId()).build();
+                    SystemMessage instructions =
+                            view.getOrDefault(REQUEST_SYSTEM_MESSAGE_KEY, null);
+                    effective.put(
+                            CallSystemInstructions.class,
+                            instructions == null || instructions.getContent().isEmpty()
+                                    ? null
+                                    : new CallSystemInstructions(instructions));
                     ThreadKey key = threadKey(effective);
                     String turnId = effective.getTurnId();
                     ExecutionIdentity identity =
@@ -1613,6 +1650,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                                     effective.getAgentState());
                                                     })
                                             .contextWrite(control::attach));
+                    if (instructions != null) {
+                        events = events.contextWrite(c -> c.delete(REQUEST_SYSTEM_MESSAGE_KEY));
+                    }
                     if (inherited != null) return events;
                     return events.doOnComplete(() -> control.finish(AgentRun.Status.COMPLETED))
                             .doOnError(error -> control.finish(AgentRun.Status.FAILED))
