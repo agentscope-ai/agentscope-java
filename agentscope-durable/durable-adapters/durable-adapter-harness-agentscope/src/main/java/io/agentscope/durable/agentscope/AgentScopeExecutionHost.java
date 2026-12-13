@@ -702,6 +702,7 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
 
     @Override
     public GenerateOptions providerOptions(String callId, GenerateOptions options) {
+        options = ModelExecutor.providerOptions(durable.settings(), options);
         if (options != null
                 && options.getAdditionalHeaders().keySet().stream()
                         .anyMatch("Idempotency-Key"::equalsIgnoreCase)) return options;

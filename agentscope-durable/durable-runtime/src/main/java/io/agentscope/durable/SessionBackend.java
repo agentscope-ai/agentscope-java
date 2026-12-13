@@ -137,6 +137,14 @@ public interface SessionBackend extends AutoCloseable {
 
     ThreadView createThread(ThreadSpec specification);
 
+    /** Read committed consumption in one scope. Model admission skips tool projections. */
+    DurableUsage usage(
+            SessionKey session, String threadId, String turnId, String runId, boolean includeTools);
+
+    TurnTaskGraph taskGraph(ThreadKey key, String turnId);
+
+    ThreadState.Stored threadState(ThreadKey key, String name);
+
     ThreadView thread(ThreadKey key);
 
     ThreadPage threads(SessionKey session, String cursor, int limit);
