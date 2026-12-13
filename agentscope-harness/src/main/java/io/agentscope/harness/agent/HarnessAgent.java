@@ -3176,14 +3176,16 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 if (compactionModel != null) {
                     // The middleware receives the dedicated config model only (may be null):
                     // without one it resolves the executing agent's per-call model at compaction
-                    // time. The gate above still requires a dedicated or default model to exist.
+                    // time, while propagating MemoryConfig.flushPrompt() for pre-compaction memory
+                    // flushes. The gate above still requires a dedicated or default model to exist.
                     compactionHook =
                             new CompactionMiddleware(
                                     wsManager,
                                     compactionConfig.getModel(),
                                     compactionConfig,
                                     learnedWindows,
-                                    memoryEnabled);
+                                    memoryEnabled,
+                                    memoryConfig.flushPrompt());
                     inner.middleware(compactionHook.overflowRecovery());
                 }
             }

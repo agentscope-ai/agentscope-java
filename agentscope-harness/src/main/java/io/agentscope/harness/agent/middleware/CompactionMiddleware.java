@@ -94,6 +94,7 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
     private final CompactionConfig config;
     private final LearnedContextWindows learnedWindows;
     private final boolean memoryEnabled;
+    private final String flushPrompt;
 
     public CompactionMiddleware(
             WorkspaceManager workspaceManager, Model model, CompactionConfig config) {
@@ -115,11 +116,26 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
             CompactionConfig config,
             LearnedContextWindows learnedWindows,
             boolean memoryEnabled) {
+        this(workspaceManager, model, config, learnedWindows, memoryEnabled, null);
+    }
+
+    /**
+     * Allows Harness to gate memory extraction and propagate a custom flush prompt independently
+     * of conversation compaction.
+     */
+    public CompactionMiddleware(
+            WorkspaceManager workspaceManager,
+            Model model,
+            CompactionConfig config,
+            LearnedContextWindows learnedWindows,
+            boolean memoryEnabled,
+            String flushPrompt) {
         this.workspaceManager = workspaceManager;
         this.model = model;
         this.config = config;
         this.learnedWindows = learnedWindows;
         this.memoryEnabled = memoryEnabled;
+        this.flushPrompt = flushPrompt;
     }
 
     /** Narrow declaration: subclasses overriding more hooks must extend this set. */
@@ -134,17 +150,27 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
             RuntimeContext ctx,
             ReasoningInput input,
             Function<ReasoningInput, Flux<AgentEvent>> next) {
-        Model executionModel = effectiveModel(agent, ctx);
-        int window = windowOf(executionModel);
-        int budget =
-                window > 0
-                        ? Math.max(1, window - config.getReserved())
-                        : CompactionConfig.FALLBACK_TRIGGER_TOKENS;
+        Model primaryModel = executionModel(agent, ctx);
+        int window = windowOf(primaryModel);
+        int budget;
+        if (window <= 0) {
+            budget = CompactionConfig.FALLBACK_TRIGGER_TOKENS;
+        } else if (window <= config.getReserved()) {
+            budget = Math.max(1, window / 2);
+            log.warn(
+                    "Dynamic compaction budget clamped: contextWindow={} <= reserved={}; using"
+                            + " proportional budget={}",
+                    window,
+                    config.getReserved(),
+                    budget);
+        } else {
+            budget = window - config.getReserved();
+        }
         return prepare(
                         agent,
                         ctx,
                         new ModelCallInput(
-                                input.messages(), input.tools(), input.options(), executionModel),
+                                input.messages(), input.tools(), input.options(), primaryModel),
                         budget)
                 .flatMapMany(
                         prepared ->
@@ -156,21 +182,28 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
     }
 
     /**
-     * Resolves the model that will actually process this conversation, so the trigger budget is
-     * derived from the effective model's context window: a dedicated {@link
-     * CompactionConfig#getModel()} when configured, else the executing {@link ReActAgent}'s
-     * per-call model (the {@link RuntimeContext} model id when set, else the build-time
-     * instance or string reference — {@link ReActAgent#getModel(RuntimeContext)} handles both).
-     * Wiring guarantees one of the two exists.
+     * Resolves the executing agent's primary model so the compaction trigger budget is derived
+     * from the model actually serving the reasoning call rather than a dedicated summarization
+     * override whose context window may differ. Falls back to the configured compaction model when
+     * the agent is not a {@link ReActAgent} or reports no runtime model (for example in unit-test
+     * stubs).
      */
-    private Model effectiveModel(Agent agent, RuntimeContext ctx) {
+    private Model executionModel(Agent agent, RuntimeContext ctx) {
+        if (agent instanceof ReActAgent react) {
+            Model runtimeModel = react.getModel(ctx);
+            if (runtimeModel != null) {
+                return runtimeModel;
+            }
+        }
+        return resolvedCompactionModel();
+    }
+
+    /** Returns the explicit compaction model override, preferring the constructor argument. */
+    private Model resolvedCompactionModel() {
         if (model != null) {
             return model;
         }
-        if (agent instanceof ReActAgent react) {
-            return react.getModel(ctx);
-        }
-        return null;
+        return config != null ? config.getModel() : null;
     }
 
     /** Declared window when available, else one learned from a previous overflow. */
@@ -245,16 +278,12 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                                     var forced =
                                             new CompactionMiddleware(
                                                     workspaceManager,
-                                                    model,
-                                                    CompactionConfig.builder()
-                                                            .triggerMessages(1)
-                                                            .keepMessages(recoveryTailSize(before))
-                                                            .keepTokens(0)
-                                                            .flushBeforeCompact(
-                                                                    config.isFlushBeforeCompact())
-                                                            .build(),
+                                                    resolvedCompactionModel(),
+                                                    config.withOverflowRecovery(
+                                                            recoveryTailSize(before)),
                                                     learnedWindows,
-                                                    memoryEnabled);
+                                                    memoryEnabled,
+                                                    flushPrompt);
                                     return forced.prepareCandidate(
                                                     agent,
                                                     ctx,
@@ -416,7 +445,7 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                     // Dedicated compaction model when configured; otherwise the executing
                     // agent's per-call model (context pin or identity resolution, else its
                     // default), so the summary follows the model serving the conversation.
-                    Model compactModel = model;
+                    Model compactModel = resolvedCompactionModel();
                     if (compactModel == null && agent instanceof ReActAgent react) {
                         compactModel = react.getModel(rc);
                     }
@@ -427,7 +456,8 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                             new ConversationCompactor(
                                     compactModel,
                                     memoryEnabled
-                                            ? new MemoryFlushManager(workspaceManager, compactModel)
+                                            ? new MemoryFlushManager(
+                                                    workspaceManager, compactModel, flushPrompt)
                                             : null,
                                     tokenCounter,
                                     toolResultTokenCounter);
