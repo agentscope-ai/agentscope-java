@@ -154,6 +154,16 @@ public interface SessionBackend extends AutoCloseable {
 
     ThreadView closeThread(ThreadKey thread);
 
+    /**
+     * Runs cleanup once when this Thread closes, after the close transaction succeeds. The
+     * durable runtime sees no host sink types; the executing host registers what it must drop,
+     * such as its export coordinator, so a finished Thread leaves no runtime objects reachable.
+     */
+    default void onThreadClosed(ThreadKey thread, Runnable cleanup) {}
+
+    /** Runs cleanup once when this Session closes, after the close transaction succeeds. */
+    default void onSessionClosed(SessionKey session, Runnable cleanup) {}
+
     SessionView session(SessionKey key);
 
     DurableTypes.SessionPage listSessions(String namespace, String cursor, int limit);

@@ -197,37 +197,24 @@ final class LocalLiveEvents implements LiveEvents {
             return () -> listeners.remove(listener);
         }
         var listener = new Listener(callback, session, threadId, true);
-        // Snapshot and register under the same monitor that guards the window, then deliver the
-        // replay outside it. Frames published during the replay are queued by the listener, so a
-        // slow callback cannot stall other publishers and no delta is lost or repeated.
         listener.beginReplay();
-        List<LiveEvent> replay;
-        // Snapshot and register atomically: remember() takes the same monitor when it creates
-        // and fills a window, so a frame published between the lookup and the registration is
-        // either in the replay or queued by the already-replaying listener — never lost.
+        // Queue the replay before registering the listener: frames published after registration
+        // then append behind the snapshot, so a reconnect never delivers a live delta ahead of
+        // the older snapshot it belongs after. The window monitor is the same one remember() uses,
+        // so the snapshot cannot miss a frame either.
         synchronized (recent) {
             var buffer = recent.get(new ThreadRef(session, threadId));
-            if (buffer == null) {
-                replay = List.of();
-                listeners.add(listener);
-            } else {
+            if (buffer != null) {
                 synchronized (buffer) {
-                    replay = snapshot(buffer);
-                    listeners.add(listener);
+                    for (var event : snapshot(buffer)) listener.deliver(event);
                 }
             }
-        }
-        for (var event : replay) {
-            try {
-                listener.deliver(event);
-            } catch (RuntimeException ignored) {
-                // Replay is best effort; the durable path is unaffected.
-            }
+            listeners.add(listener);
         }
         try {
             listener.endReplay();
         } catch (RuntimeException failed) {
-            // The caller's callback failed while the queued live frames were drained. Fail the
+            // The caller's callback failed while the queued frames were drained. Fail the
             // subscription instead of returning a handle for a listener that was removed.
             listeners.remove(listener);
             throw failed;

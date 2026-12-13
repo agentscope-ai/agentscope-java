@@ -203,6 +203,11 @@ public final class HarnessContext {
         return lease;
     }
 
+    /** The backend this attempt writes through; local export sinks register against it. */
+    public SessionBackend backend() {
+        return backend;
+    }
+
     /** The host is yielding ownership. Finish a durable phase and return without pausing the Turn. */
     public boolean draining() {
         return draining.getAsBoolean();

@@ -46,6 +46,7 @@ import io.agentscope.core.event.AgentResultEvent;
 import io.agentscope.core.event.TextBlockDeltaEvent;
 import io.agentscope.core.journal.InvocationRecorder;
 import io.agentscope.core.journal.JournalEvent;
+import io.agentscope.core.journal.JournalExportSink;
 import io.agentscope.core.journal.RecordedModels;
 import io.agentscope.core.message.AssistantMessage;
 import io.agentscope.core.message.ContentBlock;
@@ -148,6 +149,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -5553,6 +5555,47 @@ class AgentScopeAdapterTest {
                 second.tick(thread);
             assertNull(second.lastFailure(thread));
             assertEquals(TurnStatus.SUCCEEDED, following.status().status());
+        }
+    }
+
+    @Test
+    void settlementExportReachesARegisteredSinkWithoutReplayingEvents() throws Exception {
+        // The adapter does not receive a host sink through RuntimeContext, so register one directly
+        // with the per-Thread coordinator. The recorder commit and the settlement append are two
+        // different journal instances; the shared coordinator must deliver both exactly once.
+        var accepted = new CopyOnWriteArrayList<String>();
+        var sink =
+                new JournalExportSink() {
+                    public String name() {
+                        return "test-sink";
+                    }
+
+                    public void accept(JournalEvent event) {
+                        accepted.add(event.eventId());
+                    }
+                };
+        var exportKey = new SessionKey("user", "export-sink");
+        var thread = new ThreadKey(exportKey, "main");
+        try (var backend = LocalBackend.open(directory.resolve("export-sink"))) {
+            JournalExportCoordinator.register(backend, thread, sink);
+            try (var runtime =
+                    runtime(
+                            backend,
+                            adapter(new ScriptedModel(false), PermissionMode.BYPASS, Map.of()),
+                            null)) {
+                var turn = runtime.createSession(exportKey, "agent").submit("export", "hello");
+                runtime.tick(thread);
+                assertEquals(TurnStatus.SUCCEEDED, turn.status().status());
+                // The drain is asynchronous; wait for the settlement write to reach the sink.
+                long deadline = System.currentTimeMillis() + 5000;
+                while (accepted.isEmpty() && System.currentTimeMillis() < deadline)
+                    Thread.sleep(10);
+                assertFalse(accepted.isEmpty(), "committed events must reach the sink");
+                assertEquals(
+                        accepted.size(),
+                        new HashSet<>(accepted).size(),
+                        "the shared cursor must not replay an acknowledged event");
+            }
         }
     }
 }

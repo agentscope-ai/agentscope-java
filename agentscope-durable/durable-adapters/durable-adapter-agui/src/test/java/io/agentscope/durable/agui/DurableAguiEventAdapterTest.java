@@ -17,6 +17,7 @@ package io.agentscope.durable.agui;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.agui.event.AguiEvent;
 import io.agentscope.durable.DurableJson;
@@ -242,6 +243,115 @@ class DurableAguiEventAdapterTest {
     }
 
     @Test
+    void placeholderNamedFragmentIsFlushedWithTheFirstRealToolFragment() {
+        var placeholder =
+                new SessionStreamEvent.EventDelta(
+                        "arg-1",
+                        EventDeltaType.TOOL_ARGUMENTS,
+                        null,
+                        "main",
+                        "turn",
+                        "run",
+                        "step",
+                        DurableJson.value(
+                                Map.of(
+                                        "toolCallId",
+                                        "call-1",
+                                        "name",
+                                        "__fragment__",
+                                        "text",
+                                        "{\"path\"")));
+        assertEquals(List.of(), adapter.map(placeholder));
+
+        var real =
+                new SessionStreamEvent.EventDelta(
+                        "arg-2",
+                        EventDeltaType.TOOL_ARGUMENTS,
+                        null,
+                        "main",
+                        "turn",
+                        "run",
+                        "step",
+                        DurableJson.value(
+                                Map.of(
+                                        "toolCallId",
+                                        "call-1",
+                                        "name",
+                                        "read_file",
+                                        "text",
+                                        ":\"/a\"}")));
+        var live = adapter.map(real);
+        assertInstanceOf(AguiEvent.ToolCallStart.class, live.get(0));
+        assertEquals("{\"path\":\"/a\"}", ((AguiEvent.ToolCallArgs) live.get(1)).delta());
+
+        var requested =
+                new PublicEvent(
+                        "1",
+                        "event",
+                        session,
+                        "main",
+                        "turn",
+                        "run",
+                        "step",
+                        "2",
+                        "cursor",
+                        2,
+                        "tool.call.updated",
+                        DurableJson.value(
+                                Map.of(
+                                        "callId",
+                                        "call-1",
+                                        "status",
+                                        "REQUESTED",
+                                        "name",
+                                        "read_file",
+                                        "arguments",
+                                        DurableJson.parse("{\"path\":\"/a\"}"))));
+        var committed = adapter.committed(requested);
+        // The live stream already delivered the full value, so only the END remains.
+        assertEquals(1, committed.size());
+        assertInstanceOf(AguiEvent.ToolCallEnd.class, committed.get(0));
+    }
+
+    @Test
+    void toolArgumentsCloseAnOpenReasoningBubbleFirst() {
+        var thinking =
+                new SessionStreamEvent.EventDelta(
+                        "thinking-1",
+                        EventDeltaType.THINKING,
+                        null,
+                        "main",
+                        "turn",
+                        "run",
+                        "step",
+                        DurableJson.value(Map.of("text", "思考中", "blockId", "block-1")));
+        adapter.map(thinking);
+
+        var call =
+                new SessionStreamEvent.EventDelta(
+                        "arg-1",
+                        EventDeltaType.TOOL_ARGUMENTS,
+                        null,
+                        "main",
+                        "turn",
+                        "run",
+                        "step",
+                        DurableJson.value(
+                                Map.of(
+                                        "toolCallId",
+                                        "call-1",
+                                        "name",
+                                        "read_file",
+                                        "text",
+                                        "{\"path\":\"/a\"}")));
+        var events = adapter.map(call);
+        // AG-UI requires the reasoning bubble to close before the next visible output.
+        assertInstanceOf(AguiEvent.ReasoningMessageEnd.class, events.get(0));
+        assertInstanceOf(AguiEvent.ToolCallStart.class, events.get(1));
+        assertInstanceOf(AguiEvent.ToolCallArgs.class, events.get(2));
+    }
+
+    @Test
     void toolOutputPreviewDoesNotBecomeAnAguiToolResult() {
         var data = new ToolOutputDelta("call", "execution", 1, 0, 0, 3, "YWJj");
         var delta =
@@ -427,5 +537,75 @@ class DurableAguiEventAdapterTest {
                                         "assistant",
                                         "content",
                                         List.of(Map.of("type", "text", "text", text))))));
+    }
+
+    @Test
+    void redeliveredStepEventsDoNotRepeatAguiSteps() {
+        var started = stepEvent("step-1", "1", "step.started");
+        var first = adapter.committed(started);
+        assertEquals(1, first.size());
+        assertInstanceOf(AguiEvent.StepStarted.class, first.get(0));
+        // At-least-once redelivery of the same START must be ignored.
+        assertEquals(List.of(), adapter.committed(started));
+
+        var ended = stepEvent("step-1", "2", "step.ended");
+        var finished = adapter.committed(ended);
+        assertEquals(1, finished.size());
+        assertInstanceOf(AguiEvent.StepFinished.class, finished.get(0));
+        // At-least-once redelivery of the same END must be ignored.
+        assertEquals(List.of(), adapter.committed(ended));
+    }
+
+    @Test
+    void reconnectedMidStepSynthesizesOneStartBeforeFinish() {
+        var ended = stepEvent("step-1", "1", "step.ended");
+        var events = adapter.committed(ended);
+        // A connection that never saw the start still emits START before FINISHED.
+        assertEquals(2, events.size());
+        assertInstanceOf(AguiEvent.StepStarted.class, events.get(0));
+        assertInstanceOf(AguiEvent.StepFinished.class, events.get(1));
+        // A redelivery of the same END is ignored even after the synthesized start.
+        assertEquals(List.of(), adapter.committed(ended));
+    }
+
+    @Test
+    void parkedRunClosesStepsSoALateStartIsIgnored() {
+        var started = stepEvent("step-1", "1", "step.started");
+        adapter.committed(started);
+
+        var waiting =
+                new PublicEvent(
+                        "1",
+                        "w",
+                        session,
+                        "main",
+                        "turn",
+                        "run",
+                        null,
+                        "2",
+                        "cursor",
+                        0,
+                        "turn.waiting",
+                        DurableJson.value(Map.of("interactions", List.of(Map.of("id", "i")))));
+        var events = adapter.committed(waiting);
+        assertTrue(events.stream().anyMatch(AguiEvent.StepFinished.class::isInstance));
+        // A late/redelivered START for the parked step must not reopen it.
+        assertEquals(List.of(), adapter.committed(started));
+    }
+
+    private static PublicEvent stepEvent(String stepId, String eventId, String type) {
+        return new PublicEvent(
+                "1",
+                eventId,
+                new SessionKey("tenant", "session"),
+                "main",
+                "turn",
+                "run",
+                stepId,
+                "2",
+                "cursor",
+                0,
+                type,
+                DurableJson.value(Map.of()));
     }
 }

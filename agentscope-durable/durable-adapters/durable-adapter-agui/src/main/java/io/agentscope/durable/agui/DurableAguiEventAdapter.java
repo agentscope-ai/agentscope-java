@@ -65,6 +65,9 @@ public final class DurableAguiEventAdapter {
 
     private final Set<String> finishedRuns = new HashSet<>();
 
+    /** Steps already closed on this connection; at-least-once redelivery must not repeat them. */
+    private final Set<String> finishedSteps = new HashSet<>();
+
     /** Live reasoning bubbles opened on this connection, keyed by id. */
     private final Set<String> reasoningMessages = new HashSet<>();
 
@@ -246,6 +249,9 @@ public final class DurableAguiEventAdapter {
         for (String key : List.copyOf(steps)) {
             String stepId = key.substring(key.indexOf('\u0000') + 1);
             result.add(new AguiEvent.StepFinished(event.threadId(), runId, stepId));
+            // Record the step closed so a late or redelivered step.started on this connection
+            // cannot reopen a step the parked Run already finished.
+            finishedSteps.add(key);
         }
         steps.clear();
         var interrupts = new ArrayList<AguiEvent.Interrupt>();
@@ -295,15 +301,20 @@ public final class DurableAguiEventAdapter {
     private List<AguiEvent> stepStarted(PublicEvent event) {
         String stepId = require(event.stepId(), "stepId");
         String runId = require(event.runId(), "runId");
-        steps.add(runId + "\u0000" + stepId);
+        var key = runId + "\u0000" + stepId;
+        // Delivery is at least once: a redelivered START, or one that arrives after the step
+        // already finished, must not open a second STEP_STARTED on this connection.
+        if (finishedSteps.contains(key) || !steps.add(key)) return List.of();
         return List.of(new AguiEvent.StepStarted(event.threadId(), runId, stepId));
     }
 
     private List<AguiEvent> stepEnded(PublicEvent event) {
         String stepId = require(event.stepId(), "stepId");
         String runId = require(event.runId(), "runId");
+        var key = runId + "\u0000" + stepId;
+        if (!finishedSteps.add(key)) return List.of();
         var result = new ArrayList<AguiEvent>();
-        if (!steps.remove(runId + "\u0000" + stepId)) {
+        if (!steps.remove(key)) {
             // Reconnected mid-step: this connection never saw the start, but AG-UI requires
             // every STEP_FINISHED to follow a STEP_STARTED on the same connection.
             result.add(new AguiEvent.StepStarted(event.threadId(), runId, stepId));
@@ -485,16 +496,28 @@ public final class DurableAguiEventAdapter {
     private List<AguiEvent> toolArguments(String threadId, String runId, JsonNode data) {
         String callId = data.required("toolCallId").asText();
         String name = data.path("name").asText("");
+        String text = data.path("text").asText();
+        var delivered = deliveredToolArguments.computeIfAbsent(callId, key -> new StringBuilder());
         // Streamed fragments often carry a placeholder name (__fragment__) until the model emits
         // the real tool name. Starting the card here would pin that placeholder: the committed
-        // tool.call.updated cannot rename an already-open tool call. Wait for REQUESTED instead.
-        if (name.isBlank() || name.startsWith("__")) return List.of();
+        // tool.call.updated cannot rename an already-open tool call. Buffer the text instead and
+        // flush it with the first real fragment, so the client receives the full prefix rather
+        // than a mid-JSON tail that the committed copy cannot reconcile.
+        if (name.isBlank() || name.startsWith("__")) {
+            delivered.append(text);
+            return List.of();
+        }
         var result = new ArrayList<AguiEvent>();
-        if (tools.add(callId))
+        closeReasoning(threadId, runId, result);
+        if (tools.add(callId)) {
             result.add(new AguiEvent.ToolCallStart(threadId, runId, callId, name));
-        String text = data.path("text").asText();
-        deliveredToolArguments.computeIfAbsent(callId, key -> new StringBuilder()).append(text);
-        result.add(new AguiEvent.ToolCallArgs(threadId, runId, callId, text));
+            String prefix = delivered.toString();
+            delivered.append(text);
+            result.add(new AguiEvent.ToolCallArgs(threadId, runId, callId, prefix + text));
+        } else {
+            delivered.append(text);
+            result.add(new AguiEvent.ToolCallArgs(threadId, runId, callId, text));
+        }
         return List.copyOf(result);
     }
 
@@ -589,6 +612,7 @@ public final class DurableAguiEventAdapter {
         if (messageId == null || messageId.isEmpty())
             messageId = "stopped:" + event.data().path("modelCallId").asText(event.eventId());
         var result = new ArrayList<AguiEvent>();
+        closeReasoning(event.threadId(), event.runId(), result);
         if (!messages.contains(messageId))
             result.addAll(
                     startMessage(

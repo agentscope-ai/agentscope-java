@@ -120,6 +120,8 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -154,6 +156,16 @@ public final class TransactionalSessionBackend implements SessionBackend {
     private final ObjectStore objects;
     private static final CommitPolicy NO_POLICY = (tx, definition, lease, commit) -> {};
     private final CommitPolicy policy;
+    private final Map<ThreadKey, List<Runnable>> threadCloseHooks = new ConcurrentHashMap<>();
+    private final Map<SessionKey, List<Runnable>> sessionCloseHooks = new ConcurrentHashMap<>();
+    private final Object closeHookLock = new Object();
+
+    /**
+     * Scopes whose close already committed. A hook registered afterwards runs immediately. The set
+     * holds only scope keys, never sinks, so a late registration cannot keep a coordinator
+     * reachable through the hook maps.
+     */
+    private final Set<String> closedScopes = ConcurrentHashMap.newKeySet();
 
     /** Thread-scoped policy for model/tool admission and terminal commits. No network I/O. */
     @FunctionalInterface
@@ -986,42 +998,121 @@ public final class TransactionalSessionBackend implements SessionBackend {
 
     @Override
     public ThreadView closeThread(ThreadKey key) {
-        return change(
-                key,
-                (s, n) -> {
-                    if (s.thread.status == Lifecycle.CLOSED) return s.thread.view();
-                    if (current(s) != null)
-                        throw error(DurableException.Code.CONFLICT, "Thread has unfinished Turns");
-                    s.thread.status = Lifecycle.CLOSED;
-                    appendThreadLifecycle(s, "closed");
-                    return s.thread.view();
-                });
+        var result =
+                change(
+                        key,
+                        (s, n) -> {
+                            if (s.thread.status == Lifecycle.CLOSED) return s.thread.view();
+                            if (current(s) != null)
+                                throw error(
+                                        DurableException.Code.CONFLICT,
+                                        "Thread has unfinished Turns");
+                            s.thread.status = Lifecycle.CLOSED;
+                            appendThreadLifecycle(s, "closed");
+                            return s.thread.view();
+                        });
+        List<Runnable> hooks;
+        synchronized (closeHookLock) {
+            closedScopes.add(threadScope(key));
+            hooks = threadCloseHooks.remove(key);
+        }
+        // Run host cleanup only after the transaction succeeded; a failed close must keep it so a
+        // retry can still drop the scope.
+        runHooks(hooks);
+        return result;
+    }
+
+    @Override
+    public void onThreadClosed(ThreadKey thread, Runnable cleanup) {
+        if (thread == null || cleanup == null) return;
+        boolean closed;
+        synchronized (closeHookLock) {
+            closed = closedScopes.contains(threadScope(thread));
+            if (!closed)
+                threadCloseHooks
+                        .computeIfAbsent(thread, k -> new CopyOnWriteArrayList<>())
+                        .add(cleanup);
+        }
+        // A close that already committed must run the late registration immediately; otherwise the
+        // hook would stay in the map forever and keep its coordinator reachable.
+        if (closed) runHooks(List.of(cleanup));
+    }
+
+    @Override
+    public void onSessionClosed(SessionKey session, Runnable cleanup) {
+        if (session == null || cleanup == null) return;
+        boolean closed;
+        synchronized (closeHookLock) {
+            closed = closedScopes.contains(sessionScope(session));
+            if (!closed)
+                sessionCloseHooks
+                        .computeIfAbsent(session, k -> new CopyOnWriteArrayList<>())
+                        .add(cleanup);
+        }
+        if (closed) runHooks(List.of(cleanup));
+    }
+
+    private static String threadScope(ThreadKey thread) {
+        return "t:" + thread.storageKey();
+    }
+
+    private static String sessionScope(SessionKey session) {
+        return "s:" + session.storageKey();
+    }
+
+    private static void runHooks(List<Runnable> hooks) {
+        if (hooks == null) return;
+        for (var hook : hooks) {
+            try {
+                hook.run();
+            } catch (RuntimeException ignored) {
+                // Host cleanup is best effort; the durable close already succeeded.
+            }
+        }
     }
 
     @Override
     public SessionView closeSession(SessionKey key) {
-        return change(
-                key,
-                (s, n) -> {
-                    if (s.session.status() == Lifecycle.CLOSED) return s.session;
-                    for (var registered : s.threads.values()) {
-                        var state = relatedThread(s, registered.definition.key());
-                        if (current(state) != null)
-                            throw error(
-                                    DurableException.Code.CONFLICT, "Session has unfinished Turns");
-                        state.thread.sessionClosed = true;
-                        state.scheduleUnchanged = true;
-                        save(state);
-                    }
-                    s.session =
-                            new SessionView(
-                                    key,
-                                    s.session.primaryThreadId(),
-                                    Lifecycle.CLOSED,
-                                    s.session.metadata());
-                    appendSessionLifecycle(s, "closed");
-                    return s.session;
-                });
+        var result =
+                change(
+                        key,
+                        (s, n) -> {
+                            if (s.session.status() == Lifecycle.CLOSED) return s.session;
+                            for (var registered : s.threads.values()) {
+                                var state = relatedThread(s, registered.definition.key());
+                                if (current(state) != null)
+                                    throw error(
+                                            DurableException.Code.CONFLICT,
+                                            "Session has unfinished Turns");
+                                state.thread.sessionClosed = true;
+                                state.scheduleUnchanged = true;
+                                save(state);
+                            }
+                            s.session =
+                                    new SessionView(
+                                            key,
+                                            s.session.primaryThreadId(),
+                                            Lifecycle.CLOSED,
+                                            s.session.metadata());
+                            appendSessionLifecycle(s, "closed");
+                            return s.session;
+                        });
+        List<Runnable> sessionHooks;
+        var threadHooks = new ArrayList<Runnable>();
+        synchronized (closeHookLock) {
+            closedScopes.add(sessionScope(key));
+            sessionHooks = sessionCloseHooks.remove(key);
+            for (var thread : List.copyOf(threadCloseHooks.keySet()))
+                if (key.equals(thread.session())) {
+                    closedScopes.add(threadScope(thread));
+                    var removed = threadCloseHooks.remove(thread);
+                    if (removed != null) threadHooks.addAll(removed);
+                }
+        }
+        // A closed Session also closes its Threads; drop their hooks together with its own.
+        runHooks(sessionHooks);
+        runHooks(threadHooks);
+        return result;
     }
 
     @Override

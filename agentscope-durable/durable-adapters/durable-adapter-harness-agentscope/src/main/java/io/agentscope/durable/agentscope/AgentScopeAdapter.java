@@ -164,6 +164,16 @@ public final class AgentScopeAdapter implements HarnessAdapter {
     }
 
     /** Visibility of middleware-produced thinking previews and completed public messages. */
+    /**
+     * Whether a Step's reasoning is streamed live and whether it survives into the committed
+     * message.
+     *
+     * @param preview stream reasoning deltas while the Step runs; they are visible only on the
+     *     live connection
+     * @param save keep the reasoning in the committed message so history and reconnects can replay
+     *     it. With {@code save=false} reasoning is live-only: once the message is committed the
+     *     live preview is cleared, so a reconnect or history read will not show it
+     */
     public record ThinkingPolicy(boolean preview, boolean save) {
         static final ThinkingPolicy DISABLED = new ThinkingPolicy(false, false);
     }
@@ -1420,10 +1430,18 @@ public final class AgentScopeAdapter implements HarnessAdapter {
         var frame = context.frame();
         var projection = JournalProjection.read(log);
         if (projection.activeRuns().isEmpty()) return false;
-        // The runtime reconciles dispatched tools before invoking the adapter; a non-terminal
-        // tool here means settlement would conflict, so keep the previous recovery path.
-        if (frame.tools().stream().anyMatch(tool -> !tool.result().state().terminal()))
-            return false;
+        // UNKNOWN/NOT_FOUND are non-terminal but are exactly what settlement resolves; only a
+        // genuinely pending execution (still running) must keep the previous recovery path.
+        // Using the same predicate as settleWith keeps an installed InterruptedRunHandler from
+        // being skipped silently when an interrupted run left an uncertain native call.
+        if (frame.tools().stream()
+                .anyMatch(
+                        tool -> {
+                            var state = tool.result().state();
+                            return state != ExecutionState.UNKNOWN
+                                    && state != ExecutionState.NOT_FOUND
+                                    && !state.terminal();
+                        })) return false;
         var settlement =
                 interruptedRunHandler.decide(
                         new InterruptedRunHandler.InterruptedRun(

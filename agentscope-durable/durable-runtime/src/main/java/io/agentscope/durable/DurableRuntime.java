@@ -1765,7 +1765,6 @@ public final class DurableRuntime implements AutoCloseable {
             return this;
         }
 
-        /** Maximum concurrently admitted Threads. Zero removes the execution slot limit. */
         /**
          * Declares whether this deployment can supply native tool reconciliation evidence through
          * {@code backend.signal}. Off by default: a deployment without a reconciler must not park
@@ -1776,6 +1775,7 @@ public final class DurableRuntime implements AutoCloseable {
             return this;
         }
 
+        /** Maximum concurrently admitted Threads. Zero removes the execution slot limit. */
         public Builder parallelism(int value) {
             parallelism = value;
             return this;

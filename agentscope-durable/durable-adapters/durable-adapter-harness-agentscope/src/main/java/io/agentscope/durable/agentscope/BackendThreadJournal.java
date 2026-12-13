@@ -62,7 +62,6 @@ import io.agentscope.durable.codec.agentscope.DurableEventSchemas;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -84,36 +83,21 @@ final class BackendThreadJournal implements ThreadJournal {
     private final Set<String> sealed = new HashSet<>();
     private final List<String> signalsToApply = new ArrayList<>();
 
-    /**
-     * Local export watermark per sink. The Durable journal is the source of truth and a fresh
-     * journal instance replays the committed prefix, so the watermark stays in memory: a lost ACK
-     * repeats events and every sink de-duplicates by event id.
-     */
-    private final Map<String, Long> exportCursors = new HashMap<>();
-
     @Override
     public void registerExportSink(io.agentscope.core.journal.JournalExportSink sink) {
-        io.agentscope.core.journal.JournalExportRegistry.register(
-                context.lease().thread().storageKey(), sink);
+        JournalExportCoordinator.register(context.backend(), context.lease().thread(), sink);
     }
 
-    private void drainExports() {
-        for (var sink :
-                io.agentscope.core.journal.JournalExportRegistry.sinks(
-                        context.lease().thread().storageKey())) {
-            try {
-                var exporter = new io.agentscope.core.journal.JournalExporter(this, sink);
-                exporter.drain();
-                // accept() only buffers; the sink writes on flush.
-                exporter.flush();
-            } catch (RuntimeException failure) {
-                System.getLogger(BackendThreadJournal.class.getName())
-                        .log(
-                                System.Logger.Level.WARNING,
-                                "Journal export failed for sink " + sink.name(),
-                                failure);
-            }
-        }
+    @Override
+    public boolean ownsExport() {
+        return true;
+    }
+
+    @Override
+    public void requestExport() {
+        var coordinator =
+                JournalExportCoordinator.find(context.backend(), context.lease().thread());
+        if (coordinator != null) coordinator.request(this);
     }
 
     private final Set<String> unappliedToolCalls = new HashSet<>();
@@ -408,16 +392,17 @@ final class BackendThreadJournal implements ThreadJournal {
     }
 
     @Override
-    public synchronized long exportCursor(String sink) {
-        return exportCursors.getOrDefault(sink, 0L);
+    public long exportCursor(String sink) {
+        var coordinator =
+                JournalExportCoordinator.find(context.backend(), context.lease().thread());
+        return coordinator == null ? 0L : coordinator.cursor(sink);
     }
 
     @Override
-    public synchronized void advanceExportCursor(String sink, long expected, long next) {
-        if (exportCursor(sink) != expected)
-            throw new DurableException(
-                    DurableException.Code.CONFLICT, "Export cursor moved for sink " + sink);
-        exportCursors.put(sink, next);
+    public void advanceExportCursor(String sink, long expected, long next) {
+        var coordinator =
+                JournalExportCoordinator.find(context.backend(), context.lease().thread());
+        if (coordinator != null) coordinator.advance(sink, expected, next);
     }
 
     @Override
@@ -1008,9 +993,9 @@ final class BackendThreadJournal implements ThreadJournal {
                     false);
         } finally {
             release(writer);
-            // Settlement and recovery facts are committed outside the recorder, so the sinks
-            // are driven here; the export cursor keeps this idempotent.
-            drainExports();
+            // Settlement and recovery facts are committed outside the recorder, so the shared
+            // coordinator is asked to export them; its cursor keeps this idempotent.
+            requestExport();
         }
     }
 }

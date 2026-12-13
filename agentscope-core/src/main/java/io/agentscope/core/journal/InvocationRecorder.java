@@ -144,7 +144,7 @@ public final class InvocationRecorder {
         this.runId = Objects.requireNonNull(runId, "runId");
         if (runId.isBlank() || (turnId != null && turnId.isBlank()))
             throw new IllegalArgumentException("Run and turn IDs must not be blank");
-        this.exporter = sink == null ? null : new JournalExporter(log, sink);
+        this.exporter = (sink == null || log.ownsExport()) ? null : new JournalExporter(log, sink);
         if (sink != null) log.registerExportSink(sink);
         this.log = log;
         this.turnId = turnId;
@@ -661,6 +661,13 @@ public final class InvocationRecorder {
     }
 
     private void exportCommitted() {
+        if (log.ownsExport()) {
+            // The journal owns a shared, per-Thread coordinator: one serialized path and one cursor
+            // across the invocation and settlement journal instances. The recorder must not keep a
+            // second exporter, or the two paths would read-advance the same cursor concurrently.
+            log.requestExport();
+            return;
+        }
         if (exporter == null) return;
         exportRequested.set(true);
         if (!exporting.compareAndSet(false, true)) return;

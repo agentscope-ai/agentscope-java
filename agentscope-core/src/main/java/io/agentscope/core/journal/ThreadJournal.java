@@ -49,27 +49,9 @@ public interface ThreadJournal {
 
     record Writer(String owner, long epoch) {}
 
-    /**
-     * A backend-specific state replay boundary. Consumers that need historical facts, including
-     * pending interactions and per-sink exports, must not infer they are represented in state.
-     */
-    default long replayStart() {
-        return 0;
-    }
-
     /** Hosted thread identity, or {@code null} when the backend cannot expose one. */
     default String threadId() {
         return null;
-    }
-
-    /** Sequence of the most recent committed state baseline, or {@code 0} when unknown. */
-    default long lastCheckpointSeq() {
-        return 0;
-    }
-
-    /** Sequence of the most recent {@code run/start}, or {@code 0} when unknown. */
-    default long lastRunStartSeq() {
-        return 0;
     }
 
     /** A runtime observation that does not occupy a recoverable log position. */
@@ -96,6 +78,19 @@ public interface ThreadJournal {
      * recorder; this lets a host observe the closing writes too.
      */
     default void registerExportSink(JournalExportSink sink) {}
+
+    /**
+     * Whether this journal drives export itself through {@link #requestExport()}. When true the
+     * caller must not create an exporter: it registers the sink with {@link #registerExportSink}
+     * and relies on {@link #requestExport()} instead, so the invocation journal and the settlement
+     * journal share one serialized path and one cursor.
+     */
+    default boolean ownsExport() {
+        return false;
+    }
+
+    /** Requests an asynchronous export drain; no-op for journals that do not own export. */
+    default void requestExport() {}
 
     default long exportCursor(String sink) {
         return 0;

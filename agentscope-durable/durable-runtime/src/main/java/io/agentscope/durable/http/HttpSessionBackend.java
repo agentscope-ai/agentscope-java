@@ -83,13 +83,22 @@ import io.agentscope.durable.TurnTaskGraph;
 import io.agentscope.durable.store.ObjectStore.Reference;
 import java.net.URI;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 public final class HttpSessionBackend implements SessionBackend {
     private final DurableHttp transport;
+    private final Map<ThreadKey, List<Runnable>> threadCloseHooks = new ConcurrentHashMap<>();
+    private final Map<SessionKey, List<Runnable>> sessionCloseHooks = new ConcurrentHashMap<>();
+    private final Object closeHookLock = new Object();
+    private final Set<String> closedScopes = ConcurrentHashMap.newKeySet();
 
     public HttpSessionBackend(URI endpoint) {
         this(new DurableHttp(endpoint));
@@ -176,12 +185,84 @@ public final class HttpSessionBackend implements SessionBackend {
 
     @Override
     public SessionView closeSession(SessionKey key) {
-        return as(call("closeSession", "session", key), SessionView.class);
+        var result = as(call("closeSession", "session", key), SessionView.class);
+        List<Runnable> sessionHooks;
+        var threadHooks = new ArrayList<Runnable>();
+        synchronized (closeHookLock) {
+            closedScopes.add(sessionScope(key));
+            sessionHooks = sessionCloseHooks.remove(key);
+            for (var thread : List.copyOf(threadCloseHooks.keySet()))
+                if (key.equals(thread.session())) {
+                    closedScopes.add(threadScope(thread));
+                    var removed = threadCloseHooks.remove(thread);
+                    if (removed != null) threadHooks.addAll(removed);
+                }
+        }
+        // Host cleanup is local; run it only after the remote close succeeds.
+        runHooks(sessionHooks);
+        runHooks(threadHooks);
+        return result;
     }
 
     @Override
     public ThreadView closeThread(ThreadKey key) {
-        return as(call("closeThread", "thread", key), ThreadView.class);
+        var result = as(call("closeThread", "thread", key), ThreadView.class);
+        List<Runnable> hooks;
+        synchronized (closeHookLock) {
+            closedScopes.add(threadScope(key));
+            hooks = threadCloseHooks.remove(key);
+        }
+        runHooks(hooks);
+        return result;
+    }
+
+    @Override
+    public void onThreadClosed(ThreadKey thread, Runnable cleanup) {
+        if (thread == null || cleanup == null) return;
+        boolean closed;
+        synchronized (closeHookLock) {
+            closed = closedScopes.contains(threadScope(thread));
+            if (!closed)
+                threadCloseHooks
+                        .computeIfAbsent(thread, k -> new CopyOnWriteArrayList<>())
+                        .add(cleanup);
+        }
+        // A close that already committed must run the late registration immediately; otherwise the
+        // hook would stay in the map forever and keep its coordinator reachable.
+        if (closed) runHooks(List.of(cleanup));
+    }
+
+    @Override
+    public void onSessionClosed(SessionKey session, Runnable cleanup) {
+        if (session == null || cleanup == null) return;
+        boolean closed;
+        synchronized (closeHookLock) {
+            closed = closedScopes.contains(sessionScope(session));
+            if (!closed)
+                sessionCloseHooks
+                        .computeIfAbsent(session, k -> new CopyOnWriteArrayList<>())
+                        .add(cleanup);
+        }
+        if (closed) runHooks(List.of(cleanup));
+    }
+
+    private static String threadScope(ThreadKey thread) {
+        return "t:" + thread.storageKey();
+    }
+
+    private static String sessionScope(SessionKey session) {
+        return "s:" + session.storageKey();
+    }
+
+    private static void runHooks(List<Runnable> hooks) {
+        if (hooks == null) return;
+        for (var hook : hooks) {
+            try {
+                hook.run();
+            } catch (RuntimeException ignored) {
+                // Host cleanup is best effort; the remote close already succeeded.
+            }
+        }
     }
 
     @Override
