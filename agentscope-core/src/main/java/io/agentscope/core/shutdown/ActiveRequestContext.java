@@ -51,8 +51,8 @@ final class ActiveRequestContext {
     private volatile AgentState boundState;
 
     /** IDs of the input messages accepted by this request, in caller order. */
-    // A timeout can precede input binding. Only older checkpoints use null.
-    private volatile List<String> inputMessageIds = List.of();
+    // Null means this call has not completed pre-call processing; empty is a bound batch.
+    private volatile List<String> inputMessageIds;
 
     ActiveRequestContext(String requestId, ShutdownStateSaver saver, RunControl control) {
         this.requestId = requestId;
@@ -78,8 +78,8 @@ final class ActiveRequestContext {
     /**
      * Capture the current request inputs so a shutdown checkpoint can identify a true retry.
      *
-     * <p>The list is replaced as lifecycle hooks refine the accepted inputs. Null message IDs are
-     * retained deliberately: they make the checkpoint non-deduplicable instead of falling back to
+     * <p>Capture the pre-hook batch when input binding completes. Null message IDs are retained
+     * deliberately: they make the checkpoint non-deduplicable instead of falling back to
      * content comparison and accidentally dropping a distinct multimodal or batched request.
      */
     void bindInputs(List<Msg> inputs) {
@@ -103,7 +103,10 @@ final class ActiveRequestContext {
         if (state == null) return;
         // Native sessions persist this flag through their owning recorder's final checkpoint.
         // A missing standalone saver must not suppress the runtime interruption marker.
-        state.setShutdownInputMessageIds(inputMessageIds);
+        List<String> boundIds = inputMessageIds;
+        if (boundIds != null || !state.isShutdownInterrupted()) {
+            state.setShutdownInputMessageIds(boundIds);
+        }
         state.setShutdownInterrupted(true);
         if (saver == null) return;
         try {

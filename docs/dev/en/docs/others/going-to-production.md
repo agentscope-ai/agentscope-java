@@ -402,7 +402,7 @@ Pulling the single-component picks above into one table:
 | Observability | `OtelTracingMiddleware` + OpenTelemetry SDK + OTLP exporter |
 | Rate limiting | custom `MiddlewareBase` (onModelCall); see [Middleware — Rate-limit middleware](/dev/en/docs/building-blocks/middleware#rate-limit-middleware) |
 
-After a shutdown interruption, recovery drops incoming messages as a retry only when their ordered message IDs are non-blank and match the saved input IDs already present in the restored conversation. Older checkpoints without saved input IDs keep the incoming messages.
+After a shutdown interruption, recovery deduplicates unchanged caller messages only when their ordered, non-blank IDs match the checkpoint and the messages are already present in the restored conversation. Pre-call hook additions or replacements are not discarded. A shutdown before the retry finishes its pre-call hooks preserves the earlier retry marker. If the checkpoint lacks reliable caller IDs, recovery keeps the incoming messages.
 
 ## 7. A complete production builder template
 

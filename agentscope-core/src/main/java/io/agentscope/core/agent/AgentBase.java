@@ -477,7 +477,7 @@ public abstract class AgentBase implements Agent {
                                                                             shutdown
                                                                                     .bindRequestInputs(
                                                                                             requestId,
-                                                                                            finalInputs);
+                                                                                            acceptedInputs);
                                                                             return doCallFn.apply(
                                                                                     finalInputs);
                                                                         })

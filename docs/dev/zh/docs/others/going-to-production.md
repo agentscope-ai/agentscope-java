@@ -403,7 +403,7 @@ HarnessAgent.builder()
 | 可观测 | `OtelTracingMiddleware` + OpenTelemetry SDK + OTLP exporter |
 | 限流 | 自写 `MiddlewareBase`（onModelCall）；参考 [Middleware — 限速 middleware](/dev/zh/docs/building-blocks/middleware#限速-middleware) |
 
-优雅停机中断后，只有新输入的消息 ID 均非空白、顺序与检查点记录一致，且这些消息已存在于恢复的会话历史中，才会将输入视为重试并去重。旧检查点没有保存输入 ID 时，会保留新输入。
+优雅停机中断后，仅当调用方消息的非空白 ID 顺序与检查点一致，且未改变的消息已存在于恢复的会话历史中时，才会去重。调用前钩子新增或替换的消息会保留。如果重试在调用前钩子执行完毕之前再次中断，则保留上一次的重试标记。检查点缺少可靠的调用方消息 ID 时，会保留新输入。
 
 ## 7. 一个完整的生产 builder 模板
 

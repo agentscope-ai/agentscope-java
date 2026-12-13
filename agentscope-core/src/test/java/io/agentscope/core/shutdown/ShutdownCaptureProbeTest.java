@@ -44,9 +44,11 @@ import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
@@ -54,8 +56,21 @@ import reactor.core.publisher.Mono;
 
 class ShutdownCaptureProbeTest {
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void timedShutdownRecordsIdentityAndRestoredCallDoesNotDropNewInput(boolean same)
+    @CsvSource({
+        "false, none, false, false",
+        "true, none, false, false",
+        "true, append, false, false",
+        "true, append, false, true",
+        "true, replace, false, false",
+        "true, none, true, false",
+        "false, none, true, false"
+    })
+    void timedShutdownRecordsIdentityAndRestoredCallDoesNotDropNewInput(
+            boolean same,
+            String hookMode,
+            boolean interruptRecovery,
+            boolean stream,
+            @TempDir Path dir)
             throws Exception {
         var mgr = GracefulShutdownManager.getInstance();
         mgr.resetForTesting();
@@ -78,7 +93,33 @@ class ShutdownCaptureProbeTest {
                 };
         var runtime =
                 RuntimeContext.builder().userId("local-owner").sessionId("local-session").build();
-        var old = ReActAgent.builder().name("probe").model(first).build();
+        var sequence = new AtomicInteger();
+        Hook enrichment =
+                new Hook() {
+                    @Override
+                    public <T extends HookEvent> Mono<T> onEvent(T event) {
+                        if (!(event instanceof PreCallEvent preCall)) return Mono.just(event);
+                        if ("replace".equals(hookMode) && sequence.incrementAndGet() > 1) {
+                            var messages = preCall.getInputMessages();
+                            messages.set(
+                                    messages.size() - 1, input("request-first", "TRANSFORMED"));
+                        }
+                        if ("append".equals(hookMode)) {
+                            preCall.getInputMessages()
+                                    .add(
+                                            Msg.builder()
+                                                    .id("context-" + sequence.incrementAndGet())
+                                                    .role(MsgRole.ASSISTANT)
+                                                    .content(
+                                                            TextBlock.builder()
+                                                                    .text("CONTEXT")
+                                                                    .build())
+                                                    .build());
+                        }
+                        return Mono.just(event);
+                    }
+                };
+        var old = ReActAgent.builder().name("probe").hook(enrichment).model(first).build();
         mgr.bindStateSaver(
                 old,
                 state -> {
@@ -95,7 +136,6 @@ class ShutdownCaptureProbeTest {
             reached.get(6, TimeUnit.SECONDS);
             assertTrue(mgr.performGracefulShutdown());
             var snapshot = mapper.readValue(persisted.get(6, TimeUnit.SECONDS), AgentState.class);
-            assertEquals(List.of("request-first"), snapshot.getShutdownInputMessageIds());
             assertTrue(snapshot.isShutdownInterrupted());
             assertEquals(
                     List.of("FIRST"),
@@ -105,33 +145,107 @@ class ShutdownCaptureProbeTest {
                             .toList());
             task.dispose();
             mgr.resetForTesting();
-            var store = new InMemoryAgentStateStore();
+            var store = new JsonFileAgentStateStore(dir);
             store.save("local-owner", "local-session", "agent_state", snapshot);
+            if (interruptRecovery) {
+                mgr.setConfig(
+                        new GracefulShutdownConfig(
+                                Duration.ofMillis(100), PartialReasoningPolicy.SAVE));
+                var hookReached = new CompletableFuture<Void>();
+                var secondSave = new CompletableFuture<byte[]>();
+                Hook blockingHook =
+                        new Hook() {
+                            @Override
+                            public <T extends HookEvent> Mono<T> onEvent(T event) {
+                                if (!(event instanceof PreCallEvent)) return Mono.just(event);
+                                return Mono.defer(
+                                        () -> {
+                                            hookReached.complete(null);
+                                            return Mono.never();
+                                        });
+                            }
+                        };
+                try (var second =
+                        ReActAgent.builder()
+                                .name("probe")
+                                .stateStore(store)
+                                .hook(blockingHook)
+                                .model(new MockModel("unused"))
+                                .build()) {
+                    mgr.bindStateSaver(
+                            second,
+                            state -> {
+                                try {
+                                    secondSave.complete(mapper.writeValueAsBytes(state));
+                                } catch (Exception err) {
+                                    secondSave.completeExceptionally(err);
+                                }
+                            });
+                    var retry =
+                            second.call(
+                                            List.of(input("request-first", "FIRST")),
+                                            RuntimeContext.builder()
+                                                    .userId("local-owner")
+                                                    .sessionId("local-session")
+                                                    .build())
+                                    .subscribe(x -> {}, x -> {});
+                    try {
+                        hookReached.get(6, TimeUnit.SECONDS);
+                        assertTrue(mgr.performGracefulShutdown());
+                        snapshot =
+                                mapper.readValue(
+                                        secondSave.get(6, TimeUnit.SECONDS), AgentState.class);
+                    } finally {
+                        retry.dispose();
+                    }
+                }
+                mgr.resetForTesting();
+                store.save("local-owner", "local-session", "agent_state", snapshot);
+            }
             var next = new MockModel("OK");
-            var replacement =
-                    ReActAgent.builder().name("probe").stateStore(store).model(next).build();
-            var restored =
-                    RuntimeContext.builder()
-                            .userId("local-owner")
-                            .sessionId("local-session")
-                            .build();
-            assertNotNull(
-                    replacement
-                            .call(
-                                    List.of(
-                                            same
-                                                    ? input("request-first", "FIRST")
-                                                    : input("request-second", "SECOND")),
-                                    restored)
-                            .block(Duration.ofSeconds(6)));
-            var seen =
-                    next.getLastMessages().stream()
-                            .filter(x -> x.getRole() == MsgRole.USER)
-                            .map(Msg::getTextContent)
-                            .toList();
-            System.out.printf("actual timed shutdown, duplicate=%s, model input=%s%n", same, seen);
-            assertEquals(same ? List.of("FIRST") : List.of("FIRST", "SECOND"), seen);
-            replacement.close();
+            try (var replacement =
+                    ReActAgent.builder()
+                            .name("probe")
+                            .stateStore(store)
+                            .hook(enrichment)
+                            .model(next)
+                            .build()) {
+                var restored =
+                        RuntimeContext.builder()
+                                .userId("local-owner")
+                                .sessionId("local-session")
+                                .build();
+                var message =
+                        same ? input("request-first", "FIRST") : input("request-second", "SECOND");
+                if (stream) {
+                    assertNotNull(
+                            replacement
+                                    .streamEvents(List.of(message), restored)
+                                    .collectList()
+                                    .block(Duration.ofSeconds(6)));
+                } else {
+                    assertNotNull(
+                            replacement
+                                    .call(List.of(message), restored)
+                                    .block(Duration.ofSeconds(6)));
+                }
+                var seen =
+                        next.getLastMessages().stream()
+                                .filter(x -> x.getRole() == MsgRole.USER)
+                                .map(Msg::getTextContent)
+                                .toList();
+                var expected =
+                        "replace".equals(hookMode)
+                                ? List.of("FIRST", "TRANSFORMED")
+                                : same ? List.of("FIRST") : List.of("FIRST", "SECOND");
+                assertEquals(expected, seen);
+                if ("append".equals(hookMode)) {
+                    assertTrue(
+                            next.getLastMessages().stream()
+                                    .anyMatch(m -> "context-2".equals(m.getId())));
+                }
+            }
+            assertEquals(List.of("request-first"), snapshot.getShutdownInputMessageIds());
         } finally {
             task.dispose();
             old.close();
