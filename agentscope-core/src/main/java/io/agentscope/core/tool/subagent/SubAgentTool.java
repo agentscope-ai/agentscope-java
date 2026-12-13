@@ -23,6 +23,7 @@ import io.agentscope.core.agent.Event;
 import io.agentscope.core.agent.ExecutionIdentity;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.agent.StreamOptions;
+import io.agentscope.core.agent.ThreadKey;
 import io.agentscope.core.journal.InvocationRecorder;
 import io.agentscope.core.journal.JournalExportSink;
 import io.agentscope.core.journal.ModelInvocation;
@@ -238,13 +239,34 @@ public class SubAgentTool implements AgentTool {
      * id. Calls without a usable parent id retain the historical random-id behavior because they
      * cannot be correlated safely.
      */
-    private static String inputMessageId(ToolCallParam param, String sessionId, String message) {
+    static String inputMessageId(ToolCallParam param, String sessionId, String message) {
         var toolCall = param.getToolUseBlock();
-        if (toolCall == null || toolCall.getId() == null || toolCall.getId().isBlank()) {
+        RuntimeContext parent = param.getRuntimeContext();
+        ThreadKey parentThread = null;
+        if (parent != null
+                && parent.get(ExecutionIdentity.CONTEXT_KEY)
+                        instanceof ExecutionIdentity identity) {
+            parentThread =
+                    new ThreadKey(
+                            parent.getUserId(),
+                            identity.agentId(),
+                            identity.sessionId(),
+                            identity.threadId());
+        } else if (parent != null && param.getAgent() instanceof ReActAgent agent) {
+            parentThread = agent.threadKey(parent);
+        }
+        if (parentThread == null
+                || toolCall == null
+                || toolCall.getId() == null
+                || toolCall.getId().isBlank()) {
             return UUID.randomUUID().toString();
         }
 
-        StringBuilder identity = new StringBuilder("subagent-input-v1");
+        StringBuilder identity = new StringBuilder("subagent-input-v2");
+        appendIdentityPart(identity, parentThread.userId());
+        appendIdentityPart(identity, parentThread.agentId());
+        appendIdentityPart(identity, parentThread.sessionId());
+        appendIdentityPart(identity, parentThread.threadId());
         appendIdentityPart(identity, toolCall.getName());
         appendIdentityPart(identity, toolCall.getId());
         appendIdentityPart(identity, sessionId);
@@ -339,6 +361,7 @@ public class SubAgentTool implements AgentTool {
         live.setCurIter(loaded.getCurIter());
         live.setShutdownInterrupted(loaded.isShutdownInterrupted());
         live.setShutdownInputMessageIds(loaded.getShutdownInputMessageIds());
+        live.setShutdownAppliedInputMessages(loaded.getShutdownAppliedInputMessages());
         live.getToolContext().setActivatedGroups(loaded.getToolContext().getActivatedGroups());
     }
 

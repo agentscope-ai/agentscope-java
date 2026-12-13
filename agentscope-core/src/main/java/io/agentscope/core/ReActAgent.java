@@ -584,6 +584,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 .curIter(state.getCurIter())
                 .shutdownInterrupted(state.isShutdownInterrupted())
                 .shutdownInputMessageIds(state.getShutdownInputMessageIds())
+                .shutdownAppliedInputMessages(state.getShutdownAppliedInputMessages())
                 .permissionContext(state.getPermissionContext())
                 .toolContext(state.getToolContext())
                 .tasksContext(state.getTasksContext())
@@ -1254,10 +1255,21 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
     }
 
     @Override
+    protected void bindShutdownInputs(Object scope, String requestId, List<Msg> inputs) {
+        if (scope instanceof CallExecution execution) {
+            execution.shutdownRequestId = requestId;
+            shutdownManager.bindPendingRequestInputs(requestId, execution.preHookInputs);
+        } else {
+            super.bindShutdownInputs(scope, requestId, inputs);
+        }
+    }
+
+    @Override
     protected List<Msg> inputsForCall(Object scope, List<Msg> inputs) {
         if (!(scope instanceof CallExecution ce)) return inputs;
         var recorder = InvocationRecorder.from(ce.rc);
         List<Msg> candidates = inputs == null ? List.of() : inputs;
+        ce.preHookInputs = candidates;
         if (recorder != null) {
             Set<String> accepted = recorder.acceptedMessageIds();
             candidates =
@@ -1265,7 +1277,6 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                             .filter(message -> !accepted.contains(message.getId()))
                             .toList();
         }
-        ce.preHookInputs = candidates;
         return candidates;
     }
 
@@ -2591,6 +2602,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         /** Accepted inputs before pre-call hooks inject or transform messages. */
         List<Msg> preHookInputs = List.of();
 
+        String shutdownRequestId;
+        List<Msg> restoredRetryInputs = List.of();
+
         /**
          * Per-call event sink for {@code streamEvents}. Bound in {@link ReActAgent#doCall(List)}
          * from the per-subscription Reactor Context ({@code EVENT_SINK_KEY}) and read by
@@ -2718,42 +2732,53 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         private static boolean sameRetryMessage(Msg input, Msg saved) {
             // A reconstructed retry may have a fresh timestamp. Compare fields used by the
             // call, not the timestamp; a hook's changed payload with an old ID is not a retry.
-            return saved != null
-                    && Objects.equals(input.getId(), saved.getId())
-                    && input.getRole() == saved.getRole()
-                    && Objects.equals(input.getName(), saved.getName())
-                    && Objects.equals(input.getContent(), saved.getContent())
-                    && Objects.equals(input.getMetadata(), saved.getMetadata())
-                    && Objects.equals(input.getUsage(), saved.getUsage());
+            return input.equalsIgnoringTimestamp(saved);
         }
 
-        private static boolean containsInputsInOrder(List<Msg> inputs, List<Msg> context) {
-            if (inputs.isEmpty()) return true;
-            int matched = 0;
+        private static List<Msg> findInputsInOrder(List<Msg> inputs, List<Msg> context) {
+            if (inputs.isEmpty()) return List.of();
+            List<Msg> found = new ArrayList<>(inputs.size());
             for (Msg message : context) {
-                if (sameRetryMessage(inputs.get(matched), message) && ++matched == inputs.size()) {
-                    return true;
+                if (sameRetryMessage(inputs.get(found.size()), message)) {
+                    found.add(message);
+                    if (found.size() == inputs.size()) return found;
                 }
             }
-            return false;
+            return List.of();
         }
 
         private List<Msg> removePersistedRetryInputs(List<Msg> messages) {
-            if (!shutdownManager.checkAndClearShutdownInterruptedForState(state, preHookInputs)
-                    || !containsInputsInOrder(preHookInputs, state.contextMutable())) {
-                return messages;
-            }
-            // Only remove the matching caller messages, not additions or replacements by hooks.
-            List<Msg> remaining = new ArrayList<>(messages);
-            for (Msg input : preHookInputs) {
-                for (int i = 0; i < remaining.size(); i++) {
-                    if (sameRetryMessage(input, remaining.get(i))) {
-                        remaining.remove(i);
+            if (!shutdownManager.matchesShutdownInputs(state, preHookInputs)) return messages;
+            List<Msg> previous = state.getShutdownAppliedInputMessages();
+            if (previous == null) previous = preHookInputs;
+            restoredRetryInputs = findInputsInOrder(previous, state.contextMutable());
+            if (restoredRetryInputs.size() != previous.size()) return messages;
+            boolean[] used = new boolean[previous.size()];
+            List<Msg> remaining = new ArrayList<>(messages.size());
+            for (Msg message : messages) {
+                int i = 0;
+                for (; i < previous.size(); i++) {
+                    if (!used[i] && sameRetryMessage(message, previous.get(i))) {
+                        used[i] = true;
                         break;
                     }
                 }
+                if (i == previous.size()) remaining.add(message);
             }
             return remaining;
+        }
+
+        private void applyCallInputs(List<Msg> messages) {
+            List<Msg> applied = new ArrayList<>(restoredRetryInputs);
+            applied.addAll(messages);
+            shutdownManager.applyRequestInputs(
+                    shutdownRequestId,
+                    preHookInputs,
+                    applied,
+                    () -> {
+                        state.contextMutable().addAll(messages);
+                        shutdownManager.checkAndClearShutdownInterruptedForState(state);
+                    });
         }
 
         private Mono<Msg> doCallInner(List<Msg> msgs) {
@@ -3285,7 +3310,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 publishEvent(new ExternalExecutionResultEvent(replyId, results));
                 clearPendingRequestReplyId(Msg.METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID);
             }
-            state.contextMutable().addAll(msgsToPersist);
+            applyCallInputs(msgsToPersist);
             // Capture the acting continuation before the next iteration advances its Step.
             // The host commits this checkpoint with result application, never just receipt.
             var recorder = InvocationRecorder.from(rc);
@@ -3348,9 +3373,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * @param msgs The messages to add
          */
         private void addToContext(List<Msg> msgs) {
-            if (msgs != null) {
-                state.contextMutable().addAll(msgs);
-            }
+            applyCallInputs(msgs == null ? List.of() : msgs);
         }
 
         // ==================== Core ReAct Loop ====================

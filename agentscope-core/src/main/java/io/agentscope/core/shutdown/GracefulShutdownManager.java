@@ -165,6 +165,7 @@ public final class GracefulShutdownManager {
         if (state != null && state.isShutdownInterrupted()) {
             state.setShutdownInterrupted(false);
             state.setShutdownInputMessageIds(null);
+            state.setShutdownAppliedInputMessages(null);
             return true;
         }
         return false;
@@ -174,23 +175,25 @@ public final class GracefulShutdownManager {
      * Check whether the supplied inputs are an exact retry of the call interrupted by shutdown,
      * while consuming the interruption marker for this session.
      *
-     * <p>New checkpoints compare the complete ordered list of message IDs, so batches and
-     * multimodal messages are deduplicated without content inspection. Null or blank message IDs
-     * are never considered a match. If an older checkpoint has no captured ID list, consume the
-     * marker without dropping the current input.
+     * <p>This method checks the complete ordered list of caller IDs. It does not establish
+     * that the inputs are present in the saved context. Null or blank IDs never match.
      *
      * @param state the resolved state for the current call
      * @param inputs the inputs accepted for the recovery call
-     * @return true only when the recovery input should be discarded as a retry
+     * @return true if the ordered caller IDs match
      */
     public boolean checkAndClearShutdownInterruptedForState(AgentState state, List<Msg> inputs) {
+        boolean matches = matchesShutdownInputs(state, inputs);
+        checkAndClearShutdownInterruptedForState(state);
+        return matches;
+    }
+
+    /** Match caller identity without consuming the checkpoint before applying inputs. */
+    public boolean matchesShutdownInputs(AgentState state, List<Msg> inputs) {
         if (state == null || !state.isShutdownInterrupted()) {
             return false;
         }
-
         List<String> interruptedInputIds = state.getShutdownInputMessageIds();
-        state.setShutdownInterrupted(false);
-        state.setShutdownInputMessageIds(null);
 
         if (interruptedInputIds == null
                 || interruptedInputIds.stream().anyMatch(id -> id == null || id.isBlank())) {
@@ -200,7 +203,7 @@ public final class GracefulShutdownManager {
         return interruptedInputIds.equals(inputMessageIds(inputs));
     }
 
-    private static List<String> inputMessageIds(List<Msg> inputs) {
+    static List<String> inputMessageIds(List<Msg> inputs) {
         if (inputs == null) {
             return List.of();
         }
@@ -253,6 +256,19 @@ public final class GracefulShutdownManager {
     /** Bind the input messages currently accepted for an in-flight request. */
     public void bindRequestInputs(String requestId, List<Msg> inputs) {
         getActiveRequest(requestId).ifPresent(ctx -> ctx.bindInputs(inputs));
+    }
+
+    /** Bind caller identity without declaring that its messages have been applied. */
+    public void bindPendingRequestInputs(String requestId, List<Msg> inputs) {
+        getActiveRequest(requestId).ifPresent(ctx -> ctx.bindPendingInputs(inputs));
+    }
+
+    /** Apply a request's messages and publish its shutdown evidence as one operation. */
+    public void applyRequestInputs(
+            String requestId, List<Msg> inputs, List<Msg> applied, Runnable apply) {
+        var request = getActiveRequest(requestId);
+        if (request.isPresent()) request.get().applyInputs(inputs, applied, apply);
+        else apply.run();
     }
 
     public void unregisterRequest(String requestId) {

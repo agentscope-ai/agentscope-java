@@ -61,15 +61,19 @@ class PendingParentProbeTest {
         var payload = Map.<String, Object>of("session_id", "child-s", "message", "FIRST");
         var first =
                 ToolUseBlock.builder().name(tool.getName()).id("saved-call").input(payload).build();
-        assertNotNull(
-                tool.callAsync(
-                                ToolCallParam.builder()
-                                        .toolUseBlock(first)
-                                        .input(payload)
-                                        .runtimeContext(rc)
-                                        .emitter(mock(ToolEmitter.class))
-                                        .build())
-                        .block(Duration.ofSeconds(5)));
+        try (var firstParent =
+                ReActAgent.builder().name("parent").model(new MockModel("unused")).build()) {
+            assertNotNull(
+                    tool.callAsync(
+                                    ToolCallParam.builder()
+                                            .toolUseBlock(first)
+                                            .input(payload)
+                                            .agent(firstParent)
+                                            .runtimeContext(rc)
+                                            .emitter(mock(ToolEmitter.class))
+                                            .build())
+                            .block(Duration.ofSeconds(5)));
+        }
         var original =
                 store.get("real-owner", "child-s", "agent_state", AgentState.class).orElseThrow();
         var originalId =
@@ -131,9 +135,10 @@ class PendingParentProbeTest {
                         .filter(m -> m.getRole() == MsgRole.USER)
                         .map(Msg::getTextContent)
                         .toList();
-        System.out.printf(
-                "persisted parent block same=%s, actual child model input=%s%n", same, seen);
-        assertEquals(same ? List.of("FIRST") : List.of("FIRST", "FIRST"), seen);
+        assertEquals(
+                same ? List.of("FIRST") : List.of("FIRST", "FIRST"),
+                seen,
+                "child model inputs after parent replay (same tool call: " + same + ")");
         var other =
                 replayStore
                         .get("other-owner", "child-s", "agent_state", AgentState.class)

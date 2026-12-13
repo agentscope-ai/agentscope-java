@@ -437,6 +437,11 @@ public abstract class AgentBase implements Agent {
                 });
     }
 
+    /** Register accepted inputs for shutdown; agents may defer capture until actually applied. */
+    protected void bindShutdownInputs(Object scope, String requestId, List<Msg> inputs) {
+        GracefulShutdownManager.getInstance().bindRequestInputs(requestId, inputs);
+    }
+
     /**
      * Runs before completion/error is delivered, including subscriber cancellation. On
      * cancellation ({@code status} {@code "cancelled"}) the same-key call gate stays held until the
@@ -474,10 +479,10 @@ public abstract class AgentBase implements Agent {
                                                         ? notifyPreCall(acceptedInputs, scope)
                                                                 .flatMap(
                                                                         finalInputs -> {
-                                                                            shutdown
-                                                                                    .bindRequestInputs(
-                                                                                            requestId,
-                                                                                            acceptedInputs);
+                                                                            bindShutdownInputs(
+                                                                                    scope,
+                                                                                    requestId,
+                                                                                    acceptedInputs);
                                                                             return doCallFn.apply(
                                                                                     finalInputs);
                                                                         })

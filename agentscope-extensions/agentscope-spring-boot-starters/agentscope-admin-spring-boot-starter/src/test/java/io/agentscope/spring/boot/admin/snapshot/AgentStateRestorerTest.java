@@ -71,6 +71,7 @@ class AgentStateRestorerTest {
                         .sessionId("sess-1")
                         .shutdownInterrupted(true)
                         .shutdownInputMessageIds(List.of(interruptedInput.getId()))
+                        .shutdownAppliedInputMessages(List.of(interruptedInput))
                         .build();
         AgentState live =
                 AgentState.builder()
@@ -81,6 +82,7 @@ class AgentStateRestorerTest {
         AgentStateRestorer.restore(live, snapshot.toJson());
 
         assertThat(live.getShutdownInputMessageIds()).containsExactly(interruptedInput.getId());
+        assertThat(live.getShutdownAppliedInputMessages()).containsExactly(interruptedInput);
         assertThat(
                         GracefulShutdownManager.getInstance()
                                 .checkAndClearShutdownInterruptedForState(
@@ -88,6 +90,7 @@ class AgentStateRestorerTest {
                 .isTrue();
         assertThat(live.isShutdownInterrupted()).isFalse();
         assertThat(live.getShutdownInputMessageIds()).isNull();
+        assertThat(live.getShutdownAppliedInputMessages()).isNull();
     }
 
     @Test

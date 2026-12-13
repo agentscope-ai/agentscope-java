@@ -22,6 +22,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.ReActAgent;
+import io.agentscope.core.agent.ExecutionIdentity;
+import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
@@ -222,17 +224,29 @@ class SubAgentToolStateRecoveryTest {
                         .input(Map.of("message", "original request"))
                         .build();
 
-        toolkit.callTool(ToolCallParam.builder().toolUseBlock(parentCall).build())
+        toolkit.callTool(
+                        ToolCallParam.builder()
+                                .runtimeContext(parent("parent-session", "run-1"))
+                                .toolUseBlock(parentCall)
+                                .build())
                 .block(Duration.ofSeconds(5));
         Msg first = inputWithText(savedState(store), "effective request 1");
         saveInterruptedState(store, SESSION_ID, first);
 
-        toolkit.callTool(ToolCallParam.builder().toolUseBlock(parentCall).build())
+        toolkit.callTool(
+                        ToolCallParam.builder()
+                                .runtimeContext(parent("parent-session", "run-1"))
+                                .toolUseBlock(parentCall)
+                                .build())
                 .block(Duration.ofSeconds(5));
         assertEquals(1, inputsWithText(model.receivedMessages, "effective request 1").size());
 
         rewrittenMessage.set("effective request 2");
-        toolkit.callTool(ToolCallParam.builder().toolUseBlock(parentCall).build())
+        toolkit.callTool(
+                        ToolCallParam.builder()
+                                .runtimeContext(parent("parent-session", "run-1"))
+                                .toolUseBlock(parentCall)
+                                .build())
                 .block(Duration.ofSeconds(5));
 
         Msg second = inputWithText(savedState(store), "effective request 2");
@@ -346,6 +360,7 @@ class SubAgentToolStateRecoveryTest {
             String sessionId, String message, String toolCallId) {
         Map<String, Object> input = Map.of("session_id", sessionId, "message", message);
         return ToolCallParam.builder()
+                .runtimeContext(parent("parent-session", "run-1"))
                 .toolUseBlock(
                         ToolUseBlock.builder()
                                 .id(toolCallId)
@@ -354,6 +369,46 @@ class SubAgentToolStateRecoveryTest {
                                 .build())
                 .input(input)
                 .build();
+    }
+
+    private static RuntimeContext parent(String session, String runId) {
+        return RuntimeContext.builder()
+                .sessionId(session)
+                .put(
+                        ExecutionIdentity.CONTEXT_KEY,
+                        new ExecutionIdentity("parent-agent", session, "main", null, runId))
+                .build();
+    }
+
+    @Test
+    void inputIdentityDependsOnParentThreadButNotExecutionRun() {
+        var call = ToolUseBlock.builder().id("call-1").name("child").build();
+        String first =
+                SubAgentTool.inputMessageId(
+                        ToolCallParam.builder()
+                                .runtimeContext(parent("one", "run-1"))
+                                .toolUseBlock(call)
+                                .build(),
+                        SESSION_ID,
+                        "input");
+        assertEquals(
+                first,
+                SubAgentTool.inputMessageId(
+                        ToolCallParam.builder()
+                                .runtimeContext(parent("one", "run-2"))
+                                .toolUseBlock(call)
+                                .build(),
+                        SESSION_ID,
+                        "input"));
+        assertNotEquals(
+                first,
+                SubAgentTool.inputMessageId(
+                        ToolCallParam.builder()
+                                .runtimeContext(parent("two", "run-3"))
+                                .toolUseBlock(call)
+                                .build(),
+                        SESSION_ID,
+                        "input"));
     }
 
     private static AgentState savedState(InMemoryAgentStateStore store) {
