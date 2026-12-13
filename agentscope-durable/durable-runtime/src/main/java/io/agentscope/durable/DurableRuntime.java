@@ -178,7 +178,7 @@ public final class DurableRuntime implements AutoCloseable {
     private final Duration leaseDuration;
     private final int parallelism;
     private final BiConsumer<SessionKey, Throwable> errors;
-    private final RecoveryPolicy recoveryPolicy;
+    private final Function<ThreadKey, DurableSettings> settings;
     private final Predicate<Throwable> retryableFailure;
     private final LiveEvents liveEvents;
     private final String owner = UUID.randomUUID().toString();
@@ -345,7 +345,7 @@ public final class DurableRuntime implements AutoCloseable {
         leaseDuration = b.leaseDuration;
         parallelism = b.parallelism;
         errors = b.errors;
-        recoveryPolicy = b.recoveryPolicy;
+        settings = b.settings;
         retryableFailure = b.retryableFailure;
         liveEvents = b.liveEvents;
         if (discoveryInterval.toMillis() < 1
@@ -1005,7 +1005,8 @@ public final class DurableRuntime implements AutoCloseable {
         }
     }
 
-    private ClaimOutcome claim(ThreadKey key, TurnDispatch dispatch, String claimId) {
+    private ClaimOutcome claim(
+            ThreadKey key, TurnDispatch dispatch, String claimId, RecoveryPolicy recoveryPolicy) {
         return dispatch == null
                 ? backend.claimOutcome(key, claimId, leaseDuration, recoveryPolicy)
                 : backend.claimOutcome(dispatch, claimId, leaseDuration, recoveryPolicy);
@@ -1014,11 +1015,13 @@ public final class DurableRuntime implements AutoCloseable {
     private void process(ThreadKey key, Active activeCall, TurnDispatch dispatch, Source source) {
         activeCall.thread = Thread.currentThread();
         String claimId = owner + ":" + UUID.randomUUID();
+        var policy = Objects.requireNonNull(settings.apply(key), "Missing Durable settings");
+        var recoveryPolicy = policy.recoveryPolicy();
         ClaimOutcome claimed;
         var claimEvent = TurnClaimEvent.start(dispatch, source);
         try {
             try {
-                claimed = claim(key, dispatch, claimId);
+                claimed = claim(key, dispatch, claimId, recoveryPolicy);
             } catch (DurableException error) {
                 if (dispatch != null && error.code() == DurableException.Code.NOT_FOUND) {
                     if (claimEvent != null)
@@ -1027,7 +1030,7 @@ public final class DurableRuntime implements AutoCloseable {
                     return;
                 }
                 if (error.code() != DurableException.Code.UNAVAILABLE) throw error;
-                claimed = claim(key, dispatch, claimId);
+                claimed = claim(key, dispatch, claimId, recoveryPolicy);
             }
         } catch (RuntimeException error) {
             if (claimEvent != null) claimEvent.commit();
@@ -1111,7 +1114,7 @@ public final class DurableRuntime implements AutoCloseable {
             if (frame.turn().status() == TurnStatus.PAUSING
                     || startupControl.status() == TurnStatus.PAUSING
                     || !accepting.get()) return;
-            context = context(activeCall, lease, frame);
+            context = context(activeCall, lease, frame, policy);
             if (frame.turn().cancellationRequested() || startupControl.cancellationRequested()) {
                 if (frame.tools().stream().allMatch(t -> t.result().state().terminal()))
                     adapter(frame.definition()).settle(context, TurnStatus.CANCELLED, null);
@@ -1167,7 +1170,7 @@ public final class DurableRuntime implements AutoCloseable {
                         }
                         var latest = backend.frame(lease);
                         if (recoveryStopped(latest.turn())) {
-                            context = context(activeCall, lease, latest);
+                            context = context(activeCall, lease, latest, policy);
                             settleFailure(latest, context);
                         }
                     } catch (Exception recordingError) {
@@ -1211,7 +1214,8 @@ public final class DurableRuntime implements AutoCloseable {
         return turn.recovery() != null && !turn.recovery().retryAllowed();
     }
 
-    private HarnessContext context(Active activeCall, Lease lease, Frame frame) {
+    private HarnessContext context(
+            Active activeCall, Lease lease, Frame frame, DurableSettings policy) {
         return new HarnessContext(
                 backend,
                 lease,
@@ -1219,7 +1223,8 @@ public final class DurableRuntime implements AutoCloseable {
                 liveEvents,
                 () -> !accepting.get(),
                 frame,
-                () -> observeControl(activeCall, lease));
+                () -> observeControl(activeCall, lease),
+                policy);
     }
 
     private void settleFailure(Frame frame, HarnessContext context) throws Exception {
@@ -1507,7 +1512,8 @@ public final class DurableRuntime implements AutoCloseable {
         private Duration observationInterval;
         private Duration observationRetryInterval;
         private Duration leaseDuration = Duration.ofSeconds(30);
-        private RecoveryPolicy recoveryPolicy = RecoveryPolicy.defaults();
+        private Function<ThreadKey, DurableSettings> settings =
+                key -> DurableSettings.builder().build();
         private Predicate<Throwable> retryableFailure = DurableRuntime::transientFailure;
         private LiveEvents liveEvents = LiveEvents.local();
         private int parallelism = 4;
@@ -1589,10 +1595,31 @@ public final class DurableRuntime implements AutoCloseable {
             return this;
         }
 
-        /** Frozen in each Turn on its first recorded failure; retries survive host replacement. */
-        public Builder recoveryPolicy(RecoveryPolicy value) {
-            recoveryPolicy = Objects.requireNonNull(value);
+        /** Set execution policies for all Threads on this host. */
+        public Builder settings(DurableSettings value) {
+            Objects.requireNonNull(value);
+            return settings(key -> value);
+        }
+
+        /** Resolve a policy snapshot per claim. The resolver must be safe for concurrent use. */
+        public Builder settings(Function<ThreadKey, DurableSettings> resolver) {
+            settings = Objects.requireNonNull(resolver);
             return this;
+        }
+
+        /** Override the current settings' recovery policy. The first recorded failure pins it. */
+        public Builder recoveryPolicy(RecoveryPolicy value) {
+            Objects.requireNonNull(value);
+            var previous = settings;
+            return settings(
+                    key -> {
+                        var current = previous.apply(key);
+                        return new DurableSettings(
+                                value,
+                                current.modelRetry(),
+                                current.maxModelCallsPerTurn(),
+                                current.maxTokensPerTurn());
+                    });
         }
 
         /** Pure host classification, for example provider-specific transient model failures. */

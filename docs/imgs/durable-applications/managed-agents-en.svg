@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="458" viewBox="0 0 1200 458" font-family="PingFang SC, Helvetica Neue, sans-serif" role="img" aria-labelledby="title">
+<title id="title">Managed platform, Session API and execution host</title>
+<defs>
+<marker id="navy" viewBox="0 0 10 10" refX="9.2" refY="5" markerWidth="5.3" markerHeight="5.3" orient="auto-start-reverse">
+<path d="M0 0 L10 5 L0 10 Z" fill="#365e78"/>
+</marker>
+<marker id="teal" viewBox="0 0 10 10" refX="9.2" refY="5" markerWidth="5.3" markerHeight="5.3" orient="auto-start-reverse">
+<path d="M0 0 L10 5 L0 10 Z" fill="#147268"/>
+</marker>
+</defs>
+<rect width="1200" height="458" fill="#fbfdfe"/>
+<rect x="260" y="16" width="918" height="234" fill="#edf4f9" stroke="#9ab6c7" stroke-width="1.7" rx="15"/>
+<text x="282" y="51" text-anchor="start" fill="#365e78" font-size="24" font-weight="670">Managed Agents</text>
+<text x="1154" y="49" text-anchor="end" fill="#365e78" font-size="17" font-weight="540">Multi-tenant platform</text>
+<rect x="19" y="77" width="153" height="60" fill="#fff" stroke="#9db5c5" stroke-width="1.7" rx="11"/>
+<text x="95.5" y="114" text-anchor="middle" fill="#1a394d" font-size="20" font-weight="650">Developers</text>
+<path d="M 173 107 H 282" stroke="#365e78" stroke-linejoin="round" fill="none" stroke-width="2.3" marker-end="url(#navy)" />
+<text x="215" y="96" text-anchor="middle" fill="#365e78" font-size="16" font-weight="540">Publish</text>
+<rect x="283" y="71" width="239" height="72" fill="#fff" stroke="#9db5c5" stroke-width="1.7" rx="11"/>
+<text x="402.5" y="105" text-anchor="middle" fill="#1a394d" font-size="20" font-weight="650">Agent versions</text>
+<text x="402.5" y="129" text-anchor="middle" fill="#4d687a" font-size="15" font-weight="500">Prompt · Model · Runtime</text>
+<rect x="541" y="71" width="305" height="72" fill="#fff" stroke="#9db5c5" stroke-width="1.7" rx="11"/>
+<text x="693.5" y="105" text-anchor="middle" fill="#1a394d" font-size="20" font-weight="650">Tool / Skill / MCP</text>
+<text x="693.5" y="129" text-anchor="middle" fill="#4d687a" font-size="16" font-weight="500">Catalog · Versions · Routing</text>
+<rect x="865" y="71" width="289" height="72" fill="#fff" stroke="#9db5c5" stroke-width="1.7" rx="11"/>
+<text x="1009.5" y="105" text-anchor="middle" fill="#1a394d" font-size="20" font-weight="650">Access control</text>
+<text x="1009.5" y="129" text-anchor="middle" fill="#4d687a" font-size="15" font-weight="500">Members · Connections · Secrets</text>
+<rect x="19" y="175" width="153" height="58" fill="#fff" stroke="#9db5c5" stroke-width="1.7" rx="11"/>
+<text x="95.5" y="211" text-anchor="middle" fill="#1a394d" font-size="20" font-weight="650">Business app</text>
+<path d="M 174 204 H 281" stroke="#365e78" stroke-linejoin="round" fill="none" stroke-width="2.3" marker-end="url(#navy)" marker-start="url(#navy)"/>
+<text x="216" y="193" text-anchor="middle" fill="#365e78" font-size="15" font-weight="540">API</text>
+<rect x="283" y="178" width="871" height="52" fill="#e7f1f8" stroke="#97b5c8" stroke-width="1.7" rx="11"/>
+<text x="718.5" y="211" text-anchor="middle" fill="#1a394d" font-size="20" font-weight="650">Session directory    ·    Permissions    ·    Version selection    ·    Channels</text>
+<path d="M 403 144 V 176" stroke="#365e78" stroke-linejoin="round" fill="none" stroke-width="2.3" marker-end="url(#navy)" />
+<path d="M 694 144 V 176" stroke="#365e78" stroke-linejoin="round" fill="none" stroke-width="2.3" marker-end="url(#navy)" />
+<path d="M 1009 144 V 176" stroke="#365e78" stroke-linejoin="round" fill="none" stroke-width="2.3" marker-end="url(#navy)" />
+<path d="M 1009 232 V 349" stroke="#147268" stroke-linejoin="round" fill="none" stroke-width="2.3" marker-end="url(#teal)" marker-start="url(#teal)"/>
+<text x="991" y="287" text-anchor="end" fill="#147268" font-size="18" font-weight="650">Session API</text>
+<text x="991" y="310" text-anchor="end" fill="#147268" font-size="16" font-weight="520">Submit / Control / Subscribe</text>
+<rect x="19" y="350" width="181" height="82" fill="#fff" stroke="#9db5c5" stroke-width="1.7" rx="11"/>
+<text x="109.5" y="389" text-anchor="middle" fill="#1a394d" font-size="20" font-weight="650">Tools / Sandbox</text>
+<text x="109.5" y="413" text-anchor="middle" fill="#4d687a" font-size="16" font-weight="500">Local or remote</text>
+<rect x="304" y="350" width="330" height="82" fill="#e4f3ef" stroke="#8ab9b0" stroke-width="1.7" rx="11"/>
+<text x="469" y="389" text-anchor="middle" fill="#105f58" font-size="20" font-weight="650">Execution host</text>
+<text x="469" y="413" text-anchor="middle" fill="#36655f" font-size="16" font-weight="500">Harness + Adapter</text>
+<path d="M 303 390 H 202" stroke="#365e78" stroke-linejoin="round" fill="none" stroke-width="2.3" marker-end="url(#navy)" />
+<text x="253" y="379" text-anchor="middle" fill="#365e78" font-size="16" font-weight="540">Invoke</text>
+<rect x="847" y="350" width="331" height="82" fill="#10645e" stroke="#10645e" stroke-width="1.7" rx="11"/>
+<text x="1012.5" y="389" text-anchor="middle" fill="#fff" font-size="24" font-weight="650">Durable Runtime</text>
+<text x="1012.5" y="413" text-anchor="middle" fill="#e0f5ef" font-size="16" font-weight="500">Session · Thread · Turn</text>
+<path d="M 636 391 H 845" stroke="#147268" stroke-linejoin="round" fill="none" stroke-width="2.3" marker-end="url(#teal)" marker-start="url(#teal)"/>
+<text x="740" y="378" text-anchor="middle" fill="#147268" font-size="18" font-weight="650">Scheduling</text>
+<text x="740" y="417" text-anchor="middle" fill="#147268" font-size="16" font-weight="540">Claim / Report</text>
+</svg>

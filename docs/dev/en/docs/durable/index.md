@@ -1,89 +1,103 @@
 ---
-title: Durable Overview
-sidebarTitle: Overview
-description: Learn when to use Durable and how AgentScope carries work across requests, approvals, tool execution and service restarts.
+title: "Overview"
+description: "Understand AgentScope Durable’s architecture, task controls and recovery model, and how Sessions, Threads, Turns, Runs and Steps relate."
 zh_link: /dev/zh/docs/durable/index
 ---
 
-An agent can look up an order in seconds. Investigating a duplicate charge might involve two payment systems, a finance review and a reply to the customer the next day. The customer may close the page and the service may be redeployed in the meantime. AgentScope Durable gives each accepted task a persistent identity, a **Turn**. The application can return its ID immediately and use it later to check progress, add instructions, answer an approval or retrieve the result.
+AgentScope Durable adds durable execution to Harness. Once accepted, a request becomes a **Turn** that the application can query and control independently. Durable records its progress, wait conditions and received results. Clients can disconnect and return to the same task. A compatible instance can take over after the original agent process exits.
 
-## When to use Durable
+## Architecture
 
-Ask **who will finish the task after the request ends or the process exits**. A brief refund operation might need approval tomorrow. A lengthy analysis might already have a workflow engine responsible for finishing it.
+Durable can run inside the application process. `HarnessAgent` handles model reasoning, tool selection and permission checks. `DurableRuntime` accepts and schedules Turns and persists execution records through `SessionBackend`. `AgentScopeAdapter` connects the two. It builds the agent from the definition bound to its Thread and connects the native execution journal so the agent can continue from a committed position.
 
-| What the application needs | Layer to use | Entry point |
-| --- | --- | --- |
-| Reason, call tools, observe results and answer within one invocation | **Agent Loop**. The caller owns the invocation. | Configure a model and tools on `ReActAgent.builder()` and call `call(...)` or `streamEvents(...)`. |
-| Carry context across calls using a workspace, skills, plans, memory or subagents | **Harness**. The application decides when to invoke the agent again. | Configure `HarnessAgent.builder()` and its workspace. Pass caller and session identity through `RuntimeContext`. |
-| Accept work now, queue it, wait for people or tools, hand it to another instance and give clients a task they can control | **Durable**. The runtime schedules, waits and recovers on behalf of accepted Turns. | Register the existing agent and submit work with `session.submit(...)`. Save the returned Turn ID. |
+![Embedded architecture. DurableRuntime drives HarnessAgent through AgentScopeAdapter and persists progress through SessionBackend. HarnessAgent calls the model and runs local tools.](/imgs/durable-deployment/architecture-en.svg)
 
-An existing workflow engine can continue to drive Agent Loop or Harness if it owns the queue, wakeups, recovery and result delivery. Chat history helps an agent recall what a customer said. A refund in flight also needs an execution ID, a Turn to receive its result and a condition for resuming. Choose Durable when your application needs to track that work. [Agent Loop](/dev/en/docs/building-blocks/agent) · [Harness architecture](/dev/en/docs/harness/architecture) · [Quick Start](/dev/en/docs/durable/quickstart)
+1. **Admission and scheduling.** The application submits a request through a Session or Thread. It receives a Turn ID after the backend records the request. When capacity is available, the runtime claims ready work and invokes the agent through the adapter.
+2. **Reasoning and waiting.** The agent can perform multiple rounds of reasoning and tool calls. When execution requires approval, an external tool result or a signal, Durable saves the wait condition and recovery position. The host can release the invocation’s capacity for other ready tasks.
+3. **Resumption and completion.** Once the wait condition is satisfied and the Turn is ready, a compatible instance can claim it, deliver confirmed results to the agent and continue execution. Recovery requires access to the original backend, a compatible agent definition and the required tool environment.
 
-## Core architecture
+Harness can execute tools locally, and an executor can call an existing remote service. An optional **Brain / Hands deployment** isolates the tool environment or lets tool workers scale independently. In this configuration, Brain advances the Turn and Hands executes designated tools. Commands and results carry the same execution ID. [Separating Brain and Hands](/dev/en/docs/durable/deployment/brain-and-hands)
 
-Register an existing agent with `AgentScopeAdapter.forReAct(...)` or `forHarness(...)` to keep its model, instructions, tools and permissions. The API records accepted work in the **SessionBackend**. A **Brain** claims a ready Turn and drives the agent. **Hands** executes tools routed to it where their resources live. Start with these roles embedded in one process and SQLite for storage. Brains can share PostgreSQL when you need failover, and Hands can run in a private network or on dedicated compute. [Deployment architectures](/dev/en/docs/durable/deployment)
+![Optional Brain / Hands deployment. Brain dispatches a tool command to Hands, which returns the result under the same execution ID. A compatible Brain can take over the same Turn.](/imgs/durable-deployment/brain-and-hands-en.svg)
 
-```mermaid
-flowchart LR
-    App["Application"] <-->|Submit, observe, control| Api["Session API / HTTP host"]
-    Api <-->|Tasks and public events| Store[("SessionBackend")]
-    Brain["Brain · DurableRuntime"] <-->|Lease and checkpoints| Store
-    Brain <-->|Reasoning and permissions| Agent["AgentScope agent"]
-    Brain <-->|Tool calls and results| Hands["Hands · tool executor"]
-    Hands <-->|Start or query by execution ID| Tool["Sandbox / business tool"]
-```
+<span id="when-to-use-durable" />
 
-## Give an application task its own lifecycle
+## Core value
 
-Map a support ticket to a **Session**. Each **Thread** has its own context and queue. One submission creates a **Turn**. A **Run** records one invocation of the agent while carrying out that task. A replacement host may start a new Run, while the application continues to query the original Turn.
+Harness maintains the conversation context and drives the agent. Durable also records whether a request was accepted, whether an external operation has a result and whether the agent has applied it. Those records tell the application what to show after reconnection, where execution can resume and which external outcomes still need verification.
 
-```java
-// The runtime has a registered "orders" agent definition.
-var key = new SessionKey("support", "ticket-4821");
-var session = runtime.createSession(key, "orders");
-var turn = session.submit("message-17", "Check why order 4821 was charged twice.");
-var turnId = turn.turnId();
+The following sections describe reasoning, tools and collaboration with the native AgentScope adapter. See [Framework adapters](#framework-adapters) for other integrations.
 
-// A later request can read the original task from the same backend.
-var progress = runtime.getSession(key).getTurn(turnId).progress();
-```
+### What users can do
 
-If the submit response is lost, retry with the original request ID and input on the same Thread to find the accepted task. A service can submit text and a receipt image in a `DurableMessages.Input`, pass order IDs and amounts through a tool's argument schema, and read structured messages and tool results. For independent investigations, create separate Threads and select an agent definition for each. One can keep working while another waits for approval. [Execution model](/dev/en/docs/durable/core/execution-model) · [Public API and protocol adapters](/dev/en/docs/durable/core/public-api)
+- **Submit and reconnect.** Users can leave after submission and return to check progress, the reason for a wait or the final result. If the admission receipt is lost, retrying on the same Thread with the original request ID and input retrieves the accepted Turn.
+- **Guide current work and queue follow-ups.** Additional instructions can take effect at an execution boundary in the current Turn. A separate follow-up enters the queue and can be edited or withdrawn before it starts. [Multi-client collaboration](/dev/en/docs/durable/features/multi-client)
+- **Control execution.** Users can request a pause, resume or cancellation. A pause takes effect when the agent reaches a point where it can save progress and yield execution. Tools already dispatched may continue running. Once the Turn is paused, it waits for the user to resume it even if a result arrives.
+- **Approve work from another client.** Authorized users can review and answer a pending approval on another client. Durable links the decision to the original tool call, and participants can observe the subsequent progress of that Turn.
 
-## Recovery boundaries
+### What developers can do
 
-Suppose the service restarts while the model is generating a tool call. After the Brain's lease expires, a compatible instance can take over the same Turn. With a directly connected model, an uncommitted response may be generated again. A fully recorded response can be reused. For tools routed to Hands, Brain commits the tool intent and the native checkpoint together. A replacement can find the original execution ID, wait for its result or apply a result already on record. [Interruptions and recovery](/dev/en/docs/durable/recovery)
+- **Recover interrupted execution.** A compatible instance can reuse saved model decisions and tool results. If the outcome of an external operation is uncertain, the application can query the provider or ask an authorized operator to verify it before returning the confirmed result to the original call. [Interruption and recovery](/dev/en/docs/durable/features/interruption-recovery)
+- **Define recoverable tools.** Developers declare stages, wait conditions and deadlines. Durable saves stage progress and schedules work after a matching callback or timeout. The application can also persist business state for subsequent Turns. [Tool execution](/dev/en/docs/durable/features/tool-execution)
+- **Expose a consistent view of progress.** Clients can read a snapshot, subscribe to subsequent events and catch up on committed changes after a disconnect. The task graph exposes model calls, tool executions, delegations and blocking conditions. [Session events and reconnection](/dev/en/docs/durable/features/session-events)
+- **Track delegated work.** A parent task can wait for a subagent’s result or finish its current response and arrange a follow-up when a background job completes. Durable records the delegation and where to deliver the result so a replacement instance can locate the original task. [Subagents and background jobs](/dev/en/docs/durable/applications/super-agent)
 
-Transient failures can retry with the configured backoff. If a refund was sent but its receipt was lost, first query the payment provider for the original transaction. Resubmission is safe only if the provider treats the same identity idempotently. An unverifiable outcome stays `UNKNOWN`. Cancellation can stop further work. The application must reconcile a transfer that has already taken effect and perform any necessary compensation. [Retries and reconciliation](/dev/en/docs/durable/core/retry)
+## Core concepts
 
-## Put approval between a tool request and its execution
+Session, Thread and Turn identify the conversation, the context and the accepted request. The native AgentScope adapter also records the work performed as Runs and Steps.
 
-An orders agent can look up a charge directly while refunds require a supervisor. Set the refund tool's native permission rule to `ASK`. The application authorizes who can see the ticket and who may approve the amount. Register `AgentScopeToolHooks` when business rules need to adjust arguments, block a call or normalize its result. The adapter records the decision and effective arguments before approval or execution so recovery can reuse them. [Tool policies and result handling](/dev/en/docs/durable/core/async-tools)
+![A Session contains one or more Threads. Each Thread advances its Turns in order. A Turn may span multiple Runs, and every recorded Step belongs to one Run.](/imgs/durable-execution-model-en.svg)
 
-A supervisor returning the next day finds the original request with `turn.pendingInteractions()`. After checking authorization, the application submits the decision with `turn.respond(...)`. The agent invocation can be released while waiting. A tool that needs input from a customer's device can accept the client's result through `respondTool(...)`. For a business callback or deadline, a custom adapter can persist a `WaitCondition` and resume when a matching `turn.signal(...)` arrives or the deadline expires. [Approvals, external input and waits](/dev/en/docs/durable/core/interactions)
+- A **Session** is a business conversation identified by its namespace and `sessionId`. It contains a main Thread and any additional Threads the application creates. It exposes a public timeline for the conversation.
+- A **Thread** binds an agent definition to an independent conversation context and Turn queue. It advances Turns in order. While the head Turn waits or is paused, later Turns stay queued. Different Threads can progress concurrently.
+- A **Turn** is one complete, durably accepted task, identified by `turnId` for queries and control. It may span several rounds of model reasoning. A round can produce a direct reply or request one or more tools.
+- A **Run** is one actual invocation of the agent for a Turn. A queued Turn may have no Runs yet. Invoking the agent again after an interruption or wait creates another Run within the same Turn.
+- A **Step** identifies a unit of execution within a Run. It can be associated with a model request, tool calls or the application of a result. During recovery, one Step can deliver a saved tool result to the agent and a subsequent Step can call the model. The Step count can therefore differ from the model call count.
 
-## Run long tools where their resources live
+### Execution identity during recovery
 
-An agent might write a test script that needs half an hour in a sandbox inside a private network. Brain records the tool call and Hands starts the script in the authorized environment. If the sandbox and command records survive, a replacement worker can reconnect to the original command and return its result to the waiting Turn. Tool permissions govern the sandbox call. The sandbox configuration controls which files, networks and credentials the script can access. [Long-running tools](/dev/en/docs/durable/core/async-tools)
+| Object | Behavior during takeover |
+| --- | --- |
+| Session, Thread and Turn | Their identities and the Turn’s place in the queue are preserved. Reconnecting a client resumes observation of the original Turn. |
+| Run and Step | Invoking the agent on the replacement instance creates a new `runId`. Subsequent steps receive new `stepId` values. Previous Runs and Steps remain in the same Turn’s execution history. |
+| Tool call and external execution | The `callId` identifies the original tool call. An operation dispatched to an executor has an `executionId`. Recovery keeps the original operation identity. The tool record’s `origin` identifies the Run and Step that issued the call. Its `appliedAt` records where the result entered the agent’s context, which can be in a later Run. |
 
-When individual operations need authorization, observation or recovery, expose them as child tool calls. The host authorizes the manifest, and `BatchExecutor` can execute it in order or with bounded parallelism while retaining each child's execution identity and result. If you submit an entire script as one sandbox command, the script owns progress and compensation for its internal steps. [Tool and sandbox bindings](/dev/en/docs/durable/core/tool-bindings)
+### State and recovery records
 
-## Keep long conversations and business state usable
+| Concept | Responsibility |
+| --- | --- |
+| Agent definition and binding | A Thread pins the Harness name, definition version and state version. The runtime uses this binding to select a compatible adapter. |
+| Checkpoint and commit | A checkpoint identifies a saved recovery position. The adapter restores execution context from the Thread’s native journal and checkpoint. A recoverable tool can commit its next stage, wait condition and business state atomically. [Checkpoints](/dev/en/docs/durable/internals/checkpoints) |
+| Interaction and signal | An interaction requires a response associated with that specific interaction. A signal delivers an external event to a designated Turn and can wake a tool waiting for a matching signal. |
+| Tool stages and ThreadState | A stage records progress private to a tool call. Developers use `defineTool` to define recoverable tools and `defineTask` to share stage logic. ThreadState holds business state that multiple Turns in the same Thread can share. |
+| History, events and task graph | Thread history contains public messages. Session events record externally visible changes. The result of `turn.taskGraph()` shows execution relationships and wait conditions for one Turn. |
 
-A multi-day investigation can accumulate more messages and tool output than the model can read. Harness can offload large results and summarize older messages to make room for the next request. Durable retains execution progress, and applications can still query retained messages and events. To explore an alternative from an earlier conclusion, `fork` a new Thread or use `forkSession` at a retained, settled checkpoint. The branch inherits the native context at that point. Payments made before the fork remain in effect. [Context management](/dev/en/docs/harness/context) · [Checkpoints and forks](/dev/en/docs/durable/core/checkpoints)
+## Framework adapters
 
-Some state belongs outside the conversation. With a versioned workspace connected through `binding.workspace()`, the checkpoint records which version the invocation used, so a replacement reads the same materials. If ticket status lives in an external database, use `CommittedEventOutbox` to deliver committed events and deduplicate by event ID when updating the ticket. External files and databases retain their own persistence responsibilities. [Workspace integration](/dev/en/docs/durable/deploy/embedding) · [Event delivery](/dev/en/docs/durable/core/async-tools)
+`DurableRuntime` accepts requests, manages queues, persists Turns and schedules takeover. **The adapter's integration point determines where work can resume and which progress is visible.** Requests on one Thread run in order. Each adapter decides whether to carry earlier messages into the next Turn.
 
-When models, instructions, skills or tools change, register a new agent definition alongside the old one for new Threads. Existing Threads keep their pinned definition and state versions. Keep the matching factories, tool bindings and workspace available so outstanding tasks, including tools submitted for approval yesterday, can resume under their original configuration. [Host and version configuration](/dev/en/docs/durable/deploy/embedding)
+AgentScope integrates with the native reasoning loop. Spring AI can wrap a whole client call or manage tool calls. Spring AI Alibaba uses graph checkpoints and interruptions through the optional `durable-saa` profile. The LangChain4j column describes the application-provided synchronous text sample. Select a framework in the header for configuration and limits.
 
-## Detached jobs
+| Core feature | [AgentScope](/dev/en/docs/durable/adapters/agentscope) | [Spring AI](/dev/en/docs/durable/adapters/spring-ai) | [Spring AI Alibaba](/dev/en/docs/durable/adapters/spring-ai-alibaba) | [LangChain4j](/dev/en/docs/durable/adapters/langchain4j) |
+| --- | --- | --- | --- | --- |
+| [Durable execution](/dev/en/docs/durable/features/durable-execution) | Same Turn | Same Turn | Same Turn | Same Turn |
+| [Interruptions and recovery](/dev/en/docs/durable/features/interruption-recovery) | Model replies, tools and waits | Whole call or managed tool boundary | Graph checkpoints and optional tool boundaries | Whole call |
+| [Session management and event streams](/dev/en/docs/durable/features/session-events) | Turn, inference steps, tools, live deltas | Turn, optional approvals and tools | Turn, graph waits, managed tools | Turn status |
+| [Tool execution environments](/dev/en/docs/durable/features/tool-execution) | Local, client and external tools | Only tools routed via `forTools` | Only tools routed via `DurableGraphTool` | No managed tools |
+| [Multi-client collaboration](/dev/en/docs/durable/features/multi-client) | Task controls, approvals, steering | Task controls, optional approvals | Task controls, approvals, graph signals | Task controls |
+| [Context compaction](/dev/en/docs/durable/features/context-compaction) | Available with `HarnessAgent` | Application-managed | Graph-managed | Application-managed |
+| [Quotas and usage tracking](/dev/en/docs/durable/features/quotas-and-usage) | Model budgets, model and tool usage | Managed tool counts only | Managed tool counts only | No model metering |
 
-A router can assign reproduction and review to different agents. A reviewer can use its own model, read-only tools and workspace. If the parent Turn needs the child's result to answer, use joined delegation. Durable records the parent call and child Turn together, so a recovering parent finds the child it started. [Super Agent pattern](/dev/en/docs/durable/super-agent/orchestration)
+**Task controls** include observing, queueing, pausing, resuming and cancelling work across clients. A pause takes effect when the host can yield execution. External operations may still be running.
 
-If the router should keep serving users, call `start_job` and let the parent Turn finish. A later Turn can read the result with `get_job`, or a completion notice can wake the router when its queue is idle. A background job can outlive a cancelled wait. To stop the job itself, target it with `cancel_job`. [Background jobs](/dev/en/docs/durable/super-agent/jobs)
+All adapters can use `recoveryPolicy` for retryable execution failures. Model retries, token budgets and usage reporting require model-level integration.
 
-## Build application behavior on execution events
+## Where to go next
 
-A chat window, supervisor console and backend service can follow the same ticket. An authorized client joining late starts from a snapshot and subscribes to public events. Queue a follow-up with `submit`, or `steer` the running Turn when the customer corrects an order number. When editing queued input or resuming a paused Turn, send the revision the client observed so one operator cannot silently overwrite another's change. [Turn queues and controls](/dev/en/docs/durable/core/turn-controls)
-
-The UI can render live text as it arrives, then display the committed message. Reconnect from the last processed cursor, or rebuild from a snapshot if the cursor expired. To investigate a refund, follow the retained tool, approval and terminal events and inspect model attempts and known usage by Run. Audit and evaluation services can consume that history independently. Replaying public events reconstructs what the application could see. Brain resumes actual execution from the native checkpoint. [Event streams and SSE](/dev/en/docs/durable/core/events) · [Model execution and usage](/dev/en/docs/durable/core/model-execution)
+| Chapter | What you will find |
+| --- | --- |
+| [Quick start](/dev/en/docs/durable/quickstart) | Connect an agent and submit and observe your first Turn. |
+| [Core features](/dev/en/docs/durable/features/durable-execution) | Start with the lifetime of a Turn, then explore approvals, events and tools. |
+| [Production deployment](/dev/en/docs/durable/deployment/in-process) | Start in the application process, decide when to separate Brain and Hands, and choose SSE/HTTP or RocketMQ. |
+| Application scenarios | Deliver a service with [Managed Agents](/dev/en/docs/durable/applications/managed-agents), coordinate specialists with a [Super Agent](/dev/en/docs/durable/applications/super-agent), or continue work across devices with a [Personal Agent](/dev/en/docs/durable/applications/personal-agent). |
+| [How it works](/dev/en/docs/durable/internals/checkpoints) | Follow Harness state recovery, [scheduling](/dev/en/docs/durable/internals/turn-scheduling), [model replay](/dev/en/docs/durable/internals/model-recovery), [tool results](/dev/en/docs/durable/internals/tool-recovery), and [handoffs across instances](/dev/en/docs/durable/internals/brain-and-hands). |

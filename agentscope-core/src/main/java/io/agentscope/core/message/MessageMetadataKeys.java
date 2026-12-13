@@ -127,10 +127,8 @@ public final class MessageMetadataKeys {
      *
      * <p>When set to {@code true}, the formatter adds <code>cache_control:
      * {"type": "ephemeral"}</code> to this message's final content block during formatting. When
-     * set to {@code false}, the message is explicitly excluded from caching: no
-     * <code>cache_control</code> is emitted for it,
-     * and the automatic cache control strategy configured via
-     * {@link io.agentscope.core.model.GenerateOptions#getCacheControl()} skips it.
+     * set to {@code false}, automatic placement skips this message when selecting a breakpoint.
+     * A later breakpoint can still cache a prefix containing this message.
      *
      * <p>Explicitly marked messages (either {@code true} or {@code false}) take priority over the
      * automatic strategy — they will not be overwritten.
