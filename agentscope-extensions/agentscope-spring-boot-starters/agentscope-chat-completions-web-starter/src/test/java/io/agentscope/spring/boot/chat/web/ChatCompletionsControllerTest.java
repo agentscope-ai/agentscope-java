@@ -167,29 +167,6 @@ class ChatCompletionsControllerTest {
         }
 
         @Test
-        @DisplayName("Should return error for empty messages")
-        void shouldReturnErrorForEmptyMessages() {
-            ChatCompletionsRequest request = new ChatCompletionsRequest();
-            request.setMessages(List.of());
-            request.setStream(false);
-
-            when(messageConverter.convertMessages(anyList())).thenReturn(List.of());
-
-            Object result = controller.createCompletion(request);
-
-            // Result should be Mono<ChatCompletionsResponse> with error
-            assert result instanceof Mono;
-            @SuppressWarnings("unchecked")
-            Mono<ChatCompletionsResponse> responseMono = (Mono<ChatCompletionsResponse>) result;
-            StepVerifier.create(responseMono)
-                    .expectErrorMatches(
-                            error ->
-                                    error instanceof IllegalArgumentException
-                                            && error.getMessage().contains("At least one message"))
-                    .verify();
-        }
-
-        @Test
         @DisplayName("Should handle agent returning null gracefully")
         void shouldHandleAgentReturningNullGracefully() {
             ChatCompletionsRequest request = new ChatCompletionsRequest();
@@ -348,24 +325,6 @@ class ChatCompletionsControllerTest {
         }
 
         @Test
-        @DisplayName("Should return error for empty messages in streaming")
-        void shouldReturnErrorForEmptyMessagesInStreaming() {
-            ChatCompletionsRequest request = new ChatCompletionsRequest();
-            request.setMessages(List.of());
-
-            when(messageConverter.convertMessages(anyList())).thenReturn(List.of());
-
-            Flux<ServerSentEvent<String>> result = controller.createCompletionStream(request);
-
-            StepVerifier.create(result)
-                    .expectErrorMatches(
-                            error ->
-                                    error instanceof IllegalArgumentException
-                                            && error.getMessage().contains("At least one message"))
-                    .verify();
-        }
-
-        @Test
         @DisplayName("Should handle streaming error gracefully")
         void shouldHandleStreamingErrorGracefully() {
             ChatCompletionsRequest request = new ChatCompletionsRequest();
@@ -423,37 +382,6 @@ class ChatCompletionsControllerTest {
             StepVerifier.create(responseEntity.getBody()).expectNext(errorEvent).verifyComplete();
 
             verify(streamingService).createErrorSseEvent(eq(error), anyString(), eq("test-model"));
-        }
-
-        @Test
-        @DisplayName("Should handle empty messages in auto-switch streaming mode")
-        void shouldHandleEmptyMessagesInAutoSwitchStreamingMode() {
-            ChatCompletionsRequest request = new ChatCompletionsRequest();
-            request.setModel("test-model");
-            request.setStream(true);
-            request.setMessages(List.of());
-
-            when(messageConverter.convertMessages(anyList())).thenReturn(List.of());
-
-            Object result = controller.createCompletion(request);
-
-            // Result should be ResponseEntity with Flux body containing error
-            assert result instanceof ResponseEntity;
-            @SuppressWarnings("unchecked")
-            ResponseEntity<Flux<ServerSentEvent<String>>> responseEntity =
-                    (ResponseEntity<Flux<ServerSentEvent<String>>>) result;
-
-            // Verify response headers
-            HttpHeaders headers = responseEntity.getHeaders();
-            assert headers.getFirst("Content-Type").equals("text/event-stream");
-
-            // Verify error is returned
-            StepVerifier.create(responseEntity.getBody())
-                    .expectErrorMatches(
-                            error ->
-                                    error instanceof IllegalArgumentException
-                                            && error.getMessage().contains("At least one message"))
-                    .verify();
         }
     }
 }

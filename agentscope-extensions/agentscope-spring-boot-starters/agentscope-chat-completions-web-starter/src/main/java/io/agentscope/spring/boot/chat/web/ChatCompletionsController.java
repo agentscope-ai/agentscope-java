@@ -21,9 +21,16 @@ import io.agentscope.core.chat.completions.converter.ChatMessageConverter;
 import io.agentscope.core.chat.completions.converter.OpenAIToolConverter;
 import io.agentscope.core.chat.completions.model.ChatCompletionsRequest;
 import io.agentscope.core.chat.completions.model.ChatCompletionsResponse;
+import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.SystemMessage;
+import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.spring.boot.chat.service.ChatCompletionsStreamingService;
 import jakarta.validation.Valid;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import org.slf4j.Logger;
@@ -40,6 +47,7 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.util.context.Context;
 
 /**
  * HTTP controller exposing a Chat Completions API compatible with OpenAI's standard.
@@ -154,6 +162,9 @@ public class ChatCompletionsController {
                                 "Failed to create ReActAgent: agentProvider returned null"));
             }
 
+            PreparedMessages input =
+                    prepareMessages(messageConverter.convertMessages(request.getMessages()));
+
             // Register schema-only tools from request if provided
             if (request.getTools() != null && !request.getTools().isEmpty()) {
                 var toolSchemas = toolConverter.convertToToolSchemas(request.getTools());
@@ -166,15 +177,9 @@ public class ChatCompletionsController {
                 }
             }
 
-            // Convert all messages from the request
-            List<Msg> messages = messageConverter.convertMessages(request.getMessages());
-            if (messages.isEmpty()) {
-                log.warn("Empty messages list in request: requestId={}", requestId);
-                return Mono.error(new IllegalArgumentException("At least one message is required"));
-            }
-
             long startTime = System.currentTimeMillis();
-            return agent.call(messages)
+            return agent.call(input.conversation())
+                    .contextWrite(input::withInstructions)
                     .map(
                             reply -> {
                                 long duration = System.currentTimeMillis() - startTime;
@@ -249,6 +254,9 @@ public class ChatCompletionsController {
                                 "Failed to create ReActAgent: agentProvider returned null"));
             }
 
+            PreparedMessages input =
+                    prepareMessages(messageConverter.convertMessages(request.getMessages()));
+
             // Register schema-only tools from request if provided
             if (request.getTools() != null && !request.getTools().isEmpty()) {
                 var toolSchemas = toolConverter.convertToToolSchemas(request.getTools());
@@ -261,16 +269,10 @@ public class ChatCompletionsController {
                 }
             }
 
-            // Convert all messages from the request
-            List<Msg> messages = messageConverter.convertMessages(request.getMessages());
-            if (messages.isEmpty()) {
-                log.warn("Empty messages list in streaming request: requestId={}", requestId);
-                return Flux.error(new IllegalArgumentException("At least one message is required"));
-            }
-
             String model = request.getModel();
             return streamingService
-                    .streamAsSse(agent, messages, requestId, model)
+                    .streamAsSse(agent, input.conversation(), requestId, model)
+                    .contextWrite(input::withInstructions)
                     .onErrorResume(
                             error -> {
                                 log.error(
@@ -290,6 +292,69 @@ public class ChatCompletionsController {
                     requestId,
                     e);
             return Flux.error(new RuntimeException("Failed to process streaming request", e));
+        }
+    }
+
+    private static PreparedMessages prepareMessages(List<Msg> messages) {
+        if (messages.isEmpty()) {
+            throw new IllegalArgumentException("At least one message is required");
+        }
+        List<ContentBlock> instructions = new ArrayList<>();
+        int firstConversation = 0;
+        for (Msg message : messages) {
+            if (message.getRole() != MsgRole.SYSTEM) {
+                break;
+            }
+            instructions.addAll(message.getContent());
+            firstConversation++;
+        }
+        List<Msg> conversation = messages.subList(firstConversation, messages.size());
+        boolean hasConversationContent = false;
+        for (Msg message : conversation) {
+            if (message.getRole() == MsgRole.SYSTEM) {
+                throw new IllegalArgumentException(
+                        "system and developer messages must precede conversation messages");
+            }
+            if (firstConversation > 0 && !hasConversationContent) {
+                hasConversationContent =
+                        message.getContent().stream()
+                                .anyMatch(ChatCompletionsController::hasConversationContent);
+            }
+        }
+        if (firstConversation > 0 && !hasConversationContent) {
+            throw new IllegalArgumentException(
+                    "At least one conversation message with content is required");
+        }
+        SystemMessage system =
+                instructions.isEmpty()
+                        ? null
+                        : SystemMessage.builder().name("system").content(instructions).build();
+        return new PreparedMessages(conversation, system);
+    }
+
+    private static boolean hasConversationContent(ContentBlock block) {
+        if (block instanceof TextBlock text) {
+            return isNonBlank(text.getText());
+        }
+        if (block instanceof ToolUseBlock toolUse) {
+            return isNonBlank(toolUse.getId()) && isNonBlank(toolUse.getName());
+        }
+        if (block instanceof ToolResultBlock toolResult) {
+            return isNonBlank(toolResult.getId());
+        }
+        return true;
+    }
+
+    private static boolean isNonBlank(String value) {
+        return value != null && !value.isBlank();
+    }
+
+    private record PreparedMessages(List<Msg> conversation, SystemMessage instructions) {
+        private Context withInstructions(Context context) {
+            if (instructions == null) {
+                return context;
+            }
+            return context.putAll(ReActAgent.withRequestSystemMessage(instructions));
         }
     }
 

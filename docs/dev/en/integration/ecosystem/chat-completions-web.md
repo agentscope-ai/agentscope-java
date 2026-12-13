@@ -26,14 +26,18 @@ Note: this module ships only the framework-agnostic core adapter — wire HTTP/S
 
 ```java
 import io.agentscope.core.chat.completions.streaming.ChatCompletionsStreamingAdapter;
-import io.agentscope.core.chat.completions.model.ChatCompletionsRequest;
 import io.agentscope.core.chat.completions.model.ChatCompletionsChunk;
+import io.agentscope.core.message.Msg;
+import java.util.List;
+import java.util.UUID;
 import reactor.core.publisher.Flux;
 
 ChatCompletionsStreamingAdapter adapter = new ChatCompletionsStreamingAdapter();
 
-// Convert OpenAI-style request → Agent invocation, and Agent events → OpenAI chunks
-Flux<ChatCompletionsChunk> stream = adapter.stream(agent, request);
+// agent is a ReActAgent. Pass conversation messages to the adapter.
+List<Msg> messages = List.of(Msg.builder().textContent("Hello").build());
+Flux<ChatCompletionsChunk> stream =
+    adapter.stream(agent, messages, UUID.randomUUID().toString(), "my-model");
 ```
 
 The adapter converts AgentScope's `Event` stream (including `REASONING` and `TOOL_RESULT`) into OpenAI-compatible `ChatCompletionsChunk` objects:
@@ -66,31 +70,18 @@ Without the starter, pass the setting to the converter: `new ChatMessageConverte
 
 ## Expose as SSE in Spring Boot
 
-Easiest is the starter — it registers the controller. To do it manually:
+The Spring Boot starter registers the controller. Put text-only `system` and `developer` messages at the start of `messages`, followed by at least one conversation message with content. The starter appends the instruction text, in request order, to the server's system prompt for this request. Instructions without conversation content or after a conversation message return HTTP 400.
 
-```java
-@RestController
-public class ChatController {
-    private final ChatCompletionsStreamingAdapter adapter = new ChatCompletionsStreamingAdapter();
-    @Autowired private Agent agent;
-
-    @PostMapping(value = "/v1/chat/completions",
-                 produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public Flux<String> chat(@RequestBody ChatCompletionsRequest req) {
-        return adapter.stream(agent, req)
-            .map(this::toSseLine);  // serialize and wrap "data: ..."
-    }
-}
-```
+If you write your own controller, convert and validate the HTTP request before calling the adapter. Pass only conversation messages to `stream`. To include request instructions, pass a `SystemMessage` via `stream.contextWrite(ReActAgent.withRequestSystemMessage(instructions))`. Serialize each returned chunk as SSE data and send `data: [DONE]` on completion.
 
 ## Model routing
 
 OpenAI clients send a `model` field; route at the controller layer:
 
 ```java
-String model = req.getModel();   // e.g. "gpt-4o"; route to different Agents
-Agent target = agentRegistry.lookup(model);
-return adapter.stream(target, req);
+String model = req.getModel();
+ReActAgent target = agentRegistry.lookup(model);  // Look up the agent in your registry
+return adapter.stream(target, messages, requestId, model);
 ```
 
 ## Pairs well with
