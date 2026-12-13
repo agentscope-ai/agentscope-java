@@ -1,5 +1,6 @@
 ---
-title: AgentScope 2.0 是什么？
+title: AgentScope Harness 概览
+sidebarTitle: 概览
 description: 用 Harness 构建能持续完成任务的 Agent，并将它接入业务应用、运行环境与服务 API。
 en_link: /dev/en/docs/index
 ---
@@ -31,7 +32,7 @@ ReAct 的“推理、执行工具、观察结果”循环是 AgentScope Harness 
 
 处理代码修复、调研等多步骤任务时，可以启用 Todo 跟踪进度，结合 Plan Mode 先调查、写计划，经用户确认后再执行；独立工作可委派给子 Agent，同步等待或在后台完成。计划、待办和子任务各有状态，后续执行能够继续跟进未完成的工作。有明确验收标准时，应用还可以记录任务要求与实际验证结果，为下一步提供依据。
 
-Thread 日志保存原生消息、工具与交互事实，checkpoint 保存继续调用所需状态。后台任务由 [Durable](/dev/zh/docs/harness/durable) 受理、排队和恢复，前端通过公共快照与事件观察任务。
+Thread 日志保存原生消息、工具与交互事实，checkpoint 保存继续调用所需状态。后台任务由 [Durable](/dev/zh/docs/durable/index) 受理、排队和恢复，前端通过公共快照与事件观察任务。
 
 ### 管理上下文，控制模型能看到什么
 

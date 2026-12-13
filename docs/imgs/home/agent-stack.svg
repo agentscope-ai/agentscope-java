@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 448" preserveAspectRatio="none" fill="none">
+  <defs>
+    <!-- A common glass tile, viewed from above. Layers differ in tint and engraving. -->
+    <path id="top" d="M-131-4-8-56q8-3.4 16 0L131-4q9 4 0 8L8 56q-8 3.4-16 0L-131 4q-9-4 0-8Z"/>
+    <path id="edge" d="M-137 0q1 2 6 4L-8 56q8 3.4 16 0L131 4q5-2 6-4v12q0 4-6 7L8 71q-8 3.4-16 0l-123-52q-6-3-6-7Z"/>
+    <path id="inset" d="m-119 0 114-48q5-2 10 0L119 0 5 48q-5 2-10 0Z"/>
+    <linearGradient id="cyan" x1="0" y1="0" x2="1" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#f5feff"/><stop offset=".42" stop-color="#c6f5ff"/><stop offset="1" stop-color="#6ad7f4"/>
+    </linearGradient>
+    <linearGradient id="blue" x1="0" y1="0" x2="1" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#f4fcff"/><stop offset=".48" stop-color="#bfddff"/><stop offset="1" stop-color="#83b4fb"/>
+    </linearGradient>
+    <linearGradient id="violet" x1="0" y1="0" x2="1" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#f7f5ff"/><stop offset=".48" stop-color="#d6d3ff"/><stop offset="1" stop-color="#b0a3fc"/>
+    </linearGradient>
+    <linearGradient id="cyan-rim">
+      <stop stop-color="#71dcf4"/><stop offset=".48" stop-color="#b5f2ff"/><stop offset=".52" stop-color="#55c6ed"/><stop offset="1" stop-color="#189cda"/>
+    </linearGradient>
+    <linearGradient id="blue-rim">
+      <stop stop-color="#94c7ff"/><stop offset=".48" stop-color="#c4e2ff"/><stop offset=".52" stop-color="#7eb6fb"/><stop offset="1" stop-color="#4b91e9"/>
+    </linearGradient>
+    <linearGradient id="violet-rim">
+      <stop stop-color="#b4b2fa"/><stop offset=".48" stop-color="#d4d3fe"/><stop offset=".52" stop-color="#a49af2"/><stop offset="1" stop-color="#8374dd"/>
+    </linearGradient>
+    <filter id="shadow" x="-40%" y="-150%" width="180%" height="400%">
+      <feGaussianBlur stdDeviation="9"/>
+    </filter>
+    <marker id="arrow" markerWidth="6" markerHeight="6" refX="4.5" refY="3" orient="auto-start-reverse">
+      <path d="m1 1 3.5 2L1 5" stroke="#6086b8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+
+  <!-- The exposed connectors link the components; the leaders identify each tile. -->
+  <ellipse cx="173" cy="407" rx="105" ry="13" fill="#595bb7" opacity=".14" filter="url(#shadow)"/>
+  <g stroke="#7794b8" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M172 46v32" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+    <path d="M87 177v44m170-44v44M87 278v44m170-44v44" stroke-dasharray="3 4"/>
+    <path d="M299 146h19l15-10h12M299 247h19l15-10h12M299 348h19l15-10h12"/>
+    <path d="M320 150v91" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+    <path d="M320 251v91" marker-end="url(#arrow)"/>
+  </g>
+
+  <!-- Agent Loop. The arrows connect reasoning, action, and observation. -->
+  <g transform="translate(172 344)">
+    <use href="#edge" fill="url(#violet-rim)" stroke="#937ed8"/>
+    <use href="#top" fill="url(#violet)" stroke="#a794e6"/>
+    <use href="#inset" stroke="#fafaff" stroke-opacity=".85"/>
+    <g transform="matrix(1 .32 -.62 .7 0 0)" stroke="#6851bb" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M-25-3a26 22 0 0 1 46-12l5 7m1-12-1 12-12-1"/>
+      <path d="M25 3a26 22 0 0 1-46 12l-5-7m-1 12 1-12 12 1"/>
+    </g>
+  </g>
+
+  <!-- Harness connects context, subagents, skills, and planning. -->
+  <g transform="translate(172 243)">
+    <use href="#edge" fill="url(#blue-rim)" stroke="#679ee3"/>
+    <use href="#top" fill="url(#blue)" stroke="#83b1e7"/>
+    <use href="#inset" stroke="#f8fdff" stroke-opacity=".9"/>
+    <g transform="matrix(1 .32 -.62 .7 0 0)" stroke="#306bb9" stroke-width="3.5">
+      <path d="M0-8v-12m-7 24-19 11M7 4l19 11"/>
+      <g fill="#e7f5ff">
+        <circle r="8"/><circle cy="-24" r="5"/><circle cx="-30" cy="17" r="5"/><circle cx="30" cy="17" r="5"/>
+      </g>
+    </g>
+  </g>
+
+  <!-- Durable. A checkpoint and return arrow suggest persistence and recovery. -->
+  <g transform="translate(172 142)">
+    <use href="#edge" fill="url(#cyan-rim)" stroke="#53b9dc"/>
+    <use href="#top" fill="url(#cyan)" stroke="#69c7df"/>
+    <use href="#inset" stroke="#f5ffff"/>
+    <g transform="matrix(1 .32 -.62 .7 0 0)" stroke="#147c9c" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M-24-7a25 23 0 1 1 2 19m-4-30 2 12 12-3M0-11V1l11 6"/>
+    </g>
+  </g>
+  <g fill="#f6fbff" stroke-width="1.7">
+    <circle cx="302" cy="146" r="3" stroke="#299fbe"/>
+    <circle cx="302" cy="247" r="3" stroke="#547fc1"/>
+    <circle cx="302" cy="348" r="3" stroke="#8d74ca"/>
+  </g>
+</svg>

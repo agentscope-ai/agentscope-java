@@ -237,8 +237,9 @@ HarnessAgent agent = HarnessAgent.builder()
 | Method | Description | Default |
 |--------|-------------|---------|
 | `isolationScope(IsolationScope)` | Isolation dimension | store-specific (defaults to `USER`) |
+| `releasePolicy(SandboxReleasePolicy)` | Post-call release policy (`DELETE` destroys after each call; `RETAIN` keeps live instances across calls on supported backends such as E2B and AgentRun) | `DELETE` |
 | `snapshotSpec(SandboxSnapshotSpec)` | Snapshot strategy | `NoopSnapshotSpec` |
-| `executionGuard(SandboxExecutionGuard)` | Concurrency serialization guard for AGENT/GLOBAL scopes | none |
+| `executionGuard(SandboxExecutionGuard)` | Concurrency serialization guard for shared isolation keys, including same-key `RETAIN` calls | none |
 | `workspaceProjectionEnabled(boolean)` | Project static assets from host to sandbox | `true` |
 | `workspaceProjectionRoots(List)` | Root paths to include in projection | `AGENTS.md`, `skills`, `subagents`, `knowledge`, `.skills-cache` |
 
@@ -407,7 +408,7 @@ Both mode 1 (shared store) and mode 2 (sandbox) use the same `IsolationScope` co
 
 ### Concurrency in sandbox mode
 
-`IsolationScope` in sandbox mode is **sequential-reuse** sharing, not live-instance sharing. Concurrent calls at the same scope key each get their own running container; at call end, the last-written snapshot wins. For `AGENT` / `GLOBAL` scopes where multiple users share state, use `executionGuard(SandboxExecutionGuard)` to serialize concurrent access.
+`IsolationScope` in sandbox mode is **sequential-reuse** sharing, not live-instance sharing. Concurrent calls at the same scope key each get their own running container; at call end, the last-written snapshot wins. Use `executionGuard(SandboxExecutionGuard)` whenever concurrent callers can share a scope key: it is required for same-key `RETAIN`, and useful for `AGENT` / `GLOBAL` state shared across calls.
 
 ### Example: scope combinations for different business needs
 

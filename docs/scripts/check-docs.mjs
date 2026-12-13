@@ -90,7 +90,7 @@ export function checkSite(docs) {
   const excluded = ignore().add(patterns);
   const routes = navigationPages(config.navigation);
   const versionDirectories = fs.readdirSync(docs, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && /^(?:dev|v\d+(?:\.\d+)*)$/.test(entry.name))
+    .filter((entry) => entry.isDirectory() && /^(?:dev|v\d+(?:\.\d+)*(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?)$/.test(entry.name))
     .map((entry) => path.join(docs, entry.name));
   for (const file of versionDirectories.flatMap(pageFiles)) {
     if (excluded.ignores(path.relative(docs, file).split(path.sep).join('/'))) continue;
@@ -106,7 +106,7 @@ export function checkSite(docs) {
   for (const route of published) if (!pages.has(route)) errors.push(`Missing navigation page: ${route}`);
   for (const route of pages.keys()) if (!published.has(route)) errors.push(`Page missing from navigation: ${route}`);
   for (const [route, page] of pages) {
-    const match = route.match(/^\/(dev|v\d+(?:\.\d+)*)\/(en|zh)(\/.*)$/);
+    const match = route.match(/^\/(dev|v\d+(?:\.\d+)*(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?)\/(en|zh)(\/.*)$/);
     if (!match) continue;
     const [, version, language, suffix] = match;
     const counterpartLanguage = language === 'en' ? 'zh' : 'en';
@@ -149,22 +149,27 @@ export function checkSite(docs) {
       errors.push(`Wildcard redirect has no destination pages: ${rule.source}`);
     }
   }
-  function resolve(target) {
+  const siteOrigin = 'https://docs.invalid';
+  function resolve(url) {
     const seen = new Set();
-    while (nextRedirect(target) !== undefined) {
+    while (url.origin === siteOrigin) {
+      const target = decodeURIComponent(url.pathname);
+      const destination = nextRedirect(target);
+      if (destination === undefined) break;
       if (seen.has(target) || seen.size > redirects.size) return null;
       seen.add(target);
-      target = nextRedirect(target);
+      const next = new URL(destination, url);
+      if (!destination.includes('#')) next.hash = url.hash;
+      url = next;
     }
-    return target;
+    return url;
   }
   function checkLink(from, link) {
     if (/^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(link)) return;
-    const url = new URL(link, 'https://docs.invalid' + from);
-    const pathname = decodeURIComponent(url.pathname);
-    const target = resolve(pathname);
-    if (target === null) { errors.push(`${from}: redirect cycle at ${link}`); return; }
-    if (/^https?:\/\//i.test(target)) return;
+    const url = resolve(new URL(link, siteOrigin + from));
+    if (url === null) { errors.push(`${from}: redirect cycle at ${link}`); return; }
+    if (url.origin !== siteOrigin) return;
+    const target = decodeURIComponent(url.pathname);
     const page = pages.get(target);
     if (page) {
       if (url.hash && !page.anchors.has(decodeURIComponent(url.hash.slice(1)))) errors.push(`${from}: missing anchor ${link}`);
@@ -190,7 +195,7 @@ export function checkSite(docs) {
     if (!source.includes('*')) checkLink(source, source);
   }
   for (const rule of wildcards) {
-    if (resolve(rule.source + '/__redirect_probe__') === null) errors.push(`redirect cycle at ${rule.source}`);
+    if (resolve(new URL(rule.source + '/__redirect_probe__', siteOrigin)) === null) errors.push(`redirect cycle at ${rule.source}`);
     for (const route of pages.keys()) {
       if (matchesPrefix(route, rule.destination)) checkLink(rule.source, rule.source + route.slice(rule.destination.length));
     }

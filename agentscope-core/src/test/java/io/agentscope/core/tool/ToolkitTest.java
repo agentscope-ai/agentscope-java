@@ -104,6 +104,22 @@ class ToolkitTest {
     }
 
     @Test
+    void externalRoutingPreservesTheRegistrationAndIsolatesBrainFromHands() {
+        toolkit.registerTool(sampleTools);
+        var brain = toolkit.copy();
+        var tool = brain.getTool("add");
+        brain.routeExternally("add");
+        var call =
+                ToolUseBlock.builder().id("call").name("add").input(Map.of("a", 2, "b", 3)).build();
+        var param = ToolCallParam.builder().toolUseBlock(call).input(call.getInput()).build();
+
+        assertSame(tool, brain.getTool("add"));
+        assertTrue(brain.copy().callTool(param).block().isSuspended());
+        assertEquals("5", getResultText(toolkit.callTool(param).block()));
+        assertThrows(IllegalArgumentException.class, () -> brain.routeExternally("missing"));
+    }
+
+    @Test
     @DisplayName("Should register tools from object")
     void testToolRegistration() {
         // Register sample tools (pass instance, not class)
