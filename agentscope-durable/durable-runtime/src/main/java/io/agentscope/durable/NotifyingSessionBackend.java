@@ -217,6 +217,26 @@ final class NotifyingSessionBackend implements SessionBackend {
     }
 
     @Override
+    public DurableUsage usage(
+            SessionKey session,
+            String threadId,
+            String turnId,
+            String runId,
+            boolean includeTools) {
+        return delegate.usage(session, threadId, turnId, runId, includeTools);
+    }
+
+    @Override
+    public TurnTaskGraph taskGraph(ThreadKey key, String turnId) {
+        return delegate.taskGraph(key, turnId);
+    }
+
+    @Override
+    public ThreadState.Stored threadState(ThreadKey key, String name) {
+        return delegate.threadState(key, name);
+    }
+
+    @Override
     public ThreadView thread(ThreadKey key) {
         return delegate.thread(key);
     }
@@ -429,14 +449,32 @@ final class NotifyingSessionBackend implements SessionBackend {
 
     @Override
     public ClaimOutcome claimOutcome(ThreadKey session, String owner, Duration duration) {
-        var result = delegate.claimOutcome(session, owner, duration);
+        return claimOutcome(session, owner, duration, null);
+    }
+
+    @Override
+    public ClaimOutcome claimOutcome(
+            ThreadKey session,
+            String owner,
+            Duration duration,
+            DurableTypes.RecoveryPolicy policy) {
+        var result = delegate.claimOutcome(session, owner, duration, policy);
         if (result.lease() != null) changed(session.session());
         return result;
     }
 
     @Override
     public ClaimOutcome claimOutcome(TurnDispatch dispatch, String owner, Duration duration) {
-        var result = delegate.claimOutcome(dispatch, owner, duration);
+        return claimOutcome(dispatch, owner, duration, null);
+    }
+
+    @Override
+    public ClaimOutcome claimOutcome(
+            TurnDispatch dispatch,
+            String owner,
+            Duration duration,
+            DurableTypes.RecoveryPolicy policy) {
+        var result = delegate.claimOutcome(dispatch, owner, duration, policy);
         if (result.lease() != null) changed(dispatch.thread().session());
         return result;
     }
@@ -677,6 +715,12 @@ final class NotifyingSessionBackend implements SessionBackend {
     public ToolExecutionView toolExecution(
             ThreadKey thread, String turnId, String callId, String executionId) {
         return delegate.toolExecution(thread, turnId, callId, executionId);
+    }
+
+    @Override
+    public void acceptResult(Lease lease, String executionId, ExecutionResult result) {
+        delegate.acceptResult(lease, executionId, result);
+        changed(lease.thread());
     }
 
     @Override

@@ -172,7 +172,12 @@ public final class InvocationRecorder {
                 executionPosition = initial.executionPosition();
                 previousPosition = executionPosition;
             }
-            if (previousState != null) previousMessages = messageJson(initial.restore());
+            if (previousState != null) {
+                var restored = initial.restore();
+                previousMessages = messageJson(restored);
+                if (log.recoveryPosition() > 0)
+                    restored.getContext().forEach(message -> recordedMessages.add(message.getId()));
+            }
         } catch (RuntimeException e) {
             log.release(writer);
             throw e;
@@ -908,7 +913,7 @@ public final class InvocationRecorder {
     /** Preserve a terminal model answer until this Run finishes. */
     public synchronized void reasoningCompleted(int iteration, Msg answer) {
         executionPosition = new AgentExecutionPosition(Math.addExact(iteration, 1), iteration);
-        if (pendingModelCallId != null && answer != null) modelAnswerId = answer.getId();
+        if (answer != null) modelAnswerId = answer.getId();
         pendingModelCallId = null;
     }
 
