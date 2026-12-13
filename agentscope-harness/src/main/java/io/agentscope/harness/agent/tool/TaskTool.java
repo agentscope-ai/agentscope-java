@@ -194,11 +194,17 @@ public class TaskTool {
                             name = "status_filter",
                             description =
                                     "Filter by status: running, completed, failed, cancelled, or"
-                                            + " omit for all tasks",
+                                            + " pending if the repository exposes it. Use all or"
+                                            + " omit for all tasks.",
                             required = false)
                     String statusFilter) {
 
-        TaskStatus filter = parseStatusFilter(statusFilter);
+        TaskStatus filter;
+        try {
+            filter = TaskStatus.parseFilter(statusFilter);
+        } catch (IllegalArgumentException e) {
+            return ToolResultBlock.error("status: invalid_request\n" + e.getMessage());
+        }
         String sessionId = runtimeContext != null ? runtimeContext.getSessionId() : null;
         Collection<BackgroundTask> tasks =
                 taskRepository.listTasks(runtimeContext, sessionId, filter);
@@ -221,17 +227,6 @@ public class TaskTool {
             sb.append('\n');
         }
         return ToolResultBlock.success(sb.toString().trim());
-    }
-
-    private static TaskStatus parseStatusFilter(String filter) {
-        if (filter == null || filter.isBlank() || "all".equalsIgnoreCase(filter.trim())) {
-            return null;
-        }
-        try {
-            return TaskStatus.valueOf(filter.trim().toUpperCase());
-        } catch (IllegalArgumentException e) {
-            return null;
-        }
     }
 
     private static ToolResultState taskResultState(BackgroundTask task) {
