@@ -63,7 +63,8 @@ import reactor.core.publisher.Flux;
  * <p>Terminal events (completed/incomplete) trigger re-extraction of refusal, reasoning
  *  metadata, and usage from the final {@link Response}. Refusal is checked first and
  * short-circuits to a non-retryable exception. Failed/error events are translated to
- * {@link OpenAIOfficialModelException}.
+ * {@link OpenAIOfficialModelException}. Ending the stream without a terminal event also
+ * fails, since the SDK iterator can end normally after a partial response.
  *
  * <p>The SDK {@link StreamResponse} is closed on any terminal signal (complete, error,
  * cancel) via {@code doFinally}.
@@ -92,6 +93,16 @@ final class ResponsesStreamingAssembler {
 
         return Flux.fromStream(streamResponse.stream())
                 .doFinally(signal -> closeQuietly(streamResponse))
+                // Only a response-level terminal event can complete the stream. Do not retry
+                // a clean EOF as an I/O failure: deltas may already have reached the caller.
+                .concatWith(
+                        Flux.error(
+                                () ->
+                                        new OpenAIOfficialModelException(
+                                                "OpenAI Responses stream ended without a terminal"
+                                                        + " event",
+                                                modelName)))
+                .takeUntil(event -> event.isCompleted() || event.isIncomplete())
                 .concatMap(
                         event -> {
                             try {
