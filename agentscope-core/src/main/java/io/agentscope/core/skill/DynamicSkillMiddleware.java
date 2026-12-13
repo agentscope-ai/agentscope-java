@@ -30,7 +30,6 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.LinkedHashMap;
@@ -138,7 +137,7 @@ public class DynamicSkillMiddleware implements MiddlewareBase {
      * Creates middleware for agents that only access resources via {@code load_skill_through_path}.
      * The tool reads from the skill's resource map or origin directory. No working directory
      * or file copies are created, and code execution instructions are disabled.
-     * The first prompt pass rejects a conflicting loader, an inactive loader, or a static
+     * The first prompt pass rejects a conflicting loader, a grouped loader, or a static
      * SkillHook so the model never receives a catalog it cannot load.
      *
      * @param repositories repositories in order of increasing priority
@@ -209,7 +208,7 @@ public class DynamicSkillMiddleware implements MiddlewareBase {
             Toolkit toolkit = agent.getToolkit();
             registerSkillTools(toolkit);
             if (toolOnly) {
-                validateToolOnlySkills(agent, toolkit, rc);
+                validateToolOnlySkills(agent, toolkit);
             }
         }
         return Mono.fromCallable(
@@ -225,29 +224,19 @@ public class DynamicSkillMiddleware implements MiddlewareBase {
     }
 
     @SuppressWarnings("deprecation")
-    private static void validateToolOnlySkills(Agent agent, Toolkit toolkit, RuntimeContext rc) {
+    private static void validateToolOnlySkills(Agent agent, Toolkit toolkit) {
         // A standalone SkillHook appends a second catalog even without a static loader.
         if (agent instanceof AgentBase base
                 && base.getHooks().stream().anyMatch(SkillHook.class::isInstance)) {
             throw new IllegalStateException(
                     "Cannot combine a static SkillHook with tool-only skill repositories.");
         }
-        if (toolkit == null) {
-            return;
-        }
-        Set<String> groups = toolkit.getToolGroupsOf(SkillToolFactory.LOAD_TOOL_NAME);
-        if (!groups.isEmpty()) {
-            var state = rc.getAgentState();
-            List<String> active =
-                    state != null
-                            ? state.getToolContext().getActivatedGroups()
-                            : toolkit.getActiveGroups();
-            if (Collections.disjoint(groups, active)) {
-                throw new IllegalStateException(
-                        "Skill repositories require an active '"
-                                + SkillToolFactory.LOAD_TOOL_NAME
-                                + "' tool. Leave the loader ungrouped or activate its tool group.");
-            }
+        if (toolkit != null
+                && !toolkit.getToolGroupsOf(SkillToolFactory.LOAD_TOOL_NAME).isEmpty()) {
+            throw new IllegalStateException(
+                    "Skill repositories require an ungrouped '"
+                            + SkillToolFactory.LOAD_TOOL_NAME
+                            + "' tool so it stays available after tool group changes.");
         }
     }
 

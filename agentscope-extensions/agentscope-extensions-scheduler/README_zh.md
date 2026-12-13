@@ -135,7 +135,7 @@ ScheduleAgentTask task = scheduler.schedule(agentConfig, scheduleConfig);
 
 定时 Agent 通过 `load_skill_through_path` 直接从内存或 Skill 原始目录读取资源，不会为代码执行创建临时副本。
 
-配置 Skill Repository 后，请将 `load_skill_through_path` 留给 Core 运行时加载器。Agent 会在自己的 Toolkit 上安装加载器，或复用已启用的运行时加载器。如果静态 `SkillBox` 加载器或自定义工具（包括 Hook 提供的工具）占用了这个名称，任务会在首次调用模型前失败。混用静态 `SkillHook`，或将运行时加载器仅放在未启用的工具组中，也会导致执行失败。请移除冲突的注册项、重命名自定义工具或启用加载器所在的工具组。调用方的 Toolkit 保持不变。
+请将 `load_skill_through_path` 保持为未分组工具，避免 `reset_equipped_tools` 切换工具组后模型无法再调用它。Agent 会在自己的 Toolkit 上安装 Core 运行时加载器，或复用已有的未分组运行时加载器。只要加载器属于任何工具组，即使该组已启用，任务也会在读取 Repository 或调用模型前失败。混用静态 `SkillHook`、静态 `SkillBox` 加载器或同名自定义工具（包括 Hook 提供的工具）也会导致相同的错误。请移除冲突的注册项或重命名自定义工具。调用方的 Toolkit 保持不变。
 
 Repository 读取失败只记录警告并跳过，任务仍可能在没有 Skill 提示的情况下执行完成。定时调用不包含调用方的用户或会话上下文，Repository 返回的 Skill 默认全部可见；`SkillFilter`、`dynamicSkillsEnabled` 和 `skillCodeExecutionEnabled` 沿用 `ReActAgent` 默认值。
 

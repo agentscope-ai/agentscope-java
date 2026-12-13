@@ -26,6 +26,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.RuntimeContext;
@@ -58,6 +59,8 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
@@ -255,6 +258,7 @@ class BaseScheduleAgentTaskTest {
         var failure = assertThrows(IllegalStateException.class, () -> task.run().block());
         assertTrue(failure.getMessage().contains(reason), failure.getMessage());
         assertTrue(model.inputs.isEmpty());
+        verifyNoInteractions(task.getAgentConfig().getSkillRepositories().get(0));
         assertSame(original, toolkit.getTool(LOADER));
     }
 
@@ -272,6 +276,13 @@ class BaseScheduleAgentTaskTest {
         public String load() {
             return "custom";
         }
+    }
+
+    @Test
+    void rejectsCallerProvidedCustomLoaderWithoutReplacingIt() {
+        Toolkit toolkit = new Toolkit();
+        toolkit.registerTool(new CustomLoader());
+        assertRejectedBeforeModel(toolkit, List.of(), LOADER);
     }
 
     @Test
@@ -300,17 +311,19 @@ class BaseScheduleAgentTaskTest {
     }
 
     @Test
-    void rejectsRuntimeLoaderHiddenByInactiveGroup() {
+    void rejectsGroupedRuntimeLoaderRegardlessOfActivation() {
         Toolkit toolkit = new Toolkit();
         DynamicSkillMiddleware.toolOnly(List.of()).registerSkillTools(toolkit);
-        toolkit.createToolGroup("hidden", "Hidden", false);
-        toolkit.addToolToGroup("hidden", LOADER);
+        toolkit.createToolGroup("initial", "Initial", false);
+        toolkit.addToolToGroup("initial", LOADER);
         assertRejectedBeforeModel(toolkit, List.of(), LOADER);
 
-        toolkit.updateToolGroups(List.of("hidden"), true);
-        CapturingModel model = new CapturingModel();
-        assertEquals("ok", skillTask(model, toolkit, List.of()).run().block().getTextContent());
-        assertTrue(model.toolSchemas.get(0).stream().anyMatch(t -> LOADER.equals(t.getName())));
+        toolkit.updateToolGroups(List.of("initial"), true);
+        assertRejectedBeforeModel(toolkit, List.of(), LOADER);
+
+        toolkit.createToolGroup("other", "Other", false);
+        toolkit.addToolToGroup("other", LOADER);
+        assertRejectedBeforeModel(toolkit, List.of(), LOADER);
     }
 
     @Test
@@ -332,27 +345,59 @@ class BaseScheduleAgentTaskTest {
         assertSame(original, toolkit.getTool(LOADER));
     }
 
-    @Test
-    void existingRuntimeLoaderReadsScheduledResource() {
+    public static class OtherTools {
+        @Tool(name = "other_tool", description = "Tool in the newly activated group")
+        public String other() {
+            return "other";
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void ungroupedRuntimeLoaderReadsScheduledResourceAfterGroupReset(boolean preinstalled) {
         Toolkit toolkit = new Toolkit();
-        new DynamicSkillMiddleware(List.of()).registerSkillTools(toolkit);
+        if (preinstalled) {
+            new DynamicSkillMiddleware(List.of()).registerSkillTools(toolkit);
+        }
         var original = toolkit.getTool(LOADER);
+        toolkit.createToolGroup("initial", "Initial", true);
+        toolkit.createToolGroup("other", "Other", false);
+        toolkit.registerTool(new OtherTools());
+        toolkit.addToolToGroup("other", "other_tool");
+        toolkit.registerMetaTool();
         CapturingModel model = new CapturingModel();
-        model.firstToolCall =
-                ToolUseBlock.builder()
-                        .id("read")
-                        .name(LOADER)
-                        .input(Map.of("skillId", "report_custom", "path", "data.txt"))
-                        .build();
+        model.toolCalls =
+                List.of(
+                        ToolUseBlock.builder()
+                                .id("reset")
+                                .name("reset_equipped_tools")
+                                .input(Map.of("to_activate", List.of("other")))
+                                .build(),
+                        ToolUseBlock.builder()
+                                .id("read")
+                                .name(LOADER)
+                                .input(Map.of("skillId", "report_custom", "path", "data.txt"))
+                                .build());
         assertEquals("ok", skillTask(model, toolkit, List.of()).run().block().getTextContent());
-        assertTrue(model.inputs.get(0).get(0).getTextContent().contains("report_custom"));
         assertSame(original, toolkit.getTool(LOADER));
-        assertEquals(
-                1,
-                model.toolSchemas.get(0).stream().filter(t -> LOADER.equals(t.getName())).count());
+        assertEquals(List.of("initial"), toolkit.getActiveGroups());
+        assertEquals(3, model.inputs.size());
+        for (int round = 0; round < 2; round++) {
+            assertTrue(model.inputs.get(round).get(0).getTextContent().contains("report_custom"));
+            assertEquals(
+                    1,
+                    model.toolSchemas.get(round).stream()
+                            .filter(t -> LOADER.equals(t.getName()))
+                            .count());
+        }
+        assertFalse(
+                model.toolSchemas.get(0).stream().anyMatch(t -> "other_tool".equals(t.getName())));
         assertTrue(
-                model.inputs.get(1).stream()
+                model.toolSchemas.get(1).stream().anyMatch(t -> "other_tool".equals(t.getName())));
+        assertTrue(
+                model.inputs.get(2).stream()
                         .flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream())
+                        .filter(r -> "read".equals(r.getId()))
                         .flatMap(r -> r.getOutput().stream())
                         .anyMatch(
                                 b ->
@@ -409,7 +454,7 @@ class BaseScheduleAgentTaskTest {
     }
 
     private static final class CapturingModel extends ChatModelBase {
-        private ToolUseBlock firstToolCall;
+        private List<ToolUseBlock> toolCalls = List.of();
         private final List<List<Msg>> inputs = new ArrayList<>();
         private final List<List<ToolSchema>> toolSchemas = new ArrayList<>();
 
@@ -423,8 +468,9 @@ class BaseScheduleAgentTaskTest {
                 List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
             inputs.add(List.copyOf(messages));
             toolSchemas.add(tools != null ? List.copyOf(tools) : List.of());
-            if (inputs.size() == 1 && firstToolCall != null) {
-                return Flux.just(ChatResponse.builder().content(List.of(firstToolCall)).build());
+            if (inputs.size() <= toolCalls.size()) {
+                ToolUseBlock call = toolCalls.get(inputs.size() - 1);
+                return Flux.just(ChatResponse.builder().content(List.of(call)).build());
             }
             return Flux.just(
                     ChatResponse.builder()

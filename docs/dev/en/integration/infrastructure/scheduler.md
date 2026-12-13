@@ -129,7 +129,7 @@ Repositories are not written to Quartz or XXL-Job scheduling metadata, persisted
 
 Scheduled agents use `load_skill_through_path` to read resources directly from memory or the original Skill directory. They do not create temporary copies for code execution.
 
-When you configure Skill repositories, leave `load_skill_through_path` available for the Core runtime loader. The agent installs it on its own Toolkit or reuses an existing active runtime loader. A static `SkillBox` loader, a custom tool with the same name (including one supplied by a Hook), a static `SkillHook`, or a runtime loader hidden in inactive tool groups causes the run to fail before the first model call. Remove the conflicting registration, rename the custom tool, or activate the loader’s group. The caller’s Toolkit is unchanged.
+Keep `load_skill_through_path` ungrouped so that `reset_equipped_tools` cannot hide it between model calls. The agent installs the Core runtime loader on its own Toolkit or reuses an existing ungrouped runtime loader. Assigning the loader to any tool group, even an active one, causes the task to fail before reading the repositories or calling the model. The same applies to a static `SkillHook`, a static `SkillBox` loader, or a custom tool with the same name (including one supplied by a Hook). Remove conflicting registrations or rename the custom tool. The caller’s Toolkit is unchanged.
 
 A repository read failure is logged as a warning and skipped, and the task still runs. If no Skill is available, that execution has no Skill prompt.
 
