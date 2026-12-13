@@ -338,6 +338,22 @@ public class CompactionConfig {
     }
 
     /**
+     * Creates an overflow-recovery copy that forces compaction immediately ({@code
+     * triggerMessages=1, triggerTokens=0, keepTokens=0}) while retaining {@code
+     * recoveryKeepMessages} recent messages and preserving all caller-configured policies ({@code
+     * summaryPrompt}, {@code flushBeforeCompact}, {@code truncateArgsConfig}, {@code pruneConfig},
+     * {@code model}, and {@code strategy}).
+     */
+    public CompactionConfig withOverflowRecovery(int recoveryKeepMessages) {
+        Builder b = copy();
+        b.triggerMessages = 1;
+        b.triggerTokens = 0;
+        b.keepMessages = Math.max(1, recoveryKeepMessages);
+        b.keepTokens = 0;
+        return new CompactionConfig(b);
+    }
+
+    /**
      * Creates a copy whose prune exclusions additionally contain {@code declaredNonPrunable} —
      * tool names whose registration declares them non-prunable. Used by {@code
      * CompactionMiddleware} to fold per-tool declarations into the effective config; returns

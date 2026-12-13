@@ -50,6 +50,7 @@ import io.agentscope.core.tool.ToolParam;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
+import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -632,6 +633,260 @@ class CompactionMiddlewareTest {
         assertFalse(
                 rendered.contains("default-model-compacted"),
                 () -> "default model must not compact: " + rendered);
+    }
+
+    /**
+     * Verifies that dynamic compaction trigger budgets are derived from the primary reasoning
+     * model's context window while summarization itself runs on the dedicated compaction model.
+     */
+    @Test
+    void onReasoningUsesPrimaryModelContextWindowWhileSummarizingWithDedicatedCompactionModel() {
+        ChatModelBase primaryModel =
+                new ChatModelBase() {
+                    @Override
+                    public String getModelName() {
+                        return "primary-small-window";
+                    }
+
+                    @Override
+                    public int getContextWindowSize() {
+                        return 2_000;
+                    }
+
+                    @Override
+                    protected Flux<ChatResponse> doStream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        return Flux.error(
+                                new AssertionError("primary model must not perform summarization"));
+                    }
+                };
+        ChatModelBase dedicatedCompactionModel =
+                new ChatModelBase() {
+                    @Override
+                    public String getModelName() {
+                        return "dedicated-large-window";
+                    }
+
+                    @Override
+                    public int getContextWindowSize() {
+                        return 1_000_000;
+                    }
+
+                    @Override
+                    protected Flux<ChatResponse> doStream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .content(
+                                                List.of(
+                                                        TextBlock.builder()
+                                                                .text("dedicated-summary")
+                                                                .build()))
+                                        .finishReason("stop")
+                                        .build());
+                    }
+                };
+
+        ReActAgent agent = agent();
+        when(agent.getModel(any(RuntimeContext.class))).thenReturn(primaryModel);
+        CompactionConfig config =
+                CompactionConfig.builder()
+                        .triggerMessages(0)
+                        .triggerTokens(0)
+                        .reserved(1_500)
+                        .keepMessages(1)
+                        .keepTokens(0)
+                        .flushBeforeCompact(false)
+                        .truncateArgs(null)
+                        .prune(null)
+                        .model(dedicatedCompactionModel)
+                        .build();
+        CompactionMiddleware middleware =
+                new CompactionMiddleware(null, dedicatedCompactionModel, config);
+
+        List<Msg> downstream = new ArrayList<>();
+        StepVerifier.create(
+                        middleware.onReasoning(
+                                agent,
+                                context("user", "primary-window-session"),
+                                input("previous context" + PAD.repeat(2), "latest request"),
+                                next -> {
+                                    downstream.addAll(next.messages());
+                                    return Flux.empty();
+                                }))
+                .verifyComplete();
+
+        String rendered =
+                downstream.stream()
+                        .map(Msg::getTextContent)
+                        .collect(java.util.stream.Collectors.joining(" "));
+        assertTrue(
+                rendered.contains("dedicated-summary"),
+                () -> "expected dedicated compaction model summary: " + rendered);
+    }
+
+    /**
+     * Verifies that overflow recovery preserves custom summary prompt and dedicated compaction
+     * model from {@link CompactionConfig}.
+     */
+    @Test
+    void overflowRecoveryPreservesCustomSummaryPromptAndDedicatedCompactionModel() {
+        AtomicInteger primaryCalls = new AtomicInteger();
+        List<List<Msg>> dedicatedInputs = new ArrayList<>();
+        ChatModelBase primaryModel =
+                new ChatModelBase() {
+                    @Override
+                    public String getModelName() {
+                        return "primary-overflow";
+                    }
+
+                    @Override
+                    protected Flux<ChatResponse> doStream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        if (primaryCalls.getAndIncrement() == 0) {
+                            return Flux.error(new IllegalStateException("context_length_exceeded"));
+                        }
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .content(
+                                                List.of(
+                                                        TextBlock.builder()
+                                                                .text("recovered-answer")
+                                                                .build()))
+                                        .finishReason("stop")
+                                        .build());
+                    }
+                };
+        ChatModelBase dedicatedCompactionModel =
+                new ChatModelBase() {
+                    @Override
+                    public String getModelName() {
+                        return "dedicated-recovery-compactor";
+                    }
+
+                    @Override
+                    protected Flux<ChatResponse> doStream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        dedicatedInputs.add(List.copyOf(messages));
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .content(
+                                                List.of(
+                                                        TextBlock.builder()
+                                                                .text("recovered-summary")
+                                                                .build()))
+                                        .finishReason("stop")
+                                        .build());
+                    }
+                };
+
+        CompactionConfig config =
+                CompactionConfig.builder()
+                        .triggerMessages(0)
+                        .triggerTokens(Integer.MAX_VALUE)
+                        .keepMessages(1)
+                        .keepTokens(0)
+                        .summaryPrompt("CUSTOM_RECOVERY_PROMPT:\n{messages}")
+                        .flushBeforeCompact(false)
+                        .truncateArgs(null)
+                        .prune(null)
+                        .model(dedicatedCompactionModel)
+                        .build();
+        CompactionMiddleware middleware = new CompactionMiddleware(null, null, config);
+        ReActAgent agent =
+                ReActAgent.builder()
+                        .name("overflow-config-preservation")
+                        .model(primaryModel)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
+                        .middleware(middleware.overflowRecovery())
+                        .build();
+
+        var ctx = context("user", "overflow-config-session");
+        var run =
+                agent.prepareCall(
+                        List.of(userMessage("old context" + PAD), userMessage("latest request")),
+                        ctx);
+
+        assertEquals(
+                "recovered-answer",
+                run.stream().blockLast(Duration.ofSeconds(10)).getTextContent());
+        assertEquals(2, primaryCalls.get());
+        assertEquals(1, dedicatedInputs.size());
+        assertTrue(
+                dedicatedInputs
+                        .get(0)
+                        .get(0)
+                        .getTextContent()
+                        .startsWith("CUSTOM_RECOVERY_PROMPT:"),
+                () -> "expected custom recovery prompt: " + dedicatedInputs.get(0));
+    }
+
+    /**
+     * Verifies that custom {@code flushPrompt} passed to {@link CompactionMiddleware} is forwarded
+     * to pre-compaction {@code MemoryFlushManager} calls.
+     */
+    @Test
+    void prepareCandidatePropagatesCustomFlushPromptToMemoryFlushManager() {
+        List<List<Msg>> modelCalls = new ArrayList<>();
+        ChatModelBase recordingModel =
+                new ChatModelBase() {
+                    @Override
+                    public String getModelName() {
+                        return "flush-prompt-recorder";
+                    }
+
+                    @Override
+                    protected Flux<ChatResponse> doStream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        modelCalls.add(List.copyOf(messages));
+                        boolean isFlushCall =
+                                messages.stream().anyMatch(m -> m.getRole() == MsgRole.SYSTEM);
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .content(
+                                                List.of(
+                                                        TextBlock.builder()
+                                                                .text(
+                                                                        isFlushCall
+                                                                                ? "NO_REPLY"
+                                                                                : "summary")
+                                                                .build()))
+                                        .finishReason("stop")
+                                        .build());
+                    }
+                };
+
+        WorkspaceManager workspaceManager = mock(WorkspaceManager.class);
+        CompactionConfig config =
+                CompactionConfig.builder()
+                        .triggerMessages(2)
+                        .triggerTokens(0)
+                        .keepMessages(1)
+                        .keepTokens(0)
+                        .flushBeforeCompact(true)
+                        .truncateArgs(null)
+                        .prune(null)
+                        .build();
+        CompactionMiddleware middleware =
+                new CompactionMiddleware(
+                        workspaceManager,
+                        recordingModel,
+                        config,
+                        null,
+                        true,
+                        "CUSTOM_FLUSH_SYSTEM_PROMPT");
+
+        StepVerifier.create(
+                        middleware.onReasoning(
+                                agent(),
+                                context("user", "flush-prompt-session"),
+                                input("old context" + PAD, "latest request"),
+                                next -> Flux.empty()))
+                .verifyComplete();
+
+        assertEquals(2, modelCalls.size());
+        assertEquals(MsgRole.SYSTEM, modelCalls.get(0).get(0).getRole());
+        assertEquals("CUSTOM_FLUSH_SYSTEM_PROMPT", modelCalls.get(0).get(0).getTextContent());
     }
 
     @Test
