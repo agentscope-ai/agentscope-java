@@ -18,12 +18,13 @@ package io.agentscope.core.agui.processor;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -58,107 +59,11 @@ import reactor.core.publisher.Flux;
 class AguiRequestProcessorTest {
 
     @Test
-    void extractLatestUserMessagePreservesFullRunInputMetadata() {
-        AguiRequestProcessor processor =
-                AguiRequestProcessor.builder().agentResolver(mock(AgentResolver.class)).build();
-        AguiMessage firstUser = AguiMessage.userMessage("msg-1", "first");
-        AguiMessage lastUser = AguiMessage.userMessage("msg-3", "last");
-        RunAgentInput input =
-                RunAgentInput.builder()
-                        .threadId("thread-1")
-                        .runId("run-1")
-                        .messages(
-                                List.of(
-                                        firstUser,
-                                        AguiMessage.assistantMessage("msg-2", "ok"),
-                                        lastUser))
-                        .state(Map.of("cursor", 8))
-                        .forwardedProps(Map.of("agentId", "agent-a"))
-                        .resume(
-                                List.of(
-                                        new AguiResume(
-                                                "int-1",
-                                                AguiResume.STATUS_RESOLVED,
-                                                Map.of("approved", true))))
-                        .build();
-
-        RunAgentInput extracted = processor.extractLatestUserMessage(input);
-
-        assertEquals(List.of(lastUser), extracted.getMessages());
-        assertEquals(input.getState(), extracted.getState());
-        assertEquals(input.getForwardedProps(), extracted.getForwardedProps());
-        assertEquals(input.getResume(), extracted.getResume());
-    }
-
-    @Test
-    void extractLatestUserMessageKeepsFullInputWhenNoAssistantTurnExists() {
-        AguiRequestProcessor processor =
-                AguiRequestProcessor.builder().agentResolver(mock(AgentResolver.class)).build();
-        AguiMessage firstUser = AguiMessage.userMessage("msg-1", "first");
-        AguiMessage secondUser = AguiMessage.userMessage("msg-2", "second");
-        RunAgentInput input =
-                RunAgentInput.builder()
-                        .threadId("thread-1")
-                        .runId("run-1")
-                        .messages(List.of(firstUser, secondUser))
-                        .build();
-
-        assertSame(input, processor.extractLatestUserMessage(input));
-    }
-
-    @Test
-    void extractLatestUserMessageIncludesToolAndUserFollowUpsAfterAssistant() {
-        AguiRequestProcessor processor =
-                AguiRequestProcessor.builder().agentResolver(mock(AgentResolver.class)).build();
-        AguiMessage tool = AguiMessage.toolMessage("msg-3", "tool-1", "approved");
-        AguiMessage followUp = AguiMessage.userMessage("msg-4", "continue");
-        RunAgentInput input =
-                RunAgentInput.builder()
-                        .threadId("thread-1")
-                        .runId("run-1")
-                        .messages(
-                                List.of(
-                                        AguiMessage.userMessage("msg-1", "first"),
-                                        AguiMessage.assistantMessage("msg-2", "need approval"),
-                                        tool,
-                                        followUp))
-                        .state(Map.of("cursor", 8))
-                        .build();
-
-        RunAgentInput extracted = processor.extractLatestUserMessage(input);
-
-        assertEquals(List.of(tool, followUp), extracted.getMessages());
-        assertEquals(input.getState(), extracted.getState());
-    }
-
-    @Test
-    void extractLatestUserMessageFallsBackToLastUserWhenAssistantIsLast() {
-        AguiRequestProcessor processor =
-                AguiRequestProcessor.builder().agentResolver(mock(AgentResolver.class)).build();
-        AguiMessage firstUser = AguiMessage.userMessage("msg-1", "first");
-        RunAgentInput input =
-                RunAgentInput.builder()
-                        .threadId("thread-1")
-                        .runId("run-1")
-                        .messages(List.of(firstUser, AguiMessage.assistantMessage("msg-2", "done")))
-                        .state(Map.of("cursor", 8))
-                        .forwardedProps(Map.of("agentId", "agent-a"))
-                        .build();
-
-        RunAgentInput extracted = processor.extractLatestUserMessage(input);
-
-        assertEquals(List.of(firstUser), extracted.getMessages());
-        assertEquals(input.getState(), extracted.getState());
-        assertEquals(input.getForwardedProps(), extracted.getForwardedProps());
-    }
-
-    @Test
     void processCoalescesNullResolverResultWithoutNpe() {
         AgentResolver resolver = mock(AgentResolver.class);
         ReActAgent agent = mock(ReActAgent.class);
         when(resolver.resolveAgent(eq("default"), eq("thread-1"), nullable(String.class)))
                 .thenReturn(agent);
-        when(resolver.hasMemory(any(RuntimeContext.class))).thenReturn(false);
         when(agent.streamEvents(anyList(), any(RuntimeContext.class)))
                 .thenReturn(Flux.just(new AgentEndEvent("ok")));
 
@@ -213,12 +118,120 @@ class AguiRequestProcessorTest {
     }
 
     @Test
+    void processAdoptsRequestUserIdWhenNoResolverConfigured() {
+        AgentResolver resolver = mock(AgentResolver.class);
+        ReActAgent agent = mock(ReActAgent.class);
+        ArgumentCaptor<RuntimeContext> contextCaptor =
+                ArgumentCaptor.forClass(RuntimeContext.class);
+        when(resolver.resolveAgent(eq("default"), eq("thread-1"), eq("user-1"))).thenReturn(agent);
+        when(agent.streamEvents(anyList(), contextCaptor.capture())).thenReturn(Flux.empty());
+        AguiRequestProcessor processor =
+                AguiRequestProcessor.builder().agentResolver(resolver).build();
+
+        processor.process(request(input("run-1"), "user-1")).events().collectList().block();
+
+        verify(resolver).resolveAgent("default", "thread-1", "user-1");
+        RuntimeContext context = contextCaptor.getValue();
+        assertEquals("user-1", context.getUserId());
+        assertEquals("thread-1", context.getSessionId());
+    }
+
+    @Test
+    void processResolverUserIdWinsOverConflictingRequestUserId() {
+        AgentResolver resolver = mock(AgentResolver.class);
+        ReActAgent agent = mock(ReActAgent.class);
+        ArgumentCaptor<RuntimeContext> contextCaptor =
+                ArgumentCaptor.forClass(RuntimeContext.class);
+        when(resolver.resolveAgent(eq("default"), eq("thread-1"), eq("resolver-user")))
+                .thenReturn(agent);
+        when(agent.streamEvents(anyList(), contextCaptor.capture())).thenReturn(Flux.empty());
+        RuntimeContext resolverContext = RuntimeContext.builder().userId("resolver-user").build();
+        AtomicReference<String> userIdSeenByResolver = new AtomicReference<>();
+        AguiRequestProcessor processor =
+                AguiRequestProcessor.builder()
+                        .agentResolver(resolver)
+                        .runtimeContextResolver(
+                                request -> {
+                                    userIdSeenByResolver.set(request.getUserId());
+                                    return resolverContext;
+                                })
+                        .build();
+
+        processor.process(request(input("run-1"), "request-user")).events().collectList().block();
+
+        // The resolver sits downstream of the request, so it can see, validate or adopt the
+        // caller-asserted id before overriding it.
+        assertEquals("request-user", userIdSeenByResolver.get());
+        verify(resolver).resolveAgent("default", "thread-1", "resolver-user");
+        assertEquals("resolver-user", contextCaptor.getValue().getUserId());
+    }
+
+    @Test
+    void processAdoptsRequestUserIdWhenResolverReturnsNullContext() {
+        AgentResolver resolver = mock(AgentResolver.class);
+        ReActAgent agent = mock(ReActAgent.class);
+        ArgumentCaptor<RuntimeContext> contextCaptor =
+                ArgumentCaptor.forClass(RuntimeContext.class);
+        when(resolver.resolveAgent(eq("default"), eq("thread-1"), eq("request-user")))
+                .thenReturn(agent);
+        when(agent.streamEvents(anyList(), contextCaptor.capture())).thenReturn(Flux.empty());
+        AguiRequestProcessor processor =
+                AguiRequestProcessor.builder()
+                        .agentResolver(resolver)
+                        .runtimeContextResolver(request -> null)
+                        .build();
+
+        processor.process(request(input("run-1"), "request-user")).events().collectList().block();
+
+        assertEquals("request-user", contextCaptor.getValue().getUserId());
+        assertEquals("thread-1", contextCaptor.getValue().getSessionId());
+    }
+
+    @Test
+    void processAdoptsRequestUserIdWhenResolverReturnsContextWithoutUserId() {
+        AgentResolver resolver = mock(AgentResolver.class);
+        ReActAgent agent = mock(ReActAgent.class);
+        ArgumentCaptor<RuntimeContext> contextCaptor =
+                ArgumentCaptor.forClass(RuntimeContext.class);
+        when(resolver.resolveAgent(eq("default"), eq("thread-1"), eq("request-user")))
+                .thenReturn(agent);
+        when(agent.streamEvents(anyList(), contextCaptor.capture())).thenReturn(Flux.empty());
+        RuntimeContext resolverContext = RuntimeContext.builder().put("tenant", "tenant-a").build();
+        AguiRequestProcessor processor =
+                AguiRequestProcessor.builder()
+                        .agentResolver(resolver)
+                        .runtimeContextResolver(request -> resolverContext)
+                        .build();
+
+        processor.process(request(input("run-1"), "request-user")).events().collectList().block();
+
+        RuntimeContext context = contextCaptor.getValue();
+        assertEquals("request-user", context.getUserId());
+        assertEquals("tenant-a", context.get("tenant"));
+    }
+
+    @Test
+    void processTreatsBlankRequestUserIdAsNotProvided() {
+        AgentResolver resolver = mock(AgentResolver.class);
+        ReActAgent agent = mock(ReActAgent.class);
+        ArgumentCaptor<RuntimeContext> contextCaptor =
+                ArgumentCaptor.forClass(RuntimeContext.class);
+        when(resolver.resolveAgent(eq("default"), eq("thread-1"), isNull())).thenReturn(agent);
+        when(agent.streamEvents(anyList(), contextCaptor.capture())).thenReturn(Flux.empty());
+        AguiRequestProcessor processor =
+                AguiRequestProcessor.builder().agentResolver(resolver).build();
+
+        processor.process(request(input("run-1"), "  ")).events().collectList().block();
+
+        assertNull(contextCaptor.getValue().getUserId());
+    }
+
+    @Test
     void processRecordsInterruptsAndResolvesOfficialResumeToToolCallId() {
         AgentResolver resolver = mock(AgentResolver.class);
         ReActAgent agent = mock(ReActAgent.class);
         when(resolver.resolveAgent(eq("default"), eq("thread-1"), nullable(String.class)))
                 .thenReturn(agent);
-        when(resolver.hasMemory(any(RuntimeContext.class))).thenReturn(false);
         ArgumentCaptor<List<Msg>> msgsCaptor = ArgumentCaptor.forClass(List.class);
         when(agent.streamEvents(msgsCaptor.capture(), any(RuntimeContext.class)))
                 .thenReturn(Flux.just(new AgentEndEvent("reply-2")));
@@ -686,25 +699,25 @@ class AguiRequestProcessorTest {
     }
 
     @Test
-    void processExtractsFollowUpMessagesWhenServerHasMemory() {
+    void processPassesRequestMessagesThroughUnchanged() {
         AgentResolver resolver = mock(AgentResolver.class);
         ReActAgent agent = mock(ReActAgent.class);
         when(resolver.resolveAgent(eq("default"), eq("thread-1"), nullable(String.class)))
                 .thenReturn(agent);
-        when(resolver.hasMemory(any(RuntimeContext.class))).thenReturn(true);
         AtomicReference<RunAgentInput> seenInput = new AtomicReference<>();
         AguiMessage tool = AguiMessage.toolMessage("msg-3", "tool-1", "approved");
         AguiMessage followUp = AguiMessage.userMessage("msg-4", "continue");
+        List<AguiMessage> messages =
+                List.of(
+                        AguiMessage.userMessage("msg-1", "first"),
+                        AguiMessage.assistantMessage("msg-2", "need approval"),
+                        tool,
+                        followUp);
         RunAgentInput input =
                 RunAgentInput.builder()
                         .threadId("thread-1")
                         .runId("run-1")
-                        .messages(
-                                List.of(
-                                        AguiMessage.userMessage("msg-1", "first"),
-                                        AguiMessage.assistantMessage("msg-2", "need approval"),
-                                        tool,
-                                        followUp))
+                        .messages(messages)
                         .build();
         AguiRequestProcessor processor =
                 AguiRequestProcessor.builder()
@@ -716,8 +729,9 @@ class AguiRequestProcessorTest {
 
         processor.process(request(input)).events().collectList().block();
 
-        verify(resolver).hasMemory(any(RuntimeContext.class));
-        assertEquals(List.of(tool, followUp), seenInput.get().getMessages());
+        // Every request message reaches the agent; the resolver's memory is not consulted.
+        verify(resolver, never()).hasMemory(any(RuntimeContext.class));
+        assertEquals(messages, seenInput.get().getMessages());
     }
 
     @Test
@@ -869,5 +883,9 @@ class AguiRequestProcessorTest {
 
     private static AguiRuntimeContextRequest<?> request(RunAgentInput runInput) {
         return AguiRuntimeContextRequest.builder().input(runInput).build();
+    }
+
+    private static AguiRuntimeContextRequest<?> request(RunAgentInput runInput, String userId) {
+        return AguiRuntimeContextRequest.builder().input(runInput).userId(userId).build();
     }
 }
