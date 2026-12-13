@@ -148,7 +148,6 @@ import io.agentscope.harness.agent.tools.McpServerRegistrar;
 import io.agentscope.harness.agent.tools.McpServerRegistrationListener;
 import io.agentscope.harness.agent.tools.ToolFilter;
 import io.agentscope.harness.agent.tools.ToolsConfig;
-import io.agentscope.harness.agent.tools.ToolsConfigLoader;
 import io.agentscope.harness.agent.workspace.WorkspaceIndex;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import io.agentscope.harness.agent.workspace.WorkspacePathNormalizer;
@@ -3237,6 +3236,13 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 capturedTeamsMw = teamsMw;
             }
 
+            // ---- workspace/tools.json: resolved once, before the subagent middlewares are
+            // built, so the main toolkit and every child factory observe the same config (#3178).
+            // Reading it again further down would let the two disagree if the file changed
+            // mid-build, and would leak it past disableToolsConfig().
+            ToolsConfig resolvedToolsConfig =
+                    HarnessAgentBuilderSupport.resolveEffectiveToolsConfig(this, wsManager);
+
             Object capturedSubagentMw = null;
             boolean localSubagents =
                     !executionHostHandlesAsyncWork
@@ -3247,7 +3253,11 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 if (filesystem != null && !disableDynamicSubagents) {
                     DynamicSubagentsMiddleware dynMw =
                             HarnessAgentBuilderSupport.buildDynamicSubagentsMiddleware(
-                                    this, wsManager, resolvedWorkspace, capturedSandboxFs);
+                                    this,
+                                    wsManager,
+                                    resolvedWorkspace,
+                                    capturedSandboxFs,
+                                    resolvedToolsConfig);
                     if (dynMw != null) {
                         if (messageBus != null) {
                             SubagentsMiddleware.wireMessageBus(
@@ -3262,7 +3272,11 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 } else {
                     SubagentsMiddleware subagentsMw =
                             HarnessAgentBuilderSupport.buildSubagentsMiddleware(
-                                    this, wsManager, resolvedWorkspace, capturedSandboxFs);
+                                    this,
+                                    wsManager,
+                                    resolvedWorkspace,
+                                    capturedSandboxFs,
+                                    resolvedToolsConfig);
                     if (subagentsMw != null) {
                         if (messageBus != null) {
                             subagentsMw.wireMessageBus(messageBus, resolvedAgentId);
@@ -3386,15 +3400,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
 
             Map<String, AgentTool> frameworkTools = new LinkedHashMap<>();
             captureFrameworkTools(agentToolkit, inheritedToolNames, frameworkTools);
-            // ---- workspace/tools.json: MCP servers + allow/deny filter ----
-            ToolsConfig resolvedToolsConfig = null;
-            if (!disableToolsConfig) {
-                if (toolsConfigOverride != null) {
-                    resolvedToolsConfig = toolsConfigOverride;
-                } else if (wsManager != null) {
-                    resolvedToolsConfig = ToolsConfigLoader.load(wsManager).orElse(null);
-                }
-            }
+            // ---- workspace/tools.json: MCP servers + allow/deny filter (resolved above) ----
             if (resolvedToolsConfig != null) {
                 McpServerRegistrar.register(
                         agentToolkit,
