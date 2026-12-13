@@ -21,11 +21,16 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.agentscope.core.hook.Hook;
+import io.agentscope.core.hook.HookEvent;
 import io.agentscope.extensions.scheduler.ScheduleAgentTask;
 import io.agentscope.extensions.scheduler.config.RuntimeAgentConfig;
 import io.agentscope.extensions.scheduler.config.ScheduleConfig;
+import java.util.List;
 import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -44,6 +49,7 @@ import org.quartz.Trigger.TriggerState;
 import org.quartz.TriggerKey;
 import org.quartz.impl.StdSchedulerFactory;
 import org.quartz.listeners.JobListenerSupport;
+import reactor.core.publisher.Mono;
 
 @Timeout(20)
 class QuartzFixedDelayIntegrationTest {
@@ -118,7 +124,7 @@ class QuartzFixedDelayIntegrationTest {
                 new StubModelConfig(
                         () -> {
                             if (attempts.incrementAndGet() == 1) {
-                                throw new IllegalStateException("Model unavailable");
+                                throw new IllegalArgumentException("Model unavailable");
                             }
                         });
         var task = scheduleFixedDelay(model, "test");
@@ -126,6 +132,7 @@ class QuartzFixedDelayIntegrationTest {
             quartz.start();
             var first = nextOutcome();
             assertNotNull(first.error());
+            assertInstanceOf(IllegalArgumentException.class, first.error().getCause());
             assertFalse(first.error().refireImmediately());
             var second = nextOutcome();
             assertNull(second.error());
@@ -196,6 +203,42 @@ class QuartzFixedDelayIntegrationTest {
         try {
             quartz.start();
             assertInstanceOf(IllegalArgumentException.class, nextOutcome().error().getCause());
+            assertNull(outcomes.poll(DELAY_MS * 2, TimeUnit.MILLISECONDS));
+        } finally {
+            task.cancel();
+        }
+    }
+
+    @Test
+    void agentBuilderFailurePreservesOriginalCauseAndDoesNotKeepFiring() throws Exception {
+        var failure = new IllegalStateException("Cannot install hook tools");
+        var hook =
+                new Hook() {
+                    @Override
+                    public <T extends HookEvent> Mono<T> onEvent(T event) {
+                        return Mono.just(event);
+                    }
+
+                    @Override
+                    public List<Object> tools() {
+                        throw failure;
+                    }
+                };
+        var config =
+                RuntimeAgentConfig.builder()
+                        .name(TASK)
+                        .modelConfig(new StubModelConfig())
+                        .sysPrompt("test")
+                        .hooks(List.of(hook))
+                        .build();
+        var task =
+                scheduler.schedule(config, ScheduleConfig.builder().fixedDelay(DELAY_MS).build());
+        try {
+            // Calling block here allows this check to run with eager or deferred construction.
+            assertSame(
+                    failure, assertThrows(IllegalStateException.class, () -> task.run().block()));
+            quartz.start();
+            assertSame(failure, nextOutcome().error().getCause());
             assertNull(outcomes.poll(DELAY_MS * 2, TimeUnit.MILLISECONDS));
         } finally {
             task.cancel();

@@ -90,7 +90,7 @@ class AgentQuartzJobTest {
     void testExecuteSuccess() throws JobExecutionException {
         // Setup task
         when(mockScheduler.getScheduledAgent(taskName)).thenReturn(mockTask);
-        when(mockTask.run())
+        when(mockTask.runForQuartz(any(Runnable.class)))
                 .thenReturn(
                         Mono.just(
                                 Msg.builder()
@@ -106,7 +106,7 @@ class AgentQuartzJobTest {
         agentQuartzJob.execute(mockContext);
 
         // Verify
-        verify(mockTask, times(1)).run();
+        verify(mockTask, times(1)).runForQuartz(any(Runnable.class));
         verify(mockScheduler, never()).rescheduleNextFixedDelay(any(), any(), anyLong());
     }
 
@@ -123,7 +123,7 @@ class AgentQuartzJobTest {
         QuartzScheduleAgentTask defaultTask = mock(QuartzScheduleAgentTask.class);
         when(defaultTask.matchesRegistration(null)).thenReturn(true);
         when(defaultScheduler.getScheduledAgent(taskName)).thenReturn(defaultTask);
-        when(defaultTask.run())
+        when(defaultTask.runForQuartz(any(Runnable.class)))
                 .thenReturn(
                         Mono.just(
                                 Msg.builder()
@@ -139,7 +139,7 @@ class AgentQuartzJobTest {
             agentQuartzJob.execute(mockContext);
 
             // Verify
-            verify(defaultTask, times(1)).run();
+            verify(defaultTask, times(1)).runForQuartz(any(Runnable.class));
         } finally {
             QuartzAgentSchedulerRegistry.unregister("default-scheduler");
         }
@@ -169,7 +169,7 @@ class AgentQuartzJobTest {
                         JobExecutionException.class, () -> agentQuartzJob.execute(mockContext));
 
         assertUnresolvedTaskFailure(exception);
-        verify(mockTask, never()).run();
+        verify(mockTask, never()).runForQuartz(any(Runnable.class));
     }
 
     /** An unresolved task must fail the job without refiring it or removing its schedule. */
@@ -190,7 +190,7 @@ class AgentQuartzJobTest {
 
         agentQuartzJob.execute(mockContext);
 
-        verify(mockTask, never()).run();
+        verify(mockTask, never()).runForQuartz(any(Runnable.class));
         verify(mockScheduler, never()).rescheduleNextFixedDelay(any(), any(), anyLong());
     }
 
@@ -198,7 +198,8 @@ class AgentQuartzJobTest {
     void testExecuteWithException() {
         // Setup task to throw exception
         when(mockScheduler.getScheduledAgent(taskName)).thenReturn(mockTask);
-        when(mockTask.run()).thenThrow(new RuntimeException("Execution failed"));
+        when(mockTask.runForQuartz(any(Runnable.class)))
+                .thenThrow(new RuntimeException("Execution failed"));
         when(mockTask.getScheduleConfig()).thenReturn(ScheduleConfig.builder().build());
 
         // Verify JobExecutionException is thrown
@@ -206,15 +207,35 @@ class AgentQuartzJobTest {
     }
 
     @Test
+    void testDeferredStartupFailureDoesNotRescheduleAfterErrorIsWrapped() {
+        var constructionFailure = new IllegalArgumentException("invalid configuration");
+        var reportedFailure = new IllegalStateException("operator error", constructionFailure);
+        when(mockScheduler.getScheduledAgent(taskName)).thenReturn(mockTask);
+        when(mockTask.getScheduleConfig())
+                .thenReturn(ScheduleConfig.builder().fixedDelay(1000L).build());
+        when(mockTask.runForQuartz(any(Runnable.class))).thenReturn(Mono.error(reportedFailure));
+
+        var error =
+                assertThrows(
+                        JobExecutionException.class, () -> agentQuartzJob.execute(mockContext));
+
+        assertSame(reportedFailure, error.getCause());
+        verify(mockScheduler, never()).rescheduleNextFixedDelay(any(), any(), anyLong());
+    }
+
+    @Test
     void testExecuteFixedDelay() throws JobExecutionException {
         // Setup task
         when(mockScheduler.getScheduledAgent(taskName)).thenReturn(mockTask);
-        when(mockTask.run())
-                .thenReturn(
-                        Mono.just(
-                                Msg.builder()
-                                        .content(TextBlock.builder().text("test").build())
-                                        .build()));
+        when(mockTask.runForQuartz(any(Runnable.class)))
+                .thenAnswer(
+                        invocation -> {
+                            invocation.<Runnable>getArgument(0).run();
+                            return Mono.just(
+                                    Msg.builder()
+                                            .content(TextBlock.builder().text("test").build())
+                                            .build());
+                        });
 
         // Setup ScheduleConfig for FIXED_DELAY
         ScheduleConfig scheduleConfig = mock(ScheduleConfig.class);
@@ -229,7 +250,7 @@ class AgentQuartzJobTest {
         agentQuartzJob.execute(mockContext);
 
         // Verify run called and reschedule called
-        verify(mockTask, times(1)).run();
+        verify(mockTask, times(1)).runForQuartz(any(Runnable.class));
         verify(mockScheduler, times(1)).rescheduleNextFixedDelay(mockTask, triggerKey, delay);
     }
 
@@ -270,7 +291,12 @@ class AgentQuartzJobTest {
         when(mockScheduler.getScheduledAgent(taskName)).thenReturn(mockTask);
         when(mockTask.getScheduleConfig())
                 .thenReturn(ScheduleConfig.builder().fixedDelay(1000L).build());
-        when(mockTask.run()).thenReturn(Mono.error(failure));
+        when(mockTask.runForQuartz(any(Runnable.class)))
+                .thenAnswer(
+                        invocation -> {
+                            invocation.<Runnable>getArgument(0).run();
+                            return Mono.error(failure);
+                        });
         when(mockJobDataMap.getLongValue("fixedDelay")).thenReturn(1000L);
     }
 
@@ -287,7 +313,7 @@ class AgentQuartzJobTest {
         when(mockScheduler.getScheduledAgent(taskName)).thenReturn(mockTask);
         agentQuartzJob.interrupt();
         agentQuartzJob.execute(mockContext);
-        verify(mockTask, never()).run();
+        verify(mockTask, never()).runForQuartz(any(Runnable.class));
         verify(mockScheduler, never()).rescheduleNextFixedDelay(any(), any(), anyLong());
     }
 
@@ -295,13 +321,15 @@ class AgentQuartzJobTest {
     void testInterruptDuringFailedRunSkipsReschedule() {
         var failure = new IllegalStateException("model failed");
         configureFailedFixedDelay(failure);
-        when(mockTask.run())
-                .thenReturn(
-                        Mono.defer(
-                                () -> {
-                                    agentQuartzJob.interrupt();
-                                    return Mono.error(failure);
-                                }));
+        when(mockTask.runForQuartz(any(Runnable.class)))
+                .thenAnswer(
+                        invocation ->
+                                Mono.defer(
+                                        () -> {
+                                            invocation.<Runnable>getArgument(0).run();
+                                            agentQuartzJob.interrupt();
+                                            return Mono.error(failure);
+                                        }));
 
         JobExecutionException error =
                 assertThrows(
@@ -314,7 +342,7 @@ class AgentQuartzJobTest {
     @Test
     void testExecuteWithInputMsgSuccess() throws JobExecutionException {
         when(mockScheduler.getScheduledAgent(taskName)).thenReturn(mockTask);
-        when(mockTask.run(any(Msg.class)))
+        when(mockTask.runForQuartz(any(Runnable.class), any(Msg.class)))
                 .thenReturn(
                         Mono.just(
                                 Msg.builder()
@@ -329,8 +357,8 @@ class AgentQuartzJobTest {
 
         assertDoesNotThrow(() -> agentQuartzJob.execute(mockContext));
 
-        verify(mockTask, times(1)).run(any(Msg.class));
-        verify(mockTask, never()).run();
+        verify(mockTask, times(1)).runForQuartz(any(Runnable.class), any(Msg.class));
+        verify(mockTask, never()).runForQuartz(any(Runnable.class));
     }
 
     @Test
@@ -359,7 +387,7 @@ class AgentQuartzJobTest {
                 "The exception message should indicate an invalid JSON format.");
 
         // Verify that neither run() nor run(Msg) was called because execution was aborted
-        verify(mockTask, never()).run();
-        verify(mockTask, never()).run(any(Msg.class));
+        verify(mockTask, never()).runForQuartz(any(Runnable.class));
+        verify(mockTask, never()).runForQuartz(any(Runnable.class), any(Msg.class));
     }
 }

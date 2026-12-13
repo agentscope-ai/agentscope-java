@@ -15,6 +15,7 @@
  */
 package io.agentscope.extensions.scheduler.quartz;
 
+import io.agentscope.core.message.Msg;
 import io.agentscope.extensions.scheduler.BaseScheduleAgentTask;
 import io.agentscope.extensions.scheduler.config.RuntimeAgentConfig;
 import io.agentscope.extensions.scheduler.config.ScheduleConfig;
@@ -26,6 +27,7 @@ import org.quartz.SchedulerException;
 import org.quartz.Trigger.TriggerState;
 import org.quartz.TriggerKey;
 import org.quartz.impl.matchers.GroupMatcher;
+import reactor.core.publisher.Mono;
 
 /**
  * Implementation of {@link io.agentscope.extensions.scheduler.ScheduleAgentTask} for Quartz.
@@ -73,6 +75,10 @@ class QuartzScheduleAgentTask extends BaseScheduleAgentTask {
 
     boolean matchesRegistration(String triggerGroup) {
         return Objects.equals(fixedDelayTriggerGroup, triggerGroup);
+    }
+
+    Mono<Msg> runForQuartz(Runnable agentCreated, Msg... msgs) {
+        return runWithAgentCreated(agentCreated, msgs);
     }
 
     TriggerState getTriggerState() throws SchedulerException {

@@ -18,13 +18,13 @@ package io.agentscope.extensions.scheduler.quartz;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.extensions.scheduler.config.ScheduleMode;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.quartz.InterruptableJob;
 import org.quartz.JobExecutionContext;
 import org.quartz.JobExecutionException;
 import org.quartz.JobKey;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import reactor.core.publisher.Mono;
 
 /**
  * Quartz Job implementation that executes an AgentScope agent task.
@@ -100,27 +100,25 @@ public class AgentQuartzJob implements InterruptableJob {
             }
         }
 
-        Mono<Msg> execution;
-        try {
-            execution = inputMsg != null ? task.run(inputMsg) : task.run();
-        } catch (Exception e) {
-            // A task rejected before execution (for example, an invalid agent configuration)
-            // keeps the existing behavior and does not get another one-shot trigger.
-            throw executionFailed(taskName, e);
-        }
-
+        var agentCreated = new AtomicBoolean();
+        Runnable markAgentCreated = () -> agentCreated.set(true);
         JobExecutionException executionFailure = null;
         try {
             // Quartz jobs run synchronously on a dedicated thread pool.
-            execution.block();
+            if (inputMsg == null) {
+                task.runForQuartz(markAgentCreated).block();
+            } else {
+                task.runForQuartz(markAgentCreated, inputMsg).block();
+            }
         } catch (Exception e) {
             executionFailure = executionFailed(taskName, e);
         }
 
         try {
-            // A fixed-delay trigger fires once. A failed run still needs a successor unless
-            // the task was stopped.
-            if (!interrupted
+            // A fixed-delay trigger fires once. A run that reached execution still needs a
+            // successor even if it failed, unless the task was stopped.
+            if (agentCreated.get()
+                    && !interrupted
                     && !Thread.currentThread().isInterrupted()
                     && !task.isCancelled()
                     && task.getScheduleConfig().getScheduleMode() == ScheduleMode.FIXED_DELAY) {
