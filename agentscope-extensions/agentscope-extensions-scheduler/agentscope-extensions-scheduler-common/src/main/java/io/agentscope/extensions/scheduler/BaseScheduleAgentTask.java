@@ -146,9 +146,9 @@ public class BaseScheduleAgentTask implements ScheduleAgentTask<Msg> {
     /**
      * Execute the scheduled task immediately.
      *
-     * <p>Each subscription creates a fresh Agent instance and executes it with the provided input
-     * messages. The execution count tracks subscribed attempts, including failed attempts, rather
-     * than calls to this method. A task cancelled before subscription will not execute.
+     * <p>Each subscription checks for task cancellation before creating a fresh Agent and
+     * assembling the call with the provided input messages. See {@link #getExecutionCount()}
+     * for when the attempt is counted.
      * Configuration is validated here, and hook membership and tool registrations are captured
      * for all subscriptions to the returned publisher. A later run captures the latest configuration.
      *
@@ -271,7 +271,9 @@ public class BaseScheduleAgentTask implements ScheduleAgentTask<Msg> {
      * Get the total number of times this task has been executed.
      *
      * <p>This count includes both scheduled executions and manual executions via {@link #run(Msg...)}.
-     * Each subscription that starts an agent call increments the count, including failed attempts.
+     * Each subscription increments the count once it passes the task cancellation check and
+     * successfully assembles the agent call. The attempt still counts if the call fails or the
+     * subscriber cancels before the call begins.
      * Creating a publisher without subscribing does not increment the count.
      *
      * @return The total execution count (starts at 0)
