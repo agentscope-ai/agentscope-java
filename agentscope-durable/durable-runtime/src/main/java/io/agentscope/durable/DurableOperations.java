@@ -38,6 +38,9 @@ final class DurableOperations {
                     "listSessions",
                     "closeSession",
                     "createThread",
+                    "getUsage",
+                    "getTaskGraph",
+                    "getThreadState",
                     "getThread",
                     "listThreads",
                     "closeThread",
@@ -98,6 +101,15 @@ final class DurableOperations {
                                     new ThreadSpec(
                                             thread,
                                             runtime.binding(key, p.path("definition").asText())));
+                    case "getUsage" ->
+                            backend.usage(
+                                    key,
+                                    text(p, "threadId"),
+                                    text(p, "turnId"),
+                                    text(p, "runId"),
+                                    true);
+                    case "getTaskGraph" -> backend.taskGraph(thread, text(p, "turnId"));
+                    case "getThreadState" -> backend.threadState(thread, text(p, "name"));
                     case "getThread" -> backend.thread(thread);
                     case "listThreads" ->
                             backend.threads(key, text(p, "cursor"), p.path("limit").asInt());

@@ -217,6 +217,26 @@ final class NotifyingSessionBackend implements SessionBackend {
     }
 
     @Override
+    public DurableUsage usage(
+            SessionKey session,
+            String threadId,
+            String turnId,
+            String runId,
+            boolean includeTools) {
+        return delegate.usage(session, threadId, turnId, runId, includeTools);
+    }
+
+    @Override
+    public TurnTaskGraph taskGraph(ThreadKey key, String turnId) {
+        return delegate.taskGraph(key, turnId);
+    }
+
+    @Override
+    public ThreadState.Stored threadState(ThreadKey key, String name) {
+        return delegate.threadState(key, name);
+    }
+
+    @Override
     public ThreadView thread(ThreadKey key) {
         return delegate.thread(key);
     }

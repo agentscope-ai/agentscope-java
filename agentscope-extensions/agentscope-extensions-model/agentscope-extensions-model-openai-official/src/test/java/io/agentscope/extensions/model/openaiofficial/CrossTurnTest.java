@@ -779,7 +779,7 @@ class CrossTurnTest {
             assertTrue(turn2Params.tools().isPresent());
             assertEquals(1, turn2Params.tools().get().size());
             FunctionTool turn2Tool = turn2Params.tools().get().get(0).asFunction();
-            assertEquals("tool_b", turn2Tool.name());
+            assertEquals("tool_b", turn2Tool.nameOrThrow());
 
             List<ResponseInputItem> input = turn2Params.input().orElseThrow().asResponse();
             boolean foundFunctionCall = false;

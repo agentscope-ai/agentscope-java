@@ -25,7 +25,6 @@ import static org.mockito.Mockito.when;
 
 import com.openai.client.OpenAIClient;
 import com.openai.client.okhttp.OpenAIOkHttpClient;
-import com.openai.core.JsonField;
 import com.openai.models.embeddings.CreateEmbeddingResponse;
 import com.openai.models.embeddings.CreateEmbeddingResponse.Usage;
 import com.openai.models.embeddings.Embedding;
@@ -80,10 +79,10 @@ class OpenAITextEmbeddingEmbedTest {
     void testSuccessfulEmbeddingGeneration() {
         // Prepare mock response
         Embedding mockEmbedding = mock(Embedding.class);
-        when(mockEmbedding.embedding()).thenReturn(Arrays.asList(0.1f, 0.2f, 0.3f));
+        when(mockEmbedding.embeddingOrThrow()).thenReturn(Arrays.asList(0.1f, 0.2f, 0.3f));
 
         CreateEmbeddingResponse mockResponse = mock(CreateEmbeddingResponse.class);
-        when(mockResponse.data()).thenReturn(Arrays.asList(mockEmbedding));
+        when(mockResponse.dataOrThrow()).thenReturn(Arrays.asList(mockEmbedding));
 
         // Mock the OpenAI client static builder -> builder -> client -> embeddings chain
         try (MockedStatic<OpenAIOkHttpClient> mockedClient =
@@ -163,7 +162,7 @@ class OpenAITextEmbeddingEmbedTest {
     void testNullDataInResponse() {
         // Prepare mock response with null data
         CreateEmbeddingResponse mockResponse = mock(CreateEmbeddingResponse.class);
-        when(mockResponse.data()).thenReturn(null);
+        when(mockResponse.dataOrThrow()).thenReturn(null);
 
         // Mock the OpenAI client static builder -> builder -> client -> embeddings chain
         try (MockedStatic<OpenAIOkHttpClient> mockedClient =
@@ -205,7 +204,7 @@ class OpenAITextEmbeddingEmbedTest {
     void testEmptyDataListInResponse() {
         // Prepare mock response with empty data
         CreateEmbeddingResponse mockResponse = mock(CreateEmbeddingResponse.class);
-        when(mockResponse.data()).thenReturn(List.of());
+        when(mockResponse.dataOrThrow()).thenReturn(List.of());
 
         // Mock the OpenAI client static builder -> builder -> client -> embeddings chain
         try (MockedStatic<OpenAIOkHttpClient> mockedClient =
@@ -245,10 +244,10 @@ class OpenAITextEmbeddingEmbedTest {
     void testNullEmbeddingInResponse() {
         // Prepare mock response with null embedding
         Embedding mockEmbedding = mock(Embedding.class);
-        when(mockEmbedding.embedding()).thenReturn(null);
+        when(mockEmbedding.embeddingOrThrow()).thenReturn(null);
 
         CreateEmbeddingResponse mockResponse = mock(CreateEmbeddingResponse.class);
-        when(mockResponse.data()).thenReturn(Arrays.asList(mockEmbedding));
+        when(mockResponse.dataOrThrow()).thenReturn(Arrays.asList(mockEmbedding));
 
         // Mock the OpenAI client static builder -> builder -> client -> embeddings chain
         try (MockedStatic<OpenAIOkHttpClient> mockedClient =
@@ -288,10 +287,10 @@ class OpenAITextEmbeddingEmbedTest {
     void testEmptyEmbeddingListInResponse() {
         // Prepare mock response with empty embedding
         Embedding mockEmbedding = mock(Embedding.class);
-        when(mockEmbedding.embedding()).thenReturn(List.of());
+        when(mockEmbedding.embeddingOrThrow()).thenReturn(List.of());
 
         CreateEmbeddingResponse mockResponse = mock(CreateEmbeddingResponse.class);
-        when(mockResponse.data()).thenReturn(Arrays.asList(mockEmbedding));
+        when(mockResponse.dataOrThrow()).thenReturn(Arrays.asList(mockEmbedding));
 
         // Mock the OpenAI client static builder -> builder -> client -> embeddings chain
         try (MockedStatic<OpenAIOkHttpClient> mockedClient =
@@ -329,23 +328,18 @@ class OpenAITextEmbeddingEmbedTest {
     @Test
     @DisplayName("Should return vectors with null usage when both token fields are absent")
     void testUsagePresentButBothTokenFieldsMissing() {
-        // Simulate a response where the usage object exists but prompt_tokens and
-        // total_tokens are both absent. Using the SDK's optional-field accessors
-        // (_promptTokens / _totalTokens), asKnown() returns Optional.empty().
+        // Simulate a response where the usage object exists but both token fields
+        // are absent.
         Embedding mockEmbedding = mock(Embedding.class);
-        when(mockEmbedding.embedding()).thenReturn(Arrays.asList(0.1f, 0.2f, 0.3f));
-
-        @SuppressWarnings("unchecked")
-        JsonField<Long> missing = mock(JsonField.class);
-        when(missing.asKnown()).thenReturn(Optional.empty());
+        when(mockEmbedding.embeddingOrThrow()).thenReturn(Arrays.asList(0.1f, 0.2f, 0.3f));
 
         Usage mockUsage = mock(Usage.class);
-        when(mockUsage._promptTokens()).thenReturn(missing);
-        when(mockUsage._totalTokens()).thenReturn(missing);
+        when(mockUsage.promptTokens()).thenReturn(Optional.empty());
+        when(mockUsage.totalTokens()).thenReturn(Optional.empty());
 
         CreateEmbeddingResponse mockResponse = mock(CreateEmbeddingResponse.class);
-        when(mockResponse.data()).thenReturn(Arrays.asList(mockEmbedding));
-        when(mockResponse.usage()).thenReturn(mockUsage);
+        when(mockResponse.dataOrThrow()).thenReturn(Arrays.asList(mockEmbedding));
+        when(mockResponse.usage()).thenReturn(Optional.of(mockUsage));
 
         try (MockedStatic<OpenAIOkHttpClient> mockedClient =
                 Mockito.mockStatic(OpenAIOkHttpClient.class)) {
@@ -383,22 +377,15 @@ class OpenAITextEmbeddingEmbedTest {
     void testUsagePresentButOneTokenFieldMissing() {
         // Only prompt_tokens is present; total_tokens is absent.
         Embedding mockEmbedding = mock(Embedding.class);
-        when(mockEmbedding.embedding()).thenReturn(Arrays.asList(0.1f, 0.2f, 0.3f));
-
-        @SuppressWarnings("unchecked")
-        JsonField<Long> prompt = mock(JsonField.class);
-        when(prompt.asKnown()).thenReturn(Optional.of(12L));
-        @SuppressWarnings("unchecked")
-        JsonField<Long> missing = mock(JsonField.class);
-        when(missing.asKnown()).thenReturn(Optional.empty());
+        when(mockEmbedding.embeddingOrThrow()).thenReturn(Arrays.asList(0.1f, 0.2f, 0.3f));
 
         Usage mockUsage = mock(Usage.class);
-        when(mockUsage._promptTokens()).thenReturn(prompt);
-        when(mockUsage._totalTokens()).thenReturn(missing);
+        when(mockUsage.promptTokens()).thenReturn(Optional.of(12L));
+        when(mockUsage.totalTokens()).thenReturn(Optional.empty());
 
         CreateEmbeddingResponse mockResponse = mock(CreateEmbeddingResponse.class);
-        when(mockResponse.data()).thenReturn(Arrays.asList(mockEmbedding));
-        when(mockResponse.usage()).thenReturn(mockUsage);
+        when(mockResponse.dataOrThrow()).thenReturn(Arrays.asList(mockEmbedding));
+        when(mockResponse.usage()).thenReturn(Optional.of(mockUsage));
 
         try (MockedStatic<OpenAIOkHttpClient> mockedClient =
                 Mockito.mockStatic(OpenAIOkHttpClient.class)) {

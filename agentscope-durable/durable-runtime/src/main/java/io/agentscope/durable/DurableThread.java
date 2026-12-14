@@ -69,8 +69,21 @@ public final class DurableThread {
         return session.call(operation, values);
     }
 
+    /** Committed consumption across all Turns in this Thread. */
+    public DurableUsage usage() {
+        return DurableJson.convert(call("getUsage"), DurableUsage.class);
+    }
+
     public ThreadView view() {
         return DurableJson.convert(call("getThread"), ThreadView.class);
+    }
+
+    /** Latest committed application value for this Thread. */
+    public <T> ThreadState.Value<T> state(ThreadState<T> definition) {
+        return definition.read(
+                DurableJson.convert(
+                        call("getThreadState", "name", definition.name()),
+                        ThreadState.Stored.class));
     }
 
     public ThreadView close() {
