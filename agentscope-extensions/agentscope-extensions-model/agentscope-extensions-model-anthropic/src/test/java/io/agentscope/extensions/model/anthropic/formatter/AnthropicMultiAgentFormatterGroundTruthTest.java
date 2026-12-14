@@ -486,7 +486,7 @@ class AnthropicMultiAgentFormatterGroundTruthTest {
         List<MessageParam> result = formatter.format(List.of(message));
 
         ContentBlockParam document =
-                result.get(0).content().asBlockParams().stream()
+                result.get(0).content().asContentBlockParams().stream()
                         .filter(ContentBlockParam::isDocument)
                         .findFirst()
                         .orElseThrow();

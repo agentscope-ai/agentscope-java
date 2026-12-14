@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="990" height="238" viewBox="0 0 990 238" font-family="PingFang SC,Helvetica Neue,Arial,sans-serif" role="img" aria-labelledby="title">
+<title id="title">The router delegates work and Durable delivers completion notices to the parent Thread</title>
+<defs>
+<marker id="blue" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+<path d="M0 0 L8 4 L0 8 L2 4 Z" fill="#3a6881"/>
+</marker>
+<marker id="green" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+<path d="M0 0 L8 4 L0 8 L2 4 Z" fill="#176c60"/>
+</marker>
+</defs>
+<rect width="100%" height="100%" fill="white"/>
+<rect x="720" y="11" width="252" height="215" rx="14" fill="#f9fbfc" stroke="#acc1cc" stroke-width="1.5" stroke-dasharray="6 5"/>
+<text x="738" y="32" text-anchor="start" dominant-baseline="central" fill="#3a6881" font-weight="600" font-size="18">Parallel jobs</text>
+<rect x="19" y="91" width="90" height="57" rx="12" fill="#ffffff" stroke="#b3c5d0" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="64.0" y="119.5" text-anchor="middle" dominant-baseline="central" fill="#243d50" font-weight="650" font-size="21">User</text>
+<rect x="192" y="77" width="174" height="84" rx="12" fill="#e9f2f8" stroke="#a8c2d4" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="279.0" y="109.0" text-anchor="middle" dominant-baseline="central" fill="#264d66" font-weight="650" font-size="23">Main agent</text>
+<text x="279.0" y="134.0" text-anchor="middle" dominant-baseline="central" fill="#536e7e" font-weight="460" font-size="15">Router · Main Thread</text>
+<rect x="477" y="77" width="186" height="84" rx="12" fill="#12685f" stroke="#12685f" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="570.0" y="109.0" text-anchor="middle" dominant-baseline="central" fill="#ffffff" font-weight="650" font-size="21">Durable Runtime</text>
+<text x="570.0" y="134.0" text-anchor="middle" dominant-baseline="central" fill="#e0f0ed" font-weight="460" font-size="17">Jobs and notices</text>
+<rect x="747" y="51" width="198" height="61" rx="12" fill="#e9f2f8" stroke="#a8c2d4" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="846.0" y="71.5" text-anchor="middle" dominant-baseline="central" fill="#264d66" font-weight="650" font-size="21">Worker A</text>
+<text x="846.0" y="96.5" text-anchor="middle" dominant-baseline="central" fill="#536e7e" font-weight="460" font-size="17">Child Thread A</text>
+<rect x="747" y="139" width="198" height="61" rx="12" fill="#e9f2f8" stroke="#a8c2d4" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="846.0" y="159.5" text-anchor="middle" dominant-baseline="central" fill="#264d66" font-weight="650" font-size="21">Worker B</text>
+<text x="846.0" y="184.5" text-anchor="middle" dominant-baseline="central" fill="#536e7e" font-weight="460" font-size="17">Child Thread B</text>
+<path d="M112 119 H189" stroke="#3a6881" stroke-width="2.1" stroke-linejoin="round" fill="none" marker-end="url(#blue)" marker-start="url(#blue)"/>
+<text style="paint-order:stroke;stroke:#fff;stroke-width:4px;stroke-linejoin:round" x="150" y="99" text-anchor="middle" dominant-baseline="central" fill="#536e7e" font-weight="500" font-size="17">Chat</text>
+<path d="M369 98 H474" stroke="#176c60" stroke-width="2.1" stroke-linejoin="round" fill="none" marker-end="url(#green)"/>
+<text style="paint-order:stroke;stroke:#fff;stroke-width:4px;stroke-linejoin:round" x="423" y="77" text-anchor="middle" dominant-baseline="central" fill="#176c60" font-weight="500" font-size="17">Delegate</text>
+<path d="M474 141 H369" stroke="#176c60" stroke-width="2.1" stroke-linejoin="round" fill="none" marker-end="url(#green)"/>
+<text style="paint-order:stroke;stroke:#fff;stroke-width:4px;stroke-linejoin:round" x="423" y="163" text-anchor="middle" dominant-baseline="central" fill="#176c60" font-weight="500" font-size="17">Notify</text>
+<path d="M666 100 H694 V81 H744" stroke="#176c60" stroke-width="2.1" stroke-linejoin="round" fill="none" marker-end="url(#green)" marker-start="url(#green)"/>
+<path d="M666 141 H694 V169 H744" stroke="#176c60" stroke-width="2.1" stroke-linejoin="round" fill="none" marker-end="url(#green)" marker-start="url(#green)"/>
+</svg>

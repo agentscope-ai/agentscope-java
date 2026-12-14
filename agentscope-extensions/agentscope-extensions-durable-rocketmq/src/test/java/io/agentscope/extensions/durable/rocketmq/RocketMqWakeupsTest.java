@@ -120,6 +120,46 @@ class RocketMqWakeupsTest {
     }
 
     @Test
+    void deliveryIsNotAcknowledgedWhenTheLastListenerLeavesDuringReceive() throws Exception {
+        var consumer = mock(SimpleConsumer.class);
+        var message = mock(MessageView.class);
+        var sentinel = mock(MessageView.class);
+        var key = new SessionKey("tenant", "session");
+        byte[] body = DurableJson.value(key).toString().getBytes(StandardCharsets.UTF_8);
+        when(message.getBody()).thenReturn(ByteBuffer.wrap(body));
+        var receiving = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var nextMessage = new CountDownLatch(1);
+        when(consumer.receive(anyInt(), any(Duration.class)))
+                .thenAnswer(
+                        call -> {
+                            receiving.countDown();
+                            if (!release.await(5, TimeUnit.SECONDS)) return List.of();
+                            return List.of(message, sentinel);
+                        });
+        when(sentinel.getBody())
+                .thenAnswer(
+                        call -> {
+                            nextMessage.countDown();
+                            return ByteBuffer.wrap(body);
+                        });
+        try (var wakeups =
+                        new RocketMqWakeups(
+                                ClientServiceProvider.loadService(),
+                                mock(Producer.class),
+                                consumer,
+                                "durable",
+                                error -> {});
+                var subscription = wakeups.subscribe(session -> {})) {
+            assertTrue(receiving.await(5, TimeUnit.SECONDS));
+            subscription.close();
+            release.countDown();
+            assertTrue(nextMessage.await(5, TimeUnit.SECONDS));
+            verify(consumer, never()).ack(message);
+        }
+    }
+
+    @Test
     void fanoutRetryAndResubscribeShareOneConsumerAndSurviveReportingFailures() throws Exception {
         var consumer = mock(SimpleConsumer.class);
         var producer = mock(Producer.class);

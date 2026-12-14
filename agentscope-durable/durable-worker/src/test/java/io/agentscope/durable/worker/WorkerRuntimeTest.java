@@ -22,7 +22,9 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -35,18 +37,22 @@ import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionResult;
 import io.agentscope.durable.DurableTypes.ExecutionState;
+import io.agentscope.durable.DurableTypes.LiveEvent;
 import io.agentscope.durable.DurableTypes.OutputPage;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.DurableTypes.ToolCall;
 import io.agentscope.durable.ExecutionMessages;
 import io.agentscope.durable.Executor;
+import io.agentscope.durable.LiveEvents;
 import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -65,13 +71,224 @@ class WorkerRuntimeTest {
                     new ToolCall("call", "remote", "job", DurableJson.value(Map.of())));
 
     @Test
+    void handsPublishesLiveOutputAndProgressEvenWhenTheBrainIsOffline() throws Exception {
+        var feed = LiveEvents.local();
+        var seen = new CopyOnWriteArrayList<LiveEvent>();
+        var observed = new CountDownLatch(2);
+        var provider = mock(Executor.class);
+        when(provider.capabilities()).thenReturn(new Executor.Capabilities(true, true, false));
+        var terminal =
+                new ExecutionResult(
+                        ExecutionState.SUCCEEDED,
+                        request.executionId(),
+                        DurableJson.value("artifact://final"),
+                        null);
+        when(provider.startExecution(eq(request), any()))
+                .thenAnswer(
+                        call -> {
+                            Executor.Preview preview = call.getArgument(1);
+                            preview.progress(DurableJson.value(Map.of("percent", 75)));
+                            preview.output(new OutputPage(0, 3, "YWJj", 3, false, null));
+                            return terminal;
+                        });
+        try (var records = JdbcRecordStore.sqlite(directory.resolve("live-only.db"));
+                var subscription =
+                        feed.subscribe(
+                                event -> {
+                                    seen.add(event);
+                                    if (event.data().has("progress")
+                                            || event.type().equals("tool.output.delta"))
+                                        observed.countDown();
+                                })) {
+            var store = new TransactionalExecutionStore(records);
+            try (var worker =
+                    WorkerRuntime.builder()
+                            .executionStore(store)
+                            .executor("remote", provider)
+                            .liveEvents(feed)
+                            .build()) {
+                worker.localExecutor().startExecution(request);
+                assertTrue(store.pendingPublications(1).isEmpty());
+                worker.tick();
+                assertTrue(observed.await(5, TimeUnit.SECONDS));
+            }
+            var key = store.keys(null, 1).get(0);
+            var decisions = store.pendingEvents(key, 16);
+            assertEquals(List.of(ExecutionMessages.event(request, 1, terminal)), decisions);
+            assertEquals(
+                    Boolean.TRUE,
+                    records.snapshot(
+                            key,
+                            tx ->
+                                    tx.get("output:0") == null
+                                            && tx.get("event:00000000000000000002") == null));
+            assertTrue(
+                    seen.stream()
+                            .allMatch(
+                                    e ->
+                                            e.session().equals(request.session())
+                                                    && e.threadId().equals("main")
+                                                    && e.data()
+                                                            .path("callId")
+                                                            .asText()
+                                                            .equals("call")));
+            assertTrue(
+                    seen.stream()
+                            .anyMatch(
+                                    e -> e.data().path("progress").path("percent").asInt() == 75));
+            assertTrue(seen.stream().anyMatch(e -> e.data().path("data").asText().equals("YWJj")));
+        }
+    }
+
+    @Test
+    void aBlockedSubscriberAndFullQueueDoNotDelayTheTerminalCommit() throws Exception {
+        var feed = LiveEvents.local();
+        var blocked = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        var terminal =
+                new ExecutionResult(
+                        ExecutionState.SUCCEEDED,
+                        request.executionId(),
+                        DurableJson.value("done"),
+                        null);
+        var provider = mock(Executor.class);
+        when(provider.capabilities()).thenReturn(new Executor.Capabilities(true, true, false));
+        when(provider.startExecution(eq(request), any()))
+                .thenAnswer(
+                        call -> {
+                            assertTrue(blocked.await(5, TimeUnit.SECONDS));
+                            Executor.Preview preview = call.getArgument(1);
+                            for (int i = 0; i < 600; i++) preview.progress(DurableJson.value(i));
+                            return terminal;
+                        });
+        try (var records = JdbcRecordStore.sqlite(directory.resolve("dropped-previews.db"));
+                var subscription =
+                        feed.subscribe(
+                                event -> {
+                                    blocked.countDown();
+                                    try {
+                                        resume.await();
+                                    } catch (InterruptedException interrupted) {
+                                        Thread.currentThread().interrupt();
+                                    }
+                                    throw new IllegalStateException("subscriber lost");
+                                })) {
+            var store = new TransactionalExecutionStore(records);
+            try (var worker =
+                    WorkerRuntime.builder()
+                            .executionStore(store)
+                            .executor("remote", provider)
+                            .liveEvents(feed)
+                            .build()) {
+                worker.localExecutor().startExecution(request);
+                worker.tick();
+                assertEquals(terminal, store.query(request));
+                assertEquals(1, store.pendingEvents(store.keys(null, 1).get(0), 16).size());
+            } finally {
+                resume.countDown();
+            }
+        }
+    }
+
+    @Test
     void exposesStableLocalExecutorWithoutBeingAnExecutor() {
         try (var worker = new WorkerRuntime(mock(ExecutionStore.class), Map.of())) {
             assertFalse(Executor.class.isAssignableFrom(WorkerRuntime.class));
             assertSame(worker.localExecutor(), worker.localExecutor());
             assertEquals(
-                    new Executor.Capabilities(true, true, true, true),
+                    new Executor.Capabilities(true, true, true, false),
                     worker.localExecutor().capabilities());
+        }
+    }
+
+    @Test
+    void locallyAdmittedToolsRunInOrderWhenAWorkerSlotReturnsWithoutDiscovery() throws Exception {
+        var provider = mock(Executor.class);
+        when(provider.capabilities()).thenReturn(new Executor.Capabilities(true, true, true));
+        var entered = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        var ids = new CopyOnWriteArrayList<String>();
+        when(provider.startExecution(any()))
+                .thenAnswer(
+                        call -> {
+                            ExecutionRequest req = call.getArgument(0);
+                            ids.add(req.executionId());
+                            if (req.equals(request)) {
+                                entered.countDown();
+                                assertTrue(resume.await(15, TimeUnit.SECONDS));
+                            }
+                            return new ExecutionResult(
+                                    ExecutionState.SUCCEEDED,
+                                    "done",
+                                    DurableJson.value("done"),
+                                    null);
+                        });
+        try (var db = JdbcRecordStore.sqlite(directory.resolve("local-offers.db"))) {
+            var store = new TransactionalExecutionStore(db, "remote");
+            try (var worker =
+                    WorkerRuntime.builder()
+                            .executionStore(store)
+                            .resolver(route -> provider)
+                            .parallelism(1)
+                            .build()) {
+                var second =
+                        new ExecutionRequest(
+                                "second", request.thread(), request.turnId(), request.call());
+                var third =
+                        new ExecutionRequest(
+                                "third", request.thread(), request.turnId(), request.call());
+                var result = store.admitBatch(List.of(request, second, third));
+                try {
+                    assertTrue(worker.offer(result.get(0).received().key(), false));
+                    assertTrue(entered.await(5, TimeUnit.SECONDS));
+                    assertTrue(worker.offer(result.get(1).received().key(), false));
+                    assertTrue(worker.offer(result.get(1).received().key(), false));
+                    assertTrue(worker.offer(result.get(2).received().key(), false));
+                } finally {
+                    resume.countDown();
+                }
+                assertTrue(worker.drain(Duration.ofSeconds(10)));
+                assertEquals(
+                        List.of(request.executionId(), second.executionId(), third.executionId()),
+                        ids);
+                assertEquals(ExecutionState.SUCCEEDED, store.query(third).state());
+            }
+        }
+    }
+
+    @Test
+    void queueDiagnosticsDistinguishCapacityWaitsFromProviderWaits() {
+        try (var records = JdbcRecordStore.sqlite(directory.resolve("queue-health.db"))) {
+            var store = new TransactionalExecutionStore(records);
+            var leased =
+                    new ExecutionRequest(
+                            "leased", request.thread(), request.turnId(), request.call());
+            var provider =
+                    new ExecutionRequest(
+                            "provider", request.thread(), request.turnId(), request.call());
+            var deferred =
+                    new ExecutionRequest(
+                            "deferred", request.thread(), request.turnId(), request.call());
+            for (var item : List.of(request, leased, provider, deferred)) store.admit(item);
+            var lease = Duration.ofMinutes(1);
+            store.claim(leased, "worker", lease).orElseThrow();
+            var awaiting = store.claim(provider, "worker", lease).orElseThrow();
+            store.begin(awaiting);
+            store.update(
+                    awaiting,
+                    new ExecutionResult(ExecutionState.RUNNING, "provider-id", null, null));
+            store.release(awaiting, lease);
+            store.defer(store.claim(deferred, "worker", lease).orElseThrow(), lease, lease);
+
+            var statistics = store.statistics(10);
+            assertEquals(4, statistics.pending());
+            assertEquals(1, statistics.readyToStart());
+            assertEquals(1, statistics.leased());
+            assertEquals(1, statistics.awaitingProvider());
+            assertEquals(1, statistics.deferred());
+            assertTrue(statistics.oldestPendingAgeMillis() >= statistics.oldestReadyAgeMillis());
+            assertFalse(statistics.truncated());
+            assertTrue(store.statistics(1).truncated());
         }
     }
 
@@ -99,7 +316,10 @@ class WorkerRuntimeTest {
             var store = new TransactionalExecutionStore(records);
             store.admit(request);
             store.admit(recovered);
-            var previous = store.claim(recovered, "old", Duration.ofSeconds(1)).orElseThrow();
+            // 30s for the same reason as staleWorkerCannotPublishResult: a 1s fixture lease
+            // expires between claim and release on loaded runners (#4219) and the fenced
+            // begin/update/release sequence then fails before the behavior under test.
+            var previous = store.claim(recovered, "old", Duration.ofSeconds(30)).orElseThrow();
             store.begin(previous);
             store.update(
                     previous, new ExecutionResult(ExecutionState.RUNNING, "original", null, null));
@@ -134,7 +354,7 @@ class WorkerRuntimeTest {
                 while (worker.status().activeStarts() != 1
                         || worker.status().activeRecoveries() != 1) {
                     assertTrue(System.nanoTime() < until, "Discovery did not queue both lanes");
-                    Thread.sleep(10);
+                    pause(10);
                 }
                 worker.close();
                 assertTrue(worker.drain(Duration.ofMillis(100)));
@@ -193,15 +413,15 @@ class WorkerRuntimeTest {
             var store = spy(new TransactionalExecutionStore(records));
             doAnswer(
                             invocation -> {
-                                invocation.callRealMethod();
+                                Object cancellation = invocation.callRealMethod();
                                 ExecutionStore.Work work = invocation.getArgument(0);
                                 if (request.equals(work.request())) renewed.countDown();
-                                return null;
+                                return cancellation;
                             })
                     .when(store)
                     .renew(any(ExecutionStore.Work.class), any(Duration.class));
             store.admit(recovered);
-            var previous = store.claim(recovered, "previous", Duration.ofSeconds(1)).orElseThrow();
+            var previous = store.claim(recovered, "previous", Duration.ofSeconds(30)).orElseThrow();
             store.begin(previous);
             store.update(
                     previous, new ExecutionResult(ExecutionState.RUNNING, "original", null, null));
@@ -218,10 +438,15 @@ class WorkerRuntimeTest {
                 worker.localExecutor().startExecution(request);
                 worker.start();
                 try {
-                    assertTrue(running.await(5, TimeUnit.SECONDS));
-                    assertTrue(renewed.await(5, TimeUnit.SECONDS));
+                    // The recovery lane renews the pre-existing lease under scheduler contention;
+                    // #4224 saw the first renew miss a 5s latch window on a windows-latest -T1C
+                    // run (elapsed 6.5s) while the lane was healthy. 30s is the established
+                    // deflake tier (#3726/#3774); the latches still fire as soon as the lane
+                    // delivers.
+                    assertTrue(running.await(30, TimeUnit.SECONDS));
+                    assertTrue(renewed.await(30, TimeUnit.SECONDS));
                     worker.localExecutor().cancel(recovered, null);
-                    assertTrue(cancelled.await(5, TimeUnit.SECONDS));
+                    assertTrue(cancelled.await(30, TimeUnit.SECONDS));
                     assertFalse(worker.drain(Duration.ofMillis(400)));
                     assertFalse(worker.status().accepting());
                     assertEquals(
@@ -249,31 +474,134 @@ class WorkerRuntimeTest {
     }
 
     @Test
-    void capturedOutputRemainsReadableWithoutProviderAndReportsBoundedBacklog() {
+    void retainsHealthyObservationAndHandsOffTheSameProviderHandleOnDrain() throws Exception {
+        var observed = new CountDownLatch(3);
+        var settled = new AtomicBoolean();
+        var otherObserved = new CountDownLatch(1);
+        var other =
+                new ExecutionRequest("other", request.thread(), request.turnId(), request.call());
+        var running = new ExecutionResult(ExecutionState.RUNNING, "original", null, null);
+        var completed =
+                new ExecutionResult(
+                        ExecutionState.SUCCEEDED, "original", DurableJson.value("done"), null);
+        var provider = mock(Executor.class);
+        when(provider.capabilities()).thenReturn(new Executor.Capabilities(false, true, true));
+        when(provider.startExecution(request)).thenReturn(running);
+        when(provider.query(request, "original"))
+                .thenAnswer(
+                        call -> {
+                            observed.countDown();
+                            return settled.get() ? completed : running;
+                        });
+        when(provider.query(other, "other-handle"))
+                .thenAnswer(
+                        call -> {
+                            otherObserved.countDown();
+                            return completed;
+                        });
+        try (var records = JdbcRecordStore.sqlite(directory.resolve("retained-observer.db"))) {
+            var store = spy(new TransactionalExecutionStore(records));
+            try (var first =
+                    WorkerRuntime.builder()
+                            .executionStore(store)
+                            .executor("remote", provider)
+                            .recoveryParallelism(1)
+                            .pollInterval(Duration.ofMillis(20))
+                            .build()) {
+                first.localExecutor().startExecution(request);
+                first.start();
+                assertTrue(observed.await(15, TimeUnit.SECONDS));
+                assertTrue(store.claim(request, "competitor", Duration.ofSeconds(2)).isEmpty());
+                verify(store, times(1)).begin(any());
+                verify(store, times(1)).update(any(), eq(running));
+                store.admit(other);
+                var previous = store.claim(other, "previous", Duration.ofSeconds(5)).orElseThrow();
+                store.begin(previous);
+                store.update(
+                        previous,
+                        new ExecutionResult(ExecutionState.RUNNING, "other-handle", null, null));
+                store.release(previous, Duration.ZERO);
+                assertTrue(otherObserved.await(5, TimeUnit.SECONDS));
+                assertTrue(first.drain(Duration.ofSeconds(5)));
+            }
+            settled.set(true);
+            try (var replacement = new WorkerRuntime(store, Map.of("remote", provider))) {
+                replacement.tick();
+                var result = replacement.localExecutor().query(request, null);
+                assertEquals(ExecutionState.SUCCEEDED, result.state());
+                assertEquals(completed.result(), result.result());
+                verify(provider, times(1)).startExecution(request);
+            }
+        }
+    }
+
+    @Test
+    void terminalResultSurvivesRestartWithoutRetainingPreviewBytes() {
         try (var records = JdbcRecordStore.sqlite(directory.resolve("output-ledger.db"))) {
             var store = new TransactionalExecutionStore(records);
             store.admit(request);
             var work = store.claim(request, "writer", Duration.ofSeconds(5)).orElseThrow();
-            store.configureOutput(work, true);
             store.begin(work);
             store.update(
                     work,
                     new ExecutionResult(
                             ExecutionState.SUCCEEDED, "effect", DurableJson.value("ok"), null));
-            store.appendOutput(work, new OutputPage(0, 3, "YWJj", 3, true, null));
-            store.release(work, Duration.ZERO);
+            assertTrue(store.claim(request, "replacement", Duration.ofSeconds(10)).isEmpty());
             var other =
                     new ExecutionRequest(
                             "other", request.thread(), request.turnId(), request.call());
             store.admit(other);
             try (var replacement =
                     new WorkerRuntime(new TransactionalExecutionStore(records), Map.of())) {
-                assertEquals("YWJj", replacement.localExecutor().output(request, 0).data());
-                assertTrue(replacement.localExecutor().output(request, 3).terminal());
+                assertFalse(replacement.localExecutor().capabilities().output());
+                assertEquals(
+                        ExecutionState.SUCCEEDED,
+                        replacement.localExecutor().query(request, null).state());
                 assertEquals(1, replacement.statistics(100).pending());
-                assertEquals(2, replacement.statistics(100).pendingPublications());
+                assertEquals(1, replacement.statistics(100).pendingPublications());
                 assertTrue(replacement.statistics(1).truncated());
             }
+        }
+    }
+
+    @Test
+    void parkedUnknownBudgetIsFrozenAndOnlyExplicitControlReopensIt() throws Exception {
+        try (var records = JdbcRecordStore.sqlite(directory.resolve("parked.db"))) {
+            var original = new TransactionalExecutionStore(records, "hands", 1);
+            original.admit(request);
+            var replacement = new TransactionalExecutionStore(records, "hands", 10);
+            var lease = Duration.ofSeconds(5);
+            var key = replacement.ready(1).get(0);
+            var work = replacement.claim(key, "worker", lease).orElseThrow();
+            replacement.begin(work);
+            replacement.update(work, ExecutionResult.unknown("provider unreachable"));
+            replacement.defer(work, lease, lease);
+            assertTrue(original.ready(1).isEmpty());
+            assertTrue(
+                    original.query(request).error().contains("external reconciliation required"));
+            assertTrue(original.claim(key, "background", lease).isEmpty());
+            var inspector = original.claim(request, "operator", lease).orElseThrow();
+            original.release(inspector, Duration.ZERO);
+            replacement.cancel(request);
+            var cancelling = original.claim(key, "worker", lease).orElseThrow();
+            original.update(cancelling, ExecutionResult.unknown("cancel unconfirmed"));
+            original.release(cancelling, Duration.ZERO);
+            replacement.cancel(request);
+            assertTrue(original.ready(true, 1).isEmpty());
+        }
+    }
+
+    @Test
+    void aLateUnknownFromStartCannotExhaustConcurrentCancellationBudget() throws Exception {
+        try (var records = JdbcRecordStore.sqlite(directory.resolve("cancel-race.db"))) {
+            var store = new TransactionalExecutionStore(records, "hands", 1);
+            store.admit(request);
+            var work = store.claim(request, "original", Duration.ofSeconds(5)).orElseThrow();
+            store.begin(work);
+            store.cancel(request);
+            store.update(work, ExecutionResult.unknown("start lost"));
+            store.release(work, Duration.ZERO);
+            assertEquals(List.of(work.key()), store.ready(true, 1));
         }
     }
 
@@ -301,6 +629,26 @@ class WorkerRuntimeTest {
                         assertTrue(tx.get("").path("nextAttemptAt").asLong() - tx.now() > 8000);
                         return null;
                     });
+        }
+    }
+
+    @Test
+    void pendingPreparationLeavesTheStartUnattempted() {
+        var provider = mock(Executor.class);
+        doThrow(new DurableException(DurableException.Code.UNAVAILABLE, "Preparing"))
+                .when(provider)
+                .prepareStart(request);
+        try (var records = JdbcRecordStore.sqlite(directory.resolve("prepare.db"))) {
+            var store = spy(new TransactionalExecutionStore(records));
+            try (var worker = new WorkerRuntime(store, Map.of("remote", provider))) {
+                worker.localExecutor().startExecution(request);
+                assertEquals(
+                        DurableException.Code.UNAVAILABLE,
+                        assertThrows(DurableException.class, worker::tick).code());
+                verify(store, never()).begin(any());
+                verify(provider, never()).startExecution(request);
+                assertEquals(ExecutionState.PENDING, store.query(request).state());
+            }
         }
     }
 
@@ -369,7 +717,7 @@ class WorkerRuntimeTest {
             worker.localExecutor().startExecution(request);
             worker.localExecutor().startExecution(second);
             worker.tick();
-            Thread.sleep(5);
+            pause(5);
             worker.tick();
             assertEquals(
                     ExecutionState.SUCCEEDED, worker.localExecutor().query(request, null).state());
@@ -382,7 +730,7 @@ class WorkerRuntimeTest {
     }
 
     @Test
-    void frozenTerminalSurvivesOutputFailureAndPublishesOnlyAfterSeal() throws Exception {
+    void terminalPublishesWithoutReadingDisplayOutput() throws Exception {
         var starts = new AtomicInteger();
         var failed = new AtomicBoolean();
         Executor provider =
@@ -426,10 +774,11 @@ class WorkerRuntimeTest {
                             1,
                             ignored -> {})) {
                 worker.localExecutor().startExecution(request);
-                assertThrows(IllegalStateException.class, worker::tick);
-                assertFalse(worker.localExecutor().query(request, null).state().terminal());
+                worker.tick();
+                assertTrue(worker.localExecutor().query(request, null).state().terminal());
+                assertFalse(failed.get());
             }
-            Thread.sleep(5);
+            pause(5);
             try (var worker = new WorkerRuntime(store, Map.of("remote", provider))) {
                 worker.tick();
                 assertEquals(
@@ -438,12 +787,12 @@ class WorkerRuntimeTest {
                 assertEquals(1, starts.get());
                 var key = store.keys(null, 1).get(0);
                 var events = new ArrayList<ExecutionMessages.Event>();
-                while (store.pendingEvent(key).isPresent()) {
-                    var event = store.pendingEvent(key).orElseThrow();
+                while (!store.pendingEvents(key, 1).isEmpty()) {
+                    var event = store.pendingEvents(key, 1).get(0);
                     events.add(event);
-                    store.published(event);
+                    store.published(List.of(event));
                 }
-                assertEquals(3, events.get(events.size() - 2).output().nextOffset());
+                assertEquals(1, events.size());
                 assertEquals(
                         ExecutionState.SUCCEEDED, events.get(events.size() - 1).result().state());
             }
@@ -497,7 +846,7 @@ class WorkerRuntimeTest {
             assertEquals(
                     ExecutionState.UNKNOWN, worker.localExecutor().query(request, null).state());
         }
-        Thread.sleep(5);
+        pause(5);
         try (var worker =
                 new WorkerRuntime(
                         new TransactionalExecutionStore(JdbcRecordStore.sqlite(file)),
@@ -527,6 +876,38 @@ class WorkerRuntimeTest {
     }
 
     @Test
+    void replacementRecoversPreparedProviderAfterCrashBetweenBeginAndStart() {
+        var file = directory.resolve("prepared-before-start.db");
+        var provider = mock(Executor.class);
+        when(provider.capabilities()).thenReturn(new Executor.Capabilities(false, true, true));
+        var completed =
+                new ExecutionResult(
+                        ExecutionState.SUCCEEDED, "original", DurableJson.value("done"), null);
+        when(provider.recoverPrepared(request, null)).thenReturn(Optional.of(completed));
+        try (var records = JdbcRecordStore.sqlite(file)) {
+            var store = new TransactionalExecutionStore(records);
+            store.admit(request);
+            var old = store.claim(request, "old", Duration.ofSeconds(30)).orElseThrow();
+            provider.prepareStart(request);
+            store.begin(old);
+            // Expire the original owner's claim at the persisted dispatch boundary.
+            store.release(old, Duration.ZERO);
+        }
+        try (var records = JdbcRecordStore.sqlite(file);
+                var replacement =
+                        new WorkerRuntime(
+                                new TransactionalExecutionStore(records),
+                                Map.of("remote", provider))) {
+            replacement.tick();
+            assertEquals(
+                    ExecutionState.SUCCEEDED,
+                    replacement.localExecutor().query(request, null).state());
+            verify(provider).recoverPrepared(request, null);
+            verify(provider, never()).startExecution(any());
+        }
+    }
+
+    @Test
     void cancellationBeforeDispatchNeverCallsProvider() {
         var store =
                 new TransactionalExecutionStore(
@@ -542,29 +923,86 @@ class WorkerRuntimeTest {
     }
 
     @Test
+    void cancellationBetweenClaimAndFirstIntentExitsWithoutStartingOrWatching() throws Exception {
+        var authorizing = new CountDownLatch(1);
+        var allow = new CountDownLatch(1);
+        var released = new CountDownLatch(1);
+        var provider = mock(Executor.class);
+        when(provider.capabilities()).thenReturn(new Executor.Capabilities(false, true, true));
+        try (var records = JdbcRecordStore.sqlite(directory.resolve("cancel-during-claim.db"))) {
+            var store = spy(new TransactionalExecutionStore(records));
+            doAnswer(
+                            call -> {
+                                call.callRealMethod();
+                                released.countDown();
+                                return null;
+                            })
+                    .when(store)
+                    .release(any(), any());
+            try (var worker =
+                    WorkerRuntime.builder()
+                            .executionStore(store)
+                            .executor("remote", provider)
+                            .authorizeStart(
+                                    ignored -> {
+                                        authorizing.countDown();
+                                        try {
+                                            assertTrue(allow.await(10, TimeUnit.SECONDS));
+                                        } catch (InterruptedException e) {
+                                            Thread.currentThread().interrupt();
+                                            throw new AssertionError(e);
+                                        }
+                                        return Optional.empty();
+                                    })
+                            .build()) {
+                worker.localExecutor().startExecution(request);
+                worker.start();
+                try {
+                    assertTrue(authorizing.await(5, TimeUnit.SECONDS));
+                    assertEquals(
+                            ExecutionState.CANCELLED,
+                            worker.localExecutor().cancel(request, null).state());
+                } finally {
+                    allow.countDown();
+                }
+                assertTrue(released.await(5, TimeUnit.SECONDS));
+                verify(provider, never()).startExecution(any());
+                verify(provider, never()).query(any(), any());
+                verify(provider, never()).cancel(any(), any());
+            }
+        }
+    }
+
+    @Test
     void staleWorkerCannotPublishResult() throws Exception {
-        var store =
-                new TransactionalExecutionStore(
-                        JdbcRecordStore.sqlite(directory.resolve("fence.db")));
-        store.admit(request);
-        var key = store.keys(null, 1).get(0);
-        var old = store.claim(key, "old", Duration.ofSeconds(1)).orElseThrow();
-        store.begin(old);
-        store.release(old, Duration.ZERO);
-        var current = store.claim(key, "new", Duration.ofSeconds(1)).orElseThrow();
-        assertThrows(
-                DurableException.class,
-                () ->
-                        store.update(
-                                old,
-                                new ExecutionResult(
-                                        ExecutionState.SUCCEEDED,
-                                        null,
-                                        DurableJson.value("late"),
-                                        null)));
-        store.update(
-                current, new ExecutionResult(ExecutionState.UNKNOWN, null, null, "Needs query"));
-        assertEquals(ExecutionState.UNKNOWN, store.query(request).state());
+        var file = directory.resolve("fence.db");
+        try (var first = JdbcRecordStore.sqlite(file);
+                var second = JdbcRecordStore.sqlite(file)) {
+            var store = new TransactionalExecutionStore(first);
+            var replacement = new TransactionalExecutionStore(second);
+            store.admit(request);
+            var old = store.claim(request, "old", Duration.ofSeconds(30)).orElseThrow();
+            store.begin(old);
+            assertTrue(replacement.claim(request, "new", Duration.ofSeconds(30)).isEmpty());
+            // Release and re-claim to fence the old worker without depending on wall-clock expiry.
+            store.release(old, Duration.ZERO);
+            var current = replacement.claim(request, "new", Duration.ofSeconds(30)).orElseThrow();
+            assertTrue(replacement.begin(current).attempted());
+            var confirmed =
+                    new ExecutionResult(
+                            ExecutionState.SUCCEEDED,
+                            request.executionId(),
+                            DurableJson.value("verified"),
+                            null);
+            replacement.update(current, confirmed);
+            assertEquals(
+                    DurableException.Code.FENCED,
+                    assertThrows(
+                                    DurableException.class,
+                                    () -> store.update(old, ExecutionResult.unknown("late return")))
+                            .code());
+            assertEquals(confirmed, store.query(request));
+        }
     }
 
     @Test
@@ -585,11 +1023,26 @@ class WorkerRuntimeTest {
                     DurableException.Code.INCOMPATIBLE,
                     assertThrows(DurableException.class, worker::tick).code());
         }
-        Thread.sleep(5);
+        pause(5);
         var work =
                 store.claim(store.keys(null, 1).get(0), "replacement", Duration.ofSeconds(1))
                         .orElseThrow();
         assertFalse(work.attempted());
         assertEquals(ExecutionState.PENDING, work.result().state());
+    }
+
+    /**
+     * Sleeps through a stale interrupt instead of failing the test. {@link WorkerRuntime} may
+     * interrupt the thread a tick runs on when a lease renewal fails, and that thread is the test
+     * thread for manual {@code tick()} calls (#4255: the settlement pause between two workers died
+     * with "Interrupted sleep interrupted" on a loaded -T1C runner). Mirrors the {@code pause()}
+     * fix #4176 applied to ProcessRecoveryTest for the same signature.
+     */
+    private static void pause(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException wakeup) {
+            Thread.interrupted();
+        }
     }
 }

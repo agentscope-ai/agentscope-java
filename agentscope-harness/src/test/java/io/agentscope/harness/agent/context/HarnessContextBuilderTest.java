@@ -18,6 +18,8 @@ package io.agentscope.harness.agent.context;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -25,6 +27,10 @@ import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.agent.ThreadKey;
+import io.agentscope.core.internal.PromptCacheMetadata;
+import io.agentscope.core.journal.JournalEvent;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
@@ -39,16 +45,282 @@ import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.tool.builtin.TodoTools;
 import io.agentscope.core.tool.builtin.TodoTools.TodoItem;
+import io.agentscope.core.util.JsonUtils;
+import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.journal.WorkspaceThreadJournalStore;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
+import io.agentscope.harness.agent.memory.compaction.ToolResultEvictionConfig;
 import io.agentscope.harness.agent.middleware.CompactionMiddleware;
+import io.agentscope.harness.agent.middleware.ToolResultEvictionMiddleware;
+import io.agentscope.harness.agent.tool.ThreadHistoryTool;
+import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import reactor.core.publisher.Flux;
 import reactor.test.StepVerifier;
 
 class HarnessContextBuilderTest {
+
+    @TempDir Path directory;
+
+    @Test
+    void sessionFactsUseSystemWhileBusinessDataRemainsUserAndRebuildReplacesOldFacts() {
+        RuntimeContext context = RuntimeContext.empty();
+        WorkspaceContextMaterials.register(
+                context,
+                List.of(
+                        ContextItem.runtimeState(
+                                "session_state",
+                                HarnessContextBuilder.SESSION_STATE_SOURCE_ID,
+                                false,
+                                "old-date"),
+                        ContextItem.runtimeState(
+                                "business", "business:status", true, "business data")));
+        HarnessContextBuilder builder =
+                new HarnessContextBuilder(ContextPolicy.defaults(), null, null);
+        ModelCallInput first =
+                builder.prepare(
+                                mock(Agent.class),
+                                context,
+                                input(10000, "Continue diagnosis"),
+                                "first",
+                                ModelRequestPreparer.Purpose.REASONING)
+                        .block();
+        assertEquals(MsgRole.SYSTEM, first.messages().get(0).getRole());
+        assertTrue(first.messages().get(0).getTextContent().contains("old-date"));
+        assertFalse(first.messages().get(0).getTextContent().contains("business data"));
+        assertTrue(
+                first.messages().stream()
+                        .anyMatch(
+                                message ->
+                                        message.getRole() == MsgRole.USER
+                                                && message.getTextContent()
+                                                        .contains("business data")));
+        WorkspaceContextMaterials.register(
+                context,
+                List.of(
+                        ContextItem.runtimeState(
+                                "session_state",
+                                HarnessContextBuilder.SESSION_STATE_SOURCE_ID,
+                                false,
+                                "new-date")));
+        ModelCallInput second =
+                builder.prepare(
+                                mock(Agent.class),
+                                context,
+                                first,
+                                "second",
+                                ModelRequestPreparer.Purpose.REASONING)
+                        .block();
+        ModelCallInput third =
+                builder.prepare(
+                                mock(Agent.class),
+                                context,
+                                second,
+                                "third",
+                                ModelRequestPreparer.Purpose.REASONING)
+                        .block();
+        assertFalse(second.messages().get(0).getTextContent().contains("old-date"));
+        String system = second.messages().get(0).getTextContent();
+        assertTrue(system.contains("new-date"));
+        assertEquals(system.indexOf("new-date"), system.lastIndexOf("new-date"));
+        assertEquals(system, third.messages().get(0).getTextContent());
+    }
+
+    @Test
+    void sessionFactsRemainOptionalUnderBudgetAfterTheirRoleChanges() {
+        List<ContextManifest> manifests = new ArrayList<>();
+        ContextPolicy policy =
+                new ContextPolicy(100, 20, 1, ContextTokenEstimator.approximate(), manifests::add);
+        RuntimeContext context = RuntimeContext.empty();
+        WorkspaceContextMaterials.register(
+                context,
+                List.of(
+                        ContextItem.runtimeState(
+                                "session_state",
+                                HarnessContextBuilder.SESSION_STATE_SOURCE_ID,
+                                false,
+                                "date".repeat(2000))));
+        ModelCallInput prepared =
+                new HarnessContextBuilder(policy, null, null)
+                        .prepare(
+                                mock(Agent.class),
+                                context,
+                                input(1000, "Continue diagnosis"),
+                                "budget",
+                                ModelRequestPreparer.Purpose.REASONING)
+                        .block();
+        assertEquals(1, prepared.messages().size());
+        assertEquals(MsgRole.USER, prepared.messages().get(0).getRole());
+        assertTrue(
+                manifests.get(0).transforms().contains("omitted_for_budget:harness:session-state"));
+    }
+
+    @Test
+    void sessionFactsSplitStableSystemPrefixAndClearBoundaryWhenRemovedOnRecompile() {
+        RuntimeContext context = RuntimeContext.empty();
+        WorkspaceContextMaterials.register(
+                context,
+                List.of(
+                        ContextItem.instruction("rules", "test:rules", "Stable rules."),
+                        ContextItem.runtimeState(
+                                "session_state",
+                                HarnessContextBuilder.SESSION_STATE_SOURCE_ID,
+                                false,
+                                "AgentStateStore session id: session-a\nToday's date: Monday")));
+        HarnessContextBuilder builder =
+                new HarnessContextBuilder(ContextPolicy.defaults(), null, null);
+        ModelCallInput base =
+                new ModelCallInput(
+                        List.of(
+                                Msg.builder()
+                                        .role(MsgRole.SYSTEM)
+                                        .textContent("Base prompt.")
+                                        .build(),
+                                Msg.builder().role(MsgRole.USER).textContent("Continue").build()),
+                        List.of(),
+                        null,
+                        model(10000));
+
+        ModelCallInput first =
+                builder.prepare(
+                                mock(Agent.class),
+                                context,
+                                base,
+                                "split-1",
+                                ModelRequestPreparer.Purpose.REASONING)
+                        .block();
+        Msg firstSystem = first.messages().get(0);
+        assertEquals(2, firstSystem.getContent().size());
+        assertEquals(
+                1, firstSystem.getMetadata().get(MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS));
+        String stableFirst = ((TextBlock) firstSystem.getContent().get(0)).getText();
+        String volatileFirst = ((TextBlock) firstSystem.getContent().get(1)).getText();
+        assertTrue(stableFirst.contains("Base prompt."));
+        assertTrue(stableFirst.contains("Stable rules."));
+        assertFalse(stableFirst.contains("session-a"));
+        assertTrue(volatileFirst.contains("session-a"));
+
+        // Changing session facts keeps the stable block byte-identical.
+        WorkspaceContextMaterials.register(
+                context,
+                List.of(
+                        ContextItem.instruction("rules", "test:rules", "Stable rules."),
+                        ContextItem.runtimeState(
+                                "session_state",
+                                HarnessContextBuilder.SESSION_STATE_SOURCE_ID,
+                                false,
+                                "AgentStateStore session id: session-b\nToday's date: Tuesday")));
+        ModelCallInput second =
+                builder.prepare(
+                                mock(Agent.class),
+                                context,
+                                first,
+                                "split-2",
+                                ModelRequestPreparer.Purpose.REASONING)
+                        .block();
+        Msg secondSystem = second.messages().get(0);
+        assertEquals(2, secondSystem.getContent().size());
+        assertEquals(stableFirst, ((TextBlock) secondSystem.getContent().get(0)).getText());
+        assertTrue(((TextBlock) secondSystem.getContent().get(1)).getText().contains("session-b"));
+
+        // Recompiling without volatile state collapses back to one block and clears the marker.
+        context.put(
+                WorkspaceContextMaterials.class,
+                new WorkspaceContextMaterials(
+                        List.of(ContextItem.instruction("rules", "test:rules", "Stable rules."))));
+        ModelCallInput third =
+                builder.prepare(
+                                mock(Agent.class),
+                                context,
+                                second,
+                                "split-3",
+                                ModelRequestPreparer.Purpose.REASONING)
+                        .block();
+        Msg thirdSystem = third.messages().get(0);
+        assertEquals(1, thirdSystem.getContent().size());
+        assertEquals(stableFirst, thirdSystem.getTextContent());
+        assertNull(thirdSystem.getMetadata().get(MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS));
+    }
+
+    @Test
+    void volatileOnlySystemMarksZeroCachePrefixAndStableMetadataWinsOverPrecedingVolatile() {
+        RuntimeContext volatileOnlyCtx = RuntimeContext.empty();
+        WorkspaceContextMaterials.register(
+                volatileOnlyCtx,
+                List.of(
+                        ContextItem.runtimeState(
+                                "session_state",
+                                HarnessContextBuilder.SESSION_STATE_SOURCE_ID,
+                                false,
+                                "Today's date: Monday")));
+        HarnessContextBuilder builder =
+                new HarnessContextBuilder(ContextPolicy.defaults(), null, null);
+        ModelCallInput volatileOnly =
+                builder.prepare(
+                                mock(Agent.class),
+                                volatileOnlyCtx,
+                                input(10000, "Continue"),
+                                "volatile-only",
+                                ModelRequestPreparer.Purpose.REASONING)
+                        .block();
+        Msg volatileOnlySystem = volatileOnly.messages().get(0);
+        assertEquals(1, volatileOnlySystem.getContent().size());
+        assertEquals(
+                0,
+                volatileOnlySystem
+                        .getMetadata()
+                        .get(MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS));
+
+        // Even when a synthetic volatile SYSTEM message precedes a stable SYSTEM message,
+        // the compiled system message retains metadata from the first stable source.
+        Msg leadingVolatile =
+                Msg.builder()
+                        .role(MsgRole.SYSTEM)
+                        .name("system")
+                        .textContent("<RUNTIME_STATE>\nstatus: running\n</RUNTIME_STATE>")
+                        .metadata(
+                                Map.of(
+                                        Msg.METADATA_SYNTHETIC,
+                                        true,
+                                        Msg.METADATA_REMINDER_KIND,
+                                        "subagent_state"))
+                        .build();
+        Msg trailingStable =
+                Msg.builder()
+                        .role(MsgRole.SYSTEM)
+                        .textContent("Stable prompt.")
+                        .metadata(Map.of("custom_stable_key", "keep-me"))
+                        .build();
+        ModelCallInput mixed =
+                builder.prepare(
+                                mock(Agent.class),
+                                RuntimeContext.empty(),
+                                new ModelCallInput(
+                                        List.of(
+                                                leadingVolatile,
+                                                trailingStable,
+                                                Msg.builder()
+                                                        .role(MsgRole.USER)
+                                                        .textContent("Hi")
+                                                        .build()),
+                                        List.of(),
+                                        null,
+                                        model(10000)),
+                                "preceding-volatile",
+                                ModelRequestPreparer.Purpose.REASONING)
+                        .block();
+        Msg compiled = mixed.messages().get(0);
+        assertEquals(2, compiled.getContent().size());
+        assertEquals("Stable prompt.", ((TextBlock) compiled.getContent().get(0)).getText());
+        assertEquals(1, compiled.getMetadata().get(MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS));
+        assertEquals("keep-me", compiled.getMetadata().get("custom_stable_key"));
+    }
+
     @Test
     void optionalMemoryYieldsToCurrentUserAndManifestRecordsOmission() {
         var manifests = new ArrayList<ContextManifest>();
@@ -131,6 +403,140 @@ class HarnessContextBuilderTest {
                 () -> ContextPolicy.fromMap(Map.of("maxInputTokens", 1.5)));
         assertThrows(
                 IllegalArgumentException.class, () -> ContextPolicy.fromMap(Map.of("unknown", 1)));
+    }
+
+    @Test
+    void boundedThreadSearchAndOffloadedToolResultsFitTheInputBudget() {
+        // C11 evidence: 12 matches, one stored message ~80K characters; plus a 143K tool output.
+        String hugeMatch = "needle huge " + "x".repeat(80_701);
+        var key = new ThreadKey("u", "HarnessAgent", "session-1", "main");
+        var toolContext = RuntimeContext.builder().userId("u").build();
+        var store = new WorkspaceThreadJournalStore(new LocalFilesystem(directory));
+        var log = store.open(key, toolContext);
+        var writer = log.acquire("owner", Duration.ofMinutes(2));
+        var events = new ArrayList<JournalEvent>();
+        for (int i = 1; i <= 11; i++) {
+            events.add(
+                    seededEvent(
+                            "m" + i,
+                            i,
+                            "message/user",
+                            Msg.builder()
+                                    .id("m" + i)
+                                    .role(MsgRole.USER)
+                                    .content(TextBlock.builder().text("needle item " + i).build())
+                                    .build()));
+        }
+        events.add(
+                seededEvent(
+                        "m12",
+                        12,
+                        "tool/result",
+                        Msg.builderForRole(MsgRole.TOOL)
+                                .id("m12")
+                                .content(
+                                        ToolResultBlock.of(
+                                                "previous-call",
+                                                "thread_search",
+                                                TextBlock.builder().text(hugeMatch).build()))
+                                .build()));
+        log.commit(writer, "messages", 0, events);
+        log.release(writer);
+
+        ThreadHistoryTool tool =
+                new ThreadHistoryTool(
+                        new WorkspaceThreadJournalStore(new LocalFilesystem(directory)));
+        String search =
+                ((TextBlock)
+                                tool.threadSearch(toolContext, "needle", "HarnessAgent", 20)
+                                        .getOutput()
+                                        .get(0))
+                        .getText();
+
+        Msg assistant =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(
+                                ToolUseBlock.builder()
+                                        .id("s1")
+                                        .name("thread_search")
+                                        .input(Map.of())
+                                        .build(),
+                                ToolUseBlock.builder()
+                                        .id("e1")
+                                        .name("execute")
+                                        .input(Map.of())
+                                        .build())
+                        .build();
+        String hugeExecute = "command output " + "z".repeat(143_000);
+        Msg toolMessage =
+                Msg.builderForRole(MsgRole.TOOL)
+                        .id("t1")
+                        .content(
+                                ToolResultBlock.of(
+                                        "s1",
+                                        "thread_search",
+                                        TextBlock.builder().text(search).build()),
+                                ToolResultBlock.of(
+                                        "e1",
+                                        "execute",
+                                        TextBlock.builder().text(hugeExecute).build()))
+                        .build();
+        List<Msg> history =
+                List.of(
+                        Msg.builder()
+                                .role(MsgRole.USER)
+                                .textContent("find the playlist history")
+                                .build(),
+                        assistant,
+                        toolMessage);
+        var state = AgentState.builder().build();
+        state.contextMutable().addAll(history);
+        var rc = RuntimeContext.builder().agentState(state).build();
+        var request =
+                new ModelCallInput(
+                        history,
+                        List.of(),
+                        GenerateOptions.builder().maxTokens(20).build(),
+                        model(128_000));
+
+        List<ContextManifest> manifests = new ArrayList<>();
+        var policy =
+                new ContextPolicy(
+                        64_000, 0, 0, ContextTokenEstimator.approximate(), manifests::add);
+        var agent = mock(Agent.class);
+        when(agent.getName()).thenReturn("HarnessAgent");
+        var prepared =
+                new HarnessContextBuilder(
+                                policy,
+                                null,
+                                new ToolResultEvictionMiddleware(
+                                        new LocalFilesystem(directory),
+                                        ToolResultEvictionConfig.defaults()))
+                        .prepare(agent, rc, request, "c1", ModelRequestPreparer.Purpose.REASONING)
+                        .block();
+
+        assertNotNull(prepared);
+        String preparedJson = JsonUtils.getJsonCodec().toJson(prepared.messages());
+        assertTrue(preparedJson.contains("Message truncated"));
+        assertTrue(preparedJson.contains("Tool output was too large"));
+        assertFalse(preparedJson.contains("x".repeat(10_000)));
+        assertEquals("passed", manifests.get(0).validation());
+        assertTrue(manifests.get(0).transforms().contains("tool_result_offload"));
+        assertTrue(manifests.get(0).estimatedInputTokens() <= manifests.get(0).inputLimit());
+    }
+
+    private static JournalEvent seededEvent(String id, long seq, String type, Msg message) {
+        return new JournalEvent(
+                JournalEvent.SCHEMA_VERSION,
+                id,
+                seq,
+                seq,
+                type,
+                "run",
+                "turn",
+                true,
+                JsonUtils.getJsonCodec().toJson(Map.of("message", message)));
     }
 
     private Model model(int window) {
@@ -274,5 +680,252 @@ class HarnessContextBuilderTest {
         assertThrows(
                 IllegalArgumentException.class,
                 () -> HarnessContextBuilder.validateToolPairs(List.of(call)));
+    }
+
+    @Test
+    void trailingProjectionsAreExcludedFromAutoCacheWithoutMutatingStablePrefixOrHistory() {
+        Msg system = Msg.builder().role(MsgRole.SYSTEM).textContent("System prompt").build();
+        Msg userTurn = Msg.builder().role(MsgRole.USER).textContent("Investigate bug").build();
+        Msg delivery =
+                Msg.builder()
+                        .id("delivery-1")
+                        .role(MsgRole.USER)
+                        .textContent("Subagent finished")
+                        .metadata(
+                                Map.of(
+                                        Msg.METADATA_SYNTHETIC,
+                                        true,
+                                        Msg.METADATA_REMINDER_KIND,
+                                        "task_delivery"))
+                        .build();
+        var state = AgentState.builder().context(List.of(userTurn)).build();
+        new TodoTools().write(List.of(new TodoItem("fix bug", "in_progress", null)), state);
+        state.getPlanModeContext().setPlanActive(true);
+        state.getPlanModeContext().setCurrentPlanFile("PLAN.md");
+
+        var rc = RuntimeContext.builder().agentState(state).build();
+        rc.put(
+                WorkspaceContextMaterials.class,
+                new WorkspaceContextMaterials(
+                        List.of(
+                                ContextItem.runtimeState(
+                                        "skills",
+                                        HarnessContextBuilder.SKILL_CATALOG_SOURCE_ID,
+                                        true,
+                                        "skill-a"),
+                                ContextItem.runtimeState("runtime", "runtime-1", false, "fact"),
+                                new ContextItem("memory", "workspace:MEMORY.md", "memory-note"))));
+
+        var builder = new HarnessContextBuilder(ContextPolicy.defaults(), null, null);
+        var prepared =
+                builder.prepare(
+                                mock(Agent.class),
+                                rc,
+                                new ModelCallInput(
+                                        List.of(system, userTurn, delivery),
+                                        List.of(),
+                                        null,
+                                        model(16_000)),
+                                "call-cache-1",
+                                ModelRequestPreparer.Purpose.REASONING)
+                        .block();
+
+        assertNotNull(prepared);
+        assertEquals(List.of(userTurn), state.contextMutable());
+        assertFalse(userTurn.getMetadata().containsKey(MessageMetadataKeys.CACHE_CONTROL));
+        assertFalse(
+                userTurn.getMetadata().containsKey(PromptCacheMetadata.CACHE_CONTROL_PROJECTION));
+
+        Msg catalogMsg = findByReminderKind(prepared.messages(), "skill_catalog");
+        Msg deliveryMsg = findByReminderKind(prepared.messages(), "task_delivery");
+        Msg runtimeMsg = findByReminderKind(prepared.messages(), "runtime_materials");
+        Msg todoMsg = findByReminderKind(prepared.messages(), "todo_state");
+        Msg planMsg = findByReminderKind(prepared.messages(), "plan_state");
+        Msg workspaceMsg = findByReminderKind(prepared.messages(), "workspace_materials");
+
+        assertNotNull(catalogMsg);
+        assertFalse(catalogMsg.getMetadata().containsKey(MessageMetadataKeys.CACHE_CONTROL));
+        assertFalse(
+                catalogMsg.getMetadata().containsKey(PromptCacheMetadata.CACHE_CONTROL_PROJECTION));
+        assertFalse(
+                prepared.messages().stream()
+                        .filter(m -> m.getRole() == MsgRole.USER && m.equals(userTurn))
+                        .findFirst()
+                        .orElseThrow()
+                        .getMetadata()
+                        .containsKey(MessageMetadataKeys.CACHE_CONTROL));
+
+        for (Msg trailing : List.of(deliveryMsg, runtimeMsg, todoMsg, planMsg, workspaceMsg)) {
+            assertNotNull(trailing);
+            assertEquals(
+                    Boolean.FALSE, trailing.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL));
+            assertEquals(
+                    Boolean.TRUE,
+                    trailing.getMetadata().get(PromptCacheMetadata.CACHE_CONTROL_PROJECTION));
+        }
+    }
+
+    @Test
+    void trailingAssistantFallbackExcludesMovedCatalogButKeepsLeadingCatalogUnmarked() {
+        Msg assistantTurn =
+                Msg.builder().role(MsgRole.ASSISTANT).textContent("Previous reply").build();
+        var stateNoTrailing = AgentState.builder().context(List.of(assistantTurn)).build();
+        var rcMoved = RuntimeContext.builder().agentState(stateNoTrailing).build();
+        rcMoved.put(
+                WorkspaceContextMaterials.class,
+                new WorkspaceContextMaterials(
+                        List.of(
+                                ContextItem.runtimeState(
+                                        "skills",
+                                        HarnessContextBuilder.SKILL_CATALOG_SOURCE_ID,
+                                        true,
+                                        "skill-a"))));
+
+        var builder = new HarnessContextBuilder(ContextPolicy.defaults(), null, null);
+        var movedResult =
+                builder.prepare(
+                                mock(Agent.class),
+                                rcMoved,
+                                new ModelCallInput(
+                                        List.of(assistantTurn), List.of(), null, model(16_000)),
+                                "call-moved",
+                                ModelRequestPreparer.Purpose.REASONING)
+                        .block();
+        assertNotNull(movedResult);
+        assertEquals(2, movedResult.messages().size());
+        Msg movedCatalog = movedResult.messages().get(1);
+        assertEquals("skill_catalog", movedCatalog.getMetadata().get(Msg.METADATA_REMINDER_KIND));
+        assertEquals(
+                Boolean.FALSE, movedCatalog.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL));
+        assertEquals(
+                Boolean.TRUE,
+                movedCatalog.getMetadata().get(PromptCacheMetadata.CACHE_CONTROL_PROJECTION));
+
+        // When todo_state follows assistantTurn, the request already ends in USER, so
+        // skill_catalog stays before conversation and must NOT be marked CACHE_CONTROL=false.
+        var stateWithTodo = AgentState.builder().context(List.of(assistantTurn)).build();
+        new TodoTools().write(List.of(new TodoItem("step", "pending", null)), stateWithTodo);
+        var rcStayed = RuntimeContext.builder().agentState(stateWithTodo).build();
+        rcStayed.put(
+                WorkspaceContextMaterials.class,
+                new WorkspaceContextMaterials(
+                        List.of(
+                                ContextItem.runtimeState(
+                                        "skills",
+                                        HarnessContextBuilder.SKILL_CATALOG_SOURCE_ID,
+                                        true,
+                                        "skill-a"))));
+
+        var stayedResult =
+                builder.prepare(
+                                mock(Agent.class),
+                                rcStayed,
+                                new ModelCallInput(
+                                        List.of(assistantTurn), List.of(), null, model(16_000)),
+                                "call-stayed",
+                                ModelRequestPreparer.Purpose.REASONING)
+                        .block();
+        assertNotNull(stayedResult);
+        Msg stayedCatalog = stayedResult.messages().get(0);
+        assertEquals("skill_catalog", stayedCatalog.getMetadata().get(Msg.METADATA_REMINDER_KIND));
+        assertFalse(stayedCatalog.getMetadata().containsKey(MessageMetadataKeys.CACHE_CONTROL));
+        assertFalse(
+                stayedCatalog
+                        .getMetadata()
+                        .containsKey(PromptCacheMetadata.CACHE_CONTROL_PROJECTION));
+        Msg trailingTodo = findByReminderKind(stayedResult.messages(), "todo_state");
+        assertEquals(
+                Boolean.FALSE, trailingTodo.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL));
+    }
+
+    @Test
+    void explicitProjectionCacheDirectiveIsPreservedAndLayoutIsIdempotent() {
+        List<ContextManifest> manifests = new ArrayList<>();
+        var policy =
+                new ContextPolicy(0, 0, 0, ContextTokenEstimator.approximate(), manifests::add);
+        Msg userTurn = Msg.builder().role(MsgRole.USER).textContent("Question").build();
+        Msg explicitDelivery =
+                Msg.builder()
+                        .id("delivery-explicit")
+                        .role(MsgRole.USER)
+                        .textContent("Keep cached")
+                        .metadata(
+                                Map.of(
+                                        Msg.METADATA_SYNTHETIC,
+                                        true,
+                                        Msg.METADATA_REMINDER_KIND,
+                                        "task_delivery",
+                                        MessageMetadataKeys.CACHE_CONTROL,
+                                        Boolean.TRUE))
+                        .build();
+        var state = AgentState.builder().context(List.of(userTurn)).build();
+        var rc = RuntimeContext.builder().agentState(state).build();
+        rc.put(
+                WorkspaceContextMaterials.class,
+                new WorkspaceContextMaterials(
+                        List.of(new ContextItem("memory", "workspace:MEMORY.md", "note"))));
+
+        var builder = new HarnessContextBuilder(policy, null, null);
+        var first =
+                builder.prepare(
+                                mock(Agent.class),
+                                rc,
+                                new ModelCallInput(
+                                        List.of(userTurn, explicitDelivery),
+                                        List.of(),
+                                        null,
+                                        model(16_000)),
+                                "call-1",
+                                ModelRequestPreparer.Purpose.REASONING)
+                        .block();
+        assertNotNull(first);
+        var second =
+                builder.prepare(
+                                mock(Agent.class),
+                                rc,
+                                first,
+                                "call-2",
+                                ModelRequestPreparer.Purpose.REASONING)
+                        .block();
+        assertNotNull(second);
+        assertEquals(
+                first.messages().stream().map(Msg::getId).toList(),
+                second.messages().stream().map(Msg::getId).toList());
+        assertEquals(
+                first.messages().stream().map(Msg::getRole).toList(),
+                second.messages().stream().map(Msg::getRole).toList());
+        assertEquals(
+                first.messages().stream().map(Msg::getTextContent).toList(),
+                second.messages().stream().map(Msg::getTextContent).toList());
+        assertEquals(
+                first.messages().stream().map(Msg::getMetadata).toList(),
+                second.messages().stream().map(Msg::getMetadata).toList());
+        assertEquals(
+                Boolean.TRUE,
+                findByReminderKind(second.messages(), "task_delivery")
+                        .getMetadata()
+                        .get(PromptCacheMetadata.CACHE_CONTROL_PROJECTION));
+        assertEquals(
+                Boolean.TRUE,
+                findByReminderKind(second.messages(), "task_delivery")
+                        .getMetadata()
+                        .get(MessageMetadataKeys.CACHE_CONTROL));
+        assertEquals(
+                Boolean.FALSE,
+                findByReminderKind(second.messages(), "workspace_materials")
+                        .getMetadata()
+                        .get(MessageMetadataKeys.CACHE_CONTROL));
+        assertEquals(manifests.get(0).items(), manifests.get(1).items());
+    }
+
+    private static Msg findByReminderKind(List<Msg> messages, String kind) {
+        return messages.stream()
+                .filter(
+                        msg ->
+                                msg.getMetadata() != null
+                                        && kind.equals(
+                                                msg.getMetadata().get(Msg.METADATA_REMINDER_KIND)))
+                .findFirst()
+                .orElse(null);
     }
 }

@@ -39,7 +39,8 @@ final class ModelCapture {
     static final String OUTCOME = "durableModelOutcome";
     private static final long MAX_BYTES = 16L * 1024 * 1024;
     private final Map<String, Object> request;
-    private final String replayHash;
+    final String replayHash;
+    final String providerKey;
     private final ReasoningContext content = new ReasoningContext("durable");
     private final List<ContentBlock> additional = new ArrayList<>();
     private final Map<String, Object> metadata = new LinkedHashMap<>();
@@ -48,13 +49,20 @@ final class ModelCapture {
     private String finishReason;
     private long bytes;
 
+    ModelCapture() {
+        this.request = Map.of();
+        this.replayHash = null;
+        this.providerKey = null;
+    }
+
     ModelCapture(
             String model,
             String purpose,
             List<Msg> messages,
             List<ToolSchema> tools,
             GenerateOptions options,
-            String replayHash) {
+            String replayHash,
+            String providerKey) {
         var data = new LinkedHashMap<String, Object>();
         data.put("model", model);
         data.put("purpose", purpose);
@@ -63,6 +71,7 @@ final class ModelCapture {
         data.put("options", options);
         this.request = freeze(data);
         this.replayHash = replayHash;
+        this.providerKey = providerKey;
         if (JsonUtils.getJsonCodec().toJson(request).length() > MAX_BYTES)
             throw new DurableException(
                     DurableException.Code.INVALID, "Model request exceeds capture limit");
@@ -112,22 +121,24 @@ final class ModelCapture {
         outcome.put("replayHash", replayHash);
         if (usage != null) outcome.put("usage", freeze(usage));
         if (finishReason != null) outcome.put("finishReason", finishReason);
-        if ("completed".equals(status)) {
-            var message = content.buildFinalMessage();
-            var blocks = new ArrayList<ContentBlock>();
-            if (message != null) blocks.addAll(message.getContent());
-            blocks.addAll(additional);
-            var response =
-                    ChatResponse.builder()
-                            .id(id)
-                            .content(blocks)
-                            .usage(usage)
-                            .metadata(metadata)
-                            .finishReason(finishReason)
-                            .build();
-            outcome.put("responses", List.of(freeze(response)));
-        } else outcome.put("responses", List.of());
+        outcome.put(
+                "responses",
+                "completed".equals(status) ? List.of(freeze(finalResponse())) : List.of());
         return freeze(outcome);
+    }
+
+    synchronized ChatResponse finalResponse() {
+        var message = content.buildFinalMessage();
+        var blocks = new ArrayList<ContentBlock>();
+        if (message != null) blocks.addAll(message.getContent());
+        blocks.addAll(additional);
+        return ChatResponse.builder()
+                .id(id)
+                .content(blocks)
+                .usage(usage)
+                .metadata(metadata)
+                .finishReason(finishReason)
+                .build();
     }
 
     @SuppressWarnings("unchecked")

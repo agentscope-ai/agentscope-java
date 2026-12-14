@@ -31,21 +31,33 @@ import java.util.function.Function;
 
 /** Durable asynchronous child Turns through the ordinary Executor/result-application boundary. */
 public final class DelegationExecutor implements Executor {
+    static final String CHILD_THREAD_PREFIX = "child-";
     private final SessionBackend backend;
     private final Function<ExecutionRequest, DelegationTarget> targets;
+
+    private final int maxDepth;
 
     /** Default isolation: one deterministic child Thread per parent execution. */
     public DelegationExecutor(
             SessionBackend backend, String harness, String definitionVersion, String stateVersion) {
-        this(
-                backend,
+        this(backend, new ThreadBinding(harness, definitionVersion, stateVersion), 0);
+    }
+
+    /** Isolated child Threads. Count the first delegation as depth one. */
+    public static DelegationExecutor isolated(
+            SessionBackend backend, ThreadBinding child, int maxDepth) {
+        if (maxDepth < 1) throw new IllegalArgumentException("maxDepth must be positive");
+        return new DelegationExecutor(backend, Objects.requireNonNull(child), maxDepth);
+    }
+
+    private DelegationExecutor(SessionBackend backend, ThreadBinding child, int depth) {
+        this.backend = Objects.requireNonNull(backend);
+        this.maxDepth = depth;
+        this.targets =
                 request ->
                         new DelegationTarget(
-                                new ThreadSpec(
-                                        childThread(request),
-                                        new ThreadBinding(
-                                                harness, definitionVersion, stateVersion)),
-                                request.call().arguments()));
+                                new ThreadSpec(childThread(request), child),
+                                request.call().arguments());
     }
 
     /** Resolve against the parent's frozen definition. An explicit existing Thread reuses context. */
@@ -53,12 +65,14 @@ public final class DelegationExecutor implements Executor {
             SessionBackend backend, Function<ExecutionRequest, DelegationTarget> targets) {
         this.backend = Objects.requireNonNull(backend);
         this.targets = Objects.requireNonNull(targets);
+        this.maxDepth = 0;
     }
 
     public static ThreadKey childThread(ExecutionRequest request) {
         return new ThreadKey(
                 request.session(),
-                "child-" + DurableJson.hash(List.of(request.thread(), request.executionId())));
+                CHILD_THREAD_PREFIX
+                        + DurableJson.hash(List.of(request.thread(), request.executionId())));
     }
 
     @Override
@@ -69,6 +83,26 @@ public final class DelegationExecutor implements Executor {
     @Override
     public ExecutionResult startExecution(ExecutionRequest request) {
         var existing = backend.delegation(request);
+        if (existing.isEmpty() && maxDepth > 0) {
+            var thread = request.thread();
+            var turn = request.turnId();
+            for (int depth = 1; ; depth++) {
+                if (thread.equals(childThread(request)) || depth > maxDepth) {
+                    return new ExecutionResult(
+                            ExecutionState.DENIED,
+                            null,
+                            null,
+                            "Unsafe delegation from Turn "
+                                    + request.turnId()
+                                    + " through Thread "
+                                    + thread.threadId());
+                }
+                var parent = backend.turn(thread, turn).parent();
+                if (parent == null) break;
+                thread = parent.thread();
+                turn = parent.turnId();
+            }
+        }
         var view = existing.orElseGet(() -> backend.delegate(request, targets.apply(request)));
         return outcome(view, null);
     }
@@ -95,15 +129,11 @@ public final class DelegationExecutor implements Executor {
                         DurableException.Code.CONFLICT, "Delegation has no child or cancellation");
             return new ExecutionResult(ExecutionState.CANCELLED, null, null, null);
         }
-        var turn = backend.turn(child.thread(), child.turnId());
-        ExecutionState state =
-                switch (turn.status()) {
-                    case SUCCEEDED -> ExecutionState.SUCCEEDED;
-                    case FAILED -> ExecutionState.FAILED;
-                    case CANCELLED -> ExecutionState.CANCELLED;
-                    default -> ExecutionState.RUNNING;
-                };
-        return new ExecutionResult(state, turn.turnId(), turn.output(), turn.error());
+        var result =
+                backend.execution(view.parent().thread(), view.parent().executionId()).result();
+        return result.state().terminal()
+                ? result
+                : new ExecutionResult(ExecutionState.RUNNING, child.turnId(), null, null);
     }
 
     @Override

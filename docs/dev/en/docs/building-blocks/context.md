@@ -74,7 +74,7 @@ for the field/writer mapping and display configuration.
 
 ### Thread journal and AgentStateStore
 
-Durable tasks use `turn.pause(requestId)`, then `turn.resume(requestId, revision)` after observing PAUSED. Cancellation uses `turn.cancel`. These persistent controls differ from interruption of one native invocation; see [Durable](/dev/en/docs/harness/durable).
+Durable tasks use `turn.pause(requestId)`, then `turn.resume(requestId, revision)` after observing PAUSED. Cancellation uses `turn.cancel`. These persistent controls differ from interruption of one native invocation; see [Durable](/dev/en/docs/durable/index).
 
 HarnessAgent defaults to journal mode: existing native checkpoints plus applicable facts restore AgentState, and saves commit checkpoints to the log. AgentStateStore is no longer that session's recovery authority. snapshot mode and Core agents without native logging use the state-store flow below.
 
@@ -266,7 +266,7 @@ agent.interrupt("alice", "session-001");
 agent.interrupt("alice", "session-001", new UserMessage("Please stop."));
 ```
 
-Durable tasks use `turn.pause(requestId)`, then `turn.resume(requestId, revision)` after observing PAUSED. Cancellation uses `turn.cancel`. These persistent controls differ from interruption of one native invocation; see [Durable](/dev/en/docs/harness/durable).
+Durable tasks use `turn.pause(requestId)`, then `turn.resume(requestId, revision)` after observing PAUSED. Cancellation uses `turn.cancel`. These persistent controls differ from interruption of one native invocation; see [Durable](/dev/en/docs/durable/index).
 
 The reasoning loop checks its execution's signal at cooperative checkpoints. A user interrupt produces an interrupted recovery reply and saves conversation state. The deprecated no-argument `interrupt()` targets the default session's current execution, never the most recently used context.
 

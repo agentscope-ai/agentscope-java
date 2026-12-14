@@ -31,6 +31,7 @@ public final class TransactionMap<V> extends AbstractMap<String, V> {
     private final Class<V> type;
     private final Map<String, V> cache = new LinkedHashMap<>();
     private final Map<String, JsonNode> originals = new LinkedHashMap<>();
+    private boolean complete;
 
     public TransactionMap(RecordStore.Transaction tx, String prefix, Class<V> type) {
         this.tx = tx;
@@ -38,20 +39,25 @@ public final class TransactionMap<V> extends AbstractMap<String, V> {
         this.type = type;
     }
 
-    private String part(String key) {
+    public static String partKey(String prefix, String key) {
         return prefix + DurableJson.hash(key);
+    }
+
+    private String part(String key) {
+        return partKey(prefix, key);
     }
 
     @Override
     public V get(Object key) {
         if (!(key instanceof String text)) return null;
-        if (!cache.containsKey(text)) {
-            JsonNode stored = tx.get(part(text));
-            JsonNode value = stored == null ? null : stored.get("value");
-            originals.put(text, value);
-            cache.put(text, value == null ? null : DurableJson.convert(value, type));
-        }
+        if (!cache.containsKey(text) && !complete) load(text, tx.get(part(text)));
         return cache.get(text);
+    }
+
+    private void load(String key, JsonNode stored) {
+        JsonNode value = stored == null ? null : stored.get("value");
+        originals.put(key, value);
+        cache.put(key, value == null ? null : DurableJson.convert(value, type));
     }
 
     @Override
@@ -62,8 +68,13 @@ public final class TransactionMap<V> extends AbstractMap<String, V> {
     @Override
     public V put(String key, V value) {
         V old = get(key);
-        cache.put(key, value);
+        write(key, value);
         return old;
+    }
+
+    /** Replaces a value when the caller already knows its identity. */
+    public void write(String key, V value) {
+        cache.put(key, value);
     }
 
     @Override
@@ -75,16 +86,19 @@ public final class TransactionMap<V> extends AbstractMap<String, V> {
 
     @Override
     public Set<Entry<String, V>> entrySet() {
-        String cursor = null;
-        while (true) {
-            var page = tx.keys(prefix, cursor, 1000);
-            for (var part : page) {
-                var record = tx.get(part);
-                String key = record.path("key").asText();
-                get(key);
-                cursor = part;
+        if (!complete) {
+            String cursor = null;
+            while (true) {
+                var page = tx.parts(prefix, cursor, 1000);
+                for (var part : page) {
+                    var record = part.value();
+                    String key = record.path("key").asText();
+                    if (!cache.containsKey(key)) load(key, record);
+                    cursor = part.key();
+                }
+                if (page.size() < 1000) break;
             }
-            if (page.size() < 1000) break;
+            complete = true;
         }
         var result = new LinkedHashSet<Entry<String, V>>();
         cache.forEach(
