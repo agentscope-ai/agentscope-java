@@ -463,6 +463,35 @@ class StudioWebSocketClientTest {
         }
     }
 
+    @Test
+    @DisplayName("connect should release the guard before downstream retry resubscribes")
+    void testConnectRetryChainStartsNewAttempt() {
+        Socket first = Mockito.mock(Socket.class);
+        Socket second = Mockito.mock(Socket.class);
+        Map<String, Emitter.Listener> firstListeners = captureOnceListeners(first);
+        Map<String, Emitter.Listener> secondListeners = captureOnceListeners(second);
+        try (var io = Mockito.mockStatic(IO.class)) {
+            io.when(() -> IO.socket(Mockito.anyString(), Mockito.any(IO.Options.class)))
+                    .thenReturn(first, second);
+
+            StepVerifier.create(client.connect().retry(1))
+                    .then(() -> firstListeners.get(Socket.EVENT_CONNECT_ERROR).call())
+                    .then(
+                            () -> {
+                                assertNotNull(
+                                        secondListeners.get(Socket.EVENT_CONNECT),
+                                        "retry should start a second handshake");
+                                secondListeners.get(Socket.EVENT_CONNECT).call();
+                            })
+                    .expectComplete()
+                    .verify(Duration.ofSeconds(2));
+
+            io.verify(
+                    () -> IO.socket(Mockito.anyString(), Mockito.any(IO.Options.class)),
+                    Mockito.times(2));
+        }
+    }
+
     private static Map<String, Emitter.Listener> captureOnceListeners(Socket socket) {
         Map<String, Emitter.Listener> listeners = new HashMap<>();
         Mockito.doAnswer(

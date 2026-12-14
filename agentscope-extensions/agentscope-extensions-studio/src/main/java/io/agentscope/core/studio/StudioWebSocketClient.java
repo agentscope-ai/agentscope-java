@@ -52,7 +52,7 @@ public class StudioWebSocketClient {
     private final StudioConfig config;
     private Socket socket;
     private boolean closed;
-    private boolean connecting;
+    private Object connectingAttempt;
     private final Sinks.Empty<Void> closeSignal = Sinks.empty();
     private final Map<String, Sinks.One<UserInputData>> pendingRequests = new ConcurrentHashMap<>();
 
@@ -91,6 +91,7 @@ public class StudioWebSocketClient {
     public Mono<Void> connect() {
         return Mono.defer(
                 () -> {
+                    Object attempt = new Object();
                     synchronized (this) {
                         if (closed) {
                             return Mono.error(
@@ -99,7 +100,7 @@ public class StudioWebSocketClient {
                         if (socket != null && socket.connected()) {
                             return Mono.empty();
                         }
-                        if (connecting) {
+                        if (connectingAttempt != null) {
                             return Mono.error(
                                     new IllegalStateException(
                                             "Studio WebSocket connection is already in progress"));
@@ -110,20 +111,27 @@ public class StudioWebSocketClient {
                             socket.close();
                             socket = null;
                         }
-                        connecting = true;
+                        connectingAttempt = attempt;
                     }
                     return Mono.<Void>create(this::openSocket)
                             .timeout(Duration.ofSeconds(10))
                             .transform(
                                     connection ->
                                             Mono.firstWithSignal(closeSignal.asMono(), connection))
-                            .doFinally(
-                                    signal -> {
-                                        synchronized (this) {
-                                            connecting = false;
-                                        }
-                                    });
+                            // Release before the terminal signal reaches downstream so a
+                            // synchronous retry can start the next attempt.
+                            .doOnSuccess(ignored -> releaseAttempt(attempt))
+                            .doOnError(error -> releaseAttempt(attempt))
+                            .doOnCancel(() -> releaseAttempt(attempt));
                 });
+    }
+
+    private void releaseAttempt(Object attempt) {
+        synchronized (this) {
+            if (connectingAttempt == attempt) {
+                connectingAttempt = null;
+            }
+        }
     }
 
     /**
