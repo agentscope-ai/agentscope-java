@@ -1,0 +1,672 @@
+/*
+ * Copyright 2024-2026 the original author or authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.agentscope.core.exception;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+import io.agentscope.core.model.ModelException;
+import io.agentscope.core.model.ModelHttpException;
+import io.agentscope.core.model.transport.HttpTransportException;
+import io.agentscope.core.model.transport.websocket.WebSocketTransportException;
+import java.net.ConnectException;
+import java.net.SocketTimeoutException;
+import java.net.URI;
+import java.net.UnknownHostException;
+import java.net.http.HttpClient;
+import java.net.http.HttpHeaders;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeoutException;
+import javax.net.ssl.SSLException;
+import javax.net.ssl.SSLSession;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
+import reactor.core.Exceptions;
+
+class ErrorClassifierTest {
+
+    @ParameterizedTest
+    @CsvSource({
+        "401, AUTHENTICATION",
+        "403, PERMISSION",
+        "429, RATE_LIMIT",
+        "400, INVALID_REQUEST",
+        "404, INVALID_REQUEST",
+        "422, INVALID_REQUEST",
+        "418, INVALID_REQUEST",
+        "500, UPSTREAM",
+        "502, UPSTREAM",
+        "503, UPSTREAM",
+        "504, UPSTREAM"
+    })
+    void classifiesModelHttpExceptionStatusCodes(int statusCode, ErrorType expected) {
+        ModelException wrapped =
+                new ModelException(
+                        "Provider failed with Bearer sk-secret-123",
+                        new StubModelHttpException("raw secret payload", statusCode));
+
+        ErrorInfo info = ErrorClassifier.classify(wrapped);
+        assertEquals(expected, info.type());
+        assertEquals(ErrorClassifier.genericMessage(expected), info.message());
+        assertFalse(info.message().contains("sk-secret-123"));
+        assertFalse(info.message().contains("raw secret payload"));
+    }
+
+    @Test
+    void classifiesHttpTransportExceptionWithAndWithoutStatusCode() {
+        assertEquals(
+                ErrorType.AUTHENTICATION,
+                ErrorClassifier.classify(new HttpTransportException("auth failed", 401, "secret"))
+                        .type());
+        assertEquals(
+                ErrorType.UPSTREAM,
+                ErrorClassifier.classify(new HttpTransportException("bad gateway", 502, "body"))
+                        .type());
+        assertEquals(
+                ErrorType.CONNECTION,
+                ErrorClassifier.classify(new HttpTransportException("Transport has been closed"))
+                        .type());
+        assertEquals(
+                ErrorType.CONNECTION,
+                ErrorClassifier.classify(
+                                new WebSocketTransportException(
+                                        "ws closed", null, "wss://example.com/ws", "CLOSED"))
+                        .type());
+    }
+
+    @Test
+    void extractsStatusReflectivelyAcrossMethodsFieldsAndNestedResponses() {
+        assertEquals(
+                ErrorType.AUTHENTICATION,
+                ErrorClassifier.classify(new SdkStatusCodeMethodException(401)).type());
+        assertEquals(
+                ErrorType.PERMISSION,
+                ErrorClassifier.classify(new SdkStatusMethodException(403)).type());
+        assertEquals(
+                ErrorType.RATE_LIMIT,
+                ErrorClassifier.classify(new SdkStatusFieldException(429)).type());
+        assertEquals(
+                ErrorType.UPSTREAM,
+                ErrorClassifier.classify(new NestedResponseException(new FakeResponse(503)))
+                        .type());
+        assertEquals(
+                ErrorType.INVALID_REQUEST,
+                ErrorClassifier.classify(
+                                new NestedCodeResponseException(new FakeOkHttpResponse(422)))
+                        .type());
+        assertEquals(
+                ErrorType.RATE_LIMIT,
+                ErrorClassifier.classify(
+                                new WrappedStatusObjectException(new FakeHttpStatusCode(429)))
+                        .type());
+        // Gemini ApiException exposes HTTP status via code() while status() returns a string name.
+        assertEquals(
+                ErrorType.RATE_LIMIT,
+                ErrorClassifier.classify(
+                                new ModelException(
+                                        "gemini failed",
+                                        new GeminiLikeApiException(429, "RESOURCE_EXHAUSTED")))
+                        .type());
+        // Public interface implemented by a non-public class and by a public class nested inside a
+        // private enclosing class (mirrors unexported JPMS implementations of HttpResponse).
+        assertEquals(
+                ErrorType.PERMISSION,
+                ErrorClassifier.classify(
+                                new JdkHttpResponseException(new PackagePrivateHttpResponse(403)))
+                        .type());
+        assertEquals(
+                ErrorType.UPSTREAM,
+                ErrorClassifier.classify(
+                                new JdkHttpResponseException(
+                                        new PrivateEnclosing.PublicHttpResponseImpl(502)))
+                        .type());
+        // Throwing status getter must not abort fallback to the remaining cause chain.
+        assertEquals(
+                ErrorType.UPSTREAM,
+                ErrorClassifier.classify(
+                                new ThrowingStatusGetterException(
+                                        new StubModelHttpException("503", 503)))
+                        .type());
+    }
+
+    @Test
+    void rejectsBooleanStatusFieldsAndNonErrorStatusNumbers() {
+        assertEquals(
+                ErrorType.UNKNOWN,
+                ErrorClassifier.classify(new BooleanStatusException(true)).type());
+        assertEquals(
+                ErrorType.UNKNOWN,
+                ErrorClassifier.classify(new BooleanStatusMethodException()).type());
+        assertEquals(
+                ErrorType.UNKNOWN,
+                ErrorClassifier.classify(new SdkStatusCodeMethodException(0)).type());
+        assertEquals(
+                ErrorType.UNKNOWN,
+                ErrorClassifier.classify(new SdkStatusCodeMethodException(-1)).type());
+        assertEquals(
+                ErrorType.UNKNOWN,
+                ErrorClassifier.classify(new SdkStatusCodeMethodException(200)).type());
+        assertEquals(
+                ErrorType.UNKNOWN,
+                ErrorClassifier.classify(new SdkStatusCodeMethodException(302)).type());
+        assertEquals(
+                ErrorType.UNKNOWN,
+                ErrorClassifier.classify(new SdkStatusCodeMethodException(399)).type());
+        assertEquals(
+                ErrorType.UNKNOWN,
+                ErrorClassifier.classify(new SdkStatusCodeMethodException(600)).type());
+        assertEquals(
+                ErrorType.UNKNOWN,
+                ErrorClassifier.classify(new GeminiLikeApiException(14, "UNAVAILABLE")).type());
+        assertEquals(
+                ErrorType.UNKNOWN,
+                ErrorClassifier.classify(new GeminiLikeApiException(10001, "CUSTOM")).type());
+        assertEquals(
+                ErrorType.UNKNOWN,
+                ErrorClassifier.classify(new StaticStatusFieldException()).type());
+    }
+
+    @Test
+    void fallsThroughWhenModelHttpExceptionHasNullStatusCode() {
+        StubModelHttpException noStatus =
+                new StubModelHttpException(
+                        "stream interrupted", null, new SocketTimeoutException());
+        assertEquals(ErrorType.CONNECTION, ErrorClassifier.classify(noStatus).type());
+    }
+
+    @Test
+    void classifiesStandardNetworkAndTimeoutExceptions() {
+        List<Throwable> networkErrors =
+                List.of(
+                        new TimeoutException("timed out"),
+                        new ConnectException("refused"),
+                        new SocketTimeoutException("read timeout"),
+                        new UnknownHostException("api.example.internal"),
+                        new HttpTimeoutException("request timed out"),
+                        new SSLException("handshake failed"));
+
+        for (Throwable error : networkErrors) {
+            ErrorInfo info = ErrorClassifier.classify(new ModelException("wrap", error));
+            assertEquals(ErrorType.CONNECTION, info.type(), "Expected CONNECTION for " + error);
+            assertFalse(info.message().contains("api.example.internal"));
+        }
+    }
+
+    @Test
+    void classifiesProviderTransportExceptionClassNamesAcrossHierarchy() {
+        assertEquals(
+                ErrorType.CONNECTION, ErrorClassifier.classify(new APIConnectionError()).type());
+        assertEquals(
+                ErrorType.CONNECTION, ErrorClassifier.classify(new SubTransportError()).type());
+        assertEquals(
+                ErrorType.CONNECTION, ErrorClassifier.classify(new OpenAIIoException()).type());
+        assertEquals(
+                ErrorType.CONNECTION, ErrorClassifier.classify(new AnthropicIoException()).type());
+        assertEquals(ErrorType.CONNECTION, ErrorClassifier.classify(new GenAiIOException()).type());
+        assertEquals(
+                ErrorType.CONNECTION,
+                ErrorClassifier.classify(new PrematureCloseException()).type());
+    }
+
+    @Test
+    void classifiesDeveloperOrientedExceptionsAsInternalUnlessHigherPriorityCauseExists() {
+        class CustomFrameworkError extends DeveloperOrientedException {
+            CustomFrameworkError(String message) {
+                super(message);
+            }
+
+            CustomFrameworkError(String message, Throwable cause) {
+                super(message, cause);
+            }
+        }
+
+        ErrorInfo direct = ErrorClassifier.classify(new CustomFrameworkError("internal secret"));
+        assertEquals(ErrorType.INTERNAL, direct.type());
+        assertFalse(direct.message().contains("internal secret"));
+
+        ErrorInfo wrapped =
+                ErrorClassifier.classify(
+                        new CompletionException("outer", new CustomFrameworkError("inner")));
+        assertEquals(ErrorType.INTERNAL, wrapped.type());
+
+        ErrorInfo withHttpCause =
+                ErrorClassifier.classify(
+                        new CustomFrameworkError("wrap", new StubModelHttpException("401", 401)));
+        assertEquals(ErrorType.AUTHENTICATION, withHttpCause.type());
+
+        ErrorInfo withNetworkCause =
+                ErrorClassifier.classify(
+                        new CustomFrameworkError("wrap", new SocketTimeoutException("timed out")));
+        assertEquals(ErrorType.CONNECTION, withNetworkCause.type());
+
+        CompositeAgentException compositeInternal =
+                new CompositeAgentException(
+                        "multi-agent internal",
+                        List.of(
+                                new CompositeAgentException.AgentExceptionInfo(
+                                        "a1", "first", new RuntimeException("generic")),
+                                new CompositeAgentException.AgentExceptionInfo(
+                                        "a2", "second", new CustomFrameworkError("bug"))));
+        assertEquals(ErrorType.INTERNAL, ErrorClassifier.classify(compositeInternal).type());
+
+        ErrorInfo agentError = ErrorClassifier.classify(new AgentOrientedException("retry me"));
+        assertEquals(ErrorType.UNKNOWN, agentError.type());
+    }
+
+    @Test
+    void walksCompositeAgentExceptionSuppressedAndDeepChainsWithPrimaryPrecedence() {
+        CompositeAgentException composite =
+                new CompositeAgentException(
+                        "multi-agent failure",
+                        List.of(
+                                new CompositeAgentException.AgentExceptionInfo(
+                                        "a1", "first", new RuntimeException("generic")),
+                                new CompositeAgentException.AgentExceptionInfo(
+                                        "a2",
+                                        "second",
+                                        new ModelException(
+                                                "deep", new StubModelHttpException("429", 429)))));
+        assertEquals(ErrorType.RATE_LIMIT, ErrorClassifier.classify(composite).type());
+
+        // Suppressed failure on an earlier composite member must not shadow a sibling's primary
+        // cause.
+        RuntimeException memberWithSuppressed500 = new RuntimeException("member1");
+        memberWithSuppressed500.addSuppressed(new HttpTransportException("save failed", 500, ""));
+        CompositeAgentException compositePrecedence =
+                new CompositeAgentException(
+                        "multi-agent precedence",
+                        List.of(
+                                new CompositeAgentException.AgentExceptionInfo(
+                                        "a1", "first", memberWithSuppressed500),
+                                new CompositeAgentException.AgentExceptionInfo(
+                                        "a2", "second", new StubModelHttpException("401", 401))));
+        assertEquals(
+                ErrorType.AUTHENTICATION, ErrorClassifier.classify(compositePrecedence).type());
+
+        // Reactor Exceptions.multiple stores peers as suppressed exceptions; a peer's nested
+        // suppressed failure must not shadow another peer's primary cause.
+        RuntimeException peer1 = new RuntimeException("peer1");
+        peer1.addSuppressed(new HttpTransportException("cleanup", 500, ""));
+        Throwable reactorMultiple =
+                Exceptions.multiple(peer1, new StubModelHttpException("403", 403));
+        assertEquals(ErrorType.PERMISSION, ErrorClassifier.classify(reactorMultiple).type());
+
+        // Primary cause (HTTP, CONNECTION, or INTERNAL) must win over secondary cleanup failures
+        // attached via addSuppressed.
+        RuntimeException primaryHttp =
+                new ModelException("api failed", new StubModelHttpException("bad key", 401));
+        primaryHttp.addSuppressed(new HttpTransportException("state save failed", 500, "db error"));
+        assertEquals(ErrorType.AUTHENTICATION, ErrorClassifier.classify(primaryHttp).type());
+
+        RuntimeException primaryNetwork =
+                new ModelException("timeout", new SocketTimeoutException());
+        primaryNetwork.addSuppressed(new HttpTransportException("state save failed", 500, "db"));
+        assertEquals(ErrorType.CONNECTION, ErrorClassifier.classify(primaryNetwork).type());
+
+        RuntimeException primaryInternal = new DeveloperOrientedException("framework bug");
+        primaryInternal.addSuppressed(new HttpTransportException("state save failed", 500, "db"));
+        assertEquals(ErrorType.INTERNAL, ErrorClassifier.classify(primaryInternal).type());
+
+        // Deep cause chain verifies iterative traversal without recursion limits.
+        Throwable deep = new StubModelHttpException("deep 429", 429);
+        for (int i = 0; i < 64; i++) {
+            deep = new RuntimeException("layer-" + i, deep);
+        }
+        assertEquals(ErrorType.RATE_LIMIT, ErrorClassifier.classify(deep).type());
+    }
+
+    @Test
+    void guardsAgainstCyclicCausesAndSuppressedGraphs() {
+        RuntimeException a = new RuntimeException("a");
+        RuntimeException b = new RuntimeException("b");
+        a.addSuppressed(b);
+        b.addSuppressed(a);
+        assertEquals(ErrorType.UNKNOWN, ErrorClassifier.classify(a).type());
+
+        // Direct cyclic getCause() graph.
+        CyclicCauseException c1 = new CyclicCauseException("c1");
+        CyclicCauseException c2 = new CyclicCauseException("c2");
+        c1.setCyclicCause(c2);
+        c2.setCyclicCause(c1);
+        assertEquals(ErrorType.UNKNOWN, ErrorClassifier.classify(c1).type());
+
+        RuntimeException cycleWithStatus = new RuntimeException("outer");
+        RuntimeException inner =
+                new RuntimeException("inner", new StubModelHttpException("503", 503));
+        cycleWithStatus.addSuppressed(inner);
+        inner.addSuppressed(cycleWithStatus);
+        assertEquals(ErrorType.UPSTREAM, ErrorClassifier.classify(cycleWithStatus).type());
+    }
+
+    @Test
+    void classifySetupMapsUnknownToSetupWhilePreservingKnownClassifications() {
+        ErrorInfo setupFallback =
+                ErrorClassifier.classifySetup(new IllegalStateException("bad cfg"));
+        assertEquals(ErrorType.SETUP, setupFallback.type());
+        assertEquals(ErrorClassifier.genericMessage(ErrorType.SETUP), setupFallback.message());
+        assertFalse(setupFallback.message().contains("bad cfg"));
+
+        assertEquals(ErrorType.SETUP, ErrorClassifier.classifySetup(null).type());
+        assertEquals(ErrorType.UNKNOWN, ErrorClassifier.classify(null).type());
+
+        assertEquals(
+                ErrorType.AUTHENTICATION,
+                ErrorClassifier.classifySetup(new StubModelHttpException("401", 401)).type());
+        assertEquals(
+                ErrorType.CONNECTION,
+                ErrorClassifier.classifySetup(new ConnectException("refused")).type());
+        assertEquals(
+                ErrorType.INTERNAL,
+                ErrorClassifier.classifySetup(new DeveloperOrientedException("bug")).type());
+    }
+
+    @ParameterizedTest
+    @EnumSource(ErrorType.class)
+    void everyErrorTypeHasNonBlankGenericMessage(ErrorType type) {
+        String msg = ErrorClassifier.genericMessage(type);
+        assertNotNull(msg);
+        assertFalse(msg.isBlank());
+    }
+
+    @Test
+    void genericMessageRejectsNull() {
+        assertThrows(NullPointerException.class, () -> ErrorClassifier.genericMessage(null));
+    }
+
+    private static final class CyclicCauseException extends RuntimeException {
+        private Throwable cyclicCause;
+
+        CyclicCauseException(String message) {
+            super(message);
+        }
+
+        void setCyclicCause(Throwable cyclicCause) {
+            this.cyclicCause = cyclicCause;
+        }
+
+        @Override
+        public synchronized Throwable getCause() {
+            return cyclicCause;
+        }
+    }
+
+    private static final class StubModelHttpException extends RuntimeException
+            implements ModelHttpException {
+        private final Integer statusCode;
+
+        StubModelHttpException(String message, Integer statusCode) {
+            super(message);
+            this.statusCode = statusCode;
+        }
+
+        StubModelHttpException(String message, Integer statusCode, Throwable cause) {
+            super(message, cause);
+            this.statusCode = statusCode;
+        }
+
+        @Override
+        public Integer getStatusCode() {
+            return statusCode;
+        }
+    }
+
+    private static final class SdkStatusCodeMethodException extends RuntimeException {
+        private final int status;
+
+        SdkStatusCodeMethodException(int status) {
+            super("sdk error");
+            this.status = status;
+        }
+
+        public int statusCode() {
+            return status;
+        }
+    }
+
+    private static final class SdkStatusMethodException extends RuntimeException {
+        private final int status;
+
+        SdkStatusMethodException(int status) {
+            super("sdk error");
+            this.status = status;
+        }
+
+        public int getStatus() {
+            return status;
+        }
+    }
+
+    private static final class SdkStatusFieldException extends RuntimeException {
+        public final int status_code;
+
+        SdkStatusFieldException(int statusCode) {
+            super("sdk error");
+            this.status_code = statusCode;
+        }
+    }
+
+    private static final class GeminiLikeApiException extends RuntimeException {
+        private final int code;
+        private final String status;
+
+        GeminiLikeApiException(int code, String status) {
+            super("gemini error");
+            this.code = code;
+            this.status = status;
+        }
+
+        public int code() {
+            return code;
+        }
+
+        public String status() {
+            return status;
+        }
+    }
+
+    private static class PackagePrivateHttpResponse implements HttpResponse<String> {
+        private final int statusCode;
+
+        PackagePrivateHttpResponse(int statusCode) {
+            this.statusCode = statusCode;
+        }
+
+        @Override
+        public int statusCode() {
+            return statusCode;
+        }
+
+        @Override
+        public HttpRequest request() {
+            return null;
+        }
+
+        @Override
+        public Optional<HttpResponse<String>> previousResponse() {
+            return Optional.empty();
+        }
+
+        @Override
+        public HttpHeaders headers() {
+            return HttpHeaders.of(Map.of(), (a, b) -> true);
+        }
+
+        @Override
+        public String body() {
+            return "";
+        }
+
+        @Override
+        public Optional<SSLSession> sslSession() {
+            return Optional.empty();
+        }
+
+        @Override
+        public URI uri() {
+            return URI.create("https://example.com");
+        }
+
+        @Override
+        public HttpClient.Version version() {
+            return HttpClient.Version.HTTP_1_1;
+        }
+    }
+
+    private static final class PrivateEnclosing {
+        public static final class PublicHttpResponseImpl extends PackagePrivateHttpResponse {
+            PublicHttpResponseImpl(int statusCode) {
+                super(statusCode);
+            }
+        }
+    }
+
+    private static final class JdkHttpResponseException extends RuntimeException {
+        private final HttpResponse<String> response;
+
+        JdkHttpResponseException(HttpResponse<String> response) {
+            super("http response error");
+            this.response = response;
+        }
+
+        public HttpResponse<String> getResponse() {
+            return response;
+        }
+    }
+
+    private static final class ThrowingStatusGetterException extends RuntimeException {
+        ThrowingStatusGetterException(Throwable cause) {
+            super("throwing getter", cause);
+        }
+
+        public int getStatusCode() {
+            throw new IllegalStateException("broken getter");
+        }
+    }
+
+    private static final class FakeResponse {
+        private final int statusCode;
+
+        FakeResponse(int statusCode) {
+            this.statusCode = statusCode;
+        }
+
+        public int getStatusCode() {
+            return statusCode;
+        }
+    }
+
+    private static final class NestedResponseException extends RuntimeException {
+        private final FakeResponse response;
+
+        NestedResponseException(FakeResponse response) {
+            super("response error");
+            this.response = response;
+        }
+
+        public FakeResponse getResponse() {
+            return response;
+        }
+    }
+
+    private static final class FakeOkHttpResponse {
+        private final int code;
+
+        FakeOkHttpResponse(int code) {
+            this.code = code;
+        }
+
+        public int code() {
+            return code;
+        }
+    }
+
+    private static final class NestedCodeResponseException extends RuntimeException {
+        public final FakeOkHttpResponse response;
+
+        NestedCodeResponseException(FakeOkHttpResponse response) {
+            super("response code error");
+            this.response = response;
+        }
+    }
+
+    private static final class FakeHttpStatusCode {
+        private final int code;
+
+        FakeHttpStatusCode(int code) {
+            this.code = code;
+        }
+
+        public int value() {
+            return code;
+        }
+    }
+
+    private static final class WrappedStatusObjectException extends RuntimeException {
+        private final FakeHttpStatusCode statusCode;
+
+        WrappedStatusObjectException(FakeHttpStatusCode statusCode) {
+            super("wrapped status");
+            this.statusCode = statusCode;
+        }
+
+        public FakeHttpStatusCode getStatusCode() {
+            return statusCode;
+        }
+    }
+
+    private static final class BooleanStatusException extends RuntimeException {
+        public final boolean statusCode;
+
+        BooleanStatusException(boolean statusCode) {
+            super("boolean status");
+            this.statusCode = statusCode;
+        }
+    }
+
+    private static final class BooleanStatusMethodException extends RuntimeException {
+        public boolean getStatus() {
+            return true;
+        }
+    }
+
+    private static final class StaticStatusFieldException extends RuntimeException {
+        public static final int statusCode = 500;
+    }
+
+    private static class TransportError extends RuntimeException {}
+
+    private static final class SubTransportError extends TransportError {}
+
+    private static final class APIConnectionError extends RuntimeException {}
+
+    private static final class OpenAIIoException extends RuntimeException {}
+
+    private static final class AnthropicIoException extends RuntimeException {}
+
+    private static final class GenAiIOException extends RuntimeException {}
+
+    private static final class PrematureCloseException extends RuntimeException {}
+}
