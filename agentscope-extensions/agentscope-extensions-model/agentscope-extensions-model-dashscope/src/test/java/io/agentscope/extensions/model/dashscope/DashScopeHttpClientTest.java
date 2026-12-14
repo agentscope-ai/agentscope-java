@@ -805,8 +805,8 @@ class DashScopeHttpClientTest {
                         .setResponseCode(200)
                         .setBody(
                                 "data: malformed-json\n\n"
-                                        + "data:"
-                                        + " {\"request_id\":\"t\",\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}}\n\n")
+                                    + "data:"
+                                    + " {\"request_id\":\"t\",\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}}\n\n")
                         .setHeader("Content-Type", "text/event-stream"));
 
         DashScopeRequest request = createTestRequest("qwen-plus", "test");
@@ -823,7 +823,7 @@ class DashScopeHttpClientTest {
                         .setResponseCode(200)
                         .setBody(
                                 "data:"
-                                        + " {\"request_id\":\"t\",\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"partial\"}}]}}\n\n")
+                                    + " {\"request_id\":\"t\",\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"partial\"}}]}}\n\n")
                         .setHeader("Content-Type", "text/event-stream"));
 
         DashScopeRequest request = createTestRequest("qwen-plus", "test");
@@ -862,9 +862,9 @@ class DashScopeHttpClientTest {
                         .setResponseCode(200)
                         .setBody(
                                 "data:"
-                                        + " {\"request_id\":\"t\",\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}}\n\n"
-                                        + "data:"
-                                        + " {\"request_id\":\"t\",\"output\":{\"choices\":[]},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}\n\n")
+                                    + " {\"request_id\":\"t\",\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}}\n\n"
+                                    + "data:"
+                                    + " {\"request_id\":\"t\",\"output\":{\"choices\":[]},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}\n\n")
                         .setHeader("Content-Type", "text/event-stream"));
 
         DashScopeRequest request = createTestRequest("qwen-plus", "test");
