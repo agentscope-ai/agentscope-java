@@ -925,7 +925,8 @@ class DashScopeHttpClientTest {
         mockServer.enqueue(
                 new MockResponse()
                         .setResponseCode(200)
-                        .setBody("{\"request_id\":\"test\",\"output\":{\"choices\":[]}}")
+                        .setBody(
+                                "{\"request_id\":\"test\",\"output\":{\"choices\":[],\"finish_reason\":\"stop\"}}")
                         .setHeader("Content-Type", "application/json"));
 
         DashScopeRequest request = createTestRequest("qwen-plus", "test");

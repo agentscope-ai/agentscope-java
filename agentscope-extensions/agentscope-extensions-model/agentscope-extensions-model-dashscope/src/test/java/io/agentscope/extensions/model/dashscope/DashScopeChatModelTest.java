@@ -895,7 +895,8 @@ class DashScopeChatModelTest {
                                         {
                                             "request_id": "test",
                                             "output": {
-                                                "choices": []
+                                                "choices": [],
+                                                "finish_reason": "stop"
                                             }
                                         }
                                 """)
