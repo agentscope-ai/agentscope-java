@@ -110,6 +110,34 @@ class FileSystemSkillRepositoryLazyTest {
     }
 
     @Test
+    void lowercaseManifestIsDiscoveredAndLoaded() throws IOException {
+        Path dir = baseDir.resolve("alpha");
+        String text = Files.readString(dir.resolve("SKILL.md"));
+        Files.delete(dir.resolve("SKILL.md"));
+        Files.writeString(dir.resolve("skill.md"), text);
+
+        FileSystemSkillRepository repo = new FileSystemSkillRepository(baseDir);
+        assertTrue(repo.getAllSkillNames().contains("alpha"));
+        assertEquals("alpha", repo.getSkill("alpha").getName());
+        assertFalse(repo.getSkill("alpha").getResources().containsKey("skill.md"));
+    }
+
+    @Test
+    void exactManifestWinsAndCacheTracksSelectedName() throws IOException {
+        Path dir = baseDir.resolve("alpha");
+        org.junit.jupiter.api.Assumptions.assumeFalse(Files.exists(dir.resolve("skill.md")));
+        Path exact = dir.resolve("SKILL.md");
+        Path lower = dir.resolve("skill.md");
+        String original = Files.readString(exact);
+        Files.writeString(lower, original.replace("first skill body", "other skill body"));
+        Files.setLastModifiedTime(lower, Files.getLastModifiedTime(exact));
+        FileSystemSkillRepository repo = new FileSystemSkillRepository(baseDir);
+        assertTrue(repo.getSkill("alpha").getSkillContent().contains("first skill body"));
+        Files.delete(exact);
+        assertTrue(repo.getSkill("alpha").getSkillContent().contains("other skill body"));
+    }
+
+    @Test
     @DisplayName("cache invalidates when SKILL.md mtime changes")
     void cacheInvalidatesOnMtimeBump() throws IOException {
         FileSystemSkillRepository repo = new FileSystemSkillRepository(baseDir);

@@ -490,6 +490,8 @@ ReActAgent agent =
                 .build();
 ```
 
+Filesystem and workspace skill discovery accept case variants such as `skill.md`. If a directory contains multiple variants, `SKILL.md` takes priority; otherwise the first variant in sorted order is used.
+
 Multiple `skillRepository(...)` calls append in order (low → high priority); when two repositories expose a skill with the same name, the later entry wins. Use `skillRepositories(List<AgentSkillRepository>)` to replace the list.
 
 Reference implementations: `agentscope-examples/documentation/.../skill/AgentSkillExample.java`, `skill/SkillWithToolGroupExample.java`.

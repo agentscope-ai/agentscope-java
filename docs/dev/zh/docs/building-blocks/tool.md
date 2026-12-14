@@ -490,6 +490,8 @@ ReActAgent agent =
                 .build();
 ```
 
+文件系统和工作区的技能发现支持 `skill.md` 等大小写形式。如果同一目录包含多个变体，优先使用 `SKILL.md`；否则使用排序靠前的变体。
+
 多次调用 `skillRepository(...)` 按调用顺序追加（低 → 高优先级），同名 skill 后者覆盖前者；如需替换整批，调用 `skillRepositories(List<AgentSkillRepository>)`。
 
 参考实现：`agentscope-examples/documentation/.../skill/AgentSkillExample.java`、`skill/SkillWithToolGroupExample.java`。
