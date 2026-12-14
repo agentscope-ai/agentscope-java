@@ -6,7 +6,7 @@ zh_link: /dev/zh/docs/durable/deployment/brain-and-hands
 
 Some tools need access to private services, dedicated credentials, or sandboxes. Others run much longer than model requests. Assign those tools to a separate **Hands Worker** so that inference and tool execution can scale independently. Other tools can still run [in the application process](/dev/en/docs/durable/deployment/in-process).
 
-**Brain** runs the agent loop, calls the model, and applies the Harness permission policy before dispatching tools. **Hands** runs tools in an environment with access to the required network, credentials, and workspace. Both sides share a tool contract. Only Hands needs the implementation and credentials for the target system.
+**Brain** is an application instance that embeds `DurableRuntime`. It runs the agent loop, calls the model, and applies the Harness permission policy before dispatching tools. **Hands** runs tools in an environment with access to the required network, credentials, and workspace. Both sides share a tool contract. Only Hands needs the implementation and credentials for the target system.
 
 If you already have a job service, an [Executor](/dev/en/docs/durable/features/tool-execution#connect-an-existing-job-service) can submit jobs, save their IDs, and track results directly. The two deployments below use independent Hands Workers.
 
@@ -26,7 +26,7 @@ In both deployments, users can submit requests through the public Agent API and 
 
 Use outbound connections from Hands when tool hosts run on a private network or you want to reuse existing HTTP infrastructure. Tool hosts do not need an inbound listening port.
 
-![Brain sends SSE commands through a private endpoint. Hands posts receipts and results over HTTP.](/imgs/durable-deployment/hands-sse-en.svg)
+![Hands opens an SSE connection to a private endpoint on Brain. Brain streams commands to Hands, which posts receipts and results over HTTP.](/imgs/durable-deployment/hands-sse-en.svg)
 
 **How a request reaches Hands.** The Agent API writes a Turn to PostgreSQL. Brain scans for ready work and acquires a lease. A Hands Worker opens a private SSE connection and receives tool commands over it. Hands posts a receipt after recording acceptance, then posts the result when the tool finishes.
 
@@ -38,7 +38,7 @@ Use outbound connections from Hands when tool hosts run on a private network or 
 
 Use RocketMQ when you already operate a cluster, need to buffer bursts of tool calls, or want to scale Worker pools separately by tool type.
 
-![Brain dispatches tool commands through RocketMQ. Hands consumes the commands and sends back execution results.](/imgs/durable-deployment/hands-rocketmq-en.svg)
+![Brain sends tool commands and cancellations on separate RocketMQ topics. Hands returns status and results on the updates topic.](/imgs/durable-deployment/hands-rocketmq-en.svg)
 
 **How a request reaches Hands.** When message-driven Turn scheduling is also enabled, the Agent API writes the Turn to PostgreSQL and publishes a readiness message after commit. Brain receives it and acquires a database lease. For tool calls, Brain sends requests to the command topic. Hands records acceptance before acknowledging consumption and sends final results or outcomes that require reconciliation through the updates topic. The control topic carries cancellations. Brain reads saved state for queries.
 

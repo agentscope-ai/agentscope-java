@@ -19,7 +19,7 @@ en_link: /dev/en/docs/durable/features/multi-client
 
 ## 多端协作模型
 
-![网页、手机和控制台经业务应用鉴权后提交操作，分别通过 SSE 订阅同一个 Session 的事件](/imgs/durable-deployment/multi-client-zh.svg)
+![业务应用在同一进程内校验操作权限并调用内嵌的 DurableRuntime。网页、手机和控制台各自通过 SSE 订阅同一 Session 的事件。](/imgs/durable-deployment/multi-client-zh.svg)
 
 **用户和设备无需各自创建 Thread。** Session 标识业务会话，同一 Thread 中的任务共享上下文并按顺序执行，Turn 标识一次请求。两个人共同调查一笔退款时，使用同一 Thread。需要调整调查方向或答复审批时，还要指定原来的 Turn。需要独立上下文和执行队列时，可以另开 Thread。
 

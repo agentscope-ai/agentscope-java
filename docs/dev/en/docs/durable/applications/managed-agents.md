@@ -8,9 +8,9 @@ A support representative asks an agent to check a refund. The customer needs to 
 
 **Managed Agents is a way to deliver agents as a service to product teams.** Developers publish an agent. A ticketing system, an operations dashboard and messaging channels use it through the platform's Session API. Durable provides a common way to accept work, wait for input, recover and stream events.
 
-![The platform associates versions, tools and permissions with Sessions. Execution hosts claim work, commit progress and call tools or sandboxes.](/imgs/durable-applications/managed-agents-en.svg)
+![The platform manages versions, tools and permissions. The Session API calls the embedded DurableRuntime in the host application to schedule the agent and save progress.](/imgs/durable-applications/managed-agents-en.svg)
 
-The diagram shows responsibilities. The platform manages tenants, members, channels and resources. The Harness assembles context, calls the model and selects tools. Durable records progress and wait conditions. Start with the Session API and execution host [in one application](/dev/en/docs/durable/deployment/in-process) and separate them when they need to scale independently.
+The diagram shows the Session API and agent [in one process](/dev/en/docs/durable/deployment/in-process). The platform checks permissions, selects a version and routes requests to the right Session. The host application embeds `DurableRuntime` to schedule Turns and record progress and wait conditions. The Harness builds context, calls the model and selects tools. If the API and execution hosts need to scale separately, each execution host still embeds the runtime.
 
 ## Publish a recoverable agent version
 
