@@ -104,16 +104,14 @@ class TokenCounterUtilTest {
 
     @Test
     void calculateToken_latinDominantContent_keepsTheLegacyRatio() {
-        Msg message =
-                Msg.builder()
-                        .role(MsgRole.USER)
-                        .textContent("a".repeat(2_500))
-                        .build();
+        Msg message = Msg.builder().role(MsgRole.USER).textContent("a".repeat(2_500)).build();
 
         long estimate = TokenCounterUtil.calculateToken(List.of(message));
 
         assertEquals(
-                1_012, estimate, "ASCII text keeps the 2.5-chars-per-token ratio (1000 + 12 overhead)");
+                1_012,
+                estimate,
+                "ASCII text keeps the 2.5-chars-per-token ratio (1000 + 12 overhead)");
     }
 
     @Test

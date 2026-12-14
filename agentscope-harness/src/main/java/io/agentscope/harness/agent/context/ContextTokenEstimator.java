@@ -57,7 +57,9 @@ public interface ContextTokenEstimator {
             @Override
             public Estimate estimate(ModelCallInput input) {
                 return new Estimate(
-                        messages(input) + tools(input), "mixed-text-wide-aware-media-2048-v2", false);
+                        messages(input) + tools(input),
+                        "mixed-text-wide-aware-media-2048-v2",
+                        false);
             }
 
             @Override
