@@ -382,6 +382,17 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
     public String exposeSubagent(
             String agentId, String sessionId, Agent agent, OutboundAddress replyTo, String userId) {
         Objects.requireNonNull(agent, "agent");
+        var owner =
+                agent instanceof HarnessAgent harness
+                        ? harness.getSharedRemoteWorkspaceOwner()
+                        : null;
+        if (owner != null && owner.userId() != null) {
+            if (userId != null && !owner.userId().equals(userId)) {
+                throw new IllegalArgumentException(
+                        "Exposed subagent user must match its workspace owner");
+            }
+            userId = owner.userId();
+        }
         String subagentId = "sub-" + UUID.randomUUID().toString().substring(0, 8);
         exposedSessions.put(
                 subagentId,
@@ -389,7 +400,14 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
         try {
             subagentRegistry.register(
                     new SubagentRecord(
-                            subagentId, agentId, sessionId, userId, null, Instant.now(), null));
+                            subagentId,
+                            agentId,
+                            sessionId,
+                            userId,
+                            owner != null ? owner.sessionId() : null,
+                            Instant.now(),
+                            null,
+                            owner != null ? owner.agentId() : null));
         } catch (RuntimeException e) {
             log.warn(
                     "Failed to persist exposed-subagent record {}: {}", subagentId, e.getMessage());
@@ -495,11 +513,23 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
             return null;
         }
         SubagentRecord record = recordOpt.get();
-        RuntimeContext.Builder rcb = RuntimeContext.builder().sessionId(record.sessionId());
+        boolean sharedRemote = record.parentAgentId() != null;
+        String factorySession =
+                sharedRemote && record.parentSessionId() != null
+                        ? record.parentSessionId()
+                        : record.sessionId();
+        RuntimeContext.Builder rcb = RuntimeContext.builder().sessionId(factorySession);
         if (record.userId() != null && !record.userId().isBlank()) {
             rcb.userId(record.userId());
         }
-        Optional<Agent> agentOpt = materializer.materialize(record.agentId(), rcb.build());
+        RuntimeContext factoryContext = rcb.build();
+        if (sharedRemote) {
+            factoryContext.put(
+                    SubagentMaterializer.WorkspaceOwner.class,
+                    new SubagentMaterializer.WorkspaceOwner(
+                            record.parentAgentId(), record.userId(), record.parentSessionId()));
+        }
+        Optional<Agent> agentOpt = materializer.materialize(record.agentId(), factoryContext);
         if (agentOpt.isEmpty()) {
             log.warn(
                     "Cannot re-materialize exposed subagent {} (agentId={}): unknown type",

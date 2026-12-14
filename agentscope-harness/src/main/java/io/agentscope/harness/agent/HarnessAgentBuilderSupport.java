@@ -155,12 +155,27 @@ final class HarnessAgentBuilderSupport {
     //  Filesystem
     // -----------------------------------------------------------------
 
+    record SharedRemoteWorkspace(String agentId, RuntimeContext context) {
+        io.agentscope.harness.agent.gateway.SubagentMaterializer.WorkspaceOwner owner() {
+            return new io.agentscope.harness.agent.gateway.SubagentMaterializer.WorkspaceOwner(
+                    agentId,
+                    context != null ? context.getUserId() : null,
+                    context != null ? context.getSessionId() : null);
+        }
+    }
+
     static AbstractFilesystem resolveFilesystem(
             HarnessAgent.Builder b, Path workspace, String agentId, NamespaceFactory nsFactory) {
         if (b.abstractFilesystem != null) {
             return b.abstractFilesystem;
         }
         if (b.remoteFilesystemSpec != null) {
+            if (b.sharedRemoteWorkspace != null) {
+                return b.remoteFilesystemSpec.toSharedRemoteFilesystem(
+                        agentId,
+                        b.sharedRemoteWorkspace.agentId(),
+                        b.sharedRemoteWorkspace.context());
+            }
             return b.remoteFilesystemSpec.toFilesystem(workspace, agentId, nsFactory);
         }
         if (b.localFilesystemSpec != null) {
@@ -314,6 +329,8 @@ final class HarnessAgentBuilderSupport {
         final var capturedSandboxSpec = b.sandboxFilesystemSpec;
         final var capturedRemoteSpec = b.remoteFilesystemSpec;
         final String childAgentId = remoteChildAgentId(b, "builtin", "general-purpose");
+        final String sharedWorkspaceOwner =
+                childAgentId == null ? null : AgentBase.normalizeAgentId(b.agentId);
         final var capturedRoutes = Map.copyOf(b.filesystemRoutes);
 
         final boolean capturedPendingToolRecovery = b.enablePendingToolRecovery;
@@ -361,7 +378,6 @@ final class HarnessAgentBuilderSupport {
         final var capturedJournal = b.journalConfigurer();
 
         return (RuntimeContext parentRc) -> {
-            // Remote child files are scoped under the stable identity of this parent.
             HarnessAgent.Builder sub =
                     HarnessAgent.builder()
                             .name("general-purpose-subagent")
@@ -390,8 +406,13 @@ final class HarnessAgentBuilderSupport {
             capturedAdditionalContextFiles.forEach(sub::additionalContextFile);
             if (capturedToolsConfig != null) sub.toolsConfig(capturedToolsConfig);
             capturedRoutes.forEach(sub::filesystemRoute);
-            if (capturedBackend == null && capturedRemoteSpec != null)
+            if (capturedBackend == null && capturedRemoteSpec != null) {
                 sub.filesystem(capturedRemoteSpec);
+                if (sharedWorkspaceOwner != null) {
+                    sub.sharedRemoteWorkspace =
+                            new SharedRemoteWorkspace(sharedWorkspaceOwner, parentRc);
+                }
+            }
             if (capturedBackend == null && capturedSandboxSpec != null)
                 sub.filesystem(capturedSandboxSpec);
 
@@ -451,6 +472,10 @@ final class HarnessAgentBuilderSupport {
         final var capturedSandboxSpec = b.sandboxFilesystemSpec;
         final var capturedRemoteSpec = b.remoteFilesystemSpec;
         final String childAgentId = remoteChildAgentId(b, "declared", decl.getName());
+        final String sharedWorkspaceOwner =
+                childAgentId != null && decl.getWorkspaceMode() == WorkspaceMode.SHARED
+                        ? AgentBase.normalizeAgentId(b.agentId)
+                        : null;
         final var capturedRoutes = Map.copyOf(b.filesystemRoutes);
 
         final boolean capturedPendingToolRecovery =
@@ -565,6 +590,10 @@ final class HarnessAgentBuilderSupport {
                 sub.filesystem(capturedSandboxSpec);
             } else if (capturedRemoteSpec != null) {
                 sub.filesystem(capturedRemoteSpec);
+                if (sharedWorkspaceOwner != null) {
+                    sub.sharedRemoteWorkspace =
+                            new SharedRemoteWorkspace(sharedWorkspaceOwner, parentRc);
+                }
             } else if (decl.getWorkspaceMode() != WorkspaceMode.SHARED
                     && capturedLocalFilesystemSpec != null) {
                 sub.filesystem(cloneLocalSpecForSubagent(capturedLocalFilesystemSpec));
@@ -970,11 +999,7 @@ final class HarnessAgentBuilderSupport {
         // Layer 4 (highest priority): per-user namespaced filesystem view, via the new
         // WorkspaceSkillRepository (replaces legacy FilesystemBackedSkillRepository).
         // Skipped when the user opts out with disableDefaultWorkspaceSkills().
-        boolean freezeWithoutIdentity =
-                b.disableDynamicSkills
-                        && b.remoteFilesystemSpec != null
-                        && b.remoteFilesystemSpec.requiresRuntimeIdentity();
-        if (filesystem != null && !b.disableDefaultWorkspaceSkills && !freezeWithoutIdentity) {
+        if (filesystem != null && !b.disableDefaultWorkspaceSkills) {
             ordered.add(
                     new io.agentscope.harness.agent.skill.WorkspaceSkillRepository(
                             filesystem, "skills", "workspace-namespaced", false));

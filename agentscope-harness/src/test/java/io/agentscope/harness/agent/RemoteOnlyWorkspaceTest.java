@@ -33,6 +33,8 @@ import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
 import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
 import io.agentscope.harness.agent.journal.WorkspaceThreadJournalStore;
+import io.agentscope.harness.agent.subagent.SubagentDeclaration;
+import io.agentscope.harness.agent.subagent.WorkspaceMode;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -45,6 +47,9 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import reactor.core.publisher.Flux;
 
 class RemoteOnlyWorkspaceTest {
@@ -178,6 +183,121 @@ class RemoteOnlyWorkspaceTest {
                             .isSuccess());
             assertTrue(same.getWorkspaceManager().getFilesystem().exists(context, "notes/child"));
             assertFalse(other.getWorkspaceManager().getFilesystem().exists(context, "notes/child"));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"USER, true", "USER, false", "SESSION, true", "SESSION, false"})
+    void sharedChildUsesParentFilesButKeepsItsOwnThread(
+            IsolationScope scope, boolean generalPurpose) {
+        var store = new InMemoryStore();
+        var parentContext = context("alice");
+        var childContext =
+                RuntimeContext.builder().userId("alice").sessionId("child-session").build();
+        var parentBuilder =
+                builder(store, new ArrayList<>())
+                        .filesystem(
+                                new RemoteFilesystemSpec(store).remoteOnly().isolationScope(scope));
+        var declaration =
+                SubagentDeclaration.builder()
+                        .name("shared-review")
+                        .description("Shares the parent files")
+                        .workspaceMode(WorkspaceMode.SHARED)
+                        .build();
+        var factory =
+                generalPurpose
+                        ? HarnessAgentBuilderSupport.buildGeneralPurposeFactory(
+                                parentBuilder, null, null)
+                        : HarnessAgentBuilderSupport.buildDeclaredFactory(
+                                parentBuilder, declaration, null, null);
+
+        try (var parent = parentBuilder.build();
+                var child = (HarnessAgent) factory.create(parentContext)) {
+            var parentFs = parent.getWorkspaceManager().getFilesystem();
+            var childFs = child.getWorkspaceManager().getFilesystem();
+            assertTrue(parentFs.write(parentContext, "notes/parent.md", "parent").isSuccess());
+            var parentNote = childFs.read(childContext, "notes/parent.md", 0, 0);
+            assertTrue(parentNote.isSuccess(), parentNote::error);
+            assertEquals("parent", parentNote.fileData().content());
+            assertTrue(childFs.write(childContext, "notes/child.md", "child").isSuccess());
+            assertEquals(
+                    "child",
+                    parentFs.read(parentContext, "notes/child.md", 0, 0).fileData().content());
+            assertFalse(parentFs.exists(context("bob"), "notes/child.md"));
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> childFs.exists(context("bob"), "notes/parent.md"));
+            if (scope == IsolationScope.SESSION) {
+                assertFalse(parentFs.exists(childContext, "notes/child.md"));
+            }
+
+            parent.call("parent turn", parentContext).block(Duration.ofSeconds(15));
+            child.call("child turn", childContext).block(Duration.ofSeconds(15));
+            var parentThreads = new WorkspaceThreadJournalStore(parentFs).list(parentContext);
+            var childThreads = new WorkspaceThreadJournalStore(childFs).list(childContext);
+            assertEquals(
+                    List.of("thread"), parentThreads.stream().map(key -> key.sessionId()).toList());
+            assertEquals(
+                    List.of("child-session"),
+                    childThreads.stream().map(key -> key.sessionId()).toList());
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(
+            value = IsolationScope.class,
+            names = {"USER", "SESSION"})
+    void frozenSkillsStillLoadScopedWorkspaceSkillsWithoutCrossingTenants(IsolationScope scope) {
+        var store = new InMemoryStore();
+        var prompts = new ArrayList<Msg>();
+        try (var agent =
+                builder(store, prompts)
+                        .filesystem(
+                                new RemoteFilesystemSpec(store).remoteOnly().isolationScope(scope))
+                        .disableDynamicSkills()
+                        .build()) {
+            var alice = context("alice");
+            var bob = context("bob");
+            var fs = agent.getWorkspaceManager().getFilesystem();
+            assertTrue(
+                    fs.write(
+                                    alice,
+                                    "skills/alice-skill/SKILL.md",
+                                    "---\n"
+                                            + "name: alice-skill\n"
+                                            + "description: ALICE_SCOPED_SKILL\n"
+                                            + "---\n"
+                                            + "# Alice")
+                            .isSuccess());
+            assertTrue(
+                    fs.write(
+                                    bob,
+                                    "skills/bob-skill/SKILL.md",
+                                    "---\n"
+                                            + "name: bob-skill\n"
+                                            + "description: BOB_SCOPED_SKILL\n"
+                                            + "---\n"
+                                            + "# Bob")
+                            .isSuccess());
+            agent.call("hello", alice).block(Duration.ofSeconds(15));
+            String alicePrompt = prompts.stream().map(Msg::getTextContent).toList().toString();
+            assertTrue(alicePrompt.contains("ALICE_SCOPED_SKILL"));
+            assertFalse(alicePrompt.contains("BOB_SCOPED_SKILL"));
+            prompts.clear();
+            agent.call("hello", bob).block(Duration.ofSeconds(15));
+            String bobPrompt = prompts.stream().map(Msg::getTextContent).toList().toString();
+            assertTrue(bobPrompt.contains("BOB_SCOPED_SKILL"));
+            assertFalse(bobPrompt.contains("ALICE_SCOPED_SKILL"));
+
+            prompts.clear();
+            var secondAliceSession =
+                    RuntimeContext.builder().userId("alice").sessionId("second-thread").build();
+            agent.call("hello", secondAliceSession).block(Duration.ofSeconds(15));
+            String secondAlicePrompt =
+                    prompts.stream().map(Msg::getTextContent).toList().toString();
+            assertEquals(
+                    scope == IsolationScope.USER, secondAlicePrompt.contains("ALICE_SCOPED_SKILL"));
+            assertFalse(secondAlicePrompt.contains("BOB_SCOPED_SKILL"));
         }
     }
 

@@ -24,7 +24,6 @@ import io.agentscope.harness.agent.gateway.channel.ChannelConfig;
 import io.agentscope.harness.agent.gateway.channel.ChannelRuntimeContextResolver;
 import io.agentscope.harness.agent.gateway.channel.OutboundAddress;
 import io.agentscope.harness.agent.gateway.channel.chatui.ChatUiChannel;
-import io.agentscope.harness.agent.subagent.DefaultAgentManager;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -335,8 +334,8 @@ public final class GatewayBootstrap {
                 gw.setSubagentMaterializer(
                         (agentId, rc) -> {
                             for (HarnessAgent ha : managerOwners) {
-                                DefaultAgentManager scoped = ha.getSubagentAgentManager(rc);
-                                Optional<Agent> agent = scoped.createAgentIfPresent(agentId, rc);
+                                Optional<Agent> agent =
+                                        SubagentMaterializer.fromHarness(ha, agentId, rc);
                                 if (agent.isPresent()) {
                                     return agent;
                                 }

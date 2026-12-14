@@ -289,15 +289,9 @@ public class RemoteFilesystemSpec {
         }
         String effectiveAgentId = agentId == null || agentId.isBlank() ? "HarnessAgent" : agentId;
         if (remoteOnly) {
-            if (workspace != null || sharedLocalWorkspace) {
-                throw new IllegalStateException(
-                        "A remote-only filesystem cannot be configured with a local workspace");
-            }
-            if (!store.supportsAtomicJournalStorage() || !store.supportsNativeKeyListing()) {
-                throw new IllegalStateException(
-                        "A remote-only filesystem requires atomic writes and native key listing");
-            }
-            return remoteFilesystem(effectiveAgentId);
+            validateRemoteWorkspace(workspace);
+            return remoteFilesystem(
+                    effectiveAgentId, storeNamespace(effectiveAgentId), runtimeIdentityPredicate());
         }
         // sharedLocalWorkspace: same construction as the workspace-template layer below — shared
         // root, no namespace prefix, traversal blocked (#3245).
@@ -334,18 +328,63 @@ public class RemoteFilesystemSpec {
         return new CompositeFilesystem(local, routes, sessions, extraPrefixRoutes());
     }
 
-    private AbstractFilesystem remoteFilesystem(String agentId) {
+    /**
+     * Builds a remote-only child workspace sharing the parent's file namespace. The child's
+     * task and journal routes continue to use its own agent and runtime session identity.
+     */
+    public AbstractFilesystem toSharedRemoteFilesystem(
+            String childAgentId, String parentAgentId, RuntimeContext parentContext) {
+        validateRemoteWorkspace(null);
+        Predicate<RuntimeContext> admission = runtimeIdentityPredicate();
+        NamespaceFactory parentNamespace = storeNamespace(parentAgentId);
+        if (!requiresRuntimeIdentity()) {
+            return remoteFilesystem(childAgentId, parentNamespace, admission);
+        }
+        if (!admission.test(parentContext)) {
+            throw new IllegalArgumentException(
+                    "Shared remote workspace requires a valid parent identity");
+        }
+        List<String> fileNamespace = parentNamespace.getNamespace(parentContext);
+        String owner = parentContext.getUserId();
+        return remoteFilesystem(
+                childAgentId,
+                rc -> fileNamespace,
+                rc -> admission.test(rc) && owner.equals(rc.getUserId()));
+    }
+
+    private void validateRemoteWorkspace(Path workspace) {
+        if (!remoteOnly || workspace != null || sharedLocalWorkspace) {
+            throw new IllegalStateException(
+                    "A remote-only filesystem cannot be configured with a local workspace");
+        }
+        if (store == null
+                || !store.supportsAtomicJournalStorage()
+                || !store.supportsNativeKeyListing()) {
+            throw new IllegalStateException(
+                    "A remote-only filesystem requires atomic writes and native key listing");
+        }
+    }
+
+    private AbstractFilesystem remoteFilesystem(
+            String agentId,
+            NamespaceFactory filesNamespace,
+            Predicate<RuntimeContext> filesAdmission) {
         Map<String, AbstractFilesystem> routes = new LinkedHashMap<>();
         Map<String, String> builtIns = builtInRoutes(agentId);
-        RemoteFilesystem root = remoteForRoute(ROOT_SEGMENT, agentId);
+        String sessionsPath = agentRoute(agentId, SESSION_SEGMENT);
+        String tasksPath = agentRoute(agentId, "tasks");
+        RemoteFilesystem root = remoteForRoute(ROOT_SEGMENT, filesNamespace, filesAdmission);
         builtIns.forEach(
                 (prefix, segment) ->
                         routes.put(
                                 prefix,
                                 ROOT_SEGMENT.equals(segment)
                                         ? root
-                                        : remoteForRoute(segment, agentId)));
-        AbstractFilesystem sessions = routes.get(agentRoute(agentId, SESSION_SEGMENT));
+                                        : prefix.equals(sessionsPath) || prefix.equals(tasksPath)
+                                                ? remoteForRoute(segment, agentId)
+                                                : remoteForRoute(
+                                                        segment, filesNamespace, filesAdmission)));
+        AbstractFilesystem sessions = routes.get(sessionsPath);
         Set<String> segments = new LinkedHashSet<>(builtIns.values());
         segments.addAll(ROOT_FILES);
         segments.add(DEFAULT_REMOTE_SEGMENT);
@@ -358,10 +397,10 @@ public class RemoteFilesystemSpec {
             if (!segments.add(segment)) {
                 throw new IllegalStateException("Reserved remote workspace route: " + extra);
             }
-            routes.put(extra, remoteForRoute(segment, agentId));
+            routes.put(extra, remoteForRoute(segment, filesNamespace, filesAdmission));
         }
         return new CompositeFilesystem(
-                remoteForRoute(DEFAULT_REMOTE_SEGMENT, agentId),
+                remoteForRoute(DEFAULT_REMOTE_SEGMENT, filesNamespace, filesAdmission),
                 routes,
                 sessions,
                 extraPrefixRoutes());
@@ -417,14 +456,18 @@ public class RemoteFilesystemSpec {
     }
 
     private RemoteFilesystem remoteForRoute(String routeSegment, String agentId) {
-        NamespaceFactory base = storeNamespace(agentId);
+        return remoteForRoute(routeSegment, storeNamespace(agentId), runtimeIdentityPredicate());
+    }
+
+    private RemoteFilesystem remoteForRoute(
+            String routeSegment, NamespaceFactory base, Predicate<RuntimeContext> admission) {
         NamespaceFactory extended =
                 rc -> {
                     List<String> ns = new ArrayList<>(base.getNamespace(rc));
                     ns.add(routeSegment);
                     return ns;
                 };
-        return new RemoteFilesystem(store, extended, runtimeIdentityPredicate());
+        return new RemoteFilesystem(store, extended, admission);
     }
 
     private static String routeSegmentFromPrefix(String normalizedPrefix) {

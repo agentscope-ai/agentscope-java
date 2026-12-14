@@ -113,6 +113,15 @@ try (HarnessAgent agent = HarnessAgent.builder()
 落在本机的文件需要显式导入。构建时需要注册的子 Agent 通过 `.subagent(...)` 声明，MCP 服务和
 工具规则通过 `.toolsConfig(...)` 配置。
 
+内置通用子 Agent 和声明为 `WorkspaceMode.SHARED` 的子 Agent 共享父 Agent 的工作区文件。
+在 `SESSION` 模式下，共享的是发起调用的父会话；子 Agent 的 Thread 日志和任务路由仍独立。
+`ISOLATED` 子 Agent 继续使用自己的远端工作区。Gateway 使用分布式注册表暴露共享子 Agent 时，
+重建后仍能定位原父工作区并接续子 Agent 自己的日志。更早暴露的子 Agent 需由父 Agent 重新暴露以记录此绑定。
+
+`disableDynamicSkills()` 仍会在构建时为普通仓库生成快照。全远程工作区采用 `USER` 或
+`SESSION` 隔离时，工作区 Skill 仓库在每次调用时按调用者身份读取。要省略默认工作区 Skill
+只读来源，请使用 `disableDefaultWorkspaceSkills()`；显式启用的 `skill_manage` 仍会提供可写来源。
+
 保留默认 Thread 日志即可接续**已提交会话**，无需本机状态存储；关闭日志时请配置共享 `AgentStateStore`。
 
 工作区提供文件工具，执行 shell 请使用沙箱。异步工具或运行中任务的接管由
@@ -173,7 +182,8 @@ HarnessAgent agent = HarnessAgent.builder()
 因此用作全远程工作区的存储时，`build()` 会抛出 `IllegalStateException`。即使其他组件仍使用
 `JdbcDistributedStore`，也应把专用适配器传给 `new RemoteFilesystemSpec(store).remoteOnly()`。
 
-JDBC 批量读取沿用单条读取的键匹配规则，保留请求顺序、键拼写及重复项。需要自定义精确命名空间
+JDBC 批量读取沿用单条读取的键匹配规则，保留请求顺序、键拼写及重复项。专用 PostgreSQL 适配器
+也遵循该规则，包括存量键列使用大小写不敏感排序规则时。需要自定义精确命名空间
 查询时，统一 JDBC 请覆盖 `storeSearchExact`，专用 JDBC 扩展请覆盖 `getSearchExactSql`。
 这些方法接收命名空间原值，旧搜索方法仍接收 `LIKE` 匹配模式。
 统一 JDBC 方言如果曾自定义 `storeGetMany`，请将批读查询迁到 `storeBatchSelect`；

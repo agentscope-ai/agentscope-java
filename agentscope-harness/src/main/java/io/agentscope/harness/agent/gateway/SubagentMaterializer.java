@@ -17,6 +17,7 @@ package io.agentscope.harness.agent.gateway;
 
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.harness.agent.HarnessAgent;
 import java.util.Optional;
 
 /**
@@ -32,11 +33,25 @@ import java.util.Optional;
 @FunctionalInterface
 public interface SubagentMaterializer {
 
+    /** Trusted owner of workspace files shared by a remote-only child. */
+    record WorkspaceOwner(String agentId, String userId, String sessionId) {}
+
+    static Optional<Agent> fromHarness(
+            HarnessAgent parent, String agentId, RuntimeContext parentRc) {
+        WorkspaceOwner owner = parentRc != null ? parentRc.get(WorkspaceOwner.class) : null;
+        if (owner != null && !parent.getNamespaceAgentId().equals(owner.agentId())) {
+            return Optional.empty();
+        }
+        var manager = parent.getSubagentAgentManager(parentRc);
+        return manager == null ? Optional.empty() : manager.createAgentIfPresent(agentId, parentRc);
+    }
+
     /**
      * Materializes an agent of the given type.
      *
      * @param agentId the subagent type identifier
-     * @param parentRc a runtime context carrying at least the target session id
+     * @param parentRc the workspace owner's context for shared remote children, otherwise the
+     *     child session context
      * @return the rebuilt agent, or {@link Optional#empty()} if the type is unknown / not spawnable
      */
     Optional<Agent> materialize(String agentId, RuntimeContext parentRc);

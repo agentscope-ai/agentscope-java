@@ -28,18 +28,25 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.InMemoryAgentStateStore;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.harness.agent.DistributedStore;
 import io.agentscope.harness.agent.HarnessAgent;
+import io.agentscope.harness.agent.IsolationScope;
 import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
+import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
 import io.agentscope.harness.agent.middleware.DynamicSubagentsMiddleware;
 import io.agentscope.harness.agent.middleware.SubagentsMiddleware;
 import io.agentscope.harness.agent.subagent.SubagentDeclaration;
@@ -56,8 +63,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import reactor.core.publisher.Flux;
 
-/** Exercises production recovery wiring without starting an agent turn or invoking a model. */
+/** Exercises cross-node production recovery wiring, including shared remote workspaces. */
 class GatewaySubagentMaterializerRecoveryTest {
 
     private enum GatewayPath {
@@ -80,6 +88,123 @@ class GatewaySubagentMaterializerRecoveryTest {
     void closeAgentsAndVerifyNoModelRun() {
         createdAgents.forEach(HarnessAgent::close);
         verify(model, never()).stream(anyList(), any(), any());
+    }
+
+    @ParameterizedTest
+    @EnumSource(GatewayPath.class)
+    void sharedRemoteChildRecoversItsParentWorkspaceAndOwnConversation(GatewayPath path)
+            throws Exception {
+        List<String> modelInput = new ArrayList<>();
+        Model remoteModel = mock(Model.class);
+        when(remoteModel.getModelName()).thenReturn("local-test");
+        when(remoteModel.stream(anyList(), any(), any()))
+                .thenAnswer(
+                        call -> {
+                            List<Msg> messages = call.getArgument(0);
+                            messages.forEach(msg -> modelInput.add(msg.getTextContent()));
+                            return Flux.just(
+                                    ChatResponse.builder()
+                                            .content(
+                                                    List.of(
+                                                            TextBlock.builder()
+                                                                    .text("done")
+                                                                    .build()))
+                                            .build());
+                        });
+        var alice = parentContext("alice");
+        var owner = buildRemoteOwner("remote-owner", remoteModel);
+        var filesystem = owner.getWorkspaceManager().getFilesystem();
+        assertTrue(
+                filesystem
+                        .write(
+                                alice,
+                                "subagents/worker.md",
+                                "---\n"
+                                        + "description: Shared worker\n"
+                                        + "workspace:\n"
+                                        + "  mode: shared\n"
+                                        + "---\n"
+                                        + "Instructions")
+                        .isSuccess());
+        assertTrue(filesystem.write(alice, "notes/shared.md", "parent file").isSuccess());
+        HarnessGateway live = gateway(path, owner);
+        live.setSubagentRegistry(new StoreBackedSubagentRegistry(baseStore));
+
+        SubagentRecord record = spawnExposure(owner, alice);
+        assertEquals(alice.getSessionId(), record.parentSessionId());
+        assertEquals("remote-owner", record.parentAgentId());
+        assertInstanceOf(HarnessAgent.class, recover(live, record.subagentId()));
+        live.runSubagent(
+                        record.subagentId(),
+                        List.of(
+                                Msg.builder()
+                                        .role(MsgRole.USER)
+                                        .textContent("first child turn")
+                                        .build()))
+                .block(Duration.ofSeconds(10));
+
+        var restartedOwner = buildRemoteOwner("remote-owner", remoteModel);
+        HarnessGateway cold;
+        if (path == GatewayPath.BOOTSTRAP) {
+            var other = buildRemoteOwner("other-owner", remoteModel);
+            assertTrue(
+                    other.getWorkspaceManager()
+                            .getFilesystem()
+                            .write(
+                                    alice,
+                                    "subagents/worker.md",
+                                    "---\n"
+                                            + "description: Wrong owner\n"
+                                            + "workspace:\n"
+                                            + "  mode: shared\n"
+                                            + "---\n"
+                                            + "Other")
+                            .isSuccess());
+            cold =
+                    GatewayBootstrap.builder()
+                            .agent("first", other)
+                            .agent("owner", restartedOwner)
+                            .distributedStore(store)
+                            .build()
+                            .gateway();
+        } else {
+            cold = gateway(path, restartedOwner);
+        }
+        cold.setSubagentRegistry(new StoreBackedSubagentRegistry(baseStore));
+        var recovered = assertInstanceOf(HarnessAgent.class, recover(cold, record.subagentId()));
+        var rc = context("alice", record.sessionId());
+        var recoveredFiles = recovered.getWorkspaceManager().getFilesystem();
+        assertEquals(
+                "parent file",
+                recoveredFiles.read(rc, "notes/shared.md", 0, 0).fileData().content());
+        assertTrue(recoveredFiles.write(rc, "notes/from-cold.md", "cold child").isSuccess());
+        assertEquals(
+                "cold child",
+                filesystem.read(alice, "notes/from-cold.md", 0, 0).fileData().content());
+        modelInput.clear();
+        cold.runSubagent(
+                        record.subagentId(),
+                        List.of(
+                                Msg.builder()
+                                        .role(MsgRole.USER)
+                                        .textContent("second child turn")
+                                        .build()))
+                .block(Duration.ofSeconds(10));
+        assertTrue(modelInput.contains("first child turn"));
+    }
+
+    private HarnessAgent buildRemoteOwner(String name, Model remoteModel) {
+        return own(
+                HarnessAgent.builder()
+                        .name(name)
+                        .agentId(name)
+                        .model(remoteModel)
+                        .disableWebTools()
+                        .filesystem(
+                                new RemoteFilesystemSpec(baseStore)
+                                        .remoteOnly()
+                                        .isolationScope(IsolationScope.SESSION))
+                        .build());
     }
 
     @ParameterizedTest

@@ -121,6 +121,18 @@ remote scope before the call, for example with
 to be local, such as `notes/a.md`, explicitly. Register build-time subagents with `.subagent(...)`
 and configure MCP servers and tool rules with `.toolsConfig(...)`.
 
+The built-in general-purpose subagent and declarations with `WorkspaceMode.SHARED` see
+the parent's workspace files. In `SESSION` scope this means the spawning parent's session,
+even though the child has its own Thread journal and task route. `ISOLATED` declarations
+continue to use their own remote workspace. If a Gateway exposes the shared child with a
+distributed registry, a rebuilt child still locates the original parent files and resumes
+its own journal. Re-expose older children from the parent to record that binding.
+
+With `disableDynamicSkills()`, ordinary repositories are still snapshotted at build time.
+In a remote-only `USER` or `SESSION` workspace, the workspace skill repository is loaded
+with the caller's identity at invocation time. Use `disableDefaultWorkspaceSkills()`
+to omit the default read-only source; an enabled `skill_manage` still supplies its writable source.
+
 Keep the default Thread journal to continue **committed conversations** without a local state
 store. If the journal is disabled, configure a shared `AgentStateStore`.
 
@@ -188,7 +200,8 @@ its workspace store is used with `.remoteOnly()`. Pass the dedicated adapter to
 other components.
 
 JDBC batch reads follow the same key matching rules as point reads, retaining request order,
-key spelling, and repeated keys. When customizing exact-namespace search, override
+key spelling, and repeated keys. This includes the dedicated PostgreSQL store when the
+existing key column uses a case-insensitive collation. When customizing exact-namespace search, override
 `storeSearchExact` in unified JDBC or `getSearchExactSql` in the dedicated JDBC extension.
 These methods take the literal namespace, while the legacy search hooks take a `LIKE` pattern.
 Unified JDBC dialects that customized `storeGetMany` should move their batch query to

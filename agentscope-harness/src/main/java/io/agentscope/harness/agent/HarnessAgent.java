@@ -85,6 +85,7 @@ import io.agentscope.harness.agent.filesystem.spec.SandboxFilesystemSpec;
 import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
 import io.agentscope.harness.agent.gateway.HarnessGateway;
 import io.agentscope.harness.agent.gateway.SubagentGatewayBridge;
+import io.agentscope.harness.agent.gateway.SubagentMaterializer;
 import io.agentscope.harness.agent.gateway.channel.Channel;
 import io.agentscope.harness.agent.gateway.channel.OutboundAddress;
 import io.agentscope.harness.agent.journal.WorkspaceThreadJournalStore;
@@ -243,6 +244,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
 
     private final WorkspacePathNormalizer pathNormalizer;
     private final Predicate<RuntimeContext> workspaceIdentity;
+    private final SubagentMaterializer.WorkspaceOwner sharedRemoteWorkspaceOwner;
 
     /** Lazily created internal gateway for {@link #channel}. */
     private volatile HarnessGateway internalGateway;
@@ -266,12 +268,14 @@ public class HarnessAgent implements Agent, AutoCloseable {
             DistributedStore distributedStore,
             WorkspacePathNormalizer pathNormalizer,
             Predicate<RuntimeContext> workspaceIdentity,
+            SubagentMaterializer.WorkspaceOwner sharedRemoteWorkspaceOwner,
             Toolkit ownedMcpToolkit) {
         this.delegate = delegate;
         this.namespaceAgentId = namespaceAgentId;
         this.ownedMcpToolkit = ownedMcpToolkit;
         this.workspaceManager = workspaceManager;
         this.workspaceIdentity = workspaceIdentity;
+        this.sharedRemoteWorkspaceOwner = sharedRemoteWorkspaceOwner;
         this.workspaceFactory = workspaceFactory;
         this.defaultSandboxContext = defaultSandboxContext;
         this.compactionHook = compactionHook;
@@ -672,6 +676,11 @@ public class HarnessAgent implements Agent, AutoCloseable {
         return namespaceAgentId;
     }
 
+    /** The bound parent workspace identity used to recover an exposed remote-only child. */
+    public SubagentMaterializer.WorkspaceOwner getSharedRemoteWorkspaceOwner() {
+        return sharedRemoteWorkspaceOwner;
+    }
+
     @Override
     public String getDescription() {
         return delegate.getDescription();
@@ -815,10 +824,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
         // beyond this process. Without these, exposure stays in-process (legacy behaviour).
         if (agentManager != null) {
             gw.setSubagentMaterializer(
-                    (agentId, rc) -> {
-                        DefaultAgentManager scoped = getSubagentAgentManager(rc);
-                        return scoped.createAgentIfPresent(agentId, rc);
-                    });
+                    (agentId, rc) -> SubagentMaterializer.fromHarness(this, agentId, rc));
         }
         if (distributedStore != null) {
             gw.setSubagentRegistry(
@@ -1626,6 +1632,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
 
         SandboxFilesystemSpec sandboxFilesystemSpec;
         RemoteFilesystemSpec remoteFilesystemSpec;
+        HarnessAgentBuilderSupport.SharedRemoteWorkspace sharedRemoteWorkspace;
         LocalFilesystemSpec localFilesystemSpec;
         final Map<String, AbstractFilesystem> filesystemRoutes = new LinkedHashMap<>();
 
@@ -2627,7 +2634,12 @@ public class HarnessAgent implements Agent, AutoCloseable {
             return this;
         }
 
-        /** Disables dynamic per-call skill loading from the workspace filesystem. */
+        /**
+         * Freezes skill repositories at build time. In a remote-only USER or SESSION workspace,
+         * the workspace repository still loads with the caller identity on each call.
+         * Use {@link #disableDefaultWorkspaceSkills()} to omit the default read-only source.
+         * If enabled, {@code skill_manage} still provides its writable repository.
+         */
         public Builder disableDynamicSkills() {
             this.disableDynamicSkills = true;
             return this;
@@ -3460,6 +3472,12 @@ public class HarnessAgent implements Agent, AutoCloseable {
             List<AgentSkillRepository> orderedSkillRepos =
                     HarnessAgentBuilderSupport.composeSkillRepositories(
                             this, wsManager, filesystem);
+            boolean scopedRemoteSkills =
+                    remoteOnly && remoteFilesystemSpec.requiresRuntimeIdentity();
+            AgentSkillRepository scopedWorkspaceRepo =
+                    scopedRemoteSkills && filesystem != null && !disableDefaultWorkspaceSkills
+                            ? orderedSkillRepos.get(orderedSkillRepos.size() - 1)
+                            : null;
 
             // ---- Skill self-learning: writable workspace skills + skill_manage tool ----
             SkillPromoter pendingSkillPromoter = null;
@@ -3491,6 +3509,9 @@ public class HarnessAgent implements Agent, AutoCloseable {
                             new WorkspaceSkillRepository(
                                     filesystem, smConfig.mainDir(), "workspace-writable");
                     orderedSkillRepos.add(mainWritableRepo);
+                }
+                if (scopedRemoteSkills) {
+                    scopedWorkspaceRepo = mainWritableRepo;
                 }
                 WorkspaceSkillRepository draftsWritableRepo =
                         new WorkspaceSkillRepository(
@@ -3567,7 +3588,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                         skillFilter,
                                         visibilityFilter,
                                         stager,
-                                        shellPolicy)
+                                        shellPolicy,
+                                        scopedWorkspaceRepo)
                                 : new HarnessSkillMiddleware(
                                         orderedSkillRepos,
                                         agentToolkit,
@@ -3646,6 +3668,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
                     distributedStore,
                     pathNormalizer,
                     remoteOnly ? remoteFilesystemSpec.runtimeIdentityPredicate() : rc -> true,
+                    sharedRemoteWorkspace != null ? sharedRemoteWorkspace.owner() : null,
                     agentToolkit);
         }
     }
