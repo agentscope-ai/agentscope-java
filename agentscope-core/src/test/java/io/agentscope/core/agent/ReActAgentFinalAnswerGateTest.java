@@ -1916,6 +1916,58 @@ class ReActAgentFinalAnswerGateTest {
         assertEquals(30, gate.inputs.get(2).cumulativeUsage().getInputTokens());
     }
 
+    @Test
+    void cumulativeUsageRetainsProviderMetadataAcrossRetries() {
+        ScriptedModel model =
+                new ScriptedModel(
+                        List.of(
+                                () ->
+                                        Flux.just(
+                                                ChatResponse.builder()
+                                                        .content(
+                                                                List.of(
+                                                                        TextBlock.builder()
+                                                                                .text("draft 1")
+                                                                                .build()))
+                                                        .usage(
+                                                                ChatUsage.builder()
+                                                                        .inputTokens(10)
+                                                                        .metadata(
+                                                                                Map.of(
+                                                                                        "tier",
+                                                                                        "standard",
+                                                                                        "first",
+                                                                                        1))
+                                                                        .build())
+                                                        .build()),
+                                () ->
+                                        Flux.just(
+                                                ChatResponse.builder()
+                                                        .content(
+                                                                List.of(
+                                                                        TextBlock.builder()
+                                                                                .text("draft 2")
+                                                                                .build()))
+                                                        .usage(
+                                                                ChatUsage.builder()
+                                                                        .inputTokens(10)
+                                                                        .metadata(
+                                                                                Map.of(
+                                                                                        "tier",
+                                                                                        "priority"))
+                                                                        .build())
+                                                        .build())));
+        GateRecorder gate = GateRecorder.rejecting("draft", 1);
+        ReActAgent agent = baseBuilder(model).middleware(gate).build();
+
+        agent.call(List.of(new UserMessage("hi"))).block(TIMEOUT);
+
+        assertEquals(
+                Map.of("tier", "priority", "first", 1),
+                gate.inputs.get(1).cumulativeUsage().getMetadata());
+        assertEquals(20, gate.inputs.get(1).cumulativeUsage().getInputTokens());
+    }
+
     // ==== Concurrency isolation ====
 
     @Test

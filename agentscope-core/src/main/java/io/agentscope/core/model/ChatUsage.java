@@ -16,7 +16,11 @@
 package io.agentscope.core.model;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -35,6 +39,7 @@ public class ChatUsage {
     private final int reasoningTokens;
     private final int toolUsePromptTokens;
     private final double time;
+    private final Map<String, Object> metadata;
 
     /**
      * Creates a new ChatUsage instance without token breakdowns.
@@ -70,8 +75,7 @@ public class ChatUsage {
     /**
      * Creates a new ChatUsage instance with all token breakdowns.
      *
-     * <p>This constructor is also used by Jackson to deserialize a {@code ChatUsage} object. When
-     * a breakdown property is omitted from JSON, its primitive value defaults to {@code 0}.
+     * <p>Retained for compatibility; provider-specific metadata is empty.
      *
      * @param inputTokens the number of tokens used for the input/prompt
      * @param outputTokens the number of tokens used for the output/generated response
@@ -87,7 +91,6 @@ public class ChatUsage {
      *     this information
      * @param time the execution time in seconds
      */
-    @JsonCreator
     public ChatUsage(
             @JsonProperty("inputTokens") int inputTokens,
             @JsonProperty("outputTokens") int outputTokens,
@@ -96,6 +99,39 @@ public class ChatUsage {
             @JsonProperty("reasoningTokens") int reasoningTokens,
             @JsonProperty("toolUsePromptTokens") int toolUsePromptTokens,
             @JsonProperty("time") double time) {
+        this(
+                inputTokens,
+                outputTokens,
+                cachedTokens,
+                cacheCreationTokens,
+                reasoningTokens,
+                toolUsePromptTokens,
+                time,
+                null);
+    }
+
+    /**
+     * Creates usage with optional provider-specific metadata. Typed counters remain authoritative.
+     *
+     * @param inputTokens the input token count
+     * @param outputTokens the output token count
+     * @param cachedTokens the cached input token count
+     * @param cacheCreationTokens the cache-creation input token count
+     * @param reasoningTokens the reasoning output token count
+     * @param toolUsePromptTokens the tool-result input token count
+     * @param time the execution time in seconds
+     * @param metadata provider-specific details, or null for none
+     */
+    @JsonCreator
+    public ChatUsage(
+            @JsonProperty("inputTokens") int inputTokens,
+            @JsonProperty("outputTokens") int outputTokens,
+            @JsonProperty("cachedTokens") int cachedTokens,
+            @JsonProperty("cacheCreationTokens") int cacheCreationTokens,
+            @JsonProperty("reasoningTokens") int reasoningTokens,
+            @JsonProperty("toolUsePromptTokens") int toolUsePromptTokens,
+            @JsonProperty("time") double time,
+            @JsonProperty("metadata") Map<String, Object> metadata) {
         this.inputTokens = inputTokens;
         this.outputTokens = outputTokens;
         this.cachedTokens = cachedTokens;
@@ -103,6 +139,10 @@ public class ChatUsage {
         this.reasoningTokens = reasoningTokens;
         this.toolUsePromptTokens = toolUsePromptTokens;
         this.time = time;
+        this.metadata =
+                metadata == null
+                        ? Collections.emptyMap()
+                        : Collections.unmodifiableMap(new LinkedHashMap<>(metadata));
     }
 
     /**
@@ -192,6 +232,16 @@ public class ChatUsage {
     }
 
     /**
+     * Returns provider-specific details. Standard typed usage fields remain authoritative.
+     *
+     * @return an unmodifiable, shallow copy of the provider-specific map
+     */
+    @JsonInclude(JsonInclude.Include.NON_EMPTY)
+    public Map<String, Object> getMetadata() {
+        return metadata;
+    }
+
+    /**
      * Creates a new builder for ChatUsage.
      *
      * @return a new Builder instance
@@ -214,7 +264,8 @@ public class ChatUsage {
                 && cacheCreationTokens == other.cacheCreationTokens
                 && reasoningTokens == other.reasoningTokens
                 && toolUsePromptTokens == other.toolUsePromptTokens
-                && Double.compare(time, other.time) == 0;
+                && Double.compare(time, other.time) == 0
+                && Objects.equals(metadata, other.metadata);
     }
 
     @Override
@@ -226,7 +277,8 @@ public class ChatUsage {
                 cacheCreationTokens,
                 reasoningTokens,
                 toolUsePromptTokens,
-                time);
+                time,
+                metadata);
     }
 
     /**
@@ -240,6 +292,7 @@ public class ChatUsage {
         private int reasoningTokens;
         private int toolUsePromptTokens;
         private double time;
+        private Map<String, Object> metadata;
 
         /**
          * Sets the number of input tokens.
@@ -323,6 +376,17 @@ public class ChatUsage {
         }
 
         /**
+         * Sets provider-specific details; standard typed counters remain authoritative.
+         *
+         * @param metadata provider-specific details, or null for none
+         * @return this builder
+         */
+        public Builder metadata(Map<String, Object> metadata) {
+            this.metadata = metadata;
+            return this;
+        }
+
+        /**
          * Builds a new ChatUsage instance with the set values.
          *
          * @return a new ChatUsage instance
@@ -335,7 +399,8 @@ public class ChatUsage {
                     cacheCreationTokens,
                     reasoningTokens,
                     toolUsePromptTokens,
-                    time);
+                    time,
+                    metadata);
         }
     }
 }
