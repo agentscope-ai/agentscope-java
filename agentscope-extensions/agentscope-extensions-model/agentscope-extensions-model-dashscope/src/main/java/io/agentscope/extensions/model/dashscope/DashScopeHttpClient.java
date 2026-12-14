@@ -345,7 +345,7 @@ public class DashScopeHttpClient {
                                             e.getMessage());
                                 }
                             })
-                    .handle(
+                    .<DashScopeResponse>handle(
                             (streamResponse, sink) -> {
                                 DashScopeResponse response = streamResponse.response();
                                 if (response.isError()) {
@@ -374,8 +374,7 @@ public class DashScopeHttpClient {
                                                                             + " [DONE] marker",
                                                                     new EOFException(
                                                                             "Incomplete DashScope"
-                                                                                    + " SSE"
-                                                                                    + " stream")))));
+                                                                                + " SSE stream")))));
         } catch (JsonException e) {
             return Flux.error(new DashScopeHttpException("Failed to serialize request", e));
         }
@@ -391,8 +390,7 @@ public class DashScopeHttpClient {
             return false;
         }
         String reason = response.getOutput().getFinishReason();
-        if ((reason == null || reason.isBlank())
-                && response.getOutput().getFirstChoice() != null) {
+        if ((reason == null || reason.isBlank()) && response.getOutput().getFirstChoice() != null) {
             reason = response.getOutput().getFirstChoice().getFinishReason();
         }
         return reason != null && !reason.isBlank() && !"null".equals(reason);
