@@ -23,6 +23,7 @@ import java.net.URI;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.SignalType;
 
 /**
  * Central manager for AgentScope Studio integration.
@@ -58,6 +59,7 @@ public class StudioManager {
     private static volatile StudioWebSocketClient wsClient;
     private static volatile StudioMessageHook messageHook;
     private static volatile Tracer studioTracer;
+    private static StudioWebSocketClient initializingWsClient;
 
     private StudioManager() {
         // Private constructor to prevent instantiation
@@ -112,24 +114,29 @@ public class StudioManager {
      * Shuts down Studio integration and releases resources.
      */
     public static synchronized void shutdown() {
+        StudioClient closingClient = client;
+        StudioWebSocketClient closingWsClient = wsClient;
+        Tracer closingTracer = studioTracer;
+        // Close can synchronously trigger subscribers that initialize a new Studio client.
+        config = null;
+        client = null;
+        wsClient = null;
+        initializingWsClient = null;
+        studioTracer = null;
         if (messageHook != null) {
             messageHook.deactivate();
             AgentBase.removeSystemHook(messageHook);
         }
-        if (client != null) {
-            client.shutdown();
+        if (closingClient != null) {
+            closingClient.shutdown();
         }
-        if (wsClient != null) {
-            wsClient.close();
+        if (closingWsClient != null) {
+            closingWsClient.close();
         }
-        config = null;
-        client = null;
-        wsClient = null;
-        if (studioTracer != null) {
-            if (!TracerRegistry.resetToNoop(studioTracer)) {
-                studioTracer.shutdown();
+        if (closingTracer != null) {
+            if (!TracerRegistry.resetToNoop(closingTracer)) {
+                closingTracer.shutdown();
             }
-            studioTracer = null;
         }
     }
 
@@ -261,9 +268,14 @@ public class StudioManager {
                                 StudioWebSocketClient initializedWsClient =
                                         new StudioWebSocketClient(initializedConfig);
                                 synchronized (StudioManager.class) {
+                                    StudioWebSocketClient superseded = initializingWsClient;
+                                    initializingWsClient = initializedWsClient;
                                     config = initializedConfig;
                                     client = initializedClient;
                                     wsClient = initializedWsClient;
+                                    if (superseded != null) {
+                                        superseded.close();
+                                    }
                                 }
                                 return initializedClient
                                         .registerRun()
@@ -284,7 +296,17 @@ public class StudioManager {
                                                                                         + " was aborted"));
                                                                 }
                                                             }
-                                                            return initializedWsClient.connect();
+                                                            return initializedWsClient
+                                                                    .connect()
+                                                                    .onErrorMap(
+                                                                            IllegalStateException
+                                                                                    .class,
+                                                                            e ->
+                                                                                    new IllegalStateException(
+                                                                                            "Studio"
+                                                                                                + " initialization"
+                                                                                                + " was aborted",
+                                                                                            e));
                                                         }))
                                         .doOnSuccess(
                                                 v -> {
@@ -294,6 +316,7 @@ public class StudioManager {
                                                                     "Studio initialization was"
                                                                             + " aborted");
                                                         }
+                                                        initializingWsClient = null;
                                                         registerMessageHook(initializedClient);
                                                         String traceEndpoint =
                                                                 URI.create(
@@ -317,11 +340,15 @@ public class StudioManager {
                                                                         + " successfully");
                                                     }
                                                 })
-                                        .doOnCancel(
-                                                () ->
+                                        .doFinally(
+                                                signalType -> {
+                                                    // Cancel must reach upstream before closing.
+                                                    if (signalType == SignalType.CANCEL) {
                                                         cleanupInitialization(
                                                                 initializedClient,
-                                                                initializedWsClient))
+                                                                initializedWsClient);
+                                                    }
+                                                })
                                         .onErrorResume(
                                                 e -> {
                                                     cleanupInitialization(

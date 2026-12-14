@@ -45,7 +45,7 @@ agent.call(msg).block();
 
 ## 生命周期
 
-不再需要 Studio 集成时，调用 `StudioManager.shutdown()`。它会注销并停用自动消息 Hook，已有 Agent 持有的 Hook 引用也会停止转发。重新初始化会复用该 Hook，且只有最新一次初始化成功后才切换到新客户端；旧初始化不能提前启用尚未就绪的客户端，也不能关闭较新的初始化。失败或取消的初始化会释放自己创建的客户端。激活前被关闭或被新初始化取代的初始化会返回 `IllegalStateException`，而非成功完成，因此不会执行成功续接。清理只释放 Studio 自己安装的 tracer；激活前取消初始化，或外部替换全局 tracer，都不会关闭该外部 tracer。
+不再需要 Studio 集成时，调用 `StudioManager.shutdown()`。它会注销并停用自动消息 Hook，已有 Agent 持有的 Hook 引用也会停止转发。重新初始化会复用该 Hook，且只有最新一次初始化成功后才切换到新客户端；旧初始化不能提前启用尚未就绪的客户端，也不能关闭较新的初始化。失败或取消的初始化会释放自己创建的客户端。激活前被关闭或被新初始化取代的初始化会返回 `IllegalStateException`，而非成功完成，因此不会执行成功续接。WebSocket 握手等待期间，关闭或被新初始化取代会立即中止该尝试，无须等待网络超时；晚到的连接确认也不能将其激活。清理只释放 Studio 自己安装的 tracer；激活前取消初始化，或外部替换全局 tracer，都不会关闭该外部 tracer。
 
 `StudioWebSocketClient.close()` 会永久关闭该实例，重新连接须创建新客户端；显式关闭前仍支持自动重连。
 
