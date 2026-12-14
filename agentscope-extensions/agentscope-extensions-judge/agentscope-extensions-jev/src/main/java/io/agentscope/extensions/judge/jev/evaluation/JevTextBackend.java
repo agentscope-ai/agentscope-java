@@ -77,6 +77,11 @@ public final class JevTextBackend implements Function<SystemOneRequest, Mono<Sys
         return Mono.defer(
                 () -> {
                     JevClient.validateEvaluationRequest(request);
+                    if (!request.assets().isEmpty()) {
+                        return Mono.error(
+                                new IllegalArgumentException(
+                                        "JevTextBackend does not support images"));
+                    }
                     try {
                         String body =
                                 JSON.writeValueAsString(
