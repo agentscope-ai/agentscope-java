@@ -22,42 +22,59 @@ The two modules are independent — use either one alone.
 </dependency>
 ```
 
-### Pass an AgentCard directly
+### Auto-discover via well-known
+
+Before sending a message, the default client selects a JSON-RPC endpoint from the remote agent card. It prefers A2A 1.0 when the agent advertises both versions. If only 0.3 is available, the client uses it for regular calls, streaming replies and task cancellation. A failed request is never resent with a different protocol version.
 
 ```java
-import io.a2a.spec.AgentCard;
 import io.agentscope.core.a2a.agent.A2aAgent;
+import io.agentscope.core.a2a.agent.card.WellKnownAgentCardResolver;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
+
+A2aAgent remote = A2aAgent.builder()
+    .name("remote-translator")
+    .agentCardResolver(WellKnownAgentCardResolver.builder()
+        .baseUrl("http://127.0.0.1:8080")
+        .build())
+    .build();
+
+Msg request = Msg.builder().role(MsgRole.USER).textContent("Translate to English: 你好").build();
+Msg reply = remote.call(request).block();
+```
+
+The default card path is `/.well-known/agent-card.json`. A legacy card can advertise its primary endpoint with `url` and `preferredTransport`, or list a JSON-RPC endpoint in `additionalInterfaces`.
+
+### Pass an AgentCard directly
+
+If you know the endpoint, specify its protocol version in the last argument of `AgentInterface`. Here `version("2.0")` is the remote application's version and `"0.3.0"` is the protocol version.
+
+```java
+import io.agentscope.core.a2a.agent.A2aAgent;
+import java.util.List;
+import org.a2aproject.sdk.spec.AgentCapabilities;
+import org.a2aproject.sdk.spec.AgentCard;
+import org.a2aproject.sdk.spec.AgentInterface;
 
 AgentCard card = AgentCard.builder()
     .name("remote-translator")
-    .url("http://other-service:8080")
-    // ...
+    .description("Translates text")
+    .version("2.0")
+    .capabilities(AgentCapabilities.builder().streaming(true).build())
+    .defaultInputModes(List.of("text/plain"))
+    .defaultOutputModes(List.of("text/plain"))
+    .skills(List.of())
+    .supportedInterfaces(List.of(
+        new AgentInterface("JSONRPC", "http://127.0.0.1:8080/rpc", null, "0.3.0")))
     .build();
 
 A2aAgent remote = A2aAgent.builder()
-    .name("remote-translator")
+    .name(card.name())
     .agentCard(card)
     .build();
-
-Msg result = remote.call(new UserMessage("Translate to English: 你好")).block();
 ```
 
-### Auto-discover via well-known
-
-```java
-import io.agentscope.core.a2a.agent.card.WellKnownAgentCardResolver;
-
-WellKnownAgentCardResolver resolver = new WellKnownAgentCardResolver(
-    "http://127.0.0.1:8080",
-    "/.well-known/agent-card.json",
-    Map.of()
-);
-
-A2aAgent remote = A2aAgent.builder()
-    .name("remote")
-    .agentCardResolver(resolver)
-    .build();
-```
+Explicit transports configured with `withTransport(...)` on the `A2aAgentConfig` builder take precedence and require a compatible 1.0 interface. Compatibility with 0.3 covers client-side JSON-RPC only and excludes 1.0 task push notification settings. The AgentScope A2A server still accepts only 1.0 requests.
 
 `A2aAgent` is a subclass of `AgentBase`, so it composes naturally with Pipeline, MsgHub, Subagent, etc.
 

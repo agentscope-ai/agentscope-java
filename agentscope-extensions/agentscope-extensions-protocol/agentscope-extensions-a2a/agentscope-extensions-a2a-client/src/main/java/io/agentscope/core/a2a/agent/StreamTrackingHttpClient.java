@@ -39,12 +39,16 @@ final class StreamTrackingHttpClient implements A2AHttpClient {
 
     private final Queue<CompletableFuture<Void>> streams = new ConcurrentLinkedQueue<>();
 
+    // Each wrapper belongs to one call. Cleanup can race the return of postAsyncSSE.
+    private volatile boolean closed;
+
     StreamTrackingHttpClient(A2AHttpClient delegate) {
         this.delegate = delegate;
     }
 
     /** Cancels the streams this client opened; it does nothing for those that already ended. */
     void cancelStreams() {
+        closed = true;
         CompletableFuture<Void> stream;
         while ((stream = streams.poll()) != null) {
             stream.cancel(true);
@@ -54,6 +58,9 @@ final class StreamTrackingHttpClient implements A2AHttpClient {
     private CompletableFuture<Void> track(CompletableFuture<Void> stream) {
         streams.add(stream);
         stream.whenComplete((ignored, error) -> streams.remove(stream));
+        if (closed && streams.remove(stream)) {
+            stream.cancel(true);
+        }
         return stream;
     }
 

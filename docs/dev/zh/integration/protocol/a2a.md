@@ -22,42 +22,59 @@ en_link: /dev/en/integration/protocol/a2a
 </dependency>
 ```
 
-### 直接传入 AgentCard
+### 用 well-known 自动获取 AgentCard
+
+默认客户端会在发送消息前，按远端卡片选择 JSON-RPC 接口。远端同时提供 A2A 1.0 和 0.3 时，优先使用 1.0。只有 0.3 可用时，普通调用、流式回复和任务取消自动使用旧协议。请求失败后，客户端不会换用另一个版本重发。
 
 ```java
-import io.a2a.spec.AgentCard;
 import io.agentscope.core.a2a.agent.A2aAgent;
+import io.agentscope.core.a2a.agent.card.WellKnownAgentCardResolver;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
+
+A2aAgent remote = A2aAgent.builder()
+    .name("remote-translator")
+    .agentCardResolver(WellKnownAgentCardResolver.builder()
+        .baseUrl("http://127.0.0.1:8080")
+        .build())
+    .build();
+
+Msg request = Msg.builder().role(MsgRole.USER).textContent("Translate to English: 你好").build();
+Msg reply = remote.call(request).block();
+```
+
+默认从 `/.well-known/agent-card.json` 读取卡片。旧卡片可以通过 `url` 和 `preferredTransport` 声明主接口，也可以在 `additionalInterfaces` 中列出 JSON-RPC 地址。
+
+### 直接传入 AgentCard
+
+如果已知服务地址，可以在 `AgentInterface` 的最后一个参数中指定协议版本。示例中的 `version("2.0")` 是远端应用版本，`"0.3.0"` 才是协议版本。
+
+```java
+import io.agentscope.core.a2a.agent.A2aAgent;
+import java.util.List;
+import org.a2aproject.sdk.spec.AgentCapabilities;
+import org.a2aproject.sdk.spec.AgentCard;
+import org.a2aproject.sdk.spec.AgentInterface;
 
 AgentCard card = AgentCard.builder()
     .name("remote-translator")
-    .url("http://other-service:8080")
-    // ...
+    .description("Translates text")
+    .version("2.0")
+    .capabilities(AgentCapabilities.builder().streaming(true).build())
+    .defaultInputModes(List.of("text/plain"))
+    .defaultOutputModes(List.of("text/plain"))
+    .skills(List.of())
+    .supportedInterfaces(List.of(
+        new AgentInterface("JSONRPC", "http://127.0.0.1:8080/rpc", null, "0.3.0")))
     .build();
 
 A2aAgent remote = A2aAgent.builder()
-    .name("remote-translator")
+    .name(card.name())
     .agentCard(card)
     .build();
-
-Msg result = remote.call(new UserMessage("Translate to English: 你好")).block();
 ```
 
-### 用 well-known 自动获取 AgentCard
-
-```java
-import io.agentscope.core.a2a.agent.card.WellKnownAgentCardResolver;
-
-WellKnownAgentCardResolver resolver = new WellKnownAgentCardResolver(
-    "http://127.0.0.1:8080",
-    "/.well-known/agent-card.json",
-    Map.of()
-);
-
-A2aAgent remote = A2aAgent.builder()
-    .name("remote")
-    .agentCardResolver(resolver)
-    .build();
-```
+显式配置 `A2aAgentConfig` 的 `withTransport(...)` 时，客户端保留自定义传输方式，需要远端提供兼容的 1.0 接口。0.3 兼容仅适用于客户端的 JSON-RPC 调用，不支持 1.0 的任务推送配置。AgentScope A2A 服务端仍只接收 1.0 请求。
 
 `A2aAgent` 是 `AgentBase` 的子类，可以像普通 Agent 一样组合到 Pipeline、MsgHub、Subagent 中。
 
