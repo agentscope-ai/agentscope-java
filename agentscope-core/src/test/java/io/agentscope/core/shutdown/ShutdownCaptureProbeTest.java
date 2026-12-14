@@ -19,6 +19,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -30,13 +32,21 @@ import io.agentscope.core.hook.HookEvent;
 import io.agentscope.core.hook.PreCallEvent;
 import io.agentscope.core.journal.InMemoryThreadJournalStore;
 import io.agentscope.core.journal.ThreadCheckpoints;
+import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.message.URLSource;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ToolSchema;
+import io.agentscope.core.rag.GenericRAGHook;
+import io.agentscope.core.rag.Knowledge;
+import io.agentscope.core.rag.model.Document;
+import io.agentscope.core.rag.model.DocumentMetadata;
+import io.agentscope.core.rag.model.RetrieveConfig;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.InMemoryAgentStateStore;
 import io.agentscope.core.state.JsonFileAgentStateStore;
@@ -381,6 +391,132 @@ class ShutdownCaptureProbeTest {
                     agent.getAgentState(runtime).getContext().stream()
                             .filter(msg -> "enrichment".equals(msg.getId()))
                             .count());
+        }
+    }
+
+    @ParameterizedTest(name = "image RAG recovery: stream={0}, input={1}")
+    @CsvSource({
+        "false, retry",
+        "true, retry",
+        "false, new",
+        "true, new",
+        "false, replaced",
+        "true, replaced"
+    })
+    @SuppressWarnings("removal")
+    void imageRagContextWaitsForPendingTool(boolean stream, String inputMode, @TempDir Path dir) {
+        boolean exactRetry = !"new".equals(inputMode);
+        boolean replaced = "replaced".equals(inputMode);
+        var original = input("request", "REQUEST");
+        var pending =
+                Msg.builder()
+                        .id("pending")
+                        .name("probe")
+                        .role(MsgRole.ASSISTANT)
+                        .content(ToolUseBlock.builder().id("probe-call").name("probe").build())
+                        .build();
+        var store = new JsonFileAgentStateStore(dir);
+        store.save(
+                "owner",
+                "image-session",
+                "agent_state",
+                AgentState.builder()
+                        .userId("owner")
+                        .sessionId("image-session")
+                        .context(List.of(original, pending))
+                        .shutdownInterrupted(true)
+                        .shutdownInputMessageIds(List.of(original.getId()))
+                        .shutdownAppliedInputs(
+                                List.of(new AgentState.AppliedInputRef(0, original.getId(), null)))
+                        .build());
+        var image = new ImageBlock(new URLSource("https://example.invalid/fixture.png"));
+        var document = new Document(new DocumentMetadata(image, "document", "chunk"));
+        Knowledge knowledge =
+                new Knowledge() {
+                    @Override
+                    public Mono<Void> addDocuments(List<Document> documents) {
+                        return Mono.empty();
+                    }
+
+                    @Override
+                    public Mono<List<Document>> retrieve(String query, RetrieveConfig config) {
+                        assertEquals(exactRetry ? "REQUEST" : "NEW REQUEST", query);
+                        return Mono.just(List.of(document));
+                    }
+                };
+        var model = new MockModel("OK");
+        var toolkit = new Toolkit();
+        var probe = new ProbeTool();
+        toolkit.registerTool(probe);
+        var runtime = RuntimeContext.builder().userId("owner").sessionId("image-session").build();
+        var retry =
+                List.of(
+                        exactRetry
+                                ? original
+                                : Msg.builder()
+                                        .id("different-request")
+                                        .role(MsgRole.USER)
+                                        .content(
+                                                TextBlock.builder().text("NEW REQUEST").build(),
+                                                image)
+                                        .build());
+        var builder =
+                ReActAgent.builder()
+                        .name("probe")
+                        .stateStore(store)
+                        .model(model)
+                        .hook(new GenericRAGHook(knowledge))
+                        .toolkit(toolkit);
+        if (replaced) {
+            builder.hook(
+                    new Hook() {
+                        @Override
+                        public int priority() {
+                            return 51;
+                        }
+
+                        @Override
+                        public <T extends HookEvent> Mono<T> onEvent(T event) {
+                            if (event instanceof PreCallEvent preCall) {
+                                var inputs = preCall.getInputMessages();
+                                assertSame(original, inputs.get(inputs.size() - 2));
+                                inputs.remove(inputs.size() - 2);
+                            }
+                            return Mono.just(event);
+                        }
+                    });
+        }
+        try (var agent = builder.build()) {
+            Mono<?> result =
+                    stream
+                            ? agent.streamEvents(retry, runtime).collectList()
+                            : agent.call(retry, runtime);
+            if (!exactRetry || replaced) {
+                var failure =
+                        assertThrows(
+                                IllegalStateException.class,
+                                () -> result.block(Duration.ofSeconds(6)));
+                assertTrue(
+                        failure.getMessage().contains("Pending tool calls exist without results"));
+                assertEquals(0, probe.calls.get());
+                return;
+            }
+            assertNotNull(result.block(Duration.ofSeconds(6)));
+            assertEquals(1, probe.calls.get());
+            var seen = model.getLastMessages();
+            var order =
+                    seen.stream()
+                            .filter(
+                                    m ->
+                                            m.hasContentBlocks(ToolResultBlock.class)
+                                                    || m.hasContentBlocks(ImageBlock.class))
+                            .map(
+                                    m ->
+                                            m.hasContentBlocks(ImageBlock.class)
+                                                    ? "image"
+                                                    : "tool result")
+                            .toList();
+            assertEquals(List.of("tool result", "image"), order);
         }
     }
 

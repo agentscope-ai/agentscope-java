@@ -89,6 +89,7 @@ import io.agentscope.core.memory.StaticLongTermMemoryHook;
 import io.agentscope.core.message.AssistantMessage;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.GenerateReason;
+import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
@@ -2873,21 +2874,27 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     });
         }
 
-        private boolean shouldDeferRetryEnrichment(List<Msg> messages) {
+        private boolean shouldDeferRetryEnrichment(List<Msg> messages, List<Msg> effectiveInputs) {
             if (messages.isEmpty()
                     || preHookInputs.isEmpty()
-                    || findInputsInOrder(preHookInputs, restoredRetryInputs).isEmpty()) {
+                    || findInputsInOrder(preHookInputs, restoredRetryInputs).isEmpty()
+                    || findInputsInOrder(preHookInputs, effectiveInputs).isEmpty()) {
                 return false;
             }
-            // The original batch is already present. Only plain hook-added context may move
-            // after the pending tool results; never treat caller input or a tool reply as context.
+            // The exact caller batch survived the hooks and is already in the restored context.
+            // Only newly added text/image context can wait for pending tool results.
             return messages.stream()
                     .allMatch(
                             message ->
                                     (message.getRole() == MsgRole.USER
                                                     || message.getRole() == MsgRole.ASSISTANT)
                                             && message.getContent().stream()
-                                                    .allMatch(TextBlock.class::isInstance)
+                                                    .allMatch(
+                                                            block ->
+                                                                    block instanceof TextBlock
+                                                                            || block
+                                                                                    instanceof
+                                                                                    ImageBlock)
                                             && (message.getMetadata() == null
                                                     || message.getMetadata().isEmpty())
                                             && preHookInputs.stream()
@@ -2914,6 +2921,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 var answer = recorder.modelAnswer(state);
                 if (answer != null) return Mono.just(answer);
             }
+            List<Msg> effectiveInputs = msgs;
             msgs = removePersistedRetryInputs(msgs);
 
             if (state.getReturnDirectTurn() != null) {
@@ -2966,7 +2974,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 return resumeAgent();
             }
 
-            if (msgs != null && shouldDeferRetryEnrichment(msgs)) {
+            if (msgs != null && shouldDeferRetryEnrichment(msgs, effectiveInputs)) {
                 deferredRetryEnrichment = List.copyOf(msgs);
                 msgs = List.of();
             }
