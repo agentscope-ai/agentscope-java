@@ -1,36 +1,75 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="990" height="238" viewBox="0 0 990 238" font-family="PingFang SC,Helvetica Neue,Arial,sans-serif" role="img" aria-labelledby="title">
-<title id="title">The router delegates work and Durable delivers completion notices to the parent Thread</title>
-<defs>
-<marker id="blue" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
-<path d="M0 0 L8 4 L0 8 L2 4 Z" fill="#3a6881"/>
-</marker>
-<marker id="green" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
-<path d="M0 0 L8 4 L0 8 L2 4 Z" fill="#176c60"/>
-</marker>
-</defs>
-<rect width="100%" height="100%" fill="white"/>
-<rect x="720" y="11" width="252" height="215" rx="14" fill="#f9fbfc" stroke="#acc1cc" stroke-width="1.5" stroke-dasharray="6 5"/>
-<text x="738" y="32" text-anchor="start" dominant-baseline="central" fill="#3a6881" font-weight="600" font-size="18">Parallel jobs</text>
-<rect x="19" y="91" width="90" height="57" rx="12" fill="#ffffff" stroke="#b3c5d0" stroke-width="1.5" stroke-dasharray="none"/>
-<text x="64.0" y="119.5" text-anchor="middle" dominant-baseline="central" fill="#243d50" font-weight="650" font-size="21">User</text>
-<rect x="192" y="77" width="174" height="84" rx="12" fill="#e9f2f8" stroke="#a8c2d4" stroke-width="1.5" stroke-dasharray="none"/>
-<text x="279.0" y="109.0" text-anchor="middle" dominant-baseline="central" fill="#264d66" font-weight="650" font-size="23">Main agent</text>
-<text x="279.0" y="134.0" text-anchor="middle" dominant-baseline="central" fill="#536e7e" font-weight="460" font-size="15">Router · Main Thread</text>
-<rect x="477" y="77" width="186" height="84" rx="12" fill="#12685f" stroke="#12685f" stroke-width="1.5" stroke-dasharray="none"/>
-<text x="570.0" y="109.0" text-anchor="middle" dominant-baseline="central" fill="#ffffff" font-weight="650" font-size="21">Durable Runtime</text>
-<text x="570.0" y="134.0" text-anchor="middle" dominant-baseline="central" fill="#e0f0ed" font-weight="460" font-size="17">Jobs and notices</text>
-<rect x="747" y="51" width="198" height="61" rx="12" fill="#e9f2f8" stroke="#a8c2d4" stroke-width="1.5" stroke-dasharray="none"/>
-<text x="846.0" y="71.5" text-anchor="middle" dominant-baseline="central" fill="#264d66" font-weight="650" font-size="21">Worker A</text>
-<text x="846.0" y="96.5" text-anchor="middle" dominant-baseline="central" fill="#536e7e" font-weight="460" font-size="17">Child Thread A</text>
-<rect x="747" y="139" width="198" height="61" rx="12" fill="#e9f2f8" stroke="#a8c2d4" stroke-width="1.5" stroke-dasharray="none"/>
-<text x="846.0" y="159.5" text-anchor="middle" dominant-baseline="central" fill="#264d66" font-weight="650" font-size="21">Worker B</text>
-<text x="846.0" y="184.5" text-anchor="middle" dominant-baseline="central" fill="#536e7e" font-weight="460" font-size="17">Child Thread B</text>
-<path d="M112 119 H189" stroke="#3a6881" stroke-width="2.1" stroke-linejoin="round" fill="none" marker-end="url(#blue)" marker-start="url(#blue)"/>
-<text style="paint-order:stroke;stroke:#fff;stroke-width:4px;stroke-linejoin:round" x="150" y="99" text-anchor="middle" dominant-baseline="central" fill="#536e7e" font-weight="500" font-size="17">Chat</text>
-<path d="M369 98 H474" stroke="#176c60" stroke-width="2.1" stroke-linejoin="round" fill="none" marker-end="url(#green)"/>
-<text style="paint-order:stroke;stroke:#fff;stroke-width:4px;stroke-linejoin:round" x="423" y="77" text-anchor="middle" dominant-baseline="central" fill="#176c60" font-weight="500" font-size="17">Delegate</text>
-<path d="M474 141 H369" stroke="#176c60" stroke-width="2.1" stroke-linejoin="round" fill="none" marker-end="url(#green)"/>
-<text style="paint-order:stroke;stroke:#fff;stroke-width:4px;stroke-linejoin:round" x="423" y="163" text-anchor="middle" dominant-baseline="central" fill="#176c60" font-weight="500" font-size="17">Notify</text>
-<path d="M666 100 H694 V81 H744" stroke="#176c60" stroke-width="2.1" stroke-linejoin="round" fill="none" marker-end="url(#green)" marker-start="url(#green)"/>
-<path d="M666 141 H694 V169 H744" stroke="#176c60" stroke-width="2.1" stroke-linejoin="round" fill="none" marker-end="url(#green)" marker-start="url(#green)"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="424" viewBox="0 0 1200 424" role="img" aria-labelledby="title desc" lang="en">
+  <title id="title">Delegating work within a Session</title>
+  <desc id="desc">The main agent delegates to child Threads. Durable tracks the parent and child Turns. The main agent can wait for results or receive a notification when a background job finishes.</desc>
+  <defs>
+    <marker id="blue" viewBox="0 0 10 10" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10Z" fill="#305e7e"/>
+    </marker>
+    <marker id="green" viewBox="0 0 10 10" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10Z" fill="#0c675d"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", Arial, sans-serif; text-anchor: middle; dominant-baseline: central; fill: #14364c }
+    .heading { font-size: 24px; font-weight: 700 }
+    .title { font-size: 22px; font-weight: 650 }
+    .note { font-size: 18px; font-weight: 500 }
+    .label { font-size: 18px; font-weight: 600 }
+    .blue { fill: #305e7e }
+    .green { fill: #0c675d }
+    .white { fill: #fff }
+    .group { fill: #ebf4f9; stroke: #8ab1c9 }
+    .zone { fill: #ebf6f3; stroke: #75b3a9 }
+    .panel { fill: #fff; stroke: #8ab1c9 }
+    .worker { fill: #fff; stroke: #75b3a9 }
+    .accent { fill: #10685f; stroke: #10685f }
+    .inset { fill: #22796f; stroke: #64b3a9 }
+    rect { stroke-width: 1.6 }
+    .wire { fill: none; stroke-width: 2.45; stroke-linejoin: round; stroke-linecap: round }
+  </style>
+  <rect width="1200" height="424" fill="#f9fbfc"/>
+  <rect x="18" y="18" width="1164" height="388" rx="18" class="group"/>
+  <text x="42" y="49" class="heading blue" style="text-anchor: start">One Session</text>
+  <text x="1158" y="49" class="note blue" style="text-anchor: end">Each Thread has its own context and Turn queue</text>
+
+  <!-- Parent Thread -->
+  <rect x="39" y="82" width="272" height="302" rx="14" class="panel"/>
+  <text x="175" y="112" class="title blue">Main Thread</text>
+  <rect x="55" y="150" width="240" height="100" rx="12" class="panel"/>
+  <text x="175" y="185" class="title">Main agent · router</text>
+  <text x="175" y="216" class="note blue">Assign and review work</text>
+  <text x="175" y="291" class="label">Wait for child results</text>
+  <text x="175" y="329" class="label">or reply before they finish</text>
+
+  <!-- Durable delegation and delivery -->
+  <rect x="458" y="82" width="284" height="302" rx="14" class="accent"/>
+  <text x="600" y="116" class="heading white">Durable Runtime</text>
+  <rect x="476" y="147" width="248" height="96" rx="12" class="inset"/>
+  <text x="600" y="180" class="title white">Delegation</text>
+  <text x="600" y="211" class="note white">Parent and child Turns</text>
+  <rect x="476" y="263" width="248" height="96" rx="12" class="inset"/>
+  <text x="600" y="296" class="title white">Result delivery</text>
+  <text x="600" y="327" class="note white">Waits and notifications</text>
+
+  <!-- Child Threads -->
+  <rect x="889" y="82" width="272" height="302" rx="14" class="zone"/>
+  <text x="1025" y="112" class="title green">Parallel tasks</text>
+  <rect x="905" y="147" width="240" height="96" rx="12" class="worker"/>
+  <text x="1025" y="180" class="title">Subagent A</text>
+  <text x="1025" y="211" class="note green">Thread A · own context</text>
+  <rect x="905" y="263" width="240" height="96" rx="12" class="worker"/>
+  <text x="1025" y="296" class="title">Subagent B</text>
+  <text x="1025" y="327" class="note green">Thread B · own context</text>
+  <path d="M297 180H456" class="wire" stroke="#0c675d" marker-end="url(#green)"/>
+  <text x="377" y="161" class="label green">Delegate</text>
+  <path d="M456 225H297" class="wire" stroke="#0c675d" marker-end="url(#green)"/>
+  <text x="377" y="246" class="label green">Results</text>
+  <path d="M744 181H903" class="wire" stroke="#0c675d" marker-end="url(#green)"/>
+  <text x="823" y="163" class="label green">Schedule</text>
+  <path d="M903 209H744" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <text x="823" y="228" class="label blue">Return result</text>
+  <path d="M744 297H903" class="wire" stroke="#0c675d" marker-end="url(#green)"/>
+  <text x="823" y="279" class="label green">Schedule</text>
+  <path d="M903 325H744" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <text x="823" y="344" class="label blue">Return result</text>
 </svg>

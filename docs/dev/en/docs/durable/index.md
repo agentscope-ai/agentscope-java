@@ -8,9 +8,9 @@ AgentScope Durable adds durable execution to Harness. Once accepted, a request b
 
 ## Architecture
 
-Durable can run inside the application process. `HarnessAgent` handles model reasoning, tool selection and permission checks. `DurableRuntime` accepts and schedules Turns and persists execution records through `SessionBackend`. `AgentScopeAdapter` connects the two. It builds the agent from the definition bound to its Thread and connects the native execution journal so the agent can continue from a committed position.
+The application embeds `DurableRuntime` as a Java component alongside the Harness. `HarnessAgent` handles model reasoning, tool selection and permission checks. The runtime accepts and schedules Turns and persists execution records through `SessionBackend`. `AgentScopeAdapter` connects the two. It builds the agent from the definition bound to its Thread and connects the native execution journal so the agent can continue from a committed position.
 
-![Embedded architecture. DurableRuntime drives HarnessAgent through AgentScopeAdapter and persists progress through SessionBackend. HarnessAgent calls the model and runs local tools.](/imgs/durable-deployment/architecture-en.svg)
+![The Session API, DurableRuntime, AgentScopeAdapter, HarnessAgent, local tools and SessionBackend run in the application process. The model service and persistent storage are external in this example.](/imgs/durable-deployment/architecture-en.svg)
 
 1. **Admission and scheduling.** The application submits a request through a Session or Thread. It receives a Turn ID after the backend records the request. When capacity is available, the runtime claims ready work and invokes the agent through the adapter.
 2. **Reasoning and waiting.** The agent can perform multiple rounds of reasoning and tool calls. When execution requires approval, an external tool result or a signal, Durable saves the wait condition and recovery position. The host can release the invocation’s capacity for other ready tasks.

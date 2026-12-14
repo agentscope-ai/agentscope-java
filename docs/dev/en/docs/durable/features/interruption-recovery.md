@@ -6,6 +6,10 @@ zh_link: /dev/zh/docs/durable/features/interruption-recovery
 
 If an Agent instance exits, Durable keeps the original `turnId`. Once the lease is released or expires, a compatible instance connected to the same backend can [take over a ready Turn](#how-deployments-trigger-recovery). With `AgentScopeAdapter`, it restores context from the execution journal and [checkpoints](/dev/en/docs/durable/internals/checkpoints). Invoking the Agent again creates a new Run. Previously committed results remain available.
 
+**A returning client resumes its event stream. A replacement application instance resumes execution.** The client reads missed events from its saved [cursor](/dev/en/docs/durable/features/session-events). Each application replica embeds `DurableRuntime` and coordinates leases through the shared backend. A replica can take over a ready Turn while the user is offline.
+
+![The client reads events after its cursor. After instance A exits, instance B acquires a new lease, restores the same Turn from the shared backend and checks the external job by its original ID.](/imgs/durable-deployment/instance-takeover-en.svg)
+
 **Where execution resumes depends on what was saved before the interruption.** The table uses AgentScope. Spring AI can resume at a managed tool boundary and Spring AI Alibaba at a graph checkpoint. Wrapping only the client can repeat an entire uncommitted request. See the [framework comparison](/dev/en/docs/durable/index#framework-adapters).
 
 If the Turn was waiting for approval, a callback, or a tool result, the same condition must still be met.

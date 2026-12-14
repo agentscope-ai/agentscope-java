@@ -8,9 +8,9 @@ zh_link: /dev/zh/docs/durable/applications/personal-agent
 
 **A Personal Agent works with one person over time and keeps track of each assignment.** The user can change where they chat and separately authorize a device to run tools. A phone can approve the claim while the authorized laptop retains access to the files.
 
-![Mobile, desktop and group chat clients access a cloud Session through the assistant app. The main agent can delegate to subagents and authorized devices can run local tools through Hands.](/imgs/durable-applications/personal-agent-en.svg)
+![The cloud assistant embeds DurableRuntime. The user approves an expense on the phone while Hands reads selected invoices on the authorized desktop.](/imgs/durable-applications/personal-agent-en.svg)
 
-The application can connect to Durable directly or run on a [Managed Agents](/dev/en/docs/durable/applications/managed-agents) platform. The cloud delegation and local Hands shown here are optional. An assistant that only manages cloud calendars can start with one main agent and a remote service.
+The cloud assistant embeds `DurableRuntime` in the application process. You can host the application yourself or use a [Managed Agents](/dev/en/docs/durable/applications/managed-agents) platform. The cloud delegation and local Hands shown here are optional. An assistant that only manages cloud calendars can start with one main agent and a remote service.
 
 ## One assistant, several conversations
 

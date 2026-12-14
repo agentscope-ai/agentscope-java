@@ -8,9 +8,9 @@ AgentScope Durable 为 Harness 提供持久执行能力。应用提交的请求�
 
 ## 总体架构
 
-Durable 可以直接嵌入应用进程。`HarnessAgent` 负责模型推理、工具选择和权限检查。`DurableRuntime` 负责受理和调度 Turn，通过 `SessionBackend` 保存执行记录。`AgentScopeAdapter` 将两者连接起来，根据 Thread 绑定的 Agent 定义构建 HarnessAgent，并接入原生执行日志，使 Agent 能从已提交的位置继续。
+`DurableRuntime` 作为 Java 组件嵌入应用进程，与 Harness 一起运行。`HarnessAgent` 负责模型推理、工具选择和权限检查。Runtime 受理和调度 Turn，通过 `SessionBackend` 保存执行记录。`AgentScopeAdapter` 将两者连接起来，根据 Thread 绑定的 Agent 定义构建 HarnessAgent，并接入原生执行日志，使 Agent 能从已提交的位置继续。
 
-![嵌入式架构。DurableRuntime 通过 AgentScopeAdapter 驱动 HarnessAgent，通过 SessionBackend 保存执行进度。HarnessAgent 调用模型和本地工具。](/imgs/durable-deployment/architecture-zh.svg)
+![应用进程内的会话 API 调用 DurableRuntime。Runtime 通过 AgentScopeAdapter 驱动 HarnessAgent，通过 SessionBackend 读写进度。图中的模型服务和持久存储在进程外。](/imgs/durable-deployment/architecture-zh.svg)
 
 1. **受理与调度。** 应用通过 Session 或 Thread 提交请求。后端持久受理后返回 Turn ID。有可用容量时，Runtime 领取已就绪的任务，由 Adapter 驱动 Agent 执行。
 2. **推理与等待。** Agent 可以执行多轮推理和工具调用。需要审批、外部工具结果或信号时，Durable 保存等待条件和恢复位置。执行实例可以释放本次调用占用的容量，处理其他就绪任务。

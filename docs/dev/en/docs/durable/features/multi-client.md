@@ -19,7 +19,7 @@ A support specialist starts a refund investigation in a browser. A supervisor re
 
 ## Collaboration model
 
-![Browser, phone, and console clients send authorized commands through the application and receive separate SSE streams for one Session](/imgs/durable-deployment/multi-client-en.svg)
+![The application authorizes commands and calls the embedded DurableRuntime in the same process. Browser, phone and console clients subscribe to separate SSE streams for one Session.](/imgs/durable-deployment/multi-client-en.svg)
 
 **Users and devices can share a Thread.** A Session identifies the business conversation. Tasks in the same Thread share context and run in order. Each Turn identifies one request. Two people investigating a refund work in the same Thread and target the original Turn when they change its instructions or answer an approval. Create another Thread for work that needs its own context and queue.
 
