@@ -24,7 +24,7 @@ import java.util.Map;
 /**
  * Emitted when the agent finishes a model (LLM) call.
  *
- * <p>{@code finishReason} and {@code metadata} carry the provider's own termination reason and
+ * <p>{@code finishReason} and {@code responseMetadata} carry the provider's own termination reason and
  * response metadata for the call — including error codes and detail structures for calls that
  * failed or were filtered (e.g. sensitive-content blocks that arrive as HTTP 200 with an error
  * body), so middleware can distinguish failure shapes instead of checking for empty content
@@ -36,7 +36,7 @@ public class ModelCallEndEvent extends AgentEvent {
     private final String replyId;
     private final ChatUsage usage;
     private final String finishReason;
-    private final Map<String, Object> metadata;
+    private final Map<String, Object> responseMetadata;
 
     @JsonCreator
     public ModelCallEndEvent(
@@ -45,15 +45,15 @@ public class ModelCallEndEvent extends AgentEvent {
             @JsonProperty("replyId") String replyId,
             @JsonProperty("usage") ChatUsage usage,
             @JsonProperty("finish_reason") String finishReason,
-            @JsonProperty("metadata") Map<String, Object> metadata) {
+            @JsonProperty("response_metadata") Map<String, Object> responseMetadata) {
         super(id, createdAt);
         this.replyId = replyId;
         this.usage = usage;
         this.finishReason = finishReason;
-        this.metadata =
-                metadata == null || metadata.isEmpty()
+        this.responseMetadata =
+                responseMetadata == null || responseMetadata.isEmpty()
                         ? Collections.emptyMap()
-                        : Collections.unmodifiableMap(metadata);
+                        : Collections.unmodifiableMap(responseMetadata);
     }
 
     public ModelCallEndEvent(String replyId, ChatUsage usage) {
@@ -61,8 +61,11 @@ public class ModelCallEndEvent extends AgentEvent {
     }
 
     public ModelCallEndEvent(
-            String replyId, ChatUsage usage, String finishReason, Map<String, Object> metadata) {
-        this(null, null, replyId, usage, finishReason, metadata);
+            String replyId,
+            ChatUsage usage,
+            String finishReason,
+            Map<String, Object> responseMetadata) {
+        this(null, null, replyId, usage, finishReason, responseMetadata);
     }
 
     @Override
@@ -86,10 +89,10 @@ public class ModelCallEndEvent extends AgentEvent {
 
     /**
      * Provider-specific response metadata for the call (error codes, filter details), never
-     * null.
+     * null. Distinct from the envelope metadata on {@link AgentEvent} itself.
      */
-    @JsonProperty("metadata")
-    public Map<String, Object> getMetadata() {
-        return metadata;
+    @JsonProperty("response_metadata")
+    public Map<String, Object> getResponseMetadata() {
+        return responseMetadata;
     }
 }

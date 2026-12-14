@@ -91,8 +91,8 @@ class ModelCallEndEventTest {
 
         ModelCallEndEvent end = ends.get(0);
         assertEquals("content_filter", end.getFinishReason());
-        assertEquals(200, end.getMetadata().get("status_code"));
-        assertEquals("DataInspectionFailed", end.getMetadata().get("error_code"));
+        assertEquals(200, end.getResponseMetadata().get("status_code"));
+        assertEquals("DataInspectionFailed", end.getResponseMetadata().get("error_code"));
     }
 
     @Test
@@ -139,7 +139,7 @@ class ModelCallEndEventTest {
                         .findFirst()
                         .orElseThrow();
         assertNull(end.getFinishReason(), "no finish reason arrived from the provider");
-        assertTrue(end.getMetadata().isEmpty(), "no provider metadata arrived");
+        assertTrue(end.getResponseMetadata().isEmpty(), "no provider metadata arrived");
     }
 
     @Test
@@ -150,12 +150,12 @@ class ModelCallEndEventTest {
 
         JsonNode node = mapper.readTree(mapper.writeValueAsString(event));
         assertEquals("content_filter", node.path("finish_reason").asText());
-        assertEquals("E1", node.path("metadata").path("error_code").asText());
+        assertEquals("E1", node.path("response_metadata").path("error_code").asText());
 
         ModelCallEndEvent parsed =
                 mapper.readValue(mapper.writeValueAsString(event), ModelCallEndEvent.class);
         assertEquals("content_filter", parsed.getFinishReason());
-        assertEquals("E1", parsed.getMetadata().get("error_code"));
+        assertEquals("E1", parsed.getResponseMetadata().get("error_code"));
 
         // Legacy payload (pre-#2641): no finish_reason/metadata keys at all.
         ModelCallEndEvent legacy =
@@ -163,7 +163,9 @@ class ModelCallEndEventTest {
                         "{\"type\":\"MODEL_CALL_END\",\"id\":\"e1\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"replyId\":\"r1\"}",
                         ModelCallEndEvent.class);
         assertNull(legacy.getFinishReason(), "legacy payloads must deserialize unchanged");
-        assertTrue(legacy.getMetadata().isEmpty(), "legacy payloads must deserialize unchanged");
+        assertTrue(
+                legacy.getResponseMetadata().isEmpty(),
+                "legacy payloads must deserialize unchanged");
         assertEquals("r1", legacy.getReplyId());
     }
 }
