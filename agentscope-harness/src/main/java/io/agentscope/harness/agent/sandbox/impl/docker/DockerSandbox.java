@@ -36,6 +36,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -204,39 +205,57 @@ public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTra
                 new ProcessBuilder(buildExecCommand(containerId, workspaceRoot, script.length));
         Process process = pb.start();
 
-        ExecutorService drainer =
-                Executors.newFixedThreadPool(
-                        3,
-                        r -> {
-                            Thread t =
-                                    new Thread(
-                                            r,
-                                            "sandbox-docker-drain-" + dockerState.getSessionId());
-                            t.setDaemon(true);
-                            return t;
-                        });
+        return executeProcess(
+                process,
+                script,
+                command,
+                timeoutSeconds,
+                "sandbox-docker-drain-" + dockerState.getSessionId());
+    }
 
-        Future<String> stdoutFuture =
-                drainer.submit(() -> readStream(process.getInputStream(), OUTPUT_TRUNCATE_BYTES));
-        Future<String> stderrFuture =
-                drainer.submit(() -> readStream(process.getErrorStream(), OUTPUT_TRUNCATE_BYTES));
-        drainer.submit(
-                () -> {
-                    try (OutputStream stdin = process.getOutputStream()) {
-                        writeShellProgram(stdin, script);
-                    } catch (IOException e) {
-                        log.warn(
-                                "[sandbox-docker] Error writing command to container stdin: {}",
-                                e.getMessage(),
-                                e);
-                    }
-                    return null;
-                });
-        drainer.shutdown();
-
-        boolean exited = false;
+    static ExecResult executeProcess(
+            Process process,
+            byte[] script,
+            String command,
+            int timeoutSeconds,
+            String drainerThreadName)
+            throws Exception {
+        Objects.requireNonNull(process, "process must not be null");
+        ExecutorService drainer = null;
         try {
-            exited = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
+            Objects.requireNonNull(script, "script must not be null");
+            Objects.requireNonNull(command, "command must not be null");
+            Objects.requireNonNull(drainerThreadName, "drainerThreadName must not be null");
+            drainer =
+                    Executors.newFixedThreadPool(
+                            3,
+                            r -> {
+                                Thread t = new Thread(r, drainerThreadName);
+                                t.setDaemon(true);
+                                return t;
+                            });
+            Future<String> stdoutFuture =
+                    drainer.submit(
+                            () -> readStream(process.getInputStream(), OUTPUT_TRUNCATE_BYTES));
+            Future<String> stderrFuture =
+                    drainer.submit(
+                            () -> readStream(process.getErrorStream(), OUTPUT_TRUNCATE_BYTES));
+            drainer.submit(
+                    () -> {
+                        try (OutputStream stdin = process.getOutputStream()) {
+                            writeShellProgram(stdin, script);
+                        } catch (IOException e) {
+                            log.warn(
+                                    "[sandbox-docker] Error writing command to container stdin:"
+                                            + " {}",
+                                    e.getMessage(),
+                                    e);
+                        }
+                        return null;
+                    });
+            drainer.shutdown();
+
+            boolean exited = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
             if (!exited) {
                 throw new SandboxException.ExecTimeoutException(command, timeoutSeconds);
             }
@@ -253,11 +272,39 @@ public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTra
                 throw new SandboxException.ExecException(exitCode, stdout, stderr);
             }
             return result;
+        } catch (Exception | Error failure) {
+            terminateProcess(process);
+            throw failure;
         } finally {
-            if (!exited) {
+            if (drainer != null) {
+                drainer.shutdownNow();
+            }
+        }
+    }
+
+    static void terminateProcess(Process process) {
+        boolean interrupted = false;
+        if (process.isAlive()) {
+            process.destroy();
+        }
+        long gracefulDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(250);
+        long forcedDeadline = gracefulDeadline + TimeUnit.SECONDS.toNanos(2);
+        while (process.isAlive() && System.nanoTime() < forcedDeadline) {
+            if (System.nanoTime() >= gracefulDeadline) {
                 process.destroyForcibly();
             }
-            drainer.shutdownNow();
+            try {
+                process.waitFor(50, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException exception) {
+                interrupted = true;
+                process.destroyForcibly();
+            }
+        }
+        if (process.isAlive()) {
+            process.destroyForcibly();
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
         }
     }
 

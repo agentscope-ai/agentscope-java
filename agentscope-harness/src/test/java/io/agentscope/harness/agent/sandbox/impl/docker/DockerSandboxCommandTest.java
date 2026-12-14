@@ -17,15 +17,24 @@ package io.agentscope.harness.agent.sandbox.impl.docker;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.sandbox.ExecResult;
 import io.agentscope.harness.agent.sandbox.Sandbox;
+import io.agentscope.harness.agent.sandbox.SandboxException;
 import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 
@@ -43,6 +52,9 @@ class DockerSandboxCommandTest {
         ByteArrayOutputStream stdin = new ByteArrayOutputStream();
         DockerSandbox.writeShellProgram(stdin, scriptBytes);
 
+        assertEquals(
+                List.of("docker", "exec", "-i", "-w", "/workspace", "container-id"),
+                command.subList(0, 6));
         assertEquals(11, command.size());
         assertEquals("sh", command.get(6));
         assertEquals("-c", command.get(7));
@@ -82,6 +94,74 @@ class DockerSandboxCommandTest {
     }
 
     @Test
+    void execProcessDestroysTheHostProcessOnTimeout() throws Exception {
+        Process process = startWaitingProcess();
+        String script = "trap '' TERM; while :; do :; done";
+
+        assertThrows(
+                SandboxException.ExecTimeoutException.class,
+                () ->
+                        DockerSandbox.executeProcess(
+                                process,
+                                script.getBytes(StandardCharsets.UTF_8),
+                                script,
+                                0,
+                                "docker-exec-timeout-test"));
+
+        assertFalse(process.isAlive());
+    }
+
+    @Test
+    void execProcessDestroysTheHostProcessWhenInterrupted() throws Exception {
+        Process process = startWaitingProcess();
+        String script = "trap '' TERM; while :; do :; done";
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread worker =
+                new Thread(
+                        () -> {
+                            try {
+                                DockerSandbox.executeProcess(
+                                        process,
+                                        script.getBytes(StandardCharsets.UTF_8),
+                                        script,
+                                        30,
+                                        "docker-exec-interrupt-test");
+                            } catch (Throwable throwable) {
+                                failure.set(throwable);
+                            }
+                        });
+
+        worker.start();
+        Thread.sleep(100);
+        worker.interrupt();
+        worker.join(TimeUnit.SECONDS.toMillis(3));
+
+        assertFalse(worker.isAlive());
+        assertInstanceOf(InterruptedException.class, failure.get());
+        assertFalse(process.isAlive());
+    }
+
+    @Test
+    void execProcessDestroysTheHostProcessWhenWritingFails() throws Exception {
+        Process delegate = startWaitingProcess();
+        Process process = new FailingStdinProcess(delegate);
+
+        // The stdin write runs on a drainer thread, so a write failure is logged and the host
+        // process is still bounded by the exec timeout and destroyed by terminateProcess.
+        assertThrows(
+                SandboxException.ExecTimeoutException.class,
+                () ->
+                        DockerSandbox.executeProcess(
+                                process,
+                                "echo unreachable".getBytes(StandardCharsets.UTF_8),
+                                "echo unreachable",
+                                0,
+                                "docker-exec-failure-test"));
+
+        assertFalse(delegate.isAlive());
+    }
+
+    @Test
     @EnabledIfEnvironmentVariable(named = "AGENTSCOPE_DOCKER_INTEGRATION", matches = "true")
     void realDockerExecPreservesComplexAndLargeShellPrograms() throws Exception {
         DockerSandboxClient client = new DockerSandboxClient();
@@ -105,6 +185,84 @@ class DockerSandboxCommandTest {
                             + " /workspace/large.txt";
             ExecResult largeResult = sandbox.exec(RuntimeContext.empty(), large, 30);
             assertEquals("large-script-ok", largeResult.stdout());
+        }
+    }
+
+    private static Process startWaitingProcess() throws IOException {
+        String executable =
+                System.getProperty("os.name").startsWith("Windows") ? "java.exe" : "java";
+        return new ProcessBuilder(
+                        Path.of(System.getProperty("java.home"), "bin", executable).toString(),
+                        "-cp",
+                        System.getProperty("java.class.path"),
+                        WaitingProcess.class.getName())
+                .start();
+    }
+
+    public static final class WaitingProcess {
+        public static void main(String[] args) throws Exception {
+            System.in.readAllBytes();
+            Thread.sleep(TimeUnit.MINUTES.toMillis(1));
+        }
+    }
+
+    private static final class FailingStdinProcess extends Process {
+
+        private final Process delegate;
+
+        private FailingStdinProcess(Process delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public OutputStream getOutputStream() {
+            return new OutputStream() {
+                @Override
+                public void write(int value) throws IOException {
+                    throw new IOException("simulated stdin failure");
+                }
+            };
+        }
+
+        @Override
+        public InputStream getInputStream() {
+            return delegate.getInputStream();
+        }
+
+        @Override
+        public InputStream getErrorStream() {
+            return delegate.getErrorStream();
+        }
+
+        @Override
+        public int waitFor() throws InterruptedException {
+            return delegate.waitFor();
+        }
+
+        @Override
+        public boolean waitFor(long timeout, TimeUnit unit) throws InterruptedException {
+            return delegate.waitFor(timeout, unit);
+        }
+
+        @Override
+        public int exitValue() {
+            return delegate.exitValue();
+        }
+
+        @Override
+        public void destroy() {
+            delegate.destroy();
+        }
+
+        @Override
+        public Process destroyForcibly() {
+            delegate.destroyForcibly();
+            return this;
+        }
+
+        @Override
+        public boolean isAlive() {
+            return delegate.isAlive();
         }
     }
 }
