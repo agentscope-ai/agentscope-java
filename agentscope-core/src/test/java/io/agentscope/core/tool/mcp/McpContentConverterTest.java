@@ -402,8 +402,7 @@ class McpContentConverterTest {
                                 "file:///clip.wav", "audio/wav", "audiodata"));
         ContentBlock audioBlock = McpContentConverter.convertContent(audioResource);
         assertTrue(audioBlock instanceof AudioBlock);
-        assertEquals(
-                "audiodata", ((Base64Source) ((AudioBlock) audioBlock).getSource()).getData());
+        assertEquals("audiodata", ((Base64Source) ((AudioBlock) audioBlock).getSource()).getData());
 
         McpSchema.EmbeddedResource videoResource =
                 new McpSchema.EmbeddedResource(
@@ -412,8 +411,7 @@ class McpContentConverterTest {
                                 "file:///clip.mp4", "video/mp4", "videodata"));
         ContentBlock videoBlock = McpContentConverter.convertContent(videoResource);
         assertTrue(videoBlock instanceof VideoBlock);
-        assertEquals(
-                "videodata", ((Base64Source) ((VideoBlock) videoBlock).getSource()).getData());
+        assertEquals("videodata", ((Base64Source) ((VideoBlock) videoBlock).getSource()).getData());
 
         McpSchema.EmbeddedResource pdfResource =
                 new McpSchema.EmbeddedResource(
