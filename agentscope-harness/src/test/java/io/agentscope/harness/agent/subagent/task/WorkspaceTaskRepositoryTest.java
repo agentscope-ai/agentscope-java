@@ -51,6 +51,8 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -522,7 +524,7 @@ class WorkspaceTaskRepositoryTest {
                                                 null)));
         CountDownLatch subscribed = new CountDownLatch(1);
         CountDownLatch upstreamCancelled = new CountDownLatch(1);
-        // 与 AgentSpawnTool 的异步 subagent 一致：supplier 在执行线程上 block() 等待子 agent 的 Mono。
+        // Mirrors AgentSpawnTool's async subagent: the supplier blocks on the subagent's Mono.
         BackgroundTask task =
                 repo.putTask(
                         RuntimeContext.empty(),
@@ -549,6 +551,199 @@ class WorkspaceTaskRepositoryTest {
                                 RuntimeContext.empty(), "test-agent", "session", "running-cancel")
                         .orElseThrow();
         assertEquals(TaskStatus.CANCELLED, record.getStatus());
+    }
+
+    @Test
+    @DisplayName("cancelTask interrupts the worker before a blocking completion listener runs")
+    void cancelInterruptsWorkerBeforeCompletionListeners() throws Exception {
+        CountDownLatch subscribed = new CountDownLatch(1);
+        CountDownLatch upstreamCancelled = new CountDownLatch(1);
+        CountDownLatch releaseListener = new CountDownLatch(1);
+        BackgroundTask task =
+                repo.putTask(
+                        RuntimeContext.empty(),
+                        "listener-cancel",
+                        "worker",
+                        "session",
+                        new TaskRunSpec.LocalTaskRunSpec(
+                                () ->
+                                        Mono.<String>never()
+                                                .doOnSubscribe(s -> subscribed.countDown())
+                                                .doOnCancel(upstreamCancelled::countDown)
+                                                .block()));
+        // Like AgentSpawnTool's lease cleanup, a listener registered on the handle may block.
+        task.whenComplete((result, error) -> awaitQuietly(releaseListener));
+        assertTrue(subscribed.await(5, TimeUnit.SECONDS));
+
+        Thread canceller =
+                new Thread(
+                        () ->
+                                repo.cancelTask(
+                                        RuntimeContext.empty(), "session", "listener-cancel"));
+        canceller.start();
+        try {
+            assertTrue(
+                    upstreamCancelled.await(5, TimeUnit.SECONDS),
+                    "worker interrupt waited for a completion listener");
+        } finally {
+            releaseListener.countDown();
+            canceller.join(5_000);
+        }
+
+        assertTrue(task.waitForCompletion(5_000), "task did not settle within 5 seconds");
+        assertEquals(TaskStatus.CANCELLED, task.getTaskStatus());
+        assertEquals(
+                TaskStatus.CANCELLED,
+                workspaceManager
+                        .readTaskRecord(
+                                RuntimeContext.empty(), "test-agent", "session", "listener-cancel")
+                        .orElseThrow()
+                        .getStatus());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true", "false"})
+    void interruptAfterFailedCancellationWriteIsNotReportedAsFailure(boolean writeThrows)
+            throws Exception {
+        repo.shutdown();
+        AtomicBoolean failNextCancellationWrite = new AtomicBoolean(true);
+        workspaceManager =
+                new WorkspaceManager(tempDir) {
+                    @Override
+                    public void writeTaskRecord(
+                            RuntimeContext rc,
+                            String agentId,
+                            String sessionId,
+                            TaskRecord record) {
+                        if (record.isCancelRequested()
+                                && failNextCancellationWrite.compareAndSet(true, false)) {
+                            if (writeThrows) {
+                                throw new UncheckedIOException(new IOException("disk full"));
+                            }
+                            return;
+                        }
+                        super.writeTaskRecord(rc, agentId, sessionId, record);
+                    }
+                };
+        repo = WorkspaceTaskRepository.forTests(workspaceManager, "test-agent");
+        List<TaskDelivery> callbacks = new CopyOnWriteArrayList<>();
+        repo.setCompletionCallback(
+                (TaskRepository.TaskSettledCallback)
+                        (rc, taskId, agentId, sessionId, status, result, error, wake) ->
+                                callbacks.add(
+                                        new TaskDelivery(
+                                                taskId, agentId, status, result, error, null)));
+        CountDownLatch subscribed = new CountDownLatch(1);
+        BackgroundTask task =
+                repo.putTask(
+                        RuntimeContext.empty(),
+                        "unpersisted-cancel",
+                        "worker",
+                        "session",
+                        new TaskRunSpec.LocalTaskRunSpec(
+                                () ->
+                                        Mono.<String>never()
+                                                .doOnSubscribe(s -> subscribed.countDown())
+                                                .block()));
+        assertTrue(subscribed.await(5, TimeUnit.SECONDS));
+
+        assertTrue(repo.cancelTask(RuntimeContext.empty(), "session", "unpersisted-cancel"));
+        assertTrue(task.waitForCompletion(5_000), "task did not settle within 5 seconds");
+
+        assertEquals(TaskStatus.CANCELLED, task.getTaskStatus());
+        TaskRecord record =
+                awaitTerminalRecord(RuntimeContext.empty(), "session", "unpersisted-cancel");
+        assertEquals(TaskStatus.CANCELLED, record.getStatus());
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (callbacks.isEmpty() && System.nanoTime() < deadline) Thread.sleep(10);
+        assertEquals(1, callbacks.size(), "callbacks: " + callbacks);
+        assertEquals(TaskStatus.CANCELLED, callbacks.get(0).status());
+        assertNull(callbacks.get(0).errorMessage());
+    }
+
+    @Test
+    void cancellationDuringSubmissionFinishesPublishedHandleAsCancelled() throws Exception {
+        repo.shutdown();
+        CountDownLatch submissionMayReturn = new CountDownLatch(1);
+        ThreadPoolExecutor slowSubmitExecutor =
+                new ThreadPoolExecutor(0, 1, 1, TimeUnit.SECONDS, new SynchronousQueue<>()) {
+                    @Override
+                    public void execute(Runnable command) {
+                        super.execute(command);
+                        // The worker is already running while putTask has not returned yet.
+                        awaitQuietly(submissionMayReturn);
+                    }
+                };
+        repo = WorkspaceTaskRepository.forTests(workspaceManager, "test-agent", slowSubmitExecutor);
+        try {
+            CountDownLatch subscribed = new CountDownLatch(1);
+            CompletableFuture<BackgroundTask> submitted =
+                    CompletableFuture.supplyAsync(
+                            () ->
+                                    repo.putTask(
+                                            RuntimeContext.empty(),
+                                            "submit-cancel",
+                                            "worker",
+                                            "session",
+                                            new TaskRunSpec.LocalTaskRunSpec(
+                                                    () ->
+                                                            Mono.<String>never()
+                                                                    .doOnSubscribe(
+                                                                            s ->
+                                                                                    subscribed
+                                                                                            .countDown())
+                                                                    .block())));
+            assertTrue(subscribed.await(5, TimeUnit.SECONDS));
+            try {
+                assertTrue(repo.cancelTask(RuntimeContext.empty(), "session", "submit-cancel"));
+            } finally {
+                submissionMayReturn.countDown();
+            }
+
+            BackgroundTask task = submitted.get(5, TimeUnit.SECONDS);
+            assertTrue(task.waitForCompletion(5_000), "task did not settle within 5 seconds");
+            assertEquals(TaskStatus.CANCELLED, task.getTaskStatus());
+            assertEquals(
+                    TaskStatus.CANCELLED,
+                    repo.getTask(RuntimeContext.empty(), "session", "submit-cancel")
+                            .getTaskStatus());
+            assertEquals(
+                    TaskStatus.CANCELLED,
+                    workspaceManager
+                            .readTaskRecord(
+                                    RuntimeContext.empty(),
+                                    "test-agent",
+                                    "session",
+                                    "submit-cancel")
+                            .orElseThrow()
+                            .getStatus());
+        } finally {
+            submissionMayReturn.countDown();
+            slowSubmitExecutor.shutdownNow();
+        }
+    }
+
+    private TaskRecord awaitTerminalRecord(RuntimeContext rc, String sessionId, String taskId)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        TaskRecord record;
+        do {
+            record =
+                    workspaceManager
+                            .readTaskRecord(rc, "test-agent", sessionId, taskId)
+                            .orElseThrow();
+            if (record.getStatus().isTerminal()) return record;
+            Thread.sleep(10);
+        } while (System.nanoTime() < deadline);
+        return record;
+    }
+
+    private static void awaitQuietly(CountDownLatch latch) {
+        try {
+            latch.await(10, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     @ParameterizedTest
