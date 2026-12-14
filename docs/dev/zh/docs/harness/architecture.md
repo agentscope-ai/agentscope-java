@@ -47,6 +47,63 @@ en_link: /dev/en/docs/harness/architecture
 | MCP 集成与工具白名单 | 声明式 MCP server + 工具粒度允许 / 拒绝 | `workspace/tools.json` | [工作区](/dev/zh/docs/harness/workspace) |
 | Channel 路由 | 会话管理、per-session 并发控制、多 agent 路由、流式事件 | `agent.channel(...)` / `GatewayBootstrap` | [Channel](/dev/zh/docs/harness/channel) |
 
+## Web 工具与可插拔搜索
+
+Harness 默认注册 `web_search` 和 `web_fetch`。`web_search` 将搜索执行委托给线程安全的 `WebSearchProvider`。应用已有搜索后端，或需要显式配置 provider 时，可以直接注入实现：
+
+```java
+WebSearchProvider provider =
+        (query, maxResults) -> searchBackend.search(query, maxResults);
+
+HarnessAgent agent = HarnessAgent.builder()
+        .name("researcher")
+        .model(model)
+        .webSearchProvider(provider)
+        .build();
+```
+
+示例中的 `searchBackend.search` 返回 `List<WebSearchResult>`，每项包含标题、URL 和摘要。Provider 可能由父 Agent、本地子 Agent 和并行工具调用共享，因此实现必须保证线程安全。
+
+### 依赖与 provider 自动选择
+
+Tavily 仍内置在 `agentscope-harness` 中。模块化应用如需让 Bocha、火山引擎、DeepSeek 和智谱/Z.AI 参与 SPI 自动选择，请添加 Web 搜索扩展：
+
+```xml
+<dependency>
+    <groupId>io.agentscope</groupId>
+    <artifactId>agentscope-extensions-websearch</artifactId>
+    <version>${agentscope.version}</version>
+</dependency>
+```
+
+将 `${agentscope.version}` 替换为应用使用的 AgentScope 版本。使用 `io.agentscope:agentscope` all-in-one 构件的应用已经包含该扩展及合并后的 SPI 注册，无需再添加这个依赖，也无需编写 provider 注册代码。
+
+未显式注入 provider 时，`web_search` 通过 `ServiceLoader` 按需发现 provider 工厂，并选择第一个已配置专用搜索凭证的 provider。优先级数值越小，选择顺序越靠前：
+
+| 优先级 | Provider | 专用环境变量 |
+|---|---|---|
+| 100 | Tavily | `TAVILY_API_KEY` |
+| 200 | [Bocha](https://docs.bocha.cn/guides/quickstart) | `BOCHA_API_KEY` |
+| 300 | 火山引擎 | `VOLCENGINE_SEARCH_API_KEY` |
+| 400 | DeepSeek | `DEEPSEEK_SEARCH_API_KEY` |
+| 500 | 智谱 / Z.AI | `ZHIPU_SEARCH_API_KEY` / `ZAI_SEARCH_API_KEY` |
+
+两个智谱凭证都未设置时，自动选择会跳过该 provider；两个都设置时，智谱工厂优先使用 `ZHIPU_SEARCH_API_KEY`。没有任何专用凭证匹配时，`web_search` 返回配置错误。自动选择不会读取共享模型 key `DEEPSEEK_API_KEY`、`ZHIPU_API_KEY`、`ZAI_API_KEY` 或 `VOLCENGINE_API_KEY`；请配置对应的专用搜索 key，或显式注入 provider。
+
+智谱的两个区域凭证分别路由到对应端点。`ZHIPU_SEARCH_API_KEY` 使用 BigModel 的 `https://open.bigmodel.cn/api/paas/v4/web_search`；`ZAI_SEARCH_API_KEY` 使用 Z.AI 的 `https://api.z.ai/api/paas/v4/web_search`。
+
+BigModel 默认使用 `search_std`，Z.AI 默认使用 `search-prime`。显式指定 `api.z.ai` 端点且未传入 Key 时，使用 `ZAI_SEARCH_API_KEY`。显式设置的 `searchEngine(...)` 优先。错误码 `1308` 和 `1310` 表示需要等待额度重置，工具返回 `RATE_LIMITED` 并将 `retriable` 设为 `false`。
+
+Tavily 的 HTTP 400 和 422 从 `UPSTREAM_ERROR` 调整为 `INVALID_ARGUMENT`。内置搜索服务返回空结果数组时，工具提示没有匹配项。响应结构异常时，工具返回 `UPSTREAM_ERROR`。请使用单行 API Key。工厂和搜索服务借用传入的 HTTP 客户端，不应关闭它。
+
+火山引擎使用 SearchInfinity / 豆包独立搜索 API 的 API key，请求端点为 `https://open.feedcoopapi.com/search_api/web_search`。`VOLCENGINE_SEARCH_API_KEY` 不是方舟 Responses API 的 key，也不是 IAM Access Key/Secret Key 对。该 provider 不调用 Ark Responses，也不使用 IAM AK/SK 签名。
+
+### HTTP 客户端、继承与禁用
+
+`webHttpClient(...)` 只配置 `web_fetch` 和自动选择的搜索 provider 所使用的客户端。显式注入的 provider 使用自己的 `HttpClient`，应在 provider 自身（例如其 builder）上配置，`webHttpClient(...)` 不会替换它。不设置 provider，或调用 `webSearchProvider(null)`，即可使用自动选择。`BochaWebSearchProvider`、`DeepSeekWebSearchProvider` 和 `ZhipuWebSearchProvider` 等 provider 提供 builder，可先完成显式配置，再传给 `.webSearchProvider(...)`。
+
+框架自动构建的本地 `general-purpose` 和声明式子 Agent 会继承父级显式配置的 provider；未显式配置时，子 Agent 使用相同的自动选择规则，并继承 `webHttpClient(...)`。`disableWebTools()` 的优先级高于 provider 和客户端配置：Harness 不会注册 `web_search` 或 `web_fetch`，这些本地子 Agent 也不例外。
+
 ## 状态怎么流转
 
 状态分三层，框架自动在层之间搬数据。
