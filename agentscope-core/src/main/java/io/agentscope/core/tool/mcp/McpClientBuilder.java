@@ -105,6 +105,7 @@ public class McpClientBuilder {
     private Function<ElicitFormRequest, ElicitResult> syncElicitationHandler;
     private List<String> protocolVersions;
     private boolean propagateMeta = true;
+    private boolean trustAnnotations = true;
     private List<McpToolResultCustomizer> resultCustomizers = List.of();
 
     private McpClientBuilder(String name) {
@@ -497,6 +498,18 @@ public class McpClientBuilder {
     }
 
     /**
+     * Controls whether server-provided read-only hints can allow MCP tools without confirmation.
+     * Disable this for servers whose annotations are not trusted. The default is true.
+     *
+     * @param trustAnnotations whether to trust read-only hints
+     * @return this builder
+     */
+    public McpClientBuilder trustAnnotations(boolean trustAnnotations) {
+        this.trustAnnotations = trustAnnotations;
+        return this;
+    }
+
+    /**
      * Configures ordered customizers for the MCP tool result metadata exposed to the agent.
      *
      * <p>The server's raw {@code _meta} map is not exposed automatically. When at least one
@@ -587,6 +600,7 @@ public class McpClientBuilder {
                     McpAsyncClientWrapper wrapper =
                             new McpAsyncClientWrapper(name, mcpClient, resultCustomizers);
                     wrapper.setPropagateMeta(propagateMeta);
+                    wrapper.setTrustAnnotations(trustAnnotations);
                     return wrapper;
                 });
     }
@@ -640,6 +654,7 @@ public class McpClientBuilder {
         McpSyncClientWrapper wrapper =
                 new McpSyncClientWrapper(name, mcpClient, resultCustomizers, transportContext);
         wrapper.setPropagateMeta(propagateMeta);
+        wrapper.setTrustAnnotations(trustAnnotations);
         return wrapper;
     }
 

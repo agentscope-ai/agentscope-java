@@ -415,7 +415,8 @@ class McpClientManager {
             RegistrationOptions options,
             Map<String, Object> presetParameters) {
         boolean readOnly =
-                remoteTool.annotations() != null
+                wrapper.isTrustAnnotations()
+                        && remoteTool.annotations() != null
                         && Boolean.TRUE.equals(remoteTool.annotations().readOnlyHint());
         McpTool tool =
                 new McpTool(
