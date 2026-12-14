@@ -457,6 +457,8 @@ ReActAgent agent =
 
 在 `toolOnly` 模式下，请让 `load_skill_through_path` 在本地执行且不加入工具组。首次生成提示词时，中间件会拒绝预设了 `skillId` 或 `path` 的加载器，因为预设值会覆盖模型的选择。可用 `toolkit.hasToolPresetParameter(toolName, parameterName)` 检查参数是否已预设，无需读取参数值。
 
+在 `toolOnly` 模式下，每次调用的 `ToolRequestConfig` 也必须保留本地加载器。使用 `EXTERNAL_ONLY` 或传入名为 `load_skill_through_path` 的外部工具时，本次调用会在读取仓库或调用模型前失败。要同时使用技能和外部工具，请选择 `MERGE_EXTERNAL_PRIORITY` 并为外部工具使用不同的名称。后续调用仍可使用本地加载器。
+
 参考实现：`agentscope-examples/documentation/.../skill/AgentSkillExample.java`、`skill/SkillWithToolGroupExample.java`。
 
 ### Skill 的工作方式

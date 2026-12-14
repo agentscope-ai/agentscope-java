@@ -23,6 +23,7 @@ import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.ToolContextState;
 import io.agentscope.core.tool.AgentTool;
 import io.agentscope.core.tool.ToolCallParam;
+import io.agentscope.core.tool.ToolRequestConfig;
 import io.agentscope.core.tool.Toolkit;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -79,6 +80,10 @@ class SkillToolFactory {
     // Stateless. Toolkit.copy() preserves tool identity, so even a custom tool with the
     // same schema cannot be mistaken for the loader that resolves this call's SkillBox.
     private static final AgentTool RUNTIME_LOAD_TOOL = createRuntimeLoadTool();
+
+    static boolean hasRuntimeLoader(Toolkit toolkit, ToolRequestConfig requestConfig) {
+        return toolkit.getTool(LOAD_TOOL_NAME, requestConfig) == RUNTIME_LOAD_TOOL;
+    }
 
     static void registerRuntimeLoadTool(Toolkit toolkit, boolean requireRuntimeLoader) {
         AgentTool existing = toolkit.getTool(LOAD_TOOL_NAME);

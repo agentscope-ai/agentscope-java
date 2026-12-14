@@ -22,6 +22,7 @@ import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.middleware.MiddlewareBase;
 import io.agentscope.core.skill.repository.AgentSkillRepository;
 import io.agentscope.core.skill.repository.RuntimeContextSkillRepository;
+import io.agentscope.core.tool.ToolRequestConfig;
 import io.agentscope.core.tool.Toolkit;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -139,7 +140,8 @@ public class DynamicSkillMiddleware implements MiddlewareBase {
      * or file copies are created, and code execution instructions are disabled.
      * Use a single instance with all repositories. The first prompt pass requires a local,
      * ungrouped runtime loader without presets for {@code skillId} or {@code path} and
-     * rejects a static SkillHook.
+     * rejects a static SkillHook. Per-request tool settings must keep the local loader
+     * visible. Hiding or overriding it fails the call before repositories are read.
      *
      * @param repositories repositories in order of increasing priority
      * @return middleware with resource materialization disabled
@@ -233,9 +235,20 @@ public class DynamicSkillMiddleware implements MiddlewareBase {
             Toolkit toolkit = agent.getToolkit();
             registerSkillTools(toolkit);
             if (toolOnly) {
-                validateToolOnlySkills(agent, toolkit);
+                return Mono.deferContextual(
+                        context -> {
+                            ToolRequestConfig config =
+                                    context.getOrDefault(
+                                            ToolRequestConfig.class, rc.getToolRequestConfig());
+                            validateToolOnlySkills(agent, toolkit, config);
+                            return reloadPrompt(agent, rc, currentPrompt);
+                        });
             }
         }
+        return reloadPrompt(agent, rc, currentPrompt);
+    }
+
+    private Mono<String> reloadPrompt(Agent agent, RuntimeContext rc, String currentPrompt) {
         return Mono.fromCallable(
                         () -> {
                             SkillBox box = reloadSkills(agent, rc);
@@ -249,7 +262,8 @@ public class DynamicSkillMiddleware implements MiddlewareBase {
     }
 
     @SuppressWarnings("deprecation")
-    private static void validateToolOnlySkills(Agent agent, Toolkit toolkit) {
+    private static void validateToolOnlySkills(
+            Agent agent, Toolkit toolkit, ToolRequestConfig requestConfig) {
         // A standalone SkillHook appends a second catalog even without a static loader.
         if (agent instanceof AgentBase base
                 && base.getHooks().stream().anyMatch(SkillHook.class::isInstance)) {
@@ -260,6 +274,13 @@ public class DynamicSkillMiddleware implements MiddlewareBase {
             return;
         }
         String loader = SkillToolFactory.LOAD_TOOL_NAME;
+        if (!SkillToolFactory.hasRuntimeLoader(toolkit, requestConfig)) {
+            throw new IllegalStateException(
+                    "Tool-only skills require the local '"
+                            + loader
+                            + "' tool. The request hides it or overrides it with an external"
+                            + " tool.");
+        }
         if (toolkit.isExternalTool(loader)) {
             throw new IllegalStateException(
                     "Skill repositories require a local '"

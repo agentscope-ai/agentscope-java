@@ -26,6 +26,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 
@@ -33,10 +34,17 @@ import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.CapabilitySurface;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.agent.test.MockModel;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.middleware.MiddlewareBase;
 import io.agentscope.core.model.Model;
+import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.skill.repository.AgentSkillRepository;
 import io.agentscope.core.skill.repository.AgentSkillRepositoryInfo;
+import io.agentscope.core.tool.SchemaOnlyTool;
 import io.agentscope.core.tool.ToolCallParam;
+import io.agentscope.core.tool.ToolMergeMode;
+import io.agentscope.core.tool.ToolRequestConfig;
 import io.agentscope.core.tool.Toolkit;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -47,7 +55,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
 
 class DynamicSkillMiddlewareTest {
@@ -281,6 +291,102 @@ class DynamicSkillMiddlewareTest {
         var failure = assertThrows(IllegalStateException.class, builder::build);
         assertTrue(failure.getMessage().contains("one ordered repository list"));
         verifyNoInteractions(first, second, model);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "EXTERNAL_ONLY,",
+        "EXTERNAL_ONLY,other",
+        "EXTERNAL_ONLY,load_skill_through_path",
+        "MERGE_EXTERNAL_PRIORITY,load_skill_through_path",
+        ",load_skill_through_path"
+    })
+    void toolOnlyRejectsHiddenOrShadowedLoaderPerCall(ToolMergeMode mode, String external) {
+        AgentSkill skill = new AgentSkill("report", "Report", "instructions", null);
+        StubRepo repo = spy(new StubRepo(List.of(skill)));
+        MockModel model = new MockModel("ok");
+        try (var agent =
+                ReActAgent.builder()
+                        .name("tool-only")
+                        .model(model)
+                        .middleware(DynamicSkillMiddleware.toolOnly(List.of(repo)))
+                        .build()) {
+            var restricted = toolRequest(mode, external);
+            var failure =
+                    assertThrows(
+                            IllegalStateException.class,
+                            () -> agent.call(List.<Msg>of(), restricted).block());
+            assertTrue(failure.getMessage().contains(SkillToolFactory.LOAD_TOOL_NAME));
+            verify(repo, never()).getAllSkills();
+            assertEquals(0, model.getCallCount());
+
+            agent.call(List.<Msg>of(), toolRequest(ToolMergeMode.MERGE_EXTERNAL_PRIORITY, "other"))
+                    .block();
+            assertTrue(
+                    model.getLastMessages().get(0).getTextContent().contains(skill.getSkillId()));
+            assertEquals(
+                    List.of(SkillToolFactory.LOAD_TOOL_NAME, "other"),
+                    model.getLastTools().stream().map(ToolSchema::getName).toList());
+            var loader = agent.getToolkit().getTool(SkillToolFactory.LOAD_TOOL_NAME);
+            assertNotNull(loader);
+
+            assertThrows(
+                    IllegalStateException.class,
+                    () -> agent.streamEvents(List.of(), toolRequest(mode, external)).blockLast());
+            verify(repo, times(1)).getAllSkills();
+            assertEquals(1, model.getCallCount());
+
+            agent.call(List.<Msg>of()).block();
+            assertEquals(2, model.getCallCount());
+            verify(repo, times(2)).getAllSkills();
+            assertTrue(
+                    model.getLastMessages().get(0).getTextContent().contains(skill.getSkillId()));
+            assertEquals(
+                    List.of(SkillToolFactory.LOAD_TOOL_NAME),
+                    model.getLastTools().stream().map(ToolSchema::getName).toList());
+            assertSame(loader, agent.getToolkit().getTool(SkillToolFactory.LOAD_TOOL_NAME));
+        }
+    }
+
+    @Test
+    void toolOnlyUsesTheSameRequestSnapshotAsModelAndExecutor() {
+        var repo = mock(AgentSkillRepository.class);
+        var model = new MockModel("ok");
+        var reset =
+                new MiddlewareBase() {
+                    @Override
+                    public Mono<String> onSystemPrompt(
+                            Agent agent, RuntimeContext ctx, String prompt) {
+                        ctx.setToolRequestConfig(null);
+                        return Mono.just(prompt);
+                    }
+                };
+        try (var agent =
+                ReActAgent.builder()
+                        .name("tool-snapshot")
+                        .model(model)
+                        .middleware(reset)
+                        .middleware(DynamicSkillMiddleware.toolOnly(List.of(repo)))
+                        .build()) {
+            var restricted = toolRequest(ToolMergeMode.EXTERNAL_ONLY, null);
+            assertThrows(
+                    IllegalStateException.class,
+                    () -> agent.call(List.<Msg>of(), restricted).block());
+            verifyNoInteractions(repo);
+            assertEquals(0, model.getCallCount());
+        }
+    }
+
+    private static RuntimeContext toolRequest(ToolMergeMode mode, String name) {
+        Map<String, SchemaOnlyTool> tools =
+                name == null
+                        ? Map.of()
+                        : Map.of(
+                                name,
+                                new SchemaOnlyTool(name, "External", Map.of("type", "object")));
+        return RuntimeContext.builder()
+                .toolRequestConfig(new ToolRequestConfig(tools, mode))
+                .build();
     }
 
     @Test
