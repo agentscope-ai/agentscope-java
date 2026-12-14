@@ -282,6 +282,8 @@ builder.compaction(CompactionConfig.builder()
         .build());
 ```
 
+如需让一条合成消息不进入内置压缩摘要和压缩前记忆提取的模型输入，请在消息元数据中将 `Msg.METADATA_SYNTHETIC` 和 `ConversationCompactor.EXCLUDE_FROM_MODEL_INPUT_METADATA_KEY` 都设为布尔值 `true`。常规压缩和超窗恢复都遵守此标记。消息仍在工作历史中时，可继续用于正常推理；此标记不会删除旧摘要里已复述的文字。
+
 `keepMessages` 仅在 `keepTokens(0)` 时生效。压缩还会维护工具调用与结果的配对，保留范围不能把一次工具交互随意切开。摘要默认使用 Agent 主模型，也可以通过 `CompactionConfig.builder().model(summaryModel)` 指定辅助模型；自定义 `summaryPrompt` 时需保留 `{messages}` 占位符。
 
 摘要只有完整且确实更小时才会替换对话。在供应商 token 上限处被截断、返回工具调用或没有文字的输出会被拒绝；未报告终止原因的输出不会因此被判为失败。完整候选——摘要包装、合并后的既有摘要与保留的尾部——使用与最终请求检查相同的已配置估算器计量，只有确实更小的候选才会替换当前对话。无论保留设置多么激进，最新一条消息始终原样保留，最终请求不会只剩摘要。摘要被拒绝时，对话仅保留已完成的轻量裁剪；模型异常与取消的处理保持不变。
