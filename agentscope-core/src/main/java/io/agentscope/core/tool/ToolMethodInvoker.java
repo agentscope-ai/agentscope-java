@@ -328,8 +328,21 @@ class ToolMethodInvoker {
         try {
             return JsonUtils.getJsonCodec().convertValue(value, paramType);
         } catch (Exception e) {
-            // Fallback to string-based conversion for primitives
-            return convertFromString(value.toString(), rawType);
+            // Fallback to string-based conversion only where it can actually produce the
+            // declared type. Returning the raw string for any other type just defers the
+            // failure to Method.invoke as an opaque "argument type mismatch" that names
+            // neither the parameter nor the conversion error (#4813).
+            if (isStringConvertible(rawType)) {
+                return convertFromString(value.toString(), rawType);
+            }
+            throw new IllegalArgumentException(
+                    "Failed to convert argument '"
+                            + paramName
+                            + "' to "
+                            + paramType.getTypeName()
+                            + ": "
+                            + e.getMessage(),
+                    e);
         }
     }
 
@@ -340,6 +353,20 @@ class ToolMethodInvoker {
      * @param targetType the target type
      * @return converted value
      */
+    private boolean isStringConvertible(Class<?> targetType) {
+        return targetType == String.class
+                || targetType == Integer.class
+                || targetType == int.class
+                || targetType == Long.class
+                || targetType == long.class
+                || targetType == Double.class
+                || targetType == double.class
+                || targetType == Boolean.class
+                || targetType == boolean.class
+                || targetType == Float.class
+                || targetType == float.class;
+    }
+
     private Object convertFromString(String stringValue, Class<?> targetType) {
         if (targetType == Integer.class || targetType == int.class) {
             return Integer.parseInt(stringValue);
