@@ -20,6 +20,10 @@ Keep your LangChain4j [`ChatModel`](https://docs.langchain4j.dev/tutorials/chat-
 | [Context compaction](/dev/en/docs/durable/features/context-compaction) | Unsupported | Only the current Turn’s text is sent. The application manages ChatMemory, cross-Turn history and compaction. |
 | [Quotas and usage tracking](/dev/en/docs/durable/features/quotas-and-usage) | Execution recovery only | The runtime applies `recoveryPolicy` to retryable failures. The application manages model retries, call and token budgets and usage reporting. |
 
+This adapter reports `turn.usage().total().complete() == false`. A Durable model call or token limit fails the Turn before execution. The backend rejects `steer`, `inject` and `convertQueuedToSteer` on an active Turn and preserves the queue.
+
+The five-argument `HarnessAdapter.Capabilities` constructor leaves both capabilities off. Pass `new HarnessAdapter.Features(true, false)` as the sixth argument only if your adapter consumes and commits supplemental input. The second flag requires budget checks before each model call and usage reporting.
+
 ## Add dependencies
 
 Use the `HarnessAdapter` interface from `io.agentscope:agentscope-durable-runtime`. Set `agentscope.version` to your project's AgentScope version. The example uses `langchain4j-core:1.1.0`. Supply the model implementation and keep your LangChain4j modules aligned with the version of your model integration.

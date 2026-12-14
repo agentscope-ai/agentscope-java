@@ -90,7 +90,7 @@ AgentScope integrates with the native reasoning loop. Spring AI can wrap a whole
 
 **Task controls** include observing, queueing, pausing, resuming and cancelling work across clients. A pause takes effect when the host can yield execution. External operations may still be running.
 
-All adapters can use `recoveryPolicy` for retryable execution failures. Model retries, token budgets and usage reporting require model-level integration.
+All adapters can use `recoveryPolicy` for retryable execution failures. Model call and token limits require an adapter with model accounting. Enabling either limit on an unmetered adapter fails the Turn before execution.
 
 ## Where to go next
 

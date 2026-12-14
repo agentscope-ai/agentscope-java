@@ -125,11 +125,7 @@ When the answer requires the check to finish, declare a tool on the parent and r
 ```java
 var parent = AgentScopeAdapter.forHarness(parentFactory, Map.of("check_export", "checks"));
 var binding = new ThreadBinding("verify", "v1", AgentScopeCheckpointCodec.STATE_VERSION);
-var checks = new DelegationExecutor(backend, request -> {
-    var child = new ThreadSpec(DelegationExecutor.childThread(request), binding);
-    var task = request.call().arguments().required("task").asText();
-    return new DelegationTarget(child, DurableJson.value(DurableMessages.Input.text(task)));
-});
+var checks = AgentScopeAdapter.isolatedChild(backend, binding, 1);
 
 var runtime = DurableRuntime.builder().backend(backend)
         .harness("support", "v1", parent)
@@ -139,7 +135,9 @@ var runtime = DurableRuntime.builder().backend(backend)
 runtime.start();
 ```
 
-The resolver converts `task` into a message the AgentScope child can read. The default `DelegationExecutor.isolated(...)` passes the entire argument object through. An ordinary `{"task":"..."}` object does not match the AgentScope message format.
+`isolatedChild` converts `{"task":"Check the export"}` into a text message for the child. It also accepts nonblank text or a complete `DurableMessages.Input`. The third argument limits delegation depth. A value of `1` permits one level. Invalid input fails the tool before creating a child Thread. Retries reuse the admitted child Turn.
+
+If the tool takes additional business fields, use `DelegationExecutor.isolated(backend, binding, maxDepth, mapper)` to convert the frozen `ExecutionRequest` to the JSON expected by the child. Keep this mapping deterministic and free of side effects. The three-argument `DelegationExecutor.isolated` passes through the original arguments for adapters that consume business objects directly.
 
 `childThread(request)` derives a child Thread from the parent tool's `executionId`. To reuse context, select an existing child Thread with a matching binding in the target resolver. Durable rejects cross-Session, self-referential and cyclic targets.
 

@@ -136,7 +136,7 @@ Provision resources for the channels you enable. The default MQ namespace is `du
 | `durable-hands-updates` | `durable-hands-brain` | LITE, return updates and results |
 | `durable-turn-ready` | `durable-turn-ready-runner` | NORMAL, dispatch ready Turns |
 | `durable-turn-signal` | `durable-turn-signal` | LITE, notify Thread changes |
-| `durable-turn-owner` | `durable-turn-owner` | LITE, send control hints to the current Brain owner |
+| `durable-turn-owner` | `durable-turn-owner` | LITE, direct hints to the current Brain owner or a separate model Worker |
 
 Use `RocketMqTopology.route(namespace, "hands").subscriptions()` and `RocketMqTopology.turns(namespace).subscriptions()` to obtain actual names, types, and subscription modes. Replicas in a Worker pool share the consumer group and execution ledger. Deployments with independent databases need different MQ namespaces so they cannot consume each other's messages.
 
@@ -239,11 +239,11 @@ Start compatible replicas that can read existing state before removing the old i
 | Component | Shutdown procedure |
 | --- | --- |
 | Application or Brain | Stop incoming traffic and call `runtime.drain(timeout)`. This stops new claims and waits for current calls to reach a recoverable boundary. Check the return value, then close subscriptions and the Runtime. If you use MQ scheduling, close the `scheduler` next. Close the backend last. |
-| `SseHandsWorker` | Connect a replacement to the same ledger and private endpoint before calling `close()` on the old Worker. This component has no separate drain method. Its replacement can resend recorded results. |
+| `SseHandsWorker` | Connect a replacement to the same ledger and private endpoint. Call `drain(timeout)` on the old Worker to stop command intake and new claims, then wait for current admission, provider calls and result acknowledgements. Call `close()` afterwards. |
 | `RocketMqWorker` | Call `drain(timeout)` to stop admission and wait for current calls and pending publications, then call `close()`. |
 | Embedded `WorkerRuntime` | Use `drain(timeout)` to wait for current calls to return, then call `close()`. Detached external jobs may keep running. |
 
-A drain timeout returns `false`. If you must shut down, retain the ledger and workspace for outstanding work. Closing a Worker does not confirm cancellation of an external operation.
+A timeout returns `false`. Until closed, an SSE Worker keeps retrying result delivery, including POSTs in backoff. You can call `drain` again to wait longer. A draining Worker cannot restart. Retain the ledger and workspace for its replacement if shutdown is necessary. Drain waits for local provider calls and result acknowledgements. Detached external jobs can keep running.
 
 ### Observe scheduling
 

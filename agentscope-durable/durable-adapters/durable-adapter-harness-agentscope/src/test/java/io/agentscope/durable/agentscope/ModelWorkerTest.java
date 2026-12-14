@@ -17,6 +17,7 @@ package io.agentscope.durable.agentscope;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -27,6 +28,7 @@ import io.agentscope.core.ReActAgent;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.ExecutionConfig;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolChoice;
@@ -83,6 +85,87 @@ class ModelWorkerTest {
 
     @TempDir Path directory;
 
+    private static ExecutionConfig retry(long delay) {
+        return ExecutionConfig.builder()
+                .initialBackoff(Duration.ofMillis(delay))
+                .maxBackoff(Duration.ofMillis(200))
+                .maxAttempts(3)
+                .retryOn(ExecutionConfig.RETRYABLE_ERRORS)
+                .build();
+    }
+
+    @Test
+    void replayUsesGenerationParametersWithoutHostPolicyOrCredentials() {
+        var first =
+                GenerateOptions.builder()
+                        .temperature(0.4)
+                        .toolChoice(new ToolChoice.Auto())
+                        .executionConfig(retry(50))
+                        .apiKey("fixture-secret")
+                        .additionalHeader("X-Token", "fixture-secret")
+                        .build();
+        var second =
+                GenerateOptions.builder()
+                        .temperature(0.4)
+                        .toolChoice(new ToolChoice.Auto())
+                        .executionConfig(retry(100))
+                        .build();
+        var request =
+                QueuedModelRequest.prepare(
+                        THREAD, "turn", "call", "fixture", List.of(), List.of(), first);
+        assertFalse(request.options().toString().contains("fixture-secret"));
+        assertFalse(request.options().has("executionConfig"));
+        assertEquals(first.getToolChoice(), request.decodeOptions().getToolChoice());
+        assertEquals(
+                request.options(),
+                QueuedModelRequest.prepare(
+                                THREAD, "turn", "call", "fixture", List.of(), List.of(), second)
+                        .options());
+        assertEquals(digest(first), digest(second));
+        var legacy =
+                GenerateOptions.builder()
+                        .temperature(0.4)
+                        .toolChoice(new ToolChoice.Auto())
+                        .build();
+        String oldHash =
+                DurableJson.hash(
+                        Map.of(
+                                "model",
+                                "fixture",
+                                "purpose",
+                                "REASONING",
+                                "messages",
+                                List.of(),
+                                "tools",
+                                List.of(),
+                                "options",
+                                legacy));
+        assertTrue(
+                AgentScopeExecutionHost.requestDigest(
+                                "fixture", "REASONING", List.of(), List.of(), second)
+                        .matches(oldHash));
+        assertNotEquals(
+                digest(first),
+                digest(
+                        GenerateOptions.builder()
+                                .temperature(0.4)
+                                .toolChoice(new ToolChoice.Required())
+                                .build()));
+        assertNotEquals(
+                digest(first),
+                digest(
+                        GenerateOptions.builder()
+                                .temperature(0.5)
+                                .toolChoice(new ToolChoice.Auto())
+                                .build()));
+    }
+
+    private static String digest(GenerateOptions options) {
+        return AgentScopeExecutionHost.requestDigest(
+                        "fixture", "REASONING", List.of(), List.of(), options)
+                .current();
+    }
+
     @Test
     void directModelPersistsTheFinalAnswerWithoutPersistingChunks() {
         var longText = "x".repeat(17_000);
@@ -96,12 +179,20 @@ class ModelWorkerTest {
                     @Override
                     public Flux<ChatResponse> stream(
                             List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        assertEquals(
+                                Duration.ofMillis(50),
+                                options.getExecutionConfig().getInitialBackoff());
                         return Flux.just(chunk("small-"), chunk(longText));
                     }
                 };
         var adapter =
                 AgentScopeAdapter.forReAct(
-                        binding -> ReActAgent.builder().name("agent").model(model), Map.of());
+                        binding ->
+                                ReActAgent.builder()
+                                        .name("agent")
+                                        .model(model)
+                                        .modelExecutionConfig(retry(50)),
+                        Map.of());
         try (var records = JdbcRecordStore.sqlite(directory.resolve("direct.db"))) {
             var objects = new FileObjectStore(directory.resolve("objects"));
             try (var runtime =
@@ -130,7 +221,10 @@ class ModelWorkerTest {
         var wakeups = Wakeups.local();
         var local = new AgentScopeAdapterTest.ScriptedModel(false);
         var options =
-                GenerateOptions.builder().toolChoice(new ToolChoice.Specific("lookup")).build();
+                GenerateOptions.builder()
+                        .toolChoice(new ToolChoice.Specific("lookup"))
+                        .executionConfig(retry(50))
+                        .build();
         String turnId;
         Key call;
         try (var records = JdbcRecordStore.sqlite(sqlite)) {
@@ -292,11 +386,15 @@ class ModelWorkerTest {
                 var turn = runtime.createSession(SESSION, "agent").submit("one", "hello");
                 runtime.tick(THREAD);
                 var call = ledger.ready(ROUTE, 1).get(0);
-                var lease = ledger.claim(call, "original", Duration.ofMillis(500)).orElseThrow();
+                assertTrue(
+                        ledger.claim(call, "unrelated-route", "wrong", Duration.ofSeconds(5))
+                                .isEmpty());
+                var lease =
+                        ledger.claim(call, ROUTE, "original", Duration.ofMillis(500)).orElseThrow();
                 ledger.begin(lease);
                 assertTrue(ledger.claim(call, "duplicate", Duration.ofSeconds(1)).isEmpty());
                 while (ledger.ready(ROUTE, 1).isEmpty()) Thread.sleep(10);
-                assertTrue(ledger.claim(call, "takeover", Duration.ofSeconds(1)).isEmpty());
+                assertTrue(ledger.claim(call, ROUTE, "takeover", Duration.ofSeconds(1)).isEmpty());
                 assertEquals(Status.UNKNOWN, ledger.query(call).outcome().status());
                 var error =
                         assertThrows(

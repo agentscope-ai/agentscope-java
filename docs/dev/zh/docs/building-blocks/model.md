@@ -511,6 +511,8 @@ DashScopeChatModel model =
 | Gemini | `GeminiChatFormatter` | `GeminiMultiAgentFormatter` |
 | Ollama | `OllamaChatFormatter` | `OllamaMultiAgentFormatter` |
 
+一条 `ToolResultMessage` 可以包含多个 `ToolResultBlock`。OpenAI Chat Completions、DashScope 和 Ollama 的内置格式化器会在构造请求时逐项发送工具结果，保留每个结果与原调用的对应关系。上下文和检查点仍保留原来的消息结构。使用 OpenAI Chat Completions 时，请把完整消息列表传给 `OpenAIChatFormatter.format(...)`。直接调用 `OpenAIMessageConverter.convertToMessage(...)` 只能生成一条消息，传入多个结果时会抛出 `IllegalArgumentException`。
+
 如果提供商的载荷格式不属于以上几种，开发者可以实现 `Formatter<TReq, TResp, TParams>` 接口（位于 `io.agentscope.core.formatter`），并通过同一个 `formatter(...)` 字段传入。
 
 ### 自定义模型提供商

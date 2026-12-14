@@ -19,6 +19,8 @@ import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.ThreadKey;
+import io.agentscope.durable.ModelExecutionStore;
+import io.agentscope.durable.ModelExecutions.Key;
 import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.SessionBackend.DispatchSchedule;
 import io.agentscope.durable.SessionBackend.ThreadResultDelivery;
@@ -26,6 +28,7 @@ import io.agentscope.durable.TurnDispatch;
 import io.agentscope.durable.TurnScheduler;
 import io.agentscope.durable.TurnSignal;
 import io.agentscope.durable.Wakeups;
+import io.agentscope.durable.store.RecordStore;
 import io.agentscope.extensions.durable.rocketmq.RocketMqLoop.Subscription;
 import java.time.Duration;
 import java.util.HashMap;
@@ -60,8 +63,11 @@ import org.apache.rocketmq.client.apis.producer.Producer;
 import org.apache.rocketmq.client.apis.producer.SendReceipt;
 
 /** Thread-scoped notifications, owner signals and replayable dispatch over RocketMQ LiteTopics. */
-public final class RocketMqTurnScheduler implements TurnScheduler, AutoCloseable {
+public final class RocketMqTurnScheduler
+        implements TurnScheduler, ModelExecutionStore.Notifications, AutoCloseable {
     private static final String THREAD_RESULT = "thread-result";
+    private static final String MODEL_READY = "model-ready";
+    private static final String THREAD_READY = "thread-ready";
     private static final int MAX_DEADLINES = 8192;
     private static final int MAX_IN_FLIGHT_DISPATCHES = 256;
     private static final int MAX_QUEUED_PUBLICATIONS = 2048;
@@ -84,7 +90,7 @@ public final class RocketMqTurnScheduler implements TurnScheduler, AutoCloseable
     private final LongAdder repairPublications = new LongAdder();
     private final LongAdder suppressedPublications = new LongAdder();
     private final LongAdder failedPublications = new LongAdder();
-    private final PublicationCapacity childResults =
+    private final PublicationCapacity threadNotices =
             new PublicationCapacity(MAX_IN_FLIGHT_DISPATCHES);
     private final PublicationCapacity ownerSignals =
             new PublicationCapacity(MAX_IN_FLIGHT_DISPATCHES);
@@ -363,7 +369,7 @@ public final class RocketMqTurnScheduler implements TurnScheduler, AutoCloseable
     public void threadResultReady(ThreadResultDelivery delivery) {
         var route = RocketMqLiteRouting.thread(delivery.target());
         publishNotice(
-                childResults,
+                threadNotices,
                 () ->
                         RocketMqLoop.sendAsync(
                                 provider,
@@ -382,12 +388,83 @@ public final class RocketMqTurnScheduler implements TurnScheduler, AutoCloseable
     }
 
     @Override
+    public void modelSubmitted(String route, Key key) {
+        // Model Workers share the explicit channel, using a disjoint scope from Brain owners.
+        var target = RocketMqLiteRouting.model(route);
+        publishNotice(
+                ownerSignals,
+                () ->
+                        RocketMqLoop.sendAsync(
+                                provider,
+                                producer(),
+                                topology.ownerSignal(),
+                                target,
+                                key.wakeKey(),
+                                key,
+                                null,
+                                MODEL_READY));
+    }
+
+    @Override
+    public AutoCloseable subscribeModels(
+            RecordStore records, String route, Consumer<Key> listener) {
+        var target = RocketMqLiteRouting.model(route);
+        var loop =
+                new RocketMqLoop(
+                        provider,
+                        producer(),
+                        ownerSubscription.apply(target),
+                        topology.ownerSignal(),
+                        this::report,
+                        null,
+                        records);
+        try {
+            loop.start(
+                    (payload, message) -> {
+                        if (message.getTag().filter(MODEL_READY::equals).isEmpty())
+                            throw new IllegalArgumentException("Expected a model request hint");
+                        var key = DurableJson.convert(payload, Key.class);
+                        RocketMqLiteRouting.require(message, target, key.wakeKey());
+                        listener.accept(key);
+                    },
+                    null,
+                    options.publicationRepairInterval());
+            return loop;
+        } catch (RuntimeException failure) {
+            loop.close();
+            throw failure;
+        }
+    }
+
+    @Override
     public void publish(ThreadKey key) {
-        changed(null, key);
+        // A standalone model ledger has no SessionBackend with which to reserve a dispatch.
+        // Send the exact Thread to a Brain instead of waiting for its next repair sweep.
+        local.publish(key.session());
+        var route = RocketMqLiteRouting.thread(key);
+        publishNotice(
+                threadNotices,
+                () ->
+                        RocketMqLoop.sendAsync(
+                                provider,
+                                producer(),
+                                topology.signal(),
+                                route,
+                                route,
+                                key,
+                                null,
+                                THREAD_READY));
     }
 
     @Override
     public void changed(SessionBackend backend, ThreadKey key) {
+        // Some mutations (e.g. child admission and bulk cancellation) return no schedule.
+        // Only those paths need a targeted lookup. Normal commits supply their schedule.
+        backend.dispatchSchedule(key).ifPresent(schedule -> publishSchedule(backend, schedule));
+        notifyObservers(key);
+    }
+
+    private void notifyObservers(ThreadKey key) {
         local.publish(key.session());
         if (closed || !pendingSignals.add(key)) return;
         try {
@@ -416,14 +493,19 @@ public final class RocketMqTurnScheduler implements TurnScheduler, AutoCloseable
 
     @Override
     public void controlChanged(SessionBackend backend, ThreadKey key, String turnId) {
-        backend.ownerSignal(key, turnId).ifPresent(this::publishControl);
-        changed(backend, key);
+        var owner = backend.ownerSignal(key, turnId);
+        if (owner.isPresent()) {
+            publishControl(owner.get());
+            notifyObservers(key);
+        } else {
+            changed(backend, key);
+        }
     }
 
     @Override
     public void changed(SessionBackend backend, ThreadKey key, DispatchSchedule schedule) {
         if (schedule != null) publishSchedule(backend, schedule);
-        changed(null, key);
+        notifyObservers(key);
     }
 
     @Override
@@ -553,6 +635,9 @@ public final class RocketMqTurnScheduler implements TurnScheduler, AutoCloseable
                         var thread = DurableJson.convert(payload, ThreadKey.class);
                         String route = RocketMqLiteRouting.thread(thread);
                         RocketMqLiteRouting.require(message, route, route);
+                        if (message.getTag().filter(THREAD_READY::equals).isPresent())
+                            backend.dispatchSchedule(thread)
+                                    .ifPresent(schedule -> publishSchedule(backend, schedule));
                         local.publish(thread.session());
                     },
                     () -> repair(backend),
@@ -572,13 +657,13 @@ public final class RocketMqTurnScheduler implements TurnScheduler, AutoCloseable
     @Override
     public void submitted(SessionBackend backend, ThreadKey thread, DispatchSchedule schedule) {
         publishReserved(backend, schedule, "submit");
-        changed(null, thread);
+        notifyObservers(thread);
     }
 
     @Override
     public void handedOff(SessionBackend backend, ThreadKey thread, DispatchSchedule schedule) {
         publishReserved(backend, schedule, "ready");
-        changed(null, thread);
+        notifyObservers(thread);
     }
 
     private void publishSchedule(SessionBackend backend, DispatchSchedule schedule) {
@@ -902,7 +987,7 @@ public final class RocketMqTurnScheduler implements TurnScheduler, AutoCloseable
             closed = true;
             client = producer;
         }
-        childResults.close();
+        threadNotices.close();
         ownerSignals.close();
         queueSpace.close();
         leaseRenewals.shutdownNow();

@@ -27,8 +27,8 @@ flowchart TB
 | Topic | 类型与订阅 | LiteTopic 范围 | 消息 Key |
 | --- | --- | --- | --- |
 | `durable-turn-ready` | NORMAL，共享消费 | 无，任一匹配的执行者都可尝试认领 | 由 Thread、Turn 和派发代次生成的 `dispatch.id()` |
-| `durable-turn-signal` | LITE，通配 | 目标 Thread | 普通变更使用路由值。`thread-result` 使用子 Turn ID |
-| `durable-turn-owner` | LITE，显式 | 当前执行实例的 `runnerId` | 实例路由值 |
+| `durable-turn-signal` | LITE，通配 | 目标 Thread | 普通变更和 `thread-ready` 使用路由值。`thread-result` 使用子 Turn ID |
+| `durable-turn-owner` | LITE，显式 | Brain 的 `runnerId` 或独立模型路由 | 控制提示使用实例路由值，`model-ready` 使用模型调用的 `wakeKey()` |
 | `durable-hands-commands` | LITE，通配 | Session | 一批执行请求的 `batchId` |
 | `durable-hands-controls` | LITE，通配 | Session | 取消命令的 `commandId` |
 | `durable-hands-updates` | LITE，通配 | Session 内的 `executionId` | 本批第一条更新的 `eventId` |
@@ -36,6 +36,14 @@ flowchart TB
 `RocketMqLiteRouting` 将各字段按 UTF-8 字节长度加前缀后拼接并计算摘要。Session 路由使用业务命名空间和 Session ID。Thread 或执行路由再加入相应 ID。实例路由使用固定前缀 `turn-owner` 和 `runnerId`。消费端会按负载重新校验路由与消息 Key。排查时应按表中标识关联消息，不能直接拿明文会话 ID 当 LiteTopic。
 
 普通变更提示可以让接收者刷新本地观察。子 Turn 完成时，带 `thread-result` 标签的消息把结果通知送到父 Thread。暂停、取消等控制变化还可定向通知正在执行的实例，让它尽早检查状态。即使该提示丢失，执行端续租时仍会读取控制变化。执行权始终由后端租约决定。
+
+## 哪些等待由消息结束
+
+- **远程工具和取消。** 工具派发后，Brain 等待 Hands 提交更新。取消已派发的操作时，Brain 先将取消命令和等待标记一起持久化，随即尝试发送。如果所有未完成的操作都已登记取消且能回传结果，Turn 停在 `CANCELLING`，最后一项终态更新唤醒它。确认收到取消命令、`RUNNING` 和 `UNKNOWN` 都不能代替终态。已成功的外部操作仍保留成功结果。
+- **同步子委派。** 子 Thread 入队时触发派发。父 Turn 可释放租约，等 `thread-result` 触发结果交付。独立后台任务是否唤醒父 Thread 取决于其完成通知和等待设置。
+- **独立模型执行。** 模型路由以 `model-worker` 和路由名计算摘要，与 Brain 实例路由分开。`model-ready` 只带调用身份，Worker 从账本领取原请求。结果提交后，`thread-ready` 让 Brain 只检查目标 Thread 的调度记录。普通模型直接在 Brain 推理时不经过这两个消息。
+
+需要主动查询的外部作业仍按执行器协议观察。租约到期、等待超时、发送失败和通知丢失由定时检查和到期索引补偿。
 
 ## 消息确认后，谁负责继续
 
