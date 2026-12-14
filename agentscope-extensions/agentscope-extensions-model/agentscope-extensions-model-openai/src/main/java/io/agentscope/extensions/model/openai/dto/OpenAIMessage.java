@@ -163,6 +163,33 @@ public class OpenAIMessage {
     }
 
     /**
+     * Returns a shallow copy of this message, cloning its {@code toolCalls} list and entries so
+     * callers can sanitize request-local copies without mutating the original DTO.
+     *
+     * @return copied message instance
+     */
+    public OpenAIMessage copy() {
+        OpenAIMessage copy = new OpenAIMessage();
+        copy.setRole(role);
+        copy.setContent(content);
+        copy.setName(name);
+        copy.setToolCallId(toolCallId);
+        copy.setReasoningContent(reasoningContent);
+        copy.setReasoningDetails(reasoningDetails);
+        copy.setRefusal(refusal);
+        if (toolCalls != null) {
+            List<OpenAIToolCall> copiedCalls = new java.util.ArrayList<>(toolCalls.size());
+            for (OpenAIToolCall call : toolCalls) {
+                if (call != null) {
+                    copiedCalls.add(call.copy());
+                }
+            }
+            copy.setToolCalls(copiedCalls);
+        }
+        return copy;
+    }
+
+    /**
      * Get content as String (for text-only messages).
      *
      * @return the content as String, or null if multimodal

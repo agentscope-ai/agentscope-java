@@ -17,6 +17,7 @@
 package io.agentscope.durable.agentscope;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
@@ -66,6 +67,9 @@ public final class AgentScopeToolExecutor implements Executor {
         var values = new LinkedHashMap<String, AgentTool>();
         this.bindings.forEach(
                 (name, binding) -> {
+                    if (!"native".equals(binding.target().path("kind").textValue()))
+                        throw new IllegalArgumentException(
+                                "Expected a native tool binding: " + name);
                     var tool = toolkit.getTool(name);
                     if (tool == null || toolkit.isExternalTool(name))
                         throw new IllegalArgumentException(
@@ -76,9 +80,21 @@ public final class AgentScopeToolExecutor implements Executor {
         tools = Map.copyOf(values);
     }
 
+    /** Route a registered native tool to Hands using the schema produced by its Toolkit. */
+    public static ToolBinding onHands(Toolkit toolkit, String name, String version, String route) {
+        var tool = toolkit.getTool(name);
+        if (tool == null || toolkit.isExternalTool(name))
+            throw new IllegalArgumentException("Expected a registered executable tool: " + name);
+        return binding(tool, version, route, DurableJson.value(Map.of()));
+    }
+
     public static ToolBinding binding(
             AgentTool tool, String version, String executor, JsonNode target) {
-        return new ToolBinding(tool.getName(), version, executor, schema(tool), target);
+        if (!(target instanceof ObjectNode object)
+                || object.has("kind") && !"native".equals(object.path("kind").textValue()))
+            throw new IllegalArgumentException("Expected native tool target metadata");
+        var nativeTarget = object.deepCopy().put("kind", "native");
+        return new ToolBinding(tool.getName(), version, executor, schema(tool), nativeTarget);
     }
 
     private static JsonNode schema(AgentTool tool) {
@@ -134,7 +150,8 @@ public final class AgentScopeToolExecutor implements Executor {
             throw new DurableException(
                     DurableException.Code.INCOMPATIBLE, "Native tool is unavailable");
         binding.verify(request);
-        if (toolkit.getTool(binding.name()) != tools.get(binding.name()))
+        if (toolkit.isExternalTool(binding.name())
+                || toolkit.getTool(binding.name()) != tools.get(binding.name()))
             throw new DurableException(
                     DurableException.Code.INCOMPATIBLE, "Native tool registration changed");
         verifySchema(binding, tools.get(binding.name()));

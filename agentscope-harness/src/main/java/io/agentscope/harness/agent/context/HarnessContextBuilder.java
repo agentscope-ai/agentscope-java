@@ -18,6 +18,7 @@ package io.agentscope.harness.agent.context;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.AgentExecutionHost;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.internal.PromptCacheMetadata;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
@@ -37,9 +38,11 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.ConcurrentModificationException;
 import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -319,7 +322,8 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                         .toList();
         Mono<CompactionMiddleware.Candidate> compiled;
         if (reducible && compaction != null) {
-            long requestOverhead = policy.estimator().estimate(copy(current, List.of())).tokens();
+            MessagePrices prices = new MessagePrices(policy.estimator(), before);
+            long fixedMessageTokens = prices.price(fixed);
             compiled =
                     compaction.prepareCandidate(
                             agent,
@@ -335,20 +339,11 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                                                 withRequestProjections(
                                                         copy(before, assembled), snapshot, purpose),
                                                 canonical);
-                                // Measure the complete candidate, charging fixed inputs once.
+                                // Measure the candidate's messages, charging fixed inputs once.
                                 return Math.max(
-                                        0,
-                                        policy.estimator().estimate(request).tokens()
-                                                - fixedTokens);
+                                        0, prices.price(request.messages()) - fixedMessageTokens);
                             },
-                            message ->
-                                    Math.max(
-                                            0,
-                                            policy.estimator()
-                                                            .estimate(
-                                                                    copy(before, List.of(message)))
-                                                            .tokens()
-                                                    - requestOverhead));
+                            prices::price);
         } else {
             compiled = Mono.just(new CompactionMiddleware.Candidate(current, history));
         }
@@ -519,7 +514,7 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                                             kind))
                             .build());
         }
-        return layout(copy(input, List.copyOf(messages)), canonical);
+        return layout(copy(input, List.copyOf(messages)), canonical, false);
     }
 
     private static String materialKind(ContextItem item) {
@@ -562,6 +557,11 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
      * cacheable.
      */
     private static ModelCallInput layout(ModelCallInput input, List<Msg> canonical) {
+        return layout(input, canonical, true);
+    }
+
+    private static ModelCallInput layout(
+            ModelCallInput input, List<Msg> canonical, boolean markTrailingCacheControl) {
         List<Msg> ordered = new ArrayList<>();
         List<Msg> systems =
                 input.messages().stream().filter(msg -> msg.getRole() == MsgRole.SYSTEM).toList();
@@ -640,19 +640,39 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
             }
         }
         int afterSystem = systems.isEmpty() ? 0 : 1;
+        int tailSize = deliveries.size() + state.size() + references.size();
         ordered.addAll(deliveries);
         ordered.addAll(state);
         ordered.addAll(references);
         if (catalog != null) {
             // A trailing assistant message can be interpreted as a prefill.
             int end = ordered.size();
-            ordered.add(
-                    end > 0 && ordered.get(end - 1).getRole() == MsgRole.ASSISTANT
-                            ? end
-                            : afterSystem,
-                    catalog);
+            if (end > 0 && ordered.get(end - 1).getRole() == MsgRole.ASSISTANT) {
+                ordered.add(catalog);
+                tailSize++;
+            } else {
+                ordered.add(afterSystem, catalog);
+            }
+        }
+        if (markTrailingCacheControl) {
+            ordered.subList(ordered.size() - tailSize, ordered.size())
+                    .replaceAll(HarnessContextBuilder::markTailProjection);
         }
         return copy(input, List.copyOf(ordered));
+    }
+
+    private static Msg markTailProjection(Msg msg) {
+        Map<String, Object> existing = msg.getMetadata();
+        Map<String, Object> updated =
+                existing == null ? new LinkedHashMap<>() : new LinkedHashMap<>(existing);
+        if (!updated.containsKey(MessageMetadataKeys.CACHE_CONTROL)) {
+            updated.put(MessageMetadataKeys.CACHE_CONTROL, Boolean.FALSE);
+        }
+        updated.put(PromptCacheMetadata.CACHE_CONTROL_PROJECTION, Boolean.TRUE);
+        if (updated.equals(existing)) {
+            return msg;
+        }
+        return msg.withMetadata(updated);
     }
 
     private ModelCallInput project(ModelCallInput input, ProjectionSnapshot state) {
@@ -716,6 +736,34 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                         : window > 0 ? Math.max(1, window / 50) : 1024;
         long limit = window > 0 ? Math.max(0, window - output - safety) : FALLBACK_INPUT_TOKENS;
         return policy.maxInputTokens() > 0 ? Math.min(limit, policy.maxInputTokens()) : limit;
+    }
+
+    /**
+     * Prices single messages for one preparation pass, keyed by identity: the projected instance is
+     * what was priced, so probes that reuse it share the number and a message a projection rewrote
+     * is priced again. Totals stay the same for additive estimators.
+     */
+    private static final class MessagePrices {
+
+        private final Map<Msg, Long> prices = Collections.synchronizedMap(new IdentityHashMap<>());
+        private final ContextTokenEstimator estimator;
+        private final ModelCallInput context;
+
+        MessagePrices(ContextTokenEstimator estimator, ModelCallInput context) {
+            this.estimator = estimator;
+            this.context = context;
+        }
+
+        long price(Msg message) {
+            return prices.computeIfAbsent(
+                    message, msg -> estimator.estimateMessages(copy(context, List.of(msg))));
+        }
+
+        long price(List<Msg> messages) {
+            long total = 0;
+            for (Msg message : messages) total += price(message);
+            return total;
+        }
     }
 
     private static ModelCallInput copy(ModelCallInput input, List<Msg> messages) {

@@ -34,7 +34,9 @@ import io.agentscope.core.model.ToolSchema;
 import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableRuntime;
+import io.agentscope.durable.DurableSettings;
 import io.agentscope.durable.DurableTypes.LiveEvent;
+import io.agentscope.durable.DurableTypes.RecoveryPolicy;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.DurableTypes.TurnStatus;
@@ -177,6 +179,7 @@ class ModelWorkerTest {
                                         .anyMatch(
                                                 m -> "original input".equals(m.getTextContent())));
                         assertEquals(options.getToolChoice(), prepared.getToolChoice());
+                        assertEquals(2, prepared.getExecutionConfig().getMaxAttempts());
                         return Flux.concat(
                                 Flux.just(chunk("first-")),
                                 Mono.defer(
@@ -203,7 +206,10 @@ class ModelWorkerTest {
                                             name -> {
                                                 assertEquals("fixture", name);
                                                 return provider;
-                                            }),
+                                            },
+                                            DurableSettings.builder()
+                                                    .modelRetry(new RecoveryPolicy(1, 100, 1000))
+                                                    .build()),
                                     Duration.ofSeconds(30),
                                     Duration.ofMillis(100),
                                     new ModelWorker.Previews(
@@ -237,6 +243,7 @@ class ModelWorkerTest {
                 assertEquals(
                         "first-second",
                         turn.status().output().path("content").get(0).path("text").asText());
+                assertEquals(1, turn.usage().total().calls());
                 var view = readerLedger.query(call);
                 assertEquals(Status.SUCCEEDED, view.outcome().status());
                 assertEquals(
@@ -372,6 +379,7 @@ class ModelWorkerTest {
                         "recovered",
                         turn.status().output().path("content").get(0).path("text").asText());
                 assertEquals(2, requests.get());
+                assertEquals(2, turn.usage().total().calls());
             }
         } finally {
             server.stop(0);

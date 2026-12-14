@@ -189,6 +189,262 @@ class MemoryConsolidatorCommitGateTest {
     }
 
     // ======================================================================
+    // Oversized inputs: an oversized MEMORY.md or ledger entry must not fail the merge,
+    // which is the only step that can shrink MEMORY.md again.
+    // ======================================================================
+
+    @Test
+    void oversizedMemoryAndSingleOversizedEntryAreCappedAndStillCommit() throws Exception {
+        InMemoryStore store = new InMemoryStore();
+        List<String> ns = List.of("gate-test");
+        RemoteFilesystem fs = new RemoteFilesystem(store, ns);
+        String filler = "x".repeat(MemoryConsolidator.INPUT_CAP_FLOOR_CHARS * 2);
+        seedFile(store, ns, "MEMORY.md", "# Curated\n- old fact\n" + filler + "\n- memory tail");
+        // One entry without a header: it is merged head-truncated, never left out.
+        seedDailyLedger(store, ns, "- fresh fact\n" + filler + "\n- ledger tail");
+
+        ScriptedModel model =
+                new ScriptedModel(
+                        List.of(
+                                Flux.just(
+                                        textChunk("# Curated\n- fresh fact"),
+                                        finishChunk("stop"))));
+
+        try (WorkspaceManager wsm = new WorkspaceManager(workspace, fs)) {
+            RuntimeContext rc = RuntimeContext.empty();
+            MemoryConsolidator consolidator = new MemoryConsolidator(wsm, model, 4000);
+            consolidator.consolidate(rc).block();
+
+            String userPrompt = text(model.inputs.get(0).get(1));
+            String ledger = ledgerSection(userPrompt);
+            assertTrue(userPrompt.contains("- old fact"), "MEMORY.md keeps its head");
+            assertFalse(ledger.contains("- memory tail"));
+            assertTrue(ledger.contains("- fresh fact"));
+            assertFalse(ledger.contains("- ledger tail"));
+            assertTrue(
+                    ledger.length() < MemoryConsolidator.INPUT_CAP_FLOOR_CHARS + 200,
+                    "a single oversized entry is cut to the batch cap: " + ledger.length());
+            assertEquals("# Curated\n- fresh fact", wsm.readMemoryMd(rc));
+            assertTrue(consolidator.readWatermark(rc).isAfter(Instant.EPOCH));
+        }
+    }
+
+    // ======================================================================
+    // Bounded batch: the merge consumes the oldest entries first. When the cap cuts the
+    // batch, the watermark must stay and the next run must resume with the skipped entries.
+    // ======================================================================
+
+    private static final String OLDER_DAY = LocalDate.now().minusDays(1).toString();
+
+    /** One small entry on the previous day, then three entries on today's ledger. */
+    private static void seedTwoDayBacklog(InMemoryStore store, List<String> ns) {
+        seedFile(store, ns, "memory/" + OLDER_DAY + ".md", "- fresh fact one");
+        seedDailyLedger(
+                store,
+                ns,
+                "## Memory Save — 2026-01-01T00:00:00Z\n"
+                        + "y".repeat(40_000)
+                        + "\n\n## Memory Save — 2026-01-01T01:00:00Z\n"
+                        + "z".repeat(40_000)
+                        + "\n\n## Memory Save — 2026-01-01T02:00:00Z\n- fresh fact three\n");
+    }
+
+    private static ScriptedModel twoPassModel() {
+        return new ScriptedModel(
+                List.of(
+                        Flux.just(textChunk("# Curated\n- merged batch one"), finishChunk("stop")),
+                        Flux.just(
+                                textChunk("# Curated\n- merged batch two"), finishChunk("stop"))));
+    }
+
+    private static String ledgerSection(String userPrompt) {
+        return userPrompt.substring(userPrompt.indexOf("New daily ledger entries to merge"));
+    }
+
+    @Test
+    void cutBatchKeepsTheWatermarkAndTheNextRunMergesTheSkippedEntries() throws Exception {
+        InMemoryStore store = new InMemoryStore();
+        List<String> ns = List.of("gate-test");
+        RemoteFilesystem fs = new RemoteFilesystem(store, ns);
+        seedFile(store, ns, "MEMORY.md", OLD_MEMORY);
+        seedTwoDayBacklog(store, ns);
+        ScriptedModel model = twoPassModel();
+
+        try (WorkspaceManager wsm = new WorkspaceManager(workspace, fs)) {
+            RuntimeContext rc = RuntimeContext.empty();
+            MemoryConsolidator consolidator = new MemoryConsolidator(wsm, model, 4000);
+
+            // First run: the oldest entries fill the cap; "fresh fact three" does not fit.
+            consolidator.consolidate(rc).block();
+
+            String first = ledgerSection(text(model.inputs.get(0).get(1)));
+            assertTrue(first.contains("### " + OLDER_DAY + ".md"));
+            assertTrue(first.contains("- fresh fact one"));
+            assertTrue(first.contains("yyy"));
+            assertFalse(first.contains("- fresh fact three"));
+            assertTrue(first.length() <= MemoryConsolidator.INPUT_CAP_FLOOR_CHARS);
+            assertEquals("# Curated\n- merged batch one", wsm.readMemoryMd(rc));
+            assertEquals(
+                    Instant.EPOCH,
+                    consolidator.readWatermark(rc),
+                    "a cut batch must not advance the watermark past the unmerged entries");
+            // The state keeps the watermark and, per ledger, how far it has been read.
+            String today = "memory/" + LocalDate.now() + ".md";
+            assertTrue(
+                    wsm.readMemoryFileUtf8(rc, MemoryConsolidator.STATE_REL_PATH)
+                            .startsWith(
+                                    Instant.EPOCH
+                                            + "\nmemory/"
+                                            + OLDER_DAY
+                                            + ".md\t"
+                                            + "- fresh fact one".length()
+                                            + "\n"
+                                            + today
+                                            + "\t"));
+
+            // Second run: only the skipped entry remains, so the watermark may advance.
+            consolidator.consolidate(rc).block();
+
+            String second = ledgerSection(text(model.inputs.get(1).get(1)));
+            assertFalse(second.contains("- fresh fact one"), "consumed entries are not re-sent");
+            assertFalse(second.contains("yyy"), "the cut entry itself was consumed");
+            assertFalse(second.contains(OLDER_DAY), "consumed files are not re-read");
+            assertTrue(second.contains("zzz"));
+            assertTrue(second.contains("- fresh fact three"));
+            assertEquals("# Curated\n- merged batch two", wsm.readMemoryMd(rc));
+            assertTrue(consolidator.readWatermark(rc).isAfter(Instant.EPOCH));
+        }
+    }
+
+    @Test
+    void writesToEarlierLedgersBetweenPassesAreMergedBeforeTheWatermarkAdvances() throws Exception {
+        InMemoryStore store = new InMemoryStore();
+        List<String> ns = List.of("gate-test");
+        RemoteFilesystem fs = new RemoteFilesystem(store, ns);
+        seedFile(store, ns, "MEMORY.md", OLD_MEMORY);
+        seedTwoDayBacklog(store, ns);
+        ScriptedModel model = twoPassModel();
+
+        try (WorkspaceManager wsm = new WorkspaceManager(workspace, fs)) {
+            RuntimeContext rc = RuntimeContext.empty();
+            MemoryConsolidator consolidator = new MemoryConsolidator(wsm, model, 4000);
+
+            // First run: the older ledger is consumed, the batch is cut inside today's.
+            consolidator.consolidate(rc).block();
+            assertEquals(Instant.EPOCH, consolidator.readWatermark(rc));
+
+            // Between the passes a writer on another local date appends to the already
+            // consumed ledger and creates an even earlier one.
+            seedFile(
+                    store,
+                    ns,
+                    "memory/" + OLDER_DAY + ".md",
+                    "- fresh fact one\n\n"
+                            + "## Memory Save — 2026-01-01T03:00:00Z\n"
+                            + "- late fact from another date\n");
+            String earliest = LocalDate.now().minusDays(2).toString();
+            seedFile(store, ns, "memory/" + earliest + ".md", "- fresh fact from an earlier date");
+
+            // Second run: the batch fits, so it completes — the writes in between must be
+            // merged before the watermark may move past them.
+            consolidator.consolidate(rc).block();
+
+            String second = ledgerSection(text(model.inputs.get(1).get(1)));
+            assertTrue(second.contains("- late fact from another date"));
+            assertTrue(second.contains("- fresh fact from an earlier date"));
+            assertTrue(second.contains("- fresh fact three"));
+            assertFalse(second.contains("- fresh fact one"), "consumed entries are not re-sent");
+            assertFalse(second.contains("yyy"), "consumed entries are not re-sent");
+            assertTrue(
+                    second.indexOf("- late fact from another date") < second.indexOf("zzz"),
+                    "the earlier ledger still comes first");
+            assertTrue(
+                    consolidator.readWatermark(rc).isAfter(Instant.EPOCH),
+                    "the watermark may advance once the writes between the passes are merged");
+
+            // Nothing is left pending: a third run reads no entry and calls no model.
+            consolidator.consolidate(rc).block();
+            assertEquals(2, model.inputs.size());
+        }
+    }
+
+    @Test
+    void cutBatchProgressIsVisibleThroughTheWatermarkStore() throws Exception {
+        InMemoryStore store = new InMemoryStore();
+        List<String> ns = List.of("gate-test");
+        RemoteFilesystem fs = new RemoteFilesystem(store, ns);
+        seedFile(store, ns, "MEMORY.md", OLD_MEMORY);
+        seedTwoDayBacklog(store, ns);
+        ScriptedModel model = twoPassModel();
+
+        try (WorkspaceManager wsm = new WorkspaceManager(workspace, fs)) {
+            RuntimeContext rc = RuntimeContext.empty();
+            // Watermark reads prefer the store, so the progress must travel with it.
+            MemoryConsolidator consolidator =
+                    new MemoryConsolidator(
+                            wsm,
+                            model,
+                            MemoryConsolidator.DEFAULT_CONSOLIDATION_PROMPT,
+                            4000,
+                            store);
+
+            consolidator.consolidate(rc).block();
+
+            StoreItem item = store.get(List.of("memory", "consolidation"), "watermark");
+            assertEquals(0L, ((Number) item.value().get("ts")).longValue());
+            Map<String, Integer> progress =
+                    MemoryConsolidator.Progress.parse((String) item.value().get("progress"))
+                            .consumed();
+            assertEquals(2, progress.size(), "one offset per ledger read so far");
+            assertEquals(
+                    "- fresh fact one".length(),
+                    progress.get("memory/" + OLDER_DAY + ".md"),
+                    "the fully read ledger is recorded at its end");
+            int offset = progress.get("memory/" + LocalDate.now() + ".md");
+            assertTrue(
+                    offset > 0 && offset < 40_100,
+                    "progress points at the skipped entry: " + offset);
+
+            consolidator.consolidate(rc).block();
+
+            assertTrue(
+                    ledgerSection(text(model.inputs.get(1).get(1))).contains("- fresh fact three"));
+            StoreItem advanced = store.get(List.of("memory", "consolidation"), "watermark");
+            assertTrue(((Number) advanced.value().get("ts")).longValue() > 0);
+            assertNull(advanced.value().get("progress"), "a fully merged run clears the progress");
+        }
+    }
+
+    @Test
+    void memoryWithinBodyTargetIsNotCut() throws Exception {
+        InMemoryStore store = new InMemoryStore();
+        List<String> ns = List.of("gate-test");
+        RemoteFilesystem fs = new RemoteFilesystem(store, ns);
+        // Above the floor, but inside a 30k-token body target (120k chars).
+        String memory =
+                "# Curated\n" + "x".repeat(MemoryConsolidator.INPUT_CAP_FLOOR_CHARS + 1_000);
+        seedFile(store, ns, "MEMORY.md", memory);
+        seedDailyLedger(store, ns, "- fresh fact");
+
+        ScriptedModel model =
+                new ScriptedModel(
+                        List.of(
+                                Flux.just(
+                                        textChunk("# Curated\n- fresh fact"),
+                                        finishChunk("stop"))));
+
+        try (WorkspaceManager wsm = new WorkspaceManager(workspace, fs)) {
+            new MemoryConsolidator(wsm, model, 30_000).consolidate(RuntimeContext.empty()).block();
+        }
+
+        assertTrue(text(model.inputs.get(0).get(1)).contains(memory));
+    }
+
+    private static String text(Msg message) {
+        return ((TextBlock) message.getContent().get(0)).getText();
+    }
+
+    // ======================================================================
     // Tool-call / mixed output is not a valid MEMORY.md body: refused.
     // ======================================================================
 

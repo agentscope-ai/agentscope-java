@@ -61,7 +61,6 @@ import io.agentscope.core.middleware.MiddlewareBase;
 import io.agentscope.core.middleware.ModelCallInput;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.ChatUsage;
-import io.agentscope.core.model.ExecutionConfig;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ModelUtils;
@@ -85,6 +84,7 @@ import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableMessages;
 import io.agentscope.durable.DurableProtocol;
 import io.agentscope.durable.DurableRuntime;
+import io.agentscope.durable.DurableSettings;
 import io.agentscope.durable.DurableTurn;
 import io.agentscope.durable.DurableTypes.BlockerKind;
 import io.agentscope.durable.DurableTypes.Commit;
@@ -106,6 +106,7 @@ import io.agentscope.durable.DurableTypes.StepPhase;
 import io.agentscope.durable.DurableTypes.ThreadBinding;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.DurableTypes.ThreadSpec;
+import io.agentscope.durable.DurableTypes.TokenUsage;
 import io.agentscope.durable.DurableTypes.ToolExecutionStatus;
 import io.agentscope.durable.DurableTypes.TurnBlocker;
 import io.agentscope.durable.DurableTypes.TurnStatus;
@@ -121,6 +122,8 @@ import io.agentscope.durable.SessionBackend.DispatchSchedule;
 import io.agentscope.durable.SessionEventClient;
 import io.agentscope.durable.SessionStreamEvent;
 import io.agentscope.durable.SessionStreamEvent.SnapshotReset;
+import io.agentscope.durable.ThreadState;
+import io.agentscope.durable.ToolBinding;
 import io.agentscope.durable.TransactionalSessionBackend;
 import io.agentscope.durable.TurnScheduler;
 import io.agentscope.durable.Wakeups;
@@ -131,7 +134,9 @@ import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
 import io.agentscope.extensions.durable.jdbc.LocalBackend;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
+import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.subagent.SubagentDeclaration;
+import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -211,6 +216,58 @@ class AgentScopeAdapterTest {
         }
     }
 
+    @Test
+    void nativeEvidenceCheckRequiresMatchingIndependentEvidence() {
+        var original = ToolUseBlock.builder().id("call").name("charge").input(Map.of()).build();
+        var dispatch =
+                new NativeToolRecovery.Dispatch(
+                        new ThreadKey(new SessionKey("app", "session"), "thread"),
+                        "turn",
+                        "action",
+                        original,
+                        NativeToolRecovery.Replay.NEVER);
+        var check =
+                new NativeToolRecovery.ModelCheck(
+                        new ScriptedModel(false),
+                        (operation, hint) -> {
+                            throw new AssertionError(
+                                    "A prose response must not trigger evidence lookup");
+                        });
+        assertTrue(check.check(dispatch).isEmpty());
+
+        var model = org.mockito.Mockito.mock(Model.class);
+        var query =
+                ToolUseBlock.builder()
+                        .id("lookup")
+                        .name("verify_outcome")
+                        .input(Map.of("hint", "receipt"))
+                        .build();
+        doReturn(Flux.just(ChatResponse.builder().content(List.of(query)).build()))
+                .when(model)
+                .stream(any(), any(), any());
+        var wrongReceipt =
+                new NativeToolRecovery.Evidence(
+                        "receipt-1",
+                        ToolResultBlock.success("ok").withIdAndName("another-call", "charge"));
+        var lookups = new AtomicInteger();
+        check =
+                new NativeToolRecovery.ModelCheck(
+                        model,
+                        (operation, hint) -> {
+                            assertEquals(dispatch, operation);
+                            assertEquals("receipt", hint);
+                            lookups.incrementAndGet();
+                            return java.util.Optional.of(wrongReceipt);
+                        });
+        assertTrue(check.check(dispatch).isEmpty());
+        assertEquals(1, lookups.get());
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        new NativeToolRecovery.Evidence(
+                                "receipt-1", ToolResultBlock.text("still running")));
+    }
+
     AgentScopeAdapter adapter(Model model, PermissionMode mode, Map<String, String> bindings) {
         return AgentScopeAdapter.forReAct(
                 binding -> {
@@ -266,6 +323,146 @@ class AgentScopeAdapterTest {
                         .pollInterval(Duration.ofMillis(1));
         if (executor != null) builder.executor("jobs", executor);
         return builder.build();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void replacementEnforcesTurnBudgetBeforeTheNextCall(boolean byTokens) {
+        var source = new ScriptedModel(true);
+        var settings = DurableSettings.builder().modelRetry(new RecoveryPolicy(1, 50, 200));
+        if (byTokens) settings.maxTokensPerTurn(8);
+        else settings.maxModelCallsPerTurn(1);
+        var policy = settings.build();
+        var thread = new ThreadKey(key, "main");
+        Model model =
+                new Model() {
+                    public String getModelName() {
+                        return source.getModelName();
+                    }
+
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        assertEquals(2, options.getExecutionConfig().getMaxAttempts());
+                        assertEquals(
+                                Duration.ofMillis(50),
+                                options.getExecutionConfig().getInitialBackoff());
+                        return source.stream(messages, tools, options)
+                                .map(
+                                        response ->
+                                                ChatResponse.builder()
+                                                        .content(response.getContent())
+                                                        .usage(new ChatUsage(7, 3, 0))
+                                                        .build());
+                    }
+                };
+        var adapter = adapter(model, PermissionMode.BYPASS, Map.of());
+        try (var backend = LocalBackend.open(directory.resolve("budget"))) {
+            String id;
+            try (var first =
+                    DurableRuntime.builder()
+                            .backend(backend)
+                            .harness("agent", "v1", adapter)
+                            .settings(policy)
+                            .build()) {
+                var turn = first.createSession(key, "agent").submit("first", "perform job");
+                first.tick(thread);
+                assertEquals(TurnStatus.WAITING, turn.status().status());
+                assertTrue(policy.remaining(turn.usage()).exhausted());
+                assertEquals(10, turn.usage().total().knownTokens());
+                id = turn.turnId();
+                turn.respond(
+                        "manual",
+                        turn.pendingInteractions().get(0).id(),
+                        DurableJson.value("done"));
+            }
+            try (var next =
+                    DurableRuntime.builder()
+                            .backend(backend)
+                            .harness("agent", "v1", adapter)
+                            .settings(
+                                    k -> {
+                                        assertEquals(thread, k);
+                                        return policy;
+                                    })
+                            .build()) {
+                var session = next.getSession(key);
+                var turn = session.getTurn(id);
+                next.tick(thread);
+                assertEquals(TurnStatus.FAILED, turn.status().status());
+                assertTrue(
+                        turn.status()
+                                .error()
+                                .contains(byTokens ? "maxTokensPerTurn" : "maxModelCallsPerTurn"));
+                assertEquals(1, source.inputs.size());
+                assertEquals(1, session.usage().total().calls());
+                assertEquals(1, turn.usage().tools().get("job").calls());
+                assertEquals(0, turn.usage().tools().get("job").reports());
+                var second = session.submit("second", "continue");
+                next.tick(thread);
+                assertEquals(1, second.usage().total().calls());
+                assertEquals(2, session.usage().total().calls());
+            }
+        }
+    }
+
+    @Test
+    void harnessCompactionAndReasoningAreAccountedSeparatelyAcrossHosts() {
+        var reasoning = new ScriptedModel(false);
+        var summary = new ScriptedModel(false);
+        var adapter =
+                AgentScopeAdapter.forHarness(
+                        binding ->
+                                HarnessAgent.builder()
+                                        .name("compact")
+                                        .model(reasoning)
+                                        .workspace(directory)
+                                        .abstractFilesystem(
+                                                new RemoteFilesystem(
+                                                        binding.workspace(), List.of("workspace")))
+                                        .compaction(
+                                                CompactionConfig.builder()
+                                                        .model(summary)
+                                                        .triggerMessages(3)
+                                                        .keepTokens(0)
+                                                        .keepMessages(1)
+                                                        .build()),
+                        List.of());
+        var thread = new ThreadKey(key, "main");
+        try (var backend = LocalBackend.open(directory.resolve("compaction"))) {
+            try (var first = runtime(backend, adapter, null)) {
+                var initial =
+                        first.createSession(key, "agent").submit("one", "first topic ".repeat(500));
+                first.tick(thread);
+                assertEquals(TurnStatus.SUCCEEDED, initial.status().status());
+                assertEquals(1, initial.usage().total().calls());
+            }
+            try (var next = runtime(backend, adapter, null)) {
+                var session = next.getSession(key);
+                var followUp = session.submit("two", "latest request");
+                next.tick(thread);
+                assertNull(next.lastFailure(thread));
+                assertEquals(TurnStatus.SUCCEEDED, followUp.status().status());
+                assertEquals(1, summary.inputs.size());
+                assertTrue(
+                        reasoning.inputs.get(1).stream()
+                                .anyMatch(
+                                        message ->
+                                                "__compaction_summary__"
+                                                        .equals(message.getName())));
+                assertTrue(
+                        reasoning.inputs.get(1).stream()
+                                .anyMatch(
+                                        message ->
+                                                "latest request".equals(message.getTextContent())));
+                assertEquals(2, followUp.usage().total().calls());
+                assertEquals(3, session.usage().total().calls());
+                assertEquals(
+                        1,
+                        followUp.usage().models().stream()
+                                .filter(m -> m.purpose().equals("SUMMARY"))
+                                .count());
+            }
+        }
     }
 
     @Test
@@ -403,6 +600,9 @@ class AgentScopeAdapterTest {
                 assertEquals(0, localCalls.get());
                 assertEquals(1, childModel.inputs.size());
                 assertEquals(2, parentModel.inputs.size());
+                var session = replacement.getSession(key);
+                assertEquals(2, session.mainThread().usage().total().calls());
+                assertEquals(3, session.usage().total().calls());
                 assertEquals(1, backend.sessions(null, 100).size());
                 assertEquals(2, backend.threads(key, null, 100).items().size());
             }
@@ -426,15 +626,7 @@ class AgentScopeAdapterTest {
 
                     public Flux<ChatResponse> stream(
                             List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
-                        var config =
-                                GenerateOptions.builder()
-                                        .executionConfig(
-                                                ExecutionConfig.builder()
-                                                        .maxAttempts(2)
-                                                        .initialBackoff(Duration.ofMillis(1))
-                                                        .maxBackoff(Duration.ofMillis(1))
-                                                        .build())
-                                        .build();
+                        assertEquals(2, options.getExecutionConfig().getMaxAttempts());
                         return ModelUtils.applyTimeoutAndRetry(
                                 Flux.defer(
                                         () -> {
@@ -448,8 +640,8 @@ class AgentScopeAdapterTest {
                                                                                         4, 1, 0))
                                                                         .build()),
                                                         Flux.error(
-                                                                new IllegalStateException(
-                                                                        "retry once")));
+                                                                new HttpTransportException(
+                                                                        "retry once", 503, "")));
                                             var usage =
                                                     ChatResponse.builder()
                                                             .content(List.of())
@@ -469,15 +661,27 @@ class AgentScopeAdapterTest {
                                                                                     .build()))
                                                             .build());
                                         }),
-                                config,
-                                config,
+                                options,
+                                null,
                                 "fixture",
                                 "test");
                     }
                 };
+        var policy =
+                DurableSettings.builder()
+                        .modelRetry(new RecoveryPolicy(1, 1, 1))
+                        .maxModelCallsPerTurn(1)
+                        .build();
         try (var backend = LocalBackend.open(directory.resolve("usage"));
                 var runtime =
-                        runtime(backend, adapter(model, PermissionMode.BYPASS, Map.of()), null)) {
+                        DurableRuntime.builder()
+                                .backend(backend)
+                                .harness(
+                                        "agent",
+                                        "v1",
+                                        adapter(model, PermissionMode.BYPASS, Map.of()))
+                                .settings(policy)
+                                .build()) {
             var turn = runtime.createSession(key, "agent").submit("request", "hello");
             runtime.tick(new ThreadKey(key, "main"));
             assertNull(runtime.lastFailure(new ThreadKey(key, "main")));
@@ -495,6 +699,21 @@ class AgentScopeAdapterTest {
             assertEquals(finalUsage ? 14L : 4L, call.usage().inputTokens());
             assertFalse(call.usageComplete(), "Failed attempts cannot declare complete accounting");
             assertEquals(finalUsage, call.requests().get(1).usageComplete());
+            var usage = turn.usage();
+            assertEquals(1, usage.total().calls());
+            assertEquals(2, usage.total().requests());
+            assertEquals(1, usage.total().retries());
+            assertFalse(usage.total().complete());
+            assertEquals(finalUsage ? 20 : 5, usage.total().knownTokens());
+            assertEquals("test", usage.models().get(0).provider());
+            assertEquals(usage.total(), usage.models().get(0).usage());
+            assertEquals(
+                    0,
+                    new BigDecimal(finalUsage ? "0.000026" : "0.000006")
+                            .compareTo(
+                                    usage.total()
+                                            .estimateCost(BigDecimal.ONE, BigDecimal.valueOf(2))));
+            assertEquals(usage, runtime.getSession(key).usage());
             if (!finalUsage) assertNull(call.requests().get(1).usage());
             assertEquals(call, turn.getModelCall(run.runId(), call.modelCallId()));
             assertEquals(calls, turn.listModelCalls(run.runId(), call.stepId(), null, 10).items());
@@ -522,6 +741,60 @@ class AgentScopeAdapterTest {
                 assertFalse(
                         fact.path(ModelCapture.OUTCOME).has("usage"),
                         "Replay must not inherit usage from a failed transport attempt");
+            }
+        }
+    }
+
+    @Test
+    void inFlightModelReusesProviderKeyAcrossTakeover() throws Exception {
+        var calls = new CopyOnWriteArrayList<String>();
+        Model model =
+                new Model() {
+                    public String getModelName() {
+                        return "counting";
+                    }
+
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        calls.add(options.getAdditionalHeaders().get("Idempotency-Key"));
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .content(List.of(TextBlock.builder().text("done").build()))
+                                        .build());
+                    }
+                };
+        var thread = new ThreadKey(key, "main");
+        try (var storage = LocalBackend.open(directory.resolve("in-flight-model"))) {
+            var interrupted = spy(storage);
+            doAnswer(
+                            invocation -> {
+                                if (!calls.isEmpty())
+                                    throw new DurableException(
+                                            DurableException.Code.UNAVAILABLE,
+                                            "Interrupted after provider admission");
+                                return invocation.callRealMethod();
+                            })
+                    .when(interrupted)
+                    .commit(any(), any());
+            String turn;
+            try (var runtime =
+                    runtime(interrupted, adapter(model, PermissionMode.BYPASS, Map.of()), null)) {
+                turn = runtime.createSession(key, "agent").submit("one", "hello").turnId();
+                runtime.tick(thread);
+                assertEquals(1, calls.size());
+            }
+            Thread.sleep(5);
+            try (var runtime =
+                    runtime(storage, adapter(model, PermissionMode.BYPASS, Map.of()), null)) {
+                runtime.tick(thread);
+                assertEquals(TurnStatus.SUCCEEDED, storage.turn(thread, turn).status());
+                assertEquals(2, calls.size());
+                assertNotNull(calls.get(0));
+                assertEquals(calls.get(0), calls.get(1));
+                runtime.getSession(key).submit("two", "hello");
+                runtime.tick(thread);
+                assertEquals(3, calls.size());
+                assertFalse(calls.get(0).equals(calls.get(2)));
             }
         }
     }
@@ -595,8 +868,9 @@ class AgentScopeAdapterTest {
         }
     }
 
-    @Test
-    void completedModelSurvivesCrashBeforeStateApplication() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void completedModelSurvivesCrashBeforeFinalization(boolean checkpointAnswer) throws Exception {
         var model = new ScriptedModel(false);
         var crash = new AtomicBoolean();
         var armed = new AtomicBoolean();
@@ -615,8 +889,20 @@ class AgentScopeAdapterTest {
                                                                             JournalEvent.class))
                                                     .anyMatch(
                                                             event ->
-                                                                    event.type()
-                                                                            .equals("model/end"));
+                                                                    checkpointAnswer
+                                                                            ? "state/checkpoint"
+                                                                                            .equals(
+                                                                                                    event
+                                                                                                            .type())
+                                                                                    && "state_save"
+                                                                                            .equals(
+                                                                                                    event.data()
+                                                                                                            .get(
+                                                                                                                    "reason"))
+                                                                            : "model/end"
+                                                                                    .equals(
+                                                                                            event
+                                                                                                    .type()));
                                     if (armed.get()) {
                                         crash.set(true);
                                         throw new DurableException(
@@ -652,6 +938,7 @@ class AgentScopeAdapterTest {
                         1,
                         model.inputs.size(),
                         "Persisted model outcome must replay before another provider call");
+                assertEquals(1, runtime.getSession(key).getTurn(turn).usage().total().calls());
                 var publicMessages = storage.snapshot(key).projection().path("messages");
                 assertEquals(2, publicMessages.size(), "One user input and one logical answer");
                 var answer =
@@ -668,7 +955,9 @@ class AgentScopeAdapterTest {
                 assertEquals("done", answer.path("text").asText());
                 assertEquals(1, answer.path("attempt").asLong());
                 assertEquals(
-                        1, answer.path("revision").asLong(), "Replay replaces the partial stream");
+                        checkpointAnswer ? 0 : 1,
+                        answer.path("revision").asLong(),
+                        "A completed answer keeps its revision while replay replaces a preview");
                 var projection = new EventProjection(key);
                 for (var event : storage.events(key, null, 1000).events()) projection.accept(event);
                 assertEquals(
@@ -838,6 +1127,14 @@ class AgentScopeAdapterTest {
                         2,
                         calls.get(),
                         "The recorded primary and memory model outcomes must not repeat");
+                var usage = recovered.getSession(key).getTurn(turn).usage();
+                assertEquals(2, usage.total().calls());
+                assertEquals(
+                        1,
+                        usage.models().stream()
+                                .filter(m -> "SUMMARY".equals(m.purpose()))
+                                .mapToLong(m -> m.usage().calls())
+                                .sum());
             }
         }
     }
@@ -2326,14 +2623,31 @@ class AgentScopeAdapterTest {
         }
         var reopened = new TransactionalSessionBackend(JdbcRecordStore.sqlite(file));
         var model = new ScriptedModel(false);
+        var reads = new CopyOnWriteArrayList<Long>();
+        var observed =
+                (SessionBackend)
+                        java.lang.reflect.Proxy.newProxyInstance(
+                                SessionBackend.class.getClassLoader(),
+                                new Class<?>[] {SessionBackend.class},
+                                (proxy, method, args) -> {
+                                    if ("replayJournal".equals(method.getName()))
+                                        reads.add((Long) args[2]);
+                                    try {
+                                        return method.invoke(reopened, args);
+                                    } catch (java.lang.reflect.InvocationTargetException error) {
+                                        throw error.getCause();
+                                    }
+                                });
         try (var runtime =
-                runtime(reopened, adapter(model, PermissionMode.BYPASS, Map.of()), null)) {
+                runtime(observed, adapter(model, PermissionMode.BYPASS, Map.of()), null)) {
             var turn = runtime.getSession(key).submit("two", "continue");
             runtime.tick(new ThreadKey(key, "main"));
             assertNull(runtime.lastFailure(new ThreadKey(key, "main")));
             assertEquals(
                     TurnStatus.SUCCEEDED,
                     reopened.turn(new ThreadKey(key, "main"), turn.turnId()).status());
+            assertFalse(reads.isEmpty());
+            assertTrue(reads.stream().allMatch(after -> after > 0), reads.toString());
             assertTrue(
                     model.inputs.get(0).stream()
                             .anyMatch(m -> m.getTextContent().contains("remember this")));
@@ -2576,6 +2890,303 @@ class AgentScopeAdapterTest {
                 assertEquals(TurnStatus.WAITING, next.status().status());
                 assertEquals(3, reasoning.get());
                 assertEquals(1, summaries.get());
+            }
+        }
+    }
+
+    @Test
+    void recoverableToolWaitsAcrossOwnersAndAppliesCommittedResultOnce() {
+        var model = new ScriptedModel(true);
+        var state = ThreadState.defineState("receipt", "1", String.class, "new");
+        var entries = new ArrayList<String>();
+        var schema =
+                ToolSchema.builder()
+                        .name("job")
+                        .description("Track a receipt")
+                        .parameters(Map.of("type", "object"))
+                        .build();
+        var definition =
+                DurableTool.defineTask(
+                        "receipt-tracking",
+                        "1",
+                        ctx -> {
+                            entries.add(ctx.phase());
+                            assertEquals(7, ctx.arguments().required("value").asInt());
+                            if (ctx.phase().equals("start")) {
+                                var old = ctx.state(state);
+                                ctx.write(state, old.revision(), "waiting");
+                                return DurableTool.await(
+                                        "verify", "R42", "x.receipt.R42", ctx.now() + 120000);
+                            }
+                            assertEquals("R42", ctx.checkpoint().asText());
+                            assertEquals("callback", ctx.signal().id());
+                            assertFalse(ctx.timedOut());
+                            ctx.write(state, ctx.state(state).revision(), "verified");
+                            return DurableTool.complete("verified R42");
+                        });
+        var tool = DurableTool.defineTool(schema, definition);
+        var adapter =
+                AgentScopeAdapter.forReAct(
+                                binding ->
+                                        ReActAgent.builder()
+                                                .name("tracker")
+                                                .model(model)
+                                                .permissionContext(
+                                                        PermissionContextState.builder()
+                                                                .mode(PermissionMode.BYPASS)
+                                                                .build()),
+                                Map.of())
+                        .withDurableTools(tool);
+        var keyThread = new ThreadKey(key, "main");
+        String turnId;
+        try (var backend = LocalBackend.open(directory.resolve("phase-tools"))) {
+            try (var host = runtime(backend, adapter, null)) {
+                var session = host.createSession(key, "agent");
+                var turn = session.submit("question", "track R42");
+                turnId = turn.turnId();
+                host.tick(keyThread);
+                assertNull(host.lastFailure(keyThread));
+                host.tick(keyThread);
+                assertNull(host.lastFailure(keyThread));
+                assertEquals(TurnStatus.WAITING, turn.status().status());
+                assertEquals("verify", turn.taskGraph().tools().get(0).phase());
+                assertEquals(
+                        new ThreadState.Value<>(1L, "waiting"),
+                        session.getThread("main").state(state));
+                turn.pause("hold");
+                assertEquals(TurnStatus.PAUSED, turn.status().status());
+                turn.signal("callback", "x.receipt.R42", DurableJson.value(true));
+                host.tick(keyThread);
+                assertEquals(List.of("start"), entries);
+                turn.resume("release", turn.status().revision());
+            }
+            try (var host = runtime(backend, adapter, null)) {
+                host.tick(keyThread);
+                assertNull(host.lastFailure(keyThread));
+                assertEquals(List.of("start", "verify"), entries);
+                assertEquals(
+                        new ThreadState.Value<>(2L, "verified"),
+                        host.getSession(key).getThread("main").state(state));
+                assertEquals(1, model.inputs.size());
+            }
+            try (var host = runtime(backend, adapter, null)) {
+                host.tick(keyThread);
+                assertNull(host.lastFailure(keyThread));
+                var turn = host.getSession(key).getTurn(turnId);
+                assertEquals(TurnStatus.SUCCEEDED, turn.status().status());
+                var graph = turn.taskGraph();
+                assertEquals(2, graph.models().size());
+                assertEquals(1, graph.tools().size());
+                assertTrue(graph.tools().get(0).applied());
+                assertNotNull(graph.tools().get(0).origin());
+                assertNotNull(graph.tools().get(0).appliedAt());
+                assertTrue(graph.blockers().isEmpty());
+                assertEquals(2, model.inputs.size());
+                assertEquals(List.of("start", "verify"), entries);
+            }
+        }
+    }
+
+    @Test
+    void earlySignalWaitsForApprovalAndAnIncompatibleHostCannotRunThePhase() {
+        var model = new ScriptedModel(true);
+        var schema =
+                ToolSchema.builder()
+                        .name("job")
+                        .description("track")
+                        .parameters(Map.of("type", "object"))
+                        .build();
+        var phases = new ArrayList<String>();
+        var tool =
+                DurableTool.defineTool(
+                        schema,
+                        "1",
+                        ctx -> {
+                            phases.add(ctx.phase());
+                            if (ctx.phase().equals("start"))
+                                return DurableTool.await("verify", "R42", "x.receipt", ctx.now());
+                            assertEquals("early", ctx.signal().id());
+                            assertFalse(ctx.timedOut());
+                            return DurableTool.complete("verified");
+                        });
+        var base =
+                AgentScopeAdapter.forReAct(
+                        binding ->
+                                ReActAgent.builder()
+                                        .name("tracker")
+                                        .model(model)
+                                        .permissionContext(
+                                                PermissionContextState.builder()
+                                                        .mode(PermissionMode.DEFAULT)
+                                                        .addAskRule(
+                                                                "job",
+                                                                new PermissionRule(
+                                                                        "job",
+                                                                        null,
+                                                                        PermissionBehavior.ASK,
+                                                                        "confirm"))
+                                                        .build()),
+                        Map.of());
+        var thread = new ThreadKey(key, "main");
+        try (var backend = LocalBackend.open(directory.resolve("phase-approval"))) {
+            String turnId;
+            try (var run = runtime(backend, base.withDurableTools(tool), null)) {
+                var turn = run.createSession(key, "agent").submit("ask", "track");
+                turnId = turn.turnId();
+                run.tick(thread);
+                assertEquals("confirmation", turn.pendingInteractions().get(0).kind());
+                turn.signal("early", "x.receipt", DurableJson.value(true));
+                assertTrue(phases.isEmpty());
+                turn.respond("approve", turn.pendingInteractions().get(0).id(), true);
+                run.tick(thread);
+                assertNull(run.lastFailure(thread));
+                assertTrue(turn.pendingInteractions().get(0).automatic());
+                assertThrows(
+                        DurableException.class,
+                        () ->
+                                turn.respondTool(
+                                        "override",
+                                        turn.pendingInteractions().get(0).id(),
+                                        new DurableMessages.ToolResponse(
+                                                false,
+                                                List.of(new DurableMessages.Text("invalid")))));
+            }
+            var incompatible =
+                    DurableTool.defineTool(
+                            schema,
+                            "2",
+                            ctx -> {
+                                throw new AssertionError("unapproved definition");
+                            });
+            try (var run = runtime(backend, base.withDurableTools(incompatible), null)) {
+                run.tick(thread);
+                assertEquals(
+                        DurableException.Code.INCOMPATIBLE,
+                        assertInstanceOf(DurableException.class, run.lastFailure(thread)).code());
+                assertTrue(phases.isEmpty());
+            }
+            try (var run = runtime(backend, base.withDurableTools(tool), null)) {
+                var turn = run.getSession(key).getTurn(turnId);
+                run.start();
+                var result = turn.await(TURN_DEADLINE).toCompletableFuture().join();
+                assertEquals(TurnStatus.SUCCEEDED, result.status(), result.error());
+                assertEquals(List.of("start", "verify"), phases);
+            }
+        }
+    }
+
+    @Test
+    void timedOutToolCommitsChildIntentAndConsumesItsResultAcrossOwners() {
+        var model = new ScriptedModel(true);
+        var schema =
+                ToolSchema.builder()
+                        .name("job")
+                        .description("Track")
+                        .parameters(Map.of("type", "object"))
+                        .build();
+        var lookup =
+                new ToolBinding(
+                        "lookup",
+                        "1",
+                        "jobs",
+                        DurableJson.value(
+                                Map.of("name", "lookup", "parameters", Map.of("type", "object"))),
+                        DurableJson.value(Map.of()));
+        var stages = new ArrayList<String>();
+        var tool =
+                DurableTool.defineTool(
+                        schema,
+                        DurableTool.defineTask(
+                                "track",
+                                "1",
+                                ctx -> {
+                                    stages.add(ctx.phase());
+                                    return switch (ctx.phase()) {
+                                        case "start" ->
+                                                DurableTool.await(
+                                                        "timeout", "R42", "x.receipt", ctx.now());
+                                        case "timeout" -> {
+                                            assertTrue(ctx.timedOut());
+                                            assertNull(ctx.signal());
+                                            yield DurableTool.call(
+                                                    "report",
+                                                    ctx.checkpoint(),
+                                                    "lookup-order",
+                                                    "lookup",
+                                                    Map.of("order", ctx.checkpoint().asText()));
+                                        }
+                                        case "report" -> {
+                                            assertEquals("paid", ctx.execution().result().asText());
+                                            yield DurableTool.complete("paid");
+                                        }
+                                        default -> throw new AssertionError(ctx.phase());
+                                    };
+                                }),
+                        lookup);
+        var adapter =
+                AgentScopeAdapter.forReAct(
+                                binding ->
+                                        ReActAgent.builder()
+                                                .name("tracker")
+                                                .model(model)
+                                                .permissionContext(
+                                                        PermissionContextState.builder()
+                                                                .mode(PermissionMode.BYPASS)
+                                                                .build()),
+                                Map.of())
+                        .withDurableTools(tool);
+        var starts = new AtomicInteger();
+        var executor =
+                new Executor() {
+                    public Capabilities capabilities() {
+                        return new Capabilities(true, true, true);
+                    }
+
+                    public ExecutionResult startExecution(ExecutionRequest request) {
+                        lookup.verify(request);
+                        assertEquals("R42", request.call().arguments().required("order").asText());
+                        starts.incrementAndGet();
+                        return new ExecutionResult(
+                                ExecutionState.SUCCEEDED,
+                                request.executionId(),
+                                DurableJson.value("paid"),
+                                null);
+                    }
+
+                    public ExecutionResult query(ExecutionRequest request, String handle) {
+                        throw new AssertionError();
+                    }
+
+                    public ExecutionResult cancel(ExecutionRequest request, String handle) {
+                        throw new AssertionError();
+                    }
+                };
+        try (var backend = LocalBackend.open(directory.resolve("phase-operation"))) {
+            var thread = new ThreadKey(key, "main");
+            String turnId;
+            try (var host = runtime(backend, adapter, executor)) {
+                var turn = host.createSession(key, "agent").submit("question", "track R42");
+                turnId = turn.turnId();
+                for (int i = 0; i < 3; i++) {
+                    host.tick(thread);
+                    assertNull(host.lastFailure(thread));
+                }
+                assertEquals(List.of("start", "timeout"), stages);
+                assertEquals(0, starts.get());
+                assertTrue(
+                        turn.taskGraph().tools().stream()
+                                .anyMatch(child -> "call-1".equals(child.parentCallId())));
+            }
+            try (var replacement = runtime(backend, adapter, executor)) {
+                var turn = replacement.getSession(key).getTurn(turnId);
+                for (int i = 0; i < 5 && !turn.status().status().terminal(); i++) {
+                    replacement.tick(thread);
+                    assertNull(replacement.lastFailure(thread));
+                }
+                assertEquals(TurnStatus.SUCCEEDED, turn.status().status());
+                assertEquals(1, starts.get());
+                assertEquals(List.of("start", "timeout", "report"), stages);
+                assertTrue(turn.taskGraph().tools().stream().allMatch(t -> t.applied()));
             }
         }
     }
@@ -4091,7 +4702,13 @@ class AgentScopeAdapterTest {
                                                             "verification/result",
                                                             Map.of("verification", report));
                                             return Mono.just(
-                                                    ToolResultBlock.text("artifact generated"));
+                                                    ToolResultBlock.text("artifact generated")
+                                                            .withMetadata(
+                                                                    Map.of(
+                                                                            "durable.usage",
+                                                                            new TokenUsage(
+                                                                                    12L, 3L,
+                                                                                    Map.of()))));
                                         }
                                     });
                             return ReActAgent.builder()
@@ -4123,6 +4740,16 @@ class AgentScopeAdapterTest {
                             "artifact@3",
                             123);
             assertEquals(List.of(check), turn.progress().verifications());
+            var usage = turn.usage();
+            assertEquals(0, usage.total().knownTokens());
+            var job = usage.tools().get("job");
+            assertEquals(1, job.calls());
+            assertEquals(1, job.reports());
+            assertEquals(12, job.tokens().inputTokens());
+            assertEquals(job, session.usage().tools().get("job"));
+            assertEquals(
+                    job,
+                    turn.usage(turn.listRuns(null, 1).items().get(0).runId()).tools().get("job"));
             var events =
                     session.listEvents(null, 200).events().stream()
                             .filter(event -> event.type().equals(VerificationView.EVENT_TYPE))
@@ -4294,6 +4921,16 @@ class AgentScopeAdapterTest {
             assertEquals(
                     TurnStatus.CANCELLED,
                     backend.turn(new ThreadKey(key, "main"), turn.turnId()).status());
+            var thread = new ThreadKey(key, "main");
+            var checkpoints = backend.checkpoints(thread, 0, 1000);
+            long position = Long.parseLong(checkpoints.get(checkpoints.size() - 1).position());
+            var checkpoint = backend.checkpoint(thread, position);
+            assertTrue(checkpoint.settled());
+            long cursor = checkpoint.journalAnchor() - 1;
+            assertTrue(cursor > 0);
+            var first = backend.checkpointJournal(thread, position, cursor, 1).get(0);
+            assertEquals("state/checkpoint", first.required("type").asText());
+            assertEquals(turn.turnId(), first.required("turnId").asText());
         }
         var nextModel = new ScriptedModel(false);
         try (var runtime =

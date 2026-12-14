@@ -74,21 +74,49 @@ ReActAgent agent =
 
 ## 内置 Middleware
 
+使用 `ReActAgent` 时，`agentscope-core` 提供以下 6 个内置中间件。
+
+| 中间件 | 用途 | 启用方式 |
+| --- | --- | --- |
+| `GracefulShutdownMiddleware` | 在推理或工具执行结束后检查停机请求，让 Agent 可以在阶段之间停止。 | 框架自动安装。 |
+| `TaskReminderMiddleware` | 让模型看到当前待办事项或候选需求。 | 开启 `enableTaskList(true)` 或 `enableTaskRequirements(true)`。 |
+| `DynamicSkillMiddleware` | 从技能仓库中选取当前请求可见的技能，生成技能提示。 | 通过 `skillRepository(...)` 或 `skillRepositories(...)` 配置至少一个仓库。动态技能默认开启。 |
+| `ToolSearchMiddleware` | 让模型通过 `tool_search` 按需发现当前请求可用的工具。 | 给 `.toolkit(toolkit)` 和 `.middleware(new ToolSearchMiddleware(toolkit))` 传入同一个 `Toolkit`。 |
+| `OtelTracingMiddleware` | 通过 OpenTelemetry 记录 Agent、模型和工具调用的 span。 | 添加 `.middleware(new OtelTracingMiddleware())`。 |
+| `FinalAnswerFilterMiddleware` | 流式输出时只展示最终推理轮次的回答文本。 | 添加 `.middleware(new FinalAnswerFilterMiddleware())`。 |
+
+<Accordion title="Harness 和集成模块的中间件">
+
+`HarnessAgent` 会按功能配置装配相应的中间件。在 builder 上配置所需功能即可。
+
+| 功能 | 对应实现 |
+| --- | --- |
+| [工作区](/dev/zh/docs/harness/workspace)与[沙箱](/dev/zh/docs/harness/sandbox) | `WorkspaceContextMiddleware`、`AtPathExpansionMiddleware`、`SandboxLifecycleMiddleware` |
+| [上下文管理](/dev/zh/docs/harness/context) | `ContextConventionsMiddleware`、`CompactionMiddleware`、`ToolResultEvictionMiddleware` |
+| [长期记忆](/dev/zh/docs/harness/memory) | `MemoryFlushMiddleware`、`MemoryMaintenanceMiddleware` |
+| [技能](/dev/zh/docs/harness/skill)与[规划](/dev/zh/docs/harness/plan-mode) | `HarnessSkillMiddleware`、`SkillUsageMiddleware`、`SkillCuratorMiddleware`、`PlanModeMiddleware` |
+| [子 Agent](/dev/zh/docs/harness/subagent)、消息与异步工具 | `SubagentsMiddleware`、`DynamicSubagentsMiddleware`、`TeamsMiddleware`、`InboxMiddleware`、`AsyncToolMiddleware` |
+| [执行追踪与重复工具调用提醒](/dev/zh/docs/harness/architecture) | `AgentTraceMiddleware`、`RepeatedFailureGuard` |
+
+协议和评审扩展的用法见 [AG-UI 输入去重](/dev/zh/integration/protocol/agui)、[JEV](/dev/zh/docs/harness/jev/index) 和 [OpenAI Decisions](/dev/zh/integration/judge/openai-decisions)。
+
+</Accordion>
+
 ### OtelTracingMiddleware
 
 `OtelTracingMiddleware`（位于 `io.agentscope.core.tracing`）为 agent 全生命周期接入 [OpenTelemetry](https://opentelemetry.io/docs/specs/semconv/gen-ai/) 追踪。它在 `onAgent`、`onModelCall`、`onActing` 三个位置打点，按层级生成 span：
 
 - `invoke_agent <name>` —— 包裹整次 reply
 - `chat <model>` —— 包裹每次模型 API 调用
-- `execute_tool <name>` —— 包裹每次工具执行
+- `execute_tool <name>` —— 包裹一次 acting 步骤。一步内有多个工具调用时，span 名称包含首个工具名和其余调用的数量。
 
-未配置 OpenTelemetry SDK（只剩默认的 no-op provider）时，所有 hook 会直接短路到 `next.apply(input)`，几乎零开销。
+使用默认的 no-op provider 时，追踪 hook 仍会运行，Agent 照常执行。需要采集 span 时，请配置 SDK 和 exporter。
 
 默认情况下，`OtelTracingMiddleware` 从进程级 `GlobalOpenTelemetry` 实例读取配置。无参构造函数在 hook 执行时才惰性查找该实例，因此可以在注册全局 SDK 之前构造 middleware。应用如果自行导出 span，除了 AgentScope 之外还需要引入 OpenTelemetry SDK 和 OTLP exporter。使用 OpenTelemetry BOM 保持二者版本一致（下列版本与 AgentScope 当前使用的版本一致）：
 
 ```xml
 <properties>
-    <opentelemetry.version>1.61.0</opentelemetry.version>
+    <opentelemetry.version>1.68.0</opentelemetry.version>
 </properties>
 
 <dependencyManagement>
@@ -201,28 +229,20 @@ ReActAgent agent =
 
 构造 `OtelTracingMiddleware`（无论是 `new OtelTracingMiddleware()` 还是 `new OtelTracingMiddleware(appSdk)`）时，第一次创建实例还会注册一个 JVM 范围的 Reactor hook：`ContextPropagationOperator.registerOnEachOperator()`。从注册那一刻起，该 hook 会在进程中任何代码组装 `Flux` 和 `Mono` operator 时对其进行包装，使父 span 在 `publishOn` / `subscribeOn` 跨线程之后仍然成立。它无法作用于注册之前已经组装好的链：提前构建、之后复用的 publisher 不会获得上下文传播，因此请在组装需要传播的管道之前先构造该 middleware。它与 span 记到哪一个 SDK 无关：应用自持的 SDK 只把 tracer 查找从 `GlobalOpenTelemetry` 隔离开，并不能避免这个全局插桩副作用。该 hook 在每个 JVM 中最多安装一次，关闭 middleware 或 SDK 也不会移除它。
 
-每次 reply 会产出一棵嵌套 span 树，关键属性包括 agent 名称、session ID、模型名、token 数、工具名与入参等。
+采集的 span 包含 Agent 名称、模型名、消息数和工具名。模型返回用量时，也会记录 token 数。
 
 ### TaskReminderMiddleware
 
-`TaskReminderMiddleware`（位于 `io.agentscope.core.middleware`）与内置 `TodoTools` 配合使用，在每个 reasoning step 之前把当前 `AgentState.tasksContext` 渲染成 `<system-reminder>` 注入上下文，避免长任务期间 agent 偏离计划。
-
-通过 builder 上的 `enableTaskList(true)` 开关与 `TodoTools` 一同启用：
+`enableTaskList(true)` 会同时注册 `todo_write` 工具和提醒中间件。模型优先从最新的完整工具结果读取待办进度，必要时通过临时的 `<TASK_STATE>` 提醒获取当前状态。提醒不会写入对话历史。
 
 ```java
 import io.agentscope.core.ReActAgent;
-import io.agentscope.core.tool.Toolkit;
-import io.agentscope.core.tool.builtin.TodoTools;
-
-Toolkit toolkit = new Toolkit();
-toolkit.registerTool(new TodoTools());
 
 ReActAgent agent =
         ReActAgent.builder()
                 .name("planner")
                 .sysPrompt("You plan tasks step by step.")
                 .model(model)
-                .toolkit(toolkit)
                 .enableTaskList(true)
                 .build();
 ```

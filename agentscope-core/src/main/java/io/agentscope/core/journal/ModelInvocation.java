@@ -39,6 +39,11 @@ public interface ModelInvocation {
         return true;
     }
 
+    /** Transport options for a recorded dispatch. The journal retains its original input. */
+    default GenerateOptions providerOptions(String callId, GenerateOptions options) {
+        return options;
+    }
+
     /** Prepared input and stable identity for this model invocation. */
     record Call(String callId, String purpose, ModelCallInput input) {}
 

@@ -59,6 +59,29 @@ String text = reply.getTextContent();
 
 The provider's finish reason is preserved. This handling does not change structured-output validation or retry policies.
 
+## Reasoning metadata isolation
+
+Assistant responses from `OpenAIChatModel` record lightweight provenance metadata (`_model_provider`, `_model_name`, and an opaque hashed `_model_endpoint` fingerprint; unset `baseUrl` resolves to `https://api.openai.com/v1`). On outbound requests, `OpenAIChatFormatter` and `OpenAIMultiAgentFormatter` replay model-bound reasoning metadata (`reasoning_details` and tool-call `thought_signature`) only when provenance matches the target `(provider, model, endpoint)`, no reset boundary covers the message, and `reasoning_details[].type` is valid. Otherwise those model-bound fields are stripped on request-local DTO copies while preserving portable `reasoning_content`, text content, tool calls, and persisted `Msg` history.
+
+If the same model/endpoint still rejects replayed reasoning metadata with HTTP 400 before first output (for example, `invalid_encrypted_content`), `OpenAIChatModel` retries once without model-bound reasoning metadata and stamps `_reasoning_replay_reset=true` on the repaired response.
+
+### Upgrading persisted pending signed tool calls
+
+History persisted before provenance tagging was introduced has no `_model_*` metadata and fails the provenance check by default. When upgrading a persisted session paused mid-tool-call on a model that requires `thought_signature` on the next tool-result submission, backfill the session's known pre-upgrade `(provider, model, endpoint)` onto pending signed calls before resuming:
+
+```java
+import io.agentscope.core.model.ModelProvenance;
+import io.agentscope.extensions.model.openai.formatter.OpenAIReasoningReplayPolicy;
+
+List<Msg> upgraded = ModelProvenance.backfillPendingToolCallProvenance(
+    persistedMessages,
+    OpenAIReasoningReplayPolicy.PROVIDER_OPENAI,
+    previousModelName,
+    OpenAIReasoningReplayPolicy.endpointFingerprint(previousBaseUrl));
+```
+
+Because provenance is attached to the session's pending tool call rather than the target model, resuming on the same model and endpoint preserves the signature while routing to any unrelated model or endpoint strips it.
+
 ## Spring Boot
 
 Spring Boot applications can use the OpenAI starter:

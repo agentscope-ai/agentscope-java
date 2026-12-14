@@ -27,7 +27,6 @@ import io.agentscope.durable.DurableTypes.ExecutionState;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.Executor;
-import io.agentscope.durable.ToolBinding;
 import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
 import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
 import io.agentscope.harness.agent.sandbox.layout.DirEntry;
@@ -135,14 +134,7 @@ class LocalSandboxClientTest {
         var binding =
                 new SandboxBindings.Binding(
                         "tenant", "workspace", "v1", DurableJson.value(Map.of()));
-        var tool =
-                new ToolBinding(
-                        "shell",
-                        "v1",
-                        "hands",
-                        DurableJson.value(
-                                Map.of("name", "shell", "parameters", Map.of("type", "object"))),
-                        DurableJson.value(Map.of("operation", "sandbox.exec")));
+        var tool = SandboxOperation.EXEC.bind("shell", "v1", "hands", "Execute a command");
         var request =
                 new ExecutionRequest(
                         "effect",

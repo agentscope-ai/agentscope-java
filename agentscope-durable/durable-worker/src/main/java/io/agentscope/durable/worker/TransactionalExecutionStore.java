@@ -137,20 +137,29 @@ public final class TransactionalExecutionStore implements ExecutionStore {
         }
     }
 
+    public static final int DEFAULT_UNKNOWN_LIMIT = 8;
+    private final int unknownLimit;
+
     public TransactionalExecutionStore(RecordStore records) {
-        this.records = records;
-        prefix = "execution:";
-        publications = key -> {};
-        direct = null;
+        this(records, null, DEFAULT_UNKNOWN_LIMIT, key -> {}, null);
     }
 
     public TransactionalExecutionStore(RecordStore records, String pool) {
-        this(records, pool, key -> {});
+        this(records, DurableJson.text(pool, "pool"), DEFAULT_UNKNOWN_LIMIT, key -> {});
+    }
+
+    public TransactionalExecutionStore(RecordStore records, String pool, int unknownLimit) {
+        this(records, pool, unknownLimit, key -> {});
     }
 
     public TransactionalExecutionStore(
             RecordStore records, String pool, Consumer<String> publications) {
-        this(records, pool, publications, null);
+        this(records, pool, DEFAULT_UNKNOWN_LIMIT, publications, null);
+    }
+
+    public TransactionalExecutionStore(
+            RecordStore records, String pool, int unknownLimit, Consumer<String> publications) {
+        this(records, pool, unknownLimit, publications, null);
     }
 
     public TransactionalExecutionStore(
@@ -158,9 +167,26 @@ public final class TransactionalExecutionStore implements ExecutionStore {
             String pool,
             Consumer<String> publications,
             OutboxDispatch direct) {
+        this(records, pool, DEFAULT_UNKNOWN_LIMIT, publications, direct);
+    }
+
+    /** Freeze the maximum consecutive uncertain provider observations when admitting an execution. */
+    public TransactionalExecutionStore(
+            RecordStore records,
+            String pool,
+            int unknownLimit,
+            Consumer<String> publications,
+            OutboxDispatch direct) {
+        if (unknownLimit < 1) throw new IllegalArgumentException("unknownLimit must be positive");
+        this.unknownLimit = unknownLimit;
         this.direct = direct;
         this.records = records;
-        prefix = "execution-pool:" + DurableJson.hash(DurableJson.text(pool, "pool")) + ":";
+        prefix =
+                pool == null
+                        ? "execution:"
+                        : "execution-pool:"
+                                + DurableJson.hash(DurableJson.text(pool, "pool"))
+                                + ":";
         this.publications = Objects.requireNonNull(publications);
     }
 
@@ -178,6 +204,8 @@ public final class TransactionalExecutionStore implements ExecutionStore {
         public long publicationPendingAt;
         public long publicationRetryAt;
         public int consecutiveFailures;
+        public int unknownLimit = DEFAULT_UNKNOWN_LIMIT;
+        public int unknownObservations;
         public boolean attempted;
         public boolean cancelled;
         public long sequence;
@@ -221,7 +249,8 @@ public final class TransactionalExecutionStore implements ExecutionStore {
 
     private static WorkTimes workTimes(State state) {
         if (state == null) return new WorkTimes(-1, -1, -1, -1);
-        boolean settled = state.result.state().terminal();
+        boolean settled =
+                state.result.state().terminal() || state.unknownObservations >= state.unknownLimit;
         boolean recovery = state.attempted || state.cancelled;
         long readyAt = settled ? -1 : Math.max(state.expiresAt, state.nextAttemptAt);
         return new WorkTimes(
@@ -369,10 +398,11 @@ public final class TransactionalExecutionStore implements ExecutionStore {
             throw failure(DurableException.Code.CONFLICT, "Execution identity content changed");
     }
 
-    private static State initialState(ExecutionRequest request, long now) {
+    private State initialState(ExecutionRequest request, long now) {
         var state = new State();
         state.createdAt = now;
         state.publicationPendingAt = now;
+        state.unknownLimit = unknownLimit;
         state.request = request;
         state.digest = DurableJson.hash(request);
         return state;
@@ -468,8 +498,10 @@ public final class TransactionalExecutionStore implements ExecutionStore {
     }
 
     private static void cancel(State state) {
+        if (state.cancelled) return;
         state.cancelled = true;
         state.nextAttemptAt = 0;
+        state.unknownObservations = 0;
         if (!state.attempted && !state.result.state().terminal()) {
             state.result = new ExecutionResult(ExecutionState.CANCELLED, null, null, null);
             emit(state, publicResult(state));
@@ -847,9 +879,11 @@ public final class TransactionalExecutionStore implements ExecutionStore {
                 key,
                 (state, now) -> {
                     if (request != null) same(state, request);
+                    boolean parked = state.unknownObservations >= state.unknownLimit;
                     if (state.result.state().terminal()
                             || state.expiresAt > now
-                            || state.nextAttemptAt > now) return Optional.empty();
+                            || (parked ? request == null : state.nextAttemptAt > now))
+                        return Optional.empty();
                     state.owner = owner;
                     state.epoch++;
                     state.expiresAt = now + lease.toMillis();
@@ -922,10 +956,35 @@ public final class TransactionalExecutionStore implements ExecutionStore {
                 decision,
                 (state, created) -> {
                     fence(state, work, state.tx.now());
-                    if (state.result.state().terminal() && !state.result.equals(result))
-                        throw failure(DurableException.Code.CONFLICT, "Terminal result changed");
-                    if (!state.result.equals(result)) {
-                        state.result = result;
+                    var observed = result;
+                    if (result.state() == ExecutionState.UNKNOWN
+                            && work.cancellationRequested() == state.cancelled) {
+                        if (state.unknownObservations < state.unknownLimit
+                                && ++state.unknownObservations == state.unknownLimit) {
+                            observed =
+                                    new ExecutionResult(
+                                            ExecutionState.UNKNOWN,
+                                            result.handle(),
+                                            null,
+                                            "Automatic recovery paused after "
+                                                    + state.unknownLimit
+                                                    + " UNKNOWN observations; external"
+                                                    + " reconciliation required");
+                            System.getLogger(TransactionalExecutionStore.class.getName())
+                                    .log(
+                                            System.Logger.Level.WARNING,
+                                            "Hands execution {0} parked after {1} UNKNOWN"
+                                                    + " observations",
+                                            state.request.executionId(),
+                                            state.unknownLimit);
+                        }
+                    } else state.unknownObservations = 0;
+                    if (state.result.state().terminal()) {
+                        if (!state.result.equals(result))
+                            throw failure(
+                                    DurableException.Code.CONFLICT, "Terminal result changed");
+                    } else if (!state.result.equals(observed)) {
+                        state.result = observed;
                         if (decision) emit(state, publicResult(state));
                     }
                     return releaseSettled(state);
