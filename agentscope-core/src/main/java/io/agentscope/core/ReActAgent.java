@@ -3113,8 +3113,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                     && (m.getMetadata() == null
                                                             || !m.getMetadata()
                                                                     .containsKey(
-                                                                    Msg
-                                                                            .METADATA_CONFIRM_RESULTS))
+                                                                            Msg
+                                                                                    .METADATA_CONFIRM_RESULTS))
                                                     && m.getTextContent() != null
                                                     && !m.getTextContent().isBlank());
         }
