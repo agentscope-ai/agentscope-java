@@ -122,6 +122,15 @@ public final class RunControl {
         if (!status.isTerminal()) result = value;
     }
 
+    /** A cooperative user cancellation arrives as an error after recovery has settled. */
+    public void finishError(Throwable error) {
+        boolean cancelled =
+                error instanceof CancellationException
+                        && interruption.isInterrupted()
+                        && interruption.getSource() == InterruptSource.USER;
+        finish(cancelled ? AgentRun.Status.CANCELLED : AgentRun.Status.FAILED);
+    }
+
     public void finish(AgentRun.Status terminal) {
         if (!terminal.isTerminal()) throw new IllegalArgumentException("Expected terminal status");
         RunOutcome completed;

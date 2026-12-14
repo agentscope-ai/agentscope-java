@@ -379,7 +379,7 @@ public abstract class AgentBase implements Agent {
                         })
                 .doOnError(
                         error -> {
-                            if (!managed) control.finish(AgentRun.Status.FAILED);
+                            if (!managed) control.finishError(error);
                         })
                 .doOnCancel(
                         () -> {

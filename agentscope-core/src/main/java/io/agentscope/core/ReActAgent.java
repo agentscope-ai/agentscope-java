@@ -951,7 +951,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 b.flatStopOnReject != null
                         ? b.flatStopOnReject
                         : ReactConfig.DEFAULT_STOP_ON_REJECT;
-        return new ReactConfig(b.maxIters, stop);
+        return new ReactConfig(
+                b.maxIters, stop, b.interruptionMessage, b.interruptionRaiseCancelledError);
     }
 
     // ==================== RuntimeContext ====================
@@ -1630,7 +1631,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                             .contextWrite(control::attach));
                     if (inherited != null) return events;
                     return events.doOnComplete(() -> control.finish(AgentRun.Status.COMPLETED))
-                            .doOnError(error -> control.finish(AgentRun.Status.FAILED))
+                            .doOnError(control::finishError)
                             .doOnCancel(control::cancel);
                 });
     }
@@ -6482,8 +6483,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     // matching tool result, leaving the AgentState inconsistent for the next run.
                     scope.synthesizeErrorResultsForPendingToolCalls();
                     scope.state.setFinalAnswerRetry(null);
-                    String recoveryText =
-                            "I noticed that you have interrupted me. What can I do for you?";
+                    String recoveryText = reactConfig.interruptionMessage();
                     Msg recoveryMsg =
                             AssistantMessage.builder()
                                     .name(getName())
@@ -6492,14 +6492,20 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                     .build();
                     scope.state.contextMutable().add(recoveryMsg);
                     return saveStateToSession(scope)
-                            .thenReturn(recoveryMsg)
                             .onErrorResume(
                                     e -> {
                                         log.warn(
                                                 "Failed to save agent state after user interrupt",
                                                 e);
-                                        return Mono.just(recoveryMsg);
-                                    });
+                                        return Mono.empty();
+                                    })
+                            .then(
+                                    reactConfig.interruptionRaiseCancelledError()
+                                            ? Mono.<Msg>error(
+                                                    () ->
+                                                            new CancellationException(
+                                                                    "Agent interrupted by user"))
+                                            : Mono.just(recoveryMsg));
                 });
     }
 
@@ -7066,7 +7072,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         return modelConfig;
     }
 
-    /** Returns the reasoning-loop configuration (maxIters, stopOnReject). */
+    /** Returns the reasoning-loop configuration. */
     public ReactConfig getReactConfig() {
         return reactConfig;
     }
@@ -7211,6 +7217,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         private Model flatFallbackModel;
         private FailoverListener flatFailoverListener;
         private Boolean flatStopOnReject;
+        private String interruptionMessage = ReactConfig.DEFAULT_INTERRUPTION_MESSAGE;
+        private boolean interruptionRaiseCancelledError;
         private AgentStateStore stateStore;
         private ConflictPolicy conflictPolicy;
         private String defaultSessionId;
@@ -7306,6 +7314,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             copy.flatFallbackModel = this.flatFallbackModel;
             copy.flatFailoverListener = this.flatFailoverListener;
             copy.flatStopOnReject = this.flatStopOnReject;
+            copy.interruptionMessage = this.interruptionMessage;
+            copy.interruptionRaiseCancelledError = this.interruptionRaiseCancelledError;
             copy.stateStore = this.stateStore;
             copy.conflictPolicy = this.conflictPolicy;
             copy.defaultSessionId = this.defaultSessionId;
@@ -7737,6 +7747,31 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         }
 
         /**
+         * Sets the assistant message recorded on user interruption.
+         *
+         * @param message recovery text, or {@code null} or blank to restore
+         *     {@link ReactConfig#DEFAULT_INTERRUPTION_MESSAGE}
+         * @return this builder
+         */
+        public Builder interruptionMessage(String message) {
+            this.interruptionMessage = message;
+            return this;
+        }
+
+        /**
+         * Controls how a user interrupt reaches the caller after the recovery save attempt
+         * finishes, even if the save fails.
+         *
+         * @param enabled {@code true} to signal a {@link CancellationException}, or {@code false}
+         *     to return the recovery message (the default)
+         * @return this builder
+         */
+        public Builder interruptionRaiseCancelledError(boolean enabled) {
+            this.interruptionRaiseCancelledError = enabled;
+            return this;
+        }
+
+        /**
          * Sets the {@link PermissionContextState} consulted by the {@link PermissionEngine} during
          * tool execution.
          *
@@ -7957,6 +7992,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             b.model = agent.getModel();
             b.modelIdentity = agent.getModelIdentity();
             b.maxIters = agent.getMaxIters();
+            b.interruptionMessage = agent.getReactConfig().interruptionMessage();
+            b.interruptionRaiseCancelledError =
+                    agent.getReactConfig().interruptionRaiseCancelledError();
             b.generateOptions = agent.getGenerateOptions();
             ModelConfig srcModelConfig = agent.getModelConfig();
             if (srcModelConfig != null) {

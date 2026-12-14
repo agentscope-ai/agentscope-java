@@ -16,12 +16,18 @@
 package io.agentscope.core.agent;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.ReActAgent;
+import io.agentscope.core.agent.config.ReactConfig;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.ModelCallEndEvent;
+import io.agentscope.core.hook.ErrorEvent;
+import io.agentscope.core.hook.Hook;
+import io.agentscope.core.hook.HookEvent;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.Msg;
@@ -30,6 +36,7 @@ import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.middleware.AgentInput;
 import io.agentscope.core.middleware.MiddlewareBase;
 import io.agentscope.core.middleware.ModelCallInput;
 import io.agentscope.core.model.ChatModelBase;
@@ -40,17 +47,25 @@ import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.InMemoryAgentStateStore;
 import io.agentscope.core.state.State;
 import io.agentscope.core.tool.Toolkit;
+import java.time.Duration;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
+import reactor.test.StepVerifier;
 
 /**
  * Tests for {@link ReActAgent#handleInterrupt} reconciling a dangling {@link ToolUseBlock} when an
@@ -153,6 +168,141 @@ class ReActAgentInterruptToolCallTest {
                 .role(MsgRole.USER)
                 .content(TextBlock.builder().text(text).build())
                 .build();
+    }
+
+    private static ReActAgent.Builder interruptingBuilder(boolean raise) {
+        return ReActAgent.builder()
+                .name("asst")
+                .model(
+                        new ScriptedModel(
+                                List.of(() -> Flux.just(toolUseResponse("tc1", "search")))))
+                .toolkit(new Toolkit())
+                .middlewares(List.of(new InterruptAfterModelCallMiddleware()))
+                .interruptionMessage("Paused")
+                .interruptionRaiseCancelledError(raise);
+    }
+
+    @Test
+    void copiesInterruptSettingsAndRestoresDefaultText() {
+        ReActAgent.Builder builder = interruptingBuilder(true);
+        ReActAgent agent = builder.copy().build();
+        assertEquals("Paused", agent.getReactConfig().interruptionMessage());
+        assertTrue(agent.getReactConfig().interruptionRaiseCancelledError());
+        assertEquals(
+                agent.getReactConfig(),
+                ReActAgent.Builder.fromAgent(agent).build().getReactConfig());
+        for (String text : new String[] {null, "", "  "}) {
+            assertEquals(
+                    ReactConfig.DEFAULT_INTERRUPTION_MESSAGE,
+                    builder.copy()
+                            .interruptionMessage(text)
+                            .build()
+                            .getReactConfig()
+                            .interruptionMessage());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void cancellationTerminatesReplyAndEventHandlesWithoutErrorHook(boolean events) {
+        AtomicInteger errors = new AtomicInteger();
+        Hook hook =
+                new Hook() {
+                    @Override
+                    public <T extends HookEvent> Mono<T> onEvent(T event) {
+                        if (event instanceof ErrorEvent) errors.incrementAndGet();
+                        return Mono.just(event);
+                    }
+                };
+        AtomicInteger cancellations = new AtomicInteger();
+        MiddlewareBase observer =
+                new MiddlewareBase() {
+                    @Override
+                    public Set<ExtensionPoint> activePoints() {
+                        return EnumSet.of(ExtensionPoint.ON_AGENT);
+                    }
+
+                    @Override
+                    public Flux<AgentEvent> onAgent(
+                            Agent agent,
+                            RuntimeContext ctx,
+                            AgentInput input,
+                            Function<AgentInput, Flux<AgentEvent>> next) {
+                        return next.apply(input)
+                                .doOnError(
+                                        CancellationException.class,
+                                        e -> cancellations.incrementAndGet());
+                    }
+                };
+        ReActAgent agent = interruptingBuilder(true).hook(hook).middleware(observer).build();
+        List<Msg> input = List.of(userMsg("search"));
+        AgentRun<?> run = events ? agent.prepareRun(input, null) : agent.prepareCall(input, null);
+        StepVerifier.create(run.stream().then())
+                .expectError(CancellationException.class)
+                .verify(Duration.ofSeconds(5));
+        assertEquals(AgentRun.Status.CANCELLED, run.status());
+        assertEquals(AgentRun.Status.CANCELLED, run.termination().block(Duration.ofSeconds(1)));
+        assertEquals(
+                RunOutcome.Status.CANCELLED, run.outcome().block(Duration.ofSeconds(1)).status());
+        assertEquals(0, errors.get());
+        assertEquals(1, cancellations.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void cancellationWaitsForRecoverySaveEvenWhenItFails(boolean fail) throws Exception {
+        CompletableFuture<Void> started = new CompletableFuture<>();
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        InMemoryAgentStateStore store =
+                new InMemoryAgentStateStore() {
+                    @Override
+                    public long saveIfVersion(
+                            String userId,
+                            String sessionId,
+                            String key,
+                            State value,
+                            long version) {
+                        started.complete(null);
+                        release.orTimeout(5, TimeUnit.SECONDS).join();
+                        if (fail) throw new IllegalStateException("save failed");
+                        return super.saveIfVersion(userId, sessionId, key, value, version);
+                    }
+                };
+        ReActAgent agent = interruptingBuilder(true).stateStore(store).build();
+        AgentRun<Msg> run = agent.prepareCall(List.of(userMsg("search")), null);
+        CompletableFuture<Msg> reply = run.stream().single().toFuture();
+        try {
+            started.get(5, TimeUnit.SECONDS);
+            assertEquals(AgentRun.Status.RUNNING, run.status());
+            assertFalse(reply.isDone());
+        } finally {
+            release.complete(null);
+        }
+        assertThrows(CancellationException.class, () -> reply.get(5, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void returnsCustomRecoveryMessage() {
+        Msg result = interruptingBuilder(false).build().call(List.of(userMsg("search"))).block();
+        assertNotNull(result);
+        assertEquals(GenerateReason.INTERRUPTED, result.getGenerateReason());
+        assertEquals("Paused", result.getTextContent());
+    }
+
+    @Test
+    void propagatesCancellationAfterSavingToolResultAndRecoveryMessage() {
+        ReActAgent agent = interruptingBuilder(true).build();
+        assertThrows(
+                CancellationException.class, () -> agent.call(List.of(userMsg("search"))).block());
+
+        List<Msg> context = agent.getAgentState().getContext();
+        Msg recovery = context.get(context.size() - 1);
+        assertEquals("Paused", recovery.getTextContent());
+        assertEquals(GenerateReason.INTERRUPTED, recovery.getGenerateReason());
+        ToolResultBlock result =
+                context.get(context.size() - 2).getContentBlocks(ToolResultBlock.class).get(0);
+        assertEquals("tc1", result.getId());
+        assertEquals(ToolResultState.ERROR, result.getState());
     }
 
     @Test
