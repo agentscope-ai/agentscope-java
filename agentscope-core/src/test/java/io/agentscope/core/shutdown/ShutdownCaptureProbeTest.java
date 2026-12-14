@@ -620,6 +620,71 @@ class ShutdownCaptureProbeTest {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({"false, false", "true, false", "false, true", "true, true"})
+    void floatingMetadataSurvivesFileCheckpoint(
+            boolean stream, boolean changed, @TempDir Path directory) {
+        var store = new JsonFileAgentStateStore(directory);
+        float value = 7.5f;
+        var original = floatInput(value);
+        store.save(
+                "owner",
+                "float-session",
+                "agent_state",
+                AgentState.builder()
+                        .userId("owner")
+                        .sessionId("float-session")
+                        .context(List.of(original))
+                        .shutdownInterrupted(true)
+                        .shutdownInputMessageIds(List.of(original.getId()))
+                        .shutdownAppliedInputs(
+                                List.of(new AgentState.AppliedInputRef(0, original.getId(), null)))
+                        .build());
+        var checkpoint =
+                store.get("owner", "float-session", "agent_state", AgentState.class)
+                        .orElseThrow()
+                        .getContext()
+                        .get(0);
+        assertEquals(7.5d, checkpoint.getMetadata().get("score"));
+        assertFalse(
+                original.equals(checkpoint), "ordinary message equality remains type-sensitive");
+        var model = new MockModel("OK");
+        var runtime = RuntimeContext.builder().userId("owner").sessionId("float-session").build();
+        try (var agent =
+                ReActAgent.builder().name("probe").model(model).stateStore(store).build()) {
+            var retry = List.of(floatInput(changed ? 8.5f : value));
+            assertNotNull(
+                    stream
+                            ? agent.streamEvents(retry, runtime)
+                                    .collectList()
+                                    .block(Duration.ofSeconds(6))
+                            : agent.call(retry, runtime).block(Duration.ofSeconds(6)));
+            var reopened =
+                    new JsonFileAgentStateStore(directory)
+                            .get("owner", "float-session", "agent_state", AgentState.class)
+                            .orElseThrow();
+            var expected = changed ? List.of(7.5d, 8.5d) : List.of(7.5d);
+            assertEquals(expected, replayedScores(model.getLastMessages()));
+            assertEquals(expected, replayedScores(reopened.getContext()));
+        }
+    }
+
+    private static Msg floatInput(float score) {
+        return Msg.builder()
+                .id("scored-input")
+                .role(MsgRole.USER)
+                .content(TextBlock.builder().text("REQUEST").build())
+                .metadata(Map.of("score", score))
+                .build();
+    }
+
+    private static List<Double> replayedScores(List<Msg> messages) {
+        return messages.stream()
+                .filter(m -> "scored-input".equals(m.getId()))
+                .map(m -> ((Number) m.getMetadata().get("score")).doubleValue())
+                .toList();
+    }
+
     public static class ProbeTool {
         private final AtomicInteger calls = new AtomicInteger();
 

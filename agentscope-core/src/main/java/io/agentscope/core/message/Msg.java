@@ -234,7 +234,7 @@ public class Msg implements State {
     }
 
     /**
-     * Compares message values for checkpoint replay. Timestamps and Java integral metadata width
+     * Compares message values for checkpoint replay. Timestamps and Java numeric metadata types
      * can change during reconstruction without changing the persisted JSON values.
      *
      * @param other the message to compare

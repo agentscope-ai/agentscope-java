@@ -67,6 +67,14 @@ final class ValueEquality {
         if (checkpoint && isIntegral(left) && isIntegral(right)) {
             return new BigInteger(left.toString()).equals(new BigInteger(right.toString()));
         }
+        if (checkpoint) {
+            if (left instanceof Float leftFloat && right instanceof Double rightDouble) {
+                return sameCheckpointFloat(leftFloat, rightDouble);
+            }
+            if (left instanceof Double leftDouble && right instanceof Float rightFloat) {
+                return sameCheckpointFloat(rightFloat, leftDouble);
+            }
+        }
         if (left.getClass().isArray() && right.getClass().isArray()) {
             int length = Array.getLength(left);
             if (length != Array.getLength(right)) {
@@ -94,6 +102,14 @@ final class ValueEquality {
             return listsEqual(leftList, rightList, checkpoint);
         }
         return left.equals(right);
+    }
+
+    private static boolean sameCheckpointFloat(float original, double restored) {
+        // JSON writes the decimal Float representation, then restores it as a Double.
+        // Compare that exact decoded value rather than widening the binary Float or using a
+        // tolerance.
+        return Float.isFinite(original)
+                && Double.compare(Double.parseDouble(Float.toString(original)), restored) == 0;
     }
 
     private static boolean isIntegral(Object value) {

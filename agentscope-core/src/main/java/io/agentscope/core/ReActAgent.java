@@ -1295,6 +1295,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                             .filter(message -> !accepted.contains(message.getId()))
                             .toList();
         }
+        ce.hookCallerInputs = candidates;
         return candidates;
     }
 
@@ -2716,6 +2717,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         /** Accepted inputs before pre-call hooks inject or transform messages. */
         List<Msg> preHookInputs = List.of();
 
+        List<Msg> hookCallerInputs = List.of();
+
         String shutdownRequestId;
         List<Msg> restoredRetryInputs = List.of();
         final Map<Msg, String> restoredCallbackDigests = new IdentityHashMap<>();
@@ -2996,11 +2999,14 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             }
             if (!preHookInputs.isEmpty()
                     && (findInputsInOrder(preHookInputs, restoredRetryInputs).isEmpty()
-                            || findInputsInOrder(preHookInputs, effectiveInputs).isEmpty())) {
+                            || (!hookCallerInputs.isEmpty()
+                                    && findInputsInOrder(hookCallerInputs, effectiveInputs)
+                                            .isEmpty()))) {
                 return false;
             }
-            // An empty caller batch can resume despite history-derived enrichment. Otherwise
-            // only an unchanged, already-applied caller batch can be treated as a retry.
+            // Caller inputs must match the checkpoint, but the native journal may have
+            // removed already-accepted inputs before the hooks saw them. Any caller inputs
+            // that did reach the hooks must still be present unchanged.
             return messages.stream()
                     .allMatch(
                             message ->

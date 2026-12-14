@@ -16,6 +16,7 @@
 package io.agentscope.core.message;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -26,6 +27,16 @@ import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 class MsgTest {
+
+    @Test
+    void checkpointFloatMatchesItsJsonDecimalWithoutChangingOrdinaryEquality() {
+        assertTrue(ValueEquality.equalCheckpointMetadata(0.1f, 0.1d));
+        assertTrue(ValueEquality.equalCheckpointMetadata(0.1d, 0.1f));
+        assertFalse(ValueEquality.equalCheckpointMetadata(0.1f, Math.nextUp(0.1d)));
+        assertFalse(ValueEquality.equalCheckpointMetadata(-0.0f, 0.0d));
+        assertFalse(ValueEquality.equalCheckpointMetadata(Float.NaN, Double.NaN));
+        assertFalse(ValueEquality.equal(0.1f, 0.1d));
+    }
 
     @Test
     void testBasicMsgCreation() {
