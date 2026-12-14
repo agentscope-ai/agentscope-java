@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="908" height="212" viewBox="0 0 908 212" role="img" aria-labelledby="title" font-family="PingFang SC,Helvetica Neue,Arial,sans-serif">
+<title id="title">Connect Hands over RocketMQ</title>
+<defs>
+<marker id="green" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+<path d="M0 0 L8 4 L0 8 L2 4 Z" fill="#20736a"/>
+</marker>
+<marker id="blue" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+<path d="M0 0 L8 4 L0 8 L2 4 Z" fill="#33627e"/>
+</marker>
+<marker id="grey" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+<path d="M0 0 L8 4 L0 8 L2 4 Z" fill="#637583"/>
+</marker>
+</defs>
+<rect width="100%" height="100%" fill="white"/>
+<rect x="28" y="42" width="164" height="74" rx="12" fill="#eaf2f8" stroke="#abc2d3" stroke-width="1.6"/>
+<text x="110.0" y="79.0" text-anchor="middle" dominant-baseline="central" font-size="24" font-weight="600" fill="#244a65">Brain</text>
+<rect x="350" y="42" width="204" height="74" rx="12" fill="#fff" stroke="#96b3be" stroke-width="1.6"/>
+<text x="452.0" y="79.0" text-anchor="middle" dominant-baseline="central" font-size="24" font-weight="600" fill="#315a68">RocketMQ</text>
+<rect x="712" y="42" width="168" height="74" rx="12" fill="#e3f2ed" stroke="#9bbfb2" stroke-width="1.6"/>
+<text x="796.0" y="79.0" text-anchor="middle" dominant-baseline="central" font-size="22" font-weight="600" fill="#165c50">Hands Worker</text>
+<path d="M195 79 H347" fill="none" stroke="#33627e" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#blue)" marker-start="url(#blue)"/>
+<path d="M557 65 H709" fill="none" stroke="#20736a" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#green)"/>
+<path d="M709 94 H557" fill="none" stroke="#20736a" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#green)"/>
+<text x="633" y="48" text-anchor="middle" dominant-baseline="central" font-size="18" font-weight="500" fill="#20736a">Tool command</text>
+<text x="633" y="114" text-anchor="middle" dominant-baseline="central" font-size="18" font-weight="500" fill="#20736a">Tool result</text>
+<path d="M110 119 V170 H347" fill="none" stroke="#637583" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#grey)" marker-start="url(#grey)"/>
+<path d="M796 119 V170 H557" fill="none" stroke="#637583" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#grey)" marker-start="url(#grey)"/>
+<rect x="350" y="147" width="204" height="46" rx="12" fill="#f3f6f8" stroke="#bccad4" stroke-width="1.6"/>
+<text x="452.0" y="170.0" text-anchor="middle" dominant-baseline="central" font-size="21" font-weight="600" fill="#3d5466">PostgreSQL</text>
+</svg>
