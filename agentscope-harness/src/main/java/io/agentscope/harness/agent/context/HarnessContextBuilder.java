@@ -264,6 +264,9 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
         // instruction, so it needs the same reductions as a reasoning request; without them
         // the final budget check below can only fail on exactly the sessions that ran long.
         boolean reducible = purpose == Purpose.REASONING || purpose == Purpose.SUMMARY;
+        ConversationDateProjection.Session dateProjection =
+                new ConversationDateProjection.Session(
+                        MessageDates.resolveTurnDate(rc), MessageDates.resolveClock(rc).getZone());
         ModelCallInput current = withMaterials(input, selected, history);
         if (reducible && eviction != null) {
             var candidate =
@@ -293,8 +296,12 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                     throw new IllegalArgumentException("Invalid context omission candidate: " + id);
             }
             for (String id : order) {
-                if (policy.estimator().estimate(project(current, snapshot)).tokens() <= limit)
-                    break;
+                if (policy.estimator()
+                                .estimate(
+                                        withRequestProjections(
+                                                current, snapshot, purpose, dateProjection))
+                                .tokens()
+                        <= limit) break;
                 selected.remove(byId.get(id));
                 transforms.add("omitted_for_budget:" + id);
                 current = withMaterials(current, selected, history);
@@ -337,7 +344,10 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                                 ModelCallInput request =
                                         layout(
                                                 withRequestProjections(
-                                                        copy(before, assembled), snapshot, purpose),
+                                                        copy(before, assembled),
+                                                        snapshot,
+                                                        purpose,
+                                                        dateProjection),
                                                 canonical);
                                 // Measure the candidate's messages, charging fixed inputs once.
                                 return Math.max(
@@ -354,10 +364,20 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                         transforms.add("history_compaction");
                     ModelCallInput prepared =
                             layout(
-                                    withRequestProjections(result, snapshot, purpose),
+                                    withRequestProjections(
+                                            result, snapshot, purpose, dateProjection),
                                     candidate.history());
                     var estimate = policy.estimator().estimate(prepared);
                     long finalLimit = inputLimit(prepared);
+                    if (estimate.tokens() > finalLimit
+                            && ConversationDateProjection.hasAnnotations(prepared.messages())) {
+                        prepared =
+                                layout(
+                                        withRequestProjections(result, snapshot, purpose, null),
+                                        candidate.history());
+                        estimate = policy.estimator().estimate(prepared);
+                        transforms.add("omitted_for_budget:harness:conversation-dates");
+                    }
                     RuntimeException validationError = null;
                     String validation = "passed";
                     try {
@@ -479,6 +499,7 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                 }
             } else messages.add(msg);
         }
+        messages = new ArrayList<>(ConversationDateProjection.strip(messages));
         messages.removeIf(
                 msg ->
                         synthetic(msg)
@@ -540,13 +561,23 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
     }
 
     /**
-     * Applies task projections the way this request will actually be sent: projections ride
-     * along only on reasoning requests; summaries replay plain history. Candidate measurement
-     * and final assembly must both go through here so they cannot drift apart.
+     * Applies request-only projections the way this request will actually be sent: task and plan
+     * projections ride along only on reasoning requests, while cross-day conversation date anchors
+     * also apply to multi-day summary requests (and stay a no-op on same-day or single-message
+     * calls). Candidate measurement and final assembly must both go through here so they cannot
+     * drift apart.
      */
     private ModelCallInput withRequestProjections(
-            ModelCallInput input, ProjectionSnapshot snapshot, Purpose purpose) {
-        return purpose == Purpose.REASONING ? project(input, snapshot) : input;
+            ModelCallInput input,
+            ProjectionSnapshot snapshot,
+            Purpose purpose,
+            ConversationDateProjection.Session dateProjection) {
+        ModelCallInput projected = purpose == Purpose.REASONING ? project(input, snapshot) : input;
+        if (dateProjection == null) {
+            return projected;
+        }
+        List<Msg> anchored = dateProjection.project(projected.messages());
+        return anchored == projected.messages() ? projected : copy(projected, anchored);
     }
 
     /**
