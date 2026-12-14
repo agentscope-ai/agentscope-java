@@ -161,23 +161,23 @@ class DurableWorkspaceStoreTest {
         try (var backend = LocalBackend.open(directory)) {
             var context = start(backend);
             var live = new DurableWorkspaceStore(context);
-            for (String key : List.of("/dir", "dir", "/dir/a", "/dir/b", "dir/legacy")) {
+            for (String key : List.of("dir", "/dir/a", "/dir/b", "dir/legacy", "/directory/c")) {
                 live.put(NAMESPACE, key, Map.of());
             }
             var base = backend.resourceSnapshot(context.lease(), null).version();
 
             var first = orderedFinalizationStore(context, "delete");
             first.beginFinalization(base);
-            var descendants =
+            var historicalKeys =
                     first.search(NAMESPACE, 10, 0).stream()
                             .map(StoreItem::key)
-                            .filter(key -> key.startsWith("/dir/"))
+                            .map(key -> key.startsWith("/") ? key : "/" + key)
+                            .filter(key -> key.equals("/dir") || key.startsWith("/dir/"))
                             .toList();
-            assertEquals(List.of("/dir/b", "/dir/a"), descendants);
-            // Old listKeys filtered SEARCH without reordering it. Persist only its first child.
-            first.delete(NAMESPACE, "/dir");
-            first.delete(NAMESPACE, "dir");
-            first.delete(NAMESPACE, descendants.get(0));
+            assertEquals(List.of("/dir/b", "/dir/legacy", "/dir/a", "/dir"), historicalKeys);
+            // Upstream used SEARCH order, including relative rows normalized to a leading slash.
+            first.delete(NAMESPACE, historicalKeys.get(0));
+            first.delete(NAMESPACE, historicalKeys.get(1));
             first.endFinalization();
             live.put(NAMESPACE, "/dir/new", Map.of());
             long beforeReplay =
@@ -192,7 +192,9 @@ class DurableWorkspaceStoreTest {
             assertTrue(filesystem.delete(RuntimeContext.empty(), "/dir").isSuccess());
             recovered.endFinalization();
 
-            assertEquals(List.of("/dir/new"), live.listKeys(NAMESPACE, "", 10, 0));
+            assertEquals(
+                    Set.of("/dir/new", "dir", "dir/legacy", "/directory/c"),
+                    Set.copyOf(live.listKeys(NAMESPACE, "", 10, 0)));
             assertEquals(
                     beforeReplay + 2,
                     backend.resourceSnapshot(context.lease(), null).version().position());
@@ -264,9 +266,16 @@ class DurableWorkspaceStoreTest {
             var first = orderedFinalizationStore(context, "move");
             first.beginFinalization(base);
             assertEquals(List.of("/dir/b", "/dir/a"), first.listKeys(NAMESPACE, "/dir/", 10, 0));
-            // Stop after the baseline's first PUT/DELETE pair, before either spelling of a moves.
+            assertEquals(
+                    List.of("/dir/b", "dir/a", "/dir/a"),
+                    first.search(NAMESPACE, 10, 0).stream()
+                            .map(StoreItem::key)
+                            .filter(key -> key.startsWith("/dir/") || key.startsWith("dir/"))
+                            .toList());
+            // Stop after the write from the relative row, before its paired delete.
             first.put(NAMESPACE, "/archive/b", first.get(NAMESPACE, "/dir/b").value());
             first.delete(NAMESPACE, "/dir/b");
+            first.put(NAMESPACE, "/archive/a", first.get(NAMESPACE, "dir/a").value());
             first.endFinalization();
             long beforeReplay =
                     backend.resourceSnapshot(context.lease(), null).version().position();
@@ -278,14 +287,15 @@ class DurableWorkspaceStoreTest {
             recovered.endFinalization();
 
             assertEquals(
-                    Set.of("/archive/a", "/archive/b", "archive/a"),
+                    Set.of("/archive/a", "/archive/b", "archive/a", "dir/a"),
                     Set.copyOf(live.listKeys(NAMESPACE, "", 10, 0)));
-            assertEquals(fileValue("relative a"), live.get(NAMESPACE, "/archive/a").value());
+            assertEquals(fileValue("absolute a"), live.get(NAMESPACE, "/archive/a").value());
+            assertEquals(fileValue("relative a"), live.get(NAMESPACE, "dir/a").value());
             assertEquals(fileValue("b"), live.get(NAMESPACE, "/archive/b").value());
             assertEquals(
                     fileValue("previous destination"), live.get(NAMESPACE, "archive/a").value());
             assertEquals(
-                    beforeReplay + 4,
+                    beforeReplay + 3,
                     backend.resourceSnapshot(context.lease(), null).version().position());
         }
     }

@@ -28,6 +28,7 @@ import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.TextBlock;
@@ -326,6 +327,21 @@ class RemoteFilesystemBoundaryTest {
 
         assertTrue(result.isSuccess(), result::error);
         assertEquals("", result.fileData().content());
+    }
+
+    @Test
+    void historicalMoveUsesSearchOrderOnAStoreWithDifferentlyOrderedKeyListing() {
+        InMemoryStore store = spy(new InMemoryStore());
+        store.put(NS, "dir/a", Map.of("content", "relative"));
+        store.put(NS, "/dir/a", Map.of("content", "absolute"));
+        var historicalOrder = List.of(store.get(NS, "dir/a"), store.get(NS, "/dir/a"));
+        when(store.search(NS, 100, 0)).thenReturn(historicalOrder);
+        var fs = new RemoteFilesystem(store, NS);
+
+        assertTrue(
+                RemoteFilesystem.withLegacyKeySemantics(() -> fs.move(CTX, "/dir", "/archive"))
+                        .isSuccess());
+        assertEquals("absolute", store.get(NS, "/archive/a").value().get("content"));
     }
 
     private static class LegacyReplayStore extends InMemoryStore {

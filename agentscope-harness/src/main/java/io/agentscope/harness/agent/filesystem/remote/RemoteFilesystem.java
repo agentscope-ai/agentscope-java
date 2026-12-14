@@ -714,8 +714,12 @@ public class RemoteFilesystem implements AbstractFilesystem {
     public WriteResult delete(RuntimeContext runtimeContext, String path) {
         AbstractFilesystem.validatePath(path);
         List<String> ns = getNamespace(runtimeContext);
-        for (String key : keysAtOrUnder(ns, normalizePath(path))) {
-            store.delete(ns, key);
+        String normalized = normalizePath(path);
+        boolean replay = usesLegacyKeys();
+        List<String> keys =
+                replay ? legacyMutationKeys(ns, normalized) : keysAtOrUnder(ns, normalized);
+        for (String key : keys) {
+            store.delete(ns, replay ? legacyMutationPath(key) : key);
         }
         // idempotent — not found is still success
         return WriteResult.ok(path);
@@ -728,18 +732,24 @@ public class RemoteFilesystem implements AbstractFilesystem {
         List<String> ns = getNamespace(runtimeContext);
         String normFrom = normalizePath(fromPath);
         String normTo = normalizePath(toPath);
-        List<StoreItem> items = store.getMany(ns, keysAtOrUnder(ns, normFrom));
+        boolean replay = usesLegacyKeys();
+        List<StoreItem> items;
+        if (replay && !legacyReplay) {
+            // Scoped replay can reach an ordinary store whose listing order differs from SEARCH.
+            items = legacySearchMutationItems(ns, normFrom);
+        } else {
+            List<String> keys =
+                    replay ? legacyMutationKeys(ns, normFrom) : keysAtOrUnder(ns, normFrom);
+            items = store.getMany(ns, keys);
+        }
         if (items.isEmpty()) {
             return WriteResult.fail("Source does not exist: " + fromPath);
         }
-        if (usesLegacyKeys()) {
+        if (replay) {
             // Each PUT/DELETE pair occupies two consecutive finalization receipt slots.
             for (StoreItem item : items) {
-                String key = item.key();
-                String canonical = key.startsWith("/") ? key : "/" + key;
-                String suffix =
-                        "/".equals(normFrom) ? canonical : canonical.substring(normFrom.length());
-                store.put(ns, moveTarget(normTo, suffix), item.value());
+                String key = legacyMutationPath(item.key());
+                store.put(ns, normTo + key.substring(normFrom.length()), item.value());
                 store.delete(ns, key);
             }
             return WriteResult.ok(toPath);
@@ -882,10 +892,7 @@ public class RemoteFilesystem implements AbstractFilesystem {
      */
     private List<String> keysAtOrUnder(List<String> ns, String normalizedPath) {
         Set<String> keys = new LinkedHashSet<>();
-        keys.add(
-                !usesLegacyKeys() && store.normalizesKeys()
-                        ? normalizedPath.substring(1)
-                        : normalizedPath);
+        keys.add(store.normalizesKeys() ? normalizedPath.substring(1) : normalizedPath);
         if ("/".equals(normalizedPath)) {
             return new ArrayList<>(keys);
         }
@@ -897,6 +904,43 @@ public class RemoteFilesystem implements AbstractFilesystem {
             keys.addAll(keysUnderPrefix(ns, variant));
         }
         return new ArrayList<>(keys);
+    }
+
+    private List<String> legacyMutationKeys(List<String> namespace, String path) {
+        if (!legacyReplay) {
+            return legacySearchMutationItems(namespace, path).stream().map(StoreItem::key).toList();
+        }
+        // Durable lists keys in SEARCH order. Keep both raw key shapes together and read values
+        // only for a move, retaining duplicate normalized paths in the receipt sequence.
+        return keysUnderPrefix(namespace, "").stream()
+                .filter(key -> matchesLegacyMutationPath(key, path))
+                .toList();
+    }
+
+    private List<StoreItem> legacySearchMutationItems(List<String> namespace, String path) {
+        // This is the historical SEARCH page size and order, even for prefix-capable stores.
+        int pageSize = 100;
+        List<StoreItem> matches = new ArrayList<>();
+        for (int offset = 0; ; offset += pageSize) {
+            List<StoreItem> page = store.search(namespace, pageSize, offset);
+            for (StoreItem item : page) {
+                if (matchesLegacyMutationPath(item.key(), path)) {
+                    matches.add(item);
+                }
+            }
+            if (page.size() < pageSize) {
+                return matches;
+            }
+        }
+    }
+
+    private static boolean matchesLegacyMutationPath(String key, String path) {
+        String normalized = legacyMutationPath(key);
+        return normalized.equals(path) || normalized.startsWith(path + "/");
+    }
+
+    private static String legacyMutationPath(String key) {
+        return key.startsWith("/") ? key : "/" + key;
     }
 
     private List<String> keysUnderPrefix(List<String> namespace, String prefix) {
