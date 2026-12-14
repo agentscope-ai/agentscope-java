@@ -173,6 +173,18 @@ HarnessAgent agent = HarnessAgent.builder()
 因此用作全远程工作区的存储时，`build()` 会抛出 `IllegalStateException`。即使其他组件仍使用
 `JdbcDistributedStore`，也应把专用适配器传给 `new RemoteFilesystemSpec(store).remoteOnly()`。
 
+JDBC 批量读取沿用单条读取的键匹配规则，保留请求顺序、键拼写及重复项。需要自定义精确命名空间
+查询时，统一 JDBC 请覆盖 `storeSearchExact`，专用 JDBC 扩展请覆盖 `getSearchExactSql`。
+这些方法接收命名空间原值，旧搜索方法仍接收 `LIKE` 匹配模式。
+统一 JDBC 方言如果曾自定义 `storeGetMany`，请将批读查询迁到 `storeBatchSelect`；
+自定义结果列时同时提供对应的 `storeBatchResultKey`。
+
+MongoDB 在读、写、删除时统一使用 simple（二进制）排序规则比较工作区地址。即使集合默认使用
+非 simple 排序规则，大小写别名也不会匹配已有条目；现有非 simple 唯一索引仍可能拒绝别名插入。
+初始化会创建常规的命名空间与键组合索引并读取索引元数据，需要 `createIndex` 和 `listIndexes` 权限。
+常规索引定义冲突时，原有迁移流程还可能需要 `dropIndex`。非 simple 集合额外创建两个 simple
+辅助索引，用于地址查找和键排序，会增加空间和写入成本。辅助索引定义冲突时会阻止初始化，不会替换该索引。
+
 混合模式下，OSS 和 COS 可选择精确隔离命名空间的新布局。在对应的 `OssBaseStore` 或
 `CosBaseStore` 构建器上设置 `keyLayoutVersion(KeyLayoutVersion.V1)`，并指定一个与所有
 V0 部署均不重叠的 `keyPrefix`。默认继续读写 V0 布局。V1 分开编码命名空间与文件路径，

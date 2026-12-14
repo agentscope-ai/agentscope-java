@@ -187,6 +187,22 @@ its workspace store is used with `.remoteOnly()`. Pass the dedicated adapter to
 `new RemoteFilesystemSpec(store).remoteOnly()` even when using `JdbcDistributedStore` for
 other components.
 
+JDBC batch reads follow the same key matching rules as point reads, retaining request order,
+key spelling, and repeated keys. When customizing exact-namespace search, override
+`storeSearchExact` in unified JDBC or `getSearchExactSql` in the dedicated JDBC extension.
+These methods take the literal namespace, while the legacy search hooks take a `LIKE` pattern.
+Unified JDBC dialects that customized `storeGetMany` should move their batch query to
+`storeBatchSelect` and provide the matching `storeBatchResultKey` for a custom projection.
+
+MongoDB compares workspace addresses using simple (binary) collation for reads, writes,
+and deletes. A case alias no longer matches an existing entry in a collection with a
+non-simple default collation. Existing non-simple unique indexes can still reject inserting an
+alias. Initialization creates the regular namespace/key index and reads index metadata, so it
+needs `createIndex` and `listIndexes`. An existing definition conflict on the regular index can
+also require `dropIndex` for the existing migration path. Non-simple collections receive two
+additional simple indexes for address lookup and key ordering, with storage and write costs.
+A conflict on either auxiliary index fails initialization without replacing that index.
+
 OSS and COS stores can opt into an exact namespace layout in hybrid mode. On the respective
 `OssBaseStore` or `CosBaseStore` builder, set `keyLayoutVersion(KeyLayoutVersion.V1)` and
 choose a fresh `keyPrefix` that does not overlap any V0 deployment. The default continues
