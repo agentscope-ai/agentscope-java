@@ -404,7 +404,7 @@ Pulling the single-component picks above into one table:
 
 After an interrupted shutdown, resend the original batch in order with the same non-blank message IDs. Rebuilding it with new IDs is new input, even when the text is the same. Recovery skips only matching messages confirmed in the restored checkpoint, and preserves new or changed messages. If an older checkpoint has no usable caller IDs, recovery keeps the incoming messages.
 
-On resume, new text or image context added by a pre-call hook waits until pending tools finish. An exact retry does not re-add unchanged hook output already recorded for that batch.
+On resume, new text or image context added by a pre-call hook waits until pending tools finish. An empty-input resume or an exact retry does not re-add unchanged hook output already recorded in the interrupted batch, even when no tools are pending.
 
 ## 7. A complete production builder template
 

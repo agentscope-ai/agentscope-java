@@ -2882,13 +2882,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 restoredRetryInputs = findInputsInOrder(preHookInputs, state.contextMutable());
                 if (restoredRetryInputs.size() != preHookInputs.size()) return messages;
             } else {
-                List<Msg> context = state.contextMutable();
                 List<Msg> restored = new ArrayList<>(refs.size());
                 for (var ref : refs) {
-                    int index = ref.contextIndex();
-                    if (index < 0 || index >= context.size()) continue;
-                    Msg saved = context.get(index);
-                    if (ref.messageId() == null || !ref.messageId().equals(saved.getId())) continue;
+                    Msg saved = referencedRetryInput(ref);
+                    if (saved == null) continue;
                     restored.add(saved);
                     if (ref.callbackDigest() != null) {
                         restoredCallbackDigests.put(saved, ref.callbackDigest());
@@ -2925,6 +2922,14 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 }
             }
             return remaining;
+        }
+
+        private Msg referencedRetryInput(AgentState.AppliedInputRef ref) {
+            List<Msg> context = state.contextMutable();
+            int index = ref.contextIndex();
+            if (index < 0 || index >= context.size()) return null;
+            Msg saved = context.get(index);
+            return ref.messageId() != null && ref.messageId().equals(saved.getId()) ? saved : null;
         }
 
         private boolean matchesAppliedCallback(Msg message, Msg saved) {
@@ -2985,7 +2990,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     });
         }
 
-        private boolean shouldDeferRetryEnrichment(List<Msg> messages, List<Msg> effectiveInputs) {
+        private boolean isShutdownResumeEnrichment(List<Msg> messages, List<Msg> effectiveInputs) {
             if (messages.isEmpty() || !state.isShutdownInterrupted()) {
                 return false;
             }
@@ -2999,17 +3004,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             return messages.stream()
                     .allMatch(
                             message ->
-                                    (message.getRole() == MsgRole.USER
-                                                    || message.getRole() == MsgRole.ASSISTANT)
-                                            && message.getContent().stream()
-                                                    .allMatch(
-                                                            block ->
-                                                                    block instanceof TextBlock
-                                                                            || block
-                                                                                    instanceof
-                                                                                    ImageBlock)
-                                            && (message.getMetadata() == null
-                                                    || message.getMetadata().isEmpty())
+                                    isTextOrImageEnrichment(message)
                                             && preHookInputs.stream()
                                                     .noneMatch(
                                                             input ->
@@ -3018,12 +3013,45 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                                             message.getId())));
         }
 
+        private static boolean isTextOrImageEnrichment(Msg message) {
+            return (message.getRole() == MsgRole.USER || message.getRole() == MsgRole.ASSISTANT)
+                    && (message.getMetadata() == null || message.getMetadata().isEmpty())
+                    && message.getContent().stream()
+                            .allMatch(
+                                    block ->
+                                            block instanceof TextBlock
+                                                    || block instanceof ImageBlock);
+        }
+
+        private List<Msg> restoreEmptyResumeEnrichment() {
+            var callerIds = state.getShutdownInputMessageIds();
+            var refs = state.getShutdownAppliedInputs();
+            if (callerIds == null
+                    || refs == null
+                    || callerIds.stream().anyMatch(id -> id == null || id.isBlank())) {
+                return List.of();
+            }
+            // An empty resume can reuse hook output from the interrupted batch, but it must
+            // not bind that batch's caller messages or external results to the empty caller.
+            List<Msg> appliedEnrichment = new ArrayList<>();
+            for (var ref : refs) {
+                if (ref.messageId() == null
+                        || ref.callbackDigest() != null
+                        || callerIds.contains(ref.messageId())) continue;
+                Msg saved = referencedRetryInput(ref);
+                if (saved != null && isTextOrImageEnrichment(saved)) {
+                    appliedEnrichment.add(saved);
+                }
+            }
+            return appliedEnrichment;
+        }
+
         private List<Msg> newRetryEnrichment(List<Msg> messages) {
             if (preHookInputs.isEmpty()) {
-                return List.copyOf(messages);
+                restoredRetryInputs = restoreEmptyResumeEnrichment();
             }
-            // Only applied messages referenced by this exact retry qualify, not arbitrary
-            // equal content from history or messages supplied by the caller.
+            // Only applied output referenced by this shutdown checkpoint qualifies, not
+            // arbitrary equal content from history or messages supplied by the caller.
             List<Msg> appliedHookOutput = new ArrayList<>();
             for (Msg saved : restoredRetryInputs) {
                 if (!restoredCallbackDigests.containsKey(saved)
@@ -3111,11 +3139,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             }
 
             Set<String> pendingIds = MessageUtils.pendingToolUseIds(state.contextMutable());
-            boolean deferEnrichment =
-                    !pendingIds.isEmpty()
-                            && msgs != null
-                            && shouldDeferRetryEnrichment(msgs, effectiveInputs);
-            if (!deferEnrichment && opensNewUserTurn(msgs)) {
+            boolean resumeEnrichment =
+                    msgs != null && isShutdownResumeEnrichment(msgs, effectiveInputs);
+            if (!resumeEnrichment && opensNewUserTurn(msgs)) {
                 // A user message starts a fresh turn: a retry transcript an earlier call left
                 // pending belonged to the previous one. Tool results and confirmations go on
                 // with the turn instead, wherever the call enters below.
@@ -3124,7 +3150,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
             // No pending tools -> normal processing
             if (pendingIds.isEmpty()) {
-                addToContext(msgs);
+                addToContext(resumeEnrichment ? newRetryEnrichment(msgs) : msgs);
                 return coreAgent();
             }
 
@@ -3142,7 +3168,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 return resumeAgent();
             }
 
-            if (deferEnrichment) {
+            if (resumeEnrichment) {
                 deferredRetryEnrichment = newRetryEnrichment(msgs);
                 msgs = List.of();
             }

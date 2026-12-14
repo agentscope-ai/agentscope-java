@@ -54,6 +54,7 @@ import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.Toolkit;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -80,6 +81,7 @@ class ShutdownCaptureProbeTest {
         "integer metadata in stream, true, integer, false, true",
         "same normalized output, true, normalize, false, false",
         "same hook addition, true, stable-append, false, false",
+        "rebuilt identical hook addition, true, rebuild-append, false, false",
         "fresh hook addition in call, true, append, false, false",
         "fresh hook addition in stream, true, append, false, true",
         "changed hook replacement, true, replace, false, false",
@@ -128,20 +130,27 @@ class ShutdownCaptureProbeTest {
                             messages.set(
                                     messages.size() - 1, input("request-first", "TRANSFORMED"));
                         }
-                        if ("append".equals(hookMode) || "stable-append".equals(hookMode)) {
+                        if ("append".equals(hookMode)
+                                || "stable-append".equals(hookMode)
+                                || "rebuild-append".equals(hookMode)) {
+                            int revision = sequence.incrementAndGet();
                             preCall.getInputMessages()
                                     .add(
                                             Msg.builder()
                                                     .id(
                                                             "stable-append".equals(hookMode)
                                                                     ? "stable-context"
-                                                                    : "context-"
-                                                                            + sequence
-                                                                                    .incrementAndGet())
+                                                                    : "context-" + revision)
                                                     .role(MsgRole.ASSISTANT)
                                                     .content(
                                                             TextBlock.builder()
-                                                                    .text("CONTEXT")
+                                                                    .text(
+                                                                            "append"
+                                                                                            .equals(
+                                                                                                    hookMode)
+                                                                                    ? "CONTEXT "
+                                                                                            + revision
+                                                                                    : "CONTEXT")
                                                                     .build())
                                                     .build());
                         }
@@ -306,6 +315,14 @@ class ShutdownCaptureProbeTest {
                             next.getLastMessages().stream()
                                     .anyMatch(m -> "context-2".equals(m.getId())));
                 }
+                if ("rebuild-append".equals(hookMode)) {
+                    assertEquals(
+                            List.of("context-1"),
+                            next.getLastMessages().stream()
+                                    .map(Msg::getId)
+                                    .filter(id -> id.startsWith("context-"))
+                                    .toList());
+                }
             }
             assertEquals(List.of("request-first"), snapshot.getShutdownInputMessageIds());
         } finally {
@@ -406,6 +423,22 @@ class ShutdownCaptureProbeTest {
         "true, changed",
         "false, untracked",
         "true, untracked",
+        "false, empty-persisted",
+        "true, empty-persisted",
+        "false, empty-persisted-ready",
+        "true, empty-persisted-ready",
+        "false, persisted-ready",
+        "true, persisted-ready",
+        "false, empty-changed",
+        "true, empty-changed",
+        "false, empty-untracked",
+        "true, empty-untracked",
+        "false, changed-ready",
+        "true, changed-ready",
+        "false, untracked-ready",
+        "true, untracked-ready",
+        "false, persisted-ready-new",
+        "true, persisted-ready-new",
         "false, new",
         "true, new",
         "false, replaced",
@@ -413,12 +446,12 @@ class ShutdownCaptureProbeTest {
     })
     @SuppressWarnings("removal")
     void imageRagContextWaitsForPendingTool(boolean stream, String inputMode, @TempDir Path dir) {
-        boolean exactRetry = !"new".equals(inputMode);
-        boolean resumeWithoutInput = "empty".equals(inputMode);
-        boolean untracked = "untracked".equals(inputMode);
-        boolean persisted =
-                "persisted".equals(inputMode) || "changed".equals(inputMode) || untracked;
-        boolean changed = "changed".equals(inputMode);
+        boolean exactRetry = !inputMode.endsWith("new");
+        boolean resumeWithoutInput = inputMode.startsWith("empty");
+        boolean hasPendingTool = !inputMode.contains("ready");
+        boolean untracked = inputMode.contains("untracked");
+        boolean changed = inputMode.contains("changed");
+        boolean persisted = inputMode.contains("persisted") || changed || untracked;
         boolean replaced = "replaced".equals(inputMode);
         var original = input("request", "REQUEST");
         var gateReminder = input("gate-reminder", "Please revise the rejected draft.");
@@ -442,7 +475,11 @@ class ShutdownCaptureProbeTest {
 
                     @Override
                     public Mono<List<Document>> retrieve(String query, RetrieveConfig config) {
-                        assertEquals(exactRetry ? "REQUEST" : "NEW REQUEST", query);
+                        if (resumeWithoutInput && persisted) {
+                            assertTrue(query.startsWith("<retrieved_knowledge>"));
+                        } else {
+                            assertEquals(exactRetry ? "REQUEST" : "NEW REQUEST", query);
+                        }
                         retrievals.incrementAndGet();
                         return Mono.just(List.of(document));
                     }
@@ -466,6 +503,10 @@ class ShutdownCaptureProbeTest {
                                 oldImage,
                                 TextBlock.builder().text("\n</retrieved_knowledge>").build())
                         .build();
+        var history = new ArrayList<Msg>();
+        history.add(original);
+        if (persisted) history.add(savedKnowledge);
+        if (hasPendingTool) history.add(pending);
         store.save(
                 "owner",
                 "image-session",
@@ -473,10 +514,7 @@ class ShutdownCaptureProbeTest {
                 AgentState.builder()
                         .userId("owner")
                         .sessionId("image-session")
-                        .context(
-                                persisted
-                                        ? List.of(original, savedKnowledge, pending)
-                                        : List.of(original, pending))
+                        .context(history)
                         .finalAnswerRetry(List.of(gateReminder))
                         .shutdownInterrupted(true)
                         .shutdownInputMessageIds(List.of(original.getId()))
@@ -496,21 +534,15 @@ class ShutdownCaptureProbeTest {
         var probe = new ProbeTool();
         toolkit.registerTool(probe);
         var runtime = RuntimeContext.builder().userId("owner").sessionId("image-session").build();
+        var freshText = TextBlock.builder().text("NEW REQUEST").build();
+        var freshInput =
+                Msg.builder()
+                        .id("different-request")
+                        .role(MsgRole.USER)
+                        .content(hasPendingTool ? List.of(freshText, image) : List.of(freshText))
+                        .build();
         List<Msg> retry =
-                resumeWithoutInput
-                        ? List.of()
-                        : List.of(
-                                exactRetry
-                                        ? original
-                                        : Msg.builder()
-                                                .id("different-request")
-                                                .role(MsgRole.USER)
-                                                .content(
-                                                        TextBlock.builder()
-                                                                .text("NEW REQUEST")
-                                                                .build(),
-                                                        image)
-                                                .build());
+                resumeWithoutInput ? List.of() : List.of(exactRetry ? original : freshInput);
         var builder =
                 ReActAgent.builder()
                         .name("probe")
@@ -542,7 +574,7 @@ class ShutdownCaptureProbeTest {
                     stream
                             ? agent.streamEvents(retry, runtime).collectList()
                             : agent.call(retry, runtime);
-            if (!exactRetry || replaced) {
+            if (hasPendingTool && (!exactRetry || replaced)) {
                 var failure =
                         assertThrows(
                                 IllegalStateException.class,
@@ -553,10 +585,9 @@ class ShutdownCaptureProbeTest {
                 return;
             }
             assertNotNull(result.block(Duration.ofSeconds(6)));
-            assertEquals(1, probe.calls.get());
+            assertEquals(hasPendingTool ? 1 : 0, probe.calls.get());
             assertEquals(1, retrievals.get());
             var seen = model.getLastMessages();
-            assertTrue(seen.stream().anyMatch(m -> gateReminder.getId().equals(m.getId())));
             var order =
                     seen.stream()
                             .filter(
@@ -569,19 +600,20 @@ class ShutdownCaptureProbeTest {
                                                     ? "image"
                                                     : "tool result")
                             .toList();
+            var expectedOrder = new ArrayList<String>();
+            if (persisted) expectedOrder.add("image");
+            if (hasPendingTool) expectedOrder.add("tool result");
+            if (!persisted || changed || untracked || !exactRetry) expectedOrder.add("image");
+            assertEquals(expectedOrder, order);
             assertEquals(
-                    changed || untracked
-                            ? List.of("image", "tool result", "image")
-                            : persisted
-                                    ? List.of("image", "tool result")
-                                    : List.of("tool result", "image"),
-                    order);
+                    exactRetry,
+                    seen.stream().anyMatch(m -> gateReminder.getId().equals(m.getId())));
             var reopened =
                     new JsonFileAgentStateStore(dir)
                             .get("owner", "image-session", "agent_state", AgentState.class)
                             .orElseThrow();
             assertEquals(
-                    changed || untracked ? 2 : 1,
+                    expectedOrder.stream().filter("image"::equals).count(),
                     reopened.getContext().stream()
                             .filter(m -> m.hasContentBlocks(ImageBlock.class))
                             .count());
