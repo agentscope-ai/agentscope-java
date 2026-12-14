@@ -36,9 +36,13 @@ import io.agentscope.core.permission.PermissionMode;
 import io.agentscope.core.state.InMemoryAgentStateStore;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.extensions.judge.jev.Answer;
+import io.agentscope.extensions.judge.jev.BoxAnswer;
+import io.agentscope.extensions.judge.jev.BoxQuestion;
 import io.agentscope.extensions.judge.jev.ChoiceAnswer;
 import io.agentscope.extensions.judge.jev.ChoiceQuestion;
 import io.agentscope.extensions.judge.jev.JevExecution;
+import io.agentscope.extensions.judge.jev.NoulAnswer;
+import io.agentscope.extensions.judge.jev.NoulQuestion;
 import io.agentscope.extensions.judge.jev.SystemOneRequest;
 import io.agentscope.extensions.judge.jev.SystemOneResult;
 import io.agentscope.extensions.judge.jev.Usage;
@@ -130,6 +134,22 @@ public final class JevBrowserExample {
         request.questions()
                 .forEach(
                         (id, q) -> {
+                            if (q instanceof NoulQuestion) {
+                                double visible = target.equals("none") ? 0.0 : probability;
+                                answers.put(id, new NoulAnswer(visible));
+                                return;
+                            }
+                            if (q instanceof BoxQuestion) {
+                                // Simulate localization using the fixture's measured link bounds.
+                                var state = (Map<?, ?>) request.state();
+                                var bounds = (Map<?, ?>) state.get("link_bounds");
+                                var box =
+                                        target.equals("none")
+                                                ? bounds.values().iterator().next()
+                                                : bounds.get(target);
+                                answers.put(id, new BoxAnswer((BoxAnswer.Box) box, probability));
+                                return;
+                            }
                             String choice = id.equals("operation") ? operation : target;
                             var criteria = ((ChoiceQuestion) q).criteria();
                             Map<String, Double> probabilities = new LinkedHashMap<>();
@@ -213,6 +233,15 @@ public final class JevBrowserExample {
             Function<SystemOneRequest, Mono<SystemOneResult>> caller,
             AtomicInteger actions,
             AtomicInteger closures) {
+        return run(source, caller, actions, closures, false);
+    }
+
+    static Run run(
+            Source source,
+            Function<SystemOneRequest, Mono<SystemOneResult>> caller,
+            AtomicInteger actions,
+            AtomicInteger closures,
+            boolean vision) {
         var calls = new AtomicInteger();
         var models = new AtomicInteger();
         var navigator =
@@ -229,7 +258,7 @@ public final class JevBrowserExample {
                                 "browser-example-v1",
                                 (c, r) -> {}));
         var toolkit = new Toolkit();
-        toolkit.registerTool(new JevBrowserReadTool(navigator));
+        toolkit.registerTool(new JevBrowserReadTool(vision ? navigator.withVision() : navigator));
         var model =
                 new ChatModelBase() {
                     @Override
