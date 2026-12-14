@@ -2881,6 +2881,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             }
 
             Set<String> pendingIds = MessageUtils.pendingToolUseIds(state.contextMutable());
+            pruneExternalMetadataSchemas(pendingIds);
 
             // No pending tools -> normal processing
             if (pendingIds.isEmpty()) {
@@ -2908,6 +2909,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             if (enablePendingToolRecovery) {
                 maybePatchPendingToolCalls(msgs, pendingIds);
                 pendingIds = MessageUtils.pendingToolUseIds(state.contextMutable());
+                pruneExternalMetadataSchemas(pendingIds);
                 if (pendingIds.isEmpty()) {
                     addToContext(msgs);
                     return executeIteration(lastSessionIteration + 1);
@@ -2935,6 +2937,11 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 // back to the model.
                 List<ToolUseBlock> pendingBatch =
                         MessageUtils.extractPendingToolCalls(state.contextMutable(), getName());
+                List<Msg> checkedMessages = validateExternalMetadata(msgs, pendingBatch);
+                providedResults =
+                        checkedMessages.stream()
+                                .flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream())
+                                .toList();
                 List<ToolUseBlock> originalBatch =
                         MessageUtils.extractRecentToolCalls(state.contextMutable(), getName());
                 String externalReplyId =
@@ -2956,8 +2963,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 // raw results.
                 boolean deferResultEvent = returnDirectResume && finalAnswerGateEngine.active();
                 validateAndAddToolResults(
-                        msgs,
-                        returnDirectResume ? placeholderToolResultMsgs(msgs) : msgs,
+                        checkedMessages,
+                        returnDirectResume
+                                ? placeholderToolResultMsgs(checkedMessages)
+                                : checkedMessages,
                         pendingIds,
                         !deferResultEvent);
                 if (returnDirectResume) {
@@ -3411,6 +3420,13 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 + providedIds
                                 + ", Pending: "
                                 + pendingIds);
+            }
+            if (state.getPendingExternalMetadataSchemas() != null) {
+                Map<String, Map<String, Object>> remaining =
+                        new HashMap<>(state.getPendingExternalMetadataSchemas());
+                providedIds.forEach(remaining::remove);
+                // Keep an empty map so stores that merge state can clear an older snapshot.
+                state.setPendingExternalMetadataSchemas(remaining);
             }
             String replyId =
                     resolvePendingRequestReplyId(Msg.METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID);
@@ -5288,16 +5304,102 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             }
         }
 
-        /**
-         * Build a message containing suspended tool calls for user execution.
-         *
-         * <p>The message contains each suspended call's ToolUseBlock paired with a marker
-         * ToolResultBlock (empty output, {@link ToolResultState#SUSPENDED}).
-         *
-         * @param pendingPairs List of (ToolUseBlock, pending ToolResultBlock) pairs
-         * @return Msg with GenerateReason.TOOL_SUSPENDED
-         */
+        private void pruneExternalMetadataSchemas(Set<String> pendingIds) {
+            Map<String, Map<String, Object>> existing = state.getPendingExternalMetadataSchemas();
+            if (existing != null && !pendingIds.containsAll(existing.keySet())) {
+                Map<String, Map<String, Object>> remaining = new HashMap<>(existing);
+                remaining.keySet().retainAll(pendingIds);
+                state.setPendingExternalMetadataSchemas(remaining);
+            }
+        }
+
+        @SuppressWarnings("unchecked")
+        private void snapshotExternalMetadataSchemas(
+                List<Map.Entry<ToolUseBlock, ToolResultBlock>> pendingPairs) {
+            Map<String, Map<String, Object>> snapshots =
+                    state.getPendingExternalMetadataSchemas() == null
+                            ? new HashMap<>()
+                            : new HashMap<>(state.getPendingExternalMetadataSchemas());
+            var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+            for (var pair : pendingPairs) {
+                ToolUseBlock use = pair.getKey();
+                // A partial resume can suspend the same call again after the request-scoped
+                // tools have changed. Keep the original snapshot, including the no-schema case.
+                if (!snapshots.containsKey(use.getId())) {
+                    AgentTool tool = activeToolkit.getTool(use.getName(), toolRequestConfig);
+                    Map<String, Object> snapshot = new HashMap<>();
+                    if (tool != null && tool.getMetadataSchema() != null) {
+                        snapshot.put(
+                                "schema", mapper.convertValue(tool.getMetadataSchema(), Map.class));
+                    }
+                    snapshots.put(use.getId(), snapshot);
+                }
+            }
+            state.setPendingExternalMetadataSchemas(snapshots);
+        }
+
+        @SuppressWarnings("unchecked")
+        private List<Msg> validateExternalMetadata(List<Msg> messages, List<ToolUseBlock> pending) {
+            Map<String, ToolUseBlock> calls = new HashMap<>();
+            for (ToolUseBlock use : pending) calls.put(use.getId(), use);
+            var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+            List<Msg> checked = new ArrayList<>();
+            for (Msg message : messages) {
+                List<ContentBlock> content = new ArrayList<>();
+                boolean changed = false;
+                for (ContentBlock block : message.getContent()) {
+                    if (block instanceof ToolResultBlock result) {
+                        ToolUseBlock use = calls.get(result.getId());
+                        Map<String, Map<String, Object>> snapshots =
+                                state.getPendingExternalMetadataSchemas();
+                        Object raw =
+                                use == null || snapshots == null
+                                        ? null
+                                        : snapshots.get(use.getId());
+                        if (raw instanceof Map<?, ?> snapshot
+                                && snapshot.get("schema") instanceof Map<?, ?> schema) {
+                            String error =
+                                    ToolValidator.validateJsonOutput(
+                                            mapper.valueToTree(result.getMetadata()),
+                                            (Map<String, Object>) schema);
+                            if (error != null) {
+                                changed = true;
+                                block =
+                                        ToolResultBlock.error(
+                                                        "Invalid external result metadata: "
+                                                                + error)
+                                                .withIdAndName(result.getId(), use.getName())
+                                                .withMetadata(
+                                                        ToolErrorMetadata.of(
+                                                                ToolErrorKind.INVALID_ARGUMENT,
+                                                                use.getName()));
+                            }
+                        }
+                    }
+                    content.add(block);
+                }
+                if (!changed) {
+                    checked.add(message);
+                } else if (message instanceof ToolResultMessage) {
+                    checked.add(
+                            Msg.builderForRole(message.getRole())
+                                    .id(message.getId())
+                                    .name(message.getName())
+                                    .content(content)
+                                    .metadata(message.getMetadata())
+                                    .timestamp(message.getTimestamp())
+                                    .usage(message.getUsage())
+                                    .build());
+                } else {
+                    checked.add(message.withContent(content));
+                }
+            }
+            return checked;
+        }
+
+        /** Builds a suspended message and persists the validation snapshot. */
         private Msg buildSuspendedMsg(List<Map.Entry<ToolUseBlock, ToolResultBlock>> pendingPairs) {
+            snapshotExternalMetadataSchemas(pendingPairs);
             List<ContentBlock> content = new ArrayList<>();
             for (Map.Entry<ToolUseBlock, ToolResultBlock> pair : pendingPairs) {
                 content.add(pair.getKey());
