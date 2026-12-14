@@ -64,6 +64,8 @@ import org.a2aproject.sdk.client.config.ClientConfig;
 import org.a2aproject.sdk.client.http.A2AHttpClientFactory;
 import org.a2aproject.sdk.client.transport.jsonrpc.JSONRPCTransport;
 import org.a2aproject.sdk.client.transport.jsonrpc.JSONRPCTransportConfig;
+import org.a2aproject.sdk.client.transport.rest.RestTransport;
+import org.a2aproject.sdk.client.transport.rest.RestTransportConfig;
 import org.a2aproject.sdk.spec.A2AClientException;
 import org.a2aproject.sdk.spec.AgentCard;
 import org.a2aproject.sdk.spec.CancelTaskParams;
@@ -314,11 +316,16 @@ public class A2aAgent extends AgentBase {
                         addToHistory(session, msgs);
                     }
                     // The client is closed however the call ends, also when it is cancelled.
-                    return Mono.using(
-                                    () -> startCall(session),
-                                    call -> execute(call, session, view),
-                                    this::endCall)
-                            .doOnNext(reply -> addToHistory(session, List.of(reply)));
+                    Mono<Msg> request =
+                            Mono.using(
+                                            () -> startCall(session),
+                                            call -> execute(call, session, view),
+                                            this::endCall)
+                                    .doOnNext(reply -> addToHistory(session, List.of(reply)));
+                    // Card discovery and non-streaming SDK calls perform blocking HTTP.
+                    return Schedulers.isInNonBlockingThread()
+                            ? request.subscribeOn(Schedulers.boundedElastic())
+                            : request;
                 });
     }
 
@@ -458,7 +465,7 @@ public class A2aAgent extends AgentBase {
 
     private void endCall(A2aCall call) {
         runningCalls.remove(call.session(), call);
-        // The JSON-RPC transport does not close its streams, so a cancelled call would keep
+        // The default transports do not close their streams, so a cancelled call would keep
         // receiving the events of the remote task.
         if (null != call.httpClient()) {
             call.httpClient().cancelStreams();
@@ -583,14 +590,28 @@ public class A2aAgent extends AgentBase {
     }
 
     /**
-     * Builds the client of a call. {@code httpClient} is the HTTP client of the default JSON-RPC
-     * transport, {@code null} when the transports were configured.
+     * Builds the client of a call. Explicit transports replace both defaults and supply their
+     * own HTTP clients. By default the SDK uses card order, or registration order when the
+     * caller sets useClientPreference.
      */
     private Client buildA2aClient(AgentCard agentCard, StreamTrackingHttpClient httpClient) {
-        ClientBuilder builder = Client.builder(agentCard);
+        // The SDK keeps the first address per binding without checking its protocol version.
+        var current =
+                agentCard.supportedInterfaces().stream()
+                        .filter(endpoint -> endpoint.protocolVersion().matches("1\\.0(\\.[0-9]+)?"))
+                        .filter(endpoint -> !endpoint.url().isBlank())
+                        .toList();
+        if (current.isEmpty()) {
+            throw new A2AClientException("No compatible A2A 1.0 interface in the AgentCard.");
+        }
+        AgentCard selected =
+                current.size() == agentCard.supportedInterfaces().size()
+                        ? agentCard
+                        : AgentCard.builder(agentCard).supportedInterfaces(current).build();
+        ClientBuilder builder = Client.builder(selected);
         if (null != httpClient) {
-            // Default Add The Basic JSON-RPC Transport
             builder.withTransport(JSONRPCTransport.class, new JSONRPCTransportConfig(httpClient));
+            builder.withTransport(RestTransport.class, new RestTransportConfig(httpClient));
         } else {
             this.a2aAgentConfig.clientTransports().forEach(builder::withTransport);
         }

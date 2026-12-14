@@ -61,6 +61,34 @@ A2aAgent remote = A2aAgent.builder()
 
 `A2aAgent` 是 `AgentBase` 的子类，可以像普通 Agent 一样组合到 Pipeline、MsgHub、Subagent 中。
 
+### 选择 A2A 1.0 的通信方式
+
+默认情况下，`A2aAgent` 按远端卡片中 `supportedInterfaces` 的顺序，选择第一个兼容的 A2A 1.0 接口。如果 REST（`HTTP+JSON`）排在 JSON-RPC（`JSONRPC`）前面，客户端就使用 REST 地址。远端只提供 REST 时也无需额外配置。请求失败后，客户端不会切换协议重发。
+
+如果在 SDK 的 `ClientConfig` 中将 `useClientPreference` 设为 `true`，默认客户端会优先使用 JSON-RPC，其次是 REST。要固定通信方式，可以用 `withTransport(...)` 注册指定的协议。显式配置的 `clientTransports` 会替换默认选项，自定义鉴权或接入 gRPC 时也遵循这条规则。
+
+下面的客户端只使用 JSON-RPC。如果卡片只提供 REST，调用会在发送消息前失败。
+
+```java
+import io.agentscope.core.a2a.agent.A2aAgent;
+import io.agentscope.core.a2a.agent.A2aAgentConfig;
+import io.agentscope.core.a2a.agent.card.WellKnownAgentCardResolver;
+import org.a2aproject.sdk.client.transport.jsonrpc.JSONRPCTransport;
+import org.a2aproject.sdk.client.transport.jsonrpc.JSONRPCTransportConfig;
+
+A2aAgentConfig rpcOnly = A2aAgentConfig.builder()
+    .withTransport(JSONRPCTransport.class, new JSONRPCTransportConfig())
+    .build();
+
+A2aAgent remote = A2aAgent.builder()
+    .name("remote-translator")
+    .agentCardResolver(WellKnownAgentCardResolver.builder()
+        .baseUrl("http://127.0.0.1:8080")
+        .build())
+    .a2aAgentConfig(rpcOnly)
+    .build();
+```
+
 ## 服务端：把 ReActAgent 暴露成 A2A Server
 
 ### 添加依赖

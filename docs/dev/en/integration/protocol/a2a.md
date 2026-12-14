@@ -61,6 +61,34 @@ A2aAgent remote = A2aAgent.builder()
 
 `A2aAgent` is a subclass of `AgentBase`, so it composes naturally with Pipeline, MsgHub, Subagent, etc.
 
+### Choose the A2A 1.0 transport
+
+By default, `A2aAgent` uses the first compatible A2A 1.0 interface in the card's `supportedInterfaces` list. If the card lists REST (`HTTP+JSON`) before JSON-RPC (`JSONRPC`), the client uses the REST URL. A REST-only agent needs no extra client configuration. The client never switches transports to retry a failed request.
+
+If you set `useClientPreference` to `true` in the SDK's `ClientConfig`, the default client prefers JSON-RPC over REST. To require a specific transport, register it with `withTransport(...)`. An explicit `clientTransports` configuration replaces the defaults, including when you supply a custom transport for authentication or gRPC.
+
+The following client requires JSON-RPC. If the card advertises only REST, the call fails before sending a message.
+
+```java
+import io.agentscope.core.a2a.agent.A2aAgent;
+import io.agentscope.core.a2a.agent.A2aAgentConfig;
+import io.agentscope.core.a2a.agent.card.WellKnownAgentCardResolver;
+import org.a2aproject.sdk.client.transport.jsonrpc.JSONRPCTransport;
+import org.a2aproject.sdk.client.transport.jsonrpc.JSONRPCTransportConfig;
+
+A2aAgentConfig rpcOnly = A2aAgentConfig.builder()
+    .withTransport(JSONRPCTransport.class, new JSONRPCTransportConfig())
+    .build();
+
+A2aAgent remote = A2aAgent.builder()
+    .name("remote-translator")
+    .agentCardResolver(WellKnownAgentCardResolver.builder()
+        .baseUrl("http://127.0.0.1:8080")
+        .build())
+    .a2aAgentConfig(rpcOnly)
+    .build();
+```
+
 ## Server: expose a ReActAgent as an A2A Server
 
 ### Add the dependency
