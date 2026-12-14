@@ -4,13 +4,13 @@ description: 使用原生 Thread 日志读取消息、检查 Run 和 Step、保�
 en_link: /dev/en/docs/harness/session-log
 ---
 
-HarnessAgent 默认将执行事实和 checkpoint 写入原生 Thread 日志。它支持连续对话、历史读取和显式恢复。需要后台排队、暂停、用户控制或跨实例自动接管时，使用 [Durable](/dev/zh/docs/harness/durable)；日志本身不启动任务调度器。
+HarnessAgent 默认将执行事实和 checkpoint 写入原生 Thread 日志。它支持连续对话、历史读取和显式恢复。需要后台排队、暂停、用户控制或跨实例自动接管时，使用 [Durable](/dev/zh/docs/durable/index)；日志本身不启动任务调度器。
 
 ## 先选择调用方式
 
 直接调用 `agent.call(input, ctx)` 或 `agent.streamEvents(input, ctx)`，由应用负责订阅和本次调用的生命周期。同一 Thread 复用上下文，每次新调用产生新的 Run。普通调用的 `turnId` 可以为空，不会为了日志生成持久任务。
 
-后台任务使用 `runtime` 获取 Session，在其主 Thread 或指定 Thread 提交 Turn。任务控制指向 Turn；Run/Step 是执行记录。下面假设 Runtime 已按 [Durable 指南](/dev/zh/docs/harness/durable)装配：
+后台任务使用 `runtime` 获取 Session，在其主 Thread 或指定 Thread 提交 Turn。任务控制指向 Turn；Run/Step 是执行记录。下面假设 Runtime 已按 [Durable 指南](/dev/zh/docs/durable/index)装配：
 
 ```java
 var session = runtime.getSession(sessionKey);

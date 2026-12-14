@@ -20,7 +20,7 @@ Brain 给离线 ReAct Agent 注册 `service_status` 契约。Agent 查询 billin
 - `durable-hands-updates`
 
 Topic 和消费组由默认 MQ namespace `durable` 与 executor route `hands` 派生。
-按 [Durable LiteTopic 配置](../../../../docs/dev/zh/docs/harness/durable.md) 为各 Topic 配置消费组和收发权限。LITE 的 owner 组使用显式订阅，其他 LITE 组使用 wildcard。脚本不创建基础设施、不配置凭证；生产宿主应在
+按 [Durable LiteTopic 配置](../../../../docs/dev/zh/docs/durable/index.md) 为各 Topic 配置消费组和收发权限。LITE 的 owner 组使用显式订阅，其他 LITE 组使用 wildcard。脚本不创建基础设施、不配置凭证；生产宿主应在
 `ClientConfiguration` 中增加鉴权与 TLS。不要让独立 Brain 数据库混用同一消费组。
 
 ## 构建和运行

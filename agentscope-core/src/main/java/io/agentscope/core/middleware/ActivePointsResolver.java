@@ -41,6 +41,12 @@ import java.util.function.Supplier;
  * facts of a class (which of the hook methods it implements) and are therefore
  * stable; each class is computed once and cached.
  *
+ * <p>One point is reachable only through its implemented hook: {@link MiddlewareBase.ExtensionPoint#ON_FINAL_ANSWER}
+ * switches the whole agent to certified delivery, so a declaration alone never
+ * reaches it — an {@code EnumSet.allOf(ExtensionPoint.class)} written before the
+ * point existed stays what its author meant. Every other point resolves as
+ * declared.
+ *
  * @author shanhongyu
  */
 public final class ActivePointsResolver {
@@ -93,7 +99,8 @@ public final class ActivePointsResolver {
     /**
      * Returns the middleware's participation set: the explicit {@link
      * MiddlewareBase#activePoints()} declaration when non-null, otherwise the
-     * per-class inference of implemented hooks.
+     * per-class inference of implemented hooks. {@link MiddlewareBase.ExtensionPoint#ON_FINAL_ANSWER}
+     * is dropped from a declaration when the class does not implement its hook.
      *
      * @param middleware the middleware to resolve, never {@code null}
      * @return the participation set, never {@code null}
@@ -101,7 +108,18 @@ public final class ActivePointsResolver {
     public static Set<MiddlewareBase.ExtensionPoint> resolve(MiddlewareBase middleware) {
         Objects.requireNonNull(middleware, "middleware");
         Set<MiddlewareBase.ExtensionPoint> declared = middleware.activePoints();
-        return declared != null ? declared : INFERRED_POINTS.get(middleware.getClass());
+        if (declared == null) {
+            return INFERRED_POINTS.get(middleware.getClass());
+        }
+        if (declared.contains(MiddlewareBase.ExtensionPoint.ON_FINAL_ANSWER)
+                && !INFERRED_POINTS
+                        .get(middleware.getClass())
+                        .contains(MiddlewareBase.ExtensionPoint.ON_FINAL_ANSWER)) {
+            Set<MiddlewareBase.ExtensionPoint> resolved = EnumSet.copyOf(declared);
+            resolved.remove(MiddlewareBase.ExtensionPoint.ON_FINAL_ANSWER);
+            return Collections.unmodifiableSet(resolved);
+        }
+        return declared;
     }
 
     /**

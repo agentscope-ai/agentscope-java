@@ -68,6 +68,19 @@ GenerateOptions legacyOptions = GenerateOptions.builder()
 
 如果 HTTP 错误包含服务端错误码或请求 ID，AgentScope 会在失败信息中附上可用的字段。
 
+## 提示词缓存（Prompt caching）
+
+可以通过单次请求的选项或 `defaultOptions` 设置 `GenerateOptions.builder().cacheControl(true).build()` 开启自动断点。也可以在 `AnthropicChatModel.builder()` 上通过 `cacheTtl("1h")` 配置 TTL（默认使用 Anthropic 的 5 分钟临时缓存）。
+
+内置 formatter 会先为工具、系统提示词、对话消息上的显式断点预留名额，也会计入通过 `additionalBodyParams` 传入的顶层 `cache_control`。AgentScope 按最后一个非延迟加载的客户端工具、前置系统提示词、最近一条可缓存的对话消息的顺序分配剩余自动断点。调用方提供的断点超过四个时，AgentScope 会记录警告并原样发送，由服务端决定是否接受。
+
+可通过 `MessageMetadataKeys.CACHE_CONTROL` 控制内置 formatter 的断点位置：
+
+- `true` 会在该消息最后一个可缓存块或首条 `SYSTEM` 提示词上设置显式断点，关闭自动断点时也生效。
+- `false` 会让 formatter 在放置断点时跳过该消息或首条 `SYSTEM` 提示词。后续断点仍可能缓存包含该消息的前缀。
+
+开启自动断点时，formatter 会倒序跳过已排除的消息和只含思考内容的消息。将 `GenerateOptions.cacheControl` 设为 `null` 或 `false` 会关闭 AgentScope 的自动断点。内置 formatter 的子类会继承缓存策略。只覆写 `format(List)` 或 `applyCacheControl(List)` 等旧扩展点时，模型继续调用原有扩展点。覆写接收请求选项的格式化入口时，模型使用请求级缓存路径。
+
 ## 服务端工具
 
 Anthropic 内置工具由 Anthropic 在模型服务端执行，不会进入 AgentScope 本地 Toolkit。使用 SDK

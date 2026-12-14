@@ -3,7 +3,7 @@
 [English](public-interaction-contract.en.md)
 
 机器可执行格式见 [schema.json](schema.json)，应用接入见
-[Java 使用指南](../../docs/dev/zh/docs/harness/durable.md)。只支持当前契约，不保留旧入口、
+[Java 使用指南](../../docs/dev/zh/docs/durable/index.md)。只支持当前契约，不保留旧入口、
 格式转换、双协议或兼容分支。版本不匹配明确拒绝；幂等、fencing 与恢复保证不因此削弱。
 
 ## 1. 统一概念与生命周期
@@ -53,6 +53,9 @@ Java 是它的绑定；其他语言可使用自己的 Future/Promise、回调或
 | listTurns / history | session、threadId、cursor、limit | TurnPage / HistoryPage；按该 Thread 的受理顺序 / 消息首次提交顺序 |
 | submit | session、threadId、requestId、input | TurnReceipt(thread, requestId, turnId) |
 | getTurn | session、threadId、turnId | TurnView |
+| getThreadState | session、threadId、name | 读取当前 Thread 的业务值、定义版本和修订号，首次写入前返回 null |
+| getUsage | session，可逐级指定 threadId、turnId、runId | 按供应商、模型和用途汇总调用、请求、重试和已知 token，工具单独统计 |
+| getTaskGraph | session、threadId、turnId | 读取同一提交视图中的阻塞条件、Run、Step、模型、工具和委派关系 |
 | getTurnProgress | session、threadId、turnId | TurnProgress，包含一致的游标、阻塞原因和可保留的验收事实 |
 | getJob | session、父 threadId、jobId、可空 turnId | JobView，包含子 Turn、等待与交互引用。远端 Job 附带最后观察的远端状态和确认标记 |
 | listJobs | session、父 threadId、可空 status、cursor、limit | JobPage，以父 Thread 为授权和分页范围。status 过滤本地子 Turn |
@@ -62,12 +65,13 @@ Java 是它的绑定；其他语言可使用自己的 Future/Promise、回调或
 | getModelCall / listModelCalls | session、threadId、turnId、runId、modelCallId / stepId（可为 null）、cursor、limit | ModelCallView / ModelCallPage；只读请求来源与用量 |
 | control | session、threadId、command | CommandReceipt 包含 requestId、turnId、operation、status、cursor，已受理命令另有 acceptedAt |
 | cancelActiveTurns | session、requestId、可选 threadId | ActiveTurnCancellation，包含选中的已开始 Turn 身份和受理时间 |
-| interactions | session、threadId、turnId | 该 Turn 的 pending Interaction 列表 |
+| interactions | session、threadId、turnId、可选 answerableOnly | 默认列出 pending 交互。传 true 只返回当前可手动答复的请求，提交时仍校验冲突 |
 | snapshot | session、可选 filter | 与 sequence/cursor 一致且按范围过滤的 Snapshot |
 | events | session、cursor、limit、可选 filter | EventPage 包含 events、cursor、highWatermark、scannedSequence 和 highWatermarkSequence |
 | eventsBefore | session、cursor、limit | 最新事件优先，严格早于 cursor。cursor 为 null 时从最新保留事件开始 |
 | getToolExecution | session、threadId、turnId、callId 或 executionId（两者选一） | 已提交的工具执行视图 |
 | checkpoints | session、threadId、after、limit | CheckpointMetadata 列表；after 是 Thread checkpoint 位置，非事件游标 |
+| checkpointHistory | session、threadId、after、limit | 同样的分页规则。返回 metadata、settled 和 eligibility。CANDIDATE 仍需恢复时核验，其余原因包括 UNSETTLED、RESTRICTED、INCOMPATIBLE_BINDING 和 RESTORER_UNAVAILABLE |
 | restore | session、threadId、position、expectedPosition、requestId | CommitReceipt |
 | fork | session、threadId、position、target（ThreadKey）、requestId | ThreadView；目标为同 namespace 的其他 Thread，继承源冻结绑定 |
 | forkSession | session、threadId、position、target（SessionKey）、requestId | SessionView；同 namespace 内的新 Session，主 Thread 继承源绑定和所选 checkpoint |
@@ -84,6 +88,10 @@ Session 的 getTurn/listTurns/history 也默认作用于主 Thread；指定其�
 fork 可在已有 Session 中创建目标 Thread。用 forkSession 创建新目标，Session 和基线一起提交。
 响应丢失后可对同一目标重试原请求。
 列表按 namespace 授权，所有 Session 操作按身份授权，fork 分别授权源与目标；游标不代替授权。
+
+`getUsage` 在一个已提交的视图上统计指定范围。`total` 与 `models` 按不同粒度展示同一批模型用量。
+`model.call.started` 中的 `collecting=true` 表示接收队列回复，调用次数归派发 Run，返回的 token 归接收 Run。
+`tools` 按工具名称分组，每个工具调用计一次，取 `tool.call.updated` 最新上报的 `usage`，独立于模型总计。
 
 模型调用是 Run/Step 下的诊断记录，不增加调度或控制对象。`model.call.started/ended` 记录逻辑调用，
 `model.request.started/usage/ended` 记录可观测到的独立请求；均通过同一 commit 与 checkpoint、原生事实和公共事件原子保存。
