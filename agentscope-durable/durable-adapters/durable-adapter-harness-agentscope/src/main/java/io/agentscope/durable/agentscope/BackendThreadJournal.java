@@ -49,6 +49,7 @@ import io.agentscope.durable.DurableTypes.RunStepRef;
 import io.agentscope.durable.DurableTypes.StepChange;
 import io.agentscope.durable.DurableTypes.StepPhase;
 import io.agentscope.durable.DurableTypes.StepStatus;
+import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.DurableTypes.TokenUsage;
 import io.agentscope.durable.DurableTypes.ToolCall;
 import io.agentscope.durable.DurableTypes.TurnStatus;
@@ -68,8 +69,10 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.BiFunction;
 
 /** Native journal and durable effects share one fenced backend transaction. No second scheduler. */
 final class BackendThreadJournal implements ThreadJournal {
@@ -113,6 +116,7 @@ final class BackendThreadJournal implements ThreadJournal {
     private final Map<String, ModelCapture> captures = new LinkedHashMap<>();
     private ObjectNode cached;
     private final long recoveryPosition;
+    private JsonNode outputSelection;
     private SessionResources.Version workspaceVersion;
     private AgentScopeMessageEvents messages;
     private AgentScopeToolEvents toolEvents = new AgentScopeToolEvents();
@@ -188,6 +192,10 @@ final class BackendThreadJournal implements ThreadJournal {
                 if (event.seq() != ++position)
                     throw new DurableException(
                             DurableException.Code.CONFLICT, "Native journal is discontinuous");
+                if (DurableEventSchemas.OUTPUT_SCHEMA.equals(event.type())
+                        && frame.turn().turnId().equals(event.turnId())) {
+                    outputSelection = event.payload(JsonNode.class);
+                }
                 cached.withArray("events").add(entry);
                 messages.accept(event);
                 previews.accept(event);
@@ -201,6 +209,25 @@ final class BackendThreadJournal implements ThreadJournal {
         if (checkpoint.path("position").asLong() > position)
             throw new DurableException(
                     DurableException.Code.CONFLICT, "Native checkpoint and journal disagree");
+    }
+
+    // An explicit plain selection must also survive configuration changes during a turn.
+    JsonNode outputSchema(BiFunction<ThreadKey, String, Optional<JsonNode>> resolver) {
+        if (outputSelection != null) return outputSelection.get("schema");
+        if (resolver == null) return null;
+        var lease = context.lease();
+        var selection = resolver.apply(lease.thread(), lease.turnId());
+        if (selection == null || selection.isPresent() && !selection.get().isObject())
+            throw new DurableException(
+                    DurableException.Code.INVALID,
+                    "Expected a JSON Schema object or Optional.empty()");
+        var fact =
+                selection
+                        .map(schema -> Map.of("schema", DurableJson.copy(schema)))
+                        .orElseGet(Map::of);
+        outputSelection = DurableJson.value(fact);
+        append(lease.turnId(), List.of(Map.entry(DurableEventSchemas.OUTPUT_SCHEMA, fact)));
+        return outputSelection.get("schema");
     }
 
     synchronized SessionResources.Version workspaceVersion() {

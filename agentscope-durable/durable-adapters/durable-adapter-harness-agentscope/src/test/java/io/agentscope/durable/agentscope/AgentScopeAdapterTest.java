@@ -147,6 +147,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -913,6 +914,201 @@ class AgentScopeAdapterTest {
             assertEquals(messageId, applied.get(0).data().required("messageId").asText());
             assertEquals(
                     "persist this input", applied.get(0).data().at("/content/0/text").asText());
+        }
+    }
+
+    private static final JsonNode ANSWER_SCHEMA =
+            DurableJson.parse(
+                    """
+                    {"type":"object","properties":{"answer":{"type":"integer"}},"required":["answer"]}
+                    """);
+
+    private static final class StructuredModel implements Model {
+        private final boolean nativeOutput;
+        private final List<JsonNode> schemas = new CopyOnWriteArrayList<>();
+
+        StructuredModel(boolean nativeOutput) {
+            this.nativeOutput = nativeOutput;
+        }
+
+        public String getModelName() {
+            return "structured-fixture";
+        }
+
+        public boolean supportsNativeStructuredOutput() {
+            return nativeOutput;
+        }
+
+        public Flux<ChatResponse> stream(
+                List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+            if (!nativeOutput) {
+                assertTrue(
+                        tools.stream()
+                                .anyMatch(tool -> "generate_response".equals(tool.getName())));
+                schemas.add(DurableJson.value(tools));
+                var call =
+                        ToolUseBlock.builder()
+                                .id("response-1")
+                                .name("generate_response")
+                                .input(Map.of("response", Map.of("answer", 42)))
+                                .build();
+                return Flux.just(ChatResponse.builder().content(List.of(call)).build());
+            }
+            var format = options == null ? null : options.getResponseFormat();
+            var schema =
+                    DurableJson.value(format == null ? null : format.getJsonSchema().getSchema());
+            schemas.add(schema);
+            String text =
+                    switch (schema.path("type").asText()) {
+                        case "object" -> "{\"answer\":42}";
+                        case "array" -> "[1,2]";
+                        default -> "plain";
+                    };
+            return Flux.just(
+                    ChatResponse.builder()
+                            .content(List.of(TextBlock.builder().text(text).build()))
+                            .build());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void structuredOutputSelectsSchemaPerTurn(boolean harness) {
+        var model = new StructuredModel(true);
+        var thread = new ThreadKey(key, "main");
+        var choices = new java.util.HashMap<String, JsonNode>();
+        var base =
+                harness
+                        ? AgentScopeAdapter.forHarness(
+                                binding ->
+                                        HarnessAgent.builder()
+                                                .name("fixture")
+                                                .workspace(directory)
+                                                .model(model)
+                                                .abstractFilesystem(
+                                                        new RemoteFilesystem(
+                                                                binding.workspace(),
+                                                                List.of("workspace"))),
+                                List.of())
+                        : AgentScopeAdapter.forReAct(
+                                binding -> ReActAgent.builder().name("fixture").model(model),
+                                List.of());
+        var adapter =
+                base.withStructuredOutput(
+                                (key, turn) -> {
+                                    assertEquals(thread, key);
+                                    return Optional.ofNullable(choices.get(turn));
+                                })
+                        .withThinking(new AgentScopeAdapter.ThinkingPolicy(false, false));
+        var array = DurableJson.parse("{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}");
+        try (var storage = LocalBackend.open(directory.resolve("structured"));
+                var runtime = runtime(storage, adapter, null)) {
+            var session = runtime.createSession(key, "agent");
+            var first = session.submit("one", "first");
+            choices.put(first.turnId(), ANSWER_SCHEMA);
+            runtime.tick(thread);
+            assertNull(runtime.lastFailure(thread));
+            assertEquals(TurnStatus.SUCCEEDED, first.status().status());
+            var output = first.status().output();
+            assertEquals(42, output.at("/structuredOutput/answer").intValue());
+            assertEquals(DurableJson.hash(ANSWER_SCHEMA), output.path("schemaDigest").asText());
+            assertEquals("{\"answer\":42}", output.at("/content/0/text").asText());
+            assertFalse(output.has("metadata"));
+            var second = session.submit("two", "next");
+            choices.put(second.turnId(), array);
+            runtime.tick(thread);
+            assertNull(runtime.lastFailure(thread));
+            assertEquals(
+                    DurableJson.parse("[1,2]"), second.status().output().path("structuredOutput"));
+            assertEquals(
+                    DurableJson.hash(array),
+                    second.status().output().path("schemaDigest").asText());
+            var third = session.submit("three", "plain");
+            runtime.tick(thread);
+            assertNull(runtime.lastFailure(thread));
+            DurableProtocol.validate("message", third.status().output());
+            assertEquals("plain", third.status().output().at("/content/0/text").asText());
+            assertEquals(List.of(ANSWER_SCHEMA, array, DurableJson.value(null)), model.schemas);
+            for (var event : storage.events(key, null, 100).events()) {
+                if ("message.completed".equals(event.type())) {
+                    DurableProtocol.validate("message", event.data().required("message"));
+                }
+            }
+        }
+    }
+
+    @Test
+    void structuredOutputUsesSyntheticToolWhenModelNeedsIt() {
+        var model = new StructuredModel(false);
+        var adapter =
+                AgentScopeAdapter.forReAct(
+                                binding -> ReActAgent.builder().name("fixture").model(model),
+                                List.of())
+                        .withStructuredOutput((thread, turn) -> Optional.of(ANSWER_SCHEMA));
+        var thread = new ThreadKey(key, "main");
+        try (var storage = LocalBackend.open(directory.resolve("synthetic"));
+                var runtime = runtime(storage, adapter, null)) {
+            var turn = runtime.createSession(key, "agent").submit("one", "hello");
+            runtime.tick(thread);
+            assertNull(runtime.lastFailure(thread));
+            assertEquals(TurnStatus.SUCCEEDED, turn.status().status());
+            assertEquals(42, turn.status().output().at("/structuredOutput/answer").intValue());
+            assertEquals(1, model.schemas.size());
+        }
+    }
+
+    @Test
+    void structuredOutputRecoversFromNativeResultWithoutResolvingOrCallingAgain() throws Exception {
+        var model = new StructuredModel(true);
+        var adapter =
+                AgentScopeAdapter.forReAct(
+                                binding -> ReActAgent.builder().name("fixture").model(model),
+                                List.of())
+                        .withStructuredOutput((thread, turn) -> Optional.of(ANSWER_SCHEMA));
+        var thread = new ThreadKey(key, "main");
+        var expected = new AtomicReference<JsonNode>();
+        try (var storage = LocalBackend.open(directory.resolve("structured-recovery"))) {
+            var backend = spy(storage);
+            doAnswer(
+                            invocation -> {
+                                Commit command = invocation.getArgument(1);
+                                if (command.status() == TurnStatus.SUCCEEDED) {
+                                    expected.set(command.output());
+                                    throw new DurableException(
+                                            DurableException.Code.UNAVAILABLE,
+                                            "Lost host before turn commit");
+                                }
+                                return invocation.callRealMethod();
+                            })
+                    .when(backend)
+                    .commit(any(), any());
+            String turn;
+            try (var runtime = runtime(backend, adapter, null)) {
+                turn = runtime.createSession(key, "agent").submit("one", "first").turnId();
+                runtime.tick(thread);
+                assertNotNull(expected.get());
+                assertFalse(storage.turn(thread, turn).status().terminal());
+            }
+            var replacement =
+                    AgentScopeAdapter.forReAct(
+                                    binding -> {
+                                        throw new AssertionError("Agent rebuilt");
+                                    },
+                                    List.of())
+                            .withStructuredOutput(
+                                    (id, t) -> {
+                                        throw new AssertionError("Schema resolved twice");
+                                    });
+            Thread.sleep(5);
+            try (var runtime = runtime(storage, replacement, null)) {
+                runtime.tick(thread);
+                assertNull(runtime.lastFailure(thread));
+                var result = storage.turn(thread, turn);
+                assertEquals(TurnStatus.SUCCEEDED, result.status());
+                assertEquals(expected.get(), result.output());
+                assertEquals(42, result.output().at("/structuredOutput/answer").intValue());
+                assertEquals(List.of(ANSWER_SCHEMA), model.schemas);
+            }
         }
     }
 
