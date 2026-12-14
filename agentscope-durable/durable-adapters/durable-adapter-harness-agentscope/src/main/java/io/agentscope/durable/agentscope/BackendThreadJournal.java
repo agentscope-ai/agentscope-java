@@ -225,9 +225,10 @@ final class BackendThreadJournal implements ThreadJournal {
                 selection
                         .map(schema -> Map.of("schema", DurableJson.copy(schema)))
                         .orElseGet(Map::of);
-        outputSelection = DurableJson.value(fact);
+        var selected = DurableJson.value(fact);
         append(lease.turnId(), List.of(Map.entry(DurableEventSchemas.OUTPUT_SCHEMA, fact)));
-        return outputSelection.get("schema");
+        outputSelection = selected;
+        return selected.get("schema");
     }
 
     synchronized SessionResources.Version workspaceVersion() {

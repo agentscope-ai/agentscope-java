@@ -1045,14 +1045,19 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                                     message.getMetadata()
                                             .get(MessageMetadataKeys.STRUCTURED_OUTPUT))
                             : null;
-            if (value == null
-                    || value.isNull()
-                    || ToolValidator.validateJsonOutput(
-                                    value, JsonSchemaUtils.generateSchemaFromJsonNode(schema))
-                            != null) {
+            String structuredError = null;
+            if (value == null || value.isNull()) {
+                structuredError = "Missing structured output";
+            } else {
+                String invalid =
+                        ToolValidator.validateJsonOutput(
+                                value, JsonSchemaUtils.generateSchemaFromJsonNode(schema));
+                if (invalid != null) structuredError = "Invalid structured output: " + invalid;
+            }
+            if (structuredError != null) {
                 succeeded = false;
                 output = DurableJson.value(null);
-                error = "Missing or invalid structured output";
+                error = structuredError;
             } else {
                 var result = (ObjectNode) output;
                 result.set("structuredOutput", value);

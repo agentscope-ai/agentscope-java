@@ -925,10 +925,16 @@ class AgentScopeAdapterTest {
 
     private static final class StructuredModel implements Model {
         private final boolean nativeOutput;
+        private final String nativeText;
         private final List<JsonNode> schemas = new CopyOnWriteArrayList<>();
 
         StructuredModel(boolean nativeOutput) {
+            this(nativeOutput, null);
+        }
+
+        StructuredModel(boolean nativeOutput, String nativeText) {
             this.nativeOutput = nativeOutput;
+            this.nativeText = nativeText;
         }
 
         public String getModelName() {
@@ -959,11 +965,13 @@ class AgentScopeAdapterTest {
                     DurableJson.value(format == null ? null : format.getJsonSchema().getSchema());
             schemas.add(schema);
             String text =
-                    switch (schema.path("type").asText()) {
-                        case "object" -> "{\"answer\":42}";
-                        case "array" -> "[1,2]";
-                        default -> "plain";
-                    };
+                    nativeText != null
+                            ? nativeText
+                            : switch (schema.path("type").asText()) {
+                                case "object" -> "{\"answer\":42}";
+                                case "array" -> "[1,2]";
+                                default -> "plain";
+                            };
             return Flux.just(
                     ChatResponse.builder()
                             .content(List.of(TextBlock.builder().text(text).build()))
@@ -1108,6 +1116,155 @@ class AgentScopeAdapterTest {
                 assertEquals(expected.get(), result.output());
                 assertEquals(42, result.output().at("/structuredOutput/answer").intValue());
                 assertEquals(List.of(ANSWER_SCHEMA), model.schemas);
+            }
+        }
+    }
+
+    @Test
+    void structuredOutputFailsWhenResultBreaksSchema() {
+        var model = new StructuredModel(true, "{\"wrong\":1}");
+        var adapter =
+                AgentScopeAdapter.forReAct(
+                                binding ->
+                                        ReActAgent.builder()
+                                                .name("fixture")
+                                                .model(model)
+                                                .validateStructuredOutput(false),
+                                List.of())
+                        .withStructuredOutput((thread, turn) -> Optional.of(ANSWER_SCHEMA));
+        var thread = new ThreadKey(key, "main");
+        try (var storage = LocalBackend.open(directory.resolve("invalid-structured"));
+                var runtime = runtime(storage, adapter, null)) {
+            var turn = runtime.createSession(key, "agent").submit("one", "hello");
+            runtime.tick(thread);
+            var result = storage.turn(thread, turn.turnId());
+            assertEquals(TurnStatus.FAILED, result.status());
+            assertTrue(result.error().contains("Invalid structured output"), result.error());
+            assertTrue(result.output().isNull());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"null", "array"})
+    void structuredOutputRejectsInvalidResolverSelection(String selection) {
+        var model = new StructuredModel(true);
+        var adapter =
+                AgentScopeAdapter.forReAct(
+                                binding -> ReActAgent.builder().name("fixture").model(model),
+                                List.of())
+                        .withStructuredOutput(
+                                (thread, turn) ->
+                                        "null".equals(selection)
+                                                ? null
+                                                : Optional.of(DurableJson.parse("[]")));
+        var thread = new ThreadKey(key, "main");
+        try (var storage = LocalBackend.open(directory.resolve("invalid-selection-" + selection));
+                var runtime = runtime(storage, adapter, null)) {
+            var turn = runtime.createSession(key, "agent").submit("one", "hello");
+            runtime.tick(thread);
+            var result = storage.turn(thread, turn.turnId());
+            assertEquals(TurnStatus.FAILED, result.status());
+            assertTrue(result.error().contains("Expected a JSON Schema object"), result.error());
+            assertTrue(model.schemas.isEmpty());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void structuredOutputRecoveryReusesJournaledSelection(boolean structured) throws Exception {
+        var model = new StructuredModel(true);
+        var resolverCalls = new AtomicInteger();
+        var adapter =
+                AgentScopeAdapter.forReAct(
+                                binding -> ReActAgent.builder().name("fixture").model(model),
+                                List.of())
+                        .withStructuredOutput(
+                                (thread, turn) -> {
+                                    resolverCalls.incrementAndGet();
+                                    return structured
+                                            ? Optional.of(ANSWER_SCHEMA)
+                                            : Optional.empty();
+                                });
+        var thread = new ThreadKey(key, "main");
+        try (var storage =
+                LocalBackend.open(directory.resolve("structured-selection-" + structured))) {
+            var backend = spy(storage);
+            var selected = new AtomicBoolean();
+            var failed = new AtomicBoolean();
+            doAnswer(
+                            invocation -> {
+                                Commit command = invocation.getArgument(1);
+                                var journal = command.journal();
+                                boolean schema =
+                                        journal != null
+                                                && journal.entries().stream()
+                                                        .anyMatch(
+                                                                entry ->
+                                                                        "durable/output_schema"
+                                                                                .equals(
+                                                                                        entry.path(
+                                                                                                        "type")
+                                                                                                .asText()));
+                                if (schema) {
+                                    selected.set(true);
+                                    return invocation.callRealMethod();
+                                }
+                                if (selected.get()) {
+                                    failed.set(true);
+                                    throw new DurableException(
+                                            DurableException.Code.UNAVAILABLE,
+                                            "Lost host after schema selection");
+                                }
+                                return invocation.callRealMethod();
+                            })
+                    .when(backend)
+                    .commit(any(), any());
+            String turn;
+            try (var runtime = runtime(backend, adapter, null)) {
+                turn = runtime.createSession(key, "agent").submit("one", "hello").turnId();
+                runtime.tick(thread);
+                var first = storage.turn(thread, turn);
+                assertTrue(selected.get());
+                assertTrue(failed.get());
+                assertFalse(
+                        first.status().terminal(),
+                        first.status() + " error=" + first.error() + " failed=" + failed.get());
+            }
+            assertEquals(1, resolverCalls.get());
+            var replacementCalls = new AtomicInteger();
+            var replacement =
+                    AgentScopeAdapter.forReAct(
+                                    binding -> ReActAgent.builder().name("fixture").model(model),
+                                    List.of())
+                            .withStructuredOutput(
+                                    (id, t) -> {
+                                        replacementCalls.incrementAndGet();
+                                        return Optional.of(ANSWER_SCHEMA);
+                                    });
+            Thread.sleep(5);
+            try (var runtime = runtime(storage, replacement, null)) {
+                runtime.tick(thread);
+                assertNull(runtime.lastFailure(thread));
+                var result = storage.turn(thread, turn);
+                assertEquals(TurnStatus.SUCCEEDED, result.status(), result.error());
+                assertEquals(0, replacementCalls.get());
+                if (structured) {
+                    assertEquals(42, result.output().at("/structuredOutput/answer").intValue());
+                    assertEquals(
+                            DurableJson.hash(ANSWER_SCHEMA),
+                            result.output().path("schemaDigest").asText());
+                } else {
+                    assertFalse(result.output().has("structuredOutput"));
+                    assertEquals("plain", result.output().at("/content/0/text").asText());
+                }
+                assertFalse(model.schemas.isEmpty());
+                assertTrue(
+                        model.schemas.stream()
+                                .allMatch(
+                                        schema ->
+                                                structured
+                                                        ? ANSWER_SCHEMA.equals(schema)
+                                                        : schema.isNull()));
             }
         }
     }
