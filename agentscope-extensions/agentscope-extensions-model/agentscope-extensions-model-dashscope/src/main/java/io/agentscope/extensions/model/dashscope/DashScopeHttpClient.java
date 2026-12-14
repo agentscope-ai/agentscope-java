@@ -28,6 +28,7 @@ import io.agentscope.extensions.model.dashscope.dto.DashScopeParameters;
 import io.agentscope.extensions.model.dashscope.dto.DashScopePublicKeyResponse;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeRequest;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeResponse;
+import java.io.EOFException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
@@ -37,6 +38,7 @@ import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.StringJoiner;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.crypto.SecretKey;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -307,9 +309,21 @@ public class DashScopeHttpClient {
                             .method("POST")
                             .headers(buildHeaders(true, additionalHeaders, finalEncryptionContext))
                             .body(requestBody)
+                            .includeSseDoneMarker(true)
                             .build();
 
+            AtomicBoolean sawTerminalSignal = new AtomicBoolean();
             return transport.stream(httpRequest)
+                    // Stop at [DONE] even if the gateway keeps the connection open; the
+                    // marker itself is a terminal signal for the guard below.
+                    .takeWhile(
+                            data -> {
+                                boolean terminal = "[DONE]".equals(data);
+                                if (terminal) {
+                                    sawTerminalSignal.set(true);
+                                }
+                                return !terminal;
+                            })
                     .<ParsedStreamResponse>handle(
                             (data, sink) -> {
                                 try {
@@ -341,12 +355,47 @@ public class DashScopeHttpClient {
                                                     response.getCode(),
                                                     streamResponse.responseBody()));
                                 } else {
+                                    if (hasTerminalFinishReason(response)) {
+                                        sawTerminalSignal.set(true);
+                                    }
                                     sink.next(response);
                                 }
-                            });
+                            })
+                    .concatWith(
+                            Flux.defer(
+                                    () ->
+                                            sawTerminalSignal.get()
+                                                    ? Flux.empty()
+                                                    : Flux.error(
+                                                            new DashScopeHttpException(
+                                                                    "DashScope stream ended"
+                                                                            + " without a terminal"
+                                                                            + " finish_reason or"
+                                                                            + " [DONE] marker",
+                                                                    new EOFException(
+                                                                            "Incomplete DashScope"
+                                                                                    + " SSE"
+                                                                                    + " stream")))));
         } catch (JsonException e) {
             return Flux.error(new DashScopeHttpException("Failed to serialize request", e));
         }
+    }
+
+    /**
+     * Whether a streamed chunk carries a terminal {@code finish_reason} (on the first choice or
+     * at output level). Trailing usage-only chunks after such a chunk remain valid: the terminal
+     * signal is latched, not required on the last chunk.
+     */
+    private static boolean hasTerminalFinishReason(DashScopeResponse response) {
+        if (response.getOutput() == null) {
+            return false;
+        }
+        String reason = response.getOutput().getFinishReason();
+        if ((reason == null || reason.isBlank())
+                && response.getOutput().getFirstChoice() != null) {
+            reason = response.getOutput().getFirstChoice().getFinishReason();
+        }
+        return reason != null && !reason.isBlank() && !"null".equals(reason);
     }
 
     /**
