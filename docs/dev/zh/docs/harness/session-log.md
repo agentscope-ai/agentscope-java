@@ -97,6 +97,8 @@ thread_history agentId="change-assistant" sessionId="conversation-001" lastN=20 
 未采用该边界的自定义模型只报告逻辑调用，不推断隐藏请求数。请求结束前的用量可单独提交；
 失败或失联不能把缺失用量当成零。持久记录失败不会触发模型重试，已提交结果回放也不生成新请求。
 
+`request/prepared` 记录实际发给模型的输入，但媒体块（图片、音频、视频和数据，包括工具结果中嵌套的媒体）会被替换为 `redacted` 占位符。二进制内容、URL 和文件路径不会写入日志，而模型仍会收到真实载荷。
+
 ## 存储位置与后端配置
 
 Harness 默认使用 `WorkspaceThreadJournalStore`，跟随 Workspace Filesystem 的作用域。POSIX 本地实现使用 `.agentscope-runtime/` 中的原子文件提交；Windows 使用该目录中的 `journal.sqlite3`。远程实现复用 BaseStore 保留分区。不要手工修改内部文件或键。

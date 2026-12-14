@@ -98,6 +98,8 @@ transport attempt. Custom models outside this boundary report logical calls with
 counts. Usage can commit before request completion; failure/loss cannot turn missing usage into zero.
 Recording failures do not trigger provider retries, and committed-result replay creates no request.
 
+The `request/prepared` payload records the model input actually sent, but media blocks (image, audio, video and data, including media nested in tool results) are replaced by a `redacted` placeholder. Binary data, URLs and file paths never enter the journal, while the model still receives the real payload.
+
 ## Storage and backend configuration
 
 Harness defaults to `WorkspaceThreadJournalStore`, scoped by its Workspace Filesystem. POSIX local storage uses atomic file commits under `.agentscope-runtime/`; Windows uses `journal.sqlite3` in that directory. Remote storage uses a reserved BaseStore partition. Do not edit internal files or keys manually.
