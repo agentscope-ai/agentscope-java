@@ -34,6 +34,7 @@ import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableMessages;
 import io.agentscope.durable.DurableProtocol;
 import io.agentscope.durable.DurableRuntime;
+import io.agentscope.durable.DurableSettings;
 import io.agentscope.durable.DurableTypes.AppliedResult;
 import io.agentscope.durable.DurableTypes.BackgroundCompletion;
 import io.agentscope.durable.DurableTypes.BlockerKind;
@@ -57,6 +58,7 @@ import io.agentscope.durable.DurableTypes.Lease;
 import io.agentscope.durable.DurableTypes.Lifecycle;
 import io.agentscope.durable.DurableTypes.ModelObservation;
 import io.agentscope.durable.DurableTypes.ModelStatus;
+import io.agentscope.durable.DurableTypes.PhaseChanges;
 import io.agentscope.durable.DurableTypes.PublicEvent;
 import io.agentscope.durable.DurableTypes.RecoveryPolicy;
 import io.agentscope.durable.DurableTypes.Restoration;
@@ -77,6 +79,7 @@ import io.agentscope.durable.DurableTypes.TokenUsage;
 import io.agentscope.durable.DurableTypes.ToolCall;
 import io.agentscope.durable.DurableTypes.ToolExecution;
 import io.agentscope.durable.DurableTypes.ToolExecutionStatus;
+import io.agentscope.durable.DurableTypes.ToolPhase;
 import io.agentscope.durable.DurableTypes.TurnBlocker;
 import io.agentscope.durable.DurableTypes.TurnReceipt;
 import io.agentscope.durable.DurableTypes.TurnStatus;
@@ -92,6 +95,7 @@ import io.agentscope.durable.SessionBackend.ClaimStatus;
 import io.agentscope.durable.SessionEventClient;
 import io.agentscope.durable.SessionResources;
 import io.agentscope.durable.SessionResources.Operation;
+import io.agentscope.durable.ThreadState;
 import io.agentscope.durable.TransactionalModelExecutionStore;
 import io.agentscope.durable.TransactionalSessionBackend;
 import io.agentscope.durable.TransactionalSessionBackend.CommitPrerequisite;
@@ -1288,6 +1292,16 @@ public abstract class SessionBackendContract {
         assertEquals(ModelStatus.COMPLETED, call.status());
         assertEquals(usage, call.usage());
         assertTrue(call.usageComplete());
+        var consumption = backend.usage(key, lease.thread().threadId(), task.turnId(), run, true);
+        assertEquals(1, consumption.total().calls());
+        assertEquals(1, consumption.total().requests());
+        assertEquals(usage, consumption.total().tokens());
+        assertEquals(13, consumption.total().knownTokens());
+        assertTrue(consumption.total().complete());
+        assertEquals(consumption, backend.usage(key, null, null, null, true));
+        code(
+                DurableException.Code.INVALID,
+                () -> backend.usage(key, null, task.turnId(), null, true));
         assertEquals(1, call.requests().size());
         var page = backend.modelCalls(lease.thread(), task.turnId(), run, "model-step", null, 1);
         assertEquals(List.of(call), page.items());
@@ -1365,6 +1379,10 @@ public abstract class SessionBackendContract {
         assertEquals(ModelStatus.LOST, call.requests().get(0).status());
         assertNull(call.requests().get(0).durationMillis());
         assertNull(call.usage().outputTokens());
+        var totals = backend.usage(key, null, null, null, true).total();
+        assertFalse(totals.complete());
+        assertEquals(usage, totals.tokens());
+        assertEquals(7, totals.knownTokens());
     }
 
     @Test
@@ -3590,6 +3608,25 @@ public abstract class SessionBackendContract {
     }
 
     @Test
+    protected void delegationCannotWaitOnItsOwnQueueOrAdoptAnExistingDedicatedThread() {
+        var parent = admittedDelegation(new ThreadKey(key, "main"), "self").request();
+        var current = backend.thread(parent.thread()).definition();
+        code(
+                DurableException.Code.INVALID,
+                () ->
+                        backend.delegate(
+                                parent, new DelegationTarget(current, DurableJson.value("self"))));
+        var child = new ThreadSpec(DelegationExecutor.childThread(parent), current.binding());
+        backend.createThread(child);
+        code(
+                DurableException.Code.CONFLICT,
+                () ->
+                        backend.delegate(
+                                parent, new DelegationTarget(child, DurableJson.value("other"))));
+        assertTrue(backend.delegation(parent).isEmpty());
+    }
+
+    @Test
     protected void reusedThreadsCannotCreateACyclicDelegationQueue() {
         var first = admittedDelegation(new ThreadKey(key, "main"), "first-parent").request();
         var second = admittedDelegation(new ThreadKey(key, "other"), "second-parent").request();
@@ -3925,7 +3962,7 @@ public abstract class SessionBackendContract {
                 DurableRuntime.builder()
                         .backend(backend)
                         .harness("test", "v1", adapter)
-                        .recoveryPolicy(policy)
+                        .settings(DurableSettings.builder().recoveryPolicy(policy).build())
                         .onError((k, e) -> {})
                         .build()) {
             first.tick(thread);
@@ -4228,6 +4265,80 @@ public abstract class SessionBackendContract {
                     "original result",
                     backend.execution(thread, execution).result().result().asText());
         }
+    }
+
+    @Test
+    protected void conflictingBusinessStateRollsBackPhaseSignalAndEventsTogether() {
+        submit();
+        var lease = claim();
+        var name = ThreadState.defineState("refund", "1", String.class, "new");
+        var keyThread = lease.thread();
+        backend.signal(
+                keyThread,
+                lease.turnId(),
+                new Signal("early", "x.receipt", DurableJson.value("R42")));
+        var before = backend.frame(lease);
+        var phase = new ToolPhase("binding", "verify", DurableJson.value("R42"), null, null);
+        var state = new PhaseChanges(Map.of("call", phase), List.of(name.write(0, "verified")));
+        var committed =
+                new Commit(
+                        "verified",
+                        before.turn().revision(),
+                        before.checkpoint(),
+                        List.of(),
+                        List.of(),
+                        List.of("early"),
+                        List.of(),
+                        TurnStatus.RUNNING,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        List.of(),
+                        state);
+        var receipt = backend.commit(lease, committed);
+        assertEquals(receipt, backend.commit(lease, committed));
+        assertEquals(
+                new ThreadState.Value<>(1L, "verified"),
+                name.read(backend.threadState(keyThread, name.name())));
+        backend.signal(
+                keyThread, lease.turnId(), new Signal("second", "x.next", DurableJson.value(true)));
+        var current = backend.frame(lease);
+        var stale =
+                new Commit(
+                        "stale",
+                        current.turn().revision(),
+                        current.checkpoint(),
+                        List.of(),
+                        List.of(),
+                        List.of("second"),
+                        List.of(),
+                        TurnStatus.WAITING,
+                        new WaitCondition("x.done", 0),
+                        null,
+                        null,
+                        null,
+                        null,
+                        List.of(),
+                        new PhaseChanges(
+                                Map.of(
+                                        "call",
+                                        new ToolPhase("binding", "finish", null, null, null)),
+                                List.of(
+                                        new ThreadState.Write(
+                                                "audit", "1", 0, DurableJson.value(true)),
+                                        name.write(0, "stale"))));
+        code(DurableException.Code.CONFLICT, () -> backend.commit(lease, stale));
+        var after = backend.frame(lease);
+        assertEquals(current.turn().revision(), after.turn().revision());
+        assertEquals(current.controlSequence(), after.controlSequence());
+        assertEquals(current.signals(), after.signals());
+        assertEquals(phase, after.toolPhases().get("call"));
+        assertEquals(
+                new ThreadState.Value<>(1L, "verified"),
+                name.read(backend.threadState(keyThread, name.name())));
+        assertNull(backend.threadState(keyThread, "audit"));
     }
 
     @Test

@@ -210,6 +210,9 @@ common envelope; consult `userRequest` and the operation-specific definitions in
 | `listSessions` | `namespace, cursor, limit`; returns SessionPage |
 | `createThread` | `session, threadId, definition`; returns ThreadView with pinned versions |
 | `getThread / closeThread` | `session, threadId`; returns ThreadView |
+| `getThreadState` | `session, threadId, name` returns the value, schema version and revision of a Thread-owned state key, or null before its first write |
+| `getUsage` | `session` with optional nested `threadId`, `turnId` and `runId` returns observed calls, provider attempts and token counts by model and purpose, plus independent tool reports |
+| `getTaskGraph` | `session, threadId, turnId` returns the Turn's blockers, Runs, Steps, model calls, tool ownership, applications and delegation links at one snapshot |
 | `listThreads` | `session, cursor, limit`; returns ThreadPage |
 | `submit` | `session, threadId, requestId, input`; returns TurnReceipt |
 | `getTurn / listTurns` | Thread scope plus `turnId` or `cursor, limit`; returns TurnView or TurnPage |
@@ -261,6 +264,9 @@ private state and execution authority and must not be exposed as public user RPC
 | `pendingInputs` | Reads lease controls and unapplied user input signals in one snapshot |
 | `prepareRun / run / runs / step / steps` | Prepare native invocations and read invocation history |
 | `modelCall / modelCalls` | Read model-call provenance and usage |
+| `taskGraph` | Read the current Turn graph, including dependencies and blockers, at one revision. |
+| `threadState` | Read a versioned business value by Thread and key. |
+| `usage` | Read scoped model totals and breakdowns. Set `includeTools` to include reported tool usage. |
 | `frame / journal` | Read private recovery state under a lease |
 | `commit / receipt / recordFailure` | Atomically commit progress, resolve commit receipts, and record recovery failures |
 | `execution / beginDispatch / acceptResult / acceptExecutionEvent` | Read persisted intent, fence dispatch, and accept execution results/events |
@@ -298,6 +304,15 @@ An active invocation requires an application position; host settlement outside
 an invocation uses null. Result acceptance and native application are separate
 facts, and application may occur in a later Run.
 
+A recoverable Agent tool stores its private continuation in `Frame.toolPhases`,
+keyed by the original call ID. Optional `Commit.changes` associates local tool
+decisions with revision-checked Thread state writes. A stage can consume a signal
+or apply a terminal child executor result in the same transaction. The child
+intent carries `parentCallId`. Its application outside a native Run can use the
+parent's committed tool checkpoint as recovery evidence. Tool phase updates
+publish the phase and wait condition. The `x.state.changed` notification publishes
+only the state key, schema version and revision.
+
 A non-null checkpoint is bound by `Frame.checkpointMetadata` to schema version
 `1`, Harness, definition version, state version, a decimal-string position, and
 its canonical digest. The position advances only when native state changes.
@@ -309,7 +324,7 @@ AgentScope declares `TOOL_BOUNDARY` recovery and `DELTA` event delivery.
 Recovery operates on native journal boundaries, not on a serialized Java stack.
 Private Frames and native checkpoints never appear in public snapshots.
 
-The current Java transactional Session layout is format **27**. The Model Worker
+The current Java transactional Session layout is format **30**. The Model Worker
 ledger uses format **1**. These are internal storage formats distinct from the
 `durable.v1` wire version. A Model Worker publishes its terminal outcome and the
 complete result locator in the same commit as the Thread ready condition.

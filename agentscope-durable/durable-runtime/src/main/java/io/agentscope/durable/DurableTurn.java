@@ -77,6 +77,23 @@ public final class DurableTurn {
         return thread.key();
     }
 
+    /** Reads model, tool, dependency and recovery positions at one committed Turn revision. */
+    public TurnTaskGraph taskGraph() {
+        return DurableJson.convert(thread.call("getTaskGraph", "turnId", id), TurnTaskGraph.class);
+    }
+
+    /** Committed consumption across all Runs in this Turn. */
+    public DurableUsage usage() {
+        return DurableJson.convert(thread.call("getUsage", "turnId", id), DurableUsage.class);
+    }
+
+    /** Consumption attributed to one Run of this Turn. */
+    public DurableUsage usage(String runId) {
+        return DurableJson.convert(
+                thread.call("getUsage", "turnId", id, "runId", DurableJson.text(runId, "runId")),
+                DurableUsage.class);
+    }
+
     public TurnView status() {
         return DurableJson.convert(thread.call("getTurn", "turnId", id), TurnView.class);
     }

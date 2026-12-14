@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="850" height="336" viewBox="0 0 850 336" role="img" aria-labelledby="title desc">
+  <title id="title">AgentScope Durable embedded in an application</title>
+  <desc id="desc">Within the application process, DurableRuntime invokes AgentScopeAdapter to drive HarnessAgent. The runtime persists progress through SessionBackend. HarnessAgent calls the model and runs local tools directly.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5.5" markerHeight="5.5" orient="auto">
+      <path d="M0 0 L8 4 L0 8 Z" fill="#476275"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #19364a }
+    .group { font-size: 23px; font-weight: 700 }
+    .component { fill: #fff; stroke: #95afc4; stroke-width: 1.5 }
+    .title { font-size: 21px; font-weight: 650; text-anchor: middle }
+    .detail { font-size: 15px; text-anchor: middle }
+    .edge { font-size: 16px; font-weight: 550; fill: #3d586a }
+    .wire { fill: none; stroke: #476275; stroke-width: 2; marker-end: url(#arrow) }
+  </style>
+  <rect x="1" y="1" width="848" height="334" rx="16" fill="#f2f7fa" stroke="#9db5c7" stroke-width="1.5"/>
+  <text x="22" y="39" class="group">Application process</text>
+
+  <rect x="22" y="65" width="216" height="81" rx="10" class="component"/>
+  <text x="130" y="99" class="title">DurableRuntime</text>
+  <text x="130" y="126" class="detail">Accept and schedule Turns</text>
+  <path d="M239 106 H313" class="wire"/>
+  <text x="276" y="95" class="edge" text-anchor="middle">invoke</text>
+
+  <rect x="317" y="65" width="216" height="81" rx="10" class="component"/>
+  <text x="425" y="99" class="title">AgentScopeAdapter</text>
+  <text x="425" y="126" class="detail">Bind the execution journal</text>
+  <path d="M534 106 H608" class="wire"/>
+  <text x="571" y="95" class="edge" text-anchor="middle">drive</text>
+
+  <rect x="612" y="65" width="216" height="81" rx="10" class="component"/>
+  <text x="720" y="99" class="title">HarnessAgent</text>
+  <text x="720" y="126" class="detail">Call model, check permissions</text>
+
+  <path d="M130 147 V227" class="wire"/>
+  <text x="141" y="194" class="edge">Claim a Turn, save progress</text>
+  <rect x="22" y="231" width="216" height="80" rx="10" class="component"/>
+  <text x="130" y="266" class="title">SessionBackend</text>
+  <text x="130" y="291" class="detail">Turns, waits and checkpoints</text>
+
+  <path d="M720 147 V227" class="wire"/>
+  <text x="709" y="194" class="edge" text-anchor="end">Call a tool, receive its result</text>
+  <rect x="612" y="231" width="216" height="80" rx="10" class="component"/>
+  <text x="720" y="266" class="title">Local tools</text>
+  <text x="720" y="291" class="detail">Application functions and tools</text>
+</svg>

@@ -41,6 +41,7 @@ import java.util.function.Supplier;
 public final class HarnessContext {
     private final SessionBackend backend;
     private final Lease lease;
+    private final DurableSettings settings;
     private final AtomicBoolean stopped;
     private final LiveEvents liveEvents;
     private final BooleanSupplier draining;
@@ -75,7 +76,8 @@ public final class HarnessContext {
                 liveEvents,
                 draining,
                 null,
-                () -> backend.leaseControl(lease));
+                () -> backend.leaseControl(lease),
+                DurableSettings.builder().build());
     }
 
     HarnessContext(
@@ -85,7 +87,9 @@ public final class HarnessContext {
             LiveEvents liveEvents,
             BooleanSupplier draining,
             Frame initialFrame,
-            Supplier<LeaseControl> controls) {
+            Supplier<LeaseControl> controls,
+            DurableSettings settings) {
+        this.settings = Objects.requireNonNull(settings);
         this.backend = Objects.requireNonNull(backend);
         this.lease = Objects.requireNonNull(lease);
         this.stopped = Objects.requireNonNull(stopped);
@@ -94,6 +98,28 @@ public final class HarnessContext {
         this.initialFrame = initialFrame;
         if (initialFrame != null) revision.set(initialFrame.turn().revision());
         this.controls = Objects.requireNonNull(controls);
+    }
+
+    public DurableSettings settings() {
+        return settings;
+    }
+
+    /** Check committed consumption across all Runs before starting a new logical model call. */
+    public void checkModelBudget() {
+        if (!settings.hasModelLimits()) return;
+        check();
+        var usage =
+                backend.usage(
+                        lease.session(), lease.thread().threadId(), lease.turnId(), null, false);
+        var remaining = settings.remaining(usage);
+        if (remaining.exhausted()) {
+            String limit =
+                    Long.valueOf(0).equals(remaining.modelCalls())
+                            ? "maxModelCallsPerTurn"
+                            : "maxTokensPerTurn";
+            throw new DurableException(
+                    DurableException.Code.INVALID, "Turn model quota reached: " + limit);
+        }
     }
 
     public Lease lease() {
@@ -283,6 +309,11 @@ public final class HarnessContext {
                                 error);
             }
         }
+    }
+
+    public <T> ThreadState.Value<T> state(ThreadState<T> definition) {
+        check();
+        return definition.read(backend.threadState(lease.thread(), definition.name()));
     }
 
     public JsonNode resource(SessionResources.Request request) {
