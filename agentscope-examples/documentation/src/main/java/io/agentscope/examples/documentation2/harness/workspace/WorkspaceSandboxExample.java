@@ -26,6 +26,7 @@ import io.agentscope.harness.agent.sandbox.impl.docker.DockerFilesystemSpec;
 import io.agentscope.harness.agent.sandbox.snapshot.LocalSnapshotSpec;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Comparator;
 
 /**
  * WorkspaceSandboxExample — Filesystem mode 2 (sandbox): files and commands run inside an
@@ -81,7 +82,18 @@ public class WorkspaceSandboxExample {
 
         Path workspace = Files.createTempDirectory("agentscope-sandbox-example");
         Path snapshots = Files.createTempDirectory("agentscope-sandbox-snapshots");
+        try {
+            runExample(workspace, snapshots);
+        } finally {
+            try (var paths = Files.walk(snapshots)) {
+                for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) {
+                    Files.delete(path);
+                }
+            }
+        }
+    }
 
+    private static void runExample(Path workspace, Path snapshots) throws Exception {
         Files.writeString(
                 workspace.resolve("AGENTS.md"),
                 """
