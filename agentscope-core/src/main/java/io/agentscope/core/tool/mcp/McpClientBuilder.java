@@ -162,6 +162,24 @@ public class McpClientBuilder {
     }
 
     /**
+     * Selects an HTTP transport from the URL path. Paths ending in {@code /sse} or
+     * {@code /messages/} use SSE; all other paths use Streamable HTTP. Query strings and
+     * fragments do not affect the selection. Like the explicit transport methods, this
+     * replaces any previously selected transport.
+     *
+     * @param url the server URL
+     * @return this builder
+     * @throws IllegalArgumentException if the URL is not a valid URI
+     */
+    public McpClientBuilder autoHttpTransport(String url) {
+        String path = URI.create(url).getRawPath();
+        if (path != null && (path.endsWith("/sse") || path.endsWith("/messages/"))) {
+            return sseTransport(url);
+        }
+        return streamableHttpTransport(url);
+    }
+
+    /**
      * Customizes the HTTP client for SSE transport (only applicable after calling sseTransport).
      * This allows advanced HTTP client configuration like HTTP/2, custom timeouts, SSL settings, etc.
      *
