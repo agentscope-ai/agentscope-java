@@ -8,7 +8,7 @@ zh_link: /dev/zh/integration/protocol/a2a
 - `agentscope-extensions-a2a-client`: wraps a remote A2A Agent as a local `Agent` you can `call(...)` directly.
 - `agentscope-extensions-a2a-server`: exposes a local `ReActAgent` as an A2A Server.
 
-The two modules are independent — use either one alone.
+You can use either module on its own. By default, both the client and the built-in JSON-RPC server support A2A 1.0 and 0.3. The 0.3 integration covers JSON-RPC only. It excludes REST, gRPC, push notifications and authenticated extended agent cards.
 
 ## Client: call a remote A2A Agent
 
@@ -74,7 +74,7 @@ A2aAgent remote = A2aAgent.builder()
     .build();
 ```
 
-Explicit transports configured with `withTransport(...)` on the `A2aAgentConfig` builder take precedence and require a compatible 1.0 interface. Compatibility with 0.3 covers client-side JSON-RPC only and excludes 1.0 task push notification settings. The AgentScope A2A server still accepts only 1.0 requests.
+Explicit transports configured with `withTransport(...)` on the `A2aAgentConfig` builder take precedence and require a compatible 1.0 interface.
 
 `A2aAgent` is a subclass of `AgentBase`, so it composes naturally with Pipeline, MsgHub, Subagent, etc.
 
@@ -120,36 +120,63 @@ A2aAgent remote = A2aAgent.builder()
 
 ### Build the server
 
+With a configured `model`, pass the `ReActAgent` builder to the server. The deployment settings tell the server which address to advertise on the agent card. Your web framework listens on that address.
+
 ```java
+import io.agentscope.core.ReActAgent;
 import io.agentscope.core.a2a.server.AgentScopeA2aServer;
-import io.agentscope.core.a2a.server.transport.jsonrpc.JsonRpcTransportProperties;
+import io.agentscope.core.a2a.server.transport.DeploymentProperties;
+import io.agentscope.core.a2a.server.transport.jsonrpc.JsonRpcTransportWrapper;
 
 ReActAgent.Builder agentBuilder = ReActAgent.builder()
     .name("backend-agent")
+    .description("Answers questions")
     .model(model);
 
-AgentScopeA2aServer server = AgentScopeA2aServer.builder()
-    .agentBuilder(agentBuilder)
-    .transportProperties(new JsonRpcTransportProperties())
-    // .agentCard(customCard)
-    // .agentRegistry(myRegistry)
+AgentScopeA2aServer server = AgentScopeA2aServer.builder(agentBuilder)
+    .deploymentProperties(new DeploymentProperties("127.0.0.1", 8080, "/"))
     .build();
 
-// Delegate inbound requests to the transport wrapper from your web framework
-TransportWrapper wrapper = server.getTransportWrapper("JSONRPC");
-// ... Spring/Quarkus controller forwards to wrapper.handle(...)
-
-server.postEndpointReady();   // call after the web server is listening — triggers registration etc.
+JsonRpcTransportWrapper rpc =
+    server.getTransportWrapper("JSONRPC", JsonRpcTransportWrapper.class);
 ```
 
-`AgentScopeA2aServer` does not bind a port or expose endpoints itself; it only assembles components and the request-handling chain. You wire transport into Spring Boot, Quarkus, Vert.x, etc. as you prefer.
+Serve `server.getAgentCardJson()` at `GET /.well-known/agent-card.json`. For `POST /`, pass the request body and HTTP headers to `rpc.handleRequest(body, headers, Map.of())`. Return a `String` as JSON or send each item in a `Flux<String>` as a server-sent event (SSE). Call `server.postEndpointReady()` once the endpoints are available and `server.close()` at shutdown.
+
+### Accept A2A 0.3 clients
+
+Both versions use the same JSON-RPC endpoint and share tasks. Use `A2A-Version: 1.0` with 1.0 methods such as `SendMessage`. With the following 0.3 methods, you can omit the header or send `A2A-Version: 0.3` or a patch version such as `0.3.0`. The server rejects a version that conflicts with the method. A 1.0 method still requires the version header.
+
+| A2A 0.3 method | Operation |
+| --- | --- |
+| `message/send` | Send a message and receive a single response |
+| `message/stream` | Stream responses over SSE |
+| `tasks/get` | Look up a task by ID |
+| `tasks/cancel` | Cancel a task |
+| `tasks/resubscribe` | Resume the event stream for an active task |
+
+To try a 0.3 call against the running server, send a message without a version header. The reply uses the 0.3 format and has the same JSON-RPC `id` as the request.
+
+```bash
+curl -sS http://127.0.0.1:8080/ -H 'Content-Type: application/json' -d '{
+  "jsonrpc": "2.0", "id": 1, "method": "message/send",
+  "params": {
+    "message": {
+      "kind": "message", "messageId": "m1", "role": "user",
+      "parts": [{"kind": "text", "text": "Hello"}]
+    },
+    "configuration": {"blocking": true}
+  }
+}'
+```
+
+For a public JSON-RPC endpoint without a tenant, the discovery card includes the top-level fields `url`, `preferredTransport` and `protocolVersion` for 0.3 clients. A 1.0 client still reads `supportedInterfaces`. The server skips the legacy fields on signed cards and cards with security schemes or requirements, including requirements on individual skills.
 
 ### Optional components
 
 - `TaskStore` / `QueueManager`: task and event queue stores; in-memory by default, swap for persistent versions in production.
-- `PushNotificationConfigStore` / `PushNotificationSender`: outbound notifications.
 - `AgentRegistry`: register `AgentCard` to an external registry such as Nacos (see [Nacos](/dev/en/integration/infrastructure/nacos)).
 
 ## Spring Boot Starter
 
-If you're on Spring Boot, prefer `agentscope-spring-boot-starter-a2a-server` — it auto-configures the server and controller. See [Quickstart](/dev/en/docs/quickstart).
+In a Spring Boot web application, add `io.agentscope:agentscope-a2a-spring-boot-starter` and provide a `ReActAgent`, `ReActAgent.Builder` or `AgentRunner` bean. The starter configures the server and both HTTP endpoints automatically. See [Quickstart](/dev/en/docs/quickstart).
