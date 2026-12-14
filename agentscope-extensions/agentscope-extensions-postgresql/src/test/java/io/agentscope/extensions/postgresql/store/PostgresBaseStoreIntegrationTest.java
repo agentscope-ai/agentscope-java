@@ -362,6 +362,52 @@ class PostgresBaseStoreIntegrationTest {
         assertEquals(List.of("/notes/Z"), store.listKeys(NAMESPACE, "/notes/", 1, 1));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void getManyMatchesPointReadsUnderCaseInsensitiveCollation(boolean unspecifiedStrings)
+            throws Exception {
+        try (Connection c = dataSource.getConnection();
+                Statement st = c.createStatement();
+                ResultSet rs =
+                        st.executeQuery(
+                                "SELECT EXISTS (SELECT FROM pg_catalog.pg_collation"
+                                        + " WHERE collprovider = 'i')")) {
+            assertTrue(rs.next());
+            assumeTrue(rs.getBoolean(1), "fixture PostgreSQL has no ICU collations");
+        }
+        execute(
+                "CREATE COLLATION "
+                        + schema
+                        + ".case_insensitive (provider = icu, locale = 'und-u-ks-level2',"
+                        + " deterministic = false)");
+        createLegacyTable();
+        execute(
+                "ALTER TABLE "
+                        + qualifiedTable
+                        + " ALTER COLUMN item_key TYPE VARCHAR(255) COLLATE "
+                        + schema
+                        + ".case_insensitive");
+        dataSource.setStringType(unspecifiedStrings ? "unspecified" : "varchar");
+        var store = storeBuilder(dataSource).build();
+        store.put(NAMESPACE, "Alpha", Map.of("content", "old"));
+        store.put(NAMESPACE, "Alpha", Map.of("content", "latest"));
+        store.put(NAMESPACE, "Beta", Map.of("content", "other"));
+        store.put(List.of("ws", "child"), "missing", Map.of("content", "child"));
+
+        var alias = store.get(NAMESPACE, "aLpHa");
+        var beta = store.get(NAMESPACE, "bETA");
+        assertEquals("aLpHa", alias.key());
+        assertEquals(Map.of("content", "latest"), alias.value());
+        assertEquals(2L, alias.version());
+        var keys = new ArrayList<>(List.of("aLpHa", "missing", "Alpha"));
+        keys.addAll(Collections.nCopies(500, "bETA"));
+        keys.add("aLpHa");
+        var expected = new ArrayList<>(List.of(alias, store.get(NAMESPACE, "Alpha")));
+        expected.addAll(Collections.nCopies(500, beta));
+        expected.add(alias);
+        assertEquals(expected, store.getMany(NAMESPACE, keys));
+    }
+
     private String nonBytewiseCollation() throws SQLException {
         try (Connection c = dataSource.getConnection();
                 Statement st = c.createStatement();

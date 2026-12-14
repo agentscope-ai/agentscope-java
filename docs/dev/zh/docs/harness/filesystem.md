@@ -108,7 +108,8 @@ SQL 的自定义 JDBC 方言，如需定制精确命名空间查询，请改为�
 
 专用 JDBC 扩展（`agentscope-extensions-mysql`）应覆盖 `getSearchExactSql`，
 而非旧 `getSearchSql`；它同样接收命名空间原值。JDBC 批读沿用数据库单条读取的匹配规则，
-返回请求中的键拼写，并保留重复项。
+返回请求中的键拼写，并保留重复项。专用 `PostgresBaseStore` 也遵循该规则，包括存量键列使用
+大小写不敏感排序规则时。
 
 MongoDB 的单条读取、批读、搜索、写入和删除统一使用 simple（二进制）排序规则比较地址。
 即使集合默认使用其他排序规则，大小写别名也不再匹配已有地址。

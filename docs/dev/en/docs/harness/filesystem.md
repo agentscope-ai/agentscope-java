@@ -111,7 +111,8 @@ namespace, not a `LIKE` pattern.
 For the dedicated JDBC extension (`agentscope-extensions-mysql`), override
 `getSearchExactSql` instead of the legacy `getSearchSql`; it also takes a literal namespace.
 JDBC batch reads preserve the database's point-read matching rules and return the requested
-key spelling, including repeated keys.
+key spelling, including repeated keys. This also applies to the dedicated `PostgresBaseStore`
+when the existing key column uses a case-insensitive collation.
 
 MongoDB uses simple (binary) collation for address comparisons in point reads, batch reads,
 searches, writes and deletes. Case aliases no longer match an existing address in a collection

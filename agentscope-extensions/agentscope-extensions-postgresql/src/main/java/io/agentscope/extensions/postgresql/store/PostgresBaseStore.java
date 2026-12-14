@@ -28,6 +28,8 @@ import java.sql.SQLException;
 import java.sql.SQLIntegrityConstraintViolationException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -182,9 +184,11 @@ public class PostgresBaseStore implements BaseStore {
 
     private static final String GET_MANY_SQL =
             """
-            SELECT item_key, value_json, version FROM %s
-            WHERE namespace_path = ?
-            AND item_key IN (%s)
+            SELECT requested.ordinality, item.value_json, item.version
+            FROM %s AS item
+            JOIN unnest(?::varchar[]) WITH ORDINALITY AS requested(item_key, ordinality)
+                ON item.item_key = requested.item_key
+            WHERE item.namespace_path = ?
             """;
 
     private final DataSource dataSource;
@@ -486,26 +490,27 @@ public class PostgresBaseStore implements BaseStore {
     }
 
     private List<StoreItem> readChunk(List<String> namespace, List<String> keys) {
-        StringBuilder placeholders = new StringBuilder(keys.size() * 2);
-        for (int i = 0; i < keys.size(); i++) {
-            placeholders.append(i == 0 ? "?" : ",?");
-        }
-        String sql = String.format(GET_MANY_SQL, qualifiedTableName, placeholders);
-        Map<String, StoreItem> found = new java.util.HashMap<>();
+        // Compare with the column's point-read collation, but identify rows by the request
+        // position. A matching stored key can have a different spelling from the request.
+        List<String> requested = new ArrayList<>(new LinkedHashSet<>(keys));
+        String sql = String.format(GET_MANY_SQL, qualifiedTableName);
+        Map<String, StoreItem> found = new HashMap<>();
         try (Connection c = dataSource.getConnection();
                 PreparedStatement ps = c.prepareStatement(sql)) {
-            int index = 1;
-            ps.setString(index++, namespacePath(namespace));
-            for (String key : keys) {
-                ps.setString(index++, key);
-            }
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    found.put(
-                            rs.getString(1),
-                            new StoreItem(
-                                    rs.getString(1), deserialize(rs.getString(2)), rs.getLong(3)));
+            var requestArray = c.createArrayOf("varchar", requested.toArray(String[]::new));
+            try {
+                ps.setArray(1, requestArray);
+                ps.setString(2, namespacePath(namespace));
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        String key = requested.get(rs.getInt(1) - 1);
+                        found.put(
+                                key,
+                                new StoreItem(key, deserialize(rs.getString(2)), rs.getLong(3)));
+                    }
                 }
+            } finally {
+                requestArray.free();
             }
         } catch (SQLException e) {
             throw new IllegalStateException("PostgresBaseStore getMany failed", e);
