@@ -126,8 +126,8 @@ public class WorkspaceTaskRepository implements TaskRepository {
     private final Map<LocalTaskKey, RuntimeContext> localTaskContexts = new ConcurrentHashMap<>();
 
     /**
-     * Cancellation state of unfinished local tasks, so {@link #cancelTask} can interrupt a
-     * subagent run that is already in progress.
+     * Cancellation state of local tasks whose supplier has not exited, so {@link #cancelTask} can
+     * interrupt a subagent run that is still in progress, even after its handle completed.
      */
     private final Map<LocalTaskKey, LocalRun> localRuns = new ConcurrentHashMap<>();
 
@@ -386,11 +386,23 @@ public class WorkspaceTaskRepository implements TaskRepository {
         LocalRun run = new LocalRun();
         BackgroundTask bgTask = new BackgroundTask(taskId, subAgentId, future);
         localRuns.put(key, run);
-        future.whenComplete((result, error) -> localRuns.remove(key, run));
+        // Completing the handle directly does not stop a running supplier, so only a run no worker
+        // has claimed is dropped here; a started worker unregisters itself when it exits.
+        future.whenComplete(
+                (result, error) -> {
+                    if (run.closeIfUnstarted()) localRuns.remove(key, run);
+                });
         publishLocalTask(rc, key, sessionId, bgTask);
         try {
             future.completeAsync(
-                    () -> runLocalSupplier(rc, sessionId, taskId, subAgentId, local, run, future),
+                    () -> {
+                        try {
+                            return runLocalSupplier(
+                                    rc, sessionId, taskId, subAgentId, local, run, future);
+                        } finally {
+                            localRuns.remove(key, run);
+                        }
+                    },
                     executor);
         } catch (RuntimeException e) {
             localRuns.remove(key, run);
@@ -981,13 +993,29 @@ public class WorkspaceTaskRepository implements TaskRepository {
      */
     private static final class LocalRun {
         private Thread worker;
+        private boolean started;
+        private boolean closed;
         private boolean cancelled;
         private boolean interrupted;
 
-        /** Returns false when the task was cancelled before the worker started. */
+        /**
+         * Returns false when the task was cancelled, or its handle completed, before the worker
+         * started.
+         */
         synchronized boolean start(Thread thread) {
-            if (cancelled) return false;
+            if (cancelled || closed) return false;
+            started = true;
             worker = thread;
+            return true;
+        }
+
+        /**
+         * Called when the handle completes. Returns true when no worker has started, in which case
+         * none ever will and the run can be dropped; a started worker unregisters on exit.
+         */
+        synchronized boolean closeIfUnstarted() {
+            if (started) return false;
+            closed = true;
             return true;
         }
 

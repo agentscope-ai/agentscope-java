@@ -603,6 +603,40 @@ class WorkspaceTaskRepositoryTest {
 
     @ParameterizedTest
     @CsvSource({"true", "false"})
+    @DisplayName("cancelTask interrupts a worker whose handle was already cancelled directly")
+    void cancelTaskInterruptsWorkerAfterDirectHandleCancel(boolean mayInterruptIfRunning)
+            throws Exception {
+        CountDownLatch subscribed = new CountDownLatch(1);
+        CountDownLatch upstreamCancelled = new CountDownLatch(1);
+        BackgroundTask task =
+                repo.putTask(
+                        RuntimeContext.empty(),
+                        "handle-cancel",
+                        "worker",
+                        "session",
+                        new TaskRunSpec.LocalTaskRunSpec(
+                                () ->
+                                        Mono.<String>never()
+                                                .doOnSubscribe(s -> subscribed.countDown())
+                                                .doOnCancel(upstreamCancelled::countDown)
+                                                .block()));
+        assertTrue(subscribed.await(5, TimeUnit.SECONDS));
+
+        // Completing the handle does not stop the supplier, so the worker is still running.
+        task.cancel(mayInterruptIfRunning);
+        assertTrue(repo.cancelTask(RuntimeContext.empty(), "session", "handle-cancel"));
+
+        assertTrue(
+                upstreamCancelled.await(5, TimeUnit.SECONDS),
+                "worker kept running after cancelTask");
+        assertEquals(
+                TaskStatus.CANCELLED,
+                awaitTerminalRecord(RuntimeContext.empty(), "session", "handle-cancel")
+                        .getStatus());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true", "false"})
     void interruptAfterFailedCancellationWriteIsNotReportedAsFailure(boolean writeThrows)
             throws Exception {
         repo.shutdown();
