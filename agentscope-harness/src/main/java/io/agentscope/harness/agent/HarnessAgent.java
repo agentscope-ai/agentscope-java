@@ -104,6 +104,7 @@ import io.agentscope.harness.agent.middleware.HarnessSkillMiddleware;
 import io.agentscope.harness.agent.middleware.InboxMiddleware;
 import io.agentscope.harness.agent.middleware.MemoryFlushMiddleware;
 import io.agentscope.harness.agent.middleware.MemoryMaintenanceMiddleware;
+import io.agentscope.harness.agent.middleware.PlanModeMiddleware;
 import io.agentscope.harness.agent.middleware.SandboxLifecycleMiddleware;
 import io.agentscope.harness.agent.middleware.SubagentEntry;
 import io.agentscope.harness.agent.middleware.SubagentsMiddleware;
@@ -3369,19 +3370,12 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 agentToolkit.registerTool(new PlanModeTools.PlanEnterTool(planModeManager));
                 agentToolkit.registerTool(new PlanModeTools.PlanWriteTool(planModeManager));
                 agentToolkit.registerTool(new PlanModeTools.PlanExitTool(planModeManager));
-                final Toolkit roToolkit = agentToolkit;
                 java.util.Set<String> planExtraAllowed =
                         planModeAllowShell
                                 ? java.util.Set.of(ShellExecuteTool.NAME)
                                 : java.util.Set.of();
                 inner.middleware(
-                        new io.agentscope.harness.agent.middleware.PlanModeMiddleware(
-                                planModeManager,
-                                toolName -> {
-                                    AgentTool t = roToolkit.getTool(toolName);
-                                    return t != null && t.isReadOnly();
-                                },
-                                planExtraAllowed));
+                        PlanModeMiddleware.forAgentToolkit(planModeManager, planExtraAllowed));
             }
 
             Map<String, AgentTool> frameworkTools = new LinkedHashMap<>();

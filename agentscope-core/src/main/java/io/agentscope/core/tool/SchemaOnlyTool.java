@@ -66,12 +66,24 @@ public class SchemaOnlyTool extends ToolBase {
      * @throws NullPointerException if schema is null
      */
     public SchemaOnlyTool(ToolSchema schema) {
+        this(schema, false);
+    }
+
+    /**
+     * Creates an external tool with a read-only declaration supplied by the execution host.
+     * A model-facing schema alone cannot establish that a tool is read-only.
+     *
+     * @param schema the tool schema
+     * @param readOnly whether the external implementation is known to be read-only
+     */
+    public SchemaOnlyTool(ToolSchema schema, boolean readOnly) {
         this(
                 Objects.requireNonNull(schema, "schema cannot be null").getName(),
                 schema.getDescription(),
                 schema.getParameters(),
                 schema.getStrict(),
-                schema.getDeferLoading());
+                schema.getDeferLoading(),
+                readOnly);
     }
 
     /**
@@ -109,6 +121,16 @@ public class SchemaOnlyTool extends ToolBase {
             Map<String, Object> parameters,
             Boolean strict,
             Boolean deferLoading) {
+        this(name, description, parameters, strict, deferLoading, false);
+    }
+
+    private SchemaOnlyTool(
+            String name,
+            String description,
+            Map<String, Object> parameters,
+            Boolean strict,
+            Boolean deferLoading,
+            boolean readOnly) {
         super(
                 ToolBase.builder()
                         .name(Objects.requireNonNull(name, "name cannot be null"))
@@ -119,7 +141,7 @@ public class SchemaOnlyTool extends ToolBase {
                                         ? Collections.unmodifiableMap(new HashMap<>(parameters))
                                         : Collections.emptyMap())
                         .externalTool(true)
-                        .readOnly(false)
+                        .readOnly(readOnly)
                         .concurrencySafe(true));
         this.strict = strict;
         this.deferLoading = deferLoading;
