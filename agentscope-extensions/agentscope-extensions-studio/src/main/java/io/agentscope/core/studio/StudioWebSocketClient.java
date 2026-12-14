@@ -345,7 +345,8 @@ public class StudioWebSocketClient {
     }
 
     /**
-     * Closes the WebSocket connection and releases resources.
+     * Permanently closes this client and releases resources. Subsequent {@link #connect()} subscriptions
+     * fail with IllegalStateException; construct a new StudioWebSocketClient to reconnect.
      */
     public synchronized void close() {
         closed = true;

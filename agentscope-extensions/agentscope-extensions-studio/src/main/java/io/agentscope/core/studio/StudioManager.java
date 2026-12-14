@@ -16,6 +16,7 @@
 package io.agentscope.core.studio;
 
 import io.agentscope.core.agent.AgentBase;
+import io.agentscope.core.tracing.Tracer;
 import io.agentscope.core.tracing.TracerRegistry;
 import io.agentscope.core.tracing.telemetry.TelemetryTracer;
 import java.net.URI;
@@ -56,6 +57,7 @@ public class StudioManager {
     private static volatile StudioClient client;
     private static volatile StudioWebSocketClient wsClient;
     private static volatile StudioMessageHook messageHook;
+    private static volatile Tracer studioTracer;
 
     private StudioManager() {
         // Private constructor to prevent instantiation
@@ -123,7 +125,12 @@ public class StudioManager {
         config = null;
         client = null;
         wsClient = null;
-        TracerRegistry.resetToNoop();
+        if (studioTracer != null) {
+            if (!TracerRegistry.resetToNoop(studioTracer)) {
+                studioTracer.shutdown();
+            }
+            studioTracer = null;
+        }
     }
 
     /**
@@ -241,7 +248,9 @@ public class StudioManager {
          *   <li>Establishes WebSocket connection</li>
          * </ol>
          *
-         * @return A Mono that completes when initialization succeeds
+         * @return A Mono that completes when initialization succeeds, or signals an
+         *     IllegalStateException if shutdown or another initialization supersedes this attempt
+         *     before activation
          */
         public Mono<Void> initialize() {
             return Mono.defer(
@@ -268,7 +277,11 @@ public class StudioManager {
                                                         () -> {
                                                             synchronized (StudioManager.class) {
                                                                 if (client != initializedClient) {
-                                                                    return Mono.empty();
+                                                                    return Mono.error(
+                                                                            new IllegalStateException(
+                                                                                    "Studio"
+                                                                                        + " initialization"
+                                                                                        + " was aborted"));
                                                                 }
                                                             }
                                                             return initializedWsClient.connect();
@@ -277,10 +290,9 @@ public class StudioManager {
                                                 v -> {
                                                     synchronized (StudioManager.class) {
                                                         if (client != initializedClient) {
-                                                            cleanupInitialization(
-                                                                    initializedClient,
-                                                                    initializedWsClient);
-                                                            return;
+                                                            throw new IllegalStateException(
+                                                                    "Studio initialization was"
+                                                                            + " aborted");
                                                         }
                                                         registerMessageHook(initializedClient);
                                                         String traceEndpoint =
@@ -295,10 +307,11 @@ public class StudioManager {
                                                                     initializedConfig
                                                                             .getTracingUrl();
                                                         }
-                                                        TracerRegistry.register(
+                                                        studioTracer =
                                                                 TelemetryTracer.builder()
                                                                         .endpoint(traceEndpoint)
-                                                                        .build());
+                                                                        .build();
+                                                        TracerRegistry.register(studioTracer);
                                                         logger.info(
                                                                 "Studio integration initialized"
                                                                         + " successfully");
