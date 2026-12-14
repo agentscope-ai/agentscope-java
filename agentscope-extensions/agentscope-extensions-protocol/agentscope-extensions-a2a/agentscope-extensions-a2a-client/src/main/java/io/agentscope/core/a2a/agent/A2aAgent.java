@@ -64,6 +64,8 @@ import org.a2aproject.sdk.client.config.ClientConfig;
 import org.a2aproject.sdk.client.http.A2AHttpClientFactory;
 import org.a2aproject.sdk.client.transport.jsonrpc.JSONRPCTransport;
 import org.a2aproject.sdk.client.transport.jsonrpc.JSONRPCTransportConfig;
+import org.a2aproject.sdk.client.transport.rest.RestTransport;
+import org.a2aproject.sdk.client.transport.rest.RestTransportConfig;
 import org.a2aproject.sdk.spec.A2AClientException;
 import org.a2aproject.sdk.spec.AgentCard;
 import org.a2aproject.sdk.spec.AgentInterface;
@@ -88,7 +90,7 @@ import reactor.util.context.ContextView;
  * <p>Every call resolves the AgentCard again. If no card is found for the name of this agent, the call fails with an
  * {@link IllegalStateException} that names the agent and the resolver.
  *
- * <p>Default JSON-RPC calls prefer A2A 1.0 and use the compatibility client for 0.3
+ * <p>Default calls prefer A2A 1.0 and use the compatibility client for 0.3 JSON-RPC
  * endpoints. Explicit transports require a matching 1.0 interface.
  *
  * <p>Example Usage:
@@ -468,7 +470,7 @@ public class A2aAgent extends AgentBase {
 
     private void endCall(A2aCall call) {
         runningCalls.remove(call.session(), call);
-        // The JSON-RPC transport does not close its streams, so a cancelled call would keep
+        // The default transports do not close their streams, so a cancelled call would keep
         // receiving the events of the remote task.
         if (null != call.httpClient()) {
             call.httpClient().cancelStreams();
@@ -596,8 +598,9 @@ public class A2aAgent extends AgentBase {
     }
 
     /**
-     * Builds the client of a call. {@code httpClient} is the HTTP client of the default JSON-RPC
-     * transport, {@code null} when the transports were configured.
+     * Builds the client of a call. Explicit transports replace both defaults and supply their
+     * own HTTP clients. By default the SDK uses card order, or registration order when the
+     * caller sets useClientPreference.
      */
     private A2aCallClient buildA2aClient(AgentCard agentCard, StreamTrackingHttpClient httpClient) {
         // The 1.0 SDK selects the first interface for each binding, regardless of version.
@@ -608,8 +611,11 @@ public class A2aAgent extends AgentBase {
                         .filter(endpoint -> !endpoint.url().isBlank())
                         .toList();
         String rpc = TransportProtocol.JSONRPC.asString();
+        String rest = TransportProtocol.HTTP_JSON.asString();
         if (httpClient != null
-                && current.stream().noneMatch(endpoint -> rpc.equals(endpoint.protocolBinding()))) {
+                && current.stream()
+                        .map(AgentInterface::protocolBinding)
+                        .noneMatch(binding -> rpc.equals(binding) || rest.equals(binding))) {
             return LegacyCallClient.create(agentCard, a2aAgentConfig.clientConfig(), httpClient);
         }
         if (current.isEmpty()) {
@@ -623,6 +629,7 @@ public class A2aAgent extends AgentBase {
         ClientBuilder builder = Client.builder(selected);
         if (null != httpClient) {
             builder.withTransport(JSONRPCTransport.class, new JSONRPCTransportConfig(httpClient));
+            builder.withTransport(RestTransport.class, new RestTransportConfig(httpClient));
         } else {
             this.a2aAgentConfig.clientTransports().forEach(builder::withTransport);
         }
