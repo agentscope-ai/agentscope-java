@@ -141,10 +141,15 @@ public class FileToolUtils {
      */
     static int[] parseRanges(String ranges) {
         try {
-            // Remove brackets and spaces
-            String cleaned = ranges.trim().replaceAll("^\\[", "").replaceAll("\\]$", "").trim();
+            String cleaned = ranges.trim();
+            if (cleaned.startsWith("[") != cleaned.endsWith("]")) {
+                return null;
+            }
+            if (cleaned.startsWith("[")) {
+                cleaned = cleaned.substring(1, cleaned.length() - 1);
+            }
 
-            String[] parts = cleaned.split(",");
+            String[] parts = cleaned.split(",", -1);
             if (parts.length != 2) {
                 return null;
             }
