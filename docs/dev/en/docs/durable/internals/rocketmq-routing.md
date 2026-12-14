@@ -27,8 +27,8 @@ Consider the default MQ namespace `durable` and executor route `hands`. The pare
 | Topic | Type and subscription | LiteTopic scope | Message Key |
 | --- | --- | --- | --- |
 | `durable-turn-ready` | NORMAL, shared | None. An eligible runner can attempt a claim | `dispatch.id()` derived from Thread, Turn, and dispatch generation |
-| `durable-turn-signal` | LITE, wildcard | Target Thread | Route value for ordinary changes, child Turn ID for `thread-result` |
-| `durable-turn-owner` | LITE, explicit | Current instance's `runnerId` | Instance route value |
+| `durable-turn-signal` | LITE, wildcard | Target Thread | Route value for ordinary changes and `thread-ready`, child Turn ID for `thread-result` |
+| `durable-turn-owner` | LITE, explicit | Brain `runnerId` or a model route | Instance route for control hints, model call `wakeKey()` for `model-ready` |
 | `durable-hands-commands` | LITE, wildcard | Session | `batchId` for a batch of execution requests |
 | `durable-hands-controls` | LITE, wildcard | Session | Cancellation `commandId` |
 | `durable-hands-updates` | LITE, wildcard | `executionId` within a Session | First `eventId` in the batch |
@@ -36,6 +36,14 @@ Consider the default MQ namespace `durable` and executor route `hands`. The pare
 `RocketMqLiteRouting` prefixes each field with its UTF-8 byte length, concatenates the fields, and hashes the result. A Session route uses the business namespace and Session ID. A Thread or execution route adds its corresponding ID. An instance route uses the fixed prefix `turn-owner` and the `runnerId`. Consumers validate both route and Key against the payload. Use the identities in the table for correlation. A plain Session ID will not match the LiteTopic.
 
 An ordinary change hint can refresh local observers. A `thread-result` message delivers a child outcome notification to its parent Thread. Controls such as pause and cancel can also notify the executing instance directly for an early check. Lease renewal reads control changes even if that hint is lost. The backend lease governs execution rights.
+
+## What wakes a waiting Turn
+
+- **Remote tools and cancellation.** After dispatch, Brain waits for Hands updates. For each dispatched operation it cancels, Brain persists the cancellation and wait marker together, then attempts delivery immediately. Once all outstanding operations have a staged cancellation and can report results, the Turn stays in `CANCELLING` until the last terminal update wakes it. A receipt, `RUNNING`, or `UNKNOWN` cannot settle the Turn. An operation that already succeeded keeps its result.
+- **Synchronous delegation.** Enqueuing a child Thread triggers dispatch. The parent can release its lease until `thread-result` triggers delivery. Detached jobs follow their completion notification and wait settings.
+- **Separate model execution.** The model route hashes `model-worker` and the route name, separately from Brain instance routes. A `model-ready` hint carries only the call identity. The Worker claims the original request from the ledger. After completion, `thread-ready` prompts a Brain to check the schedule of that Thread alone. In-process inference uses neither message.
+
+Providers that require polling still need status checks. Timers and due indexes cover expired leases, timeouts, failed sends, and lost notifications.
 
 ## What each acknowledgment means
 

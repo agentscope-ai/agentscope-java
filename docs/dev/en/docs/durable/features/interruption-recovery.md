@@ -118,9 +118,9 @@ An instance can release its lease while waiting. The Runtime retains the interac
 When [permission rules](/dev/en/docs/building-blocks/permission-system) require confirmation, show pending interactions on the original Turn. A user can approve or reject a request from a different device. Check that the user has permission for the session and action, then submit the decision for the selected `interactionId`. The `responseRequestId` identifies this answer, and `approved` is the user's choice.
 
 ```java
-var pending = turn.pendingInteractions();
+var pending = turn.answerableInteractions();
 var approval = pending.stream()
-        .filter(item -> item.id().equals(interactionId) && !item.automatic()
+        .filter(item -> item.id().equals(interactionId)
                 && "confirmation".equals(item.kind()))
         .findFirst().orElseThrow();
 turn.respond(responseRequestId, approval.id(), approved);

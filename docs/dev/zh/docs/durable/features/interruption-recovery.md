@@ -118,9 +118,9 @@ new NativeToolReconciliation(requestId, evidenceRef, List.of(result))
 当[权限规则](/dev/zh/docs/building-blocks/permission-system)要求确认时，应用展示原 Turn 上的待办，用户可以换设备批准或拒绝。应用先校验用户对该会话和操作的权限，再用所选的 `interactionId` 提交决定。`responseRequestId` 标识这一次答复，`approved` 是用户的选择。
 
 ```java
-var pending = turn.pendingInteractions();
+var pending = turn.answerableInteractions();
 var approval = pending.stream()
-        .filter(item -> item.id().equals(interactionId) && !item.automatic()
+        .filter(item -> item.id().equals(interactionId)
                 && "confirmation".equals(item.kind()))
         .findFirst().orElseThrow();
 turn.respond(responseRequestId, approval.id(), approved);

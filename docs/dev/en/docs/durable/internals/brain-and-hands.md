@@ -49,6 +49,18 @@ During execution a Brain holds an Agent, lease renewal tasks, connections, and c
 
 Brain and Hands may share PostgreSQL or use separate databases connected through the tool channel. They own Turn progress and job progress independently. **Expiry of a Brain lease does not invalidate a Hands job.** If every Brain stops, an accepted job can still finish. Resuming the Turn requires a compatible running instance.
 
+## Recover an SSE connection on another instance
+
+`SseHandsWorker` opens the command stream at a configured endpoint, writes commands to its execution ledger, then posts receipts and execution events over HTTP. **Reconnection uses the same endpoint.** Route it through a service that removes unhealthy replicas. Share the mailbox and Session backend across receiving replicas.
+
+| Failure | Conditions for takeover |
+| --- | --- |
+| Brain exits | Hands reconnects after stream loss or an idle timeout. The new connection can reach another replica. The Turn lease expires independently, allowing another Brain to take over from committed progress |
+| Hands exits before the receipt | After the delivery lease expires, another connection can receive the same command. The ledger deduplicates by execution identity |
+| Hands exits after the receipt | Another Worker recovers the operation or republishes pending events from the shared execution ledger. Sharing only the Brain database cannot recover acknowledged operations |
+
+A fixed host address will keep retrying that host. Separate local directories also prevent a replacement Worker from reading the original ledger. Resuming an external job depends on the [tool execution environment](/dev/en/docs/durable/internals/tool-recovery).
+
 ## Choose deployment boundaries
 
 | Deployment | Useful for | Trade-off |

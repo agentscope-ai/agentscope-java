@@ -62,9 +62,9 @@ var subscription = thread.subscribeEvents(options, event -> {
 
 ## 向执行中的 Agent 发送输入
 
-**先确认适配器支持当前 Turn 的补充输入。** 本节的 `steer`、`inject` 和 `convertQueuedToSteer` 适用于 `AgentScopeAdapter`。Spring AI、Spring AI Alibaba 和 LangChain4j 示例不会应用这类输入。即使命令返回 `accepted`，未消费的输入也可能阻止 Turn 成功结束。
+**先检查适配器的补充输入能力。** `adapter.capabilities().features().supplementalInputs()` 表示能否在执行中消费新输入。AgentScopeAdapter 支持 `steer`、`inject` 和 `convertQueuedToSteer`。Spring AI、Spring AI Alibaba 和 LangChain4j 示例未启用这项能力。对这些适配器的活动 Turn 发出上述命令会收到 `INVALID`，原审批和排队消息保持不变。
 
-这些入口请用 `submit` 排队，隐藏插话和转为插话的操作。若误发 `steer` 或 `inject`，且 Turn 尚未结束，可用 `turn.withdraw(newRequestId, originalInputRequestId)` 撤回未应用的输入。审批和回调使用对应的 `respond` 或 `signal`。详见[框架适配对照表](/dev/zh/docs/durable/index#框架适配)。
+这些入口请用 `submit` 排队。审批和回调用适配器支持的 `respond` 或 `signal`。对于升级前已经接收、尚未应用的插话，可以在 Turn 结束前调用 `turn.withdraw(newRequestId, originalInputRequestId)`。详见[框架适配对照表](/dev/zh/docs/durable/index#框架适配)。
 
 Agent 正在执行退款调查 A。客服又发来一条消息，应用需要区分用户想让 Agent **在当前任务中考虑它**，还是**完成调查后再处理它**。
 
@@ -140,23 +140,13 @@ sequenceDiagram
 
 ### 筛选仍可答复的待办
 
-`turn.pendingInteractions()` 列出尚未结清的交互。其中可能包含自动执行的工具，也可能包含另一端已答复、Agent 还没消费的请求。**用同一份快照中的交互和答复记录决定是否显示操作按钮。**
+**用 `turn.answerableInteractions()` 渲染待办。** 这个查询只返回当前仍可手动答复的审批和外部工具请求。服务端在同一份快照中排除自动执行、已有未撤回答复的请求，以及正在取消或已结束的 Turn。通过 HTTP 调用 `interactions` 时，在请求的 `payload` 中加入 `"answerableOnly": true`。
 
-下面的浏览器代码从已授权的快照中选出尚未答复的人工交互。用户撤回尚未应用的答复后，原交互可以重新出现在列表里。
-
-```javascript
-function unanswered(snapshot) {
-  const { interactions = {}, signals = {} } = snapshot.projection;
-  const answers = Object.values(signals);
-  return Object.values(interactions).filter(item =>
-    item.status === "pending" && !item.automatic &&
-    !answers.some(answer =>
-      answer.threadId === item.threadId && answer.turnId === item.turnId &&
-      answer.key === item.key && answer.status !== "withdrawn"
-    )
-  );
-}
+```java
+var requests = session.getThread(threadId).getTurn(turnId).answerableInteractions();
 ```
+
+`turn.pendingInteractions()` 适合展示全部尚未结清的交互。比如手机在 Turn 暂停期间提交审批后，网页端刷新待办时应移除审批按钮。此时原交互仍在 pending 列表中，等待 Agent 应用。用户撤回尚未应用的答复后，该请求会重新出现在可答复列表中。
 
 对于 `kind` 为 `confirmation` 的交互，服务端核验审批人权限、原工具调用和用户确认的参数。使用待办的 `threadId`、`turnId` 和 `id` 定位目标，`responseRequestId` 单独标识这次答复。批准传 `true`，拒绝传 `false`。
 
@@ -269,7 +259,20 @@ pausedTurn.resume(resumeRequestId, pausedRevision);
 }
 ```
 
-通用路由的 `Authorizer` 收到的操作名是 `control`，多种控制命令共用这个名称。按角色限制操作时，服务端还需检查 `command.kind` 和操作目标。若业务系统只开放审批，可以提供专用接口，在服务端完成授权并调用 `turn.respond(...)`。
+Spring MVC 和 WebFlux 的公共路由都可以用 `Authorizer.scoped`。原四参数回调仍可用，它只收到请求、操作名、命名空间和 Session。要区分同一 Session 的审批和取消，请使用结构化回调。下面的 `access` 是应用自己的授权服务，未明确授权时应拒绝访问。
+
+```java
+import io.agentscope.durable.http.DurableHttpApi.Authorizer;
+import org.springframework.web.servlet.function.ServerRequest;
+
+Authorizer<ServerRequest> authorizer = Authorizer.scoped((request, scope) -> {
+    if (!access.canAccess(request.principal(), scope)) {
+        throw new SecurityException();
+    }
+});
+```
+
+对上面的请求，检查 `scope.session()`、`scope.threadId()`、`scope.turnId()`，再校验 `scope.controlKind()` 为 `RESPOND` 且 `scope.target()` 是该用户可审批的交互 ID。取消同一 Turn 的动作是 `CANCEL`，需要独立授权。SSE 每次连接和重连也会授权。缺少 Thread 或 Turn 过滤条件时，须检查用户能否读取更大范围的事件。
 
 </Accordion>
 

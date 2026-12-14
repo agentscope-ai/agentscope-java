@@ -125,11 +125,7 @@ Worker 默认收到委派任务。`.includeParentContext(true)` 额外附带最�
 ```java
 var parent = AgentScopeAdapter.forHarness(parentFactory, Map.of("check_export", "checks"));
 var binding = new ThreadBinding("verify", "v1", AgentScopeCheckpointCodec.STATE_VERSION);
-var checks = new DelegationExecutor(backend, request -> {
-    var child = new ThreadSpec(DelegationExecutor.childThread(request), binding);
-    var task = request.call().arguments().required("task").asText();
-    return new DelegationTarget(child, DurableJson.value(DurableMessages.Input.text(task)));
-});
+var checks = AgentScopeAdapter.isolatedChild(backend, binding, 1);
 
 var runtime = DurableRuntime.builder().backend(backend)
         .harness("support", "v1", parent)
@@ -139,7 +135,9 @@ var runtime = DurableRuntime.builder().backend(backend)
 runtime.start();
 ```
 
-这里把工具参数中的 `task` 转成 AgentScope 子 Agent 能接收的消息。默认的 `DelegationExecutor.isolated(...)` 会原样传递整个工具参数对象，普通的 `{"task":"..."}` 不符合 AgentScope 的消息格式。
+`isolatedChild` 把 `{"task":"核查导出结果"}` 转成子 Agent 的文本消息，也接受非空白文本或完整的 `DurableMessages.Input`。第三个参数是最大委派深度，`1` 允许父 Agent 委派一层。输入不符合约定时，工具在创建子 Thread 前失败。重试已受理的调用时，框架复用已创建的子 Turn。
+
+如果工具参数还包含其他业务字段，用 `DelegationExecutor.isolated(backend, binding, maxDepth, mapper)` 将冻结的 `ExecutionRequest` 转成子 Agent 需要的 JSON。映射函数应当无副作用，同一输入始终产生同一结果。三参数的 `DelegationExecutor.isolated` 保留原始参数，适合直接读取业务对象的子适配器。
 
 `childThread(request)` 按父工具的 `executionId` 确定独立子 Thread。需要延续已有上下文时，可在目标解析器中显式选择绑定一致的子 Thread。运行时会拒绝跨 Session、委派给自身或形成循环依赖的目标。
 
