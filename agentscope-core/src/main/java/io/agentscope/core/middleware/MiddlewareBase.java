@@ -90,6 +90,18 @@ import reactor.core.publisher.Mono;
 public interface MiddlewareBase {
 
     /**
+     * Supplies executable tool objects to each agent using this middleware. They are
+     * registered on the agent's own toolkit at build time. Tool provision is independent
+     * of {@link #activePoints()}, which controls invocation hooks only. The distinct name
+     * avoids a default-method conflict for classes that also implement the legacy Hook API.
+     *
+     * @return tool objects, defaulting to an empty list
+     */
+    default List<Object> providedTools() {
+        return List.of();
+    }
+
+    /**
      * Middleware extension points. Adding a point adds one constant here; the
      * grouping mechanism stays unchanged. A middleware participates at a new
      * point only when it declares the point or implements the new hook.
