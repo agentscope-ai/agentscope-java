@@ -33,6 +33,8 @@ import io.agentscope.core.state.AgentState;
  *   <li>{@code shutdownInterrupted} — overwritten via setter
  *   <li>{@code shutdownInputMessageIds} — overwritten via setter
  *   <li>{@code context} — cleared and refilled in-place
+ *   <li>{@code finalAnswerRetry} — cleared: a pending final-answer retry belongs to the
+ *       conversation being replaced
  * </ul>
  *
  * <p>The sub-context records ({@code permissionContext}, {@code toolContext},
@@ -79,6 +81,9 @@ public final class AgentStateRestorer {
         live.setShutdownInterrupted(snap.isShutdownInterrupted());
         live.setShutdownInputMessageIds(snap.getShutdownInputMessageIds());
         live.setShutdownAppliedInputs(snap.getShutdownAppliedInputs());
+        // The live conversation's pending final-answer retry belongs to the conversation being
+        // replaced; it must not ride along into the restored one.
+        live.setFinalAnswerRetry(null);
         live.contextMutable().clear();
         live.contextMutable().addAll(snap.getContext());
     }

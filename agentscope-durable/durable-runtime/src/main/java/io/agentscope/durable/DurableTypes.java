@@ -1321,11 +1321,15 @@ public final class DurableTypes {
             String stateVersion,
             String position,
             String digest) {
+        boolean matches(ThreadSpec definition) {
+            return "1".equals(schemaVersion)
+                    && definition.harness().equals(harness)
+                    && definition.definitionVersion().equals(definitionVersion)
+                    && definition.stateVersion().equals(stateVersion);
+        }
+
         public void verify(ThreadSpec definition, JsonNode checkpoint) {
-            if (!"1".equals(schemaVersion)
-                    || !definition.harness().equals(harness)
-                    || !definition.definitionVersion().equals(definitionVersion)
-                    || !definition.stateVersion().equals(stateVersion))
+            if (!matches(definition))
                 throw new DurableException(
                         DurableException.Code.INCOMPATIBLE, "Checkpoint binding/version mismatch");
             if (position == null
@@ -1335,6 +1339,19 @@ public final class DurableTypes {
                         DurableException.Code.INVALID, "Checkpoint integrity check failed");
         }
     }
+
+    /** Eligibility for explicit history operations. A candidate still needs native validation. */
+    public enum CheckpointEligibility {
+        CANDIDATE,
+        UNSETTLED,
+        RESTRICTED,
+        INCOMPATIBLE_BINDING,
+        RESTORER_UNAVAILABLE
+    }
+
+    /** Public metadata and the current seal, without a native checkpoint or journal. */
+    public record CheckpointCandidate(
+            CheckpointMetadata metadata, boolean settled, CheckpointEligibility eligibility) {}
 
     public record CheckpointView(
             ThreadSpec definition,

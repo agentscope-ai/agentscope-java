@@ -8,9 +8,9 @@ A merchant opens ticket **CS-0317**. The order system shows 1,001 orders, but th
 
 **A Super Agent gives users one point of contact while several agents work toward the same goal.** The main agent (router) keeps the objective, constraints and acceptance criteria on the main Thread. Subagents (workers) use their own Threads and return findings, evidence and artifact references. The Harness decides how to divide the work and combine results. Durable records delegations, progress and where results belong.
 
-![The router delegates to two child Threads through Durable Runtime. Completion notices return to the main Thread.](/imgs/durable-applications/super-agent-en.svg)
+![The main agent delegates to two child Threads in one Session. Durable tracks parent and child Turns and delivers results or completion notices to the main Thread.](/imgs/durable-applications/super-agent-en.svg)
 
-This diagram shows asynchronous delegation within one Session. Each Thread has its own context and Turn queue. Multiple reasoning rounds and ordinary tool calls in a Turn remain on its Thread. A worker here is a subagent that can reason independently and use [Hands](/dev/en/docs/durable/deployment/brain-and-hands) to run tools.
+The diagram shows delegation within a Session. The main agent can wait for child results in the current Turn or reply first and receive a notification when background work finishes. Each Thread has its own context and Turn queue. Multiple reasoning rounds and ordinary tool calls in a Turn remain on its Thread. A worker here is a subagent that can reason independently and use [Hands](/dev/en/docs/durable/deployment/brain-and-hands) to run tools.
 
 ## Run the ticket example
 
@@ -41,7 +41,7 @@ The final `Awaiting maintainer approval` is the router's report. The example end
 | The answer depends on a check completing now | Use `DelegationExecutor` for durable child delegation | Wake the original parent Turn and return the result to the original tool call | Cancelling the parent requests cancellation of that child Turn |
 | The investigation can take hours while the conversation continues | Declare a worker with `SubagentDeclaration.async` and let the router call `start_job` | The parent Turn can finish. A notice goes to the parent Thread and can trigger a new reporting Turn when idle | An accepted job runs independently. Cancel it separately |
 
-**Decide whether the current Turn needs the result before choosing where to run the worker.** The ticket example uses detached jobs. A review team with its own Durable deployment can run the reviewer as a [remote subagent](#remote-subagent-jobs). The main conversation still tracks a job.
+**Decide whether the current Turn needs the result before choosing where to run the worker.** The ticket example uses detached jobs. A review team whose application embeds `DurableRuntime` can run the reviewer as a [remote subagent](#remote-subagent-jobs). The main conversation still tracks a job.
 
 ## Detached jobs
 
@@ -125,11 +125,7 @@ When the answer requires the check to finish, declare a tool on the parent and r
 ```java
 var parent = AgentScopeAdapter.forHarness(parentFactory, Map.of("check_export", "checks"));
 var binding = new ThreadBinding("verify", "v1", AgentScopeCheckpointCodec.STATE_VERSION);
-var checks = new DelegationExecutor(backend, request -> {
-    var child = new ThreadSpec(DelegationExecutor.childThread(request), binding);
-    var task = request.call().arguments().required("task").asText();
-    return new DelegationTarget(child, DurableJson.value(DurableMessages.Input.text(task)));
-});
+var checks = AgentScopeAdapter.isolatedChild(backend, binding, 1);
 
 var runtime = DurableRuntime.builder().backend(backend)
         .harness("support", "v1", parent)
@@ -139,7 +135,9 @@ var runtime = DurableRuntime.builder().backend(backend)
 runtime.start();
 ```
 
-The resolver converts `task` into a message the AgentScope child can read. The default `DelegationExecutor.isolated(...)` passes the entire argument object through. An ordinary `{"task":"..."}` object does not match the AgentScope message format.
+`isolatedChild` converts `{"task":"Check the export"}` into a text message for the child. It also accepts nonblank text or a complete `DurableMessages.Input`. The third argument limits delegation depth. A value of `1` permits one level. Invalid input fails the tool before creating a child Thread. Retries reuse the admitted child Turn.
+
+If the tool takes additional business fields, use `DelegationExecutor.isolated(backend, binding, maxDepth, mapper)` to convert the frozen `ExecutionRequest` to the JSON expected by the child. Keep this mapping deterministic and free of side effects. The three-argument `DelegationExecutor.isolated` passes through the original arguments for adapters that consume business objects directly.
 
 `childThread(request)` derives a child Thread from the parent tool's `executionId`. To reuse context, select an existing child Thread with a matching binding in the target resolver. Durable rejects cross-Session, self-referential and cyclic targets.
 
@@ -149,12 +147,14 @@ The parent Turn can release execution resources while it waits. `TurnView.parent
 
 When another deployment handles review, the parent tracks both a local job and a remote task. `start_job` confirms local admission. The adapter creates a dedicated remote Session for the job and reuses its main Thread for follow-ups. Inspect `remote` on the result of `getJob`. A replacement parent can reconcile the outcome using the saved association.
 
-<Accordion title="Connect the reviewer to a separate Durable deployment">
+![The orders and review applications each embed DurableRuntime. The orders application submits the review and polls for progress over HTTP. It links the local job to the remote Turn.](/imgs/durable-applications/remote-subagent-en.svg)
 
-For a child hosted by a separate Durable deployment, mount `DurableWebFlux.operations(...)` on
-the remote server and start its execution Runtime. Assign each calling deployment its own delegated
+<Accordion title="Delegate the review to a separately deployed application">
+
+In the review application, mount `DurableWebFlux.operations(...)`, register `code-review` and start
+the embedded `DurableRuntime`. Assign each calling deployment its own delegated
 Session namespace and configure access in the authorizer. Mount `DurableWebFlux.events(...)` if
-clients also need SSE. Register and run `code-review` on the remote deployment. On the parent
+clients also need SSE. On the parent
 side, configure the remote connection with `RemoteSubagentAdapter` from
 `agentscope-durable-runtime`. The router can then reference the remote worker by name alongside
 the local `fix` worker. Reuse `fix` and `routerFactory` from [Detached jobs](#detached-jobs) and replace the original `router` and `runtime` setup.

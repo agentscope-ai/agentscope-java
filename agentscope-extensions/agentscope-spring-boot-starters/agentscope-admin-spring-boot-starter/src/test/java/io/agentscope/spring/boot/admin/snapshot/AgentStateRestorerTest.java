@@ -146,6 +146,19 @@ class AgentStateRestorerTest {
     }
 
     @Test
+    void restoreDropsAPendingRetryTranscript() {
+        AgentState live = AgentState.builder().sessionId("sess-1").build();
+        String snapshotJson = live.toJson();
+
+        // A gate retry of the live conversation is still unresolved.
+        live.setFinalAnswerRetry(List.of(textMsg(MsgRole.ASSISTANT, "bot", "rejected draft")));
+
+        AgentStateRestorer.restore(live, snapshotJson);
+
+        assertThat(live.getFinalAnswerRetry()).isNull();
+    }
+
+    @Test
     void rejectsMismatchedSessionId() {
         AgentState live = AgentState.builder().sessionId("sess-1").build();
         AgentState other = AgentState.builder().sessionId("sess-2").summary("x").build();

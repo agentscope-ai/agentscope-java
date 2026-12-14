@@ -398,6 +398,14 @@ class ShutdownCaptureProbeTest {
     @CsvSource({
         "false, retry",
         "true, retry",
+        "false, empty",
+        "true, empty",
+        "false, persisted",
+        "true, persisted",
+        "false, changed",
+        "true, changed",
+        "false, untracked",
+        "true, untracked",
         "false, new",
         "true, new",
         "false, replaced",
@@ -406,8 +414,14 @@ class ShutdownCaptureProbeTest {
     @SuppressWarnings("removal")
     void imageRagContextWaitsForPendingTool(boolean stream, String inputMode, @TempDir Path dir) {
         boolean exactRetry = !"new".equals(inputMode);
+        boolean resumeWithoutInput = "empty".equals(inputMode);
+        boolean untracked = "untracked".equals(inputMode);
+        boolean persisted =
+                "persisted".equals(inputMode) || "changed".equals(inputMode) || untracked;
+        boolean changed = "changed".equals(inputMode);
         boolean replaced = "replaced".equals(inputMode);
         var original = input("request", "REQUEST");
+        var gateReminder = input("gate-reminder", "Please revise the rejected draft.");
         var pending =
                 Msg.builder()
                         .id("pending")
@@ -416,21 +430,9 @@ class ShutdownCaptureProbeTest {
                         .content(ToolUseBlock.builder().id("probe-call").name("probe").build())
                         .build();
         var store = new JsonFileAgentStateStore(dir);
-        store.save(
-                "owner",
-                "image-session",
-                "agent_state",
-                AgentState.builder()
-                        .userId("owner")
-                        .sessionId("image-session")
-                        .context(List.of(original, pending))
-                        .shutdownInterrupted(true)
-                        .shutdownInputMessageIds(List.of(original.getId()))
-                        .shutdownAppliedInputs(
-                                List.of(new AgentState.AppliedInputRef(0, original.getId(), null)))
-                        .build());
         var image = new ImageBlock(new URLSource("https://example.invalid/fixture.png"));
         var document = new Document(new DocumentMetadata(image, "document", "chunk"));
+        var retrievals = new AtomicInteger();
         Knowledge knowledge =
                 new Knowledge() {
                     @Override
@@ -441,31 +443,80 @@ class ShutdownCaptureProbeTest {
                     @Override
                     public Mono<List<Document>> retrieve(String query, RetrieveConfig config) {
                         assertEquals(exactRetry ? "REQUEST" : "NEW REQUEST", query);
+                        retrievals.incrementAndGet();
                         return Mono.just(List.of(document));
                     }
                 };
+        var rag = new GenericRAGHook(knowledge);
+        var oldImage =
+                changed ? new ImageBlock(new URLSource("https://example.invalid/old.png")) : image;
+        var savedKnowledge =
+                Msg.builder()
+                        .id("saved-rag")
+                        .name("user")
+                        .role(MsgRole.USER)
+                        .content(
+                                TextBlock.builder()
+                                        .text(
+                                                "<retrieved_knowledge>Use the following content"
+                                                        + " from the knowledge base(s) if it is"
+                                                        + " helpful:\n\n")
+                                        .build(),
+                                TextBlock.builder().text("- Score: 0.000, Content: ").build(),
+                                oldImage,
+                                TextBlock.builder().text("\n</retrieved_knowledge>").build())
+                        .build();
+        store.save(
+                "owner",
+                "image-session",
+                "agent_state",
+                AgentState.builder()
+                        .userId("owner")
+                        .sessionId("image-session")
+                        .context(
+                                persisted
+                                        ? List.of(original, savedKnowledge, pending)
+                                        : List.of(original, pending))
+                        .finalAnswerRetry(List.of(gateReminder))
+                        .shutdownInterrupted(true)
+                        .shutdownInputMessageIds(List.of(original.getId()))
+                        .shutdownAppliedInputs(
+                                persisted && !untracked
+                                        ? List.of(
+                                                new AgentState.AppliedInputRef(
+                                                        0, original.getId(), null),
+                                                new AgentState.AppliedInputRef(
+                                                        1, savedKnowledge.getId(), null))
+                                        : List.of(
+                                                new AgentState.AppliedInputRef(
+                                                        0, original.getId(), null)))
+                        .build());
         var model = new MockModel("OK");
         var toolkit = new Toolkit();
         var probe = new ProbeTool();
         toolkit.registerTool(probe);
         var runtime = RuntimeContext.builder().userId("owner").sessionId("image-session").build();
-        var retry =
-                List.of(
-                        exactRetry
-                                ? original
-                                : Msg.builder()
-                                        .id("different-request")
-                                        .role(MsgRole.USER)
-                                        .content(
-                                                TextBlock.builder().text("NEW REQUEST").build(),
-                                                image)
-                                        .build());
+        List<Msg> retry =
+                resumeWithoutInput
+                        ? List.of()
+                        : List.of(
+                                exactRetry
+                                        ? original
+                                        : Msg.builder()
+                                                .id("different-request")
+                                                .role(MsgRole.USER)
+                                                .content(
+                                                        TextBlock.builder()
+                                                                .text("NEW REQUEST")
+                                                                .build(),
+                                                        image)
+                                                .build());
         var builder =
                 ReActAgent.builder()
                         .name("probe")
                         .stateStore(store)
                         .model(model)
-                        .hook(new GenericRAGHook(knowledge))
+                        .hook(rag)
                         .toolkit(toolkit);
         if (replaced) {
             builder.hook(
@@ -503,7 +554,9 @@ class ShutdownCaptureProbeTest {
             }
             assertNotNull(result.block(Duration.ofSeconds(6)));
             assertEquals(1, probe.calls.get());
+            assertEquals(1, retrievals.get());
             var seen = model.getLastMessages();
+            assertTrue(seen.stream().anyMatch(m -> gateReminder.getId().equals(m.getId())));
             var order =
                     seen.stream()
                             .filter(
@@ -516,7 +569,22 @@ class ShutdownCaptureProbeTest {
                                                     ? "image"
                                                     : "tool result")
                             .toList();
-            assertEquals(List.of("tool result", "image"), order);
+            assertEquals(
+                    changed || untracked
+                            ? List.of("image", "tool result", "image")
+                            : persisted
+                                    ? List.of("image", "tool result")
+                                    : List.of("tool result", "image"),
+                    order);
+            var reopened =
+                    new JsonFileAgentStateStore(dir)
+                            .get("owner", "image-session", "agent_state", AgentState.class)
+                            .orElseThrow();
+            assertEquals(
+                    changed || untracked ? 2 : 1,
+                    reopened.getContext().stream()
+                            .filter(m -> m.hasContentBlocks(ImageBlock.class))
+                            .count());
         }
     }
 

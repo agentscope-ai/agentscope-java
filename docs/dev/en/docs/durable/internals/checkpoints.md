@@ -75,7 +75,7 @@ Automatic takeover continues the original Turn. Select a historical checkpoint e
 
 | Operation | API | Conditions and effects |
 | --- | --- | --- |
-| Find positions | `thread.checkpoints(after, limit)` | Lists retained metadata. Each candidate must still pass settlement checks |
+| Find positions | `thread.checkpointHistory(after, limit)` | Lists metadata, settlement and eligibility on the serving host in position order |
 | Restore in place | `thread.restore(position, expectedPosition, requestId)` | The Thread must be idle at the expected position. Read the position again after a conflict |
 | Fork into an existing Session | `thread.fork(position, targetThreadKey, requestId)` | Uses the source binding and a fresh native baseline in the same namespace |
 | Fork into a new Session | `thread.forkSession(position, targetKey, requestId)` | Creates the Session, main Thread, and recovery baseline together |
@@ -95,15 +95,28 @@ var runtime = DurableRuntime.builder()
 runtime.start();
 ```
 
-**Some listed checkpoints cannot be forked.** `thread.checkpoints(...)` returns metadata in increasing position order. Use the last position as `after` for the next page. The list omits the `settled` flag. Automatic takeover can use state saved during approval, while an explicit fork of an unsettled checkpoint returns `CONFLICT`.
+**Selecting a restore point.** `thread.checkpointHistory(after, limit)` returns entries in ascending position order. Start with `0`. For the next page, pass the last entry’s `metadata().position()` as a `long`. The existing `thread.checkpoints(...)` still returns metadata alone. Both APIs keep native state private.
 
-Reuse `session` from the quickstart. This example assumes one successful Turn, an idle Thread, and all checkpoints on the first page. The last position is a candidate that the host validates again.
+`settled()` indicates whether execution has settled at that position. A terminal commit can seal an existing position, so refresh the last page after a terminal event. Use `eligibility()` to decide which entries to offer for explicit restore or fork.
+
+| Value | Meaning |
+| --- | --- |
+| `CANDIDATE` | You can try this position. Restore still checks native state, permissions, target binding, and position |
+| `UNSETTLED` | Execution has yet to settle. Automatic takeover can resume the task. An explicit fork returns `CONFLICT` |
+| `RESTRICTED` | A delegation policy prevents restore and fork even when the child has settled |
+| `INCOMPATIBLE_BINDING` | The checkpoint version or binding differs from the source Thread |
+| `RESTORER_UNAVAILABLE` | The serving Runtime has no registered restorer for this Harness |
+
+Reuse `session` from the quickstart. Assuming all positions fit on one page, choose the latest candidate to create a branch. Disable the fork action when there are no candidates.
 
 ```java
+import io.agentscope.durable.DurableTypes.CheckpointEligibility;
+
 var thread = session.mainThread();
-var checkpoints = thread.checkpoints(0, 100);
+var checkpoints = thread.checkpointHistory(0, 100);
 long checkpointPosition = checkpoints.stream()
-        .mapToLong(cp -> Long.parseLong(cp.position()))
+        .filter(cp -> cp.eligibility() == CheckpointEligibility.CANDIDATE)
+        .mapToLong(cp -> Long.parseLong(cp.metadata().position()))
         .max().orElseThrow();
 var branch = thread.forkSession(
         checkpointPosition, new SessionKey("demo", "alternate"), "fork-alternate");

@@ -6,7 +6,9 @@ zh_link: /dev/zh/docs/durable/features/quotas-and-usage
 
 One Turn can span several reasoning rounds, tool calls, [context compaction](/dev/en/docs/durable/features/context-compaction), and a change of host. Use `DurableSettings` to limit future calls and `turn.usage()` to read consumption across all Runs. Prior consumption still counts when another instance takes over the same Turn.
 
-**Scope of model budgets and metering.** The `modelRetry` policy, call and token budgets, and model totals in `usage().total()` on this page apply to `AgentScopeAdapter`. Other adapters also support `recoveryPolicy` and `parallelism`. Spring AI and Spring AI Alibaba count managed tools in `turn.usage().tools()`. Track model usage at the call site. When model metering is unavailable, `calls=0` does not establish that no model requests were made. See the [framework comparison](/dev/en/docs/durable/index#framework-adapters).
+**Model accounting and budgets.** `AgentScopeAdapter` supports the budgets, `modelRetry` and usage tracking on this page. Check `adapter.capabilities().features().modelAccounting()` for accounting and budget enforcement. If the adapter lacks this capability, setting `maxModelCallsPerTurn` or `maxTokensPerTurn` fails the Turn before the adapter runs. Read `turn.status().error()` for the reason.
+
+Without limits the Turn can run, and `turn.usage().total().complete()` returns `false`. A zero call count means no calls were recorded. Spring AI and Spring AI Alibaba still report managed tool counts through `turn.usage().tools()`. Track model costs at the call site. All adapters can use `recoveryPolicy`. See the [framework comparison](/dev/en/docs/durable/index#framework-adapters).
 
 ## Choose the scope
 
@@ -59,7 +61,9 @@ Omit `modelRetry` to keep the model's own configuration. By default, Runtime all
 
 For **dynamic settings**, replace `.settings(settings)` with `.settings(key -> policies.get(key.session().namespace()))`. Supply a thread-safe `policies` map with a non-null policy for each namespace. Runtime resolves settings by `ThreadKey` once per claim attempt and uses that snapshot throughout the invocation. Keep the source consistent across hosts. The first recorded execution failure pins the Turn's recovery policy. A replacement respects the recorded retry count and backoff, and compares the current model limits with the Turn's existing usage.
 
-**A separate ModelWorker** calls the provider in its own process. Pass the following `executor` to [ModelWorker](/dev/en/docs/durable/features/interruption-recovery) to configure request retries on that host. The Agent host still handles Turn admission and recovery.
+For direct calls, `ReActAgent.builder().modelExecutionConfig(...)` also accepts timeouts, backoff durations and retry predicates. These settings stay local to the process. Changing backoff preserves the replay identity of a committed response. Generation parameters such as temperature and tool choice still affect request matching.
+
+**A separate ModelWorker** uses its own connection and retry settings. The Brain omits API keys, headers, endpoint addresses, query parameters and `ExecutionConfig` from the queued options. Pass the following `executor` to [ModelWorker](/dev/en/docs/durable/features/interruption-recovery). The Agent host still handles Turn admission and recovery.
 
 ```java
 import io.agentscope.durable.agentscope.ModelExecutor;
@@ -98,6 +102,8 @@ A single call with the quick start's offline model prints `calls=1 requests=0 re
 | `turn.usage()` | Every Run of this Turn, including pauses, resumptions, and host changes. Use this scope with `settings.remaining(...)`. |
 | `thread.usage()` | All Turns of this Thread. |
 | `session.usage()` | All Threads in the Session, including separate child Threads. The parent's Turn budget covers only its own calls. |
+
+For the current task, use `turn.usage()`, `turn.usage(runId)`, and `turn.taskGraph()`. The built-in transactional backend uses a per-Turn index to read tool records for new Turns. Turns created before the upgrade still filter Thread history and require no migration.
 
 Each query aggregates committed records within the selected scope. Unlimited fields in `remaining` return `null`. With dynamic settings, use the same policy as the execution host. The public HTTP operation is `getUsage` with `session` and optional nested selectors `threadId`, `turnId`, and `runId`.
 

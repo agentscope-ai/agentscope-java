@@ -404,6 +404,8 @@ Pulling the single-component picks above into one table:
 
 After an interrupted shutdown, resend the original batch in order with the same non-blank message IDs. Rebuilding it with new IDs is new input, even when the text is the same. Recovery skips only matching messages confirmed in the restored checkpoint, and preserves new or changed messages. If an older checkpoint has no usable caller IDs, recovery keeps the incoming messages.
 
+On resume, new text or image context added by a pre-call hook waits until pending tools finish. An exact retry does not re-add unchanged hook output already recorded for that batch.
+
 ## 7. A complete production builder template
 
 Configure a shared Builder and external dependencies at startup. Build a new instance for each request and close it after execution. Keep request identity in `RuntimeContext`, not in the Builder. See [Agent lifecycle](/dev/en/docs/building-blocks/agent#instance-lifecycle).

@@ -6,7 +6,9 @@ en_link: /dev/en/docs/durable/features/quotas-and-usage
 
 一个 Turn 可能经历多轮推理、工具调用和[上下文压缩](/dev/zh/docs/durable/features/context-compaction)，也可能中途换实例。用 `DurableSettings` 限制后续模型调用，用 `turn.usage()` 查看这个 Turn 在所有 Run 中已经消耗了多少。新实例接管原 Turn 后，已记录的用量仍然计入预算。
 
-**模型预算与计量的适用范围。** 本页的 `modelRetry`、模型调用与 token 预算、`usage().total()` 模型统计适用于 `AgentScopeAdapter`。其他入口也可配置 `recoveryPolicy` 和 `parallelism`。Spring AI 与 Spring AI Alibaba 可通过 `turn.usage().tools()` 查询托管工具次数，模型用量需在调用侧统计。未接入模型计量时，`calls=0` 不能证明没有发起模型请求。详见[框架适配对照表](/dev/zh/docs/durable/index#框架适配)。
+**模型计量与预算。** `AgentScopeAdapter` 支持本页的模型预算、`modelRetry` 和用量统计。通过 `adapter.capabilities().features().modelAccounting()` 检查适配器是否接入了计量与预算检查。未接入时，配置 `maxModelCallsPerTurn` 或 `maxTokensPerTurn` 会使 Turn 在调用适配器前以 `FAILED` 结束，错误原因见 `turn.status().error()`。
+
+不设上限时任务可以执行，`turn.usage().total().complete()` 返回 `false`。`calls=0` 只表示没有登记调用。Spring AI 和 Spring AI Alibaba 仍可通过 `turn.usage().tools()` 查询托管工具次数，模型费用需在调用侧核算。所有适配器都可以配置 `recoveryPolicy`。详见[框架适配对照表](/dev/zh/docs/durable/index#框架适配)。
 
 ## 选择限制范围
 
@@ -59,7 +61,9 @@ runtime.start();
 
 要**动态配置**，可以将 `.settings(settings)` 换成 `.settings(key -> policies.get(key.session().namespace()))`，由应用的线程安全配置表 `policies` 为每个命名空间提供一份非空策略。Runtime 每次尝试领取任务时按 `ThreadKey` 读取一次策略，同一次执行共用这份配置。多实例应读取相同的配置源。Turn 第一次记录执行失败时会保存恢复策略，接管实例沿用已记录的退避和恢复次数。模型预算则按本次领取的阈值与原 Turn 的累计用量比较。
 
-**独立 ModelWorker** 在自己的进程中调用供应商。将下面的 `executor` 传给 [ModelWorker](/dev/zh/docs/durable/features/interruption-recovery)，在 Worker 端设置请求重试。Turn 的准入检查和运行恢复仍由执行 Agent 的一侧负责。
+直连时也可以通过 `ReActAgent.builder().modelExecutionConfig(...)` 设置超时、退避时间和重试条件。这些执行参数仅在当前进程使用。调整退避时间不会改变已提交响应的重放标识。温度、工具选择等生成参数仍参与请求匹配。
+
+**独立 ModelWorker** 使用 Worker 进程自己的连接和重试配置。Brain 不会随请求传递 API Key、请求头、连接地址、查询参数或 `ExecutionConfig`。将下面的 `executor` 传给 [ModelWorker](/dev/zh/docs/durable/features/interruption-recovery)。Turn 的准入检查和运行恢复仍由执行 Agent 的一侧负责。
 
 ```java
 import io.agentscope.durable.agentscope.ModelExecutor;
@@ -98,6 +102,8 @@ for (var row : usage.models()) {
 | `turn.usage()` | 原 Turn 在暂停、恢复及换实例前后的所有 Run。用这个范围计算 `settings.remaining(...)`。 |
 | `thread.usage()` | 该 Thread 中的全部 Turn。 |
 | `session.usage()` | 会话内所有 Thread，包括独立子 Thread。父 Turn 的预算只约束自身。 |
+
+查看当前任务时，优先用 `turn.usage()`、`turn.usage(runId)` 和 `turn.taskGraph()`。内置事务后端按 Turn 索引读取新任务的工具记录。升级前创建的 Turn 仍从 Thread 历史中筛选，无需迁移。
 
 查询按范围汇总已提交的记录。`remaining` 中未设置限制的字段返回 `null`。使用动态配置时，传入与执行宿主一致的策略。通过公共 HTTP 协议访问时，使用 `getUsage` 操作并传入 `session`，可逐级追加 `threadId`、`turnId`、`runId`。
 

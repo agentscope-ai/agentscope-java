@@ -210,7 +210,7 @@ class OpenAIResponsesChatModelTest {
                         .asResponse()
                         .get(0)
                         .asEasyInputMessage()
-                        .content()
+                        .contentOrThrow()
                         .asResponseInputMessageContentList()
                         .get(0)
                         .asInputFile();

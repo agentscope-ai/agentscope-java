@@ -6,6 +6,10 @@ en_link: /dev/en/docs/durable/features/interruption-recovery
 
 Agent 实例中途退出后，Durable 会保留原来的 `turnId`。等原租约释放或到期，连接同一持久后端的兼容实例就能[自动接管就绪的 Turn](#不同部署如何触发恢复)。使用 `AgentScopeAdapter` 时，接手实例根据执行日志和[检查点](/dev/zh/docs/durable/internals/checkpoints)恢复上下文。再次调用 Agent 时会创建新的 Run，之前已提交的结果仍然有效。
 
+**客户端重连时恢复的是进度视图，应用实例接管时恢复的是任务执行。** 客户端可以用保存的[事件游标](/dev/zh/docs/durable/features/session-events)补读进展。应用副本各自内嵌 `DurableRuntime`，通过共享后端协调执行权。用户离线期间，其他副本也能接手就绪的任务。
+
+![客户端按游标续读事件。实例 A 退出后，实例 B 取得新租约，从共享后端恢复原 Turn，并按原标识查询外部作业。](/imgs/durable-deployment/instance-takeover-zh.svg)
+
 **从哪里继续，取决于中断前保存了什么。** 下表以 AgentScope 为例。Spring AI 可恢复到托管工具边界，Spring AI Alibaba 可恢复到图检查点。只包装客户端调用时，未提交的请求可能整次重发。详见[框架适配对照表](/dev/zh/docs/durable/index#框架适配)。
 
 如果还在等审批、回调或工具结果，接手实例也要等原来的条件满足。
@@ -118,9 +122,9 @@ new NativeToolReconciliation(requestId, evidenceRef, List.of(result))
 当[权限规则](/dev/zh/docs/building-blocks/permission-system)要求确认时，应用展示原 Turn 上的待办，用户可以换设备批准或拒绝。应用先校验用户对该会话和操作的权限，再用所选的 `interactionId` 提交决定。`responseRequestId` 标识这一次答复，`approved` 是用户的选择。
 
 ```java
-var pending = turn.pendingInteractions();
+var pending = turn.answerableInteractions();
 var approval = pending.stream()
-        .filter(item -> item.id().equals(interactionId) && !item.automatic()
+        .filter(item -> item.id().equals(interactionId)
                 && "confirmation".equals(item.kind()))
         .findFirst().orElseThrow();
 turn.respond(responseRequestId, approval.id(), approved);

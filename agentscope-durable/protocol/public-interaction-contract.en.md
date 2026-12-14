@@ -70,12 +70,13 @@ entries can appear on subsequent pages.
 | getModelCall / listModelCalls | session, threadId, turnId, runId, modelCallId / nullable stepId, cursor, limit | ModelCallView / ModelCallPage; read-only request provenance and usage |
 | control | session, threadId, command | CommandReceipt including requestId, turnId, operation, status, cursor, and acceptedAt for accepted commands |
 | cancelActiveTurns | session, requestId, optional threadId | ActiveTurnCancellation with the selected started Turn identities and acceptance time |
-| interactions | session, threadId, turnId | Pending Interactions for that Turn |
+| interactions | session, threadId, turnId, optional answerableOnly | Pending interactions by default. Set true for requests still open to manual responses. Submission checks for conflicts again |
 | snapshot | session, optional filter | Scoped Snapshot consistent with sequence/cursor |
 | events | session, cursor, limit, optional filter | EventPage with events, cursor, highWatermark, scannedSequence, and highWatermarkSequence |
 | eventsBefore | session, cursor, limit | EventPage newest first, strictly before the cursor. A null cursor starts at the latest retained event |
 | getToolExecution | session, threadId, turnId, and exactly one of callId or executionId | Committed tool execution view |
 | checkpoints | session, threadId, after, limit | CheckpointMetadata list; after is a Thread checkpoint position, not event cursor |
+| checkpointHistory | session, threadId, after, limit | Same pagination. Returns metadata, settled and eligibility. CANDIDATE requires validation at restore time. Other values are UNSETTLED, RESTRICTED, INCOMPATIBLE_BINDING and RESTORER_UNAVAILABLE |
 | restore | session, threadId, position, expectedPosition, requestId | CommitReceipt |
 | fork | session, threadId, position, target (ThreadKey), requestId | ThreadView; another Thread in the same namespace, inheriting the source binding |
 | forkSession | session, threadId, position, target (SessionKey), requestId | SessionView; a new Session in the same namespace whose main Thread inherits the source binding and selected checkpoint |
