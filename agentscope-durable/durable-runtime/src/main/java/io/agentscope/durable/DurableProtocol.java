@@ -17,6 +17,7 @@
 package io.agentscope.durable;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.networknt.schema.InputFormat;
 import com.networknt.schema.SchemaLocation;
 import com.networknt.schema.SchemaRegistry;
 import com.networknt.schema.SpecificationVersion;
@@ -72,7 +73,9 @@ public final class DurableProtocol {
                         definition,
                         name -> {
                             var schema = REGISTRY.getSchema(SchemaLocation.of(LOCATION + name));
-                            return node -> schema.validate(node).isEmpty();
+                            // The host may use Jackson 3. Keep the validator boundary on JSON.
+                            return node ->
+                                    schema.validate(node.toString(), InputFormat.JSON).isEmpty();
                         });
         var node = DurableJson.value(value);
         DurableJson.requirePortableNumbers(node);

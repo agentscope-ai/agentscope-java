@@ -30,6 +30,7 @@ import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableRuntime;
+import io.agentscope.durable.DurableSettings;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.DurableTypes.ToolExecutionStatus;
@@ -164,6 +165,7 @@ class QueuedModelRecoveryTest {
                 DurableRuntime.builder()
                         .backend(new TransactionalSessionBackend(records, objects))
                         .harness("agent", "1", adapter)
+                        .settings(DurableSettings.builder().maxModelCallsPerTurn(2).build())
                         .leaseDuration(Duration.ofSeconds(6))
                         .build(),
                 ledger);
@@ -246,6 +248,10 @@ class QueuedModelRecoveryTest {
                             .build());
             next.tick(THREAD);
             assertEquals(TurnStatus.SUCCEEDED, turn.status().status());
+            assertEquals(
+                    2,
+                    turn.usage().total().calls(),
+                    "Collecting a reply does not start another call");
             assertEquals(List.of("effect-1"), Files.readAllLines(directory.resolve("receipts")));
         }
     }

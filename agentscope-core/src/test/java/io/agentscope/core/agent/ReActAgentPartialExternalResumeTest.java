@@ -49,6 +49,7 @@ import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.state.AgentState;
+import io.agentscope.core.state.ConflictPolicy;
 import io.agentscope.core.state.InMemoryAgentStateStore;
 import io.agentscope.core.state.JsonFileAgentStateStore;
 import io.agentscope.core.state.State;
@@ -57,7 +58,11 @@ import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.ToolSuspendException;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.util.MessageUtils;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -622,6 +627,393 @@ class ReActAgentPartialExternalResumeTest {
             assertTrue(dispatches.isEmpty());
             assertTrue(ThreadInteractions.pending(log).isEmpty());
             assertEquals(1, calls.get());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void transientFirstStateWriteFailureStillDeliversOrRecoversExternalRequest(boolean journal) {
+        var dispatches = new CopyOnWriteArrayList<String>();
+        var toolkit = toolkit(dispatches);
+        var calls = new AtomicInteger();
+        var model = model(calls, List.of(call("quote-a"), call("quote-b")));
+        var logs = new InMemoryThreadJournalStore();
+        var storeDir = directory.resolve("transient-store-" + journal);
+        var failedOnce = new AtomicBoolean();
+        var flakyStore =
+                new JsonFileAgentStateStore(storeDir) {
+                    @Override
+                    public void save(String userId, String sessionId, String key, State value) {
+                        maybeFailFirstRequestWrite(value);
+                        super.save(userId, sessionId, key, value);
+                    }
+
+                    @Override
+                    public long saveIfVersion(
+                            String userId,
+                            String sessionId,
+                            String key,
+                            State value,
+                            long expectedVersion) {
+                        maybeFailFirstRequestWrite(value);
+                        return super.saveIfVersion(userId, sessionId, key, value, expectedVersion);
+                    }
+
+                    private void maybeFailFirstRequestWrite(State value) {
+                        if (value instanceof AgentState agentState) {
+                            var lastAssistant =
+                                    MessageUtils.lastAssistantMessage(agentState.getContext());
+                            if (lastAssistant != null
+                                    && lastAssistant
+                                            .getMetadata()
+                                            .containsKey(
+                                                    Msg
+                                                            .METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID)
+                                    && failedOnce.compareAndSet(false, true)) {
+                                throw new IllegalStateException("transient state write failure");
+                            }
+                        }
+                    }
+                };
+        var context = RuntimeContext.builder().userId("u").sessionId("s").build();
+        var observedRequests = new CopyOnWriteArrayList<RequireExternalExecutionEvent>();
+        MiddlewareBase observer =
+                new MiddlewareBase() {
+                    @Override
+                    public Set<ExtensionPoint> activePoints() {
+                        return Set.of(ExtensionPoint.ON_AGENT_EVENT);
+                    }
+
+                    @Override
+                    public void onAgentEvent(Agent agent, RuntimeContext ctx, AgentEvent event) {
+                        if (event instanceof RequireExternalExecutionEvent req) {
+                            observedRequests.add(req);
+                        }
+                    }
+                };
+        try (var first =
+                ReActAgent.builder()
+                        .name("transient-test")
+                        .agentId("transient-test")
+                        .model(model)
+                        .toolkit(toolkit)
+                        .journalEnabled(journal)
+                        .threadJournalStore(logs)
+                        .stateStore(flakyStore)
+                        .middleware(observer)
+                        .build()) {
+            if (journal) {
+                var events =
+                        first.streamEvents(List.of(new UserMessage("compare quotes")), context)
+                                .collectList()
+                                .block(WAIT);
+                assertTrue(failedOnce.get());
+                var streamRequests =
+                        events.stream()
+                                .filter(RequireExternalExecutionEvent.class::isInstance)
+                                .map(RequireExternalExecutionEvent.class::cast)
+                                .toList();
+                assertEquals(1, streamRequests.size());
+                assertEquals(1, observedRequests.size());
+                assertEquals(
+                        List.of("quote-a", "quote-b"),
+                        streamRequests.get(0).getToolCalls().stream()
+                                .map(ToolUseBlock::getId)
+                                .sorted()
+                                .toList());
+                assertEquals(
+                        Set.of("quote-a", "quote-b"),
+                        ThreadInteractions.pending(first.threadJournal(context)).keySet());
+            } else {
+                var streamRequests = new CopyOnWriteArrayList<RequireExternalExecutionEvent>();
+                RuntimeException thrown =
+                        assertThrows(
+                                RuntimeException.class,
+                                () ->
+                                        first.streamEvents(
+                                                        List.of(new UserMessage("compare quotes")),
+                                                        context)
+                                                .doOnNext(
+                                                        ev -> {
+                                                            if (ev
+                                                                    instanceof
+                                                                    RequireExternalExecutionEvent
+                                                                            req) {
+                                                                streamRequests.add(req);
+                                                            }
+                                                        })
+                                                .collectList()
+                                                .block(WAIT));
+                assertTrue(failedOnce.get());
+                boolean foundTransientCause = false;
+                for (Throwable cur = thrown; cur != null; cur = cur.getCause()) {
+                    if (cur instanceof IllegalStateException
+                            && cur.getMessage() != null
+                            && cur.getMessage().contains("transient state write failure")) {
+                        foundTransientCause = true;
+                        break;
+                    }
+                }
+                assertTrue(
+                        foundTransientCause,
+                        () -> "Expected transient failure cause, got: " + thrown);
+                assertTrue(streamRequests.isEmpty());
+                assertTrue(observedRequests.isEmpty());
+            }
+        }
+
+        try (var fresh =
+                ReActAgent.builder()
+                        .name("transient-test")
+                        .agentId("transient-test")
+                        .model(model)
+                        .toolkit(toolkit)
+                        .journalEnabled(journal)
+                        .threadJournalStore(logs)
+                        .stateStore(new JsonFileAgentStateStore(storeDir))
+                        .middleware(observer)
+                        .build()) {
+            if (!journal) {
+                var recoveryEvents =
+                        fresh.streamEvents(List.of(), context).collectList().block(WAIT);
+                var recoveredRequests =
+                        recoveryEvents.stream()
+                                .filter(RequireExternalExecutionEvent.class::isInstance)
+                                .map(RequireExternalExecutionEvent.class::cast)
+                                .toList();
+                assertEquals(1, recoveredRequests.size());
+                assertEquals(1, observedRequests.size());
+                assertEquals(
+                        List.of("quote-a", "quote-b"),
+                        recoveredRequests.get(0).getToolCalls().stream()
+                                .map(ToolUseBlock::getId)
+                                .sorted()
+                                .toList());
+            }
+            int dispatchesAfterDelivery = dispatches.size();
+            Msg partial = fresh.call(List.of(result("quote-a", "A")), context).block(WAIT);
+            assertEquals(GenerateReason.TOOL_SUSPENDED, partial.getGenerateReason());
+            assertEquals(dispatchesAfterDelivery, dispatches.size());
+            Msg done = fresh.call(List.of(result("quote-b", "B")), context).block(WAIT);
+            assertEquals("done", done.getTextContent());
+            assertEquals(2, calls.get());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void mixedBatchSavesCompletedLocalResultsBeforePublishingExternalRequest(boolean journal) {
+        var localRuns = new AtomicInteger();
+        var externalDispatches = new CopyOnWriteArrayList<String>();
+        var toolkit = toolkit(externalDispatches);
+        toolkit.registerAgentTool(
+                new ToolBase(
+                        ToolBase.builder()
+                                .name("local_lookup")
+                                .description("Local synchronous lookup")
+                                .inputSchema(Map.of("type", "object", "properties", Map.of()))) {
+                    @Override
+                    public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
+                        localRuns.incrementAndGet();
+                        return Mono.just(ToolResultBlock.text("local-ok"));
+                    }
+                });
+        var calls = new AtomicInteger();
+        var localCall =
+                ToolUseBlock.builder().id("local-1").name("local_lookup").input(Map.of()).build();
+        var externalCall = call("ext-1");
+        var model = model(calls, List.of(localCall, externalCall));
+        var logs = new InMemoryThreadJournalStore();
+        var sourceDir = directory.resolve("mixed-source-" + journal);
+        var capturedDir = directory.resolve("mixed-captured-" + journal);
+        var context = RuntimeContext.builder().userId("u").sessionId("s").build();
+        var captured = new AtomicBoolean();
+        try (var first =
+                ReActAgent.builder()
+                        .name("mixed-batch")
+                        .agentId("mixed-batch")
+                        .model(model)
+                        .toolkit(toolkit)
+                        .journalEnabled(journal)
+                        .threadJournalStore(logs)
+                        .stateStore(new JsonFileAgentStateStore(sourceDir))
+                        .build()) {
+            var events =
+                    first.streamEvents(List.of(new UserMessage("lookup and quote")), context)
+                            .doOnNext(
+                                    event -> {
+                                        if (!(event instanceof RequireExternalExecutionEvent))
+                                            return;
+                                        captured.set(true);
+                                        assertEquals(1, localRuns.get());
+                                        assertEquals(List.of("ext-1"), externalDispatches);
+                                        if (journal) {
+                                            var restored =
+                                                    JournalProjection.read(
+                                                                    first.threadJournal(context))
+                                                            .restore();
+                                            assertTrue(
+                                                    restored.getContext().stream()
+                                                            .flatMap(
+                                                                    m ->
+                                                                            m
+                                                                                    .getContentBlocks(
+                                                                                            ToolResultBlock
+                                                                                                    .class)
+                                                                                    .stream())
+                                                            .anyMatch(
+                                                                    r ->
+                                                                            "local-1"
+                                                                                    .equals(
+                                                                                            r
+                                                                                                    .getId())));
+                                        } else {
+                                            copyDirectory(sourceDir, capturedDir);
+                                        }
+                                    })
+                            .collectList()
+                            .block(WAIT);
+            assertTrue(captured.get());
+            assertEquals(
+                    1,
+                    events.stream()
+                            .filter(RequireExternalExecutionEvent.class::isInstance)
+                            .count());
+        }
+
+        try (var restarted =
+                ReActAgent.builder()
+                        .name("mixed-batch")
+                        .agentId("mixed-batch")
+                        .model(model)
+                        .toolkit(toolkit)
+                        .journalEnabled(journal)
+                        .threadJournalStore(logs)
+                        .stateStore(new JsonFileAgentStateStore(journal ? sourceDir : capturedDir))
+                        .build()) {
+            Msg done = restarted.call(List.of(result("ext-1", "Q")), context).block(WAIT);
+            assertEquals(GenerateReason.MODEL_STOP, done.getGenerateReason());
+            assertEquals("done", done.getTextContent());
+            assertEquals(1, localRuns.get(), "Completed local tool must not run a second time");
+            assertEquals(List.of("ext-1"), externalDispatches);
+            assertEquals(2, calls.get());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void appendMergeWithConcurrentWriterDoesNotDuplicateSavedMessages(boolean journal) {
+        var logs = new InMemoryThreadJournalStore();
+        var store = new InMemoryAgentStateStore();
+        var calls = new AtomicInteger();
+        var dispatches = new CopyOnWriteArrayList<String>();
+        var injected = new AtomicBoolean();
+        var context = RuntimeContext.builder().userId("u1").sessionId("cas-merge").build();
+
+        try (var agent =
+                ReActAgent.builder()
+                        .name("cas-merge")
+                        .agentId("cas-merge")
+                        .model(model(calls, List.of(call("ext-1"))))
+                        .toolkit(toolkit(dispatches))
+                        .journalEnabled(journal)
+                        .threadJournalStore(logs)
+                        .stateStore(store)
+                        .conflictPolicy(ConflictPolicy.APPEND_MERGE)
+                        .build()) {
+            List<AgentEvent> events =
+                    agent.streamEvents(List.of(new UserMessage("please quote")), context)
+                            .doOnNext(
+                                    event -> {
+                                        if (!(event instanceof RequireExternalExecutionEvent)
+                                                || !injected.compareAndSet(false, true)) {
+                                            return;
+                                        }
+                                        AgentState latest =
+                                                store.get(
+                                                                "u1",
+                                                                "cas-merge",
+                                                                "agent_state",
+                                                                AgentState.class)
+                                                        .map(
+                                                                state ->
+                                                                        AgentState.fromJsonString(
+                                                                                state.toJson()))
+                                                        .orElseThrow();
+                                        latest.contextMutable()
+                                                .add(new UserMessage("concurrent input"));
+                                        store.save("u1", "cas-merge", "agent_state", latest);
+                                    })
+                            .collectList()
+                            .block(WAIT);
+            assertTrue(injected.get());
+            assertEquals(
+                    1,
+                    events.stream()
+                            .filter(RequireExternalExecutionEvent.class::isInstance)
+                            .count());
+
+            AgentState saved =
+                    store.get("u1", "cas-merge", "agent_state", AgentState.class).orElseThrow();
+            assertEquals(
+                    1,
+                    saved.getContext().stream()
+                            .filter(msg -> "please quote".equals(msg.getTextContent()))
+                            .count());
+            assertEquals(
+                    1,
+                    saved.getContext().stream()
+                            .filter(msg -> "concurrent input".equals(msg.getTextContent()))
+                            .count());
+            assertEquals(
+                    1,
+                    saved.getContext().stream()
+                            .flatMap(msg -> msg.getContentBlocks(ToolUseBlock.class).stream())
+                            .filter(tool -> "ext-1".equals(tool.getId()))
+                            .count());
+
+            if (journal) {
+                AgentState replayed =
+                        JournalProjection.read(agent.threadJournal(context)).restore();
+                assertNotNull(replayed);
+                assertEquals(
+                        1,
+                        replayed.getContext().stream()
+                                .filter(msg -> "please quote".equals(msg.getTextContent()))
+                                .count());
+                assertEquals(
+                        1,
+                        replayed.getContext().stream()
+                                .filter(msg -> "concurrent input".equals(msg.getTextContent()))
+                                .count());
+                assertEquals(
+                        1,
+                        replayed.getContext().stream()
+                                .flatMap(msg -> msg.getContentBlocks(ToolUseBlock.class).stream())
+                                .filter(tool -> "ext-1".equals(tool.getId()))
+                                .count());
+            }
+        }
+    }
+
+    private static void copyDirectory(Path source, Path target) {
+        try (var stream = Files.walk(source)) {
+            stream.forEach(
+                    path -> {
+                        try {
+                            Path destination = target.resolve(source.relativize(path));
+                            if (Files.isDirectory(path)) {
+                                Files.createDirectories(destination);
+                            } else {
+                                Files.createDirectories(destination.getParent());
+                                Files.copy(path, destination, StandardCopyOption.REPLACE_EXISTING);
+                            }
+                        } catch (IOException error) {
+                            throw new UncheckedIOException(error);
+                        }
+                    });
+        } catch (IOException error) {
+            throw new UncheckedIOException(error);
         }
     }
 
