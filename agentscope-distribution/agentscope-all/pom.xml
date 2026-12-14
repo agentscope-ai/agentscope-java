@@ -536,6 +536,12 @@
             <artifactId>jackson-annotations</artifactId>
         </dependency>
 
+        <!-- Jackson constructor parameter names (immutable value objects, #4813) -->
+        <dependency>
+            <groupId>com.fasterxml.jackson.module</groupId>
+            <artifactId>jackson-module-parameter-names</artifactId>
+        </dependency>
+
         <!-- Jackson Java 8 Date/Time support (LocalDateTime, Instant, etc.) -->
         <dependency>
             <groupId>com.fasterxml.jackson.datatype</groupId>
