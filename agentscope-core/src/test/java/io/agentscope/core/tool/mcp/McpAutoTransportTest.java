@@ -44,7 +44,7 @@ class McpAutoTransportTest {
     }
 
     @Test
-    void lastExplicitOrAutomaticSelectionWins() throws Exception {
+    void explicitSelectionTakesPrecedenceInEitherOrder() throws Exception {
         assertEquals(
                 "StreamableHttpTransportConfig",
                 selectedType(
@@ -52,10 +52,22 @@ class McpAutoTransportTest {
                                 .autoHttpTransport("https://example.com/sse")
                                 .streamableHttpTransport("https://example.com/mcp")));
         assertEquals(
-                "SseTransportConfig",
+                "StreamableHttpTransportConfig",
                 selectedType(
                         McpClientBuilder.create("test")
                                 .streamableHttpTransport("https://example.com/mcp")
                                 .autoHttpTransport("https://example.com/sse")));
+        assertEquals(
+                "StdioTransportConfig",
+                selectedType(
+                        McpClientBuilder.create("test")
+                                .stdioTransport("server")
+                                .autoHttpTransport("https://example.com/sse")));
+        assertEquals(
+                "StreamableHttpTransportConfig",
+                selectedType(
+                        McpClientBuilder.create("test")
+                                .autoHttpTransport("https://example.com/sse")
+                                .autoHttpTransport("https://example.com/mcp")));
     }
 }

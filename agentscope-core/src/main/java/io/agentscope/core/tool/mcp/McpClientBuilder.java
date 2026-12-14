@@ -99,6 +99,7 @@ public class McpClientBuilder {
 
     private final String name;
     private TransportConfig transportConfig;
+    private boolean explicitTransport;
     private Duration requestTimeout = DEFAULT_REQUEST_TIMEOUT;
     private Duration initializationTimeout = DEFAULT_INIT_TIMEOUT;
     private Function<ElicitFormRequest, Mono<ElicitResult>> asyncElicitationHandler;
@@ -133,6 +134,7 @@ public class McpClientBuilder {
      */
     public McpClientBuilder stdioTransport(String command, String... args) {
         this.transportConfig = new StdioTransportConfig(command, Arrays.asList(args));
+        this.explicitTransport = true;
         return this;
     }
 
@@ -147,6 +149,7 @@ public class McpClientBuilder {
     public McpClientBuilder stdioTransport(
             String command, List<String> args, Map<String, String> env) {
         this.transportConfig = new StdioTransportConfig(command, args, env);
+        this.explicitTransport = true;
         return this;
     }
 
@@ -158,14 +161,15 @@ public class McpClientBuilder {
      */
     public McpClientBuilder sseTransport(String url) {
         this.transportConfig = new SseTransportConfig(url);
+        this.explicitTransport = true;
         return this;
     }
 
     /**
      * Selects an HTTP transport from the URL path. Paths ending in {@code /sse} or
      * {@code /messages/} use SSE; all other paths use Streamable HTTP. Query strings and
-     * fragments do not affect the selection. Like the explicit transport methods, this
-     * replaces any previously selected transport.
+     * fragments do not affect the selection. An explicitly configured transport takes
+     * precedence regardless of whether it is configured before or after this method.
      *
      * @param url the server URL
      * @return this builder
@@ -173,10 +177,15 @@ public class McpClientBuilder {
      */
     public McpClientBuilder autoHttpTransport(String url) {
         String path = URI.create(url).getRawPath();
-        if (path != null && (path.endsWith("/sse") || path.endsWith("/messages/"))) {
-            return sseTransport(url);
+        if (explicitTransport) {
+            return this;
         }
-        return streamableHttpTransport(url);
+        if (path != null && (path.endsWith("/sse") || path.endsWith("/messages/"))) {
+            this.transportConfig = new SseTransportConfig(url);
+        } else {
+            this.transportConfig = new StreamableHttpTransportConfig(url);
+        }
+        return this;
     }
 
     /**
@@ -211,6 +220,7 @@ public class McpClientBuilder {
      */
     public McpClientBuilder streamableHttpTransport(String url) {
         this.transportConfig = new StreamableHttpTransportConfig(url);
+        this.explicitTransport = true;
         return this;
     }
 
