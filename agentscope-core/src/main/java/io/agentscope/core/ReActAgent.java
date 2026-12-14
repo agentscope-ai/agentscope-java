@@ -2815,8 +2815,11 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 List<ToolUseBlock> originalBatch =
                         MessageUtils.extractRecentToolCalls(state.contextMutable(), getName());
                 String externalReplyId =
-                        resolvePendingRequestReplyId(
-                                Msg.METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID);
+                        resolveExternalRequestReplyId(
+                                recorder,
+                                providedResults.stream()
+                                        .map(ToolResultBlock::getId)
+                                        .collect(Collectors.toSet()));
                 List<Map.Entry<ToolUseBlock, ToolResultBlock>> externalPairs =
                         pairProvidedToolResults(pendingBatch, providedResults);
                 boolean returnDirectResume =
@@ -3277,12 +3280,27 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 + ", Pending: "
                                 + pendingIds);
             }
-            String replyId =
-                    resolvePendingRequestReplyId(Msg.METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID);
             var recorder = InvocationRecorder.from(rc);
+            String replyId = resolveExternalRequestReplyId(recorder, providedIds);
             if (replyId.isEmpty()) {
-                state.contextMutable().addAll(msgsToPersist);
-                if (recorder != null) recorder.captureState(state, "external_results_applied");
+                if (recorder == null) {
+                    state.contextMutable().addAll(msgsToPersist);
+                    return;
+                }
+                List<ToolResultBlock> recordedExternal =
+                        results.stream()
+                                .filter(r -> recorder.initialExternalRequest(r.getId()) != null)
+                                .toList();
+                synchronized (recorder) {
+                    state.contextMutable().addAll(msgsToPersist);
+                    if (recordedExternal.isEmpty()) {
+                        recorder.captureState(state, "external_results_applied");
+                    } else {
+                        var resolved = new ExternalExecutionResultEvent("", recordedExternal);
+                        resolved.withExecution(executionIdentity);
+                        recorder.captureExternalResults(state, resolved);
+                    }
+                }
                 return;
             }
             var event = new ExternalExecutionResultEvent(replyId, results);
@@ -3297,6 +3315,22 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             }
             notifyEventObservers(event);
             emitEvent(event);
+        }
+
+        private String resolveExternalRequestReplyId(
+                InvocationRecorder recorder, Set<String> providedIds) {
+            String replyId =
+                    resolvePendingRequestReplyId(Msg.METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID);
+            if (!replyId.isEmpty() || recorder == null) {
+                return replyId;
+            }
+            for (String id : providedIds) {
+                String recorded = recorder.initialExternalReplyId(id);
+                if (!recorded.isEmpty()) {
+                    return recorded;
+                }
+            }
+            return "";
         }
 
         private void addExternalResults(List<Msg> msgsToPersist, Set<String> providedIds) {
@@ -3402,8 +3436,6 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         }
 
         private List<ToolUseBlock> awaitingExternalResults() {
-            if (resolvePendingRequestReplyId(Msg.METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID)
-                    .isEmpty()) return List.of();
             List<ToolUseBlock> pending =
                     MessageUtils.extractPendingToolCalls(state.contextMutable(), getName());
             InvocationRecorder recorder = InvocationRecorder.from(rc);
@@ -3413,6 +3445,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                         .filter(Objects::nonNull)
                         .toList();
             }
+            if (resolvePendingRequestReplyId(Msg.METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID)
+                    .isEmpty()) return List.of();
             Map<?, ?> saved = savedExternalToolWaits();
             return pending.stream().filter(call -> saved.containsKey(call.getId())).toList();
         }
@@ -4413,8 +4447,40 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                             .thenReturn(event)
                                             .doOnNext(this::emitEvent);
                                 }
+                                if (event instanceof RequireExternalExecutionEvent external) {
+                                    return persistAndPublishExternalRequest(external);
+                                }
                                 publishEvent(event);
                                 return Mono.just(event);
+                            });
+        }
+
+        private Mono<AgentEvent> persistAndPublishExternalRequest(
+                RequireExternalExecutionEvent external) {
+            if (external.getSource() == null || external.getSource().isBlank()) {
+                external.withExecution(executionIdentity);
+            }
+            InvocationRecorder recorder = InvocationRecorder.from(rc);
+            if (recorder != null) {
+                return Mono.defer(
+                                () -> {
+                                    recorder.captureExternalRequest(state, external);
+                                    return recorder.flush();
+                                })
+                        .then(mirrorMainThreadState(this))
+                        .thenReturn((AgentEvent) external)
+                        .doOnNext(
+                                ev -> {
+                                    notifyEventObservers(ev);
+                                    emitEvent(ev);
+                                });
+            }
+            return saveStoredState(this)
+                    .thenReturn((AgentEvent) external)
+                    .doOnNext(
+                            ev -> {
+                                notifyEventObservers(ev);
+                                emitEvent(ev);
                             });
         }
 

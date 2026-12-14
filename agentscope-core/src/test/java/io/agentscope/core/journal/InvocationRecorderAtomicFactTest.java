@@ -34,6 +34,7 @@ import io.agentscope.core.event.ExternalExecutionResultEvent;
 import io.agentscope.core.event.RequireExternalExecutionEvent;
 import io.agentscope.core.message.AssistantMessage;
 import io.agentscope.core.message.GenerateReason;
+import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultMessage;
 import io.agentscope.core.message.ToolResultState;
@@ -49,6 +50,68 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class InvocationRecorderAtomicFactTest {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void externalRequestAndReplyCheckpointAreCommittedTogether(boolean failedCheckpoint) {
+        var log = new InMemoryThreadJournalStore().open(new ThreadKey("u", "a", "s", "main"), null);
+        var state = AgentState.builder().sessionId("s").build();
+        var calls =
+                List.of(
+                        ToolUseBlock.builder().id("quote-a").name("external").build(),
+                        ToolUseBlock.builder().id("quote-b").name("external").build());
+        var assistant = new AssistantMessage("quotes").withContent(List.copyOf(calls));
+        state.contextMutable().add(assistant);
+        var recorder = new InvocationRecorder(log, null, "original", null);
+        try {
+            recorder.start(List.of(), state).block();
+            long originalHead = log.head().seq();
+            var request = new RequireExternalExecutionEvent("reply-1", calls);
+            if (failedCheckpoint) {
+                var broken = mock(AgentState.class);
+                when(broken.toJson()).thenThrow(new IllegalStateException("checkpoint failed"));
+                assertThrows(
+                        IllegalStateException.class,
+                        () -> recorder.captureExternalRequest(broken, request));
+                assertThrows(JournalException.class, () -> recorder.flush().block());
+                assertEquals(originalHead, log.head().seq());
+                assertEquals(Set.of(), ThreadInteractions.pending(log).keySet());
+            } else {
+                state.contextMutable()
+                        .set(
+                                0,
+                                assistant.withMetadata(
+                                        Map.of(
+                                                Msg.METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID,
+                                                "reply-1")));
+                recorder.captureExternalRequest(state, request);
+                recorder.flush().block();
+                assertEquals(
+                        Set.of("quote-a", "quote-b"), ThreadInteractions.pending(log).keySet());
+                var restored = JournalProjection.read(log).restore();
+                assertEquals(
+                        "reply-1",
+                        restored.getContext()
+                                .get(0)
+                                .getMetadata()
+                                .get(Msg.METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID));
+            }
+        } finally {
+            recorder.close();
+        }
+        if (!failedCheckpoint) {
+            var reopened = new InvocationRecorder(log, null, "resumed", null);
+            try {
+                assertEquals("quote-a", reopened.initialExternalRequest("quote-a").getId());
+                assertEquals("quote-b", reopened.initialExternalRequest("quote-b").getId());
+                assertEquals("reply-1", reopened.initialExternalReplyId("quote-a"));
+                assertEquals("reply-1", reopened.initialExternalReplyId("quote-b"));
+                assertEquals("", reopened.initialExternalReplyId("missing"));
+            } finally {
+                reopened.close();
+            }
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void externalAnswerAndItsContextAreCommittedTogether(boolean failedCheckpoint) {

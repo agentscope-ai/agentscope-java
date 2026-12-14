@@ -388,6 +388,13 @@ public final class InvocationRecorder {
                 .convertValue(request.data().get("call"), ToolUseBlock.class);
     }
 
+    /** Returns the reply ID recorded on an outstanding external request, or empty if absent. */
+    public String initialExternalReplyId(String toolCallId) {
+        var request = initialInteractions.get(toolCallId);
+        if (request == null || !"external_execution".equals(request.data().get("kind"))) return "";
+        return request.data().get("replyId") instanceof String replyId ? replyId : "";
+    }
+
     /** Returns the suspension paired with an outstanding external request, or null. */
     public ToolResultBlock initialExternalSuspension(String toolCallId) {
         var action = initialSuspensions.get(toolCallId);
@@ -745,6 +752,18 @@ public final class InvocationRecorder {
                 });
     }
 
+    /** Stages an external execution request and its reply-correlation checkpoint in one commit. */
+    public synchronized void captureExternalRequest(
+            AgentState state, RequireExternalExecutionEvent event) {
+        try {
+            observe(event);
+            captureState(state, "external_request_pending");
+        } catch (RuntimeException error) {
+            failed(error);
+            throw error;
+        }
+    }
+
     /** Stages accepted external results and their updated state in the same commit. */
     public synchronized void captureExternalResults(
             AgentState state, ExternalExecutionResultEvent event) {
@@ -752,7 +771,7 @@ public final class InvocationRecorder {
             observe(event);
             captureState(state, "external_results_applied");
         } catch (RuntimeException error) {
-            failure = error;
+            failed(error);
             throw error;
         }
     }
@@ -1183,16 +1202,15 @@ public final class InvocationRecorder {
                 int bytes = pendingBytes;
                 long version = acceptedVersion;
                 try {
-                    for (var call : external.getToolCalls())
-                        append(
-                                "interaction/requested",
-                                Map.of(
-                                        "requestId",
-                                        call.getId(),
-                                        "kind",
-                                        "external_execution",
-                                        "call",
-                                        call));
+                    for (var call : external.getToolCalls()) {
+                        var data = new LinkedHashMap<String, Object>();
+                        data.put("requestId", call.getId());
+                        data.put("kind", "external_execution");
+                        data.put("call", call);
+                        if (external.getReplyId() != null && !external.getReplyId().isEmpty())
+                            data.put("replyId", external.getReplyId());
+                        append("interaction/requested", data);
+                    }
                 } catch (RuntimeException invalid) {
                     pending.subList(start, pending.size()).clear();
                     pendingBytes = bytes;

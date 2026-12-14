@@ -17,15 +17,25 @@ package io.agentscope.core.agent;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.ReActAgent;
+import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.event.AgentResultEvent;
 import io.agentscope.core.event.ExternalExecutionResultEvent;
 import io.agentscope.core.event.RequireExternalExecutionEvent;
 import io.agentscope.core.journal.InMemoryThreadJournalStore;
+import io.agentscope.core.journal.InvocationRecorder;
+import io.agentscope.core.journal.JournalEvent;
+import io.agentscope.core.journal.JournalException;
+import io.agentscope.core.journal.JournalProjection;
 import io.agentscope.core.journal.ThreadInteractions;
+import io.agentscope.core.journal.ThreadJournal;
+import io.agentscope.core.journal.ThreadJournalStore;
+import io.agentscope.core.message.AssistantMessage;
 import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.TextBlock;
@@ -33,21 +43,27 @@ import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultMessage;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.UserMessage;
+import io.agentscope.core.middleware.MiddlewareBase;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolSchema;
+import io.agentscope.core.state.AgentState;
+import io.agentscope.core.state.InMemoryAgentStateStore;
 import io.agentscope.core.state.JsonFileAgentStateStore;
+import io.agentscope.core.state.State;
 import io.agentscope.core.tool.ToolBase;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.ToolSuspendException;
 import io.agentscope.core.tool.Toolkit;
+import io.agentscope.core.util.MessageUtils;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -201,11 +217,15 @@ class ReActAgentPartialExternalResumeTest {
                             stage == 2 ? 1 : 2, output.getContentBlocks(ToolUseBlock.class).size());
                 }
                 if (stage == 2) {
-                    assertThrows(
-                            IllegalStateException.class,
-                            () ->
-                                    agent.call(List.of(result("quote-a", "duplicate")), context)
-                                            .block(WAIT));
+                    IllegalStateException duplicate =
+                            assertThrows(
+                                    IllegalStateException.class,
+                                    () ->
+                                            agent.call(
+                                                            List.of(result("quote-a", "duplicate")),
+                                                            context)
+                                                    .block(WAIT));
+                    assertTrue(duplicate.getMessage().contains("quote-a"));
                 }
             }
         }
@@ -240,6 +260,368 @@ class ReActAgentPartialExternalResumeTest {
                 assertEquals(List.of("large"), dispatches);
                 assertEquals(1, calls.get());
             }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void externalRequestIsCommittedBeforePublication(boolean journal) {
+        var dispatches = new CopyOnWriteArrayList<String>();
+        var toolkit = toolkit(dispatches);
+        var calls = new AtomicInteger();
+        var model = model(calls, List.of(call("quote-a"), call("quote-b")));
+        var logs = new InMemoryThreadJournalStore();
+        var context = RuntimeContext.builder().userId("u").sessionId("s").build();
+        var verified = new AtomicBoolean();
+        try (var agent =
+                ReActAgent.builder()
+                        .name("publish-test")
+                        .agentId("publish-test")
+                        .model(model)
+                        .toolkit(toolkit)
+                        .journalEnabled(journal)
+                        .threadJournalStore(logs)
+                        .stateStore(new JsonFileAgentStateStore(directory))
+                        .build()) {
+            var events =
+                    agent.streamEvents(List.of(new UserMessage("compare quotes")), context)
+                            .doOnNext(
+                                    event -> {
+                                        if (!(event instanceof RequireExternalExecutionEvent req))
+                                            return;
+                                        verified.set(true);
+                                        if (journal) {
+                                            var log = agent.threadJournal(context);
+                                            assertEquals(
+                                                    Set.of("quote-a", "quote-b"),
+                                                    ThreadInteractions.pending(log).keySet());
+                                            var restored = JournalProjection.read(log).restore();
+                                            var lastAssistant =
+                                                    MessageUtils.lastAssistantMessage(
+                                                            restored.getContext());
+                                            assertNotNull(lastAssistant);
+                                            assertEquals(
+                                                    req.getReplyId(),
+                                                    lastAssistant
+                                                            .getMetadata()
+                                                            .get(
+                                                                    Msg
+                                                                            .METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID));
+                                        } else {
+                                            try (var fresh =
+                                                    ReActAgent.builder()
+                                                            .name("publish-test")
+                                                            .agentId("publish-test")
+                                                            .model(model)
+                                                            .toolkit(toolkit)
+                                                            .journalEnabled(false)
+                                                            .stateStore(
+                                                                    new JsonFileAgentStateStore(
+                                                                            directory))
+                                                            .build()) {
+                                                var saved = fresh.getAgentState(context);
+                                                var lastAssistant =
+                                                        MessageUtils.lastAssistantMessage(
+                                                                saved.getContext());
+                                                assertNotNull(lastAssistant);
+                                                assertEquals(
+                                                        req.getReplyId(),
+                                                        lastAssistant
+                                                                .getMetadata()
+                                                                .get(
+                                                                        Msg
+                                                                                .METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID));
+                                            }
+                                        }
+                                    })
+                            .collectList()
+                            .block(WAIT);
+            assertTrue(verified.get());
+            assertEquals(
+                    1,
+                    events.stream()
+                            .filter(RequireExternalExecutionEvent.class::isInstance)
+                            .count());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void failedRequestCommitDoesNotPublishExternalExecutionEvent(boolean journal) {
+        var dispatches = new CopyOnWriteArrayList<String>();
+        var toolkit = toolkit(dispatches);
+        var calls = new AtomicInteger();
+        var model = model(calls, List.of(call("quote-a")));
+        var delegate = new InMemoryThreadJournalStore();
+        ThreadJournalStore failingJournal =
+                (key, metadata) -> {
+                    var base = delegate.open(key, metadata);
+                    return new ThreadJournal() {
+                        public Head head() {
+                            return base.head();
+                        }
+
+                        public Writer acquire(String owner, Duration lease) {
+                            return base.acquire(owner, lease);
+                        }
+
+                        public Head sealWriter(String owner) {
+                            return base.sealWriter(owner);
+                        }
+
+                        public void renew(Writer writer, Duration lease) {
+                            base.renew(writer, lease);
+                        }
+
+                        public void release(Writer writer) {
+                            base.release(writer);
+                        }
+
+                        public List<JournalEvent> readAfter(long after, int limit) {
+                            return base.readAfter(after, limit);
+                        }
+
+                        public Head commit(
+                                Writer writer,
+                                String id,
+                                long expected,
+                                List<JournalEvent> events) {
+                            if (events.stream()
+                                    .anyMatch(e -> "interaction/requested".equals(e.type()))) {
+                                throw new JournalException("simulated request commit failure");
+                            }
+                            return base.commit(writer, id, expected, events);
+                        }
+                    };
+                };
+        var failingStore =
+                new InMemoryAgentStateStore() {
+                    @Override
+                    public void save(String userId, String sessionId, String key, State value) {
+                        throw new IllegalStateException("simulated snapshot save failure");
+                    }
+
+                    @Override
+                    public long saveIfVersion(
+                            String userId,
+                            String sessionId,
+                            String key,
+                            State value,
+                            long expectedVersion) {
+                        throw new IllegalStateException("simulated snapshot save failure");
+                    }
+                };
+        var context = RuntimeContext.builder().userId("u").sessionId("s").build();
+        var published = new AtomicBoolean();
+        var observed = new AtomicBoolean();
+        MiddlewareBase observer =
+                new MiddlewareBase() {
+                    @Override
+                    public Set<ExtensionPoint> activePoints() {
+                        return Set.of(ExtensionPoint.ON_AGENT_EVENT);
+                    }
+
+                    @Override
+                    public void onAgentEvent(Agent agent, RuntimeContext ctx, AgentEvent event) {
+                        if (event instanceof RequireExternalExecutionEvent) {
+                            observed.set(true);
+                        }
+                    }
+                };
+        ReActAgent.Builder builder =
+                ReActAgent.builder()
+                        .name("fail-commit")
+                        .agentId("fail-commit")
+                        .model(model)
+                        .toolkit(toolkit)
+                        .middleware(observer);
+        if (journal) {
+            builder.threadJournalStore(failingJournal);
+        } else {
+            builder.journalEnabled(false).stateStore(failingStore);
+        }
+        try (var agent = builder.build()) {
+            RuntimeException thrown =
+                    assertThrows(
+                            RuntimeException.class,
+                            () ->
+                                    agent.streamEvents(List.of(new UserMessage("run")), context)
+                                            .doOnNext(
+                                                    ev -> {
+                                                        if (ev
+                                                                instanceof
+                                                                RequireExternalExecutionEvent) {
+                                                            published.set(true);
+                                                        }
+                                                    })
+                                            .collectList()
+                                            .block(WAIT));
+            boolean foundExpectedCause = false;
+            Class<? extends Throwable> expectedType =
+                    journal ? JournalException.class : IllegalStateException.class;
+            String expectedMessage =
+                    journal
+                            ? "simulated request commit failure"
+                            : "simulated snapshot save failure";
+            for (Throwable cur = thrown; cur != null; cur = cur.getCause()) {
+                if (expectedType.isInstance(cur)
+                        && cur.getMessage() != null
+                        && cur.getMessage().contains(expectedMessage)) {
+                    foundExpectedCause = true;
+                    break;
+                }
+            }
+            assertTrue(
+                    foundExpectedCause,
+                    () -> "Expected " + expectedType.getSimpleName() + " cause, got: " + thrown);
+            assertFalse(published.get());
+            assertFalse(observed.get());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void incompleteJournalPrefixPreservesUnansweredSiblingAndResolvesAccepted(
+            boolean legacyRequestWithoutReplyId) {
+        var dispatches = new CopyOnWriteArrayList<String>();
+        var toolkit = toolkit(dispatches);
+        var calls = new AtomicInteger();
+        Model model =
+                new Model() {
+                    public String getModelName() {
+                        return "external-resume-prefix-test";
+                    }
+
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        calls.incrementAndGet();
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .content(List.of(TextBlock.builder().text("done").build()))
+                                        .build());
+                    }
+                };
+        var store = new InMemoryThreadJournalStore();
+        var context =
+                RuntimeContext.builder().userId("u").sessionId("s").turnId("quote-turn").build();
+        var callA = call("quote-a");
+        var callB = call("quote-b");
+        var log = store.open(new ThreadKey("u", "issue4104", "s", "main"), null);
+        var state = AgentState.builder().sessionId("s").userId("u").build();
+        state.contextMutable().add(new UserMessage("compare quotes"));
+        state.contextMutable()
+                .add(
+                        AssistantMessage.builder()
+                                .name("issue4104")
+                                .content(List.of(callA, callB))
+                                .build());
+        var prior = new InvocationRecorder(log, "quote-turn", "interrupted-run", null);
+        try {
+            prior.start(List.of(), state).block(WAIT);
+            prior.step(0);
+            prior.actingStep();
+            for (var c : List.of(callA, callB)) {
+                var suspended =
+                        ToolResultBlock.suspended(c, new ToolSuspendException("Awaiting the quote"))
+                                .withMetadata(Map.of("ticket", c.getId()));
+                prior.append(
+                        "action/end",
+                        Map.of(
+                                "toolCallId",
+                                c.getId(),
+                                "observation",
+                                Map.of("status", "SUSPENDED"),
+                                "result",
+                                suspended));
+            }
+            if (legacyRequestWithoutReplyId) {
+                for (var c : List.of(callA, callB)) {
+                    prior.append(
+                            "interaction/requested",
+                            Map.of(
+                                    "requestId",
+                                    c.getId(),
+                                    "kind",
+                                    "external_execution",
+                                    "call",
+                                    c));
+                }
+            } else {
+                prior.observe(
+                        new RequireExternalExecutionEvent("original-reply", List.of(callA, callB)));
+            }
+            // Commit only the interaction/requested prefix, without the suspension checkpoint
+            // containing METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID.
+            prior.flush().block(WAIT);
+        } finally {
+            prior.close();
+        }
+        String originalB = ThreadInteractions.pending(log).get("quote-b").eventId();
+        assertNotNull(originalB);
+
+        try (var resumed = agent(model, toolkit, store)) {
+            var partial = resumed.prepareRun(List.of(result("quote-a", "A")), context);
+            var partialEvents = partial.stream().collectList().block(WAIT);
+            assertTrue(
+                    partialEvents.stream()
+                            .noneMatch(RequireExternalExecutionEvent.class::isInstance));
+            var accepted =
+                    partialEvents.stream()
+                            .filter(ExternalExecutionResultEvent.class::isInstance)
+                            .map(ExternalExecutionResultEvent.class::cast)
+                            .toList();
+            if (legacyRequestWithoutReplyId) {
+                assertTrue(accepted.isEmpty());
+            } else {
+                assertEquals(1, accepted.size());
+                assertEquals("original-reply", accepted.get(0).getReplyId());
+                assertEquals(
+                        List.of("quote-a"),
+                        accepted.get(0).getToolResults().stream()
+                                .map(ToolResultBlock::getId)
+                                .toList());
+            }
+            assertEquals(RunOutcome.Status.SUSPENDED, partial.outcome().block(WAIT).status());
+            var suspendedMsg =
+                    partialEvents.stream()
+                            .filter(AgentResultEvent.class::isInstance)
+                            .map(AgentResultEvent.class::cast)
+                            .map(AgentResultEvent::getResult)
+                            .findFirst()
+                            .orElseThrow();
+            assertEquals(GenerateReason.TOOL_SUSPENDED, suspendedMsg.getGenerateReason());
+            assertEquals(
+                    List.of("quote-b"),
+                    suspendedMsg.getContentBlocks(ToolUseBlock.class).stream()
+                            .map(ToolUseBlock::getId)
+                            .toList());
+            var restoredB = suspendedMsg.getContentBlocks(ToolResultBlock.class).get(0);
+            assertEquals("Awaiting the quote", restoredB.getSuspendReason());
+            assertEquals("quote-b", restoredB.getMetadata().get("ticket"));
+            assertTrue(dispatches.isEmpty(), "Unanswered sibling B must not be dispatched again");
+            assertEquals(Set.of("quote-b"), ThreadInteractions.pending(log).keySet());
+            assertEquals(originalB, ThreadInteractions.pending(log).get("quote-b").eventId());
+            assertEquals(0, calls.get());
+
+            var last = resumed.prepareRun(List.of(result("quote-b", "B")), context);
+            var lastEvents = last.stream().collectList().block(WAIT);
+            if (legacyRequestWithoutReplyId) {
+                assertTrue(
+                        lastEvents.stream()
+                                .noneMatch(ExternalExecutionResultEvent.class::isInstance));
+            } else {
+                var finalAccepted =
+                        lastEvents.stream()
+                                .filter(ExternalExecutionResultEvent.class::isInstance)
+                                .map(ExternalExecutionResultEvent.class::cast)
+                                .toList();
+                assertEquals(1, finalAccepted.size());
+                assertEquals("original-reply", finalAccepted.get(0).getReplyId());
+            }
+            assertEquals(RunOutcome.Status.COMPLETED, last.outcome().block(WAIT).status());
+            assertTrue(dispatches.isEmpty());
+            assertTrue(ThreadInteractions.pending(log).isEmpty());
+            assertEquals(1, calls.get());
         }
     }
 
