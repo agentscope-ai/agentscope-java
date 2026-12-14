@@ -29,11 +29,14 @@ import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.CapabilitySurface;
+import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ExecutionConfig;
 import io.agentscope.core.model.ToolSchema;
+import io.agentscope.core.state.AgentState;
+import io.agentscope.core.state.ToolContextState;
 import io.agentscope.core.tool.mcp.McpClientWrapper;
 import io.agentscope.core.tool.mcp.McpClientWrapperTestSupport;
 import io.agentscope.core.tool.mcp.McpTool;
@@ -547,6 +550,100 @@ class ToolkitTest {
         assertTrue(
                 errorText.contains("Unauthorized") || errorText.contains("not available"),
                 "Error message should indicate unauthorized access: " + errorText);
+    }
+
+    @Test
+    void inactiveGroupErrorExplainsAvailableActivation() {
+        toolkit.createToolGroup("hidden_group", "Hidden tools", false);
+        toolkit.registration().tool(new InactiveGroupTools()).group("hidden_group").apply();
+        toolkit.registerMetaTool();
+        ToolUseBlock call =
+                ToolUseBlock.builder().id("c").name("inactive_only").input(Map.of()).build();
+        RuntimeContext rc =
+                RuntimeContext.builder()
+                        .agentState(
+                                AgentState.builder()
+                                        .toolContext(ToolContextState.builder().build())
+                                        .build())
+                        .build();
+        rc.put(CapabilitySurface.class, CapabilitySurface.ALLOW_ALL);
+        ToolResultBlock result =
+                toolkit.callTool(
+                                ToolCallParam.builder()
+                                        .toolUseBlock(call)
+                                        .runtimeContext(rc)
+                                        .build())
+                        .block();
+        assertTrue(getResultText(result).contains("hidden_group"));
+        assertTrue(getResultText(result).contains("reset_equipped_tools"));
+        ToolUseBlock activate =
+                ToolUseBlock.builder()
+                        .id("activate")
+                        .name("reset_equipped_tools")
+                        .input(Map.of("to_activate", List.of("hidden_group")))
+                        .build();
+        ToolResultBlock activation =
+                toolkit.callTool(
+                                ToolCallParam.builder()
+                                        .toolUseBlock(activate)
+                                        .runtimeContext(rc)
+                                        .build())
+                        .block();
+        assertFalse(isErrorResult(activation));
+        ToolResultBlock activated =
+                toolkit.callTool(
+                                ToolCallParam.builder()
+                                        .toolUseBlock(call)
+                                        .runtimeContext(rc)
+                                        .build())
+                        .block();
+        assertFalse(isErrorResult(activated));
+    }
+
+    @Test
+    void inactiveGroupDoesNotSuggestUnavailableMetaTool() {
+        toolkit.createToolGroup("external_group", "External", false, ToolGroupScope.EXTERNAL);
+        toolkit.registration().tool(new InactiveGroupTools()).group("external_group").apply();
+        toolkit.registerMetaTool();
+        ToolUseBlock call =
+                ToolUseBlock.builder().id("c").name("inactive_only").input(Map.of()).build();
+        ToolResultBlock result =
+                toolkit.callTool(
+                                ToolCallParam.builder()
+                                        .toolUseBlock(call)
+                                        .runtimeContext(GrantTestUtils.grantRc())
+                                        .build())
+                        .block();
+        assertFalse(getResultText(result).contains("reset_equipped_tools"));
+        assertFalse(getResultText(result).contains("external_group"));
+    }
+
+    @Test
+    void ungrantedInactiveToolRemainsIndistinguishableFromMissing() {
+        toolkit.createToolGroup("secret", "Secret", false);
+        toolkit.registration().tool(new InactiveGroupTools()).group("secret").apply();
+        toolkit.registerMetaTool();
+        RuntimeContext rc = GrantTestUtils.grantRc();
+        rc.put(CapabilitySurface.class, CapabilitySurface.DENY_ALL);
+        ToolUseBlock call =
+                ToolUseBlock.builder().id("c").name("inactive_only").input(Map.of()).build();
+        ToolResultBlock denied =
+                toolkit.callTool(
+                                ToolCallParam.builder()
+                                        .toolUseBlock(call)
+                                        .runtimeContext(rc)
+                                        .build())
+                        .block();
+        ToolResultBlock missing =
+                new Toolkit()
+                        .callTool(
+                                ToolCallParam.builder()
+                                        .toolUseBlock(call)
+                                        .runtimeContext(rc)
+                                        .build())
+                        .block();
+        assertEquals(getResultText(missing), getResultText(denied));
+        assertEquals(missing.getMetadata(), denied.getMetadata());
     }
 
     @Test
