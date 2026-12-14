@@ -38,6 +38,11 @@ public class H2Dialect extends AbstractJdbcDialect {
     // ------------------------------------------------------------------
 
     @Override
+    public String storeBatchKeyParameter() {
+        return "CAST(? AS VARCHAR)";
+    }
+
+    @Override
     public List<String> storeCreateTableDdls() {
         return List.of(
                 "CREATE TABLE IF NOT EXISTS "

@@ -22,6 +22,20 @@ package io.agentscope.extensions.mysql.store;
 public class SqliteJdbcStoreDialect implements JdbcStoreDialect {
 
     @Override
+    public String getListKeysSql() {
+        // SQLite LIKE ignores ASCII case even with BINARY collation. Compare bytes
+        // before paging so sibling directories cannot supply keys for mutations.
+        return "SELECT item_key FROM %s WHERE namespace_path = ?"
+                + " AND instr(CAST(item_key AS BLOB), CAST(? AS BLOB)) = 1"
+                + " ORDER BY item_key LIMIT ? OFFSET ?";
+    }
+
+    @Override
+    public String listKeysPrefixParameter(String prefix) {
+        return prefix;
+    }
+
+    @Override
     public String getCreateTableSql() {
         return "CREATE TABLE IF NOT EXISTS %s ("
                 + "  namespace_path TEXT    NOT NULL,"

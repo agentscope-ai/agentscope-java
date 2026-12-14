@@ -24,6 +24,11 @@ package io.agentscope.extensions.mysql.store;
 public class H2JdbcStoreDialect implements JdbcStoreDialect {
 
     @Override
+    public String batchKeyParameter() {
+        return "CAST(? AS VARCHAR)";
+    }
+
+    @Override
     public String getCreateTableSql() {
         return "CREATE TABLE IF NOT EXISTS %s ("
                 + "  namespace_path VARCHAR(2048) NOT NULL,"

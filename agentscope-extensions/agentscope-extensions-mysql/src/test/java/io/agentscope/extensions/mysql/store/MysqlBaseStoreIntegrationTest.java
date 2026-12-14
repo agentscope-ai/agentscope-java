@@ -131,6 +131,37 @@ class MysqlBaseStoreIntegrationTest {
     }
 
     @Test
+    void getManyUsesTheSameKeyMatchingAsPointReads() {
+        store.put(NAMESPACE, "note", Map.of("v", 1));
+        store.put(NAMESPACE, "note ", Map.of("v", 2));
+        store.put(NAMESPACE, "文本", Map.of("v", 3));
+        var requested = List.of("note ", "missing", "note", "文本", "note ");
+        var expected =
+                requested.stream()
+                        .map(key -> store.get(NAMESPACE, key))
+                        .filter(item -> item != null)
+                        .toList();
+        assertEquals(4, expected.size());
+        assertEquals(expected, store.getMany(NAMESPACE, requested));
+    }
+
+    @Test
+    void getManyKeepsRequestKeysWhenResultCharsetIsDifferent() throws Exception {
+        store.put(NAMESPACE, "文本", Map.of("v", 3));
+        var expected = store.get(NAMESPACE, "文本");
+        dataSource.setCharacterEncoding("UTF-8");
+        dataSource.setCharacterSetResults("latin1");
+        for (boolean serverPrepared : List.of(false, true)) {
+            dataSource.setUseServerPrepStmts(serverPrepared);
+            var transcodingStore = reopen(false);
+            assertEquals(expected, transcodingStore.get(NAMESPACE, "文本"));
+            assertEquals(
+                    List.of(expected, expected),
+                    transcodingStore.getMany(NAMESPACE, List.of("文本", "missing", "文本")));
+        }
+    }
+
+    @Test
     void reopenedStoresRespectCreateAndUpdateCompareAndSet() {
         JdbcStore second = reopen(false);
         assertTrue(store.putIfVersion(NAMESPACE, "/notes/a", Map.of("v", 1), 0));

@@ -16,7 +16,10 @@
 package io.agentscope.extensions.jdbc.dialect.table;
 
 import io.agentscope.extensions.jdbc.dialect.BoundSql;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 
 /**
@@ -30,12 +33,8 @@ import java.util.List;
  * <p>Method names are prefixed with {@code store} to avoid collision when the
  * aggregate class implements multiple table-domain interfaces.
  *
- * <p>Secondary index: the {@code namespace_path LIKE 'prefix%'} query in
- * {@link #storeSearch} requires an index on {@code namespace_path} to avoid a full table
- * scan on large stores. Where the database supports it (MySQL), vendors inline
- * {@code INDEX idx_namespace (namespace_path)} in the {@code CREATE TABLE} statement;
- * the others append an idempotent {@code CREATE INDEX IF NOT EXISTS} as a second element
- * of the {@link #storeCreateTableDdls()} list.
+ * <p>Workspace queries match one {@code namespace_path}. The key listing query may also
+ * use a range on {@code item_key}, depending on the database, collation and query plan.
  *
  * @author shanhongyu
  */
@@ -106,8 +105,28 @@ public interface StoreDialect {
                 key);
     }
 
+    /**
+     * Legacy namespace-prefix search with an escaped LIKE pattern.
+     *
+     * @deprecated {@code JdbcStore.search()} uses {@link #storeSearchExact} for exact
+     *     namespace isolation. Override that method to customize its SQL.
+     */
+    @Deprecated
+    default BoundSql storeSearch(String likePattern, int limit, int offset) {
+        return new BoundSql(
+                "SELECT item_key, value_json, version FROM "
+                        + storeTableName()
+                        + " WHERE namespace_path LIKE ? ESCAPE '"
+                        + storeLikeEscapeChar()
+                        + "'"
+                        + " ORDER BY item_key LIMIT ? OFFSET ?",
+                likePattern,
+                limit,
+                offset);
+    }
+
     /** Search of one namespace with pagination. Projection: (item_key, value_json, version). */
-    default BoundSql storeSearch(String namespacePath, int limit, int offset) {
+    default BoundSql storeSearchExact(String namespacePath, int limit, int offset) {
         return new BoundSql(
                 "SELECT item_key, value_json, version FROM "
                         + storeTableName()
@@ -121,9 +140,7 @@ public interface StoreDialect {
     /**
      * Key listing inside one namespace under a key prefix. Projection: (item_key).
      *
-     * <p>A directory listing needs only the keys, so {@code value_json} is left unread;
-     * {@code item_key LIKE 'prefix%'} is a primary-key prefix range on
-     * {@code (namespace_path, item_key)}.
+     * <p>A directory listing needs only the keys, so {@code value_json} is left unread.
      *
      * <p>The prefix is passed literally: dialects that cannot express a binary LIKE build their
      * own predicate.
@@ -176,6 +193,48 @@ public interface StoreDialect {
                         + placeholders
                         + ")",
                 params);
+    }
+
+    /**
+     * Joins requested keys using point-read matching, preserving aliases without depending on
+     * stored spelling or result transcoding. Projection: (request_index, value_json, version).
+     * Custom projections must also override {@link #storeBatchResultKey}.
+     */
+    default BoundSql storeBatchSelect(String namespacePath, List<String> keys) {
+        List<Object> parameters = new ArrayList<>(keys.size() + 1);
+        var seen = new HashSet<String>();
+        String keyParameter = storeBatchKeyParameter();
+        var requests =
+                new StringBuilder("SELECT 0 AS request_index, ")
+                        .append(keyParameter)
+                        .append(" AS item_key");
+        parameters.add(keys.get(0));
+        seen.add(keys.get(0));
+        for (int i = 1; i < keys.size(); i++) {
+            if (seen.add(keys.get(i))) {
+                requests.append(" UNION ALL SELECT ").append(i).append(", ").append(keyParameter);
+                parameters.add(keys.get(i));
+            }
+        }
+        String sql =
+                "SELECT requested.request_index, item.value_json, item.version FROM "
+                        + storeTableName()
+                        + " AS item JOIN ("
+                        + requests
+                        + ") AS requested ON item.item_key = requested.item_key"
+                        + " WHERE item.namespace_path = ?";
+        parameters.add(namespacePath);
+        return new BoundSql(sql, parameters);
+    }
+
+    /** SQL expression for a requested key; engines may require an explicit parameter type. */
+    default String storeBatchKeyParameter() {
+        return "?";
+    }
+
+    /** Resolves the first column of {@link #storeBatchSelect} to a requested key. */
+    default String storeBatchResultKey(ResultSet row, List<String> keys) throws SQLException {
+        return keys.get(row.getInt(1));
     }
 
     /** Escape character for LIKE patterns in {@link #storeListKeys}. */

@@ -108,7 +108,7 @@ public class JdbcStore implements BaseStore {
         this.insertSql = String.format(dialect.getInsertSql(), tableName);
         this.casUpdateSql = String.format(dialect.getCasUpdateSql(), tableName);
         this.deleteSql = String.format(dialect.getDeleteSql(), tableName);
-        this.searchSql = String.format(dialect.getSearchSql(), tableName);
+        this.searchSql = String.format(dialect.getSearchExactSql(), tableName);
         if (b.initializeSchema) {
             initializeSchema();
         }
@@ -263,7 +263,7 @@ public class JdbcStore implements BaseStore {
         try (Connection c = dataSource.getConnection();
                 PreparedStatement ps = c.prepareStatement(sql)) {
             ps.setString(1, namespacePath(namespace));
-            ps.setString(2, likeKeyPattern(prefix));
+            ps.setString(2, dialect.listKeysPrefixParameter(prefix == null ? "" : prefix));
             ps.setInt(3, limit);
             ps.setInt(4, Math.max(offset, 0));
             try (ResultSet rs = ps.executeQuery()) {
@@ -290,28 +290,17 @@ public class JdbcStore implements BaseStore {
     }
 
     private List<StoreItem> readChunk(List<String> namespace, List<String> keys) {
-        StringBuilder placeholders = new StringBuilder(keys.size() * 2);
-        for (int i = 0; i < keys.size(); i++) {
-            placeholders.append(i == 0 ? "?" : ",?");
-        }
-        String sql =
-                "SELECT item_key, value_json, version FROM "
-                        + tableName
-                        + " WHERE namespace_path = ?"
-                        + " AND item_key IN ("
-                        + placeholders
-                        + ")";
+        var query = dialect.batchSelect(tableName, namespacePath(namespace), keys);
         Map<String, StoreItem> found = new HashMap<>();
         try (Connection c = dataSource.getConnection();
-                PreparedStatement ps = c.prepareStatement(sql)) {
+                PreparedStatement ps = c.prepareStatement(query.sql())) {
             int index = 1;
-            ps.setString(index++, namespacePath(namespace));
-            for (String key : keys) {
-                ps.setString(index++, key);
+            for (String parameter : query.parameters()) {
+                ps.setString(index++, parameter);
             }
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    String key = rs.getString(1);
+                    String key = dialect.batchResultKey(rs, keys);
                     found.put(key, new StoreItem(key, deserialize(rs.getString(2)), rs.getLong(3)));
                 }
             }
@@ -382,23 +371,6 @@ public class JdbcStore implements BaseStore {
             }
             sb.append(segment).append(NS_SEPARATOR);
         }
-        return sb.toString();
-    }
-
-    /** Escapes a literal key prefix and appends the LIKE wildcard. */
-    private String likeKeyPattern(String prefix) {
-        if (prefix == null || prefix.isEmpty()) {
-            return "%";
-        }
-        char esc = dialect.getLikeEscapeChar();
-        StringBuilder sb = new StringBuilder(prefix.length() + 4);
-        for (char ch : prefix.toCharArray()) {
-            if (ch == esc || ch == '%' || ch == '_') {
-                sb.append(esc);
-            }
-            sb.append(ch);
-        }
-        sb.append('%');
         return sb.toString();
     }
 

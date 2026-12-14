@@ -157,7 +157,7 @@ public class JdbcStore implements BaseStore {
             return List.of();
         }
         int safeOffset = Math.max(offset, 0);
-        BoundSql boundSql = dialect.storeSearch(namespacePath(namespace), limit, safeOffset);
+        BoundSql boundSql = dialect.storeSearchExact(namespacePath(namespace), limit, safeOffset);
         List<StoreItem> result = new ArrayList<>();
         try (Connection c = dataSource.getConnection();
                 PreparedStatement ps = c.prepareStatement(boundSql.sql())) {
@@ -215,17 +215,15 @@ public class JdbcStore implements BaseStore {
     }
 
     private List<StoreItem> readChunk(List<String> namespace, List<String> keys) {
-        BoundSql boundSql = dialect.storeGetMany(namespacePath(namespace), keys);
+        BoundSql boundSql = dialect.storeBatchSelect(namespacePath(namespace), keys);
         Map<String, StoreItem> found = new HashMap<>();
         try (Connection c = dataSource.getConnection();
                 PreparedStatement ps = c.prepareStatement(boundSql.sql())) {
             bindParams(ps, boundSql.params());
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    found.put(
-                            rs.getString(1),
-                            new StoreItem(
-                                    rs.getString(1), deserialize(rs.getString(2)), rs.getLong(3)));
+                    String key = dialect.storeBatchResultKey(rs, keys);
+                    found.put(key, new StoreItem(key, deserialize(rs.getString(2)), rs.getLong(3)));
                 }
             }
         } catch (SQLException e) {

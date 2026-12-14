@@ -23,7 +23,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.extensions.jdbc.H2TestSupport;
 import io.agentscope.extensions.jdbc.dialect.AbstractJdbcDialect;
+import io.agentscope.extensions.jdbc.dialect.BoundSql;
+import io.agentscope.extensions.jdbc.dialect.vendor.H2Dialect;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import javax.sql.DataSource;
@@ -40,13 +43,14 @@ import org.junit.jupiter.api.Test;
 class JdbcStoreH2Test {
 
     private JdbcStore store;
+    private DataSource dataSource;
 
     @BeforeEach
     void setUp() {
-        DataSource ds = H2TestSupport.createDataSource("jdbc_store_test");
+        dataSource = H2TestSupport.createDataSource("jdbc_store_test");
         // Tables are created and validated by the dialect builder in one pass.
-        AbstractJdbcDialect dialect = AbstractJdbcDialect.from(ds).build();
-        store = JdbcStore.builder(ds).dialect(dialect).build();
+        AbstractJdbcDialect dialect = AbstractJdbcDialect.from(dataSource).build();
+        store = JdbcStore.builder(dataSource).dialect(dialect).build();
     }
 
     @Test
@@ -144,6 +148,32 @@ class JdbcStoreH2Test {
     }
 
     @Test
+    void exactNamespaceSearchDoesNotPassRawNamesToTheLegacyLikeHook() {
+        H2Dialect customDialect =
+                new H2Dialect() {
+                    @Override
+                    public BoundSql storeSearch(String pattern, int limit, int offset) {
+                        return new BoundSql(
+                                "SELECT item_key, value_json, version FROM "
+                                        + storeTableName()
+                                        + " WHERE namespace_path LIKE ? ESCAPE '!'"
+                                        + " ORDER BY item_key LIMIT ? OFFSET ?",
+                                pattern,
+                                limit,
+                                offset);
+                    }
+                };
+        JdbcStore custom = JdbcStore.builder(dataSource).dialect(customDialect).build();
+        List<String> namespace = List.of("shared%_");
+        custom.put(namespace, "wanted", Map.of());
+        custom.put(List.of("sharedother"), "other", Map.of());
+
+        assertEquals(
+                List.of("wanted"),
+                custom.search(namespace, 10, 0).stream().map(StoreItem::key).toList());
+    }
+
+    @Test
     @DisplayName("getMany reads the namespace it was asked for, never a child namespace")
     void getManyStaysInsideTheNamespace() {
         store.put(List.of("a"), "x", Map.of("v", "parent"));
@@ -217,6 +247,31 @@ class JdbcStoreH2Test {
         assertEquals("a", items.get(0).key());
         assertEquals(2, items.get(0).value().get("v"));
         assertEquals("b", items.get(1).key());
+    }
+
+    @Test
+    void getManyPreservesCaseInsensitivePointReadsAcrossBatches() throws Exception {
+        try (var connection = dataSource.getConnection();
+                var statement = connection.createStatement()) {
+            statement.execute(
+                    "ALTER TABLE agentscope_store ALTER COLUMN item_key VARCHAR_IGNORECASE(255)");
+        }
+        var namespace = List.of("ws");
+        store.put(namespace, "Note", Map.of("v", 1));
+        store.put(namespace, "Note", Map.of("v", 2));
+        store.put(List.of("ws", "child"), "missing", Map.of());
+        var keys = new ArrayList<>(List.of("note", "missing", "NOTE", "note"));
+        for (int i = 0; i < 510; i++) {
+            store.put(namespace, "Key" + i, Map.of("v", i));
+            keys.add("key" + i);
+        }
+
+        assertEquals(
+                keys.stream()
+                        .map(key -> store.get(namespace, key))
+                        .filter(java.util.Objects::nonNull)
+                        .toList(),
+                store.getMany(namespace, keys));
     }
 
     @Test

@@ -100,6 +100,24 @@ class MysqlIntegrationTest {
     }
 
     @Test
+    @DisplayName("00: KV batch and point reads agree for padded key comparisons")
+    void kvBatchUsesPointReadKeyMatching() {
+        var store = JdbcDistributedStore.create(createDataSource()).baseStore();
+        List<String> ns = List.of("padded-batch");
+        store.put(ns, "note", Map.of("v", 1));
+        store.put(ns, "note ", Map.of("v", 2));
+        store.put(ns, "文本", Map.of("v", 3));
+        var requested = List.of("note ", "missing", "note", "文本", "note ");
+        var expected =
+                requested.stream()
+                        .map(key -> store.get(ns, key))
+                        .filter(item -> item != null)
+                        .toList();
+        assertEquals(4, expected.size());
+        assertEquals(expected, store.getMany(ns, requested));
+    }
+
+    @Test
     @DisplayName("01: AbstractJdbcDialect.from detects MySQL")
     void dialectDetection() {
         DataSource ds = createDataSource();
