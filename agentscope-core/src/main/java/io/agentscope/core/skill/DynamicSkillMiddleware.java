@@ -137,14 +137,39 @@ public class DynamicSkillMiddleware implements MiddlewareBase {
      * Creates middleware for agents that only access resources via {@code load_skill_through_path}.
      * The tool reads from the skill's resource map or origin directory. No working directory
      * or file copies are created, and code execution instructions are disabled.
-     * The first prompt pass rejects a conflicting loader, a grouped loader, or a static
-     * SkillHook so the model never receives a catalog it cannot load.
+     * Use a single instance with all repositories. The first prompt pass requires a local,
+     * ungrouped runtime loader without presets for {@code skillId} or {@code path} and
+     * rejects a static SkillHook.
      *
      * @param repositories repositories in order of increasing priority
      * @return middleware with resource materialization disabled
      */
     public static DynamicSkillMiddleware toolOnly(List<AgentSkillRepository> repositories) {
         return new DynamicSkillMiddleware(repositories, false, true);
+    }
+
+    /**
+     * Validates the system-prompt chain before any middleware can populate the shared
+     * {@link SkillBox} binding.
+     *
+     * @param participants middleware participating in the system-prompt chain
+     * @throws IllegalStateException if a tool-only instance shares the chain with another
+     *     dynamic skill middleware
+     */
+    public static void validatePromptMiddlewares(List<MiddlewareBase> participants) {
+        int dynamicCount = 0;
+        boolean hasToolOnly = false;
+        for (MiddlewareBase participant : participants) {
+            if (participant instanceof DynamicSkillMiddleware dynamic) {
+                dynamicCount++;
+                hasToolOnly |= dynamic.toolOnly;
+            }
+        }
+        if (hasToolOnly && dynamicCount > 1) {
+            throw new IllegalStateException(
+                    "Tool-only skills require one ordered repository list. Pass it to a single"
+                            + " DynamicSkillMiddleware.toolOnly(...) instance.");
+        }
     }
 
     private DynamicSkillMiddleware(
@@ -231,12 +256,28 @@ public class DynamicSkillMiddleware implements MiddlewareBase {
             throw new IllegalStateException(
                     "Cannot combine a static SkillHook with tool-only skill repositories.");
         }
-        if (toolkit != null
-                && !toolkit.getToolGroupsOf(SkillToolFactory.LOAD_TOOL_NAME).isEmpty()) {
+        if (toolkit == null) {
+            return;
+        }
+        String loader = SkillToolFactory.LOAD_TOOL_NAME;
+        if (toolkit.isExternalTool(loader)) {
+            throw new IllegalStateException(
+                    "Skill repositories require a local '"
+                            + loader
+                            + "' tool. The configured loader is routed externally.");
+        }
+        if (!toolkit.getToolGroupsOf(loader).isEmpty()) {
             throw new IllegalStateException(
                     "Skill repositories require an ungrouped '"
-                            + SkillToolFactory.LOAD_TOOL_NAME
+                            + loader
                             + "' tool so it stays available after tool group changes.");
+        }
+        if (toolkit.hasToolPresetParameter(loader, "skillId")
+                || toolkit.hasToolPresetParameter(loader, "path")) {
+            throw new IllegalStateException(
+                    "Remove preset arguments 'skillId' and 'path' from '"
+                            + loader
+                            + "' so the model can select the skill and resource.");
         }
     }
 
@@ -369,6 +410,9 @@ public class DynamicSkillMiddleware implements MiddlewareBase {
         if (visible.isEmpty()) {
             return null;
         }
+        if (toolOnly) {
+            return buildBox(agent, visible, null);
+        }
 
         String signature = computeSignature(visible);
         synchronized (boxCache) {
@@ -386,15 +430,16 @@ public class DynamicSkillMiddleware implements MiddlewareBase {
         }
     }
 
-    private SkillBox buildBox(Agent agent, List<AgentSkill> visible, String signature) {
+    private SkillBox buildBox(
+            Agent agent, List<AgentSkill> visible, String materializationSignature) {
         SkillBox box = new SkillBox(agent != null ? agent.getToolkit() : null);
-        if (!toolOnly) {
+        if (materializationSignature != null) {
             // Each materialization owns its directory. After eviction, rebuilding the same
             // signature must not truncate files that an earlier request may still be reading.
             try {
                 Path root = ensureStableWorkDir(agent);
                 Files.createDirectories(root);
-                box.setWorkDir(Files.createTempDirectory(root, signature + "-"));
+                box.setWorkDir(Files.createTempDirectory(root, materializationSignature + "-"));
             } catch (IOException e) {
                 throw new IllegalStateException("Failed to allocate skill resource directory", e);
             }

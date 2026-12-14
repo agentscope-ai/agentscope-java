@@ -453,6 +453,10 @@ ReActAgent agent =
 
 多次调用 `skillRepository(...)` 按调用顺序追加（低 → 高优先级），同名 skill 后者覆盖前者；如需替换整批，调用 `skillRepositories(List<AgentSkillRepository>)`。
 
+如果使用 `DynamicSkillMiddleware.toolOnly(...)` 通过加载器按需读取资源，请将所有仓库按优先级从低到高传给这一个中间件。Agent 构建时会拒绝第二个参与生成提示词的动态技能中间件，包括由 `skillRepository(...)` 自动安装的中间件。
+
+在 `toolOnly` 模式下，请让 `load_skill_through_path` 在本地执行且不加入工具组。首次生成提示词时，中间件会拒绝预设了 `skillId` 或 `path` 的加载器，因为预设值会覆盖模型的选择。可用 `toolkit.hasToolPresetParameter(toolName, parameterName)` 检查参数是否已预设，无需读取参数值。
+
 参考实现：`agentscope-examples/documentation/.../skill/AgentSkillExample.java`、`skill/SkillWithToolGroupExample.java`。
 
 ### Skill 的工作方式

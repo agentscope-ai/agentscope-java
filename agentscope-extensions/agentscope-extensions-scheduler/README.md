@@ -138,7 +138,9 @@ With a persistent Quartz JobStore, calling `schedule(...)` after a restart does 
 
 Scheduled agents use `load_skill_through_path` to read resources directly from memory or the original Skill directory. They do not create temporary copies for code execution.
 
-Keep `load_skill_through_path` ungrouped so that `reset_equipped_tools` cannot hide it between model calls. The agent installs the Core runtime loader on its own Toolkit or reuses an existing ungrouped runtime loader. Assigning the loader to any tool group, even an active one, causes the task to fail before reading the repositories or calling the model. The same applies to a static `SkillHook`, a static `SkillBox` loader, or a custom tool with the same name (including one supplied by a Hook). Remove conflicting registrations or rename the custom tool. The caller’s Toolkit is unchanged.
+The agent installs the Core runtime loader on its own Toolkit or reuses an existing one. The caller’s Toolkit is unchanged. To keep `load_skill_through_path` available after `reset_equipped_tools` and let the model select the resource, keep the loader local and ungrouped. Leave `skillId` and `path` unset in its preset parameters. Other presets are allowed.
+
+The task fails before reading any repository or calling the model if the loader is routed externally, belongs to any group (even an active one), or has a preset for either argument. A static `SkillHook`, a static `SkillBox` loader, or a custom tool with the same name (including one supplied by a Hook) also causes this failure. Remove conflicting registrations or rename the custom tool.
 
 A repository read failure is logged as a warning and skipped, so a task may still complete without a Skill prompt. Scheduled calls carry no caller user or session context, and all skills returned by a repository are visible by default. `SkillFilter`, `dynamicSkillsEnabled`, and `skillCodeExecutionEnabled` retain their `ReActAgent` defaults.
 

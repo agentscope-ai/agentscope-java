@@ -327,6 +327,26 @@ class BaseScheduleAgentTaskTest {
     }
 
     @Test
+    void rejectsExternallyRoutedRuntimeLoaderBeforeModel() {
+        Toolkit toolkit = new Toolkit();
+        new DynamicSkillMiddleware(List.of()).registerSkillTools(toolkit);
+        toolkit.routeExternally(LOADER);
+
+        assertRejectedBeforeModel(toolkit, List.of(), "routed externally");
+        assertTrue(toolkit.isExternalTool(LOADER));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"skillId", "path"})
+    void rejectsRuntimeLoaderWithPresetResourceArgument(String key) {
+        Toolkit toolkit = new Toolkit();
+        new DynamicSkillMiddleware(List.of()).registerSkillTools(toolkit);
+        toolkit.updateToolPresetParameters(LOADER, Map.of(key, "missing"));
+
+        assertRejectedBeforeModel(toolkit, List.of(), "preset");
+    }
+
+    @Test
     void customLoaderIsAllowedWithoutSkillRepositories() {
         Toolkit toolkit = new Toolkit();
         toolkit.registerTool(new CustomLoader());
@@ -353,11 +373,14 @@ class BaseScheduleAgentTaskTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void ungroupedRuntimeLoaderReadsScheduledResourceAfterGroupReset(boolean preinstalled) {
+    @ValueSource(strings = {"new", "preinstalled", "unrelated-preset"})
+    void ungroupedRuntimeLoaderReadsScheduledResourceAfterGroupReset(String registration) {
         Toolkit toolkit = new Toolkit();
-        if (preinstalled) {
+        if (!"new".equals(registration)) {
             new DynamicSkillMiddleware(List.of()).registerSkillTools(toolkit);
+        }
+        if ("unrelated-preset".equals(registration)) {
+            toolkit.updateToolPresetParameters(LOADER, Map.of("sessionId", "scheduled"));
         }
         var original = toolkit.getTool(LOADER);
         toolkit.createToolGroup("initial", "Initial", true);

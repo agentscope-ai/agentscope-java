@@ -453,6 +453,10 @@ ReActAgent agent =
 
 Multiple `skillRepository(...)` calls append in order (low → high priority); when two repositories expose a skill with the same name, the later entry wins. Use `skillRepositories(List<AgentSkillRepository>)` to replace the list.
 
+If you use `DynamicSkillMiddleware.toolOnly(...)` to read resources on demand through the loader, pass all repositories to that single middleware in low-to-high priority order. The agent builder rejects a second dynamic skill middleware that contributes to the prompt, including one installed by `skillRepository(...)`.
+
+In `toolOnly` mode, keep `load_skill_through_path` local and ungrouped. The first prompt pass rejects presets for `skillId` or `path` because they override the model’s choice. Use `toolkit.hasToolPresetParameter(toolName, parameterName)` to check for a preset without reading its value.
+
 Reference implementations: `agentscope-examples/documentation/.../skill/AgentSkillExample.java`, `skill/SkillWithToolGroupExample.java`.
 
 ### How skills work

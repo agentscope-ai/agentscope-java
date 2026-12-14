@@ -22,11 +22,18 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.CapabilitySurface;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.model.Model;
 import io.agentscope.core.skill.repository.AgentSkillRepository;
 import io.agentscope.core.skill.repository.AgentSkillRepositoryInfo;
 import io.agentscope.core.tool.ToolCallParam;
@@ -39,6 +46,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.test.StepVerifier;
 
 class DynamicSkillMiddlewareTest {
@@ -208,8 +217,12 @@ class DynamicSkillMiddlewareTest {
         Path origin = Files.createDirectory(workDir.resolve("origin"));
         Files.writeString(origin.resolve("guide.txt"), "from disk");
         AgentSkill memory =
-                new AgentSkill(
-                        "memory", "Memory", "instructions", Map.of("guide.txt", "from memory"));
+                spy(
+                        new AgentSkill(
+                                "memory",
+                                "Memory",
+                                "instructions",
+                                Map.of("guide.txt", "from memory")));
         AgentSkill disk =
                 new AgentSkill(
                         Map.of("name", "disk", "description", "Disk"),
@@ -218,9 +231,14 @@ class DynamicSkillMiddlewareTest {
                         "local",
                         origin);
         var middleware =
-                DynamicSkillMiddleware.toolOnly(List.of(new StubRepo(List.of(memory, disk))));
+                DynamicSkillMiddleware.toolOnly(
+                        List.of(new StubRepo(List.of(memory)), new StubRepo(List.of(disk))));
         RuntimeContext rc = grantRc();
-        middleware.onSystemPrompt(agent, rc, "").block();
+        String prompt = middleware.onSystemPrompt(agent, rc, "").block();
+        assertTrue(prompt.contains(memory.getSkillId()));
+        assertTrue(prompt.contains(disk.getSkillId()));
+        verify(memory, never()).getResourcePaths();
+        verify(memory, never()).getResource(anyString());
         SkillBox box = rc.get(SkillBox.class);
         assertNull(box.getCodeExecutionWorkDir());
         assertNull(box.getUploadDir());
@@ -241,6 +259,28 @@ class DynamicSkillMiddlewareTest {
         try (var entries = Files.list(workDir)) {
             assertEquals(List.of(origin), entries.toList());
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void rejectsMultipleActiveDynamicSkillMiddlewaresWithToolOnly(boolean automatic) {
+        AgentSkillRepository first = mock(AgentSkillRepository.class);
+        AgentSkillRepository second = mock(AgentSkillRepository.class);
+        Model model = mock(Model.class);
+        var builder =
+                ReActAgent.builder()
+                        .name("conflicting-skills")
+                        .model(model)
+                        .middleware(DynamicSkillMiddleware.toolOnly(List.of(first)));
+        if (automatic) {
+            builder.skillRepository(second);
+        } else {
+            builder.middleware(DynamicSkillMiddleware.toolOnly(List.of(second)));
+        }
+
+        var failure = assertThrows(IllegalStateException.class, builder::build);
+        assertTrue(failure.getMessage().contains("one ordered repository list"));
+        verifyNoInteractions(first, second, model);
     }
 
     @Test

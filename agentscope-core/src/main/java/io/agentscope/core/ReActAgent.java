@@ -457,6 +457,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         this.modelRequestPreparer = builder.modelRequestPreparer;
         this.actionObserver = builder.actionObserver;
         this.groupedMiddlewares = ActivePointsResolver.groupByPoint(this.middlewares);
+        DynamicSkillMiddleware.validatePromptMiddlewares(
+                groupedMiddlewares.getOrDefault(
+                        MiddlewareBase.ExtensionPoint.ON_SYSTEM_PROMPT, List.of()));
 
         this.stateStore = builder.stateStore;
         this.threadJournalStore = builder.threadJournalStore;
