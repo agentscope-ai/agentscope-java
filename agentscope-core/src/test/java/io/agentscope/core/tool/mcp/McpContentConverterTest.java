@@ -25,11 +25,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.agentscope.core.message.AudioBlock;
 import io.agentscope.core.message.Base64Source;
 import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.message.DataBlock;
 import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.Source;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.URLSource;
+import io.agentscope.core.message.VideoBlock;
 import io.modelcontextprotocol.spec.McpSchema;
 import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayList;
@@ -382,11 +384,48 @@ class McpContentConverterTest {
         ContentBlock block = McpContentConverter.convertContent(embeddedResource);
 
         assertNotNull(block);
-        assertTrue(block instanceof TextBlock);
-        String text = ((TextBlock) block).getText();
-        assertTrue(text.contains("Binary resource"));
-        assertTrue(text.contains("application/octet-stream"));
-        assertTrue(text.contains("file:///data.bin"));
+        assertTrue(block instanceof DataBlock);
+        DataBlock dataBlock = (DataBlock) block;
+        assertEquals("file:///data.bin", dataBlock.getName());
+        assertTrue(dataBlock.getSource() instanceof Base64Source);
+        Base64Source source = (Base64Source) dataBlock.getSource();
+        assertEquals("application/octet-stream", source.getMediaType());
+        assertEquals("binarydata", source.getData());
+    }
+
+    @Test
+    void testConvertContent_EmbeddedResource_BlobResource_AudioAndVideo() {
+        McpSchema.EmbeddedResource audioResource =
+                new McpSchema.EmbeddedResource(
+                        null,
+                        new McpSchema.BlobResourceContents(
+                                "file:///clip.wav", "audio/wav", "audiodata"));
+        ContentBlock audioBlock = McpContentConverter.convertContent(audioResource);
+        assertTrue(audioBlock instanceof AudioBlock);
+        assertEquals(
+                "audiodata", ((Base64Source) ((AudioBlock) audioBlock).getSource()).getData());
+
+        McpSchema.EmbeddedResource videoResource =
+                new McpSchema.EmbeddedResource(
+                        null,
+                        new McpSchema.BlobResourceContents(
+                                "file:///clip.mp4", "video/mp4", "videodata"));
+        ContentBlock videoBlock = McpContentConverter.convertContent(videoResource);
+        assertTrue(videoBlock instanceof VideoBlock);
+        assertEquals(
+                "videodata", ((Base64Source) ((VideoBlock) videoBlock).getSource()).getData());
+
+        McpSchema.EmbeddedResource pdfResource =
+                new McpSchema.EmbeddedResource(
+                        null,
+                        new McpSchema.BlobResourceContents(
+                                "file:///doc.pdf", "application/pdf", "pdfdata"));
+        ContentBlock pdfBlock = McpContentConverter.convertContent(pdfResource);
+        assertTrue(pdfBlock instanceof DataBlock);
+        assertEquals(
+                "application/pdf",
+                ((Base64Source) ((DataBlock) pdfBlock).getSource()).getMediaType());
+        assertEquals("pdfdata", ((Base64Source) ((DataBlock) pdfBlock).getSource()).getData());
     }
 
     @Test
@@ -399,7 +438,10 @@ class McpContentConverterTest {
         ContentBlock block = McpContentConverter.convertContent(embeddedResource);
 
         assertNotNull(block);
-        assertTrue(block instanceof TextBlock);
+        assertTrue(block instanceof DataBlock);
+        assertEquals(
+                "application/octet-stream",
+                ((Base64Source) ((DataBlock) block).getSource()).getMediaType());
     }
 
     @Test
@@ -504,10 +546,27 @@ class McpContentConverterTest {
 
         assertNotNull(result);
         List<ContentBlock> outputs = result.getOutput();
-        // Text content plus the JSON-serialized structuredContent
-        assertEquals(2, outputs.size());
+        // The text block already renders the result; structuredContent must
+        // not be appended again as duplicate JSON text.
+        assertEquals(1, outputs.size());
         assertTrue(outputs.get(0) instanceof TextBlock);
         assertEquals("Summary text", ((TextBlock) outputs.get(0)).getText());
+    }
+
+    @Test
+    void testConvertCallToolResult_NonTextContentPlusStructuredContent() {
+        McpSchema.ImageContent imageContent =
+                new McpSchema.ImageContent(null, "imagedata", "image/png");
+        Map<String, Object> structured = Map.of("result", "ok");
+        McpSchema.CallToolResult mcpResult =
+                new McpSchema.CallToolResult(List.of(imageContent), false, structured, null);
+
+        ToolResultBlock result = McpContentConverter.convertCallToolResult(mcpResult);
+
+        List<ContentBlock> outputs = result.getOutput();
+        // No TextBlock present, so structuredContent is still appended.
+        assertEquals(2, outputs.size());
+        assertTrue(outputs.get(0) instanceof ImageBlock);
         assertTrue(outputs.get(1) instanceof TextBlock);
         assertTrue(((TextBlock) outputs.get(1)).getText().contains("\"result\":\"ok\""));
     }
