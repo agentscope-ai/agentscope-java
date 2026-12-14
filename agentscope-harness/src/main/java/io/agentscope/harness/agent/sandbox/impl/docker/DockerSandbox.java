@@ -234,25 +234,31 @@ public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTra
                 });
         drainer.shutdown();
 
-        boolean exited = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
-        if (!exited) {
-            process.destroyForcibly();
+        boolean exited = false;
+        try {
+            exited = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
+            if (!exited) {
+                throw new SandboxException.ExecTimeoutException(command, timeoutSeconds);
+            }
+
+            String stdout = stdoutFuture.get();
+            String stderr = stderrFuture.get();
+            int exitCode = process.exitValue();
+
+            boolean truncated =
+                    stdout.length() >= OUTPUT_TRUNCATE_BYTES
+                            || stderr.length() >= OUTPUT_TRUNCATE_BYTES;
+            ExecResult result = new ExecResult(exitCode, stdout, stderr, truncated);
+            if (!result.ok()) {
+                throw new SandboxException.ExecException(exitCode, stdout, stderr);
+            }
+            return result;
+        } finally {
+            if (!exited) {
+                process.destroyForcibly();
+            }
             drainer.shutdownNow();
-            throw new SandboxException.ExecTimeoutException(command, timeoutSeconds);
         }
-
-        String stdout = stdoutFuture.get();
-        String stderr = stderrFuture.get();
-        int exitCode = process.exitValue();
-
-        boolean truncated =
-                stdout.length() >= OUTPUT_TRUNCATE_BYTES
-                        || stderr.length() >= OUTPUT_TRUNCATE_BYTES;
-        ExecResult result = new ExecResult(exitCode, stdout, stderr, truncated);
-        if (!result.ok()) {
-            throw new SandboxException.ExecException(exitCode, stdout, stderr);
-        }
-        return result;
     }
 
     static List<String> buildExecCommand(
@@ -296,42 +302,53 @@ public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTra
 
         Process process = pb.start();
 
-        ExecutorService stderrDrainer =
-                Executors.newSingleThreadExecutor(
+        ExecutorService ioExecutor =
+                Executors.newFixedThreadPool(
+                        2,
                         r -> {
                             Thread t =
                                     new Thread(
-                                            r,
-                                            "sandbox-docker-tar-stderr-"
-                                                    + dockerState.getSessionId());
+                                            r, "sandbox-docker-tar-" + dockerState.getSessionId());
                             t.setDaemon(true);
                             return t;
                         });
+        Future<byte[]> stdoutFuture =
+                ioExecutor.submit(
+                        () -> {
+                            ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+                            process.getInputStream().transferTo(buffer);
+                            return buffer.toByteArray();
+                        });
         Future<String> stderrFuture =
-                stderrDrainer.submit(
+                ioExecutor.submit(
                         () -> readStream(process.getErrorStream(), OUTPUT_TRUNCATE_BYTES));
-        stderrDrainer.shutdown();
+        ioExecutor.shutdown();
 
-        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-        process.getInputStream().transferTo(buffer);
+        boolean exited = false;
+        try {
+            exited = process.waitFor(TAR_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            if (!exited) {
+                throw new SandboxException.SandboxRuntimeException(
+                        SandboxErrorCode.WORKSPACE_ARCHIVE_WRITE_ERROR,
+                        "docker tar command timed out for container: " + containerId);
+            }
 
-        boolean exited = process.waitFor(TAR_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-        if (!exited) {
-            process.destroyForcibly();
-            throw new SandboxException.SandboxRuntimeException(
-                    SandboxErrorCode.WORKSPACE_ARCHIVE_WRITE_ERROR,
-                    "docker tar command timed out for container: " + containerId);
+            byte[] stdout = stdoutFuture.get(TAR_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            String stderr = stderrFuture.get(TAR_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            int exitCode = process.exitValue();
+            if (exitCode != 0) {
+                throw new SandboxException.SandboxRuntimeException(
+                        SandboxErrorCode.WORKSPACE_ARCHIVE_WRITE_ERROR,
+                        "docker tar command failed (exit=" + exitCode + "): " + stderr);
+            }
+
+            return new ByteArrayInputStream(stdout);
+        } finally {
+            if (!exited) {
+                process.destroyForcibly();
+            }
+            ioExecutor.shutdownNow();
         }
-
-        int exitCode = process.exitValue();
-        if (exitCode != 0) {
-            String stderr = stderrFuture.get();
-            throw new SandboxException.SandboxRuntimeException(
-                    SandboxErrorCode.WORKSPACE_ARCHIVE_WRITE_ERROR,
-                    "docker tar command failed (exit=" + exitCode + "): " + stderr);
-        }
-
-        return new ByteArrayInputStream(buffer.toByteArray());
     }
 
     @Override
@@ -378,23 +395,28 @@ public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTra
                         () -> readStream(process.getErrorStream(), OUTPUT_TRUNCATE_BYTES));
         ioExecutor.shutdown();
 
-        writeFuture.get(TAR_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        boolean exited = false;
+        try {
+            writeFuture.get(TAR_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            exited = process.waitFor(TAR_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            if (!exited) {
+                throw new SandboxException.SandboxRuntimeException(
+                        SandboxErrorCode.WORKSPACE_ARCHIVE_READ_ERROR,
+                        "docker tar extract timed out for container: " + containerId);
+            }
 
-        boolean exited = process.waitFor(TAR_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-        if (!exited) {
-            process.destroyForcibly();
+            int exitCode = process.exitValue();
+            if (exitCode != 0) {
+                String stderr = stderrFuture.get();
+                throw new SandboxException.SandboxRuntimeException(
+                        SandboxErrorCode.WORKSPACE_ARCHIVE_READ_ERROR,
+                        "docker tar extract failed (exit=" + exitCode + "): " + stderr);
+            }
+        } finally {
+            if (!exited) {
+                process.destroyForcibly();
+            }
             ioExecutor.shutdownNow();
-            throw new SandboxException.SandboxRuntimeException(
-                    SandboxErrorCode.WORKSPACE_ARCHIVE_READ_ERROR,
-                    "docker tar extract timed out for container: " + containerId);
-        }
-
-        int exitCode = process.exitValue();
-        if (exitCode != 0) {
-            String stderr = stderrFuture.get();
-            throw new SandboxException.SandboxRuntimeException(
-                    SandboxErrorCode.WORKSPACE_ARCHIVE_READ_ERROR,
-                    "docker tar extract failed (exit=" + exitCode + "): " + stderr);
         }
     }
 
