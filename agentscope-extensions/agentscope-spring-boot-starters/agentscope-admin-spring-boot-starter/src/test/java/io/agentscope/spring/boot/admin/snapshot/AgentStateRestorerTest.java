@@ -89,9 +89,10 @@ class AgentStateRestorerTest {
                 .containsExactly(new AgentState.AppliedInputRef(0, interruptedInput.getId(), null));
         assertThat(
                         GracefulShutdownManager.getInstance()
-                                .checkAndClearShutdownInterruptedForState(
-                                        live, List.of(interruptedInput)))
+                                .matchesShutdownInputs(live, List.of(interruptedInput)))
                 .isTrue();
+        assertThat(live.isShutdownInterrupted()).isTrue();
+        GracefulShutdownManager.getInstance().checkAndClearShutdownInterruptedForState(live);
         assertThat(live.isShutdownInterrupted()).isFalse();
         assertThat(live.getShutdownInputMessageIds()).isNull();
         assertThat(live.getShutdownAppliedInputs()).isNull();
@@ -117,8 +118,10 @@ class AgentStateRestorerTest {
 
         assertThat(
                         GracefulShutdownManager.getInstance()
-                                .checkAndClearShutdownInterruptedForState(live, List.of(newInput)))
+                                .matchesShutdownInputs(live, List.of(newInput)))
                 .isFalse();
+        assertThat(live.isShutdownInterrupted()).isTrue();
+        GracefulShutdownManager.getInstance().checkAndClearShutdownInterruptedForState(live);
         assertThat(live.isShutdownInterrupted()).isFalse();
         assertThat(live.getShutdownInputMessageIds()).isNull();
     }
@@ -138,9 +141,11 @@ class AgentStateRestorerTest {
         assertThat(live.getShutdownInputMessageIds()).isNull();
         assertThat(
                         GracefulShutdownManager.getInstance()
-                                .checkAndClearShutdownInterruptedForState(
+                                .matchesShutdownInputs(
                                         live, List.of(textMsg(MsgRole.USER, "user", "new input"))))
                 .isFalse();
+        assertThat(live.isShutdownInterrupted()).isTrue();
+        GracefulShutdownManager.getInstance().checkAndClearShutdownInterruptedForState(live);
         assertThat(live.isShutdownInterrupted()).isFalse();
         assertThat(live.getShutdownInputMessageIds()).isNull();
     }

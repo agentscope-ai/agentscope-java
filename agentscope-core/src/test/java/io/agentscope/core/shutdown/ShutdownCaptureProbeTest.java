@@ -60,10 +60,13 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
@@ -411,48 +414,62 @@ class ShutdownCaptureProbeTest {
         }
     }
 
-    @ParameterizedTest(name = "image RAG recovery: stream={0}, input={1}")
-    @CsvSource({
-        "false, retry",
-        "true, retry",
-        "false, empty",
-        "true, empty",
-        "false, persisted",
-        "true, persisted",
-        "false, changed",
-        "true, changed",
-        "false, untracked",
-        "true, untracked",
-        "false, empty-persisted",
-        "true, empty-persisted",
-        "false, empty-persisted-ready",
-        "true, empty-persisted-ready",
-        "false, persisted-ready",
-        "true, persisted-ready",
-        "false, empty-changed",
-        "true, empty-changed",
-        "false, empty-untracked",
-        "true, empty-untracked",
-        "false, changed-ready",
-        "true, changed-ready",
-        "false, untracked-ready",
-        "true, untracked-ready",
-        "false, persisted-ready-new",
-        "true, persisted-ready-new",
-        "false, new",
-        "true, new",
-        "false, replaced",
-        "true, replaced"
-    })
+    private enum Caller {
+        EXACT,
+        EMPTY,
+        NEW,
+        REPLACED
+    }
+
+    private enum Enrichment {
+        FRESH,
+        APPLIED,
+        CHANGED,
+        UNTRACKED
+    }
+
+    private record ImageRecovery(Caller caller, boolean pendingTool, Enrichment enrichment) {}
+
+    private static Stream<Arguments> imageRecoveryScenarios() {
+        return Stream.of(
+                        new ImageRecovery(Caller.EXACT, true, Enrichment.FRESH),
+                        new ImageRecovery(Caller.EMPTY, true, Enrichment.FRESH),
+                        new ImageRecovery(Caller.EXACT, true, Enrichment.APPLIED),
+                        new ImageRecovery(Caller.EXACT, true, Enrichment.CHANGED),
+                        new ImageRecovery(Caller.EXACT, true, Enrichment.UNTRACKED),
+                        new ImageRecovery(Caller.EMPTY, true, Enrichment.APPLIED),
+                        new ImageRecovery(Caller.EMPTY, false, Enrichment.APPLIED),
+                        new ImageRecovery(Caller.EXACT, false, Enrichment.APPLIED),
+                        new ImageRecovery(Caller.EMPTY, true, Enrichment.CHANGED),
+                        new ImageRecovery(Caller.EMPTY, true, Enrichment.UNTRACKED),
+                        new ImageRecovery(Caller.EXACT, false, Enrichment.CHANGED),
+                        new ImageRecovery(Caller.EXACT, false, Enrichment.UNTRACKED),
+                        new ImageRecovery(Caller.NEW, false, Enrichment.APPLIED),
+                        new ImageRecovery(Caller.NEW, true, Enrichment.FRESH),
+                        new ImageRecovery(Caller.REPLACED, true, Enrichment.FRESH),
+                        new ImageRecovery(Caller.EMPTY, false, Enrichment.FRESH),
+                        new ImageRecovery(Caller.EMPTY, false, Enrichment.CHANGED),
+                        new ImageRecovery(Caller.EMPTY, false, Enrichment.UNTRACKED),
+                        new ImageRecovery(Caller.EXACT, false, Enrichment.FRESH))
+                .flatMap(
+                        scenario ->
+                                Stream.of(
+                                        Arguments.of(false, scenario),
+                                        Arguments.of(true, scenario)));
+    }
+
+    @ParameterizedTest(name = "image RAG recovery: stream={0}, scenario={1}")
+    @MethodSource("imageRecoveryScenarios")
     @SuppressWarnings("removal")
-    void imageRagContextWaitsForPendingTool(boolean stream, String inputMode, @TempDir Path dir) {
-        boolean exactRetry = !inputMode.endsWith("new");
-        boolean resumeWithoutInput = inputMode.startsWith("empty");
-        boolean hasPendingTool = !inputMode.contains("ready");
-        boolean untracked = inputMode.contains("untracked");
-        boolean changed = inputMode.contains("changed");
-        boolean persisted = inputMode.contains("persisted") || changed || untracked;
-        boolean replaced = "replaced".equals(inputMode);
+    void imageRagContextWaitsForPendingTool(
+            boolean stream, ImageRecovery scenario, @TempDir Path dir) {
+        boolean exactRetry = scenario.caller() != Caller.NEW;
+        boolean resumeWithoutInput = scenario.caller() == Caller.EMPTY;
+        boolean hasPendingTool = scenario.pendingTool();
+        boolean untracked = scenario.enrichment() == Enrichment.UNTRACKED;
+        boolean changed = scenario.enrichment() == Enrichment.CHANGED;
+        boolean persisted = scenario.enrichment() != Enrichment.FRESH;
+        boolean replaced = scenario.caller() == Caller.REPLACED;
         var original = input("request", "REQUEST");
         var gateReminder = input("gate-reminder", "Please revise the rejected draft.");
         var pending =

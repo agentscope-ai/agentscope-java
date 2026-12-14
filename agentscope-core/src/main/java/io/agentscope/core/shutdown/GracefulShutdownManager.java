@@ -173,23 +173,9 @@ public final class GracefulShutdownManager {
     }
 
     /**
-     * Check whether the supplied inputs are an exact retry of the call interrupted by shutdown,
-     * while consuming the interruption marker for this session.
-     *
-     * <p>This method checks the complete ordered list of caller IDs. It does not establish
-     * that the inputs are present in the saved context. Null or blank IDs never match.
-     *
-     * @param state the resolved state for the current call
-     * @param inputs the inputs accepted for the recovery call
-     * @return true if the ordered caller IDs match
+     * Match the complete ordered caller IDs before applying recovery inputs. This does not
+     * establish that the messages are already in the saved context. Null or blank IDs never match.
      */
-    public boolean checkAndClearShutdownInterruptedForState(AgentState state, List<Msg> inputs) {
-        boolean matches = matchesShutdownInputs(state, inputs);
-        checkAndClearShutdownInterruptedForState(state);
-        return matches;
-    }
-
-    /** Match caller identity without consuming the checkpoint before applying inputs. */
     public boolean matchesShutdownInputs(AgentState state, List<Msg> inputs) {
         if (state == null || !state.isShutdownInterrupted()) {
             return false;

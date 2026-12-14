@@ -704,7 +704,9 @@ class GracefulShutdownTest {
                             Msg.builder().id("input-1").role(MsgRole.USER).build(),
                             Msg.builder().id("input-2").role(MsgRole.USER).build());
 
-            assertTrue(manager.checkAndClearShutdownInterruptedForState(state, exactRetry));
+            assertTrue(manager.matchesShutdownInputs(state, exactRetry));
+            assertTrue(state.isShutdownInterrupted());
+            manager.checkAndClearShutdownInterruptedForState(state);
             assertFalse(state.isShutdownInterrupted());
             assertNull(state.getShutdownInputMessageIds());
 
@@ -712,7 +714,9 @@ class GracefulShutdownTest {
             state.setShutdownInputMessageIds(List.of("input-1", "input-2"));
             List<Msg> reordered = List.of(exactRetry.get(1), exactRetry.get(0));
 
-            assertFalse(manager.checkAndClearShutdownInterruptedForState(state, reordered));
+            assertFalse(manager.matchesShutdownInputs(state, reordered));
+            assertTrue(state.isShutdownInterrupted());
+            manager.checkAndClearShutdownInterruptedForState(state);
             assertFalse(state.isShutdownInterrupted());
             assertNull(state.getShutdownInputMessageIds());
         }
@@ -726,7 +730,9 @@ class GracefulShutdownTest {
                             .build();
             Msg input = Msg.builder().id(null).role(MsgRole.USER).textContent("same").build();
 
-            assertFalse(manager.checkAndClearShutdownInterruptedForState(state, List.of(input)));
+            assertFalse(manager.matchesShutdownInputs(state, List.of(input)));
+            assertTrue(state.isShutdownInterrupted());
+            manager.checkAndClearShutdownInterruptedForState(state);
             assertFalse(state.isShutdownInterrupted());
         }
 
@@ -735,7 +741,9 @@ class GracefulShutdownTest {
             AgentState state = AgentState.builder().shutdownInterrupted(true).build();
             Msg input = Msg.builder().role(MsgRole.USER).textContent("new").build();
 
-            assertFalse(manager.checkAndClearShutdownInterruptedForState(state, List.of(input)));
+            assertFalse(manager.matchesShutdownInputs(state, List.of(input)));
+            assertTrue(state.isShutdownInterrupted());
+            manager.checkAndClearShutdownInterruptedForState(state);
             assertFalse(state.isShutdownInterrupted());
             assertNull(state.getShutdownInputMessageIds());
         }
