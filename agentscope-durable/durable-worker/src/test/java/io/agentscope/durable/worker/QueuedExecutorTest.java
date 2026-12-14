@@ -40,6 +40,9 @@ import io.agentscope.durable.DurableTypes.ExecutionReconciliation;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionResult;
 import io.agentscope.durable.DurableTypes.ExecutionState;
+import io.agentscope.durable.DurableTypes.Failure;
+import io.agentscope.durable.DurableTypes.Lease;
+import io.agentscope.durable.DurableTypes.RecoveryPolicy;
 import io.agentscope.durable.DurableTypes.RunStepRef;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.SessionSpec;
@@ -212,35 +215,125 @@ class QueuedExecutorTest {
         }
     }
 
+    private Lease claimTools(SessionBackend backend, List<ToolCall> calls) {
+        backend.create(
+                new SessionSpec(
+                        request.session(),
+                        new ThreadBinding("independent-harness", "v1", "1"),
+                        DurableJson.value(null)));
+        backend.submit(request.thread(), "input", DurableJson.value("input"));
+        var brain = backend.claim(request.thread(), "brain", Duration.ofSeconds(30)).orElseThrow();
+        backend.commit(
+                brain,
+                new Commit(
+                        "intent",
+                        0,
+                        DurableJson.value("native-private"),
+                        calls,
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        TurnStatus.WAITING,
+                        null,
+                        null,
+                        null));
+        return backend.claim(request.thread(), "dispatch", Duration.ofSeconds(30)).orElseThrow();
+    }
+
+    @Test
+    void exhaustedRecoveryStillDrivesDirectToolsUntilOnlyEventDrivenWorkRemains() {
+        try (var records = open(directory.resolve("mixed.db"))) {
+            var backend = new TransactionalSessionBackend(records);
+            var direct = new ToolCall("other", "direct", "lookup", DurableJson.value(Map.of()));
+            var lease = claimTools(backend, List.of(request.call(), direct));
+            var tools = backend.frame(lease).tools();
+            var remote =
+                    tools.stream()
+                            .filter(t -> t.request().call().executor().equals("hands"))
+                            .findFirst()
+                            .orElseThrow()
+                            .request();
+            var local =
+                    tools.stream()
+                            .filter(t -> t.request().call().executor().equals("direct"))
+                            .findFirst()
+                            .orElseThrow()
+                            .request();
+            var queue =
+                    singleQueue("hands", records, backend, ignored -> {}, Duration.ofSeconds(5));
+            queue.stageBatch(lease, List.of(remote));
+            backend.beginDispatch(lease, local.executionId());
+            backend.recordFailure(lease, new Failure(false, "stopped", RecoveryPolicy.defaults()));
+            backend.release(lease, Duration.ZERO);
+            var stop =
+                    backend.claim(request.thread(), "stop", Duration.ofSeconds(30)).orElseThrow();
+            queue.stageCancellation(stop, remote);
+            backend.release(stop, Duration.ZERO);
+            var check =
+                    backend.claim(request.thread(), "direct", Duration.ofSeconds(30)).orElseThrow();
+            var cancelled = new ExecutionResult(ExecutionState.CANCELLED, null, null, null);
+            backend.acceptResult(check, local.executionId(), cancelled);
+            backend.release(check, Duration.ZERO);
+            assertTrue(backend.dispatchSchedule(request.thread()).isEmpty());
+            queue.receive(ExecutionMessages.event(remote, 1, cancelled));
+            var finalLease =
+                    backend.claim(request.thread(), "settle", Duration.ofSeconds(30)).orElseThrow();
+            assertFalse(backend.frame(finalLease).turn().recovery().retryAllowed());
+        }
+    }
+
+    @Test
+    void onlyCommittedCancellationParksTheTurnAndSurvivesALostFirstSend() throws Exception {
+        try (var records = open(directory.resolve("cancel.db"))) {
+            var backend = new TransactionalSessionBackend(records);
+            var brain = claimTools(backend, List.of(request.call()));
+            var admitted = backend.frame(brain).tools().get(0).request();
+            var sent = new ArrayList<Command>();
+            var queue = singleQueue("hands", records, backend, sent::add, Duration.ofMillis(1));
+            queue.stageBatch(brain, List.of(admitted));
+            backend.release(brain, Duration.ZERO);
+            backend.cancel(request.thread(), brain.turnId(), "cancel");
+            var stop =
+                    backend.claim(request.thread(), "stop", Duration.ofSeconds(30)).orElseThrow();
+            assertThrows(
+                    IllegalStateException.class,
+                    () ->
+                            backend.stageExecutionCancellation(
+                                    stop,
+                                    admitted,
+                                    tx -> {
+                                        throw new IllegalStateException("rollback");
+                                    }));
+            backend.release(stop, Duration.ZERO);
+            var next =
+                    backend.claim(request.thread(), "replacement", Duration.ofSeconds(30))
+                            .orElseThrow();
+            assertEquals(
+                    DurableException.Code.FENCED,
+                    assertThrows(
+                                    DurableException.class,
+                                    () -> queue.stageCancellation(stop, admitted))
+                            .code());
+            var command = queue.stageCancellation(next, admitted);
+            assertEquals(Kind.CANCEL, command.kind());
+            backend.release(next, Duration.ZERO);
+            assertTrue(backend.dispatchSchedule(request.thread()).isEmpty());
+            // Simulate process loss after staging but before publication.
+            var replacement =
+                    singleQueue("hands", records, backend, sent::add, Duration.ofMillis(1));
+            TimeUnit.MILLISECONDS.sleep(10);
+            replacement.tick(error -> fail(error));
+            assertTrue(sent.contains(command));
+            replacement.acknowledgeCancellation(command);
+            assertTrue(backend.dispatchSchedule(request.thread()).isEmpty());
+        }
+    }
+
     @Test
     void verifiedUnknownOutcomeFlowsThroughTheOriginalOutboxAndResultApplication() {
         try (var records = open(directory.resolve("reconciliation.db"))) {
             var backend = new TransactionalSessionBackend(records);
-            backend.create(
-                    new SessionSpec(
-                            request.session(),
-                            new ThreadBinding("independent-harness", "v1", "1"),
-                            DurableJson.value(null)));
-            var turn = backend.submit(request.thread(), "input", DurableJson.value("input"));
-            var brain =
-                    backend.claim(request.thread(), "brain", Duration.ofSeconds(30)).orElseThrow();
-            backend.commit(
-                    brain,
-                    new Commit(
-                            "intent",
-                            0,
-                            DurableJson.value("native-private"),
-                            List.of(request.call()),
-                            List.of(),
-                            List.of(),
-                            List.of(),
-                            TurnStatus.WAITING,
-                            null,
-                            null,
-                            null));
-            brain =
-                    backend.claim(request.thread(), "dispatch", Duration.ofSeconds(30))
-                            .orElseThrow();
+            var brain = claimTools(backend, List.of(request.call()));
             var admitted = backend.frame(brain).tools().get(0).request();
             backend.beginDispatch(brain, admitted.executionId());
             backend.release(brain, Duration.ZERO);
@@ -323,7 +416,7 @@ class QueuedExecutorTest {
                             reconciled.result(),
                             null));
             assertEquals(
-                    TurnStatus.SUCCEEDED, backend.turn(admitted.thread(), turn.turnId()).status());
+                    TurnStatus.SUCCEEDED, backend.turn(admitted.thread(), brain.turnId()).status());
             assertTrue(backend.execution(admitted.thread(), admitted.executionId()).applied());
         }
     }
