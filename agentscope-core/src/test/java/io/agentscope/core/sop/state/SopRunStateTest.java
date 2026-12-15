@@ -20,6 +20,7 @@ import static io.agentscope.core.sop.state.SopPhase.COMPLETED;
 import static io.agentscope.core.sop.state.SopPhase.FAILED;
 import static io.agentscope.core.sop.state.SopPhase.PENDING;
 import static io.agentscope.core.sop.state.SopPhase.RUNNING;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -44,6 +45,8 @@ import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class SopRunStateTest {
 
@@ -190,6 +193,9 @@ class SopRunStateTest {
         AnnotatedStep step = new AnnotatedStep();
         step.revision = 1L;
         step.progress = 0.12345f;
+        step.samples = Map.of("progress", List.of(0.12345f));
+        step.token = new byte[] {1, 2, 3};
+        step.score = new BigDecimal("100.00");
         SopRunState run = new SopRunState(List.of(), List.of(step));
         SopRunState fromDocument =
                 codec.convertValue(codec.convertValue(run, Map.class), SopRunState.class);
@@ -197,6 +203,65 @@ class SopRunStateTest {
         assertEquals(run, fromDocument);
         assertEquals(fromDocument, fromJson);
         assertEquals(fromDocument.hashCode(), fromJson.hashCode());
+        AnnotatedStep restored = codec.convertValue(fromJson.steps().get(0), AnnotatedStep.class);
+        assertEquals(step.samples, restored.samples);
+        assertArrayEquals(step.token, restored.token);
+        assertEquals(step.score, restored.score);
+    }
+
+    @Test
+    void fileListStoreDetectsSameLengthBinaryAndPreciseDecimalEdits(@TempDir Path root) {
+        var store = new JsonFileAgentStateStore(root);
+        AnnotatedStep step = new AnnotatedStep();
+        step.token = new byte[] {1, 2, 3};
+        step.score = new BigDecimal("1.000000000000000001");
+        var runs = List.of(new SopRunState(List.of(), List.of(step)));
+        store.save("alice", "session", "reports", runs);
+
+        step.token = new byte[] {3, 2, 1};
+        store.save("alice", "session", "reports", runs);
+        var updated = store.getList("alice", "session", "reports", SopRunState.class);
+        assertArrayEquals(
+                step.token,
+                codec.convertValue(updated.get(0).steps().get(0), AnnotatedStep.class).token);
+
+        step.score = new BigDecimal("1.000000000000000002");
+        store.save("alice", "session", "reports", runs);
+        var saved = store.getList("alice", "session", "reports", SopRunState.class);
+        assertEquals(
+                step.score,
+                codec.convertValue(saved.get(0).steps().get(0), AnnotatedStep.class).score);
+        assertEquals(runs, saved);
+        assertEquals(runs.hashCode(), saved.hashCode());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void fileListStoreSavesEditedRangesEvenWhenAppending(boolean append, @TempDir Path root) {
+        var store = new JsonFileAgentStateStore(root);
+        RangeStep step = new RangeStep();
+        step.end = 1;
+        SopRunState run = new SopRunState(List.of(), List.of(step));
+        store.save("alice", "session", "reports", List.of(run));
+
+        // These two ranges have the same Map.hashCode() for their extension fields.
+        step.start = 1;
+        step.end = 2;
+        var runs = append ? List.of(run, new SopRunState(List.of(), List.of())) : List.of(run);
+        store.save("alice", "session", "reports", runs);
+
+        var saved =
+                new JsonFileAgentStateStore(root)
+                        .getList("alice", "session", "reports", SopRunState.class);
+        RangeStep restored = codec.convertValue(saved.get(0).steps().get(0), RangeStep.class);
+        assertEquals(1, restored.start);
+        assertEquals(2, restored.end);
+        assertEquals(runs, saved);
+    }
+
+    static class RangeStep extends SopStepRunState {
+        public int start;
+        public int end;
     }
 
     static class AnnotatedStep extends SopStepRunState {
@@ -204,5 +269,7 @@ class SopRunStateTest {
         public long revision;
         public BigDecimal score;
         public float progress;
+        public Map<String, List<Float>> samples;
+        public byte[] token;
     }
 }

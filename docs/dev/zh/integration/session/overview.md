@@ -36,6 +36,8 @@ BaseStore 能保存文件，也不等于具备日志要求的 CAS 和 writer fen
 | `JdbcAgentStateStore` | `agentscope-extensions-jdbc` | [已有数据库的场景](/dev/zh/integration/distributed/jdbc) |
 | `OssAgentStateStore` | `agentscope-extensions-oss` | [阿里云生态](/dev/zh/integration/distributed/oss) |
 
+使用增量保存的后端会根据列表中已有元素的 JSON 内容判断是否需要重写。升级后首次保存旧列表时，后端可能会完整重写一次。已有数据无需手动迁移。
+
 ## 单独配置
 
 ```java

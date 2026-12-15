@@ -594,7 +594,9 @@ System.out.println(weather.temperature());   // "18°C"
 
 结构化输出与工具可以同时使用——智能体会先调用工具完成任务，最后以指定 schema 输出最终结果。
 
-当[外部执行工具](#外部工具执行)需要调用方提供结果时，结构化输出调用也会以 `GenerateReason.TOOL_SUSPENDED` 暂停。此时返回的消息包含待完成的工具调用，尚无结构化数据。请在下一次 `call` 或 `streamEvents` 中提交匹配的 `ToolResultBlock`，并沿用同一会话和输出类或 schema。智能体生成最终答案后，再通过 `getStructuredData` 读取结果；暂停本身不会触发降级或重复请求模型。
+等待[用户确认](#用户确认)或[外部工具执行](#外部工具执行)时，结构化输出调用会暂停，原因分别为 `GenerateReason.PERMISSION_ASKING` 和 `GenerateReason.TOOL_SUSPENDED`。此时返回的消息包含待完成的工具调用，尚无结构化答案。暂停本身不会触发降级或重复请求模型。
+
+恢复时沿用同一会话和输出类或 schema。在下一次 `call` 或 `streamEvents` 中，通过消息元数据提交匹配的 `ConfirmResult`，或通过工具消息提交匹配的 `ToolResultBlock`。智能体生成最终答案后，再通过 `getStructuredData` 读取结果。
 
 ### 工作原理
 
@@ -652,6 +654,42 @@ JsonNode schema = om.readTree("""
 
 Msg result = agent.call(List.of(new UserMessage("分析这段评论的情感")), schema).block();
 ```
+
+### 获取 SOP 步骤的交付内容或验收结果
+
+在标准操作流程（SOP）的步骤中，可以用 `SopAgent.from(agent)` 调用已有的 `ReActAgent`。向 `streamEvents` 传入本次输入、Java 输出类或 `JsonNode` 格式的 schema，以及 `RuntimeContext`。下面的命令行示例从返回的 `Flux<AgentEvent>` 中读取执行方的交付内容。智能体可能在交付前暂停，因此读取前要先检查是否已有结构化数据。
+
+```java
+import io.agentscope.core.event.AgentResultEvent;
+import io.agentscope.core.message.UserMessage;
+import io.agentscope.core.sop.Handover;
+import io.agentscope.core.sop.SopAgent;
+import io.agentscope.core.sop.SopInput;
+import java.util.List;
+
+SopAgent executor = SopAgent.from(agent);
+var input = new SopInput.Messages(List.of(new UserMessage("为下一步起草一份审核清单。")));
+executor.streamEvents(input, Handover.class, ctx)
+        .doOnNext(event -> {
+            if (event instanceof AgentResultEvent result
+                    && result.getResult().hasStructuredData()) {
+                Handover work = result.getResult().getStructuredData(Handover.class);
+                System.out.println(work.handover());
+            }
+        })
+        .blockLast();
+```
+
+调用验收方时，传入 `Verdict.class`，再通过 `verdict.passed()` 和 `verdict.message()` 读取验收结果和说明。验收结果必填，说明默认为空字符串。
+
+恢复执行时，沿用同一用户、会话和输出类或 schema，再次调用 `streamEvents`。回复列表不能为空，工具调用 ID 必须匹配本轮待处理的请求。即使后续轮次复用了同一个 ID，也要单独处理新请求。
+
+- 用 `new SopInput.Confirmations(confirmResults)` 传入[用户确认结果](#用户确认)。可以调整参数，但要保留原工具名。
+- 用 `new SopInput.ExternalResults(executionResults)` 传入[外部工具执行结果](#外部工具执行)。如果提供工具名，必须与原请求一致。暂停标记不能作为执行结果提交。
+
+如果模型返回的原生结构化输出不是有效 JSON，智能体会保留工具结果，重新生成答案。中断或停止请求不会触发这次重试。如果工具已执行成功，但最终答案校验抛出异常，智能体会先保存已处理的回复和工具结果，再返回错误。保存成功后，重复提交同一份回复会被拒绝。
+
+如需中断该会话中正在执行的调用，传入 `new SopInput.Interrupt()` 并订阅返回的事件流。此时智能体会收到中断信号，不会开始新一轮对话。
 
 ## 更多能力
 

@@ -595,7 +595,9 @@ System.out.println(weather.temperature());   // "18°C"
 
 Structured output works alongside tools — the agent can call tools to gather information first, then emit the final result in the specified schema.
 
-When an [external-execution tool](#external-tool-execution) needs a result from the caller, a structured-output call can pause with `GenerateReason.TOOL_SUSPENDED`. This message contains the pending tool calls and has no structured data yet. Submit matching `ToolResultBlock`s through the next `call` or `streamEvents`, using the same session and output class or schema. Read `getStructuredData` after the agent produces its final answer; the pause itself does not trigger a fallback or repeat the model request.
+A structured-output call can pause for [user confirmation](#user-confirmation) (`GenerateReason.PERMISSION_ASKING`) or [external tool execution](#external-tool-execution) (`GenerateReason.TOOL_SUSPENDED`). The message contains pending tool calls without a structured answer. The pause does not trigger a fallback or repeat the model request.
+
+Resume with the same session and output class or schema. In the next `call` or `streamEvents`, send matching `ConfirmResult`s in message metadata or `ToolResultBlock`s in a tool message. Read `getStructuredData` once the agent produces its final answer.
 
 ### How it works
 
@@ -653,6 +655,42 @@ JsonNode schema = om.readTree("""
 
 Msg result = agent.call(List.of(new UserMessage("Analyze the sentiment of this review")), schema).block();
 ```
+
+### Get a handover or verdict for an SOP step
+
+Use `SopAgent.from(agent)` to call an existing `ReActAgent` from a standard operating procedure (SOP) step. Pass the input, a Java output class or `JsonNode` schema, and a `RuntimeContext` to `streamEvents`. This CLI example reads the executor's handover from the returned `Flux<AgentEvent>`. It checks for structured data because the agent can pause before producing a handover.
+
+```java
+import io.agentscope.core.event.AgentResultEvent;
+import io.agentscope.core.message.UserMessage;
+import io.agentscope.core.sop.Handover;
+import io.agentscope.core.sop.SopAgent;
+import io.agentscope.core.sop.SopInput;
+import java.util.List;
+
+SopAgent executor = SopAgent.from(agent);
+var input = new SopInput.Messages(List.of(new UserMessage("Draft a review checklist for the next step.")));
+executor.streamEvents(input, Handover.class, ctx)
+        .doOnNext(event -> {
+            if (event instanceof AgentResultEvent result
+                    && result.getResult().hasStructuredData()) {
+                Handover work = result.getResult().getStructuredData(Handover.class);
+                System.out.println(work.handover());
+            }
+        })
+        .blockLast();
+```
+
+For a verifier, request `Verdict.class` and read `verdict.passed()` and `verdict.message()`. The decision is required. The message defaults to an empty string.
+
+To resume, call `streamEvents` with the same user, session and output class or schema. Supply a nonempty list and match the tool call IDs to pending requests in the current round. If a later round reuses an ID, handle the new request separately.
+
+- Pass `new SopInput.Confirmations(confirmResults)` for [user decisions](#user-confirmation). You can adjust the arguments but must keep the original tool name.
+- Pass `new SopInput.ExternalResults(executionResults)` for [external tool results](#external-tool-execution). If you supply a tool name, it must match the request. A suspension marker cannot serve as a result.
+
+If the model returns invalid JSON in native structured output, the agent keeps completed tool results and retries answer generation. Interrupts and stop requests do not trigger this retry. If the final answer check throws after a tool succeeds, the agent saves the consumed reply and tool result before returning the error. Once saved, the same reply cannot be submitted again.
+
+To interrupt an active call in that session, pass `new SopInput.Interrupt()` and subscribe to the returned stream. This signals the original call without starting another turn.
 
 ## More capabilities
 

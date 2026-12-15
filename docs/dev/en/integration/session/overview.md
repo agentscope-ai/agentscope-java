@@ -36,6 +36,8 @@ A file-capable BaseStore does not necessarily provide the journal CAS and fencin
 | `JdbcAgentStateStore` | `agentscope-extensions-jdbc` | [Existing database infrastructure](/dev/en/integration/distributed/jdbc) |
 | `OssAgentStateStore` | `agentscope-extensions-oss` | [Alibaba Cloud ecosystem](/dev/en/integration/distributed/oss) |
 
+Stores that support incremental appends check the JSON content of existing entries for changes. The first save after an upgrade may rewrite an existing list once. No manual migration is required.
+
 ## Standalone Configuration
 
 ```java

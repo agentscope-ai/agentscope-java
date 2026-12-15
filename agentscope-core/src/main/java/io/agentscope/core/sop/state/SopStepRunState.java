@@ -21,11 +21,7 @@ import com.fasterxml.jackson.annotation.JsonSetter;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.databind.DeserializationContext;
-import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonDeserializer;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.ObjectReader;
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.Msg;
@@ -52,7 +48,7 @@ public class SopStepRunState {
     @JsonAnyGetter
     @JsonAnySetter
     @JsonDeserialize(contentUsing = ExtraFieldReader.class)
-    private final Map<String, JsonNode> extraFields = new LinkedHashMap<>();
+    private final Map<String, Object> extraFields = new LinkedHashMap<>();
 
     public SopPhase getPhase() {
         return phase;
@@ -97,7 +93,7 @@ public class SopStepRunState {
         results.forEach(this::addVerification);
     }
 
-    private Map<String, JsonNode> extraProperties() {
+    private Map<String, Object> extraProperties() {
         if (getClass() == SopStepRunState.class) {
             return extraFields;
         }
@@ -105,24 +101,49 @@ public class SopStepRunState {
         return JsonUtils.getJsonCodec().convertValue(this, SopStepRunState.class).extraFields;
     }
 
-    /** Preserve numeric precision until the step type is known, across JSON and document stores. */
-    private static final class ExtraFieldReader extends JsonDeserializer<JsonNode> {
-        private static final ObjectReader READER =
-                new ObjectMapper()
-                        .readerFor(JsonNode.class)
-                        .with(
-                                DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS,
-                                DeserializationFeature.USE_BIG_INTEGER_FOR_INTS);
-
+    /**
+     * Keep the same values for JSON files and in-memory conversions, including nested fields.
+     * List stores need content hashes even for equal-length binary data and precise decimals.
+     */
+    private static final class ExtraFieldReader extends JsonDeserializer<Object> {
         @Override
-        public JsonNode deserialize(JsonParser parser, DeserializationContext context)
+        public Object deserialize(JsonParser parser, DeserializationContext context)
                 throws IOException {
-            // Document stores may supply a Float. Widening it to double changes its JSON value.
-            if (parser.hasToken(JsonToken.VALUE_NUMBER_FLOAT)
-                    && parser.getNumberType() == JsonParser.NumberType.FLOAT) {
-                return context.getNodeFactory().numberNode(new BigDecimal(parser.getText()));
-            }
-            return READER.readValue(parser);
+            return switch (parser.currentToken()) {
+                case START_OBJECT -> {
+                    Map<String, Object> fields = new LinkedHashMap<>();
+                    String name;
+                    while ((name = parser.nextFieldName()) != null) {
+                        parser.nextToken();
+                        fields.put(name, deserialize(parser, context));
+                    }
+                    yield fields;
+                }
+                case START_ARRAY -> {
+                    List<Object> items = new ArrayList<>();
+                    while (parser.nextToken() != JsonToken.END_ARRAY) {
+                        items.add(deserialize(parser, context));
+                    }
+                    yield items;
+                }
+                case VALUE_EMBEDDED_OBJECT -> {
+                    Object value = parser.getEmbeddedObject();
+                    yield value instanceof byte[] bytes
+                            ? context.getBase64Variant().encode(bytes, false)
+                            : value;
+                }
+                case VALUE_NUMBER_INT -> parser.getBigIntegerValue();
+                case VALUE_NUMBER_FLOAT -> {
+                    // Jackson writes non-finite values as strings.
+                    if (parser.isNaN()) {
+                        yield parser.getText();
+                    }
+                    // Widening a Float to double changes its JSON value.
+                    BigDecimal value = new BigDecimal(parser.getText());
+                    yield value.scale() == 0 ? value.toBigIntegerExact() : value;
+                }
+                default -> context.readValue(parser, Object.class);
+            };
         }
     }
 

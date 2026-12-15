@@ -56,6 +56,17 @@ class ListHashUtilTest {
     }
 
     @Test
+    void detectsEditsEvenWhenTheStatesHaveTheSameJavaHashCode() {
+        record Entry(String value) implements State {}
+        var first = new Entry("Aa");
+        var replacement = new Entry("BB");
+        assertEquals(first.hashCode(), replacement.hashCode());
+        String stored = ListHashUtil.computeHash(List.of(first));
+        assertTrue(ListHashUtil.needsFullRewrite(List.of(replacement), stored, 1));
+        assertTrue(ListHashUtil.needsFullRewrite(List.of(replacement, first), stored, 1));
+    }
+
+    @Test
     void testComputeHashListModifiedDifferentHash() {
         List<Msg> list = createMsgList(5);
 

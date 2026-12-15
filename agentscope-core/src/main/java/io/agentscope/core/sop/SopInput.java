@@ -34,6 +34,9 @@ public sealed interface SopInput {
     record Confirmations(List<ConfirmResult> results) implements SopInput {
         public Confirmations {
             results = List.copyOf(results);
+            if (results.isEmpty()) {
+                throw new IllegalArgumentException("At least one confirmation is required");
+            }
         }
     }
 
@@ -41,6 +44,12 @@ public sealed interface SopInput {
     record ExternalResults(List<ToolResultBlock> results) implements SopInput {
         public ExternalResults {
             results = List.copyOf(results);
+            if (results.isEmpty()) {
+                throw new IllegalArgumentException("At least one external tool result is required");
+            }
+            if (results.stream().anyMatch(ToolResultBlock::isSuspended)) {
+                throw new IllegalArgumentException("A suspended tool has no external result yet");
+            }
         }
     }
 
