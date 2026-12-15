@@ -18,6 +18,7 @@ package io.agentscope.core.tool;
 import io.agentscope.core.model.ToolSchema;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
 
@@ -100,11 +101,13 @@ class ToolSchemaProvider {
                             .description(tool.getDescription())
                             .parameters(registered.getExtendedParameters())
                             .strict(tool.getStrict())
+                            .deferLoading(tool.getDeferLoading())
                             .outputSchema(tool.getOutputSchema())
                             .build();
             schemas.add(schema);
         }
 
+        schemas.sort(Comparator.comparing(ToolSchema::getName));
         return schemas;
     }
 }

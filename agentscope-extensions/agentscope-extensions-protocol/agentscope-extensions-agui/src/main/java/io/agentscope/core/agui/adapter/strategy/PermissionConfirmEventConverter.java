@@ -25,7 +25,9 @@ import static io.agentscope.core.agui.AguiInterruptConstants.TOOL_CALL_INTERRUPT
 
 import io.agentscope.core.agui.event.AguiEvent;
 import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.event.ConfirmResult;
 import io.agentscope.core.event.RequireUserConfirmEvent;
+import io.agentscope.core.event.UserConfirmResultEvent;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.util.JsonUtils;
 import java.util.LinkedHashMap;
@@ -52,6 +54,10 @@ import java.util.Set;
  * non-null. This matters because {@code ReActAgent.applyConfirmResults} fully replaces the stored
  * {@code ToolUseBlock}, and tool-input validation reads {@code content} directly with no fallback to
  * {@code input}; a null content would fail the resume with {@code argument "content" is null}.
+ *
+ * <p>{@link UserConfirmResultEvent} silently adopts the validated tool-call ids so the new run
+ * can deliver their results without replaying the previous run's tool-call events. Core emits
+ * this event after validating the confirmation against its pending tool calls.
  */
 final class PermissionConfirmEventConverter implements AgentEventConverter {
 
@@ -68,17 +74,31 @@ final class PermissionConfirmEventConverter implements AgentEventConverter {
                                     "type",
                                     "object",
                                     "description",
-                                    "Full replacement of the tool args. Not merged.")),
+                                    "Full replacement of the tool args. Not merged."),
+                            "reason",
+                            Map.of(
+                                    "type",
+                                    "string",
+                                    "description",
+                                    "Optional explanation supplied when the tool call is denied.")),
                     "required",
                     List.of("approved"));
 
     @Override
     public Set<Class<? extends AgentEvent>> eventTypes() {
-        return Set.of(RequireUserConfirmEvent.class);
+        return Set.of(RequireUserConfirmEvent.class, UserConfirmResultEvent.class);
     }
 
     @Override
     public void convert(AgentEvent event, AguiStreamContext context) {
+        if (event instanceof UserConfirmResultEvent resultEvent) {
+            for (ConfirmResult result : resultEvent.getConfirmResults()) {
+                if (result.getToolCall() != null) {
+                    context.adoptToolCall(result.getToolCall().getId());
+                }
+            }
+            return;
+        }
         RequireUserConfirmEvent confirmEvent = (RequireUserConfirmEvent) event;
         String replyId = confirmEvent.getReplyId();
 

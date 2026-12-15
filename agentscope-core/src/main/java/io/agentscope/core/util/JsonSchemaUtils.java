@@ -27,6 +27,7 @@ import com.github.victools.jsonschema.generator.SchemaVersion;
 import com.github.victools.jsonschema.module.jackson.JacksonModule;
 import com.github.victools.jsonschema.module.jackson.JacksonOption;
 import io.agentscope.core.tool.ToolSchemaModule;
+import java.lang.reflect.Method;
 import java.lang.reflect.Type;
 import java.util.Map;
 
@@ -53,6 +54,10 @@ import java.util.Map;
  *   <li>{@code @JsonClassDescription(...)} - add class description</li>
  * </ul>
  *
+ * <p>All public methods are thread-safe. Schema generation through the shared victools
+ * {@code SchemaGenerator} is serialized by an internal lock, because the generator itself
+ * is not designed for concurrent use.</p>
+ *
  * @hidden
  */
 public class JsonSchemaUtils {
@@ -60,6 +65,17 @@ public class JsonSchemaUtils {
     private static final boolean PROPERTY_REQUIRED_BY_DEFAULT = false;
 
     private static final SchemaGenerator schemaGenerator;
+
+    // Victools 4 and 5 have identical parameters but their return types belong to
+    // different Jackson packages. Resolve by parameters once, without linking either node ABI.
+    private static final Method GENERATE_SCHEMA;
+
+    /**
+     * Guards the shared victools {@link SchemaGenerator}, which is not thread-safe: its
+     * JacksonModule keeps an unsynchronized introspection cache, so concurrent schema
+     * generation must be serialized.
+     */
+    private static final Object SCHEMA_LOCK = new Object();
 
     static {
         // JacksonModule to support @JsonProperty, @JsonPropertyDescription annotations
@@ -81,6 +97,12 @@ public class JsonSchemaUtils {
                         .without(Option.SCHEMA_VERSION_INDICATOR);
         SchemaGeneratorConfig config = configBuilder.build();
         schemaGenerator = new SchemaGenerator(config);
+        try {
+            GENERATE_SCHEMA =
+                    SchemaGenerator.class.getMethod("generateSchema", Type.class, Type[].class);
+        } catch (NoSuchMethodException ex) {
+            throw new ExceptionInInitializerError(ex);
+        }
     }
 
     /**
@@ -94,13 +116,7 @@ public class JsonSchemaUtils {
      *                          configuration issues, or other processing errors
      */
     public static Map<String, Object> generateSchemaFromClass(Class<?> clazz) {
-        try {
-            JsonNode schemaNode = schemaGenerator.generateSchema(clazz);
-            return JsonUtils.getJsonCodec()
-                    .convertValue(schemaNode, new TypeReference<Map<String, Object>>() {});
-        } catch (Exception e) {
-            throw new RuntimeException("Failed to generate JSON schema for " + clazz.getName(), e);
-        }
+        return generateSchemaFromType(clazz);
     }
 
     /**
@@ -130,9 +146,13 @@ public class JsonSchemaUtils {
      */
     public static Map<String, Object> generateSchemaFromType(Type type) {
         try {
-            JsonNode schemaNode = schemaGenerator.generateSchema(type);
+            Object schema;
+            synchronized (SCHEMA_LOCK) {
+                schema = GENERATE_SCHEMA.invoke(schemaGenerator, type, new Type[0]);
+            }
+            if (schema instanceof JsonNode node) return generateSchemaFromJsonNode(node);
             return JsonUtils.getJsonCodec()
-                    .convertValue(schemaNode, new TypeReference<Map<String, Object>>() {});
+                    .fromJson(schema.toString(), new TypeReference<Map<String, Object>>() {});
         } catch (Exception e) {
             throw new RuntimeException(
                     "Failed to generate JSON schema for " + type.getTypeName(), e);

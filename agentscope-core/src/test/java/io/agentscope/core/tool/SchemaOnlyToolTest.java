@@ -23,6 +23,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ToolSchema;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
@@ -72,6 +74,21 @@ class SchemaOnlyToolTest {
         assertNotNull(schemaOnlyTool.getParameters());
         assertEquals("object", schemaOnlyTool.getParameters().get("type"));
         assertEquals(Boolean.TRUE, schemaOnlyTool.getStrict());
+    }
+
+    @Test
+    @DisplayName("Should preserve deferLoading when creating from ToolSchema")
+    void testDeferLoadingPreservedFromToolSchema() {
+        ToolSchema deferredSchema =
+                ToolSchema.builder()
+                        .name("deferred_query_database")
+                        .description("Query an external database")
+                        .parameters(Map.of("type", "object"))
+                        .deferLoading(true)
+                        .build();
+
+        SchemaOnlyTool tool = new SchemaOnlyTool(deferredSchema);
+        assertEquals(Boolean.TRUE, tool.getDeferLoading());
     }
 
     @Test
@@ -160,6 +177,20 @@ class SchemaOnlyToolTest {
     }
 
     @Test
+    @DisplayName("Should support deferLoading configuration via 5-arg constructor")
+    void testDeferLoadingConfiguration() {
+        Map<String, Object> params =
+                Map.of("type", "object", "properties", Map.of("id", Map.of("type", "integer")));
+
+        SchemaOnlyTool deferredTool =
+                new SchemaOnlyTool("get_user", "Get user", params, null, true);
+        assertEquals(Boolean.TRUE, deferredTool.getDeferLoading());
+
+        SchemaOnlyTool unspecifiedTool = new SchemaOnlyTool("get_user", "Get user", params, null);
+        assertNull(unspecifiedTool.getDeferLoading());
+    }
+
+    @Test
     @DisplayName("Should defensively copy parameters map to prevent external mutations")
     void testDefensiveCopyOfParameters() {
         Map<String, Object> originalParams = new java.util.HashMap<>();
@@ -180,6 +211,35 @@ class SchemaOnlyToolTest {
 
         // Verify exactly the expected entries are in the tool's parameters
         assertEquals(2, toolParams.size(), "Tool should have only the original 2 entries");
+    }
+
+    @Test
+    @DisplayName("Should preserve parameter order when copying a ToolSchema")
+    void testParameterOrderPreservedFromToolSchema() {
+        Map<String, Object> properties = new LinkedHashMap<>();
+        properties.put("zeta", Map.of("type", "string"));
+        properties.put("alpha", Map.of("type", "integer"));
+
+        Map<String, Object> parameters = new LinkedHashMap<>();
+        parameters.put("type", "object");
+        parameters.put("properties", properties);
+        parameters.put("required", List.of("zeta"));
+
+        ToolSchema schema =
+                ToolSchema.builder()
+                        .name("ordered_query")
+                        .description("Ordered query")
+                        .parameters(parameters)
+                        .build();
+
+        SchemaOnlyTool tool = new SchemaOnlyTool(schema);
+
+        assertEquals(
+                List.of("type", "properties", "required"),
+                new ArrayList<>(tool.getParameters().keySet()));
+        assertEquals(
+                List.of("zeta", "alpha"),
+                new ArrayList<>(((Map<?, ?>) tool.getParameters().get("properties")).keySet()));
     }
 
     @Test

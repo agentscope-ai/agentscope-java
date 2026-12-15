@@ -17,6 +17,9 @@ package io.agentscope.extensions.sandbox.kubernetes;
 
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.extensions.sandbox.kubernetes.client.Sandbox;
+import io.agentscope.extensions.sandbox.kubernetes.client.SandboxClient;
+import io.agentscope.extensions.sandbox.kubernetes.client.exceptions.SandboxCreationException;
+import io.agentscope.extensions.sandbox.kubernetes.client.exceptions.SandboxRequestException;
 import io.agentscope.extensions.sandbox.kubernetes.client.model.ExecutionResult;
 import io.agentscope.harness.agent.sandbox.AbstractBaseSandbox;
 import io.agentscope.harness.agent.sandbox.ExecResult;
@@ -27,6 +30,7 @@ import io.agentscope.harness.agent.sandbox.WorkspaceMountSupport;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.time.Duration;
+import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -52,58 +56,186 @@ public class KubernetesSandbox extends AbstractBaseSandbox implements SandboxFil
     private static final String TMP_DIR_REL = ".agentscope-tmp";
 
     private final KubernetesSandboxState k8sState;
-    private final Sandbox sdkSandbox;
+    private final SandboxClient sdkClient;
+    private Sandbox sdkSandbox;
+    private String claimCreatedDuringStart;
+    private boolean prepareAttempted;
+    private SandboxCreationException initialCreationFailure;
 
     public KubernetesSandbox(KubernetesSandboxState state, Sandbox sdkSandbox) {
+        this(state, null, sdkSandbox, false);
+    }
+
+    KubernetesSandbox(
+            KubernetesSandboxState state,
+            SandboxClient sdkClient,
+            Sandbox sdkSandbox,
+            boolean claimCreatedForInitialStart) {
         super(state);
         this.k8sState = state;
+        this.sdkClient = sdkClient;
         this.sdkSandbox = sdkSandbox;
+        this.claimCreatedDuringStart = claimCreatedForInitialStart ? state.getClaimName() : null;
+    }
+
+    KubernetesSandbox(
+            KubernetesSandboxState state,
+            SandboxClient sdkClient,
+            SandboxCreationException creationFailure) {
+        this(state, sdkClient, creationFailure.getSandbox(), true);
+        this.initialCreationFailure = creationFailure;
+    }
+
+    void deferCreationFailure(Exception failure) {
+        initialCreationFailure = new SandboxCreationException(sdkSandbox, failure);
+    }
+
+    @Override
+    protected void doPrepareSandbox() throws Exception {
+        if (prepareAttempted) {
+            claimCreatedDuringStart = null;
+        }
+        prepareAttempted = true;
+        if (initialCreationFailure != null) {
+            SandboxCreationException failure = initialCreationFailure;
+            initialCreationFailure = null;
+            throw failure;
+        }
+        if (sdkClient != null && !sdkSandbox.isActive()) {
+            sdkSandbox = sdkClient.getSandbox(k8sState.getClaimName(), k8sState.getNamespace());
+            refreshSandboxCoordinates();
+        }
+    }
+
+    void refreshSandboxCoordinates() {
+        k8sState.setSandboxName(sdkSandbox.sandboxId());
+        k8sState.setPodIP(sdkSandbox.getPodIp());
+        try {
+            k8sState.setPodName(sdkSandbox.getPodName());
+        } catch (Exception e) {
+            log.debug("[sandbox-k8s] Could not resolve pod name: {}", e.getMessage());
+        }
+    }
+
+    @Override
+    public void stop() throws Exception {
+        try {
+            super.stop();
+        } catch (Exception e) {
+            try {
+                sdkSandbox.closeConnection();
+            } catch (Exception closeFailure) {
+                e.addSuppressed(closeFailure);
+            }
+            throw e;
+        }
+    }
+
+    @Override
+    public boolean isRunning() {
+        return super.isRunning() && sdkSandbox.isActive();
+    }
+
+    /** Closes this call's local transport while preserving the retained remote claim. */
+    @Override
+    public void onRetained() {
+        sdkSandbox.closeConnection();
+    }
+
+    /** Deletes only a claim returned by the create call associated with the first start. */
+    @Override
+    public void cleanupAfterStartFailure() throws Exception {
+        sdkSandbox.closeConnection();
+        String createdClaim = claimCreatedDuringStart;
+        if (k8sState.isClaimOwned() && createdClaim != null) {
+            terminateClaim(createdClaim);
+            clearDeletedClaim(createdClaim);
+        }
     }
 
     @Override
     public void shutdown() throws Exception {
+        sdkSandbox.closeConnection();
         if (!k8sState.isClaimOwned()) {
             log.debug(
                     "[sandbox-k8s] Claim {} not owned, closing connection only",
                     k8sState.getClaimName());
-            sdkSandbox.closeConnection();
             return;
         }
-        try {
-            sdkSandbox.terminate();
-            log.debug(
-                    "[sandbox-k8s] Terminated claim {} in {}",
-                    k8sState.getClaimName(),
-                    k8sState.getNamespace());
-        } catch (Exception e) {
-            log.warn(
-                    "[sandbox-k8s] Failed to terminate claim {} in {}: {}",
-                    k8sState.getClaimName(),
-                    k8sState.getNamespace(),
-                    e.getMessage());
+        String claimName = k8sState.getClaimName();
+        // Public handles may carry their allocation identity only in the SDK.
+        if (claimName == null || claimName.isBlank()) {
+            claimName = sdkSandbox.claimName();
         }
+        if (claimName == null || claimName.isBlank()) {
+            return;
+        }
+        terminateClaim(claimName);
+        clearDeletedClaim(claimName);
+    }
+
+    private void terminateClaim(String claimName) {
+        sdkSandbox.terminate();
+        log.debug("[sandbox-k8s] Terminated claim {} in {}", claimName, k8sState.getNamespace());
+    }
+
+    private void clearDeletedClaim(String claimName) {
+        String recordedClaim = k8sState.getClaimName();
+        if (recordedClaim == null || recordedClaim.isBlank() || claimName.equals(recordedClaim)) {
+            k8sState.setClaimName(null);
+            k8sState.setSandboxName(null);
+            k8sState.setPodName(null);
+            k8sState.setPodIP(null);
+            markWorkspaceUnready();
+        }
+        if (claimName.equals(claimCreatedDuringStart)) {
+            claimCreatedDuringStart = null;
+        }
+    }
+
+    private void markWorkspaceUnready() {
+        k8sState.setWorkspaceRootReady(false);
+        k8sState.setWorkspaceProjectionHash(null);
     }
 
     @Override
     protected ExecResult doExec(RuntimeContext runtimeContext, String command, int timeoutSeconds)
             throws Exception {
-        String wrapped = "cd " + shellQuote(k8sState.getWorkspaceRoot()) + " && (" + command + ")";
-        ExecutionResult result =
-                sdkSandbox.commands().run(wrapped, Duration.ofSeconds(Math.max(timeoutSeconds, 1)));
+        requireActiveConnection();
+        if (command == null || command.isBlank()) {
+            throw new SandboxException.ExecException(
+                    2, "", "empty command rejected by KubernetesSandbox");
+        }
+        String wrapped =
+                "cd " + shellQuote(k8sState.getWorkspaceRoot()) + " && (\n" + command + "\n)";
+        ExecutionResult result;
+        try {
+            result =
+                    sdkSandbox
+                            .commands()
+                            .run(wrapped, Duration.ofSeconds(Math.max(timeoutSeconds, 1)));
+        } catch (SandboxRequestException e) {
+            if (e.isExecutionOutcomeUnknown()) {
+                throw new SandboxException.ExecStatusUnknownException(e.getMessage(), e);
+            }
+            throw e;
+        }
 
         boolean truncated = false;
         String stdout = result.getStdout() != null ? result.getStdout() : "";
         String stderr = result.getStderr() != null ? result.getStderr() : "";
 
         ExecResult execResult = new ExecResult(result.getExitCode(), stdout, stderr, truncated);
-        if (!execResult.ok()) {
-            throw new SandboxException.ExecException(result.getExitCode(), stdout, stderr);
+        if (result.isTimedOut() || !execResult.ok()) {
+            throw new SandboxException.ExecException(
+                    result.getExitCode(), stdout, stderr, result.isTimedOut());
         }
         return execResult;
     }
 
     @Override
     protected InputStream doPersistWorkspace() throws Exception {
+        requireActiveConnection();
         String root = k8sState.getWorkspaceRoot();
         StringBuilder tarArgs = new StringBuilder();
         // The temp archive may live inside the workspace when the file API is rooted there;
@@ -121,7 +253,7 @@ public class KubernetesSandbox extends AbstractBaseSandbox implements SandboxFil
     }
 
     private InputStream persistViaFileApi(String root, String tarArgs) throws Exception {
-        String tmpRel = TMP_DIR_REL + "/ws-persist-" + sessionHash() + ".tar";
+        String tmpRel = TMP_DIR_REL + "/" + tempArchiveName("ws-persist") + ".tar";
         String tmpAbs = fileApiPath(tmpRel);
         String tarCmd =
                 "mkdir -p "
@@ -162,8 +294,9 @@ public class KubernetesSandbox extends AbstractBaseSandbox implements SandboxFil
 
     @Override
     protected void doHydrateWorkspace(InputStream archive) throws Exception {
+        requireActiveConnection();
         String root = k8sState.getWorkspaceRoot();
-        sdkSandbox.commands().run("mkdir -p " + shellQuote(root));
+        createWorkspaceDirectory(root);
 
         byte[] tarBytes = archive.readAllBytes();
         if (fileApiEnabled()) {
@@ -174,7 +307,7 @@ public class KubernetesSandbox extends AbstractBaseSandbox implements SandboxFil
     }
 
     private void hydrateViaFileApi(String root, byte[] tarBytes) throws Exception {
-        String tmpRel = TMP_DIR_REL + "/ws-hydrate-" + sessionHash() + ".tar";
+        String tmpRel = TMP_DIR_REL + "/" + tempArchiveName("ws-hydrate") + ".tar";
         String tmpAbs = fileApiPath(tmpRel);
         sdkSandbox.files().write(tmpRel, tarBytes);
         try {
@@ -186,7 +319,7 @@ public class KubernetesSandbox extends AbstractBaseSandbox implements SandboxFil
 
     private void hydrateViaExec(String root, byte[] tarBytes) throws Exception {
         String b64 = java.util.Base64.getEncoder().encodeToString(tarBytes);
-        String tmpTar = "/tmp/ws-hydrate-" + sessionHash() + ".tar";
+        String tmpTar = "/tmp/" + tempArchiveName("ws-hydrate") + ".tar";
 
         String writeCmd = "echo '" + b64 + "' | base64 -d > " + tmpTar;
         ExecutionResult writeResult = sdkSandbox.commands().run(writeCmd);
@@ -203,7 +336,7 @@ public class KubernetesSandbox extends AbstractBaseSandbox implements SandboxFil
     }
 
     private void extractArchive(String tarPath, String root) throws Exception {
-        String extractCmd = "tar -xf " + shellQuote(tarPath) + " -C " + shellQuote(root);
+        String extractCmd = "tar -xpf " + shellQuote(tarPath) + " -C " + shellQuote(root);
         ExecutionResult extractResult = sdkSandbox.commands().run(extractCmd);
         if (extractResult.getExitCode() != 0) {
             throw new SandboxException.SandboxRuntimeException(
@@ -225,7 +358,7 @@ public class KubernetesSandbox extends AbstractBaseSandbox implements SandboxFil
 
     @Override
     protected void doSetupWorkspace() throws Exception {
-        sdkSandbox.commands().run("mkdir -p " + shellQuote(k8sState.getWorkspaceRoot()));
+        createWorkspaceDirectory(k8sState.getWorkspaceRoot());
     }
 
     @Override
@@ -245,6 +378,11 @@ public class KubernetesSandbox extends AbstractBaseSandbox implements SandboxFil
         return k8sState.getWorkspaceRoot();
     }
 
+    @Override
+    protected boolean isSandboxAllocationCreatedDuringStart() {
+        return claimCreatedDuringStart != null;
+    }
+
     /**
      * Returns the underlying SDK sandbox handle.
      *
@@ -261,6 +399,7 @@ public class KubernetesSandbox extends AbstractBaseSandbox implements SandboxFil
 
     @Override
     public void uploadFile(String absolutePath, byte[] content) throws Exception {
+        requireActiveConnection();
         String rel = requireFileApiRelative(absolutePath);
         int slash = absolutePath.lastIndexOf('/');
         if (slash > 0) {
@@ -272,7 +411,12 @@ public class KubernetesSandbox extends AbstractBaseSandbox implements SandboxFil
             if (mkdir.getExitCode() != 0) {
                 throw new SandboxException.SandboxRuntimeException(
                         SandboxErrorCode.WORKSPACE_START_ERROR,
-                        "mkdir failed for " + absolutePath + ": " + mkdir.getStderr());
+                        "mkdir failed (exit="
+                                + mkdir.getExitCode()
+                                + ") for "
+                                + absolutePath
+                                + ": "
+                                + mkdir.getStderr());
             }
         }
         sdkSandbox.files().write(rel, content);
@@ -280,7 +424,30 @@ public class KubernetesSandbox extends AbstractBaseSandbox implements SandboxFil
 
     @Override
     public byte[] downloadFile(String absolutePath) throws Exception {
+        requireActiveConnection();
         return sdkSandbox.files().read(requireFileApiRelative(absolutePath));
+    }
+
+    private void createWorkspaceDirectory(String directory) {
+        ExecutionResult result = sdkSandbox.commands().run("mkdir -p " + shellQuote(directory));
+        if (result.getExitCode() != 0) {
+            throw new SandboxException.SandboxRuntimeException(
+                    SandboxErrorCode.WORKSPACE_START_ERROR,
+                    "mkdir failed (exit="
+                            + result.getExitCode()
+                            + ") for "
+                            + directory
+                            + ": "
+                            + result.getStderr());
+        }
+    }
+
+    private void requireActiveConnection() {
+        if (!sdkSandbox.isActive()) {
+            throw new SandboxException.SandboxRuntimeException(
+                    SandboxErrorCode.SANDBOX_CONNECTION_CLOSED,
+                    "Kubernetes sandbox connection has been closed");
+        }
     }
 
     /**
@@ -330,6 +497,16 @@ public class KubernetesSandbox extends AbstractBaseSandbox implements SandboxFil
 
     private String sessionHash() {
         return Integer.toHexString(Math.abs(k8sState.getSessionId().hashCode()));
+    }
+
+    /**
+     * Temp archive name unique per transfer. Concurrent hydrate/persist calls on the same
+     * sandbox must not share a name: with a deterministic name, one call's {@code rm -f}
+     * cleanup deletes another call's archive between its upload and {@code tar -xpf},
+     * failing the extraction with "Cannot open: No such file or directory".
+     */
+    private String tempArchiveName(String prefix) {
+        return prefix + "-" + sessionHash() + "-" + UUID.randomUUID();
     }
 
     private static String shellQuote(String s) {

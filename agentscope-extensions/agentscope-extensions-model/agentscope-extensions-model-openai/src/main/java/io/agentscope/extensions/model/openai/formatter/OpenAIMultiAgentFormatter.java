@@ -15,12 +15,17 @@
  */
 package io.agentscope.extensions.model.openai.formatter;
 
+import io.agentscope.core.internal.PromptCacheMetadata;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.ModelProvenance;
 import io.agentscope.extensions.model.openai.dto.OpenAIMessage;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * Multi-agent formatter for OpenAI Chat Completion HTTP API.
@@ -64,33 +69,85 @@ public class OpenAIMultiAgentFormatter extends OpenAIChatFormatter {
 
     @Override
     protected List<OpenAIMessage> doFormat(List<Msg> msgs) {
+        return doFormat(msgs, null);
+    }
+
+    @Override
+    protected List<OpenAIMessage> doFormat(List<Msg> msgs, GenerateOptions options) {
+        msgs = expandToolResults(msgs);
         List<OpenAIMessage> result = new ArrayList<>();
+        List<Boolean> cacheDirectives = new ArrayList<>();
+        int resetIndex = ModelProvenance.lastReasoningReplayResetIndex(msgs);
+        int cursor = 0;
 
-        // Group messages into sequences
-        List<MessageGroup> groups = groupMessages(msgs);
-
-        for (MessageGroup group : groups) {
+        for (MessageGroup group :
+                groupMessages(
+                        msgs,
+                        options,
+                        resetIndex,
+                        PromptCacheMetadata.hasConversationCacheControl(msgs, options))) {
+            int groupStart = cursor;
+            cursor += group.messages.size();
             switch (group.type) {
                 case SYSTEM -> {
                     Msg systemMsg = group.messages.get(0);
                     result.add(convertMessage(systemMsg, false));
+                    cacheDirectives.add(cacheControlDirective(systemMsg));
                 }
-                case TOOL_SEQUENCE -> result.addAll(formatToolSequence(group.messages));
+                case TOOL_SEQUENCE -> {
+                    for (int offset = 0; offset < group.messages.size(); offset++) {
+                        Msg msg = group.messages.get(offset);
+                        if (msg.getRole() == MsgRole.ASSISTANT || msg.getRole() == MsgRole.TOOL) {
+                            OpenAIMessage openAIMsg = convertMessage(msg, hasMediaContent(msg));
+                            OpenAIReasoningReplayPolicy.applyOutboundPolicy(
+                                    msg, openAIMsg, options, (groupStart + offset) < resetIndex);
+                            result.add(openAIMsg);
+                            cacheDirectives.add(cacheControlDirective(msg));
+                        }
+                    }
+                }
                 case AGENT_CONVERSATION -> {
-                    result.add(
+                    OpenAIMessage mergedMessage =
                             conversationMerger.mergeToUserMessage(
                                     group.messages,
                                     msg -> formatRoleLabel(msg.getRole()),
-                                    this::convertToolResultToString));
+                                    this::convertToolResultToString);
+                    cacheDirectives.add(
+                            applyMergedCacheControlMetadata(group.messages, mergedMessage));
+                    result.add(mergedMessage);
                 }
                 case BYPASS -> {
                     Msg bypassMsg = group.messages.get(0);
-                    result.add(convertMessage(bypassMsg, hasMediaContent(bypassMsg)));
+                    OpenAIMessage openAIMsg = convertMessage(bypassMsg, hasMediaContent(bypassMsg));
+                    OpenAIReasoningReplayPolicy.applyOutboundPolicy(
+                            bypassMsg, openAIMsg, options, groupStart < resetIndex);
+                    result.add(openAIMsg);
+                    cacheDirectives.add(cacheControlDirective(bypassMsg));
                 }
             }
         }
 
+        applyAutomaticCacheControl(result, cacheDirectives, options);
         return result;
+    }
+
+    private Boolean applyMergedCacheControlMetadata(
+            List<Msg> messages, OpenAIMessage mergedMessage) {
+        // A merged output has one content boundary, so the last explicit directive wins.
+        boolean hasNonThinkingMessage = false;
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            Msg message = messages.get(i);
+            if (PromptCacheMetadata.isThinkingOnly(message.getContent())) {
+                continue;
+            }
+            hasNonThinkingMessage = true;
+            Boolean directive = OpenAIBaseFormatter.cacheControlDirective(message);
+            if (directive != null) {
+                messageConverter.applyCacheControlFromMetadata(message, mergedMessage);
+                return directive;
+            }
+        }
+        return hasNonThinkingMessage ? null : Boolean.FALSE;
     }
 
     // ========== Private Helper Methods ==========
@@ -98,16 +155,27 @@ public class OpenAIMultiAgentFormatter extends OpenAIChatFormatter {
     /**
      * Group messages into different types (system, tool sequences, agent conversations, bypass).
      */
-    private List<MessageGroup> groupMessages(List<Msg> msgs) {
+    private List<MessageGroup> groupMessages(
+            List<Msg> msgs,
+            GenerateOptions options,
+            int resetIndex,
+            boolean preserveCacheBoundaries) {
         List<MessageGroup> groups = new ArrayList<>();
         List<Msg> currentGroup = new ArrayList<>();
         MessageGroupType currentType = null;
 
-        for (Msg msg : msgs) {
-            MessageGroupType msgType = determineGroupType(msg);
+        Boolean currentProjection = null;
+        for (int i = 0; i < msgs.size(); i++) {
+            Msg msg = msgs.get(i);
+            MessageGroupType msgType = determineGroupType(msg, options, i < resetIndex);
+            Boolean projection =
+                    msgType == MessageGroupType.AGENT_CONVERSATION
+                            ? PromptCacheMetadata.projectionDirective(msg, preserveCacheBoundaries)
+                            : null;
 
             if (currentType == null
                     || currentType != msgType
+                    || !Objects.equals(currentProjection, projection)
                     || (msgType == MessageGroupType.SYSTEM)
                     || (msgType == MessageGroupType.BYPASS)) {
                 // Start new group
@@ -119,6 +187,7 @@ public class OpenAIMultiAgentFormatter extends OpenAIChatFormatter {
             }
 
             currentGroup.add(msg);
+            currentProjection = projection;
         }
 
         // Add final group
@@ -132,7 +201,8 @@ public class OpenAIMultiAgentFormatter extends OpenAIChatFormatter {
     /**
      * Determine the group type for a message.
      */
-    private MessageGroupType determineGroupType(Msg msg) {
+    private MessageGroupType determineGroupType(
+            Msg msg, GenerateOptions options, boolean beforeResetMarker) {
         // Check for bypass flag first
         if (shouldBypassHistory(msg)) {
             return MessageGroupType.BYPASS;
@@ -145,24 +215,27 @@ public class OpenAIMultiAgentFormatter extends OpenAIChatFormatter {
                 if (msg.hasContentBlocks(ToolUseBlock.class)) {
                     yield MessageGroupType.TOOL_SEQUENCE;
                 }
+                if (msg.getRole() == MsgRole.ASSISTANT
+                        && hasReasoningDetails(msg)
+                        && OpenAIReasoningReplayPolicy.canReplayModelBoundReasoning(
+                                msg, options, beforeResetMarker)) {
+                    yield MessageGroupType.TOOL_SEQUENCE;
+                }
                 yield MessageGroupType.AGENT_CONVERSATION;
             }
         };
     }
 
     /**
-     * Format tool sequence messages.
+     * Check whether a message carries encrypted reasoning details that must be preserved
+     * on an individual assistant message (cannot be merged into a user history message).
      */
-    private List<OpenAIMessage> formatToolSequence(List<Msg> msgs) {
-        List<OpenAIMessage> result = new ArrayList<>();
-
-        for (Msg msg : msgs) {
-            if (msg.getRole() == MsgRole.ASSISTANT || msg.getRole() == MsgRole.TOOL) {
-                result.add(convertMessage(msg, hasMediaContent(msg)));
-            }
+    private boolean hasReasoningDetails(Msg msg) {
+        ThinkingBlock tb = msg.getFirstContentBlock(ThinkingBlock.class);
+        if (tb == null || tb.getMetadata() == null) {
+            return false;
         }
-
-        return result;
+        return tb.getMetadata().containsKey(ThinkingBlock.METADATA_REASONING_DETAILS);
     }
 
     /**

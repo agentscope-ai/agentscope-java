@@ -20,6 +20,7 @@ import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystemWithShell;
 import io.agentscope.harness.agent.filesystem.model.EditResult;
 import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
+import io.agentscope.harness.agent.filesystem.model.FileInfo;
 import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
 import io.agentscope.harness.agent.filesystem.model.GrepResult;
@@ -28,6 +29,8 @@ import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.function.Supplier;
 
 /**
  * Abstract filesystem API for agents: list, read, write, edit, grep, glob, upload, download.
@@ -42,6 +45,16 @@ import java.util.Map;
  * should pass {@link RuntimeContext#empty()}.
  */
 public interface AbstractFilesystem {
+    /** Run a synchronous set of related reads using one view when the backend supports it. */
+    default <T> T readSnapshot(Supplier<T> read) {
+        return read.get();
+    }
+
+    /** Optional durable atomic storage capability. No silent fallback to local or unversioned writes. */
+    default io.agentscope.core.journal.AtomicJournalStorage journalStorage(RuntimeContext context) {
+        throw new UnsupportedOperationException(
+                "Filesystem does not support durable session storage: " + getClass().getName());
+    }
 
     /**
      * List all files in a directory with metadata.
@@ -64,7 +77,9 @@ public interface AbstractFilesystem {
     ReadResult read(RuntimeContext runtimeContext, String filePath, int offset, int limit);
 
     /**
-     * Write content to a new file, error if file already exists.
+     * Write content to a new file, failing if the path already exists. Atomicity across concurrent
+     * calls depends on the backend; callers that require exactly one concurrent create to succeed
+     * must use a backend that provides atomic create-if-absent behavior.
      *
      * @param runtimeContext per-call agent runtime; {@link RuntimeContext#empty()} when none
      * @param filePath absolute path where the file should be created
@@ -166,6 +181,20 @@ public interface AbstractFilesystem {
      * @return {@code true} if the path exists, {@code false} otherwise
      */
     boolean exists(RuntimeContext runtimeContext, String path);
+
+    /**
+     * Metadata for one existing path: size, directory flag and modification time.
+     *
+     * <p>Layers that only stream bytes can let the default answer empty, which callers treat as
+     * "this layer has no opinion" rather than "the path is absent".
+     *
+     * @param runtimeContext per-call agent runtime; {@link RuntimeContext#empty()} when none
+     * @param path path to describe, in the same spelling {@link #ls} accepts
+     * @return metadata, or empty when the layer has no such path or cannot report it
+     */
+    default Optional<FileInfo> stat(RuntimeContext runtimeContext, String path) {
+        return Optional.empty();
+    }
 
     // ==================== Path validation utility ====================
 

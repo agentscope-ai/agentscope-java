@@ -19,6 +19,7 @@ package io.agentscope.core.model;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.tracing.TracerRegistry;
 import java.util.List;
+import java.util.Map;
 import reactor.core.publisher.Flux;
 
 /**
@@ -33,6 +34,8 @@ public abstract class ChatModelBase implements Model {
     private Boolean nativeStructuredOutput;
 
     private Boolean nativeStructuredOutputWithTools;
+
+    private Boolean supportsToolChoiceSpecific;
 
     @Override
     public int getContextWindowSize() {
@@ -63,6 +66,15 @@ public abstract class ChatModelBase implements Model {
         this.nativeStructuredOutputWithTools = nativeStructuredOutputWithTools;
     }
 
+    @Override
+    public boolean supportsToolChoiceSpecific() {
+        return Boolean.TRUE.equals(supportsToolChoiceSpecific);
+    }
+
+    protected void setSupportsToolChoiceSpecific(boolean supportsToolChoiceSpecific) {
+        this.supportsToolChoiceSpecific = supportsToolChoiceSpecific;
+    }
+
     /**
      * Stream chat completion responses.
      * The model internally handles message formatting using its configured formatter.
@@ -79,7 +91,50 @@ public abstract class ChatModelBase implements Model {
             List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
         return TracerRegistry.get()
                 .callModel(
-                        this, messages, tools, options, () -> doStream(messages, tools, options));
+                        this,
+                        messages,
+                        tools,
+                        options,
+                        () -> attachProvenance(doStream(messages, tools, options), options));
+    }
+
+    /**
+     * Returns the provider transport identifier for response provenance tagging (e.g. {@code
+     * "openai"}), or {@code null} when provenance tagging is not enabled for this model.
+     *
+     * @return provider transport identifier or {@code null}
+     */
+    protected String getProviderName() {
+        return null;
+    }
+
+    /**
+     * Returns the opaque endpoint fingerprint for response provenance tagging, or {@code null} for
+     * the provider's default endpoint.
+     *
+     * @param options per-call generation options (may be null)
+     * @return endpoint fingerprint or {@code null}
+     */
+    protected String getEndpointFingerprint(GenerateOptions options) {
+        return null;
+    }
+
+    private Flux<ChatResponse> attachProvenance(
+            Flux<ChatResponse> responses, GenerateOptions options) {
+        String provider = getProviderName();
+        if (provider == null || provider.isBlank()) {
+            return responses;
+        }
+        String overrideModel = options != null ? options.getModelName() : null;
+        String effectiveModel =
+                overrideModel != null && !overrideModel.isBlank() ? overrideModel : getModelName();
+        Map<String, Object> provenance =
+                ModelProvenance.provenanceMetadata(
+                        provider, effectiveModel, getEndpointFingerprint(options));
+        if (provenance.isEmpty()) {
+            return responses;
+        }
+        return responses.map(response -> ModelProvenance.attachMetadata(response, provenance));
     }
 
     /**

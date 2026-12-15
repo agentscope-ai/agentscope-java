@@ -21,7 +21,6 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import java.util.List;
-import java.util.Map;
 
 /**
  * OpenAI message DTO.
@@ -97,10 +96,6 @@ public class OpenAIMessage {
     @JsonProperty("refusal")
     private String refusal;
 
-    /** Cache control configuration for prompt caching. */
-    @JsonProperty("cache_control")
-    private Map<String, String> cacheControl;
-
     public OpenAIMessage() {}
 
     public String getRole() {
@@ -167,12 +162,31 @@ public class OpenAIMessage {
         this.refusal = refusal;
     }
 
-    public Map<String, String> getCacheControl() {
-        return cacheControl;
-    }
-
-    public void setCacheControl(Map<String, String> cacheControl) {
-        this.cacheControl = cacheControl;
+    /**
+     * Returns a shallow copy of this message, cloning its {@code toolCalls} list and entries so
+     * callers can sanitize request-local copies without mutating the original DTO.
+     *
+     * @return copied message instance
+     */
+    public OpenAIMessage copy() {
+        OpenAIMessage copy = new OpenAIMessage();
+        copy.setRole(role);
+        copy.setContent(content);
+        copy.setName(name);
+        copy.setToolCallId(toolCallId);
+        copy.setReasoningContent(reasoningContent);
+        copy.setReasoningDetails(reasoningDetails);
+        copy.setRefusal(refusal);
+        if (toolCalls != null) {
+            List<OpenAIToolCall> copiedCalls = new java.util.ArrayList<>(toolCalls.size());
+            for (OpenAIToolCall call : toolCalls) {
+                if (call != null) {
+                    copiedCalls.add(call.copy());
+                }
+            }
+            copy.setToolCalls(copiedCalls);
+        }
+        return copy;
     }
 
     /**
@@ -272,11 +286,6 @@ public class OpenAIMessage {
 
         public Builder refusal(String refusal) {
             message.setRefusal(refusal);
-            return this;
-        }
-
-        public Builder cacheControl(Map<String, String> cacheControl) {
-            message.setCacheControl(cacheControl);
             return this;
         }
 

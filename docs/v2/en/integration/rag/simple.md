@@ -1,4 +1,7 @@
-# Simple Knowledge
+---
+title: Simple
+zh_link: /v2/zh/integration/rag/simple
+---
 
 `agentscope-extensions-rag-simple` is the "DIY end-to-end" RAG implementation: it bundles document readers, chunking strategies, embedding adapters, and five out-of-the-box vector store adapters.
 
@@ -75,6 +78,21 @@ The resulting `Document` objects already carry metadata; pair with `TextChunker`
 
 Implement `EmbeddingModel` to add your own.
 
+`EmbeddingModel.embed(ContentBlock)` returns `Mono<EmbeddingResponse>`; the response carries the
+embedding vector and, when the provider reports it, `EmbeddingUsage` token counts.
+
+Pass a `usageListener` to `SimpleKnowledge.builder()` to receive each non-null embedding usage
+report. The listener runs on the embedding response thread and should be non-blocking and
+thread-safe; providers that omit usage do not invoke it.
+
+`OpenAITextEmbedding` lazily creates one SDK client and reuses it for all requests, including
+concurrent calls and retries. Reuse the model for the lifetime of your RAG service. After all
+embedding operations have completed, call `close()` (for example, from your application shutdown
+hook), or use try-with-resources for a scoped model. `SimpleKnowledge` does not close a shared
+embedding model for you. Closing an unused model does not create a client; a closed model cannot
+be used again. Subscribing to a closed model fails immediately without retrying, including when
+the Mono was created before the model was closed.
+
 ## Built-in vector stores
 
 | Implementation | Deployment |
@@ -86,6 +104,18 @@ Implement `EmbeddingModel` to add your own.
 | `ElasticsearchStore` | Elasticsearch (`dense_vector`) |
 
 Switching stores is a one-line change: pass a different `VDBStoreBase` to `SimpleKnowledge.builder().embeddingStore(...)`.
+
+### Deleting documents
+
+Every built-in store supports two deletes with the same meaning:
+
+```java
+VDBStoreBase store = knowledge.getEmbeddingStore();
+store.delete(chunk.getId());                          // one chunk, by Document#getId()
+store.deleteByDocId(chunk.getMetadata().getDocId());  // every chunk of one source document
+```
+
+Both emit `true` if something was removed and `false` if nothing matched.
 
 ## Retrieval parameters
 

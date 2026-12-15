@@ -15,14 +15,18 @@
  */
 package io.agentscope.core.agui.processor;
 
+import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.agui.AguiUtil;
 import io.agentscope.core.agui.adapter.AguiAdapterConfig;
 import io.agentscope.core.agui.adapter.AguiAgentAdapter;
 import io.agentscope.core.agui.adapter.AguiAgentAdapterFactory;
 import io.agentscope.core.agui.event.AguiEvent;
-import io.agentscope.core.agui.model.AguiMessage;
 import io.agentscope.core.agui.model.RunAgentInput;
+import io.agentscope.core.agui.runtime.AguiRuntimeContextRequest;
+import io.agentscope.core.agui.runtime.AguiRuntimeContextResolver;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -39,7 +43,7 @@ import reactor.core.publisher.Flux;
  * <p><b>Responsibilities:</b>
  * <ul>
  *   <li>Agent ID resolution from multiple sources</li>
- *   <li>Message extraction for server-side memory scenarios</li>
+ *   <li>Pass-through of request messages</li>
  *   <li>Agent resolution via {@link AgentResolver}</li>
  *   <li>Event stream generation via {@link AguiAgentAdapter}</li>
  * </ul>
@@ -51,9 +55,11 @@ import reactor.core.publisher.Flux;
  *     .config(AguiAdapterConfig.defaultConfig())
  *     .build();
  *
- * ProcessResult result = processor.process(input, headerAgentId, pathAgentId);
+ * AguiRuntimeContextRequest<?> request = AguiRuntimeContextRequest.builder()
+ *         .input(input)
+ *         .build();
+ * ProcessResult result = processor.process(request);
  * Flux<AguiEvent> events = result.events();
- * Agent agent = result.agent(); // For interrupt handling
  * }</pre>
  */
 public class AguiRequestProcessor {
@@ -64,6 +70,7 @@ public class AguiRequestProcessor {
     private final AguiAdapterConfig config;
     private final AguiAgentAdapterFactory adapterFactory;
     private final AguiResumeCoordinator resumeCoordinator;
+    private final AguiRuntimeContextResolver runtimeContextResolver;
 
     private AguiRequestProcessor(Builder builder) {
         this.agentResolver =
@@ -74,6 +81,7 @@ public class AguiRequestProcessor {
                         ? builder.adapterFactory
                         : AguiAgentAdapterFactory.defaultFactory();
         this.resumeCoordinator = new AguiResumeCoordinator();
+        this.runtimeContextResolver = builder.runtimeContextResolver;
     }
 
     /**
@@ -83,46 +91,63 @@ public class AguiRequestProcessor {
      *
      * @param agent The resolved agent instance
      * @param events The event stream
+     * @param runtimeContext The resolved caller-provided runtime context, may be null
      */
-    public record ProcessResult(Agent agent, Flux<AguiEvent> events) {}
+    public record ProcessResult(
+            Agent agent, Flux<AguiEvent> events, RuntimeContext runtimeContext) {
+
+        /**
+         * Interrupt this request's active session.
+         *
+         * <p>AG-UI uses {@code threadId} as the session id. For a multi-session
+         * {@link ReActAgent}, preserve the caller's user id and target that session instead of
+         * invoking the deprecated no-argument interrupt method, which always targets the default
+         * session.
+         *
+         * @param threadId The AG-UI thread id for this request
+         */
+        public void interrupt(String threadId) {
+            ReActAgent reActAgent = AguiUtil.asReActAgent(agent);
+            if (reActAgent != null) {
+                RuntimeContext interruptContext =
+                        RuntimeContext.builder(runtimeContext).sessionId(threadId).build();
+                reActAgent.interrupt(interruptContext);
+            } else {
+                agent.interrupt();
+            }
+        }
+    }
 
     /**
      * Process an AG-UI request and return the result containing agent and event stream.
      *
-     * @param input The run agent input
-     * @param headerAgentId The agent ID from HTTP header (may be null)
-     * @param pathAgentId The agent ID from URL path variable (may be null)
+     * <p>The {@link AguiRuntimeContextResolver} (if configured on this processor) is invoked with
+     * the given request to obtain a caller-provided {@link RuntimeContext}. That context is copied
+     * and enriched by {@link AguiAgentAdapter}, so callers can provide custom attributes without
+     * replacing the standard AG-UI metadata.
+     *
+     * <p>The user id comes from the resolver (deployer decision) when it provides one, otherwise
+     * from {@link AguiRuntimeContextRequest#getUserId()} (caller assertion); see {@link
+     * #resolveRuntimeContext(AguiRuntimeContextRequest)}.
+     *
+     * @param request The AG-UI request context carrying input, agent IDs, transport details and the
+     *     native request
      * @return A ProcessResult containing the agent and event stream
      */
-    public ProcessResult process(RunAgentInput input, String headerAgentId, String pathAgentId) {
-        return process(input, headerAgentId, pathAgentId, null);
-    }
-
-    /**
-     * Process an AG-UI request with caller-provided runtime context and return the result.
-     *
-     * <p>The runtime context is copied and enriched by {@link AguiAgentAdapter}; callers can
-     * provide custom attributes without replacing the standard AG-UI metadata.
-     *
-     * @param input The run agent input
-     * @param headerAgentId The agent ID from HTTP header (may be null)
-     * @param pathAgentId The agent ID from URL path variable (may be null)
-     * @param runtimeContext Optional caller-provided runtime context
-     * @return A ProcessResult containing the agent and event stream
-     */
-    public ProcessResult process(
-            RunAgentInput input,
-            String headerAgentId,
-            String pathAgentId,
-            RuntimeContext runtimeContext) {
+    public ProcessResult process(AguiRuntimeContextRequest<?> request) {
+        RunAgentInput input = request.getInput();
+        String headerAgentId = request.getHeaderAgentId();
+        String pathAgentId = request.getPathAgentId();
         String threadId = input.getThreadId();
         String runId = input.getRunId();
+
+        RuntimeContext runtimeContext = resolveRuntimeContext(request);
 
         // Resolve agent ID
         String agentId = resolveAgentId(input, headerAgentId, pathAgentId);
 
         // Resolve agent
-        Agent agent = agentResolver.resolveAgent(agentId, threadId);
+        Agent agent = agentResolver.resolveAgent(agentId, threadId, runtimeContext.getUserId());
 
         Flux<AguiEvent> events =
                 Flux.defer(
@@ -132,20 +157,12 @@ public class AguiRequestProcessor {
                             if (beginResult.isError()) {
                                 return Flux.fromIterable(
                                         resumeCoordinator.contractErrorEvents(
-                                                input, beginResult.message()));
+                                                input,
+                                                beginResult.message(),
+                                                config.isEmitRunFinishedAfterError()));
                             }
 
                             try {
-                                // Determine effective input based on server-side memory
-                                RunAgentInput effectiveInput = input;
-                                if (agentResolver.hasMemory(threadId)) {
-                                    logger.debug(
-                                            "Using server-side memory for thread {}, extracting"
-                                                    + " latest user message",
-                                            threadId);
-                                    effectiveInput = extractLatestUserMessage(input);
-                                }
-
                                 RuntimeContext effectiveRuntimeContext =
                                         resumeCoordinator.addResumeInterrupts(
                                                 input, runtimeContext);
@@ -154,8 +171,7 @@ public class AguiRequestProcessor {
                                 AguiAgentAdapter adapter = adapterFactory.create(agent, config);
                                 AtomicBoolean runErrorSeen = new AtomicBoolean(false);
                                 return Objects.requireNonNull(
-                                                adapter.run(
-                                                        effectiveInput, effectiveRuntimeContext),
+                                                adapter.run(input, effectiveRuntimeContext),
                                                 "adapter event stream is null")
                                         .doOnNext(
                                                 event -> {
@@ -168,6 +184,22 @@ public class AguiRequestProcessor {
                                                             event,
                                                             runErrorSeen.get());
                                                 })
+                                        // Finish the run before the terminal signal reaches
+                                        // the caller. doFinally runs after onComplete/onError
+                                        // is propagated, so a caller that collected this run's
+                                        // events and immediately started the next run on the
+                                        // same thread (the common resume flow) could observe
+                                        // the stale active-run marker and be rejected with
+                                        // AGUI_INTERRUPT_CONTRACT_ERROR. doOnComplete/doOnError
+                                        // run before propagation, giving a happens-before
+                                        // guarantee; finishRun is idempotent, and doFinally
+                                        // still covers the cancellation path.
+                                        .doOnComplete(
+                                                () -> resumeCoordinator.finishRun(threadId, runId))
+                                        .doOnError(
+                                                error ->
+                                                        resumeCoordinator.finishRun(
+                                                                threadId, runId))
                                         .doFinally(
                                                 signalType ->
                                                         resumeCoordinator.finishRun(
@@ -177,22 +209,61 @@ public class AguiRequestProcessor {
                                 return processorErrorEvents(input, error);
                             }
                         });
-        return new ProcessResult(agent, events);
+        return new ProcessResult(agent, events, runtimeContext);
+    }
+
+    /**
+     * Builds the {@link RuntimeContext} for a request, merging the two user-id sources.
+     *
+     * <p>Priority: {@link AguiRuntimeContextResolver} (deployer decision) &gt; {@code
+     * AguiRuntimeContextRequest.getUserId()} (caller assertion) &gt; none. The resolver is
+     * assembled by the deployer and receives this very request, so it can validate or override
+     * the caller-asserted id; an assertion must never silently override a server-verified
+     * identity. When both provide an id and they differ, a WARN is logged to expose the drift.
+     *
+     * @param request The AG-UI request context
+     * @return The runtime context for this request
+     */
+    private RuntimeContext resolveRuntimeContext(AguiRuntimeContextRequest<?> request) {
+        RuntimeContext resolved =
+                runtimeContextResolver != null ? runtimeContextResolver.resolve(request) : null;
+        RuntimeContext.Builder contextBuilder =
+                RuntimeContext.builder(resolved).sessionId(request.getInput().getThreadId());
+        String requestUserId = request.getUserId();
+        String resolvedUserId = resolved != null ? resolved.getUserId() : null;
+        boolean hasRequestUserId = requestUserId != null && !requestUserId.isBlank();
+        boolean hasResolvedUserId = resolvedUserId != null && !resolvedUserId.isBlank();
+        if (hasResolvedUserId && hasRequestUserId && !resolvedUserId.equals(requestUserId)) {
+            logger.warn(
+                    "AG-UI user identity conflict: resolver={} vs request={}; resolver wins",
+                    resolvedUserId,
+                    requestUserId);
+        }
+        if (!hasResolvedUserId && hasRequestUserId) {
+            // Adopt the caller-asserted id only when the resolver made no decision; setting it
+            // unconditionally would overwrite the resolver value copied by Builder#from.
+            contextBuilder.userId(requestUserId);
+        }
+        return contextBuilder.build();
     }
 
     private Flux<AguiEvent> processorErrorEvents(RunAgentInput input, Throwable error) {
         String errorMessage =
                 error.getMessage() != null ? error.getMessage() : error.getClass().getSimpleName();
-        return Flux.just(
-                new AguiEvent.RunStarted(input.getThreadId(), input.getRunId(), null, input),
+        List<AguiEvent> events = new ArrayList<>();
+        events.add(new AguiEvent.RunStarted(input.getThreadId(), input.getRunId(), null, input));
+        events.add(
                 new AguiEvent.RunError(
                         input.getThreadId(),
                         input.getRunId(),
                         errorMessage,
                         mapErrorCode(error),
                         System.currentTimeMillis(),
-                        null),
-                new AguiEvent.RunFinished(input.getThreadId(), input.getRunId()));
+                        null));
+        if (config.isEmitRunFinishedAfterError()) {
+            events.add(new AguiEvent.RunFinished(input.getThreadId(), input.getRunId()));
+        }
+        return Flux.fromIterable(events);
     }
 
     private static String mapErrorCode(Throwable error) {
@@ -258,48 +329,6 @@ public class AguiRequestProcessor {
     }
 
     /**
-     * Extract only the latest user message from the input.
-     *
-     * <p>This is used when server-side memory is enabled and the agent already
-     * has conversation history. Only the latest user message needs to be passed.
-     *
-     * @param input The original input
-     * @return A new input with only the latest user message
-     */
-    public RunAgentInput extractLatestUserMessage(RunAgentInput input) {
-        List<AguiMessage> messages = input.getMessages();
-        if (messages == null || messages.isEmpty()) {
-            return input;
-        }
-
-        // Find the last user message
-        AguiMessage lastUserMessage = null;
-        for (int i = messages.size() - 1; i >= 0; i--) {
-            AguiMessage msg = messages.get(i);
-            if ("user".equalsIgnoreCase(msg.getRole())) {
-                lastUserMessage = msg;
-                break;
-            }
-        }
-
-        if (lastUserMessage == null) {
-            return input;
-        }
-
-        // Create new input with only the last user message
-        return RunAgentInput.builder()
-                .threadId(input.getThreadId())
-                .runId(input.getRunId())
-                .messages(List.of(lastUserMessage))
-                .tools(input.getTools())
-                .context(input.getContext())
-                .state(input.getState())
-                .forwardedProps(input.getForwardedProps())
-                .resume(input.getResume())
-                .build();
-    }
-
-    /**
      * Creates a new builder for AguiRequestProcessor.
      *
      * @return A new builder instance
@@ -314,6 +343,7 @@ public class AguiRequestProcessor {
         private AgentResolver agentResolver;
         private AguiAdapterConfig config;
         private AguiAgentAdapterFactory adapterFactory;
+        private AguiRuntimeContextResolver runtimeContextResolver;
 
         /**
          * Set the agent resolver.
@@ -345,6 +375,18 @@ public class AguiRequestProcessor {
          */
         public Builder adapterFactory(AguiAgentAdapterFactory adapterFactory) {
             this.adapterFactory = adapterFactory;
+            return this;
+        }
+
+        /**
+         * Set the runtime context resolver invoked for each request to produce a caller-provided
+         * {@link RuntimeContext}. Optional; when null, no caller context is attached.
+         *
+         * @param runtimeContextResolver The resolver used for each request
+         * @return This builder
+         */
+        public Builder runtimeContextResolver(AguiRuntimeContextResolver runtimeContextResolver) {
+            this.runtimeContextResolver = runtimeContextResolver;
             return this;
         }
 

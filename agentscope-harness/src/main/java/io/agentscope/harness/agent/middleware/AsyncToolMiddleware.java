@@ -31,15 +31,20 @@ import io.agentscope.core.tool.ToolResultMessageBuilder;
 import io.agentscope.harness.agent.bus.AsyncToolRecord;
 import io.agentscope.harness.agent.bus.AsyncToolRegistry;
 import io.agentscope.harness.agent.bus.MessageBus;
+import io.agentscope.harness.agent.subagent.task.TaskRepository;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
+import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.Disposable;
@@ -63,6 +68,8 @@ import reactor.core.scheduler.Schedulers;
  * real result available to the LLM.
  */
 public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
+    private static final Pattern SUBAGENT_RECEIPT =
+            Pattern.compile("(?m)^status: (?:accepted|timeout_promoted)\\Rtask_id: \\S+$");
 
     private static final Logger log = LoggerFactory.getLogger(AsyncToolMiddleware.class);
 
@@ -87,6 +94,12 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
         this.messageBus = messageBus;
         this.offloadTimeout = offloadTimeout;
         this.asyncToolRegistry = asyncToolRegistry;
+    }
+
+    /** Narrow declaration: subclasses overriding more hooks must extend this set. */
+    @Override
+    public Set<ExtensionPoint> activePoints() {
+        return EnumSet.of(ExtensionPoint.ON_ACTING);
     }
 
     @Override
@@ -243,9 +256,13 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
         }
 
         StringBuilder resultText = new StringBuilder();
+        Map<String, StringBuilder> resultsByCall = new HashMap<>();
         for (AgentEvent event : backgroundBuffer) {
             if (event instanceof ToolResultTextDeltaEvent delta) {
                 resultText.append(delta.getDelta());
+                resultsByCall
+                        .computeIfAbsent(delta.getToolCallId(), ignored -> new StringBuilder())
+                        .append(delta.getDelta());
             }
         }
 
@@ -257,8 +274,8 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
 
         String hintContent =
                 String.format(
-                        "<system-notification>Tool '%s' running in background has completed.\n\n"
-                                + "Result:\n\n%s</system-notification>",
+                        "<system-reminder>Tool '%s' running in background has completed.\n\n"
+                                + "Result:\n\n%s</system-reminder>",
                         toolNames, resultText.length() > 0 ? resultText.toString() : "(no output)");
 
         String hintId = UUID.randomUUID().toString().replace("-", "");
@@ -272,7 +289,27 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
             }
         }
 
+        boolean subagentsOnly =
+                !toolCalls.isEmpty()
+                        && toolCalls.stream().allMatch(AsyncToolMiddleware::isSubagentCall);
+        if (subagentsOnly
+                && Boolean.TRUE.equals(ctx.get(TaskRepository.SUPPRESS_COMPLETION_CALLBACK))) {
+            return;
+        }
         messageBus.inboxPush(sessionId, hintPayload).subscribe();
+        if (subagentsOnly
+                && toolCalls.stream()
+                        .allMatch(
+                                call ->
+                                        requestsQuietCompletion(call)
+                                                || SUBAGENT_RECEIPT
+                                                        .matcher(
+                                                                resultsByCall.getOrDefault(
+                                                                        call.getId(),
+                                                                        new StringBuilder()))
+                                                        .find())) {
+            return;
+        }
 
         String agentId = ctx.get("agentId");
         String userId = ctx.getUserId();
@@ -291,5 +328,15 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
                 "Background tool '{}' completed, pushed result to inbox: session={}",
                 toolNames,
                 sessionId);
+    }
+
+    private static boolean isSubagentCall(ToolUseBlock call) {
+        return "agent_spawn".equals(call.getName()) || "agent_send".equals(call.getName());
+    }
+
+    private static boolean requestsQuietCompletion(ToolUseBlock call) {
+        Object requested = call.getInput().get("wake_on_completion");
+        return Boolean.FALSE.equals(requested)
+                || "false".equalsIgnoreCase(String.valueOf(requested));
     }
 }

@@ -17,6 +17,7 @@ package io.agentscope.core.embedding.openai;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -25,6 +26,7 @@ import static org.mockito.Mockito.when;
 import com.openai.client.OpenAIClient;
 import com.openai.client.okhttp.OpenAIOkHttpClient;
 import com.openai.models.embeddings.CreateEmbeddingResponse;
+import com.openai.models.embeddings.CreateEmbeddingResponse.Usage;
 import com.openai.models.embeddings.Embedding;
 import com.openai.models.embeddings.EmbeddingCreateParams;
 import com.openai.services.blocking.EmbeddingService;
@@ -33,6 +35,8 @@ import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.model.ExecutionConfig;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Optional;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
@@ -65,15 +69,20 @@ class OpenAITextEmbeddingEmbedTest {
                         .build();
     }
 
+    @AfterEach
+    void tearDown() {
+        model.close();
+    }
+
     @Test
     @DisplayName("Should successfully generate embedding for valid text")
     void testSuccessfulEmbeddingGeneration() {
         // Prepare mock response
         Embedding mockEmbedding = mock(Embedding.class);
-        when(mockEmbedding.embedding()).thenReturn(Arrays.asList(0.1f, 0.2f, 0.3f));
+        when(mockEmbedding.embeddingOrThrow()).thenReturn(Arrays.asList(0.1f, 0.2f, 0.3f));
 
         CreateEmbeddingResponse mockResponse = mock(CreateEmbeddingResponse.class);
-        when(mockResponse.data()).thenReturn(Arrays.asList(mockEmbedding));
+        when(mockResponse.dataOrThrow()).thenReturn(Arrays.asList(mockEmbedding));
 
         // Mock the OpenAI client static builder -> builder -> client -> embeddings chain
         try (MockedStatic<OpenAIOkHttpClient> mockedClient =
@@ -84,7 +93,7 @@ class OpenAITextEmbeddingEmbedTest {
             EmbeddingService mockEmbeddings = mock(EmbeddingService.class);
 
             when(mockBuilder.build()).thenReturn(mockOpenAIClient);
-            when(mockBuilder.apiKey(any())).thenReturn(mockBuilder);
+            when(mockBuilder.apiKey(any(String.class))).thenReturn(mockBuilder);
             when(mockBuilder.baseUrl(any(String.class))).thenReturn(mockBuilder);
             when(mockBuilder.putHeader(any(), any())).thenReturn(mockBuilder);
 
@@ -97,13 +106,14 @@ class OpenAITextEmbeddingEmbedTest {
 
             StepVerifier.create(model.embed(textBlock))
                     .assertNext(
-                            embedding -> {
-                                assertNotNull(embedding);
+                            response -> {
+                                assertNotNull(response);
+                                assertNotNull(response.getEmbedding());
                                 // 返回的向量长度等于返回数据长度（3），覆盖维度不匹配分支
-                                assertEquals(3, embedding.length);
-                                assertEquals(0.1, embedding[0], 0.001);
-                                assertEquals(0.2, embedding[1], 0.001);
-                                assertEquals(0.3, embedding[2], 0.001);
+                                assertEquals(3, response.getEmbedding().length);
+                                assertEquals(0.1, response.getEmbedding()[0], 0.001);
+                                assertEquals(0.2, response.getEmbedding()[1], 0.001);
+                                assertEquals(0.3, response.getEmbedding()[2], 0.001);
                             })
                     .verifyComplete();
         }
@@ -121,7 +131,7 @@ class OpenAITextEmbeddingEmbedTest {
             EmbeddingService mockEmbeddings = mock(EmbeddingService.class);
 
             when(mockBuilder.build()).thenReturn(mockOpenAIClient);
-            when(mockBuilder.apiKey(any())).thenReturn(mockBuilder);
+            when(mockBuilder.apiKey(any(String.class))).thenReturn(mockBuilder);
             when(mockBuilder.baseUrl(any(String.class))).thenReturn(mockBuilder);
             when(mockBuilder.putHeader(any(), any())).thenReturn(mockBuilder);
 
@@ -152,7 +162,7 @@ class OpenAITextEmbeddingEmbedTest {
     void testNullDataInResponse() {
         // Prepare mock response with null data
         CreateEmbeddingResponse mockResponse = mock(CreateEmbeddingResponse.class);
-        when(mockResponse.data()).thenReturn(null);
+        when(mockResponse.dataOrThrow()).thenReturn(null);
 
         // Mock the OpenAI client static builder -> builder -> client -> embeddings chain
         try (MockedStatic<OpenAIOkHttpClient> mockedClient =
@@ -163,7 +173,7 @@ class OpenAITextEmbeddingEmbedTest {
             EmbeddingService mockEmbeddings = mock(EmbeddingService.class);
 
             when(mockBuilder.build()).thenReturn(mockOpenAIClient);
-            when(mockBuilder.apiKey(any())).thenReturn(mockBuilder);
+            when(mockBuilder.apiKey(any(String.class))).thenReturn(mockBuilder);
             when(mockBuilder.baseUrl(any(String.class))).thenReturn(mockBuilder);
             when(mockBuilder.putHeader(any(), any())).thenReturn(mockBuilder);
 
@@ -194,7 +204,7 @@ class OpenAITextEmbeddingEmbedTest {
     void testEmptyDataListInResponse() {
         // Prepare mock response with empty data
         CreateEmbeddingResponse mockResponse = mock(CreateEmbeddingResponse.class);
-        when(mockResponse.data()).thenReturn(List.of());
+        when(mockResponse.dataOrThrow()).thenReturn(List.of());
 
         // Mock the OpenAI client static builder -> builder -> client -> embeddings chain
         try (MockedStatic<OpenAIOkHttpClient> mockedClient =
@@ -205,7 +215,7 @@ class OpenAITextEmbeddingEmbedTest {
             EmbeddingService mockEmbeddings = mock(EmbeddingService.class);
 
             when(mockBuilder.build()).thenReturn(mockOpenAIClient);
-            when(mockBuilder.apiKey(any())).thenReturn(mockBuilder);
+            when(mockBuilder.apiKey(any(String.class))).thenReturn(mockBuilder);
             when(mockBuilder.baseUrl(any(String.class))).thenReturn(mockBuilder);
             when(mockBuilder.putHeader(any(), any())).thenReturn(mockBuilder);
 
@@ -234,10 +244,10 @@ class OpenAITextEmbeddingEmbedTest {
     void testNullEmbeddingInResponse() {
         // Prepare mock response with null embedding
         Embedding mockEmbedding = mock(Embedding.class);
-        when(mockEmbedding.embedding()).thenReturn(null);
+        when(mockEmbedding.embeddingOrThrow()).thenReturn(null);
 
         CreateEmbeddingResponse mockResponse = mock(CreateEmbeddingResponse.class);
-        when(mockResponse.data()).thenReturn(Arrays.asList(mockEmbedding));
+        when(mockResponse.dataOrThrow()).thenReturn(Arrays.asList(mockEmbedding));
 
         // Mock the OpenAI client static builder -> builder -> client -> embeddings chain
         try (MockedStatic<OpenAIOkHttpClient> mockedClient =
@@ -248,7 +258,7 @@ class OpenAITextEmbeddingEmbedTest {
             EmbeddingService mockEmbeddings = mock(EmbeddingService.class);
 
             when(mockBuilder.build()).thenReturn(mockOpenAIClient);
-            when(mockBuilder.apiKey(any())).thenReturn(mockBuilder);
+            when(mockBuilder.apiKey(any(String.class))).thenReturn(mockBuilder);
             when(mockBuilder.baseUrl(any(String.class))).thenReturn(mockBuilder);
             when(mockBuilder.putHeader(any(), any())).thenReturn(mockBuilder);
 
@@ -277,10 +287,10 @@ class OpenAITextEmbeddingEmbedTest {
     void testEmptyEmbeddingListInResponse() {
         // Prepare mock response with empty embedding
         Embedding mockEmbedding = mock(Embedding.class);
-        when(mockEmbedding.embedding()).thenReturn(List.of());
+        when(mockEmbedding.embeddingOrThrow()).thenReturn(List.of());
 
         CreateEmbeddingResponse mockResponse = mock(CreateEmbeddingResponse.class);
-        when(mockResponse.data()).thenReturn(Arrays.asList(mockEmbedding));
+        when(mockResponse.dataOrThrow()).thenReturn(Arrays.asList(mockEmbedding));
 
         // Mock the OpenAI client static builder -> builder -> client -> embeddings chain
         try (MockedStatic<OpenAIOkHttpClient> mockedClient =
@@ -291,7 +301,7 @@ class OpenAITextEmbeddingEmbedTest {
             EmbeddingService mockEmbeddings = mock(EmbeddingService.class);
 
             when(mockBuilder.build()).thenReturn(mockOpenAIClient);
-            when(mockBuilder.apiKey(any())).thenReturn(mockBuilder);
+            when(mockBuilder.apiKey(any(String.class))).thenReturn(mockBuilder);
             when(mockBuilder.baseUrl(any(String.class))).thenReturn(mockBuilder);
             when(mockBuilder.putHeader(any(), any())).thenReturn(mockBuilder);
 
@@ -312,6 +322,99 @@ class OpenAITextEmbeddingEmbedTest {
                                                 .contains("Empty embedding vector in response"));
                             })
                     .verify();
+        }
+    }
+
+    @Test
+    @DisplayName("Should return vectors with null usage when both token fields are absent")
+    void testUsagePresentButBothTokenFieldsMissing() {
+        // Simulate a response where the usage object exists but both token fields
+        // are absent.
+        Embedding mockEmbedding = mock(Embedding.class);
+        when(mockEmbedding.embeddingOrThrow()).thenReturn(Arrays.asList(0.1f, 0.2f, 0.3f));
+
+        Usage mockUsage = mock(Usage.class);
+        when(mockUsage.promptTokens()).thenReturn(Optional.empty());
+        when(mockUsage.totalTokens()).thenReturn(Optional.empty());
+
+        CreateEmbeddingResponse mockResponse = mock(CreateEmbeddingResponse.class);
+        when(mockResponse.dataOrThrow()).thenReturn(Arrays.asList(mockEmbedding));
+        when(mockResponse.usage()).thenReturn(Optional.of(mockUsage));
+
+        try (MockedStatic<OpenAIOkHttpClient> mockedClient =
+                Mockito.mockStatic(OpenAIOkHttpClient.class)) {
+
+            OpenAIOkHttpClient.Builder mockBuilder = mock(OpenAIOkHttpClient.Builder.class);
+            OpenAIClient mockOpenAIClient = mock(OpenAIClient.class);
+            EmbeddingService mockEmbeddings = mock(EmbeddingService.class);
+
+            when(mockBuilder.build()).thenReturn(mockOpenAIClient);
+            when(mockBuilder.apiKey(any(String.class))).thenReturn(mockBuilder);
+            when(mockBuilder.baseUrl(any(String.class))).thenReturn(mockBuilder);
+            when(mockBuilder.putHeader(any(), any())).thenReturn(mockBuilder);
+
+            mockedClient.when(OpenAIOkHttpClient::builder).thenReturn(mockBuilder);
+
+            when(mockOpenAIClient.embeddings()).thenReturn(mockEmbeddings);
+            when(mockEmbeddings.create(any(EmbeddingCreateParams.class))).thenReturn(mockResponse);
+
+            TextBlock textBlock = TextBlock.builder().text("Hello, world!").build();
+
+            StepVerifier.create(model.embed(textBlock))
+                    .assertNext(
+                            response -> {
+                                assertNotNull(response);
+                                assertNotNull(response.getEmbedding());
+                                assertEquals(3, response.getEmbedding().length);
+                                assertNull(response.getUsage());
+                            })
+                    .verifyComplete();
+        }
+    }
+
+    @Test
+    @DisplayName("Should return vectors with null usage when only one token field is present")
+    void testUsagePresentButOneTokenFieldMissing() {
+        // Only prompt_tokens is present; total_tokens is absent.
+        Embedding mockEmbedding = mock(Embedding.class);
+        when(mockEmbedding.embeddingOrThrow()).thenReturn(Arrays.asList(0.1f, 0.2f, 0.3f));
+
+        Usage mockUsage = mock(Usage.class);
+        when(mockUsage.promptTokens()).thenReturn(Optional.of(12L));
+        when(mockUsage.totalTokens()).thenReturn(Optional.empty());
+
+        CreateEmbeddingResponse mockResponse = mock(CreateEmbeddingResponse.class);
+        when(mockResponse.dataOrThrow()).thenReturn(Arrays.asList(mockEmbedding));
+        when(mockResponse.usage()).thenReturn(Optional.of(mockUsage));
+
+        try (MockedStatic<OpenAIOkHttpClient> mockedClient =
+                Mockito.mockStatic(OpenAIOkHttpClient.class)) {
+
+            OpenAIOkHttpClient.Builder mockBuilder = mock(OpenAIOkHttpClient.Builder.class);
+            OpenAIClient mockOpenAIClient = mock(OpenAIClient.class);
+            EmbeddingService mockEmbeddings = mock(EmbeddingService.class);
+
+            when(mockBuilder.build()).thenReturn(mockOpenAIClient);
+            when(mockBuilder.apiKey(any(String.class))).thenReturn(mockBuilder);
+            when(mockBuilder.baseUrl(any(String.class))).thenReturn(mockBuilder);
+            when(mockBuilder.putHeader(any(), any())).thenReturn(mockBuilder);
+
+            mockedClient.when(OpenAIOkHttpClient::builder).thenReturn(mockBuilder);
+
+            when(mockOpenAIClient.embeddings()).thenReturn(mockEmbeddings);
+            when(mockEmbeddings.create(any(EmbeddingCreateParams.class))).thenReturn(mockResponse);
+
+            TextBlock textBlock = TextBlock.builder().text("Hello, world!").build();
+
+            StepVerifier.create(model.embed(textBlock))
+                    .assertNext(
+                            response -> {
+                                assertNotNull(response);
+                                assertNotNull(response.getEmbedding());
+                                assertEquals(3, response.getEmbedding().length);
+                                assertNull(response.getUsage());
+                            })
+                    .verifyComplete();
         }
     }
 }

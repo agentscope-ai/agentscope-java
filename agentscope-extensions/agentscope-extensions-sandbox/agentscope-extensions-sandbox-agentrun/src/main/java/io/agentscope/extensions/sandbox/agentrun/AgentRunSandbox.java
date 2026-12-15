@@ -21,6 +21,7 @@ import io.agentscope.harness.agent.sandbox.ExecResult;
 import io.agentscope.harness.agent.sandbox.SandboxErrorCode;
 import io.agentscope.harness.agent.sandbox.SandboxException;
 import io.agentscope.harness.agent.sandbox.WorkspaceMountSupport;
+import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.util.Base64;
@@ -49,21 +50,48 @@ public class AgentRunSandbox extends AbstractBaseSandbox {
     private final AgentRunSandboxClientOptions options;
     private final AgentRunDataPlaneHttp http;
     private final AgentRunMcpChannel mcp;
+    private final boolean localMcpOwned;
+
+    // Only this start's newly allocated sandbox id may be deleted if initialization fails.
+    private String sandboxCreatedDuringStart;
 
     public AgentRunSandbox(
             AgentRunSandboxState state,
             AgentRunSandboxClientOptions options,
             AgentRunDataPlaneHttp http,
             AgentRunMcpChannel mcp) {
-        super(state);
+        this(state, options, http, mcp, state != null && state.isSandboxOwned());
+    }
+
+    AgentRunSandbox(
+            AgentRunSandboxState state,
+            AgentRunSandboxClientOptions options,
+            AgentRunDataPlaneHttp http,
+            AgentRunMcpChannel mcp,
+            boolean localMcpOwned) {
+        super(alignWorkspaceRoot(state));
         this.arState = state;
         this.options = options;
         this.http = http;
         this.mcp = mcp;
+        this.localMcpOwned = localMcpOwned;
+    }
+
+    private static AgentRunSandboxState alignWorkspaceRoot(AgentRunSandboxState state) {
+        if (state != null) {
+            WorkspaceSpec spec =
+                    state.getWorkspaceSpec() != null
+                            ? state.getWorkspaceSpec().copy()
+                            : new WorkspaceSpec();
+            spec.setRoot(state.getWorkspaceRoot());
+            state.setWorkspaceSpec(spec);
+        }
+        return state;
     }
 
     @Override
-    public void start() throws Exception {
+    protected void doPrepareSandbox() throws Exception {
+        sandboxCreatedDuringStart = null;
         if (WorkspaceMountSupport.hasBindMounts(arState.getWorkspaceSpec())) {
             log.warn(
                     "[sandbox-agentrun] WorkspaceSpec contains bind_mount entries; "
@@ -71,28 +99,78 @@ public class AgentRunSandbox extends AbstractBaseSandbox {
         }
         ensureSandbox();
         mcp.connect();
-        super.start();
     }
 
     @Override
     public void stop() throws Exception {
-        if (arState.isWorkspaceOnNas()) {
-            try {
-                mcp.exec("sync", null, 5);
-            } catch (Exception e) {
-                log.warn("[sandbox-agentrun] sync before stop failed: {}", e.getMessage());
-            }
+        if (isStartFailed()) {
+            return;
         }
-        super.stop();
+        try {
+            if (arState.isWorkspaceOnNas()) {
+                try {
+                    mcp.exec("sync", null, 5);
+                } catch (Exception e) {
+                    log.warn("[sandbox-agentrun] sync before stop failed: {}", e.getMessage());
+                }
+            }
+            super.stop();
+        } catch (Throwable t) {
+            if (localMcpOwned) {
+                closeMcpBestEffort();
+            }
+            throw t;
+        }
+    }
+
+    /**
+     * Returns whether this local handle is between successful start and stop, and has not been
+     * explicitly deleted. This is not a remote liveness probe: a retained remote sandbox can still
+     * exist after stop has made this method return false.
+     */
+    @Override
+    public boolean isRunning() {
+        return super.isRunning() && arState.getSandboxId() != null;
+    }
+
+    /**
+     * Preserves the remote sandbox on {@code RETAIN} release while closing any local MCP transport
+     * channel created for this call.
+     */
+    @Override
+    public void onRetained() {
+        if (localMcpOwned) {
+            closeMcpBestEffort();
+        }
+    }
+
+    /**
+     * Closes local MCP resources and deletes only a sandbox allocated during this {@link #start()}
+     * attempt; pre-existing retained sandboxes survive.
+     */
+    @Override
+    public void cleanupAfterStartFailure() throws Exception {
+        if (localMcpOwned) {
+            closeMcpBestEffort();
+        }
+        if (arState.isSandboxOwned() && sandboxCreatedDuringStart != null) {
+            http.deleteSandbox(sandboxCreatedDuringStart);
+            if (sandboxCreatedDuringStart.equals(arState.getSandboxId())) {
+                arState.setSandboxId(null);
+                arState.setWorkspaceRootReady(false);
+                arState.setWorkspaceProjectionHash(null);
+            }
+            sandboxCreatedDuringStart = null;
+        }
     }
 
     @Override
     public void shutdown() throws Exception {
-        try {
-            mcp.close();
-        } catch (Exception ignore) {
-            // best-effort
+        if (localMcpOwned) {
+            closeMcpBestEffort();
         }
+        // A non-owned sandbox is managed externally, so closing this adapter must never delete the
+        // remote sandbox (nor close an externally injected MCP channel when !localMcpOwned).
         if (!arState.isSandboxOwned()) {
             return;
         }
@@ -100,10 +178,14 @@ public class AgentRunSandbox extends AbstractBaseSandbox {
         if (id != null && !id.isBlank()) {
             http.deleteSandbox(id);
         }
+        arState.setSandboxId(null);
+        arState.setWorkspaceRootReady(false);
+        arState.setWorkspaceProjectionHash(null);
+        sandboxCreatedDuringStart = null;
     }
 
     @Override
-    protected boolean probeWorkspaceRootForPreservedResume() {
+    protected boolean probeWorkspaceRootForPreservedResume() throws Exception {
         if (arState.isWorkspaceOnNas()) {
             // Files live on a persistent mount — the directory is durable across sandbox
             // recreations, so we treat it as preserved without probing.
@@ -175,7 +257,7 @@ public class AgentRunSandbox extends AbstractBaseSandbox {
                 "import base64,pathlib,subprocess; d="
                         + jsonLiteral(root)
                         + "; raw=base64.standard_b64decode(pathlib.Path('/tmp/agentscope-ws.b64').read_text());"
-                        + " subprocess.run(['tar','xf','-','-C',d],input=raw,check=True)";
+                        + " subprocess.run(['tar','xpf','-','-C',d],input=raw,check=True)";
         AgentRunMcpChannel.ExecResult finRes =
                 mcp.exec("python3 -c " + shellSingleQuote(pyFin), null, TAR_TIMEOUT_SECONDS);
         if (finRes.exitCode != 0) {
@@ -208,31 +290,81 @@ public class AgentRunSandbox extends AbstractBaseSandbox {
         return arState.getWorkspaceRoot();
     }
 
+    @Override
+    protected boolean isSandboxAllocationCreatedDuringStart() {
+        return sandboxCreatedDuringStart != null;
+    }
+
     private void ensureSandbox() throws Exception {
         String id = arState.getSandboxId();
+        boolean derivedFromNullId = false;
         if (id == null || id.isBlank()) {
-            throw new SandboxException.SandboxConfigurationException(
-                    "AgentRun sandbox id is not set — call AgentRunSandboxClient#create or resume");
+            if (!arState.isSandboxOwned()
+                    || arState.getSessionId() == null
+                    || arState.getSessionId().isBlank()) {
+                throw new SandboxException.SandboxConfigurationException(
+                        "AgentRun sandbox id is not set — call AgentRunSandboxClient#create or"
+                                + " resume");
+            }
+            id = AgentRunSandboxClient.deriveSandboxId(arState.getSessionId());
+            markWorkspaceUnready();
+            derivedFromNullId = true;
+        }
+        if (!arState.isSandboxOwned()) {
+            http.getSandbox(id);
+            http.waitUntilReady(id, 30);
+            return;
         }
         try {
             http.getSandbox(id);
             // Already exists; assume it's reusable (READY/RUNNING). Poll once to be sure.
             http.waitUntilReady(id, 30);
+            if (derivedFromNullId) {
+                arState.setSandboxId(id);
+            }
             return;
         } catch (SandboxException.SandboxRuntimeException e) {
-            // Most likely 404 — fall through to create
             if (!isNotFound(e)) {
                 throw e;
             }
-            arState.setWorkspaceRootReady(false);
+            markWorkspaceUnready();
         }
-        http.createSandbox(id);
+        createAndWaitSandbox(id);
+    }
+
+    private void createAndWaitSandbox(String id) throws Exception {
+        try {
+            http.createSandbox(id);
+        } catch (Exception e) {
+            // This path follows a GET 404. A failed POST, including 409 Conflict, does not
+            // prove that this start owns the remote sandbox.
+            arState.setSandboxId(null);
+            throw e;
+        }
+        arState.setSandboxId(id);
+        sandboxCreatedDuringStart = id;
         http.waitUntilReady(id, START_WAIT_SECONDS);
     }
 
+    private void markWorkspaceUnready() {
+        arState.setWorkspaceRootReady(false);
+        arState.setWorkspaceProjectionHash(null);
+    }
+
+    private void closeMcpBestEffort() {
+        try {
+            mcp.close();
+        } catch (Exception ignore) {
+            // best-effort
+        }
+    }
+
     private static boolean isNotFound(Exception e) {
+        if (e instanceof AgentRunDataPlaneHttp.DataPlaneHttpException httpEx) {
+            return httpEx.statusCode() == 404;
+        }
         String m = e.getMessage();
-        return m != null && (m.contains("HTTP 404") || m.contains("NotFound"));
+        return m != null && m.startsWith("AgentRun HTTP 404");
     }
 
     private String relativeOrAbsoluteCwd() {

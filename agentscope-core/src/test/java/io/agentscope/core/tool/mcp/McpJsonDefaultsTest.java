@@ -18,18 +18,23 @@ package io.agentscope.core.tool.mcp;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.modelcontextprotocol.json.McpJsonMapperSupplier;
 import io.modelcontextprotocol.json.schema.JsonSchemaValidatorSupplier;
+import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Collections;
+import java.util.Enumeration;
 import java.util.ServiceLoader;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -45,7 +50,17 @@ class McpJsonDefaultsTest {
     @Test
     void shouldFallbackWhenContextClassLoaderCannotSeeMcpProviders() {
         ClassLoader originalClassLoader = Thread.currentThread().getContextClassLoader();
-        ClassLoader isolatedClassLoader = new ClassLoader(null) {};
+        AtomicInteger serviceLookups = new AtomicInteger();
+        ClassLoader isolatedClassLoader =
+                new ClassLoader(null) {
+                    @Override
+                    public Enumeration<URL> getResources(String name) throws IOException {
+                        if (name.startsWith("META-INF/services/")) {
+                            serviceLookups.incrementAndGet();
+                        }
+                        return Collections.emptyEnumeration();
+                    }
+                };
 
         assertTrue(
                 ServiceLoader.load(McpJsonMapperSupplier.class, isolatedClassLoader)
@@ -65,6 +80,10 @@ class McpJsonDefaultsTest {
                     McpClientBuilder.create("isolated-loader")
                             .stdioTransport("echo", "test")
                             .buildSync());
+            int serviceLookupsAfterFirstResolution = serviceLookups.get();
+            assertNotNull(McpJsonDefaults.jsonMapper());
+            assertNotNull(McpJsonDefaults.jsonSchemaValidator());
+            assertEquals(serviceLookupsAfterFirstResolution, serviceLookups.get());
         } finally {
             Thread.currentThread().setContextClassLoader(originalClassLoader);
         }
@@ -100,10 +119,47 @@ class McpJsonDefaultsTest {
     }
 
     @Test
+    void shouldCacheResolvedProviderForClassLoader() throws Exception {
+        Method loadFirst =
+                McpJsonDefaults.class.getDeclaredMethod(
+                        "loadFirst", Class.class, ClassLoader.class);
+        loadFirst.setAccessible(true);
+
+        AtomicInteger serviceLookups = new AtomicInteger();
+        ClassLoader parentClassLoader = McpJsonDefaults.class.getClassLoader();
+        ClassLoader countingClassLoader =
+                new ClassLoader(parentClassLoader) {
+                    @Override
+                    public Enumeration<URL> getResources(String name) throws IOException {
+                        if (name.startsWith("META-INF/services/")) {
+                            serviceLookups.incrementAndGet();
+                        }
+                        return super.getResources(name);
+                    }
+                };
+
+        Object firstProvider =
+                ((java.util.Optional<?>)
+                                loadFirst.invoke(
+                                        null, McpJsonMapperSupplier.class, countingClassLoader))
+                        .orElseThrow();
+        int serviceLookupsAfterFirstResolution = serviceLookups.get();
+        Object cachedProvider =
+                ((java.util.Optional<?>)
+                                loadFirst.invoke(
+                                        null, McpJsonMapperSupplier.class, countingClassLoader))
+                        .orElseThrow();
+
+        assertSame(firstProvider, cachedProvider);
+        assertEquals(serviceLookupsAfterFirstResolution, serviceLookups.get());
+    }
+
+    @Test
     void shouldThrowWhenNoDefaultSupplierIsAvailable() throws Exception {
-        Method loadSupplier =
-                McpJsonDefaults.class.getDeclaredMethod("loadSupplier", Class.class, String.class);
-        loadSupplier.setAccessible(true);
+        Method loadDefaultSupplier =
+                McpJsonDefaults.class.getDeclaredMethod(
+                        "loadDefaultSupplier", Class.class, String.class);
+        loadDefaultSupplier.setAccessible(true);
 
         ClassLoader originalClassLoader = Thread.currentThread().getContextClassLoader();
         try {
@@ -113,7 +169,7 @@ class McpJsonDefaultsTest {
                     assertThrows(
                             InvocationTargetException.class,
                             () ->
-                                    loadSupplier.invoke(
+                                    loadDefaultSupplier.invoke(
                                             null, MissingSupplier.class, "MissingSupplier"));
 
             IllegalStateException cause =

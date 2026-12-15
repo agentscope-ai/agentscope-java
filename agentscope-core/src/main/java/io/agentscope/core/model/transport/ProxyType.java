@@ -40,8 +40,7 @@ public enum ProxyType {
     /**
      * SOCKS version 5 proxy.
      *
-     * <p>Supports authentication via username/password, but only when using OkHttp-based
-     * transport implementations. JDK HttpClient does not support SOCKS5 authentication.
+     * <p>Reactor Netty and OkHttp transports support username/password authentication.
      */
     SOCKS5
 }

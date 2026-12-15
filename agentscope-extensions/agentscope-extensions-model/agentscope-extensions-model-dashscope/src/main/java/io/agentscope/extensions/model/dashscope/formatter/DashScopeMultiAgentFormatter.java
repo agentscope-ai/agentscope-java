@@ -16,6 +16,7 @@
 package io.agentscope.extensions.model.dashscope.formatter;
 
 import io.agentscope.core.formatter.AbstractBaseFormatter;
+import io.agentscope.core.internal.PromptCacheMetadata;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.ToolResultBlock;
@@ -33,7 +34,9 @@ import io.agentscope.extensions.model.dashscope.dto.DashScopeResponse;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
+import java.util.Objects;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * DashScope formatter for multi-agent conversations.
@@ -45,6 +48,8 @@ import java.util.Map;
  */
 public class DashScopeMultiAgentFormatter
         extends AbstractBaseFormatter<DashScopeMessage, DashScopeResponse, DashScopeRequest> {
+
+    private static final Logger log = LoggerFactory.getLogger(DashScopeMultiAgentFormatter.class);
 
     private static final String DEFAULT_CONVERSATION_HISTORY_PROMPT =
             "# Conversation History\n"
@@ -79,41 +84,70 @@ public class DashScopeMultiAgentFormatter
 
     @Override
     protected List<DashScopeMessage> doFormat(List<Msg> msgs) {
+        return doFormat(msgs, null);
+    }
+
+    @Override
+    protected List<DashScopeMessage> doFormat(List<Msg> msgs, GenerateOptions options) {
         List<DashScopeMessage> result = new ArrayList<>();
+        List<Boolean> cacheDirectives = new ArrayList<>();
         int startIndex = 0;
 
         // Process system message first (if any) - output separately
         if (!msgs.isEmpty() && msgs.get(0).getRole() == MsgRole.SYSTEM) {
-            result.add(
+            Msg systemMsg = msgs.get(0);
+            DashScopeMessage formattedSystemMessage =
                     DashScopeMessage.builder()
                             .role("system")
-                            .content(extractTextContent(msgs.get(0)))
-                            .build());
+                            .content(extractTextContent(systemMsg))
+                            .build();
+            messageConverter.applyCacheControlFromMetadata(systemMsg, formattedSystemMessage);
+            result.add(formattedSystemMessage);
+            cacheDirectives.add(DashScopeChatFormatter.cacheControlDirective(systemMsg));
             startIndex = 1;
         }
 
         // Group remaining messages and process each group
         List<MessageGroup> groups =
-                groupMessagesSequentially(msgs.subList(startIndex, msgs.size()));
+                groupMessagesSequentially(
+                        msgs.subList(startIndex, msgs.size()),
+                        PromptCacheMetadata.hasConversationCacheControl(msgs, options));
         boolean isFirstAgentMessage = true;
 
         for (MessageGroup group : groups) {
             if (group.type == GroupType.AGENT_MESSAGE) {
+                for (Msg msg : group.messages) {
+                    DashScopeChatFormatter.appendDocumentMessages(msg, result, cacheDirectives);
+                }
                 // Format agent messages with conversation history
                 String historyPrompt = isFirstAgentMessage ? conversationHistoryPrompt : "";
-                result.add(
+                DashScopeMessage mergedMessage =
                         conversationMerger.mergeToMessage(
                                 group.messages,
                                 msg -> msg.getName() != null ? msg.getName() : "Unknown",
                                 this::convertToolResultToString,
-                                historyPrompt));
+                                historyPrompt);
+                cacheDirectives.add(applyMergedCacheControlMetadata(group.messages, mergedMessage));
+                result.add(mergedMessage);
                 isFirstAgentMessage = false;
             } else if (group.type == GroupType.TOOL_SEQUENCE) {
                 // Format tool sequence directly
-                result.addAll(formatToolSeq(group.messages));
+                for (Msg msg : group.messages) {
+                    if (msg.getRole() == MsgRole.ASSISTANT) {
+                        result.add(formatAssistantToolCall(msg));
+                        cacheDirectives.add(DashScopeChatFormatter.cacheControlDirective(msg));
+                    } else if (msg.getRole() == MsgRole.TOOL
+                            || (msg.getRole() == MsgRole.SYSTEM
+                                    && msg.hasContentBlocks(ToolResultBlock.class))) {
+                        result.add(formatToolResult(msg));
+                        cacheDirectives.add(DashScopeChatFormatter.cacheControlDirective(msg));
+                    }
+                }
             }
         }
 
+        DashScopeChatFormatter.applyAutomaticCacheControl(result, cacheDirectives, options);
+        DashScopeChatFormatter.validateDocumentUrlLimit(result);
         return result;
     }
 
@@ -166,43 +200,74 @@ public class DashScopeMultiAgentFormatter
      * @return List of DashScopeMessage objects with multimodal content
      */
     public List<DashScopeMessage> formatMultiModal(List<Msg> msgs) {
+        return formatMultiModal(msgs, null);
+    }
+
+    /**
+     * Format AgentScope Msg objects to DashScope MultiModal message format using request-scoped
+     * generation options.
+     *
+     * @param msgs The AgentScope messages to convert
+     * @param options request-scoped generation options; may be {@code null}
+     * @return List of DashScopeMessage objects with multimodal content
+     */
+    public List<DashScopeMessage> formatMultiModal(List<Msg> msgs, GenerateOptions options) {
+        DashScopeChatFormatter.checkDocumentUrlsForMultimodalEndpoint(msgs);
         List<DashScopeMessage> result = new ArrayList<>();
+        List<Boolean> cacheDirectives = new ArrayList<>();
         int startIndex = 0;
 
         // Process system message first (if any)
         if (!msgs.isEmpty() && msgs.get(0).getRole() == MsgRole.SYSTEM) {
-            result.add(
+            Msg systemMsg = msgs.get(0);
+            DashScopeMessage formattedSystemMessage =
                     DashScopeMessage.builder()
                             .role("system")
                             .content(
                                     List.of(
                                             DashScopeContentPart.text(
-                                                    extractTextContent(msgs.get(0)))))
-                            .build());
+                                                    extractTextContent(systemMsg))))
+                            .build();
+            messageConverter.applyCacheControlFromMetadata(systemMsg, formattedSystemMessage);
+            result.add(formattedSystemMessage);
+            cacheDirectives.add(DashScopeChatFormatter.cacheControlDirective(systemMsg));
             startIndex = 1;
         }
 
         // Group remaining messages and process each group
         List<MessageGroup> groups =
-                groupMessagesSequentially(msgs.subList(startIndex, msgs.size()));
+                groupMessagesSequentially(
+                        msgs.subList(startIndex, msgs.size()),
+                        PromptCacheMetadata.hasConversationCacheControl(msgs, options));
         boolean isFirstAgentMessage = true;
 
         for (MessageGroup group : groups) {
             if (group.type == GroupType.AGENT_MESSAGE) {
+                for (Msg msg : group.messages) {
+                    DashScopeChatFormatter.appendDocumentMessages(msg, result, cacheDirectives);
+                }
                 // Format agent messages with conversation history
-                result.add(
+                DashScopeMessage mergedMessage =
                         conversationMerger.mergeToMultiModalMessage(
                                 group.messages,
                                 msg -> msg.getName() != null ? msg.getName() : "Unknown",
                                 this::convertToolResultToString,
-                                isFirstAgentMessage));
+                                isFirstAgentMessage);
+                cacheDirectives.add(applyMergedCacheControlMetadata(group.messages, mergedMessage));
+                result.add(mergedMessage);
                 isFirstAgentMessage = false;
             } else if (group.type == GroupType.TOOL_SEQUENCE) {
                 // Format tool sequence directly
-                result.addAll(formatMultiModalToolSeq(group.messages));
+                for (Msg msg : group.messages) {
+                    DashScopeMessage message = messageConverter.convertToMessage(msg, true);
+                    result.add(message);
+                    cacheDirectives.add(DashScopeChatFormatter.cacheControlDirective(msg));
+                }
             }
         }
 
+        DashScopeChatFormatter.applyAutomaticCacheControl(result, cacheDirectives, options);
+        DashScopeChatFormatter.validateDocumentUrlLimit(result);
         return result;
     }
 
@@ -234,7 +299,8 @@ public class DashScopeMultiAgentFormatter
      * @param msgs Messages to group (excluding system message)
      * @return List of MessageGroup objects in order
      */
-    private List<MessageGroup> groupMessagesSequentially(List<Msg> msgs) {
+    private List<MessageGroup> groupMessagesSequentially(
+            List<Msg> msgs, boolean preserveCacheBoundaries) {
         List<MessageGroup> result = new ArrayList<>();
         if (msgs.isEmpty()) {
             return result;
@@ -243,7 +309,8 @@ public class DashScopeMultiAgentFormatter
         GroupType currentType = null;
         List<Msg> currentGroup = new ArrayList<>();
 
-        for (Msg msg : msgs) {
+        Boolean currentProjection = null;
+        for (Msg msg : expandToolResults(msgs)) {
             boolean isToolRelated =
                     msg.getRole() == MsgRole.TOOL
                             || msg.hasContentBlocks(ToolUseBlock.class)
@@ -251,11 +318,15 @@ public class DashScopeMultiAgentFormatter
 
             GroupType msgType = isToolRelated ? GroupType.TOOL_SEQUENCE : GroupType.AGENT_MESSAGE;
 
+            Boolean projection =
+                    isToolRelated
+                            ? null
+                            : PromptCacheMetadata.projectionDirective(msg, preserveCacheBoundaries);
             if (currentType == null) {
                 // First message
                 currentType = msgType;
                 currentGroup.add(msg);
-            } else if (currentType == msgType) {
+            } else if (currentType == msgType && Objects.equals(currentProjection, projection)) {
                 // Same type, add to current group
                 currentGroup.add(msg);
             } else {
@@ -265,6 +336,7 @@ public class DashScopeMultiAgentFormatter
                 currentGroup.add(msg);
                 currentType = msgType;
             }
+            currentProjection = projection;
         }
 
         // Add the last group
@@ -272,23 +344,6 @@ public class DashScopeMultiAgentFormatter
             result.add(new MessageGroup(currentType, currentGroup));
         }
 
-        return result;
-    }
-
-    /**
-     * Format tool sequence messages to DashScopeMessage format.
-     */
-    private List<DashScopeMessage> formatToolSeq(List<Msg> msgs) {
-        List<DashScopeMessage> result = new ArrayList<>();
-        for (Msg msg : msgs) {
-            if (msg.getRole() == MsgRole.ASSISTANT) {
-                result.add(formatAssistantToolCall(msg));
-            } else if (msg.getRole() == MsgRole.TOOL
-                    || (msg.getRole() == MsgRole.SYSTEM
-                            && msg.hasContentBlocks(ToolResultBlock.class))) {
-                result.add(formatToolResult(msg));
-            }
-        }
         return result;
     }
 
@@ -301,13 +356,15 @@ public class DashScopeMultiAgentFormatter
         List<ToolUseBlock> toolBlocks = msg.getContentBlocks(ToolUseBlock.class);
         if (!toolBlocks.isEmpty()) {
             builder.toolCalls(toolsHelper.convertToolCalls(toolBlocks));
-            String textContent = extractTextContent(msg);
+            String textContent = messageConverter.extractTextContent(msg);
             builder.content(textContent.isEmpty() ? "" : textContent);
         } else {
-            builder.content(extractTextContent(msg));
+            builder.content(messageConverter.extractTextContent(msg));
         }
 
-        return builder.build();
+        DashScopeMessage result = builder.build();
+        messageConverter.applyCacheControlFromMetadata(msg, result);
+        return result;
     }
 
     /**
@@ -315,31 +372,44 @@ public class DashScopeMultiAgentFormatter
      */
     private DashScopeMessage formatToolResult(Msg msg) {
         ToolResultBlock result = msg.getFirstContentBlock(ToolResultBlock.class);
+        DashScopeMessage message;
         if (result != null) {
-            return DashScopeMessage.builder()
-                    .role("tool")
-                    .toolCallId(result.getId())
-                    .name(result.getName())
-                    .content(convertToolResultToString(result.getOutput()))
-                    .build();
+            message =
+                    DashScopeMessage.builder()
+                            .role("tool")
+                            .toolCallId(result.getId())
+                            .name(result.getName())
+                            .content(convertToolResultToString(result.getOutput()))
+                            .build();
         } else {
-            return DashScopeMessage.builder()
-                    .role("tool")
-                    .toolCallId("tool_call_" + System.currentTimeMillis())
-                    .content(extractTextContent(msg))
-                    .build();
+            message =
+                    DashScopeMessage.builder()
+                            .role("tool")
+                            .toolCallId("tool_call_" + System.currentTimeMillis())
+                            .content(messageConverter.extractTextContent(msg))
+                            .build();
         }
+        messageConverter.applyCacheControlFromMetadata(msg, message);
+        return message;
     }
 
-    /**
-     * Format tool sequence messages to MultiModal format.
-     */
-    private List<DashScopeMessage> formatMultiModalToolSeq(List<Msg> msgs) {
-        List<DashScopeMessage> result = new ArrayList<>();
-        for (Msg msg : msgs) {
-            result.add(messageConverter.convertToMessage(msg, true));
+    private Boolean applyMergedCacheControlMetadata(
+            List<Msg> messages, DashScopeMessage mergedMessage) {
+        // A merged output has one content boundary, so the last explicit directive wins.
+        boolean hasNonThinkingMessage = false;
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            Msg message = messages.get(i);
+            if (PromptCacheMetadata.isThinkingOnly(message.getContent())) {
+                continue;
+            }
+            hasNonThinkingMessage = true;
+            Boolean directive = DashScopeChatFormatter.cacheControlDirective(message);
+            if (directive != null) {
+                messageConverter.applyCacheControlFromMetadata(message, mergedMessage);
+                return directive;
+            }
         }
-        return result;
+        return hasNonThinkingMessage ? null : Boolean.FALSE;
     }
 
     /**
@@ -360,31 +430,6 @@ public class DashScopeMultiAgentFormatter
         MessageGroup(GroupType type, List<Msg> messages) {
             this.type = type;
             this.messages = messages;
-        }
-    }
-
-    /**
-     * Apply cache control to DashScope messages.
-     *
-     * <p>Adds <code>cache_control: {"type": "ephemeral"}</code> to all system messages and the last
-     * message in the list. Messages that already have cache_control set (e.g., via manual metadata
-     * marking) will not be overwritten.
-     *
-     * @param messages the list of formatted DashScope messages
-     */
-    public void applyCacheControl(List<DashScopeMessage> messages) {
-        if (messages == null || messages.isEmpty()) {
-            return;
-        }
-        Map<String, String> ephemeral = DashScopeChatFormatter.getEphemeralCacheControl();
-        for (DashScopeMessage msg : messages) {
-            if ("system".equals(msg.getRole()) && msg.getCacheControl() == null) {
-                msg.setCacheControl(ephemeral);
-            }
-        }
-        DashScopeMessage lastMsg = messages.get(messages.size() - 1);
-        if (lastMsg.getCacheControl() == null) {
-            lastMsg.setCacheControl(ephemeral);
         }
     }
 }

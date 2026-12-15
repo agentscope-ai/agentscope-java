@@ -37,6 +37,11 @@ import reactor.util.context.Context;
  * propagation for all
  * Reactor pipelines.
  *
+ * <p><b>Migration:</b> New applications should configure an OpenTelemetry SDK through
+ * {@code OpenTelemetrySdk.builder().setTracerProvider(...).buildAndRegisterGlobal()}, then attach
+ * {@link OtelTracingMiddleware} to each agent. The middleware reads the globally registered
+ * OpenTelemetry instance directly, so new code should not call {@link #register(Tracer)}.
+ *
  * @deprecated since 2.0.0. Use {@link OtelTracingMiddleware} instead.
  */
 @Deprecated(forRemoval = true, since = "2.0.0")
@@ -142,7 +147,13 @@ public class TracerRegistry {
 
     private static volatile Tracer tracer = new NoopTracer();
 
-    public static void register(Tracer tracer) {
+    /**
+     * Registers a tracer for the legacy global tracing path.
+     *
+     * <p>New code should register an OpenTelemetry SDK globally and attach {@link
+     * OtelTracingMiddleware} to the agent instead.
+     */
+    public static synchronized void register(Tracer tracer) {
         TracerRegistry.tracer = tracer;
         if (tracer instanceof NoopTracer) {
             disableTracingHook();
@@ -152,10 +163,31 @@ public class TracerRegistry {
     }
 
     public static void resetToNoop() {
-        Tracer previousTracer = TracerRegistry.tracer;
-        TracerRegistry.tracer = new NoopTracer();
-        disableTracingHook();
+        Tracer previousTracer;
+        synchronized (TracerRegistry.class) {
+            previousTracer = TracerRegistry.tracer;
+            TracerRegistry.tracer = new NoopTracer();
+            disableTracingHook();
+        }
         previousTracer.shutdown();
+    }
+
+    /**
+     * Resets to noop and shuts down the tracer only if its identity matches {@code expected}.
+     *
+     * @param expected the tracer to reset
+     * @return false if the registry has been replaced by another tracer, true if reset
+     */
+    public static boolean resetToNoop(Tracer expected) {
+        synchronized (TracerRegistry.class) {
+            if (TracerRegistry.tracer != expected) {
+                return false;
+            }
+            TracerRegistry.tracer = new NoopTracer();
+            disableTracingHook();
+        }
+        expected.shutdown();
+        return true;
     }
 
     public static Tracer get() {

@@ -17,6 +17,7 @@ package io.agentscope.harness.agent.filesystem.remote.store;
 
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 /**
  * Abstract interface for a namespace-based key-value store.
@@ -25,6 +26,15 @@ import java.util.Map;
  * and identified by a key within each namespace.
  */
 public interface BaseStore {
+    /** Run a synchronous set of related reads using one view when the backend supports it. */
+    default <T> T readSnapshot(Supplier<T> read) {
+        return read.get();
+    }
+
+    /** Explicit opt-in: versioned reads and durable cross-writer compare-and-set are supported. */
+    default boolean supportsAtomicJournalStorage() {
+        return false;
+    }
 
     /**
      * Get a single item by namespace and key.
