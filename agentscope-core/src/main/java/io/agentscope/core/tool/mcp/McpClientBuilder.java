@@ -105,6 +105,7 @@ public class McpClientBuilder {
     private Function<ElicitFormRequest, ElicitResult> syncElicitationHandler;
     private List<String> protocolVersions;
     private boolean propagateMeta = true;
+    private boolean streamProgress;
     private List<McpToolResultCustomizer> resultCustomizers = List.of();
 
     private McpClientBuilder(String name) {
@@ -497,6 +498,19 @@ public class McpClientBuilder {
     }
 
     /**
+     * Enables transient MCP progress notifications for tools registered from this client.
+     * Progress is disabled by default and is not part of the final model-facing tool result.
+     * It requires request metadata propagation to be enabled.
+     *
+     * @param streamProgress whether to request and forward progress updates
+     * @return this builder
+     */
+    public McpClientBuilder streamProgress(boolean streamProgress) {
+        this.streamProgress = streamProgress;
+        return this;
+    }
+
+    /**
      * Configures ordered customizers for the MCP tool result metadata exposed to the agent.
      *
      * <p>The server's raw {@code _meta} map is not exposed automatically. When at least one
@@ -582,11 +596,20 @@ public class McpClientBuilder {
                         clientBuilder = clientBuilder.elicitation(asyncElicitationHandler);
                     }
 
+                    McpProgressDispatcher progress =
+                            streamProgress ? new McpProgressDispatcher() : null;
+                    if (progress != null) {
+                        clientBuilder.progressConsumer(
+                                notification ->
+                                        Mono.fromRunnable(() -> progress.accept(notification)));
+                    }
+
                     McpAsyncClient mcpClient = clientBuilder.build();
 
                     McpAsyncClientWrapper wrapper =
                             new McpAsyncClientWrapper(name, mcpClient, resultCustomizers);
                     wrapper.setPropagateMeta(propagateMeta);
+                    wrapper.setProgressDispatcher(progress);
                     return wrapper;
                 });
     }
@@ -635,11 +658,17 @@ public class McpClientBuilder {
             clientBuilder = clientBuilder.elicitation(syncElicitationHandler);
         }
 
+        McpProgressDispatcher progress = streamProgress ? new McpProgressDispatcher() : null;
+        if (progress != null) {
+            clientBuilder.progressConsumer(progress::accept);
+        }
+
         McpSyncClient mcpClient = clientBuilder.build();
 
         McpSyncClientWrapper wrapper =
                 new McpSyncClientWrapper(name, mcpClient, resultCustomizers, transportContext);
         wrapper.setPropagateMeta(propagateMeta);
+        wrapper.setProgressDispatcher(progress);
         return wrapper;
     }
 
