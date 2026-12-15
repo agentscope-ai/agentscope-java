@@ -19,6 +19,7 @@ import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.permission.PermissionDecision;
 import io.agentscope.core.state.AgentState;
 import java.util.List;
 import java.util.Set;
@@ -34,6 +35,7 @@ import reactor.core.publisher.Mono;
  * <ul>
  *   <li>{@link #onAgent} — intercepts the entire agent invocation</li>
  *   <li>{@link #onReasoning} — intercepts the reasoning/model-call phase</li>
+ *   <li>{@link #onCheckPermission} — intercepts permission checking for a tool call</li>
  *   <li>{@link #onActing} — intercepts individual tool-call execution</li>
  *   <li>{@link #onModelCall} — intercepts the raw model API call</li>
  * </ul>
@@ -120,7 +122,8 @@ public interface MiddlewareBase {
         ON_AGENT_STATE_READY("onAgentStateReady"),
         ON_AGENT_EVENT("onAgentEvent"),
         ON_FINAL_ANSWER("onFinalAnswer"),
-        ON_AGENT_FINISH("onAgentFinish");
+        ON_AGENT_FINISH("onAgentFinish"),
+        ON_CHECK_PERMISSION("onCheckPermission");
 
         private final String hookMethod;
 
@@ -221,6 +224,36 @@ public interface MiddlewareBase {
             RuntimeContext ctx,
             ReasoningInput input,
             Function<ReasoningInput, Flux<AgentEvent>> next) {
+        return next.apply(input);
+    }
+
+    /**
+     * Intercept permission checking for a single tool call.
+     *
+     * <p>Runs after the tool has been resolved from the active toolkit and before the resulting
+     * {@link PermissionDecision} is consumed by the agent. Calls already promoted to {@link
+     * io.agentscope.core.message.ToolCallState#ALLOWED} by user confirmation (including {@code
+     * ConfirmResult}-edited calls) bypass this hook together with the built-in permission
+     * resolution so HITL resumptions do not re-trigger confirmation loops.
+     *
+     * <p>Middleware can delegate via {@code next.apply(input)}, replace the returned decision,
+     * forward a modified {@link CheckPermissionInput} downstream for permission evaluation, or
+     * short-circuit by returning a {@link PermissionDecision} without invoking {@code next}. The
+     * chain receives isolated deep copies of {@code toolCall} and {@code toolInput}; mutations do
+     * not alter the eventual tool invocation. Completing empty without emitting a {@link
+     * PermissionDecision} fails the permission check closed with an {@link IllegalStateException}.
+     *
+     * @param agent the agent instance
+     * @param ctx   per-call runtime context (session, user, attributes)
+     * @param input permission check input (isolated tool call, resolved tool, and input map)
+     * @param next  calls the next middleware or the built-in permission resolution
+     * @return a Mono emitting the {@link PermissionDecision} the agent should consume
+     */
+    default Mono<PermissionDecision> onCheckPermission(
+            Agent agent,
+            RuntimeContext ctx,
+            CheckPermissionInput input,
+            Function<CheckPermissionInput, Mono<PermissionDecision>> next) {
         return next.apply(input);
     }
 

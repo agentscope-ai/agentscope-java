@@ -8,12 +8,13 @@ en_link: /dev/en/docs/building-blocks/middleware
 
 Agent middleware 是在不修改 agent 或 model 代码的前提下，向 agent 执行流程中的关键位置注入自定义逻辑（日志、追踪、输入改写、访问控制等）的机制。
 
-AgentScope Java 中，可以在 9 个位置上设置 hook，覆盖完整调用生命周期：流水线前的状态绑定、从外层 reply 流程一路下沉到底层模型 API 调用、事件产出、最终答案边界、以及结果产生后的完成通知：
+AgentScope Java 中，可以在 10 个位置上设置 hook，覆盖完整调用生命周期：流水线前的状态绑定、从外层 reply 流程一路下沉到底层模型 API 调用、工具权限检查、事件产出、最终答案边界、以及结果产生后的完成通知：
 
 | 位置 | 类型 | 说明 |
 |------|------|------|
 | `onAgent` | Onion | 包裹一次完整的 reply 流程，覆盖其中所有 ReAct 轮次、工具执行与最终输出 |
 | `onReasoning` | Onion | 包裹一轮 ReAct 中的推理步骤（输入组装 → 模型调用 → 流式解码） |
+| `onCheckPermission` | Onion | 包裹单次工具调用的权限判定（覆盖 `PermissionEngine`、`ToolBase#checkPermissions` 与非 `ToolBase` 的 `AgentTool`），返回 `Mono<PermissionDecision>` |
 | `onActing` | Onion | 包裹一次工具调用的执行 |
 | `onModelCall` | Onion | 包裹一次底层 `ChatModel` API 调用，最贴近模型 |
 | `onSystemPrompt` | Transformer | 在每次组装 system prompt 时触发；多个 middleware 串行接力，每一个把上一个的输出再做一次变换 |
@@ -38,7 +39,8 @@ onAgent/
 │   ├── onReasoning/
 │   │   ├── onSystemPrompt（组装 system prompt）
 │   │   └── onModelCall（模型 API 调用）
-│   └── onActing（每次工具调用）
+│   └── onActing/
+│       └── onCheckPermission（每次工具调用，早于执行或 HITL 暂停）
 ├── onFinalAnswer（最终答案出口：正常结束 / maxIters 摘要 / returnDirect 直出）
 └── onAgentFinish（成功调用收尾，早于 journal checkpoint / writer 释放）
 
@@ -58,7 +60,7 @@ recordEvent：赋予 executionIdentity → onAgentEvent → 外层 BUFFER / 转�
 
 ## 装备 Middleware
 
-AgentScope 把一组 hook 装在一个 `MiddlewareBase` 实现里 —— 同一个 middleware 类可以同时实现 9 个位置中任意子集的 hook（未实现的 Onion / Transformer 位置默认 `next.apply(input)`；通知式位置默认空操作 / 立即完成；门禁式位置默认接受候选）。把实例传给 builder 的 `middlewares(...)` 即可装备：
+AgentScope 把一组 hook 装在一个 `MiddlewareBase` 实现里 —— 同一个 middleware 类可以同时实现 10 个位置中任意子集的 hook（未实现的 Onion / Transformer 位置默认 `next.apply(input)`；通知式位置默认空操作 / 立即完成；门禁式位置默认接受候选）。把实例传给 builder 的 `middlewares(...)` 即可装备：
 
 ```java
 import io.agentscope.core.ReActAgent;
@@ -342,6 +344,7 @@ public class FullObservabilityMiddleware implements MiddlewareBase {
 |------|--------------|------|
 | `onAgent` | `AgentInput` | `msgs: List<Msg>` |
 | `onReasoning` | `ReasoningInput` | `messages: List<Msg>`, `tools: List<ToolSchema>`, `options: GenerateOptions` |
+| `onCheckPermission` | `CheckPermissionInput` | `toolCall: ToolUseBlock`（隔离副本）、`tool: AgentTool`（未解析到时可为 `null`）、`toolInput: Map<String, Object>`（隔离副本）；返回 `Mono<PermissionDecision>` |
 | `onActing` | `ActingInput` | `toolCalls: List<ToolUseBlock>` |
 | `onModelCall` | `ModelCallInput` | `messages`, `tools`, `options`, `model: Model` |
 | `onSystemPrompt` | `String` | 当前 prompt |
@@ -353,6 +356,49 @@ public class FullObservabilityMiddleware implements MiddlewareBase {
 需要替换流入下一层的字段时，构造一个新的 input record 后再调用 `next.apply(...)`。
 
 完整可运行示例：`agentscope-examples/documentation/.../middleware/CustomizedMiddlewareExample.java`、`middleware/ModelCallMiddlewareExample.java`、`middleware/SystemPromptMiddlewareExample.java`。
+
+### 权限检查拦截（`onCheckPermission`）
+
+使用 `onCheckPermission(Agent agent, RuntimeContext ctx, CheckPermissionInput input, Function<CheckPermissionInput, Mono<PermissionDecision>> next)` 可以在权限判定阶段横切拦截单次工具调用，同时覆盖 `ToolBase`（完整 `PermissionEngine` 路径与轻量路径）以及直接实现 `AgentTool` 的工具（如 `ShellCommandTool`、`SubAgentTool`）。
+
+```java
+import io.agentscope.core.agent.Agent;
+import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.middleware.CheckPermissionInput;
+import io.agentscope.core.middleware.MiddlewareBase;
+import io.agentscope.core.permission.PermissionBehavior;
+import io.agentscope.core.permission.PermissionDecision;
+import java.util.EnumSet;
+import java.util.Set;
+import java.util.function.Function;
+import reactor.core.publisher.Mono;
+
+public class IdentityPermissionMiddleware implements MiddlewareBase {
+    @Override
+    public Set<ExtensionPoint> activePoints() {
+        return EnumSet.of(ExtensionPoint.ON_CHECK_PERMISSION);
+    }
+
+    @Override
+    public Mono<PermissionDecision> onCheckPermission(
+            Agent agent,
+            RuntimeContext ctx,
+            CheckPermissionInput input,
+            Function<CheckPermissionInput, Mono<PermissionDecision>> next) {
+        return next.apply(input)
+                .map(
+                        decision -> {
+                            if (decision.getBehavior() == PermissionBehavior.ASK
+                                    && "admin".equals(ctx.getUserId())) {
+                                return PermissionDecision.allow("Approved for admin");
+                            }
+                            return decision;
+                        });
+    }
+}
+```
+
+传入链路的 `input.toolCall()` 与 `input.toolInput()` 均为深拷贝隔离副本，在钩子内修改或向 `next` 转发改写后的 `CheckPermissionInput` 不会污染后续真实工具调用；不调用 `next` 直接返回决策即可短路内置权限引擎，若返回空 `Mono` 未产出 `PermissionDecision` 则会以 `IllegalStateException` 闭环失败。已由用户确认放行的调用（`ToolCallState.ALLOWED`，包含经 `ConfirmResult` 修改后的调用）会与内置引擎一并旁路，避免 HITL 恢复时重复触发确认循环；被前置 `CapabilitySurface` 授权门禁拦截的未授权工具也不会到达此钩子。
 
 ### 状态就绪通知
 
@@ -528,7 +574,7 @@ public class RequestContextMiddleware implements MiddlewareBase {
 
 ### 执行顺序
 
-Onion 类 hook（`onAgent`、`onReasoning`、`onActing`、`onModelCall`）按 `MiddlewareBase.order()` 排序——**数值越大越处于最外层**。默认值是 `1`；相同 order 的 middleware 保持其 Builder 注册顺序：
+Onion 类 hook（`onAgent`、`onReasoning`、`onCheckPermission`、`onActing`、`onModelCall`）按 `MiddlewareBase.order()` 排序——**数值越大越处于最外层**。默认值是 `1`；相同 order 的 middleware 保持其 Builder 注册顺序：
 
 ```
 middlewares = [mw1(order=2), mw2(order=1)]
@@ -584,7 +630,8 @@ onAgent
   │     ├── onReasoning
   │     │     ├── prepare model input → onSystemPrompt
   │     │     └── onModelCall
-  │     └── onActing（本轮每个工具调用一次）
+  │     └── onActing
+  │           └── onCheckPermission（本轮每个工具调用一次，早于执行或 HITL 暂停）
   ├── onFinalAnswer（每个最终答案出口：正常结束 / maxIters 摘要 / returnDirect）
   └── onAgentFinish（成功调用收尾，早于 journal checkpoint / writer 释放）
 

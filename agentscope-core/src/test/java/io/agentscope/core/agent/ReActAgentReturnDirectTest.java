@@ -613,7 +613,7 @@ class ReActAgentReturnDirectTest {
         assertNotNull(result);
         assertNotEquals(GenerateReason.TOOL_RETURN_DIRECT, result.getGenerateReason());
         assertEquals(GenerateReason.MODEL_STOP, result.getGenerateReason());
-        // "Permission denied by rules" must be fed back to the model, not returned as the answer.
+        // Denied tool result must be fed back to the model, not returned as the answer.
         assertEquals("done", result.getTextContent());
 
         List<ToolResultBlock> results = toolResults(agent);
