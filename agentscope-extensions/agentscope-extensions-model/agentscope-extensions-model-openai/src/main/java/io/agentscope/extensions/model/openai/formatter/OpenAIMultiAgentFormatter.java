@@ -75,6 +75,7 @@ public class OpenAIMultiAgentFormatter extends OpenAIChatFormatter {
     @Override
     protected List<OpenAIMessage> doFormat(List<Msg> msgs, GenerateOptions options) {
         validateCacheOptions(options);
+        msgs = expandToolResults(msgs);
         List<OpenAIMessage> result = new ArrayList<>();
         List<Boolean> cacheDirectives = new ArrayList<>();
         boolean usePromptCacheBreakpoint = shouldUsePromptCacheBreakpoint(msgs, options);

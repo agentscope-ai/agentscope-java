@@ -434,20 +434,20 @@ class Qwen4ExplicitCacheResponsesTest {
                             .formatHistory(List.of(prefix))
                             .get(0)
                             .asEasyInputMessage()
-                            .content()
+                            .contentOrThrow()
                             .asResponseInputMessageContentList();
             var next =
                     formatter
                             .formatHistory(List.of(prefix, tail))
                             .get(0)
                             .asEasyInputMessage()
-                            .content()
+                            .contentOrThrow()
                             .asResponseInputMessageContentList();
             assertEquals(first.get(0), next.get(0));
             var marked = first.get(0).asInputText();
             assertTrue(marked.promptCacheBreakpoint().isPresent());
-            assertTrue(marked.text().endsWith("Alice: Stable context\n"));
-            assertEquals("</history>\n", first.get(1).asInputText().text());
+            assertTrue(marked.textOrThrow().endsWith("Alice: Stable context\n"));
+            assertEquals("</history>\n", first.get(1).asInputText().textOrThrow());
         }
     }
 

@@ -198,7 +198,7 @@ final class ResponsesRequestMapper {
                                             .isEmpty()) return item;
                             var output = item.asToolSearchOutput();
                             List<Tool> tools =
-                                    output.tools().stream()
+                                    output.toolsOrThrow().stream()
                                             .map(
                                                     tool -> {
                                                         if (!tool.isFunction()

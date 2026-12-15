@@ -572,6 +572,55 @@ class Qwen4ExplicitCacheOpenAITest {
     }
 
     @Test
+    void parallelToolResultBreakpointsStayOnTheirOriginalBlocks() {
+        for (int markedIndex = 0; markedIndex < 2; markedIndex++) {
+            Msg batch =
+                    Msg.builder()
+                            .role(MsgRole.TOOL)
+                            .content(
+                                    List.of(
+                                            ToolResultBlock.builder()
+                                                    .id("tool-1")
+                                                    .name("lookup")
+                                                    .output(
+                                                            List.of(
+                                                                    TextBlock.builder()
+                                                                            .text("A")
+                                                                            .build()))
+                                                    .build(),
+                                            ToolResultBlock.builder()
+                                                    .id("tool-2")
+                                                    .name("lookup")
+                                                    .output(
+                                                            List.of(
+                                                                    TextBlock.builder()
+                                                                            .text("B")
+                                                                            .build()))
+                                                    .build()))
+                            .metadata(
+                                    Map.of(
+                                            MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS,
+                                            List.of(markedIndex)))
+                            .build();
+
+            List<OpenAIMessage> formatted = formatter.format(List.of(batch));
+            assertEquals(2, formatted.size());
+            for (int i = 0; i < 2; i++) {
+                Map<String, Object> wire = toMap(formatted.get(i));
+                assertEquals("tool-" + (i + 1), wire.get("tool_call_id"));
+                if (i == markedIndex) {
+                    List<?> parts = (List<?>) wire.get("content");
+                    assertEquals(1, parts.size());
+                    Map<?, ?> part = (Map<?, ?>) parts.get(0);
+                    assertEquals(Map.of("mode", "explicit"), part.get("prompt_cache_breakpoint"));
+                } else {
+                    assertEquals(i == 0 ? "A" : "B", wire.get("content"));
+                }
+            }
+        }
+    }
+
+    @Test
     void streamOptionsOverrideSerializesOneFieldAndKeepsCustomKeys() {
         OpenAIRequest request =
                 OpenAIRequest.builder().model("qwen4-max").stream(true)

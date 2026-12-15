@@ -34,6 +34,8 @@ import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.model.ChatResponse;
 import io.agentscope.durable.DelegationExecutor;
 import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
@@ -47,15 +49,23 @@ import io.agentscope.durable.DurableTypes.ThreadBinding;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.DurableTypes.ToolCall;
 import io.agentscope.durable.DurableTypes.TurnStatus;
+import io.agentscope.durable.DurableTypes.WaitCondition;
+import io.agentscope.durable.ExecutionMessages;
 import io.agentscope.durable.Executor;
 import io.agentscope.durable.HarnessAdapter;
 import io.agentscope.durable.HarnessContext;
+import io.agentscope.durable.ModelExecutionStore;
+import io.agentscope.durable.ModelExecutions;
 import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.SessionBackend.ClaimStatus;
 import io.agentscope.durable.SessionBackend.DispatchSchedule;
+import io.agentscope.durable.TransactionalModelExecutionStore;
 import io.agentscope.durable.TurnDispatch;
 import io.agentscope.durable.TurnSchedulingStatistics.Source;
 import io.agentscope.durable.TurnSignal;
+import io.agentscope.durable.agentscope.ModelWorker;
+import io.agentscope.durable.agentscope.QueuedModelRequest;
+import io.agentscope.durable.store.ObjectModelOutputStore;
 import io.agentscope.extensions.durable.jdbc.LocalBackend;
 import io.agentscope.extensions.durable.rocketmq.RocketMqTopology.Subscription;
 import io.agentscope.extensions.durable.rocketmq.RocketMqTopology.SubscriptionMode;
@@ -89,6 +99,7 @@ import org.apache.rocketmq.client.apis.producer.ProducerBuilder;
 import org.apache.rocketmq.client.apis.producer.SendReceipt;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import reactor.core.publisher.Mono;
 
 class RocketMqTurnSchedulerTest {
     @TempDir Path directory;
@@ -187,6 +198,41 @@ class RocketMqTurnSchedulerTest {
         }
     }
 
+    private static HarnessAdapter twoToolAdapter(String route) {
+        return new HarnessAdapter() {
+            @Override
+            public Capabilities capabilities() {
+                return new Capabilities(
+                        "1",
+                        RecoveryBoundary.CHECKPOINT,
+                        EventDelivery.COMPLETED,
+                        true,
+                        List.of("text"));
+            }
+
+            @Override
+            public void execute(HarnessContext context) {
+                var frame = context.frame();
+                context.commit(
+                        new Commit(
+                                "dispatch",
+                                frame.turn().revision(),
+                                DurableJson.value("checkpoint"),
+                                List.of(
+                                        new ToolCall("a", route, "first", DurableJson.value(null)),
+                                        new ToolCall(
+                                                "b", route, "second", DurableJson.value(null))),
+                                List.of(),
+                                List.of(),
+                                List.of(),
+                                TurnStatus.WAITING,
+                                null,
+                                null,
+                                null));
+            }
+        };
+    }
+
     @Test
     void ownerSignalInterruptsADirectExecutorAndPreventsSiblingDispatch() throws Exception {
         var topology = RocketMqTopology.turns("durable");
@@ -196,46 +242,7 @@ class RocketMqTurnSchedulerTest {
         var interrupted = new CountDownLatch(1);
         var starts = new AtomicInteger();
         var stops = new AtomicInteger();
-        var adapter =
-                new HarnessAdapter() {
-                    @Override
-                    public Capabilities capabilities() {
-                        return new Capabilities(
-                                "1",
-                                RecoveryBoundary.CHECKPOINT,
-                                EventDelivery.COMPLETED,
-                                true,
-                                List.of("text"));
-                    }
-
-                    @Override
-                    public void execute(HarnessContext context) {
-                        var frame = context.frame();
-                        context.commit(
-                                new Commit(
-                                        "dispatch",
-                                        frame.turn().revision(),
-                                        DurableJson.value("checkpoint"),
-                                        List.of(
-                                                new ToolCall(
-                                                        "a",
-                                                        "direct",
-                                                        "first",
-                                                        DurableJson.value(null)),
-                                                new ToolCall(
-                                                        "b",
-                                                        "direct",
-                                                        "second",
-                                                        DurableJson.value(null))),
-                                        List.of(),
-                                        List.of(),
-                                        List.of(),
-                                        TurnStatus.WAITING,
-                                        null,
-                                        null,
-                                        null));
-                    }
-                };
+        var adapter = twoToolAdapter("direct");
         Executor direct =
                 new Executor() {
                     @Override
@@ -1071,6 +1078,212 @@ class RocketMqTurnSchedulerTest {
     }
 
     @Test
+    void remoteModelResultPublishesTheWaitingTurnBeforeRepair() throws Exception {
+        var topology = RocketMqTopology.turns("models");
+        var sent = new LinkedBlockingQueue<Message>();
+        var listeners = new ConcurrentHashMap<String, MessageListener>();
+        var dispatched = new LinkedBlockingQueue<TurnDispatch>();
+        var options =
+                new RocketMqTurnScheduler.Options(
+                        Duration.ofMinutes(5), Duration.ofSeconds(10), 32, 32);
+        try (var brain = transport(topology, sent, listeners, options);
+                var publisher = transport(topology, sent, listeners, options);
+                var backend = LocalBackend.open(directory).withWakeups(brain);
+                var api =
+                        DurableRuntime.builder()
+                                .backend(backend)
+                                .definition("agent", "v1", "1")
+                                .build()) {
+            brain.start(
+                    backend,
+                    "runner",
+                    dispatch -> CompletableFuture.completedFuture(dispatched.offer(dispatch)),
+                    signal -> {});
+            var thread = api.createSession(new SessionKey("tenant", "model"), "agent").mainThread();
+            var turn = thread.submit("request", "prompt");
+            var owner =
+                    backend.claim(
+                                    dispatched.poll(5, TimeUnit.SECONDS),
+                                    "brain",
+                                    Duration.ofMinutes(1))
+                            .orElseThrow();
+            var key = new ModelExecutions.Key(thread.key(), turn.turnId(), "model-1");
+            var storage = backend.localStorage().orElseThrow();
+            var ledger =
+                    new TransactionalModelExecutionStore(
+                            storage.records(),
+                            new ObjectModelOutputStore(storage.objects()),
+                            publisher);
+            var admission =
+                    new TransactionalModelExecutionStore(
+                            storage.records(),
+                            new ObjectModelOutputStore(storage.objects()),
+                            brain);
+            var observedStore = mock(ModelExecutionStore.class, delegatesTo(ledger));
+            var initialDiscovery = new CountDownLatch(1);
+            when(observedStore.ready("reasoning", 16))
+                    .thenAnswer(
+                            ignored -> {
+                                initialDiscovery.countDown();
+                                return List.of();
+                            });
+            var called = new CountDownLatch(1);
+            var response = new CompletableFuture<ChatResponse>();
+            try (var worker =
+                    new ModelWorker(
+                            observedStore,
+                            "reasoning",
+                            request -> {
+                                called.countDown();
+                                return Mono.fromFuture(response).flux();
+                            },
+                            Duration.ofSeconds(30),
+                            Duration.ofMinutes(5))) {
+                worker.start();
+                assertTrue(initialDiscovery.await(5, TimeUnit.SECONDS));
+                var payload =
+                        new QueuedModelRequest(
+                                thread.key(),
+                                turn.turnId(),
+                                key.callId(),
+                                "demo",
+                                DurableJson.value(List.of()),
+                                DurableJson.value(List.of()),
+                                DurableJson.value(Map.of()),
+                                null);
+                admission.submit(
+                        new ModelExecutions.Request(key, "reasoning", DurableJson.value(payload)));
+                assertTrue(called.await(5, TimeUnit.SECONDS));
+                backend.commit(
+                        owner,
+                        new Commit(
+                                "wait",
+                                0,
+                                DurableJson.value(null),
+                                List.of(),
+                                List.of(),
+                                List.of(),
+                                List.of(),
+                                TurnStatus.WAITING,
+                                new WaitCondition(key.wakeKey(), 0),
+                                null,
+                                null));
+                assertTrue(backend.dispatchSchedule(thread.key()).isEmpty());
+                response.complete(
+                        ChatResponse.builder()
+                                .id("response")
+                                .content(List.of(TextBlock.builder().text("done").build()))
+                                .build());
+                var next = dispatched.poll(5, TimeUnit.SECONDS);
+                assertTrue(
+                        next != null, "Model result must wake Brain before the next repair scan");
+                assertEquals(turn.turnId(), next.turnId());
+                assertTrue(
+                        sent.stream()
+                                .anyMatch(
+                                        message ->
+                                                message.getTag()
+                                                        .filter("thread-ready"::equals)
+                                                        .isPresent()));
+                assertEquals(0, brain.statistics().repairPublications());
+                verify(observedStore).ready("reasoning", 16);
+                assertEquals(ModelExecutions.Status.SUCCEEDED, ledger.query(key).status());
+            }
+        }
+    }
+
+    @Test
+    void cancellingQueuedToolsParksUntilTheLastResultWithoutRepairOrProviderQueries()
+            throws Exception {
+        var topology = RocketMqTopology.turns("durable");
+        var sent = new LinkedBlockingQueue<Message>();
+        var options =
+                new RocketMqTurnScheduler.Options(
+                        Duration.ofMinutes(5), Duration.ofSeconds(10), 32, 32);
+        try (var scheduler = transport(topology, sent, new ConcurrentHashMap<>(), options);
+                var backend = LocalBackend.open(directory).withWakeups(scheduler);
+                var broker = new RocketMqExecutionTest.Broker();
+                var runtime =
+                        DurableRuntime.builder()
+                                .backend(backend)
+                                .harness("agent", "v1", twoToolAdapter("hands"))
+                                .releaseDelay(Duration.ZERO)
+                                .executor(
+                                        "hands",
+                                        RocketMqRemoteExecutor.builder()
+                                                .clients(
+                                                        RocketMqExecutionTest.FACTORY,
+                                                        broker.producer,
+                                                        broker.consumer(false))
+                                                .pollInterval(Duration.ofMinutes(5))
+                                                .build())
+                                .build()) {
+            runtime.start();
+            var thread =
+                    runtime.createSession(new SessionKey("tenant", "tools"), "agent").mainThread();
+            var turn = thread.submit("request", "prompt");
+            RocketMqExecutionTest.await(
+                    () ->
+                            broker.dispatches.size() == 2
+                                    && backend.dispatchSchedule(thread.key()).isEmpty());
+            var first = broker.dispatches.get(0).requests().get(0);
+            var second = broker.dispatches.get(1).requests().get(0);
+            backend.cancelActiveTurns(thread.key().session(), "stop", null);
+            assertTrue(broker.controls.poll(5, TimeUnit.SECONDS) != null);
+            assertTrue(broker.controls.poll(5, TimeUnit.SECONDS) != null);
+            RocketMqExecutionTest.await(() -> backend.dispatchSchedule(thread.key()).isEmpty());
+            assertEquals(TurnStatus.CANCELLING, turn.status().status());
+            assertTrue(backend.claim(thread.key(), "poll", Duration.ofSeconds(1)).isEmpty());
+            sendObservation(broker, first, 1, ExecutionResult.unknown("unconfirmed"));
+            sendObservation(
+                    broker,
+                    second,
+                    1,
+                    new ExecutionResult(ExecutionState.CANCELLED, null, null, null));
+            RocketMqExecutionTest.await(() -> broker.eventAcks.get() == 2);
+            assertTrue(backend.dispatchSchedule(thread.key()).isEmpty());
+            assertTrue(backend.claim(thread.key(), "poll", Duration.ofSeconds(1)).isEmpty());
+            sendObservation(
+                    broker,
+                    first,
+                    2,
+                    new ExecutionResult(
+                            ExecutionState.SUCCEEDED,
+                            null,
+                            DurableJson.value("already finished"),
+                            null));
+            assertEquals(
+                    TurnStatus.CANCELLED,
+                    turn.await(Duration.ofSeconds(5))
+                            .toCompletableFuture()
+                            .get(6, TimeUnit.SECONDS)
+                            .status());
+            assertEquals(
+                    ExecutionState.SUCCEEDED,
+                    backend.execution(thread.key(), first.executionId()).result().state());
+            assertTrue(broker.controls.isEmpty());
+            assertEquals(0, scheduler.statistics().repairPublications());
+        }
+    }
+
+    private static void sendObservation(
+            RocketMqExecutionTest.Broker broker,
+            ExecutionRequest request,
+            long sequence,
+            ExecutionResult result) {
+        var batch =
+                ExecutionUpdates.of(List.of(ExecutionMessages.event(request, sequence, result)));
+        RocketMqLoop.send(
+                RocketMqExecutionTest.FACTORY,
+                broker.producer,
+                RocketMqExecutionTest.TOPOLOGY.updates(),
+                RocketMqLiteRouting.execution(request),
+                batch.key(),
+                batch,
+                null);
+    }
+
+    @Test
     void retryPublishesWhenDueWithRepairScanAsleep() throws Exception {
         var topology = RocketMqTopology.turns("durable");
         var sent = new LinkedBlockingQueue<Message>();
@@ -1240,13 +1453,19 @@ class RocketMqTurnSchedulerTest {
 
     @Test
     void childResultRoutesToTheParentAndRecoversWhenTheHintIsDropped() throws Exception {
-        childResultDelivery(false);
-        childResultDelivery(true);
+        childResultDelivery(false, false);
+        childResultDelivery(true, false);
     }
 
-    private void childResultDelivery(boolean dropHint) throws Exception {
+    @Test
+    void cancellingAnUnclaimedChildDeliversItsTerminalResultWithoutRepair() throws Exception {
+        childResultDelivery(false, true);
+    }
+
+    private void childResultDelivery(boolean dropHint, boolean cancel) throws Exception {
         var topology = RocketMqTopology.turns("result");
         var sent = new LinkedBlockingQueue<Message>();
+        var dispatched = new LinkedBlockingQueue<TurnDispatch>();
         var listeners = new ConcurrentHashMap<String, MessageListener>();
         var options =
                 new RocketMqTurnScheduler.Options(
@@ -1256,7 +1475,7 @@ class RocketMqTurnSchedulerTest {
                         32);
         try (var scheduler = transport(topology, sent, listeners, options);
                 var backend =
-                        LocalBackend.open(directory.resolve(Boolean.toString(dropHint)))
+                        LocalBackend.open(directory.resolve("child-" + dropHint + "-" + cancel))
                                 .withWakeups(scheduler);
                 var runtime =
                         DurableRuntime.builder()
@@ -1266,7 +1485,7 @@ class RocketMqTurnSchedulerTest {
             scheduler.start(
                     backend,
                     "runner",
-                    dispatch -> CompletableFuture.completedFuture(true),
+                    dispatch -> CompletableFuture.completedFuture(dispatched.offer(dispatch)),
                     signal -> {});
             var thread = runtime.createSession(new SessionKey("tenant", "s"), "agent").mainThread();
             thread.submit("request", "prompt");
@@ -1291,6 +1510,27 @@ class RocketMqTurnSchedulerTest {
             var executor = new DelegationExecutor(backend, "child", "v1", "1");
             var launched = executor.startExecution(request);
             var child = DelegationExecutor.childThread(request);
+            backend.release(owner, Duration.ZERO);
+            assertTrue(backend.claim(thread.key(), "poll", Duration.ofMinutes(1)).isEmpty());
+            RocketMqExecutionTest.await(
+                    () -> dispatched.stream().anyMatch(d -> child.equals(d.thread())));
+            if (cancel) {
+                backend.cancel(thread.key(), owner.turnId(), "stop");
+                var stopping =
+                        backend.claim(thread.key(), "stop", Duration.ofSeconds(30)).orElseThrow();
+                executor.cancel(request, launched.handle());
+                backend.release(stopping, Duration.ZERO);
+                assertEquals(TurnStatus.CANCELLED, backend.turn(child, launched.handle()).status());
+                RocketMqExecutionTest.await(
+                        () ->
+                                backend.execution(thread.key(), request.executionId())
+                                                .result()
+                                                .state()
+                                        == ExecutionState.CANCELLED);
+                assertTrue(
+                        backend.claim(thread.key(), "settle", Duration.ofSeconds(30)).isPresent());
+                return;
+            }
             var lease = backend.claim(child, "child", Duration.ofMinutes(1)).orElseThrow();
             if (dropHint) assertTrue(listeners.remove(topology.signal()) != null);
             backend.commit(
@@ -1320,10 +1560,14 @@ class RocketMqTurnSchedulerTest {
             assertEquals(
                     RocketMqLiteRouting.thread(thread.key()), hint.getLiteTopic().orElseThrow());
             assertEquals(List.of(launched.handle()), List.copyOf(hint.getKeys()));
-            while (backend.frame(owner).tools().get(0).result().state() != ExecutionState.SUCCEEDED
+            while (backend.execution(thread.key(), request.executionId()).result().state()
+                            != ExecutionState.SUCCEEDED
                     && System.nanoTime() < deadline) Thread.sleep(10);
+            var successor =
+                    backend.claim(thread.key(), "successor", Duration.ofMinutes(1)).orElseThrow();
             assertEquals(
-                    ExecutionState.SUCCEEDED, backend.frame(owner).tools().get(0).result().state());
+                    ExecutionState.SUCCEEDED,
+                    backend.frame(successor).tools().get(0).result().state());
             assertEquals("complete", executor.query(request, launched.handle()).result().asText());
             assertEquals(
                     1,
