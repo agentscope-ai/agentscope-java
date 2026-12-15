@@ -117,4 +117,41 @@ class DashScopeTTSModelTest {
         StepVerifier.create(model.synthesize("hi"))
                 .verifyErrorMessage("DashScope synthesis failed: InvalidParameter");
     }
+
+    @Test
+    void cosyVoiceAcceptsStringNullUntilStop() {
+        var transport = new FakeTransport();
+        transport.events =
+                """
+                {"output":{"type":"sentence-begin","finish_reason":"null"}}
+                {"output":{"type":"sentence-synthesis","audio":{"data":"AQ=="},"finish_reason":"null"}}
+                {"output":{"type":"sentence-end","finish_reason":"null"},"usage":{"characters":2}}
+                {"output":{"finish_reason":"stop"}}
+                """;
+        var model =
+                new DashScopeCosyVoiceTTSModel(
+                        URL, "test", "cosyvoice-v3-flash", "longanyang", true, transport);
+        StepVerifier.create(model.synthesize("hi"))
+                .assertNext(
+                        e -> assertEquals("AQ==", ((Base64Source) e.audio().getSource()).getData()))
+                .assertNext(
+                        e -> {
+                            assertTrue(e.isLast());
+                            assertEquals(2L, e.usage().characters());
+                        })
+                .verifyComplete();
+    }
+
+    @Test
+    void rejectsNonStringAudioInsteadOfDecodingItsJsonRepresentation() {
+        var transport = new FakeTransport();
+        transport.events =
+                """
+                {"output":{"audio":{"data":1234},"finish_reason":"stop"}}
+                """;
+        var model =
+                new DashScopeTTSModel(URL, "test", "qwen3-tts-flash", "Cherry", false, transport);
+        StepVerifier.create(model.synthesize("hi"))
+                .verifyErrorMessage("Invalid DashScope audio delta");
+    }
 }

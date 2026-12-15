@@ -105,8 +105,13 @@ public class DashScopeTTSModel extends TTSModelBase {
                     "DashScope synthesis failed: " + event.path("code").asText("missing output"));
         }
         String reason = output.path("finish_reason").asText("");
-        if (!reason.isEmpty() && !"stop".equals(reason)) {
+        // CosyVoice sends the literal string "null" for in-progress sentence events.
+        if (!reason.isEmpty() && !"null".equals(reason) && !"stop".equals(reason)) {
             throw new IllegalStateException("Unexpected DashScope finish reason: " + reason);
+        }
+        JsonNode audio = output.path("audio").path("data");
+        if (!audio.isMissingNode() && !audio.isNull() && !audio.isTextual()) {
+            throw new IllegalStateException("Invalid DashScope audio delta");
         }
         JsonNode usage = event.path("usage");
         TTSUsage counters =
@@ -117,9 +122,7 @@ public class DashScopeTTSModel extends TTSModelBase {
                                 counter(usage, "characters"))
                         : null;
         return new Frame(
-                Base64.getDecoder().decode(output.path("audio").path("data").asText("")),
-                "stop".equals(reason),
-                counters);
+                Base64.getDecoder().decode(audio.asText("")), "stop".equals(reason), counters);
     }
 
     private static Long counter(JsonNode usage, String key) {

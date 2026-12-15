@@ -110,11 +110,13 @@ public final class OpenAITTSModel extends TTSModelBase {
     private static Frame decode(String data) {
         JsonNode event = JsonUtils.getJsonCodec().fromJson(data, JsonNode.class);
         return switch (event.path("type").asText()) {
-            case "speech.audio.delta" ->
-                    new Frame(
-                            Base64.getDecoder().decode(event.required("audio").asText()),
-                            false,
-                            null);
+            case "speech.audio.delta" -> {
+                String audio = event.path("audio").textValue();
+                if (audio == null || audio.isBlank()) {
+                    throw new IllegalStateException("Invalid OpenAI audio delta");
+                }
+                yield new Frame(Base64.getDecoder().decode(audio), false, null);
+            }
             case "speech.audio.done" -> {
                 JsonNode usage = event.path("usage");
                 yield new Frame(

@@ -153,4 +153,21 @@ class OpenAITTSModelTest {
                 .expectComplete()
                 .verify(Duration.ofSeconds(15));
     }
+
+    @Test
+    void nullAudioIsNotBase64Data() throws IOException {
+        String events =
+                """
+                data: {"type":"speech.audio.delta","audio":null}
+
+                data: {"type":"speech.audio.done"}
+
+                """;
+        String url = serve(200, "text/event-stream", events.getBytes(StandardCharsets.UTF_8));
+        var model =
+                new OpenAITTSModel(url, "test", "gpt-4o-mini-tts", "alloy", true, "pcm", 1, null);
+        StepVerifier.create(model.synthesize("hello"))
+                .expectErrorMessage("Invalid OpenAI audio delta")
+                .verify(Duration.ofSeconds(15));
+    }
 }
