@@ -35,6 +35,7 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -71,6 +72,7 @@ import org.slf4j.LoggerFactory;
 public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem {
 
     private static final Logger log = LoggerFactory.getLogger(BaseSandboxFilesystem.class);
+    private static final int MAX_DIAGNOSTIC_CHARS = 1024;
 
     @Override
     public abstract String id();
@@ -165,7 +167,8 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
                 // stderr is discarded, so report the designed file_not_found signal instead of
                 // an empty error.
                 boolean commandRanAndFailedToRead =
-                        result.exitCode() != null
+                        !result.truncated()
+                                && result.exitCode() != null
                                 && result.exitCode() > 0
                                 && result.exitCode() != 124;
                 return commandRanAndFailedToRead
@@ -195,19 +198,18 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
         String cmd =
                 "{ printf '%s\\n' "
                         + quotedTag
-                        + "; if [ ! -f "
+                        + "; file="
                         + escapedPath
-                        + " ]; then __state=M; __rc=0; "
-                        + "elif [ ! -s "
-                        + escapedPath
-                        + " ]; then __state=E; __rc=0; "
+                        + "; if [ ! -f \"$file\" ]; then "
+                        + "if [ -e \"$file\" ] || [ -L \"$file\" ]; then "
+                        + "printf 'not a regular file'; __state=D; __rc=1; "
+                        + "else __state=M; __rc=0; fi; "
+                        + "elif [ ! -s \"$file\" ]; then __state=E; __rc=0; "
                         + "else __state=D; sed -n '"
                         + startLine
                         + ","
                         + endLine
-                        + "p' "
-                        + escapedPath
-                        + "; __rc=$?; fi; printf '\\n%s%s:%s\\n' "
+                        + "p' \"$file\"; __rc=$?; fi; printf '\\n%s%s:%s\\n' "
                         + quotedTag
                         + " \"$__state\" \"$__rc\"; } 2>&1";
 
@@ -755,16 +757,18 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
         String escapedPath = FilesystemUtils.shellQuote(path != null ? path : "/");
         String escapedPattern = FilesystemUtils.shellQuote(stripRecursivePrefix(pattern));
 
+        // Stream records from find in batches; its exit status remains the search status.
+        String statBatch =
+                "for f do meta=$(stat -c '%s\t%Y' \"$f\" 2>/dev/null) || meta='0\t0'; "
+                        + "printf 'FILE:%s\\t%s\\n' \"$f\" \"$meta\"; done";
         String cmd =
-                "files=$(find "
+                "find "
                         + escapedPath
                         + " -type f -name "
                         + escapedPattern
-                        + ") || exit $?; [ -n \"$files\" ] || exit 0; "
-                        + "printf '%s\\n' \"$files\" | sort | while IFS= read -r f; do "
-                        + "size=$(stat -c '%s' \"$f\" 2>/dev/null || echo 0); "
-                        + "mtime=$(stat -c '%Y' \"$f\" 2>/dev/null || echo 0); "
-                        + "printf 'FILE:%s\\t%s\\t%s\\n' \"$f\" \"$size\" \"$mtime\"; done";
+                        + " -exec sh -c "
+                        + FilesystemUtils.shellQuote(statBatch)
+                        + " _ {} +";
 
         ExecuteResponse result = executeSearch(runtimeContext, cmd);
         if (!result.isSuccess() || result.truncated()) {
@@ -790,6 +794,7 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
             }
         }
 
+        entries.sort(Comparator.comparing(FileInfo::path));
         return GlobResult.success(entries);
     }
 
@@ -877,14 +882,30 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
      */
     private static String executeFailureMessage(
             ExecuteResponse result, String operation, String target) {
+        String prefix = "Error " + operation + " '" + target + "': ";
         if (result.truncated()) {
-            return "Error " + operation + " '" + target + "': sandbox output was truncated";
+            prefix += "sandbox output was truncated";
+            if (result.isSuccess()) {
+                return prefix;
+            }
+            prefix += "; ";
         }
-        String detail =
-                result.output() != null && !result.output().isBlank()
-                        ? result.output()
-                        : "exit code " + result.exitCode();
-        return "Error " + operation + " '" + target + "': " + detail;
+        String detail = result.output();
+        if (detail == null || detail.isBlank()) {
+            return prefix + "exit code " + result.exitCode();
+        }
+        if (detail.length() > MAX_DIAGNOSTIC_CHARS) {
+            // File commands can emit partial data before or after a diagnostic on stderr.
+            int half = MAX_DIAGNOSTIC_CHARS / 2;
+            return prefix
+                    + "exit code "
+                    + result.exitCode()
+                    + ": "
+                    + detail.substring(0, half)
+                    + "\n...\n"
+                    + detail.substring(detail.length() - half);
+        }
+        return prefix + detail;
     }
 
     /**

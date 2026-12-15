@@ -39,9 +39,4 @@ public record ReadResult(String error, FileData fileData) {
     public boolean isSuccess() {
         return error == null;
     }
-
-    /** Whether the backend reported that the requested file is missing. */
-    public boolean isNotFound() {
-        return error != null && error.startsWith("File '") && error.endsWith("' not found");
-    }
 }

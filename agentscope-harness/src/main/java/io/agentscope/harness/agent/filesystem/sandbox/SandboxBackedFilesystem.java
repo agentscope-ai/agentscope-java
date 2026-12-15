@@ -16,6 +16,7 @@
 package io.agentscope.harness.agent.filesystem.sandbox;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.journal.AtomicJournalStorage;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.model.ExecuteResponse;
 import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
@@ -63,10 +64,27 @@ public class SandboxBackedFilesystem extends BaseSandboxFilesystem implements Sa
     private static final Logger log = LoggerFactory.getLogger(SandboxBackedFilesystem.class);
 
     private final String fsId;
+    private final AbstractFilesystem journalBackend;
     private volatile Sandbox sandbox;
 
     public SandboxBackedFilesystem() {
+        this(null);
+    }
+
+    /**
+     * @param journalBackend backing filesystem for native Thread journals, or {@code null} when
+     *     not configured; only journal operations delegate to this backend
+     */
+    public SandboxBackedFilesystem(AbstractFilesystem journalBackend) {
         this.fsId = "sandbox-" + UUID.randomUUID().toString().substring(0, 8);
+        this.journalBackend = journalBackend;
+    }
+
+    @Override
+    public AtomicJournalStorage journalStorage(RuntimeContext runtimeContext) {
+        return journalBackend != null
+                ? journalBackend.journalStorage(runtimeContext)
+                : super.journalStorage(runtimeContext);
     }
 
     @Override
@@ -115,7 +133,7 @@ public class SandboxBackedFilesystem extends BaseSandboxFilesystem implements Sa
                             + (e.getStderr() != null && !e.getStderr().isBlank()
                                     ? "\n" + e.getStderr()
                                     : "");
-            return new ExecuteResponse(combined, e.getExitCode(), false, e.isTimedOut());
+            return new ExecuteResponse(combined, e.getExitCode(), e.isTruncated(), e.isTimedOut());
         } catch (Exception e) {
             log.error("[sandbox-fs] execute failed: {}", command, e);
             return new ExecuteResponse("Internal sandbox error: " + e.getMessage(), -1, false);

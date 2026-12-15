@@ -117,19 +117,32 @@ AgentConfig agentConfig = AgentConfig.builder()
     .build();
 
 // 【Method 2】Using RuntimeAgentConfig (transitional approach)
-// Use only when toolkit binding is needed. RuntimeAgentConfig is a transitional product, mainly to allow binding of Tools toolkit at this stage
-// The toolkit injection method will be adjusted in future versions
+// Use when binding runtime objects such as a toolkit, hooks, or skills
+// The injection method for these runtime objects will be adjusted in future versions
 RuntimeAgentConfig agentConfig = RuntimeAgentConfig.builder()
     .name("MyScheduledAgent")  // Agent name (will be used as JobHandler name)
     .modelConfig(modelConfig)
     .sysPrompt("You are a helpful assistant")
     .toolkit(toolkit)  // Bind toolkit, such as: send notifications, generate reports, data cleanup, etc.
+    .skillRepository(skillRepository)  // Bind skills; call repeatedly to add repositories
     .build();
 
 // Register Agent to scheduler to enable scheduled execution
 ScheduleConfig scheduleConfig = ScheduleConfig.builder().build();
 ScheduleAgentTask task = scheduler.schedule(agentConfig, scheduleConfig);
 ```
+
+Each fresh Agent created for an execution reads the configured repositories through the dynamic Skill path. Repositories are owned and closed by the caller, not by the Scheduler or Agent; shared repositories must support concurrent reads. Repositories are not written to Quartz or XXL-Job scheduling metadata. Repository instances are available only in the JVM that holds the task’s `RuntimeAgentConfig`.
+
+With a persistent Quartz JobStore, calling `schedule(...)` after a restart does not rebind an existing job to a new `RuntimeAgentConfig`. Reusing the same job name can cause Quartz to throw `ObjectAlreadyExistsException`. Triggering the stored job does not restore the model or repositories.
+
+Scheduled agents use `load_skill_through_path` to read resources directly from memory or the original Skill directory. They do not create temporary copies for code execution.
+
+The agent installs the Core runtime loader on its own Toolkit or reuses an existing one. The caller’s Toolkit is unchanged. To keep `load_skill_through_path` available after `reset_equipped_tools` and let the model select the resource, keep the loader local and ungrouped. Leave `skillId` and `path` unset in its preset parameters. Other presets are allowed.
+
+The task fails before reading any repository or calling the model if the loader is routed externally, belongs to any group (even an active one), or has a preset for either argument. A static `SkillHook`, a static `SkillBox` loader, or a custom tool with the same name (including one supplied by a Hook) also causes this failure. Remove conflicting registrations or rename the custom tool.
+
+A repository read failure is logged as a warning and skipped, so a task may still complete without a Skill prompt. Scheduled calls carry no caller user or session context, and all skills returned by a repository are visible by default. `SkillFilter`, `dynamicSkillsEnabled`, and `skillCodeExecutionEnabled` retain their `ReActAgent` defaults.
 
 > **Note**: After registration, you need to configure the Agent's scheduling strategy (CRON expression, execution frequency, etc.) in the XXL-Job admin console. The Agent name `MyScheduledAgent` will be displayed as the JobHandler name in the console.
 

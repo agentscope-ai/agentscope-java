@@ -96,16 +96,17 @@ class DockerSandboxFileTransferIntegrationTest {
         SandboxBackedFilesystem filesystem = new SandboxBackedFilesystem();
         filesystem.setSandbox(sandbox);
 
-        ExecuteResponse result =
-                filesystem.execute(
-                        RuntimeContext.empty(),
-                        "head -c " + bytes + " /dev/zero | tr '\\000' x",
-                        10);
+        for (int status : List.of(0, 7)) {
+            ExecuteResponse result =
+                    filesystem.execute(
+                            RuntimeContext.empty(),
+                            "head -c " + bytes + " /dev/zero | tr '\\000' x; exit " + status,
+                            10);
 
-        assertTrue(result.isSuccess(), result.output());
-        assertEquals(0, result.exitCode());
-        assertEquals(bytes > 512 * 1024, result.truncated());
-        assertEquals("x".repeat(Math.min(bytes, 512 * 1024)), result.output());
+            assertEquals(status, result.exitCode());
+            assertEquals(bytes > 512 * 1024, result.truncated());
+            assertEquals("x".repeat(Math.min(bytes, 512 * 1024)), result.output());
+        }
     }
 
     @Test

@@ -113,7 +113,7 @@ class BaseSandboxFilesystemTest {
             var result = fs.read(RT, "/workspace/file.txt", 0, 10);
 
             assertFalse(result.isSuccess(), "ordinary D content is not proof of completion");
-            assertFalse(result.isNotFound());
+            assertTrue(result.error().contains("could not complete reading"));
         }
 
         @Test
@@ -123,7 +123,7 @@ class BaseSandboxFilesystemTest {
                 var result = fs.read(RT, "/workspace/file.txt", 0, 10);
 
                 assertFalse(result.isSuccess(), output);
-                assertFalse(result.isNotFound(), "missing state also requires a completed frame");
+                assertTrue(result.error().contains("could not complete reading"));
             }
         }
 
@@ -342,7 +342,6 @@ class BaseSandboxFilesystemTest {
                             .read(RT, "/workspace/notes.txt", 0, 10);
 
             assertFalse(result.isSuccess(), "read should fail when the command never ran");
-            assertFalse(result.isNotFound());
             assertTrue(result.error().contains("status=504"), "error should carry the cause");
         }
 
@@ -365,7 +364,6 @@ class BaseSandboxFilesystemTest {
                             .read(RT, "/workspace/logo.png", 0, 10);
 
             assertFalse(result.isSuccess(), "a missing file is still a failure");
-            assertFalse(result.isNotFound(), "the binary command does not distinguish the cause");
             assertTrue(
                     result.error().contains("file_not_found"),
                     "a real command failure keeps the designed signal");
@@ -1518,10 +1516,11 @@ class BaseSandboxFilesystemTest {
         }
 
         @Test
-        void globReportsFindFailureWhenExitCodeIsLost() {
+        void globReportsFindFailureWhenExitCodeIsLost() throws IOException {
+            Files.createFile(tmpDir.resolve("partial.txt"));
             var fs =
                     localShellAsPlainText(
-                            "find() { printf 'partial.txt\\n'; "
+                            "find() { command find \"$@\"; "
                                     + "printf 'find: permission denied\\n' >&2; return 1; }; ");
 
             var result = fs.glob(RT, "*.txt", tmpDir.toString());
@@ -1533,6 +1532,7 @@ class BaseSandboxFilesystemTest {
         @Test
         void globDoesNotListFindWarningsAsFiles() throws IOException {
             Path file = Files.writeString(tmpDir.resolve("with ' spaces.txt"), "content");
+            Path first = Files.createFile(tmpDir.resolve("first.txt"));
             var fs =
                     localShellAsPlainText(
                             "find() { printf 'find: warning\\n' >&2; command find \"$@\"; }; ");
@@ -1541,7 +1541,7 @@ class BaseSandboxFilesystemTest {
 
             assertTrue(result.isSuccess(), result.error());
             assertEquals(
-                    List.of(file.toString()),
+                    List.of(first.toString(), file.toString()),
                     result.matches().stream().map(FileInfo::path).toList());
         }
 
@@ -1561,7 +1561,12 @@ class BaseSandboxFilesystemTest {
             var fs = localShellAsPlainText("");
             var missing = fs.read(RT, file.toString(), 0, 1);
             assertFalse(missing.isSuccess());
-            assertTrue(missing.isNotFound());
+            assertEquals("File '" + file + "' not found", missing.error());
+
+            var directory = Files.createDirectory(tmpDir.resolve("notes.txt"));
+            var notRegular = fs.read(RT, directory.toString(), 0, 1);
+            assertFalse(notRegular.isSuccess());
+            assertTrue(notRegular.error().contains("not a regular file"), notRegular.error());
 
             Files.writeString(file, "");
             var empty = fs.read(RT, file.toString(), 0, 1);
@@ -1588,7 +1593,7 @@ class BaseSandboxFilesystemTest {
             var result = fs.read(RT, file.toString(), 0, 1);
 
             assertFalse(result.isSuccess());
-            assertFalse(result.isNotFound());
+            assertTrue(result.error().contains("Error reading"));
         }
 
         @Test
@@ -1599,7 +1604,7 @@ class BaseSandboxFilesystemTest {
             var result = fs.read(RT, file.toString(), 0, 10);
 
             assertFalse(result.isSuccess(), "the shell exited without completing the read");
-            assertFalse(result.isNotFound());
+            assertTrue(result.error().contains("could not complete reading"));
         }
 
         @Test
@@ -1654,14 +1659,14 @@ class BaseSandboxFilesystemTest {
             var file = Files.writeString(tmpDir.resolve("file.txt"), "actual content");
             var fs =
                     localShellAsPlainText(
-                            "sed() { printf 'first\\nD\\n'; "
+                            "sed() { printf '%8192s\\n' 'partial file data'; "
                                     + "printf 'sed: permission denied\\n' >&2; return 7; }; ");
 
             var result = fs.read(RT, file.toString(), 0, 10);
 
             assertFalse(result.isSuccess());
-            assertFalse(result.isNotFound());
             assertTrue(result.error().contains("permission denied"), result.error());
+            assertTrue(result.error().length() < 2048, "do not return a page of partial data");
         }
 
         @Test
@@ -1694,7 +1699,7 @@ class BaseSandboxFilesystemTest {
                 var result = fs.read(RT, file.toString(), 0, 10);
 
                 assertFalse(result.isSuccess(), completion);
-                assertFalse(result.isNotFound(), completion);
+                assertTrue(result.error().contains("could not complete reading"), completion);
             }
         }
 
@@ -1718,7 +1723,6 @@ class BaseSandboxFilesystemTest {
                 var result = fs.read(RT, file.toString(), 0, 10);
 
                 assertFalse(result.isSuccess());
-                assertFalse(result.isNotFound());
                 if (truncated) {
                     assertTrue(result.error().contains("truncated"), result.error());
                 }
@@ -1930,7 +1934,7 @@ class BaseSandboxFilesystemTest {
                         0,
                         false);
             }
-            if (command.contains("files=$(find ") && command.contains("while IFS=")) {
+            if (command.contains(" -type f -name ") && command.contains("stat -c")) {
                 int start = command.indexOf("{agentscope-search-");
                 String tag = command.substring(start, command.indexOf('}', start) + 1);
                 return new ExecuteResponse(

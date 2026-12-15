@@ -29,6 +29,7 @@ import io.agentscope.harness.agent.filesystem.RoutedSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystemWithShell;
 import io.agentscope.harness.agent.filesystem.model.ExecuteResponse;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
+import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -44,9 +45,17 @@ public class ShellExecuteTool {
     public static final String NAME = "execute";
 
     private final AbstractSandboxFilesystem sandbox;
+    private final CompactionConfig.TruncateArgsConfig truncateArgsConfig;
 
     public ShellExecuteTool(AbstractSandboxFilesystem sandbox) {
+        this(sandbox, null);
+    }
+
+    public ShellExecuteTool(
+            AbstractSandboxFilesystem sandbox,
+            CompactionConfig.TruncateArgsConfig truncateArgsConfig) {
         this.sandbox = sandbox;
+        this.truncateArgsConfig = truncateArgsConfig;
     }
 
     /**
@@ -78,6 +87,18 @@ public class ShellExecuteTool {
                                             + " are rejected before execution.",
                             required = false)
                     Integer timeout) {
+        ToolResultBlock placeholderError =
+                OmittedArgGuard.rejectIfPlaceholder(
+                        command,
+                        truncateArgsConfig,
+                        NAME,
+                        "command",
+                        null,
+                        "Reissue the call with the complete shell command or split the work into"
+                                + " smaller steps.");
+        if (placeholderError != null) {
+            return placeholderError;
+        }
         String effectiveCommand = command;
         if (workingDirectory != null && !workingDirectory.isBlank()) {
             String wd = workingDirectory.strip();

@@ -16,15 +16,53 @@
 package io.agentscope.harness.agent.sandbox.impl.docker;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.when;
 
+import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.harness.agent.filesystem.sandbox.SandboxBackedFilesystem;
+import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class DockerSandboxOutputTest {
+
+    @ParameterizedTest
+    @ValueSource(ints = {524288, 524289})
+    void failedCommandPreservesExitAndActualTruncation(int bytes) throws Exception {
+        var process = mock(Process.class);
+        when(process.getInputStream()).thenReturn(new ByteArrayInputStream(new byte[bytes]));
+        when(process.getErrorStream())
+                .thenReturn(
+                        new ByteArrayInputStream("read failed".getBytes(StandardCharsets.UTF_8)));
+        when(process.getOutputStream()).thenReturn(OutputStream.nullOutputStream());
+        when(process.waitFor(10, TimeUnit.SECONDS)).thenReturn(true);
+        when(process.exitValue()).thenReturn(7);
+        var state = new DockerSandboxState();
+        state.setWorkspaceSpec(new WorkspaceSpec());
+        state.setContainerId("container");
+        state.setWorkspaceRoot("/workspace");
+        var filesystem = new SandboxBackedFilesystem();
+        filesystem.setSandbox(new DockerSandbox(state));
+        try (var ignored =
+                mockConstruction(
+                        ProcessBuilder.class,
+                        (builder, context) -> when(builder.start()).thenReturn(process))) {
+            var result = filesystem.execute(RuntimeContext.empty(), "exit 7", 10);
+            assertEquals(7, result.exitCode());
+            assertEquals(bytes > 524288, result.truncated());
+            assertEquals("\0".repeat(524288) + "\nread failed", result.output());
+        }
+    }
 
     @Test
     void cappedOutputDrainsTheRemainingBufferedStream() throws Exception {
