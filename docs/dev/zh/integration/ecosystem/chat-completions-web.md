@@ -26,14 +26,18 @@ en_link: /dev/en/integration/ecosystem/chat-completions-web
 
 ```java
 import io.agentscope.core.chat.completions.streaming.ChatCompletionsStreamingAdapter;
-import io.agentscope.core.chat.completions.model.ChatCompletionsRequest;
 import io.agentscope.core.chat.completions.model.ChatCompletionsChunk;
+import io.agentscope.core.message.Msg;
+import java.util.List;
+import java.util.UUID;
 import reactor.core.publisher.Flux;
 
 ChatCompletionsStreamingAdapter adapter = new ChatCompletionsStreamingAdapter();
 
-// 把 OpenAI 风格 Request 转成 Agent 调用 + 反向把事件流转回 OpenAI chunks
-Flux<ChatCompletionsChunk> stream = adapter.stream(agent, request);
+// agent 是 ReActAgent。将对话消息传给适配器。
+List<Msg> messages = List.of(Msg.builder().textContent("Hello").build());
+Flux<ChatCompletionsChunk> stream =
+    adapter.stream(agent, messages, UUID.randomUUID().toString(), "my-model");
 ```
 
 适配器把 AgentScope 的 `Event` 流（含 `REASONING`、`TOOL_RESULT` 等）转成 OpenAI 兼容的 `ChatCompletionsChunk`，包括：
@@ -66,31 +70,18 @@ agentscope:
 
 ## 在 Spring Boot 里暴露 SSE
 
-最简单的方式是引入 starter（推荐），它会自动注册控制器。也可以自己写：
+Spring Boot Starter 会自动注册控制器。请把仅含文本的 `system` 和 `developer` 消息放在 `messages` 的开头，后面至少跟一条有内容的对话消息。Starter 会按请求顺序将指令文本追加到本次请求的服务端系统提示中。没有对话内容、或把指令放在对话之后，都会返回 HTTP 400。
 
-```java
-@RestController
-public class ChatController {
-    private final ChatCompletionsStreamingAdapter adapter = new ChatCompletionsStreamingAdapter();
-    @Autowired private Agent agent;
-
-    @PostMapping(value = "/v1/chat/completions",
-                 produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public Flux<String> chat(@RequestBody ChatCompletionsRequest req) {
-        return adapter.stream(agent, req)
-            .map(this::toSseLine);  // 序列化 + "data: ..." 包装
-    }
-}
-```
+如果自行编写控制器，请在调用适配器前转换并校验 HTTP 请求。仅将对话消息传给 `stream`。需要传入请求指令时，构造 `SystemMessage`，并调用 `stream.contextWrite(ReActAgent.withRequestSystemMessage(instructions))`。将每个返回的数据块序列化为 SSE 数据，流结束时发送 `data: [DONE]`。
 
 ## 模型对照表
 
 OpenAI 客户端发起调用时通常会带 `model` 字段，可在控制器层做映射：
 
 ```java
-String model = req.getModel();   // 例如 "gpt-4o"，路由到不同 Agent
-Agent target = agentRegistry.lookup(model);
-return adapter.stream(target, req);
+String model = req.getModel();
+ReActAgent target = agentRegistry.lookup(model);  // 从自己的注册表查找 Agent
+return adapter.stream(target, messages, requestId, model);
 ```
 
 ## 适合搭配
