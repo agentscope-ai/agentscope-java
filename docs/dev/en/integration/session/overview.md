@@ -51,3 +51,21 @@ For detailed usage and code examples, see each store's documentation:
 - [Redis](/dev/en/integration/distributed/redis#1-redisagentstatestore)
 - [JDBC](/dev/en/integration/distributed/jdbc#1-jdbcagentstatestore)
 - [OSS](/dev/en/integration/distributed/oss#1-ossagentstatestore)
+
+## Save progress for one SOP run
+
+For a standard operating procedure (SOP), save a `SopRunState` under a separate key for each run. It tracks progress independently of each agent's conversation. The run derives its phase from the ordered `SopStepRunState` entries.
+
+```java
+import io.agentscope.core.sop.state.SopPhase;
+import io.agentscope.core.sop.state.SopRunState;
+import io.agentscope.core.sop.state.SopStepRunState;
+import java.util.List;
+
+var step = new SopStepRunState();
+step.setPhase(SopPhase.AWAITING);
+var run = new SopRunState(List.of(), List.of(step));
+stateStore.save("alice", "session-1", "sop-report-1", run);
+```
+
+When a step is waiting, `step.getSubmission() == null` means the executor has yet to submit its work. An empty list counts as a submission, so verification can continue without repeating the work.
