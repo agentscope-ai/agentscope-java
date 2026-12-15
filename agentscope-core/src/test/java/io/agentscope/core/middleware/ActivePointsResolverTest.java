@@ -16,6 +16,7 @@
 package io.agentscope.core.middleware;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -31,6 +32,7 @@ import java.util.Set;
 import java.util.function.Function;
 import org.junit.jupiter.api.Test;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 
 /**
  * Unit tests for both dimensions of {@link ActivePointsResolver}: middleware → points
@@ -161,6 +163,74 @@ class ActivePointsResolverTest {
                 List.of(observer),
                 ActivePointsResolver.groupByPoint(List.of(optedOut, observer))
                         .get(ExtensionPoint.ON_AGENT_EVENT));
+    }
+
+    @Test
+    void finalAnswerPointNeedsTheImplementedHookBesidesTheDeclaration() {
+        // Declares every point, as written before ON_FINAL_ANSWER existed, but is no gate.
+        MiddlewareBase blanket =
+                new MiddlewareBase() {
+                    @Override
+                    public Set<ExtensionPoint> activePoints() {
+                        return EnumSet.allOf(ExtensionPoint.class);
+                    }
+                };
+        // Declares the point alone, with no gate logic behind it.
+        MiddlewareBase declaredOnly =
+                new MiddlewareBase() {
+                    @Override
+                    public Set<ExtensionPoint> activePoints() {
+                        return EnumSet.of(ExtensionPoint.ON_AGENT, ExtensionPoint.ON_FINAL_ANSWER);
+                    }
+                };
+        // A real gate: the hook is implemented and the point is declared.
+        MiddlewareBase gate =
+                new MiddlewareBase() {
+                    @Override
+                    public Set<ExtensionPoint> activePoints() {
+                        return EnumSet.of(ExtensionPoint.ON_FINAL_ANSWER);
+                    }
+
+                    @Override
+                    public Mono<FinalAnswerDecision> onFinalAnswer(
+                            RuntimeContext ctx, FinalAnswerInput input) {
+                        return Mono.just(FinalAnswerDecision.accept());
+                    }
+                };
+        // Implements the hook but opts the point out: the declaration still wins.
+        MiddlewareBase optedOut =
+                new MiddlewareBase() {
+                    @Override
+                    public Set<ExtensionPoint> activePoints() {
+                        return EnumSet.of(ExtensionPoint.ON_AGENT);
+                    }
+
+                    @Override
+                    public Mono<FinalAnswerDecision> onFinalAnswer(
+                            RuntimeContext ctx, FinalAnswerInput input) {
+                        return Mono.just(FinalAnswerDecision.accept());
+                    }
+                };
+
+        assertFalse(
+                ActivePointsResolver.resolve(blanket).contains(ExtensionPoint.ON_FINAL_ANSWER),
+                "a blanket declaration written before this point existed never reaches it");
+        assertEquals(
+                EnumSet.of(ExtensionPoint.ON_AGENT), ActivePointsResolver.resolve(declaredOnly));
+        assertEquals(
+                EnumSet.of(ExtensionPoint.ON_FINAL_ANSWER), ActivePointsResolver.resolve(gate));
+        assertEquals(EnumSet.of(ExtensionPoint.ON_AGENT), ActivePointsResolver.resolve(optedOut));
+
+        List<MiddlewareBase> candidates = List.of(blanket, declaredOnly, gate, optedOut);
+        assertEquals(
+                List.of(gate),
+                ActivePointsResolver.middlewaresAt(
+                        ExtensionPoint.ON_FINAL_ANSWER, () -> candidates),
+                "the gate chain holds implemented gates only");
+        assertEquals(
+                List.of(blanket, declaredOnly, optedOut),
+                ActivePointsResolver.groupByPoint(candidates).get(ExtensionPoint.ON_AGENT),
+                "every other point keeps resolving as declared");
     }
 
     @Test
