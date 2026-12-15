@@ -135,8 +135,11 @@ public final class InvocationRecorder {
             var history = new InvocationHistory(turnId);
             long recoveryAfter = log.recoveryPosition();
             initial =
-                    JournalProjection.read(
+                    RecoveryIndex.read(
                             log,
+                            runId,
+                            turnId,
+                            recordedMessages,
                             event -> {
                                 if (runId.equals(event.executionRunId()))
                                     throw new JournalException(

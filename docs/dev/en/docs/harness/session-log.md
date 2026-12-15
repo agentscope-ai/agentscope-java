@@ -114,6 +114,14 @@ The authoritative `head.json` carries the native journal format version, current
 
 For state snapshots without execution history, use `.journalEnabled(false).stateStore(snapshotStore)`. Snapshot mode does not provide complete historical events. With journaling enabled, checkpoints are the native recovery authority. For Durable-managed execution, factories return Agent builders and the adapter installs the invocation Journal so it and the Backend commit state and facts together.
 
+### How much history does a state read load?
+
+When you start a call or read state, the native `AtomicThreadJournal` can reuse a recovery index from a previously completed run, even after reopening the same storage. It verifies the index against the committed chain and loads the original checkpoint plus subsequent events. The checkpoint still contains the current context, so a large context can still be expensive to read.
+
+After at least 64 more events, invocation startup can create or refresh the index if the prior run completed cleanly. It stores identifiers for duplicate detection and a checkpoint location, with a 4 MiB limit. Inspection alone never writes it. A missing or invalid index, a long tail, or a continuation that needs older facts can require full replay. An index write failure does not invalidate a committed run.
+
+Keep the entire immutable journal. An accelerated read verifies the segments and blobs it uses and does not check every older object for corruption. Full observer scans and transcript exports still have access to the entire history. Custom journal implementations and Durable hosts retain their own recovery rules.
+
 ## Explicit recovery and tool reconciliation
 
 Direct-call recovery uses the saved native phase, input and tool results. A new invocation after completion reuses context but starts fresh execution counters; continuation retains accumulated progress and provenance. This does not restore arbitrary Java stacks or automatically execute after restart.

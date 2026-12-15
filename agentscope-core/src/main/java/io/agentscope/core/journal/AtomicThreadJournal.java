@@ -57,6 +57,10 @@ public final class AtomicThreadJournal implements ThreadJournal {
         this.clock = clock;
     }
 
+    RecoveryIndex recoveryIndex() {
+        return new RecoveryIndex(storage, path("recovery-v1.json"), id -> readCommit(id, null));
+    }
+
     private String path(String suffix) {
         return prefix + "/" + suffix;
     }

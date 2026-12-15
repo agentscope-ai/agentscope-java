@@ -40,11 +40,17 @@ public record JournalProjection(
         String positionRunId,
         AgentExecutionPosition executionPosition) {
     public static JournalProjection read(ThreadJournal log) {
-        return read(log, event -> {});
+        return RecoveryIndex.read(log, null, null, null, event -> {});
     }
 
     /** Builds one projection while allowing startup readers to inspect that same metadata prefix. */
     public static JournalProjection read(ThreadJournal log, Consumer<JournalEvent> observer) {
+        long upper = log.head().seq();
+        return fold(log, log.scanMetadata(log.recoveryPosition(), upper), observer);
+    }
+
+    static JournalProjection fold(
+            ThreadJournal log, Iterable<JournalEvent> events, Consumer<JournalEvent> observer) {
         long cursor = 0;
         String state = null;
         JournalEvent checkpoint = null;
@@ -53,8 +59,7 @@ public record JournalProjection(
         var results = new LinkedHashMap<String, ToolResultBlock>();
         var verifications = new ArrayList<io.agentscope.core.state.TaskVerification>();
         var extensions = new ArrayList<JournalEvent>();
-        long upper = log.head().seq();
-        for (var event : log.scanMetadata(log.recoveryPosition(), upper)) {
+        for (var event : events) {
             JournalEventTypes.validate(event);
             observer.accept(event);
             var data = event.data();
