@@ -34,6 +34,7 @@ import io.agentscope.extensions.model.dashscope.dto.DashScopeContentPart;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeMessage;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -198,7 +199,7 @@ public class DashScopeMessageConverter {
 
         DashScopeMessage.Builder builder =
                 DashScopeMessage.builder()
-                        .role(msg.getRole().name().toLowerCase())
+                        .role(msg.getRole().name().toLowerCase(Locale.ROOT))
                         .content(contents);
 
         // Handle ASSISTANT tool calls
@@ -268,7 +269,7 @@ public class DashScopeMessageConverter {
         }
 
         DashScopeMessage.Builder builder =
-                DashScopeMessage.builder().role(msg.getRole().name().toLowerCase());
+                DashScopeMessage.builder().role(msg.getRole().name().toLowerCase(Locale.ROOT));
 
         if (msg.getRole() == MsgRole.ASSISTANT) {
             List<ToolUseBlock> toolBlocks = msg.getContentBlocks(ToolUseBlock.class);

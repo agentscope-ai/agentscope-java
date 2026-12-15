@@ -22,7 +22,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.util.JsonUtils;
 import java.io.IOException;
+import java.util.Locale;
 import java.util.Map;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
@@ -31,9 +33,11 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Isolated;
 import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
 
+@Isolated("Changes the JVM default locale")
 @DisplayName("StudioClient Tests")
 class StudioClientTest {
 
@@ -118,7 +122,7 @@ class StudioClientTest {
     }
 
     @Test
-    @DisplayName("pushMessage should send message to Studio")
+    @DisplayName("pushMessage should send the assistant wire role under a Turkish default locale")
     void testPushMessageSuccess() throws Exception {
         mockServer.enqueue(new MockResponse().setResponseCode(200).setBody("{}"));
 
@@ -129,14 +133,24 @@ class StudioClientTest {
                         .content(TextBlock.builder().text("Hello Studio!").build())
                         .build();
 
-        Mono<Void> result = client.pushMessage(msg);
+        Locale original = Locale.getDefault();
+        Locale originalDisplay = Locale.getDefault(Locale.Category.DISPLAY);
+        Locale originalFormat = Locale.getDefault(Locale.Category.FORMAT);
+        try {
+            Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+            StepVerifier.create(client.pushMessage(msg)).verifyComplete();
+        } finally {
+            Locale.setDefault(original);
+            Locale.setDefault(Locale.Category.DISPLAY, originalDisplay);
+            Locale.setDefault(Locale.Category.FORMAT, originalFormat);
+        }
 
-        StepVerifier.create(result).verifyComplete();
-
-        // Verify request
         RecordedRequest request = mockServer.takeRequest();
         assertNotNull(request);
-        assertNotNull(request.getPath());
+        assertEquals("/trpc/pushMessage", request.getPath());
+        Map<?, ?> payload =
+                JsonUtils.getJsonCodec().fromJson(request.getBody().readUtf8(), Map.class);
+        assertEquals("assistant", payload.get("role"));
     }
 
     @Test

@@ -32,6 +32,7 @@ import io.agentscope.extensions.model.ollama.dto.OllamaMessage;
 import io.agentscope.extensions.model.ollama.dto.OllamaToolCall;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -102,7 +103,7 @@ public class OllamaMessageConverter {
         }
 
         // Standard role mapping
-        ollamaMsg.setRole(msg.getRole().name().toLowerCase());
+        ollamaMsg.setRole(msg.getRole().name().toLowerCase(Locale.ROOT));
 
         // 2. Map Content and Tool Calls (for Assistant)
         StringBuilder textContent = new StringBuilder();

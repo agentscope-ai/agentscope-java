@@ -62,6 +62,7 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
@@ -483,7 +484,7 @@ public class DashScopeMultiModalTool {
 
     /** Whether the model accepts an explicit output resolution. */
     private static boolean supportsOutputSize(String model) {
-        String name = model.toLowerCase();
+        String name = model.toLowerCase(Locale.ROOT);
         // Sending a resolution the model does not accept fails the whole request, so the
         // first-generation names stay on an explicit list. Numbered generations are covered by
         // pattern: 2.0 accepts a resolution and there is no evidence a later one drops it.
@@ -513,7 +514,7 @@ public class DashScopeMultiModalTool {
      * message states incorrectly.
      */
     private static boolean rejectsImageInput(String model) {
-        String name = model.toLowerCase();
+        String name = model.toLowerCase(Locale.ROOT);
         if (name.startsWith("wan")) {
             return true;
         }
@@ -532,7 +533,7 @@ public class DashScopeMultiModalTool {
      * to a kind and a length here; not even a prefix of either value is rendered.
      */
     private static String describeEditRequest(String imageUrl, String prompt) {
-        String ref = imageUrl == null ? "" : imageUrl.trim().toLowerCase();
+        String ref = imageUrl == null ? "" : imageUrl.trim().toLowerCase(Locale.ROOT);
         String kind;
         if (ref.isEmpty()) {
             kind = "absent";
