@@ -86,6 +86,11 @@ public class CompositeFilesystem implements AbstractFilesystem {
         return journalBackend.journalStorage(rc);
     }
 
+    @Override
+    public List<String> storageNamespace(RuntimeContext rc) {
+        return journalBackend.storageNamespace(rc);
+    }
+
     private final AbstractFilesystem defaultBackend;
     private final AbstractFilesystem journalBackend;
     private final List<RouteEntry> sortedRoutes;

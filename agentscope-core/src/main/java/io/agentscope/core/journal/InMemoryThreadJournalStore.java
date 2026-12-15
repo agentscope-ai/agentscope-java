@@ -34,6 +34,11 @@ public final class InMemoryThreadJournalStore implements ThreadJournalStore {
     }
 
     @Override
+    public Object cacheScope(RuntimeContext context) {
+        return this;
+    }
+
+    @Override
     public List<ThreadKey> list(RuntimeContext context) {
         String userId = context == null ? null : context.getUserId();
         return stores.entrySet().stream()

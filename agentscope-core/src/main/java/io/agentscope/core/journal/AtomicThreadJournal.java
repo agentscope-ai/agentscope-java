@@ -34,6 +34,7 @@ import java.util.Objects;
 
 /** Immutable commit chain made visible by one fenced CAS of its head. No listing-based recovery. */
 public final class AtomicThreadJournal implements ThreadJournal {
+    private static final long TAIL_DIRECT_SCAN_EVENTS = 256;
     private final AtomicJournalStorage storage;
     private final String prefix;
     private final Clock clock;
@@ -267,7 +268,10 @@ public final class AtomicThreadJournal implements ThreadJournal {
     private Commit readCommit(String id, Map<String, AtomicJournalStorage.Value> batch) {
         var value = committedSegment(id, batch);
         if (value == null) throw new JournalException("Missing committed segment: " + id);
-        var c = parse(value.bytes(), Commit.class);
+        return hydrateAndVerify(parse(value.bytes(), Commit.class));
+    }
+
+    private Commit hydrateAndVerify(Commit c) {
         if (c.payloadBlobs() != null && !c.payloadBlobs().isEmpty()) {
             var hydrated = new ArrayList<JournalEvent>();
             for (var event : c.events()) {
@@ -339,6 +343,59 @@ public final class AtomicThreadJournal implements ThreadJournal {
         var head = head();
         if (after < 0 || through < after || through > head.seq())
             throw new IllegalArgumentException("Invalid committed prefix");
+        if (after == through) return List.of();
+        if (after > 0 && (head.seq() - after) <= TAIL_DIRECT_SCAN_EVENTS) {
+            var commits = new ArrayDeque<Commit>();
+            var seen = new HashSet<String>();
+            long expected = head.seq();
+            for (String id = head.commitId(); id != null && expected > after; ) {
+                if (!seen.add(id)) throw new JournalException("Commit chain cycle");
+                var stored = committedSegment(id, null);
+                if (stored == null) throw new JournalException("Missing committed segment");
+                var commit = parse(stored.bytes(), Commit.class);
+                if (commit.lastSeq() != expected
+                        || commit.firstSeq() + commit.events().size() - 1 != expected
+                        || commit.events().isEmpty())
+                    throw new JournalException("Broken committed prefix");
+                if (commit.firstSeq() <= through) commits.addFirst(commit);
+                expected = commit.firstSeq() - 1;
+                id = commit.parent();
+            }
+            if (expected > after) throw new JournalException("Incomplete committed chain");
+            return () ->
+                    new Iterator<JournalEvent>() {
+                        final Iterator<Commit> segments = commits.iterator();
+                        Iterator<JournalEvent> batch = List.<JournalEvent>of().iterator();
+                        JournalEvent next;
+                        long cursor = after;
+
+                        public boolean hasNext() {
+                            if (next != null) return true;
+                            if (cursor >= through) return false;
+                            while (true) {
+                                while (batch.hasNext()) {
+                                    var candidate = batch.next();
+                                    if (candidate.seq() <= cursor) continue;
+                                    if (candidate.seq() != cursor + 1)
+                                        throw new JournalException("Non-contiguous event sequence");
+                                    next = candidate;
+                                    return true;
+                                }
+                                if (!segments.hasNext())
+                                    throw new JournalException("Missing committed events");
+                                batch = hydrateAndVerify(segments.next()).events().iterator();
+                            }
+                        }
+
+                        public JournalEvent next() {
+                            if (!hasNext()) throw new NoSuchElementException();
+                            var event = next;
+                            next = null;
+                            cursor = event.seq();
+                            return event;
+                        }
+                    };
+        }
         // One round-trip per journal instead of one per segment: bulk-load the committed
         // segments up front when the backend can list and batch-read, and walk the commit
         // chain in memory. Backends without discovery fall back to per-segment reads.
