@@ -76,6 +76,33 @@ class ReActAgentPermissionPersistenceTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    void cancelOnAgentStartReleasesExecutionWithoutRequestingTheModel(boolean journal) {
+        Fixture f = new Fixture(journal);
+        try (var agent = f.agent(false)) {
+            AgentEvent first =
+                    agent.streamEvents(List.of(), context()).take(1).single().block(TIMEOUT);
+            assertTrue(first instanceof AgentStartEvent);
+            if (journal) {
+                await(f.writerReleased);
+                assertTrue(
+                        f.log().readAfter(0, 1000).stream()
+                                .anyMatch(
+                                        event ->
+                                                "run/end".equals(event.type())
+                                                        && "cancelled"
+                                                                .equals(
+                                                                        event.data()
+                                                                                .get("status"))),
+                        "An emitted start requires the journal's cancellation end record");
+            }
+            // Reenter the same session to await release even without a native journal.
+            assertEquals("done", agent.call(List.of(), context()).block(TIMEOUT).getTextContent());
+            assertEquals(1, f.modelRequests.get(), "only the replacement may reach the model");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     void repeatedCheckpointPreservesAppendMergeHistory(boolean conflictBeforePrompt) {
         Fixture f = new Fixture(false);
         f.conflictPolicy = ConflictPolicy.APPEND_MERGE;
@@ -334,6 +361,7 @@ class ReActAgentPermissionPersistenceTest {
         final boolean journal;
         ConflictPolicy conflictPolicy = ConflictPolicy.OVERWRITE;
         final AtomicInteger executed = new AtomicInteger();
+        final AtomicInteger modelRequests = new AtomicInteger();
         final CountDownLatch writerReleased = new CountDownLatch(1);
         Runnable beforeSuspensionSave = () -> {};
         final InMemoryThreadJournalStore backing = new InMemoryThreadJournalStore();
@@ -374,6 +402,7 @@ class ReActAgentPermissionPersistenceTest {
                                 List<Msg> messages,
                                 List<ToolSchema> tools,
                                 GenerateOptions options) {
+                            modelRequests.incrementAndGet();
                             return Flux.just(
                                     ChatResponse.builder()
                                             .content(

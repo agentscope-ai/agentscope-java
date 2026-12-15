@@ -17,6 +17,8 @@ package io.agentscope.harness.agent;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -27,6 +29,7 @@ import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.CapabilitySurface;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.event.AgentEndEvent;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentEventEmitter;
 import io.agentscope.core.event.AgentResultEvent;
@@ -344,6 +347,7 @@ class RepeatedFailureGuardIntegrationTest {
         RepeatedFailureGuard guard = new RepeatedFailureGuard();
         List<RuntimeContext> subscribed = new CopyOnWriteArrayList<>();
         List<RuntimeContext> admitted = new CopyOnWriteArrayList<>();
+        List<String> admittedReplyIds = new CopyOnWriteArrayList<>();
         List<AgentEvent> queuedEvents = new CopyOnWriteArrayList<>();
         AtomicReference<Msg> activeResult = new AtomicReference<>();
         AtomicReference<Throwable> error = new AtomicReference<>();
@@ -369,6 +373,7 @@ class RepeatedFailureGuardIntegrationTest {
                             AgentState state,
                             List<Msg> inputMessages) {
                         admitted.add(ctx);
+                        admittedReplyIds.add(state.getReplyId());
                     }
                 };
         BaseSubscriber<AgentEvent> queuedSubscriber =
@@ -421,8 +426,9 @@ class RepeatedFailureGuardIntegrationTest {
                 agent.streamEvents(user("B"), ctx).subscribe(queuedSubscriber);
                 assertEquals(2, subscribed.size(), "B's wrapper has been subscribed");
                 assertNotSame(subscribed.get(0), subscribed.get(1));
-                assertEquals(1, queuedEvents.size());
-                assertTrue(queuedEvents.get(0) instanceof AgentStartEvent);
+                // Subscription reaches onAgent, but AGENT_START needs the admitted reply's
+                // state. The active run can still change how this invocation must resume.
+                assertTrue(queuedEvents.isEmpty(), "B cannot start a logical reply while queued");
                 assertEquals(1, admitted.size(), "B has not passed the real same-thread gate");
                 assertEquals(3, model.inputs().size(), "B cannot reason while A is active");
                 if (cancelQueued) {
@@ -445,12 +451,15 @@ class RepeatedFailureGuardIntegrationTest {
                 if (cancelQueued) {
                     assertEquals(1, admitted.size(), "cancelled B never initializes a window");
                     assertEquals(4, model.inputs().size());
-                    assertEquals(1, queuedEvents.size(), "cancelled B never produces tool results");
+                    assertTrue(queuedEvents.isEmpty(), "cancelled B never emits any reply event");
                     assertGuardEmpty(guard, admitted.get(0));
                 } else {
                     assertTrue(queuedWaiting.await(10, TimeUnit.SECONDS));
                     assertEquals(2, admitted.size());
                     assertSame(subscribed.get(1), admitted.get(1));
+                    var start = assertInstanceOf(AgentStartEvent.class, queuedEvents.get(0));
+                    assertEquals(admittedReplyIds.get(1), start.getReplyId());
+                    assertNotEquals(admittedReplyIds.get(0), start.getReplyId());
                     assertTrue(
                             model.inputs().subList(4, 7).stream()
                                     .noneMatch(RepeatedFailureGuardIntegrationTest::hasReminder),
@@ -478,6 +487,10 @@ class RepeatedFailureGuardIntegrationTest {
                                     .orElseThrow()
                                     .getResult();
                     assertEquals("B done", queuedResult.getTextContent());
+                    var end =
+                            assertInstanceOf(
+                                    AgentEndEvent.class, queuedEvents.get(queuedEvents.size() - 1));
+                    assertEquals(start.getReplyId(), end.getReplyId());
                     assertGuardEmpty(guard, admitted.get(1));
                 }
                 assertTrue(

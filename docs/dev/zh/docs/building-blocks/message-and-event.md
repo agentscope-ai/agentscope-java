@@ -186,6 +186,8 @@ sequenceDiagram
 
 在 `ReActAgent` 中，`AgentStartEvent` 和 `AgentEndEvent` 携带同一个逻辑回复 ID，中间件在 `onAgentStateReady` 中可通过 `state.getReplyId()` 读取它。收到用户确认或外部工具结果后恢复执行时，这个 ID 不变；开始新回复时才会生成新 ID。要区分每次调用，请使用 `RuntimeContext.getRunId()`。
 
+`ReActAgent` 在调用获准执行、状态恢复后才发出 `AgentStartEvent`，而不是在订阅时发出。仍在排队时取消，不会发出开始或结束事件。可用 `prepareRun(...)` 返回的句柄查看排队状态。
+
 模型和工具事件保留各自的关联 ID。在一次模型响应内，用 `blockId` 关联文本/思考/数据块事件，用 `toolCallId` 关联工具调用和工具结果事件。`blockId` 是 `replyId` 作用域内的关联键，不要求是全局唯一的随机 ID；当某类内容块在一次回复中最多出现一个生命周期时，实现可以使用稳定的类型标识（如文本块的固定标识）作为 `blockId`。
 
 如果模型没有为正在聚合的工具调用提供 ID，ReAct 会生成一个 ID，并在该调用的参数片段和执行结果中复用。消费端只需用它做关联，不应依赖其格式。

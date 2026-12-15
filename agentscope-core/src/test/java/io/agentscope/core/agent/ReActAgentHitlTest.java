@@ -515,6 +515,34 @@ class ReActAgentHitlTest {
     }
 
     @Test
+    void confirmationQueuedFromPromptUsesTheReplyThatActuallySuspends() {
+        var model =
+                new ScriptedModel(
+                        List.of(
+                                () -> Flux.just(toolUseResponse("tc1", "ask", "x")),
+                                () -> Flux.just(textResponse("done"))));
+        var firstEvents = new ArrayList<AgentEvent>();
+        try (var agent = buildAgent(model, toolkitWith(new AskingTool("ask")))) {
+            var resumed =
+                    agent.streamEvents("start")
+                            .doOnNext(firstEvents::add)
+                            .ofType(RequireUserConfirmEvent.class)
+                            // Subscribe the confirmation while the first invocation still owns
+                            // this session. Its journal/store writes must precede admission.
+                            .flatMap(
+                                    request ->
+                                            agent.streamEvents(
+                                                    confirmMsg(
+                                                            true, request.getToolCalls().get(0))))
+                            .collectList()
+                            .block(Duration.ofSeconds(5));
+            String replyId = ((AgentStartEvent) firstEvents.get(0)).getReplyId();
+            assertEquals(replyId, ((AgentStartEvent) resumed.get(0)).getReplyId());
+            assertEquals(replyId, ((AgentEndEvent) resumed.get(resumed.size() - 1)).getReplyId());
+        }
+    }
+
+    @Test
     void completedCallsWithoutInputStillStartNewReplies() {
         var model =
                 new ScriptedModel(

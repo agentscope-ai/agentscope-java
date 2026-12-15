@@ -969,21 +969,6 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
     @Override
     protected Mono<Object> acquireCallExecution(
             List<Msg> msgs, RuntimeContext rc, RunControl control) {
-        // The saved reply is only known after admission and state restoration. Never pre-read
-        // the slot here: a queued invocation could see the preceding call's stale checkpoint.
-        return prepareCallExecution(msgs, rc, control)
-                .transformDeferredContextual(
-                        (acquisition, view) -> {
-                            ReplyEvents reply = view.getOrDefault(ReplyEvents.class, null);
-                            return reply == null
-                                    ? acquisition
-                                    : acquisition.doOnNext(
-                                            scope -> reply.start((CallExecution) scope));
-                        });
-    }
-
-    private Mono<Object> prepareCallExecution(
-            List<Msg> msgs, RuntimeContext rc, RunControl control) {
         if (threadJournalStore == null || !journalEnabled) {
             if (rc != null && rc.get(ModelInvocation.class) != null)
                 return Mono.error(
@@ -1108,6 +1093,20 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         } catch (Throwable cleanup) {
             error.addSuppressed(cleanup);
         }
+    }
+
+    @Override
+    protected Mono<Void> onCallExecutionAcquired(Object scope) {
+        if (!(scope instanceof CallExecution execution)) return Mono.empty();
+        // Do not publish from the acquisition publisher: a subscriber can cancel in response
+        // to this event, and usingWhen must already own the journal scope to finish the run.
+        return Mono.deferContextual(
+                view -> {
+                    ReplyEvents reply = view.getOrDefault(ReplyEvents.class, null);
+                    return reply == null
+                            ? Mono.empty()
+                            : Mono.fromRunnable(() -> reply.start(execution));
+                });
     }
 
     @Override
@@ -1796,8 +1795,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
      *
      * <p>Both {@code call()} and {@code streamEvents()} share the same internal
      * {@link #buildAgentStream} core, so the {@code onAgent} middleware chain fires on all paths.
-     * The stream includes {@link AgentResultEvent} (carrying the final {@link Msg}) immediately
-     * before {@link AgentEndEvent}.
+     * {@link AgentStartEvent} is emitted only after admission and state restoration, when the
+     * logical reply ID is known. A run cancelled while queued has no start or end event. After a
+     * successful invocation (including suspension for input), {@link AgentResultEvent} carries the
+     * final {@link Msg} immediately before {@link AgentEndEvent}.
      *
      * @param msgs input messages
      * @return event stream covering the full agent invocation lifecycle

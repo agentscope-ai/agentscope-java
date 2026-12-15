@@ -186,6 +186,8 @@ sequenceDiagram
 
 In `ReActAgent`, `AgentStartEvent` and `AgentEndEvent` carry the logical reply ID available as `state.getReplyId()` in `onAgentStateReady`. Resuming after a confirmation or external tool result keeps this ID; a new reply gets a new one. Use `RuntimeContext.getRunId()` to distinguish individual invocations.
 
+The ReAct stream emits `AgentStartEvent` after the invocation is admitted and its state is restored, not when the stream is subscribed. An invocation cancelled while queued emits neither start nor end. Use the handle returned by `prepareRun(...)` to inspect its status while it is queued.
+
 Model and tool events keep their own correlation IDs. Within a model response, `blockId` ties text/thinking/data block events together; `toolCallId` ties tool calls and tool results. A `blockId` is scoped to its `replyId` and does not have to be a globally unique generated ID. When a block type can have at most one lifecycle within a reply, an implementation may use a stable type key, such as a fixed key for the text block.
 
 When a model does not provide an ID for an accumulated tool call, ReAct generates one and reuses it for that call's argument fragments and execution result. Use the ID as an opaque correlation key.
