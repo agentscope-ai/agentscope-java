@@ -40,6 +40,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.TimeoutException;
 import javax.net.ssl.SSLException;
+import reactor.core.Exceptions;
 
 /**
  * Provider-agnostic classifier that maps fatal reply exceptions into sanitized, UI-facing {@link
@@ -50,9 +51,9 @@ import javax.net.ssl.SSLException;
  * status codes, standard network/timeout types, and transport exception class names without
  * importing any provider SDK into {@code agentscope-core}.
  *
- * <p>Primary cause chains (including {@link CompositeAgentException} members) are classified before
- * suppressed exceptions so secondary cleanup failures attached via {@code addSuppressed} do not
- * shadow the primary failure cause.
+ * <p>Primary cause chains include members of {@link CompositeAgentException} and Reactor multiple
+ * errors. They are classified before ordinary suppressed exceptions so secondary cleanup failures
+ * attached via {@code addSuppressed} do not shadow the primary failure cause.
  *
  * <p>Returned {@link ErrorInfo#message()} values are fixed generic descriptions per {@link
  * ErrorType}; raw exception messages are never copied to the UI payload so credentials, internal
@@ -61,7 +62,13 @@ import javax.net.ssl.SSLException;
 public final class ErrorClassifier {
 
     private static final String[] STATUS_METHOD_NAMES = {
-        "getStatusCode", "statusCode", "getStatus", "status", "getRawStatusCode", "code"
+        "getStatusCode",
+        "statusCode",
+        "getStatus",
+        "status",
+        "getRawStatusCode",
+        "responseCode",
+        "code"
     };
 
     private static final String[] RESPONSE_STATUS_METHOD_NAMES = {
@@ -75,7 +82,7 @@ public final class ErrorClassifier {
     };
 
     private static final String[] STATUS_WRAPPER_METHOD_NAMES = {
-        "value", "getStatusCode", "statusCode"
+        "value", "getStatusCode", "statusCode", "code", "getCode"
     };
 
     private static final String[] RESPONSE_FIELD_NAMES = {"response"};
@@ -95,7 +102,7 @@ public final class ErrorClassifier {
                     "WriteTimeoutException",
                     "PrematureCloseException",
                     "ConnectionClosedException",
-                    "HttpHostConnectException");
+                    "NoHttpResponseException");
 
     private static final Map<ErrorType, String> GENERIC_MESSAGES = createGenericMessages();
 
@@ -199,8 +206,8 @@ public final class ErrorClassifier {
     }
 
     /**
-     * Iteratively expands the primary cause chains and {@link CompositeAgentException} members of
-     * {@code roots}, queueing suppressed exceptions into {@code nextSuppressed} for the next wave.
+     * Iteratively expands primary causes and composite members, queueing ordinary suppressed
+     * exceptions into {@code nextSuppressed} for the next wave.
      */
     private static void collectPrimaryWave(
             Deque<Throwable> roots,
@@ -220,14 +227,19 @@ public final class ErrorClassifier {
             }
             out.add(current);
 
-            for (Throwable suppressed : current.getSuppressed()) {
-                nextSuppressed.addLast(suppressed);
-            }
-
             // Push cause before composite members so composite members are explored first.
             Throwable cause = current.getCause();
             if (cause != null) {
                 stack.push(cause);
+            }
+            // Reactor stores peer failures in the suppressed array alongside assembly tracebacks.
+            if (Exceptions.isMultiple(current)) {
+                List<Throwable> peers = Exceptions.unwrapMultipleExcludingTracebacks(current);
+                for (int i = peers.size() - 1; i >= 0; i--) {
+                    stack.push(peers.get(i));
+                }
+            } else {
+                Collections.addAll(nextSuppressed, current.getSuppressed());
             }
             if (current instanceof CompositeAgentException composite) {
                 List<CompositeAgentException.AgentExceptionInfo> members = composite.getCauses();
@@ -252,19 +264,6 @@ public final class ErrorClassifier {
     }
 
     private static Integer extractStatusFromThrowable(Throwable exc) {
-        if (exc instanceof ModelHttpException mhe) {
-            Integer status = asHttpErrorStatus(mhe.getStatusCode());
-            if (status != null) {
-                return status;
-            }
-        }
-        if (exc instanceof HttpTransportException hte) {
-            Integer status = asHttpErrorStatus(hte.getStatusCode());
-            if (status != null) {
-                return status;
-            }
-        }
-
         Integer direct = readStatusFromObject(exc, STATUS_METHOD_NAMES);
         if (direct != null) {
             return direct;
@@ -293,7 +292,7 @@ public final class ErrorClassifier {
 
     private static Integer readStatusFromObject(Object target, String[] methodNames) {
         for (String methodName : methodNames) {
-            Object raw = invokeZeroArgMethod(target, methodName);
+            Object raw = readStatusMethod(target, methodName);
             Integer status = extractStatusValue(raw);
             if (status != null) {
                 return status;
@@ -309,6 +308,23 @@ public final class ErrorClassifier {
         return null;
     }
 
+    private static Object readStatusMethod(Object target, String methodName) {
+        if ("getStatusCode".equals(methodName)) {
+            try {
+                if (target instanceof ModelHttpException model) {
+                    return model.getStatusCode();
+                }
+                if (target instanceof HttpTransportException transport) {
+                    return transport.getStatusCode();
+                }
+            } catch (RuntimeException ignored) {
+                // A failing provider accessor must not hide a status further down the cause chain.
+                return null;
+            }
+        }
+        return invokeZeroArgMethod(target, methodName);
+    }
+
     private static Integer extractStatusValue(Object raw) {
         Integer direct = asHttpErrorStatus(raw);
         if (direct != null) {
@@ -320,8 +336,8 @@ public final class ErrorClassifier {
                 || raw instanceof CharSequence) {
             return null;
         }
-        // Support status wrapper objects such as Spring HttpStatusCode#value() and
-        // DashScope Status#getStatusCode().
+        // Read getCode() only on a status object. An exception's own getCode() may be a business
+        // code.
         for (String methodName : STATUS_WRAPPER_METHOD_NAMES) {
             Integer nested = asHttpErrorStatus(invokeZeroArgMethod(raw, methodName));
             if (nested != null) {
@@ -450,7 +466,7 @@ public final class ErrorClassifier {
                 return true;
             }
             if (exc instanceof HttpTransportException hte
-                    && hte.getStatusCode() == null
+                    && !hte.isHttpError()
                     && !hasLocalUriSyntaxError(hte)) {
                 return true;
             }
