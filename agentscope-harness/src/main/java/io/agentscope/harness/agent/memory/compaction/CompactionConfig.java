@@ -30,13 +30,15 @@ import java.util.Set;
  *
  * <p>Defaults (dynamic mode):
  * <ul>
- *   <li>Trigger dynamically when estimated token count reaches {@code model.contextWindow - reserved(20k)}.
- *       Falls back to {@value #FALLBACK_TRIGGER_TOKENS} tokens when the model does not report its context
- *       window, or at 50 messages (whichever comes first)</li>
- *   <li>Keep tail: dynamically computed as {@code min(8k, max(2k, usable * 0.25))} tokens.
- *       Falls back to 20 messages when the model does not report its context window</li>
- *   <li>Prune: enabled by default — aggregates old tool result outputs and trims them when the
- *       prunable total exceeds 20k tokens (protects the most recent 40k tokens)</li>
+ *   <li>Harness triggers dynamically at {@code triggerRatio} (default {@value
+ *       #DEFAULT_TRIGGER_RATIO}) of the effective model window or configured input cap.
+ *       Standalone compaction uses its available conversation budget, or {@value
+ *       #FALLBACK_TRIGGER_TOKENS} tokens before scaling when the window is unknown. Message-count
+ *       triggering is disabled by default ({@code triggerMessages = 0})</li>
+ *   <li>Keep tail: dynamically targets 10% of the same budget basis, subject to available
+ *       conversation space and any explicitly configured minimum and maximum</li>
+ *   <li>Prune: disabled by default ({@code null}) to keep conversation history append-only for
+ *       prompt/KV caching; opt in via {@link Builder#prune(PruneConfig)}</li>
  *   <li>Summarization is enabled; memory flush is enabled before summary</li>
  * </ul>
  *
@@ -62,10 +64,13 @@ import java.util.Set;
 public class CompactionConfig {
 
     /**
-     * Fallback trigger threshold (in tokens) when the model does not report its context window
-     * and {@code triggerTokens} is set to dynamic mode (0).
+     * Fallback conversation budget for standalone compaction when the model's context window is
+     * unknown. The dynamic trigger is this budget scaled by {@link #getTriggerRatio()}.
      */
     public static final int FALLBACK_TRIGGER_TOKENS = 160_000;
+
+    /** Default fraction of the applicable token budget for a dynamic trigger. */
+    public static final double DEFAULT_TRIGGER_RATIO = 0.80;
 
     /**
      * Default summary prompt with structured format. Extraction disciplines: verbatim
@@ -185,6 +190,7 @@ public class CompactionConfig {
 
     private final int triggerMessages;
     private final int triggerTokens;
+    private final double triggerRatio;
     private final int reserved;
     private final int keepMessages;
     private final int keepTokens;
@@ -201,6 +207,7 @@ public class CompactionConfig {
     private CompactionConfig(Builder b) {
         this.triggerMessages = b.triggerMessages;
         this.triggerTokens = b.triggerTokens;
+        this.triggerRatio = b.triggerRatio;
         this.reserved = b.reserved;
         this.keepMessages = b.keepMessages;
         this.keepTokens = b.keepTokens;
@@ -215,22 +222,30 @@ public class CompactionConfig {
         this.strategy = b.strategy;
     }
 
-    /** Message count above which compaction is triggered (0 = disabled). */
+    /** Message count above which compaction is triggered (default 0 = disabled). */
     public int getTriggerMessages() {
         return triggerMessages;
     }
 
     /**
      * Estimated token count above which compaction is triggered.
-     * {@code 0} = dynamic mode (compute from model's context window minus {@link #getReserved()}).
+     * {@code 0} = dynamic mode (compute from the available conversation budget scaled by
+     * {@link #getTriggerRatio()}).
      */
     public int getTriggerTokens() {
         return triggerTokens;
     }
 
     /**
-     * Token buffer reserved for the compaction process itself (summary prompt + output).
-     * Only used in dynamic mode ({@code triggerTokens == 0}).
+     * Fraction of the model window or a lower configured input cap at which Harness compacts
+     * when {@link #getTriggerTokens()} is {@code 0}. Always finite and in {@code (0.0, 1.0]}.
+     */
+    public double getTriggerRatio() {
+        return triggerRatio;
+    }
+
+    /**
+     * Token buffer subtracted from a known model window in standalone compaction.
      */
     public int getReserved() {
         return reserved;
@@ -250,7 +265,7 @@ public class CompactionConfig {
      *   <li>{@code > 0}: static budget — scan from end until this budget is exhausted</li>
      *   <li>{@code 0}: use {@link #getKeepMessages()} instead (message-count mode)</li>
      *   <li>{@code -1}: dynamic — compute as
-     *       {@code min(keepTokensMax, max(keepTokensMin, usable * keepTokensRatio))}</li>
+     *       {@code min(keepTokensMax, max(keepTokensMin, ratioBudget * keepTokensRatio))}</li>
      * </ul>
      */
     public int getKeepTokens() {
@@ -290,7 +305,9 @@ public class CompactionConfig {
     }
 
     /**
-     * Configuration for aggregate tool-result pruning. When {@code null}, pruning is disabled.
+     * Configuration for aggregate tool-result pruning. Defaults to {@code null} (disabled) to keep
+     * conversation history append-only for prompt/KV caching; opt in via {@link
+     * Builder#prune(PruneConfig)}.
      */
     public PruneConfig getPruneConfig() {
         return pruneConfig;
@@ -306,15 +323,12 @@ public class CompactionConfig {
         return model;
     }
 
-    /**
-     * Creates a resolved copy with effective trigger and keep values computed from a model's
-     * context window. Used by {@code CompactionMiddleware} to resolve dynamic defaults.
-     */
     /** Copies every field into a fresh Builder so the withers cannot drift apart. */
     private Builder copy() {
         Builder b = new Builder();
         b.triggerMessages = this.triggerMessages;
         b.triggerTokens = this.triggerTokens;
+        b.triggerRatio = this.triggerRatio;
         b.reserved = this.reserved;
         b.keepMessages = this.keepMessages;
         b.keepTokens = this.keepTokens;
@@ -330,11 +344,75 @@ public class CompactionConfig {
         return b;
     }
 
+    /** Creates a copy with the supplied, already resolved token limits. */
     public CompactionConfig withEffective(int effectiveTriggerTokens, int effectiveKeepTokens) {
         Builder b = copy();
         b.triggerTokens = effectiveTriggerTokens;
         b.keepTokens = effectiveKeepTokens;
         return new CompactionConfig(b);
+    }
+
+    /** Resolves trigger and tail limits against the available conversation budget. */
+    public CompactionConfig resolveForConversationBudget(int conversationBudget) {
+        return resolveForRequestBudget(conversationBudget, conversationBudget, 0);
+    }
+
+    /** Converts a full-input watermark to a history threshold and applies the hard input limit. */
+    public CompactionConfig resolveForRequestBudget(
+            int conversationBudget, int ratioBudget, long fixedTokens) {
+        int budget = Math.max(1, conversationBudget);
+        int trigger =
+                triggerTokens > 0
+                        ? Math.min(triggerTokens, budget)
+                        : (int)
+                                Math.min(
+                                        budget,
+                                        Math.max(
+                                                1,
+                                                (long) Math.floor(ratioBudget * triggerRatio)
+                                                        - fixedTokens));
+        return resolveEffective(trigger, budget, ratioBudget);
+    }
+
+    /** Resolves dynamic trigger or tail settings for direct compaction without lowering an explicit trigger. */
+    CompactionConfig resolveForStandalone(int modelWindow) {
+        int budget = standaloneBudget(modelWindow);
+        if (triggerTokens <= 0) {
+            return resolveForConversationBudget(budget);
+        }
+        if (keepTokens >= 0) {
+            return this;
+        }
+        return resolveEffective(triggerTokens, budget, budget);
+    }
+
+    private CompactionConfig resolveEffective(int effectiveTrigger, int budget, int ratioBudget) {
+        int keep;
+        int keepCap;
+        if (keepTokens >= 0) {
+            keep = keepTokens;
+            keepCap = budget / 2;
+        } else {
+            keep =
+                    Math.min(
+                            keepTokensMax,
+                            Math.max(keepTokensMin, (int) (ratioBudget * keepTokensRatio)));
+            keepCap = Math.min(budget, effectiveTrigger) / 2;
+        }
+        int effectiveKeep = Math.max(0, Math.min(keep, keepCap));
+        if (keepTokens != 0 && effectiveKeep == 0) {
+            Builder b = copy();
+            b.triggerTokens = effectiveTrigger;
+            b.keepTokens = 0;
+            b.keepMessages = 1;
+            return new CompactionConfig(b);
+        }
+        return withEffective(effectiveTrigger, effectiveKeep);
+    }
+
+    /** Available conversation budget when there is no final request compiler. */
+    public int standaloneBudget(int modelWindow) {
+        return modelWindow > 0 ? Math.max(1, modelWindow - reserved) : FALLBACK_TRIGGER_TOKENS;
     }
 
     /**
@@ -366,18 +444,19 @@ public class CompactionConfig {
 
     public static class Builder {
 
-        private int triggerMessages = 50;
+        private int triggerMessages = 0;
         private int triggerTokens = 0;
+        private double triggerRatio = DEFAULT_TRIGGER_RATIO;
         private int reserved = 20_000;
         private int keepMessages = 20;
         private int keepTokens = -1;
-        private int keepTokensMin = 2_000;
-        private int keepTokensMax = 8_000;
-        private double keepTokensRatio = 0.25;
+        private int keepTokensMin = 0;
+        private int keepTokensMax = Integer.MAX_VALUE;
+        private double keepTokensRatio = 0.10;
         private String summaryPrompt = DEFAULT_SUMMARY_PROMPT;
         private boolean flushBeforeCompact = true;
         private TruncateArgsConfig truncateArgsConfig = null;
-        private PruneConfig pruneConfig = PruneConfig.defaults();
+        private PruneConfig pruneConfig = null;
         private Model model = null;
         private ConversationCompactionStrategy strategy;
 
@@ -387,7 +466,10 @@ public class CompactionConfig {
             return this;
         }
 
-        /** Trigger compaction when conversation has at least this many messages (0 = disabled). */
+        /**
+         * Trigger compaction when conversation has at least this many messages (default 0 =
+         * disabled).
+         */
         public Builder triggerMessages(int triggerMessages) {
             this.triggerMessages = triggerMessages;
             return this;
@@ -395,8 +477,8 @@ public class CompactionConfig {
 
         /**
          * Trigger compaction when estimated token count exceeds this value.
-         * {@code 0} (default) = dynamic mode: compute from model's context window minus
-         * {@link #reserved(int)}.
+         * {@code 0} (default) = dynamic mode: scale the available conversation budget by
+         * {@link #triggerRatio(double)}.
          */
         public Builder triggerTokens(int triggerTokens) {
             this.triggerTokens = triggerTokens;
@@ -404,8 +486,25 @@ public class CompactionConfig {
         }
 
         /**
-         * Token buffer reserved for the compaction process (default 20 000).
-         * Only used in dynamic mode ({@code triggerTokens == 0}).
+         * Sets the fraction of the model window or a lower configured input cap at which dynamic
+         * compaction triggers when {@code triggerTokens == 0} (default {@value
+         * CompactionConfig#DEFAULT_TRIGGER_RATIO}).
+         *
+         * @param triggerRatio finite ratio in {@code (0.0, 1.0]}
+         * @throws IllegalArgumentException if {@code triggerRatio} is not finite or outside {@code
+         *     (0.0, 1.0]}
+         */
+        public Builder triggerRatio(double triggerRatio) {
+            if (!Double.isFinite(triggerRatio) || triggerRatio <= 0.0 || triggerRatio > 1.0) {
+                throw new IllegalArgumentException(
+                        "triggerRatio must be a finite number in (0, 1], got: " + triggerRatio);
+            }
+            this.triggerRatio = triggerRatio;
+            return this;
+        }
+
+        /**
+         * Token buffer deducted from the model window in standalone compaction (default 20,000).
          */
         public Builder reserved(int reserved) {
             this.reserved = reserved;
@@ -464,8 +563,9 @@ public class CompactionConfig {
         }
 
         /**
-         * Configures aggregate tool-result pruning. Defaults to {@link PruneConfig#defaults()}.
-         * Pass {@code null} to disable.
+         * Configures aggregate tool-result pruning. Defaults to {@code null} (disabled) to keep
+         * conversation history append-only for prompt/KV caching; pass {@link
+         * PruneConfig#defaults()} or a custom configuration to opt in.
          */
         public Builder prune(PruneConfig config) {
             this.pruneConfig = config;
@@ -627,8 +727,9 @@ public class CompactionConfig {
      * protection window are replaced with a head+tail preview when the total prunable
      * amount exceeds {@link #getMinimumTokens()}.
      *
-     * <p>This is a lightweight, non-LLM operation that runs inside
-     * {@link ConversationCompactor#compactIfNeeded} before summarization.
+     * <p>Disabled by default in {@link CompactionConfig} to preserve prefix-cache stability; opt in
+     * via {@link CompactionConfig.Builder#prune(PruneConfig)} for non-caching deployments or
+     * explicit pre-summary reduction inside {@link ConversationCompactor#compactIfNeeded}.
      */
     public static class PruneConfig {
 

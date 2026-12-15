@@ -175,12 +175,9 @@ public class ThreadHistoryTool {
         long candidateOffset = 0;
         search:
         for (ThreadKey key : threads(rc, agentId)) {
-            RuntimeContext sessionContext =
-                    RuntimeContext.builder(rc)
-                            .sessionId(key.sessionId())
-                            .threadId(key.threadId())
-                            .build();
-            var view = ThreadHistory.transcript(store.open(key, sessionContext));
+            var view =
+                    ThreadHistory.transcript(
+                            WorkspaceThreadJournalStore.openForHistory(store, key, rc));
             for (var message : view.messages()) {
                 String text = JsonUtils.getJsonCodec().toJson(message.getContent());
                 if (!matcher.test(text.toLowerCase(Locale.ROOT))) {
@@ -382,11 +379,13 @@ public class ThreadHistoryTool {
                     .withMetadata(ToolErrorMetadata.of(ToolErrorKind.INVALID_ARGUMENT));
         }
         RuntimeContext rc = context(runtimeContext);
-        RuntimeContext sessionContext =
-                RuntimeContext.builder(rc).sessionId(sessionId).threadId(threadId).build();
         ThreadKey key =
-                new ThreadKey(rc.getUserId(), agentId, sessionId, sessionContext.getThreadId());
-        var log = store.open(key, sessionContext);
+                new ThreadKey(
+                        rc.getUserId(),
+                        agentId,
+                        sessionId,
+                        Objects.requireNonNullElse(threadId, RuntimeContext.PRIMARY_THREAD_ID));
+        var log = WorkspaceThreadJournalStore.openForHistory(store, key, rc);
         if (log.head().seq() == 0) {
             return ToolResultBlock.error(
                             "Thread not found: agentId="
