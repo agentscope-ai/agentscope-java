@@ -5153,6 +5153,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         }
 
         private static Object deepCopyValue(Object value) {
+            if (value instanceof JsonNode node) {
+                return node.deepCopy();
+            }
             if (value instanceof Map<?, ?> map) {
                 Map<Object, Object> copy = new LinkedHashMap<>(map.size());
                 for (Map.Entry<?, ?> entry : map.entrySet()) {
@@ -5264,9 +5267,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
         private ToolResultBlock schemaValidationErrorFor(ToolUseBlock tc) {
             if (soTool != null && STRUCTURED_OUTPUT_TOOL_NAME.equals(tc.getName())) {
-                String validationError =
-                        ToolValidator.validateInput(
-                                JsonUtils.resolveToolCallArgsJson(tc), soTool.getParameters());
+                String validationError = validateToolUseAgainstSchema(tc, soTool.getParameters());
                 if (validationError == null) {
                     return null;
                 }
@@ -5291,9 +5292,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             if (!fromRequestConfig && !isToolActiveForCurrentState(tc.getName())) {
                 return null;
             }
-            String validationError =
-                    ToolValidator.validateInput(
-                            JsonUtils.resolveToolCallArgsJson(tc), tool.getParameters());
+            String validationError = validateToolUseAgainstSchema(tc, tool.getParameters());
             if (validationError == null) {
                 return null;
             }
@@ -5306,6 +5305,24 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     .withIdAndName(tc.getId(), tc.getName())
                     .withMetadata(
                             ToolErrorMetadata.of(ToolErrorKind.INVALID_ARGUMENT, tc.getName()));
+        }
+
+        private static String validateToolUseAgainstSchema(
+                ToolUseBlock tc, Map<String, Object> schema) {
+            String resolvedArgsJson = JsonUtils.resolveToolCallArgsJson(tc);
+            String validationError = ToolValidator.validateInput(resolvedArgsJson, schema);
+            if (validationError != null) {
+                return validationError;
+            }
+            // Permission middleware and tool execution consume tc.getInput(). Validate it too
+            // when raw content differed so stale or mismatched content cannot bypass validation.
+            String inputJson =
+                    JsonUtils.toJsonFallbackEmptyObject(
+                            tc.getInput() == null ? Map.of() : tc.getInput());
+            if (inputJson.equals(resolvedArgsJson)) {
+                return null;
+            }
+            return ToolValidator.validateInput(inputJson, schema);
         }
 
         private boolean isToolActiveForCurrentState(String toolName) {

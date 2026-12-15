@@ -24,6 +24,9 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.event.AgentEndEvent;
 import io.agentscope.core.event.AgentEvent;
@@ -2236,5 +2239,211 @@ class ReActAgentOnCheckPermissionTest {
                 ToolErrorMetadata.of(ToolErrorKind.PERMISSION_DENIED, "deploy"),
                 recorded.getMetadata());
         assertTrue(toolResultText(recorded).contains("not available"));
+    }
+
+    @Test
+    void divergentContentAndInputMapAreBothValidatedBeforeCheckPermission() {
+        // 1. Valid raw content {"value":"ok"} paired with invalid input map {"value":123}
+        ConfigurableToolBase tool1 =
+                new ConfigurableToolBase("deploy", in -> Mono.just(PermissionDecision.allow("ok")));
+        Toolkit toolkit1 = new Toolkit();
+        toolkit1.registerAgentTool(tool1);
+
+        AtomicInteger hookCalls1 = new AtomicInteger();
+        MiddlewareBase askMw1 =
+                new MiddlewareBase() {
+                    @Override
+                    public Set<ExtensionPoint> activePoints() {
+                        return EnumSet.of(ExtensionPoint.ON_CHECK_PERMISSION);
+                    }
+
+                    @Override
+                    public Mono<PermissionDecision> onCheckPermission(
+                            Agent agent,
+                            RuntimeContext ctx,
+                            CheckPermissionInput input,
+                            Function<CheckPermissionInput, Mono<PermissionDecision>> next) {
+                        hookCalls1.incrementAndGet();
+                        return Mono.just(PermissionDecision.ask("approval required"));
+                    }
+                };
+
+        ToolUseBlock staleValidContent =
+                ToolUseBlock.builder()
+                        .id("tc-divergent-input")
+                        .name("deploy")
+                        .content("{\"value\":\"ok\"}")
+                        .input(Map.of("value", 123))
+                        .build();
+
+        ReActAgent agent1 =
+                ReActAgent.builder()
+                        .name("asst")
+                        .model(
+                                new ScriptedModel(
+                                        List.of(
+                                                () ->
+                                                        Flux.just(
+                                                                toolUseResponse(
+                                                                        List.of(
+                                                                                staleValidContent))),
+                                                () -> Flux.just(textResponse("recovered")))))
+                        .toolkit(toolkit1)
+                        .middleware(askMw1)
+                        .build();
+
+        List<AgentEvent> events1 =
+                agent1.streamEvents(List.of(userMsg("go"))).collectList().block();
+        assertNotNull(events1);
+        assertEquals(0, hookCalls1.get(), "invalid input map must not reach onCheckPermission");
+        assertEquals(0, tool1.permissionChecks());
+        assertEquals(0, tool1.executions());
+        assertEquals(0, events1.stream().filter(RequireUserConfirmEvent.class::isInstance).count());
+
+        ToolResultBlock recorded1 =
+                agent1.getAgentState().getContext().stream()
+                        .flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream())
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals(ToolResultState.ERROR, recorded1.getState());
+        assertEquals(
+                ToolErrorMetadata.of(ToolErrorKind.INVALID_ARGUMENT, "deploy"),
+                recorded1.getMetadata());
+
+        // 2. Invalid raw content {"value":123} paired with valid input map {"value":"ok"}
+        ConfigurableToolBase tool2 =
+                new ConfigurableToolBase("deploy", in -> Mono.just(PermissionDecision.allow("ok")));
+        Toolkit toolkit2 = new Toolkit();
+        toolkit2.registerAgentTool(tool2);
+
+        AtomicInteger hookCalls2 = new AtomicInteger();
+        MiddlewareBase passMw2 =
+                new MiddlewareBase() {
+                    @Override
+                    public Set<ExtensionPoint> activePoints() {
+                        return EnumSet.of(ExtensionPoint.ON_CHECK_PERMISSION);
+                    }
+
+                    @Override
+                    public Mono<PermissionDecision> onCheckPermission(
+                            Agent agent,
+                            RuntimeContext ctx,
+                            CheckPermissionInput input,
+                            Function<CheckPermissionInput, Mono<PermissionDecision>> next) {
+                        hookCalls2.incrementAndGet();
+                        return next.apply(input);
+                    }
+                };
+
+        ToolUseBlock invalidRawContent =
+                ToolUseBlock.builder()
+                        .id("tc-divergent-content")
+                        .name("deploy")
+                        .content("{\"value\":123}")
+                        .input(Map.of("value", "ok"))
+                        .build();
+
+        ReActAgent agent2 =
+                ReActAgent.builder()
+                        .name("asst")
+                        .model(
+                                new ScriptedModel(
+                                        List.of(
+                                                () ->
+                                                        Flux.just(
+                                                                toolUseResponse(
+                                                                        List.of(
+                                                                                invalidRawContent))),
+                                                () -> Flux.just(textResponse("recovered")))))
+                        .toolkit(toolkit2)
+                        .middleware(passMw2)
+                        .build();
+
+        agent2.call(List.of(userMsg("go"))).block();
+        assertEquals(0, hookCalls2.get());
+        assertEquals(0, tool2.executions());
+        ToolResultBlock recorded2 =
+                agent2.getAgentState().getContext().stream()
+                        .flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream())
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals(ToolResultState.ERROR, recorded2.getState());
+        assertEquals(
+                ToolErrorMetadata.of(ToolErrorKind.INVALID_ARGUMENT, "deploy"),
+                recorded2.getMetadata());
+    }
+
+    @Test
+    void deepCopyIsolatesMutableJacksonObjectNodeAndArrayNode() {
+        ConfigurableToolBase tool =
+                new ConfigurableToolBase("deploy", in -> Mono.just(PermissionDecision.allow("ok")));
+        Toolkit toolkit = new Toolkit();
+        toolkit.registerAgentTool(tool);
+
+        MiddlewareBase mutateJsonNodes =
+                new MiddlewareBase() {
+                    @Override
+                    public Set<ExtensionPoint> activePoints() {
+                        return EnumSet.of(ExtensionPoint.ON_CHECK_PERMISSION);
+                    }
+
+                    @Override
+                    public Mono<PermissionDecision> onCheckPermission(
+                            Agent agent,
+                            RuntimeContext ctx,
+                            CheckPermissionInput input,
+                            Function<CheckPermissionInput, Mono<PermissionDecision>> next) {
+                        ((ObjectNode) input.toolInput().get("extra")).put("k", 2);
+                        ((ArrayNode) input.toolInput().get("items")).add(99);
+                        ((ObjectNode) input.toolCall().getMetadata().get("metaObj"))
+                                .put("flag", "mutated");
+                        ((ArrayNode) input.toolCall().getMetadata().get("metaArr")).add("mutated");
+                        return next.apply(input);
+                    }
+                };
+
+        ObjectMapper mapper = new ObjectMapper();
+        ObjectNode extraNode = mapper.createObjectNode().put("k", 1);
+        ArrayNode itemsNode = mapper.createArrayNode().add(1).add(2);
+        ObjectNode metaObj = mapper.createObjectNode().put("flag", "orig");
+        ArrayNode metaArr = mapper.createArrayNode().add("orig");
+
+        Map<String, Object> inputMap = new LinkedHashMap<>();
+        inputMap.put("value", "ok");
+        inputMap.put("extra", extraNode);
+        inputMap.put("items", itemsNode);
+
+        Map<String, Object> metadataMap = new LinkedHashMap<>();
+        metadataMap.put("metaObj", metaObj);
+        metadataMap.put("metaArr", metaArr);
+
+        ToolUseBlock call =
+                new ToolUseBlock("tc-json", "deploy", inputMap, null, metadataMap, null);
+
+        ReActAgent agent =
+                ReActAgent.builder()
+                        .name("asst")
+                        .model(
+                                new ScriptedModel(
+                                        List.of(
+                                                () -> Flux.just(toolUseResponse(List.of(call))),
+                                                () -> Flux.just(textResponse("done")))))
+                        .toolkit(toolkit)
+                        .middleware(mutateJsonNodes)
+                        .build();
+
+        agent.call(List.of(userMsg("go"))).block();
+
+        assertEquals(1, tool.executions());
+        ToolCallParam actual = tool.lastCallParam();
+        assertNotNull(actual);
+        assertEquals(1, ((ObjectNode) actual.getInput().get("extra")).get("k").asInt());
+        assertEquals(2, ((ArrayNode) actual.getInput().get("items")).size());
+        assertEquals(
+                "orig",
+                ((ObjectNode) actual.getToolUseBlock().getMetadata().get("metaObj"))
+                        .get("flag")
+                        .asText());
+        assertEquals(1, ((ArrayNode) actual.getToolUseBlock().getMetadata().get("metaArr")).size());
     }
 }
