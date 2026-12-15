@@ -35,25 +35,26 @@ agent.call(msg, RuntimeContext.builder()
 
 同一 `userId` 的多次 `call()` → 自动复用同一沙箱（或从快照恢复）；不同 `userId` → 各自独立。如果 `userId` 缺失，自动降级为按 `sessionId` 隔离。
 
-## 可选的延迟初始化
+## 默认延迟初始化
 
-沙箱默认仍在每次调用开始时初始化。可以显式开启延迟初始化，将创建或恢复、工作区投影和启动推迟到本轮第一次沙箱文件系统操作：
+沙箱的创建或恢复、工作区投影和启动会推迟到本轮第一次进入沙箱主后端的业务文件操作或 shell 命令：
 
 ```java
 .filesystem(new DockerFilesystemSpec()
-    .image("ubuntu:24.04")
-    .lazyInitialization(true))
+    .image("ubuntu:24.04"))
 ```
 
-本轮如果没有使用沙箱文件系统，就不会获取沙箱或执行租约，结束时也不会停止沙箱、生成快照或更新沙箱状态。同一轮的并发首次访问只会获取一次沙箱。初始化后，原有的隔离范围、快照和清理规则仍然生效，包括取消调用和启动失败时的清理。
+本轮如果从未触达沙箱主后端，就不会获取沙箱或执行租约，结束时也不会停止沙箱、生成快照或更新沙箱状态。同一轮的并发首次访问只会获取一次沙箱。初始化后，原有的隔离范围、快照和清理规则仍然生效，包括取消调用和启动失败时的清理。只有部署明确依赖调用开始时预热时，才使用 `.lazyInitialization(false)`。
 
-**此选项按文件系统访问延迟初始化，不是只检测工具调用。** 从沙箱加载 `AGENTS.md`、技能、`MEMORY.md`、会话日志等框架数据，同样会触发初始化。因此，使用默认工作区配置的纯文本对话仍可能启动沙箱。若要避免启动，应为这些能力配置独立存储（例如 `threadJournalStore(...)` 和适当的文件系统路由），或关闭应用不需要的能力。已有沙箱数据不会被迁移到宿主机或被静默跳过。
+Harness 将框架元数据与执行面分离。`AGENTS.md`、`MEMORY.md`、`memory/`、`knowledge/`、`skills/`、`subagents/`、`plans/` 以及当前 agent 的 session/task 路径使用带 namespace 的非沙箱后端：默认是本地 namespaced 上层，配置了提供 `BaseStore` 的 `distributedStore(...)` 时使用远端上层。共享 workspace 模板仍是只读下层。未命中这些路由的业务文件路径和 shell 执行继续使用沙箱主后端。
 
-默认的 `WorkspaceMessageBus` 和 `WorkspaceAsyncToolRegistry` 使用空上下文，无法触发延迟获取。启用此选项前，应通过 `messageBus(...)` 和 `asyncToolRegistry(...)` 配置使用独立存储的实现，或将 `.agentscope/bus` 路由到不依赖沙箱的文件系统。如果这些存储需要访问已有的沙箱数据，请保留默认的立即初始化。
+元数据路径会在延迟获取发生前完成分类。相对路径和工作区根绝对路径（例如 `/workspace/MEMORY.md`）都会在不解析沙箱根目录的情况下归一化。业务绝对路径可能需要解析恢复后的沙箱根目录，因此会按预期启动沙箱。
 
-文件工具接收绝对路径时，可能需要先启动沙箱以确定实际工作区根目录，再将请求路由到对应的文件系统。要在启动沙箱前访问挂载的文件，请使用相对路径。
+默认 `WorkspaceMessageBus` 和 `WorkspaceAsyncToolRegistry` 使用独立的宿主控制存储，inbox 和异步工具簿记不会获取沙箱。原生 journal 也保持在沙箱生命周期之外。显式 `filesystemRoute(...)` 会覆盖框架默认元数据路由。
 
-第一次操作可能是读取、列目录、上传下载或执行命令。自定义调用必须传递当前调用的 `RuntimeContext`；空上下文无法初始化延迟沙箱。调用结束后，保留的上下文也不能再次触发沙箱获取。
+第一次沙箱后端操作可能是业务文件读取、列目录、上传下载或执行命令。自定义调用必须传递当前调用的 `RuntimeContext`；空上下文无法初始化延迟沙箱。调用结束后，保留的上下文也不能再次触发沙箱获取。
+
+此布局会改变元数据权威来源：旧沙箱副本不会被自动迁移或采用。多副本部署应配置共享元数据存储；pod 本地的 namespaced workspace 只适合单进程。共享模板根（`AGENTS.md`、`skills/`、`subagents/`、`knowledge/`）和按权限收窄的 `.skills-cache` 仍会在沙箱启动时投影进去。
 
 ## IsolationScope —— 谁和谁共享同一沙箱
 

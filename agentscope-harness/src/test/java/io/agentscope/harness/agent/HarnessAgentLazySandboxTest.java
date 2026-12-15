@@ -23,6 +23,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -50,6 +51,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -59,11 +61,13 @@ import reactor.core.publisher.Mono;
 
 @HarnessQuiescence
 class HarnessAgentLazySandboxTest {
+    private static final Duration TIMEOUT = Duration.ofSeconds(10);
+
     @TempDir Path workspace;
     private Sandbox sandbox;
 
     @Test
-    void pureChatDoesNotAcquireSandboxWhenOptedIn() throws Exception {
+    void pureChatDoesNotAcquireSandboxByDefault() throws Exception {
         InMemorySandboxClient client = client();
         try (HarnessAgent agent = agent(client, true)) {
             assertNotNull(agent.call(message(), context()).block(Duration.ofSeconds(10)));
@@ -78,7 +82,7 @@ class HarnessAgentLazySandboxTest {
     }
 
     @Test
-    void defaultRemainsEager() throws Exception {
+    void eagerInitializationRemainsAvailable() throws Exception {
         InMemorySandboxClient client = client();
         try (HarnessAgent agent = agent(client, false)) {
             assertNotNull(agent.call(message(), context()).block(Duration.ofSeconds(10)));
@@ -91,6 +95,14 @@ class HarnessAgentLazySandboxTest {
     void shellToolInitializesAndReleasesSandbox(boolean streaming) throws Exception {
         InMemorySandboxClient client = client();
         Model model = model();
+        AtomicReference<String> stopThread = new AtomicReference<>();
+        doAnswer(
+                        invocation -> {
+                            stopThread.set(Thread.currentThread().getName());
+                            return null;
+                        })
+                .when(sandbox)
+                .stop();
         when(model.stream(anyList(), any(), any()))
                 .thenReturn(
                         Flux.just(
@@ -122,15 +134,47 @@ class HarnessAgentLazySandboxTest {
             verify(sandbox).exec(any(), eq("echo hello"), any());
             verify(sandbox).stop();
             verify(sandbox).shutdown();
+            assertTrue(
+                    stopThread.get().startsWith("boundedElastic-"),
+                    "blocking sandbox cleanup must run on a worker, got " + stopThread.get());
         }
     }
 
     @Test
-    void sandboxBackedWorkspaceContextStillInitializesForPlainChat() throws Exception {
+    void workspaceContextDoesNotAcquireSandboxForPlainChat() throws Exception {
         InMemorySandboxClient client = client();
         try (HarnessAgent agent = builder(client, true, model(), true).build()) {
             assertNotNull(agent.call(message(), context()).block(Duration.ofSeconds(10)));
-            verify(client).create(any(), any(), any());
+            verify(client, never()).create(any(), any(), any());
+            verify(client, never()).resume(any());
+        }
+    }
+
+    @Test
+    void subagentMetadataOnlyTurnsDoNotAcquireSandbox() throws Exception {
+        InMemorySandboxClient client = client();
+        try (HarnessAgent parent = builder(client, true, model(), true).build()) {
+            HarnessAgent.Builder parentBuilder = builder(client, true, model(), true);
+            RuntimeContext parentContext = context();
+
+            try (HarnessAgent isolatedChild =
+                            (HarnessAgent)
+                                    HarnessAgentBuilderSupport.buildGeneralPurposeFactory(
+                                                    parentBuilder, workspace, null)
+                                            .create(parentContext);
+                    HarnessAgent sharedChild =
+                            (HarnessAgent)
+                                    HarnessAgentBuilderSupport.buildGeneralPurposeFactory(
+                                                    parentBuilder,
+                                                    workspace,
+                                                    parent.getWorkspaceManager().getFilesystem())
+                                            .create(parentContext)) {
+                assertNotNull(isolatedChild.call(message(), context()).block(TIMEOUT));
+                assertNotNull(sharedChild.call(message(), context()).block(TIMEOUT));
+            }
+
+            verify(client, never()).create(any(), any(), any());
+            verify(client, never()).resume(any());
         }
     }
 
@@ -156,7 +200,7 @@ class HarnessAgentLazySandboxTest {
     }
 
     @Test
-    void cancellationAfterWorkspaceAccessReleasesSandbox() throws Exception {
+    void cancellationAfterWorkspaceAccessDoesNotStartSandbox() throws Exception {
         InMemorySandboxClient client = client();
         Model model = model();
         CountDownLatch subscribed = new CountDownLatch(1);
@@ -168,12 +212,12 @@ class HarnessAgentLazySandboxTest {
             var subscription = agent.streamEvents(message(), context()).subscribe();
             try {
                 assertTrue(subscribed.await(10, TimeUnit.SECONDS));
-                verify(sandbox).start();
             } finally {
                 subscription.dispose();
             }
-            verify(sandbox).stop();
-            verify(sandbox).shutdown();
+            verify(sandbox, never()).start();
+            verify(sandbox, never()).stop();
+            verify(sandbox, never()).shutdown();
         }
     }
 

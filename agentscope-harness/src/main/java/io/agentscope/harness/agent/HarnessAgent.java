@@ -173,6 +173,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 /**
  * HarnessAgent is the user-facing harness API that wraps a {@link ReActAgent} with workspace /
@@ -1215,22 +1216,34 @@ public class HarnessAgent implements Agent, AutoCloseable {
 
     // ==================== Call/stream wrappers ====================
 
-    private Mono<Msg> wrappedCall(
-            RuntimeContext effective, Function<RuntimeContext, Mono<Msg>> inner) {
-        return Mono.using(
+    private Mono<RuntimeContext> acquireCallResource(RuntimeContext effective) {
+        return Mono.fromCallable(
                         () -> {
                             RuntimeContext eff = prepareCapabilitySurface(effective);
                             if (sandboxLifecycleMw != null) {
                                 sandboxLifecycleMw.acquireForCall(eff);
                             }
                             return eff;
-                        },
-                        inner,
-                        eff -> {
-                            if (sandboxLifecycleMw != null) {
-                                sandboxLifecycleMw.releaseForCall(eff);
-                            }
                         })
+                .subscribeOn(Schedulers.boundedElastic());
+    }
+
+    private Mono<Void> releaseCallResource(RuntimeContext effective) {
+        if (sandboxLifecycleMw == null) {
+            return Mono.empty();
+        }
+        return Mono.<Void>fromRunnable(() -> sandboxLifecycleMw.releaseForCall(effective))
+                .subscribeOn(Schedulers.boundedElastic());
+    }
+
+    private Mono<Msg> wrappedCall(
+            RuntimeContext effective, Function<RuntimeContext, Mono<Msg>> inner) {
+        return Mono.usingWhen(
+                        acquireCallResource(effective),
+                        inner,
+                        this::releaseCallResource,
+                        (eff, error) -> releaseCallResource(eff),
+                        this::releaseCallResource)
                 .contextWrite(InboxMiddleware::retainSubagentTaskHints);
     }
 
@@ -1241,39 +1254,23 @@ public class HarnessAgent implements Agent, AutoCloseable {
     @Deprecated(since = "2.0.0", forRemoval = true)
     private Flux<Event> wrappedStream(
             RuntimeContext effective, Function<RuntimeContext, Flux<Event>> inner) {
-        return Flux.using(
-                        () -> {
-                            RuntimeContext eff = prepareCapabilitySurface(effective);
-                            if (sandboxLifecycleMw != null) {
-                                sandboxLifecycleMw.acquireForCall(eff);
-                            }
-                            return eff;
-                        },
-                        eff -> inner.apply(eff),
-                        eff -> {
-                            if (sandboxLifecycleMw != null) {
-                                sandboxLifecycleMw.releaseForCall(eff);
-                            }
-                        })
+        return Flux.usingWhen(
+                        acquireCallResource(effective),
+                        inner,
+                        this::releaseCallResource,
+                        (eff, error) -> releaseCallResource(eff),
+                        this::releaseCallResource)
                 .contextWrite(InboxMiddleware::retainSubagentTaskHints);
     }
 
     private Flux<AgentEvent> wrappedStreamEvents(
             RuntimeContext effective, Function<RuntimeContext, Flux<AgentEvent>> inner) {
-        return Flux.using(
-                        () -> {
-                            RuntimeContext eff = prepareCapabilitySurface(effective);
-                            if (sandboxLifecycleMw != null) {
-                                sandboxLifecycleMw.acquireForCall(eff);
-                            }
-                            return eff;
-                        },
-                        eff -> inner.apply(eff),
-                        eff -> {
-                            if (sandboxLifecycleMw != null) {
-                                sandboxLifecycleMw.releaseForCall(eff);
-                            }
-                        })
+        return Flux.usingWhen(
+                        acquireCallResource(effective),
+                        inner,
+                        this::releaseCallResource,
+                        (eff, error) -> releaseCallResource(eff),
+                        this::releaseCallResource)
                 .contextWrite(InboxMiddleware::retainSubagentTaskHints);
     }
 
@@ -3029,6 +3026,9 @@ public class HarnessAgent implements Agent, AutoCloseable {
             AbstractFilesystem filesystem =
                     HarnessAgentBuilderSupport.resolveFilesystem(
                             this, resolvedWorkspace, resolvedAgentId, workspaceIndex, nsFactory);
+            Map<String, AbstractFilesystem> explicitRoutes =
+                    SandboxMetadataRoutes.merge(Map.of(), filesystemRoutes);
+            Map<String, AbstractFilesystem> effectiveRoutes = Map.of();
 
             // ---- Sandbox integration ----
             SandboxLifecycleMiddleware sandboxLifecycleMw = null;
@@ -3062,10 +3062,18 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                     : filesystem;
                 }
                 capturedSandboxFs = new SandboxBackedFilesystem(journalFilesystem);
-                filesystem =
-                        filesystemRoutes.isEmpty()
-                                ? capturedSandboxFs
-                                : new RoutedSandboxFilesystem(capturedSandboxFs, filesystemRoutes);
+                effectiveRoutes =
+                        SandboxMetadataRoutes.merge(
+                                SandboxMetadataRoutes.create(
+                                        resolvedWorkspace,
+                                        resolvedAgentId,
+                                        fsIsolationScope,
+                                        distributedStore != null
+                                                ? distributedStore.baseStore()
+                                                : null,
+                                        workspaceIndex),
+                                explicitRoutes);
+                filesystem = new RoutedSandboxFilesystem(capturedSandboxFs, effectiveRoutes);
 
                 defaultSandboxContext = sandboxFilesystemSpec.toSandboxContext(resolvedWorkspace);
 
@@ -3092,9 +3100,10 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                 executionGuard);
                 sandboxLifecycleMw =
                         new SandboxLifecycleMiddleware(sandboxManager, capturedSandboxFs);
-            } else if (!filesystemRoutes.isEmpty()) {
-                filesystem = withFilesystemRoutes(filesystem, filesystemRoutes);
+            } else if (!explicitRoutes.isEmpty()) {
+                filesystem = withFilesystemRoutes(filesystem, explicitRoutes);
             }
+            final Map<String, AbstractFilesystem> sandboxRouteView = effectiveRoutes;
             WorkspaceManager wsManager =
                     new WorkspaceManager(resolvedWorkspace, filesystem, workspaceIndex, nsFactory);
             wsManager.validate();
@@ -3123,14 +3132,14 @@ public class HarnessAgent implements Agent, AutoCloseable {
             // Control data must remain available after a call releases its sandbox.
             AbstractFilesystem controlFilesystem = filesystem;
             if (!executionHostHandlesAsyncWork
-                    && capturedSandboxFs != null
+                    && (capturedSandboxFs != null || filesystem instanceof RoutedSandboxFilesystem)
                     && (messageBus == null || asyncToolRegistry == null)) {
                 AbstractFilesystem hostControlFilesystem =
                         new LocalFilesystem(resolvedWorkspace, true);
                 controlFilesystem =
-                        filesystemRoutes.isEmpty()
+                        explicitRoutes.isEmpty()
                                 ? hostControlFilesystem
-                                : withFilesystemRoutes(hostControlFilesystem, filesystemRoutes);
+                                : withFilesystemRoutes(hostControlFilesystem, explicitRoutes);
             }
             if (!executionHostHandlesAsyncWork && messageBus == null && controlFilesystem != null) {
                 messageBus =
@@ -3287,7 +3296,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 if (filesystem != null && !disableDynamicSubagents) {
                     DynamicSubagentsMiddleware dynMw =
                             HarnessAgentBuilderSupport.buildDynamicSubagentsMiddleware(
-                                    this, wsManager, resolvedWorkspace, capturedSandboxFs);
+                                    this, wsManager, resolvedWorkspace, filesystem);
                     if (dynMw != null) {
                         if (messageBus != null) {
                             SubagentsMiddleware.wireMessageBus(
@@ -3302,7 +3311,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 } else {
                     SubagentsMiddleware subagentsMw =
                             HarnessAgentBuilderSupport.buildSubagentsMiddleware(
-                                    this, wsManager, resolvedWorkspace, capturedSandboxFs);
+                                    this, wsManager, resolvedWorkspace, filesystem);
                     if (subagentsMw != null) {
                         if (messageBus != null) {
                             subagentsMw.wireMessageBus(messageBus, resolvedAgentId);
@@ -3369,7 +3378,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
                         WorkspacePathNormalizer.forSandbox(
                                 defaultSandboxContext != null
                                         ? defaultSandboxContext.getWorkspaceSpec().getRoot()
-                                        : ShellPathPolicy.SANDBOX_WORKSPACE_PREFIX);
+                                        : ShellPathPolicy.SANDBOX_WORKSPACE_PREFIX,
+                                path -> SandboxMetadataRoutes.matches(path, sandboxRouteView));
             } else {
                 pathNormalizer =
                         WorkspacePathNormalizer.of(resolvedWorkspace.toAbsolutePath().toString());

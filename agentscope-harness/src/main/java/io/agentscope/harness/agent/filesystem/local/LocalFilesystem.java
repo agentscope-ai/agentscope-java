@@ -1318,12 +1318,10 @@ public class LocalFilesystem implements AbstractFilesystem {
         if (namespaceFactory == null || key == null || key.isBlank()) {
             return key;
         }
-        // Absolute paths identify specific host locations and must not be namespace-scoped.
-        // Prepending a namespace prefix would turn them into relative paths, causing them to
-        // resolve incorrectly under the workspace root (e.g. /abs/path → ns//abs/path).
-        // On Windows, absolute paths start with a drive letter ("C:\") or UNC prefix ("\\"),
-        // not "/", so we must check for those forms explicitly.
-        if (isAbsolutePathString(key)) {
+        // In ROOTED and UNRESTRICTED modes, absolute paths identify specific host locations and
+        // must not be namespace-scoped. In SANDBOXED mode, a leading slash is part of the virtual
+        // key and must still resolve inside the caller's namespace.
+        if (mode != LocalFsMode.SANDBOXED && isAbsolutePathString(key)) {
             return key;
         }
         List<String> ns = namespaceFactory.getNamespace(rc);
@@ -1331,7 +1329,8 @@ public class LocalFilesystem implements AbstractFilesystem {
             return key;
         }
         String prefix = String.join("/", ns);
-        return prefix + "/" + key;
+        String relative = key.startsWith("/") ? key.substring(1) : key;
+        return relative.isEmpty() ? prefix : prefix + "/" + relative;
     }
 
     /**

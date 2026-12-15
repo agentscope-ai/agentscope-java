@@ -77,6 +77,7 @@ class SandboxControlStorageTest {
         var continueA = Sinks.<ChatResponse>one();
         var paused = new AtomicBoolean();
         var spec = new InMemorySandboxFilesystemSpec();
+        spec.lazyInitialization(false);
         var model =
                 model(
                         messages -> {

@@ -82,6 +82,36 @@ class SandboxWorkspaceRootTest {
         assertEquals(1, acquisitions.get());
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"/workspace", "C:/workspace", "C:\\workspace"})
+    void routedMetadataAbsolutePathsDoNotAcquireTheSandbox(String fallbackRoot) {
+        Map<String, io.agentscope.harness.agent.filesystem.AbstractFilesystem> routes =
+                Map.of(
+                        "MEMORY.md",
+                        mock(io.agentscope.harness.agent.filesystem.AbstractFilesystem.class),
+                        "memory/",
+                        mock(io.agentscope.harness.agent.filesystem.AbstractFilesystem.class));
+        var normalizer =
+                WorkspacePathNormalizer.forSandbox(
+                        fallbackRoot, path -> SandboxMetadataRoutes.matches(path, routes));
+        var restored = context(fallbackRoot).get(SandboxAcquireResult.class);
+        var acquisitions = new AtomicInteger();
+        var binding =
+                new LazySandboxBinding(
+                        () -> {
+                            acquisitions.incrementAndGet();
+                            return restored;
+                        });
+        var call = RuntimeContext.builder().put(LazySandboxBinding.class, binding).build();
+        String prefix = fallbackRoot.replace('\\', '/');
+
+        assertEquals("MEMORY.md", normalizer.normalize(prefix + "/MEMORY.md", call));
+        assertEquals("memory/x.md", normalizer.normalize(prefix + "/memory/x.md", call));
+        assertEquals(0, acquisitions.get());
+        assertEquals("src/Main.java", normalizer.normalize(prefix + "/src/Main.java", call));
+        assertEquals(1, acquisitions.get());
+    }
+
     @Test
     void prefixesFollowEachCallAndPreserveNonMatchingPaths() {
         var normalizer = WorkspacePathNormalizer.forSandbox("/workspace");

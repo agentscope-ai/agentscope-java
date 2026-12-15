@@ -282,6 +282,7 @@ class HarnessAgentStructuredOutputStreamEventsTest {
             throws Exception {
         InMemorySandboxClient client = new InMemorySandboxClient();
         InMemorySandboxFilesystemSpec spec = new InMemorySandboxFilesystemSpec(client);
+        spec.lazyInitialization(false);
         Files.createDirectories(workspace);
         Files.writeString(workspace.resolve("AGENTS.md"), "# Test\n");
 

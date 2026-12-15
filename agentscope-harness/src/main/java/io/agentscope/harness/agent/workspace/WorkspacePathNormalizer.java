@@ -21,6 +21,7 @@ import io.agentscope.harness.agent.sandbox.LazySandboxBinding;
 import io.agentscope.harness.agent.sandbox.SandboxWorkspaceRoot;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Predicate;
 import java.util.regex.Pattern;
 
 /**
@@ -41,6 +42,7 @@ public final class WorkspacePathNormalizer {
     private final List<String> prefixes;
     private final NamespaceFactory namespaceFactory;
     private final boolean sandbox;
+    private final Predicate<String> deferredRoute;
 
     private WorkspacePathNormalizer(List<String> prefixes, NamespaceFactory namespaceFactory) {
         this(prefixes, namespaceFactory, false);
@@ -48,9 +50,18 @@ public final class WorkspacePathNormalizer {
 
     private WorkspacePathNormalizer(
             List<String> prefixes, NamespaceFactory namespaceFactory, boolean sandbox) {
+        this(prefixes, namespaceFactory, sandbox, null);
+    }
+
+    private WorkspacePathNormalizer(
+            List<String> prefixes,
+            NamespaceFactory namespaceFactory,
+            boolean sandbox,
+            Predicate<String> deferredRoute) {
         this.prefixes = List.copyOf(prefixes);
         this.namespaceFactory = namespaceFactory;
         this.sandbox = sandbox;
+        this.deferredRoute = deferredRoute;
     }
 
     /**
@@ -61,6 +72,20 @@ public final class WorkspacePathNormalizer {
      */
     public static WorkspacePathNormalizer forSandbox(String fallbackRoot) {
         return new WorkspacePathNormalizer(List.of(fallbackRoot), null, true);
+    }
+
+    /**
+     * Creates a sandbox normalizer that can classify routed metadata before a deferred sandbox
+     * is acquired.
+     *
+     * @param fallbackRoot configured root to use before sandbox acquisition
+     * @param deferredRoute returns true when a workspace-relative path is served outside the
+     *     sandbox primary
+     * @return a route-aware sandbox path normalizer
+     */
+    public static WorkspacePathNormalizer forSandbox(
+            String fallbackRoot, Predicate<String> deferredRoute) {
+        return new WorkspacePathNormalizer(List.of(fallbackRoot), null, true, deferredRoute);
     }
 
     /**
@@ -148,6 +173,14 @@ public final class WorkspacePathNormalizer {
                     && runtimeContext.get(LazySandboxBinding.class) != null
                     && !ABSOLUTE_PATH.matcher(path).lookingAt()) {
                 return path;
+            }
+            if (runtimeContext != null
+                    && runtimeContext.get(LazySandboxBinding.class) != null
+                    && deferredRoute != null) {
+                String fallbackRelative = tryStrip(path, prefixes.get(0));
+                if (fallbackRelative != null && deferredRoute.test(fallbackRelative)) {
+                    return fallbackRelative;
+                }
             }
             return of(SandboxWorkspaceRoot.resolve(runtimeContext, prefixes.get(0)))
                     .normalize(path, runtimeContext);

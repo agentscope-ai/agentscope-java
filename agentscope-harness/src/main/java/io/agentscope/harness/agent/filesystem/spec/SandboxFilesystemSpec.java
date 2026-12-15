@@ -50,7 +50,7 @@ public abstract class SandboxFilesystemSpec {
             List.of("AGENTS.md", "skills", "subagents", "knowledge", ".skills-cache");
 
     private IsolationScope isolationScope;
-    private boolean lazyInitialization;
+    private boolean lazyInitialization = true;
     private SandboxReleasePolicy releasePolicy = SandboxReleasePolicy.DELETE;
     private SandboxSnapshotSpec snapshotSpecOverride;
     private SandboxExecutionGuard executionGuard;
@@ -88,8 +88,8 @@ public abstract class SandboxFilesystemSpec {
 
     /**
      * Defers sandbox acquisition until the first sandbox filesystem operation in a call.
-     * Defaults to {@code false}. Workspace context, memory and session storage also count as
-     * filesystem access when backed by the sandbox; this option does not relocate their data.
+     * Defaults to {@code true}. Framework metadata is routed away from the sandbox by Harness, so
+     * prompt, memory, skill, and task IO does not acquire it.
      */
     public SandboxFilesystemSpec lazyInitialization(boolean enabled) {
         this.lazyInitialization = enabled;
