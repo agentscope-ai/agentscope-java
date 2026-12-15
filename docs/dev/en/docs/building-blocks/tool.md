@@ -443,6 +443,12 @@ Return `reply` from your reactive request handler, or subscribe at the applicati
 
 `RuntimeContext` attributes and MCP request `_meta` are not automatically converted into HTTP authentication. If you construct an SDK `McpSyncClient` yourself and pass it to `McpSyncClientWrapper`, its configured SDK context provider remains authoritative; the builder's Reactor Context bridge does not reconfigure external clients.
 
+### MCP tool progress
+
+Enable `McpClientBuilder.streamProgress(true)` for long-running MCP tools. Both async and sync clients then request progress using a unique, opaque `_meta.progressToken` per tool invocation. When the server sends matching `notifications/progress`, AgentScope forwards transient text snapshots through `ToolEmitter` and `ToolProgressEvent` (available on `streamEvents()`). The final tool result sent to the model is unchanged.
+
+The feature is off by default and requires request metadata propagation (including per-tool restrictions). When enabled, the framework owns `progressToken` so concurrent calls cannot share it. Each active call buffers at most 1024 pending snapshots (dropping the oldest if the consumer falls behind), and cancellation or completion removes its notification route.
+
 ### MCP tool result metadata
 
 An MCP server may attach a `_meta` map to a tool result. AgentScope does not expose that raw map by default. To expose selected values, register an ordered `resultCustomizers` list on the connection. AgentScope stores the metadata accumulated by the customizers under `McpTool.METADATA_MCP_RESULT_META` (`io.agentscope/mcpResultMeta`) on the tool result block. The runtime copies the block metadata onto `ToolResultEndEvent` and sends the tool result's `output` to the model.
