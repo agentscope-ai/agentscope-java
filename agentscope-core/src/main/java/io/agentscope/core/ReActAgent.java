@@ -458,6 +458,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         this.modelRequestPreparer = builder.modelRequestPreparer;
         this.actionObserver = builder.actionObserver;
         this.groupedMiddlewares = ActivePointsResolver.groupByPoint(this.middlewares);
+        DynamicSkillMiddleware.validatePromptMiddlewares(
+                groupedMiddlewares.getOrDefault(
+                        MiddlewareBase.ExtensionPoint.ON_SYSTEM_PROMPT, List.of()));
 
         this.stateStore = builder.stateStore;
         this.threadJournalStore = builder.threadJournalStore;
@@ -1249,10 +1252,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
     }
 
     @Override
-    protected Mono<Msg> seedSystemMsg(Object callExectution) {
-        RuntimeContext rc = callExectution instanceof CallExecution ce ? ce.rc : null;
+    protected Mono<Msg> seedSystemMsg(Object callScope) {
+        CallExecution scope = callScope instanceof CallExecution ce ? ce : null;
         String base = sysPrompt != null ? sysPrompt.trim() : "";
-        return applySystemPromptMiddlewares(base, rc)
+        return applySystemPromptMiddlewares(base, scope)
                 .filter(prompt -> !prompt.isEmpty())
                 .map(
                         prompt ->
@@ -1336,17 +1339,21 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         return groupedMiddlewares.getOrDefault(point, List.of());
     }
 
-    private Mono<String> applySystemPromptMiddlewares(String prompt, RuntimeContext ctx) {
+    private Mono<String> applySystemPromptMiddlewares(String prompt, CallExecution scope) {
         List<MiddlewareBase> participants =
                 middlewaresAt(MiddlewareBase.ExtensionPoint.ON_SYSTEM_PROMPT);
         if (participants.isEmpty()) {
             return Mono.just(prompt);
         }
+        RuntimeContext ctx = scope != null ? scope.rc : null;
         Mono<String> result = Mono.just(prompt);
         for (MiddlewareBase mw : participants) {
             result = result.flatMap(p -> mw.onSystemPrompt(this, ctx, p));
         }
-        return result;
+        // 提示词与模型、执行器共用调用入口的工具配置，避免前序中间件改写 RuntimeContext 后产生分歧。
+        return scope == null
+                ? result
+                : result.contextWrite(c -> c.put(ToolRequestConfig.class, scope.toolRequestConfig));
     }
 
     @Override

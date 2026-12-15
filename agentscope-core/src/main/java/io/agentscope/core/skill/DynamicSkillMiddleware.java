@@ -16,11 +16,13 @@
 package io.agentscope.core.skill;
 
 import io.agentscope.core.agent.Agent;
+import io.agentscope.core.agent.AgentBase;
 import io.agentscope.core.agent.CapabilitySurface;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.middleware.MiddlewareBase;
 import io.agentscope.core.skill.repository.AgentSkillRepository;
 import io.agentscope.core.skill.repository.RuntimeContextSkillRepository;
+import io.agentscope.core.tool.ToolRequestConfig;
 import io.agentscope.core.tool.Toolkit;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -72,7 +74,7 @@ import reactor.core.scheduler.Schedulers;
  *       ({@link Agent#getToolkit()}) flows into box construction, its filter baseline and
  *       its stable work directory ({@link Agent#getSkillWorkDir()}) drive filtering and
  *       materialisation. Instances hold no per-agent runtime references.</li>
- *   <li>Same-signature cache hits share one materialised directory: skill-side modifications
+ *   <li>By default, same-signature cache hits share one materialised directory: skill-side modifications
  *       stay visible to later calls with the same content; changed content materialises a
  *       fresh, isolated directory.</li>
  *   <li>The framework creates a fresh {@link RuntimeContext} per call; every pass overwrites
@@ -91,6 +93,7 @@ public class DynamicSkillMiddleware implements MiddlewareBase {
     private final List<AgentSkillRepository> repositories;
 
     private final boolean codeExecutionEnabled;
+    private final boolean toolOnly;
 
     /**
      * JVM-wide fallback root for materialising {@link SkillBox} directories when the invoking
@@ -128,6 +131,54 @@ public class DynamicSkillMiddleware implements MiddlewareBase {
      */
     public DynamicSkillMiddleware(
             List<AgentSkillRepository> repositories, boolean codeExecutionEnabled) {
+        this(repositories, codeExecutionEnabled, false);
+    }
+
+    /**
+     * Creates middleware for agents that only access resources via {@code load_skill_through_path}.
+     * The tool reads from the skill's resource map or origin directory. No working directory
+     * or file copies are created, and code execution instructions are disabled.
+     * Use a single instance with all repositories. The first prompt pass requires a local,
+     * ungrouped runtime loader without presets for {@code skillId} or {@code path} and
+     * rejects a static SkillHook. Per-request tool settings must keep the local loader
+     * visible. Hiding or overriding it fails the call before repositories are read.
+     *
+     * @param repositories repositories in order of increasing priority
+     * @return middleware with resource materialization disabled
+     */
+    public static DynamicSkillMiddleware toolOnly(List<AgentSkillRepository> repositories) {
+        return new DynamicSkillMiddleware(repositories, false, true);
+    }
+
+    /**
+     * Validates the system-prompt chain before any middleware can populate the shared
+     * {@link SkillBox} binding.
+     *
+     * @param participants middleware participating in the system-prompt chain
+     * @throws IllegalStateException if a tool-only instance shares the chain with another
+     *     dynamic skill middleware
+     */
+    public static void validatePromptMiddlewares(List<MiddlewareBase> participants) {
+        int dynamicCount = 0;
+        boolean hasToolOnly = false;
+        for (MiddlewareBase participant : participants) {
+            if (participant instanceof DynamicSkillMiddleware dynamic) {
+                dynamicCount++;
+                hasToolOnly |= dynamic.toolOnly;
+            }
+        }
+        if (hasToolOnly && dynamicCount > 1) {
+            throw new IllegalStateException(
+                    "Tool-only skills require one ordered repository list. Pass it to a single"
+                            + " DynamicSkillMiddleware.toolOnly(...) instance.");
+        }
+    }
+
+    private DynamicSkillMiddleware(
+            List<AgentSkillRepository> repositories,
+            boolean codeExecutionEnabled,
+            boolean toolOnly) {
+        this.toolOnly = toolOnly;
         this.repositories = repositories != null ? List.copyOf(repositories) : List.of();
         this.codeExecutionEnabled = codeExecutionEnabled;
     }
@@ -136,19 +187,16 @@ public class DynamicSkillMiddleware implements MiddlewareBase {
      * Registers the shared {@code load_skill_through_path} tool on the given toolkit. Invoked
      * per prompt pass with the invoking agent's live toolkit (before tool schemas are
      * enumerated, so the tool is visible within the same call); also callable directly for
-     * explicit manual wiring. No-op for a {@code null} toolkit or when a same-named tool
-     * already exists (never overwritten); because the guard inspects the toolkit, a removed
-     * tool is re-registered on the next call.
+     * explicit manual wiring. A removed tool is re-registered on the next call.
+     * Existing tools are never overwritten.
      *
      * @param toolkit the toolkit to register the shared load tool on; may be {@code null}
+     * @throws IllegalStateException if a tool-only middleware encounters a different loader
      */
     public void registerSkillTools(Toolkit toolkit) {
-        if (toolkit == null || SkillToolFactory.isRuntimeLoadToolRegistered(toolkit)) {
-            return;
+        if (toolkit != null) {
+            SkillToolFactory.registerRuntimeLoadTool(toolkit, toolOnly);
         }
-        // The shared load tool resolves the current per-call SkillBox from the RuntimeContext,
-        // so the shared toolkit is never mutated per call.
-        SkillToolFactory.registerRuntimeLoadTool(toolkit);
     }
 
     /** Narrow declaration: subclasses overriding more hooks must extend this set. */
@@ -181,14 +229,26 @@ public class DynamicSkillMiddleware implements MiddlewareBase {
      */
     @Override
     public Mono<String> onSystemPrompt(Agent agent, RuntimeContext ctx, String currentPrompt) {
-        // The tool follows the middleware binding: register on the invoking agent's live
-        // toolkit before the first prompt pass (idempotent — a same-named tool present
-        // means already registered). Runs before tool schemas are enumerated, so the
-        // load tool is visible to the model within the same call.
-        if (agent != null) {
-            registerSkillTools(agent.getToolkit());
-        }
         RuntimeContext rc = ctx != null ? ctx : RuntimeContext.empty();
+        // The agent owns a copy of the caller's toolkit, including tools contributed by hooks.
+        if (agent != null) {
+            Toolkit toolkit = agent.getToolkit();
+            registerSkillTools(toolkit);
+            if (toolOnly) {
+                return Mono.deferContextual(
+                        context -> {
+                            ToolRequestConfig config =
+                                    context.getOrDefault(
+                                            ToolRequestConfig.class, rc.getToolRequestConfig());
+                            validateToolOnlySkills(agent, toolkit, config);
+                            return reloadPrompt(agent, rc, currentPrompt);
+                        });
+            }
+        }
+        return reloadPrompt(agent, rc, currentPrompt);
+    }
+
+    private Mono<String> reloadPrompt(Agent agent, RuntimeContext rc, String currentPrompt) {
         return Mono.fromCallable(
                         () -> {
                             SkillBox box = reloadSkills(agent, rc);
@@ -199,6 +259,47 @@ public class DynamicSkillMiddleware implements MiddlewareBase {
                             return appendSkillPrompt(agent, box, rc, currentPrompt);
                         })
                 .subscribeOn(Schedulers.boundedElastic());
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void validateToolOnlySkills(
+            Agent agent, Toolkit toolkit, ToolRequestConfig requestConfig) {
+        // A standalone SkillHook appends a second catalog even without a static loader.
+        if (agent instanceof AgentBase base
+                && base.getHooks().stream().anyMatch(SkillHook.class::isInstance)) {
+            throw new IllegalStateException(
+                    "Cannot combine a static SkillHook with tool-only skill repositories.");
+        }
+        if (toolkit == null) {
+            return;
+        }
+        String loader = SkillToolFactory.LOAD_TOOL_NAME;
+        if (!SkillToolFactory.hasRuntimeLoader(toolkit, requestConfig)) {
+            throw new IllegalStateException(
+                    "Tool-only skills require the local '"
+                            + loader
+                            + "' tool. The request hides it or overrides it with an external"
+                            + " tool.");
+        }
+        if (toolkit.isExternalTool(loader)) {
+            throw new IllegalStateException(
+                    "Skill repositories require a local '"
+                            + loader
+                            + "' tool. The configured loader is routed externally.");
+        }
+        if (!toolkit.getToolGroupsOf(loader).isEmpty()) {
+            throw new IllegalStateException(
+                    "Skill repositories require an ungrouped '"
+                            + loader
+                            + "' tool so it stays available after tool group changes.");
+        }
+        if (toolkit.hasToolPresetParameter(loader, "skillId")
+                || toolkit.hasToolPresetParameter(loader, "path")) {
+            throw new IllegalStateException(
+                    "Remove preset arguments 'skillId' and 'path' from '"
+                            + loader
+                            + "' so the model can select the skill and resource.");
+        }
     }
 
     /** Returns {@code currentPrompt} with the box's rendered skill prompt appended, or {@code
@@ -330,6 +431,9 @@ public class DynamicSkillMiddleware implements MiddlewareBase {
         if (visible.isEmpty()) {
             return null;
         }
+        if (toolOnly) {
+            return buildBox(agent, visible, null);
+        }
 
         String signature = computeSignature(visible);
         synchronized (boxCache) {
@@ -347,16 +451,21 @@ public class DynamicSkillMiddleware implements MiddlewareBase {
         }
     }
 
-    private SkillBox buildBox(Agent agent, List<AgentSkill> visible, String signature) {
+    private SkillBox buildBox(
+            Agent agent, List<AgentSkill> visible, String materializationSignature) {
         SkillBox box = new SkillBox(agent != null ? agent.getToolkit() : null);
-        // Each materialization owns its directory. After eviction, rebuilding the same
-        // signature must not truncate files that an earlier request may still be reading.
-        try {
-            Path root = ensureStableWorkDir(agent);
-            Files.createDirectories(root);
-            box.setWorkDir(Files.createTempDirectory(root, signature + "-"));
-        } catch (IOException e) {
-            throw new IllegalStateException("Failed to allocate skill resource directory", e);
+        if (materializationSignature != null) {
+            // Each materialization owns its directory. After eviction, rebuilding the same
+            // signature must not truncate files that an earlier request may still be reading.
+            try {
+                Path root = ensureStableWorkDir(agent);
+                Files.createDirectories(root);
+                box.setWorkDir(Files.createTempDirectory(root, materializationSignature + "-"));
+            } catch (IOException e) {
+                throw new IllegalStateException("Failed to allocate skill resource directory", e);
+            }
+        } else {
+            box.setAutoUploadSkill(false);
         }
         for (AgentSkill skill : visible) {
             box.registerSkill(skill);
