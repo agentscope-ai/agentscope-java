@@ -1,86 +1,47 @@
 ---
 title: "Personal Agent"
-description: "Start work on a laptop, approve it on a phone and return to the same conversation while controlling access to private data and devices."
+sidebarTitle: "Overview"
+description: "Choose local or managed execution, share work across the SDK, CLI, editor and Web Chat, and decide which tools may use a personal device."
 zh_link: /dev/zh/docs/durable/applications/personal-agent
 ---
 
-“Prepare this week's expenses and let me review them before you submit.” A user makes the request on a laptop, closes the page and leaves for a meeting. The assistant checks the expense policy in the background and waits for approval on the user's phone. The next day, the user opens the original conversation on their desktop to see the claim number and outcome.
+**Personal Agent lets one assistant keep working across the tools you use.** Submit a request from the terminal, close it, check progress in your editor and return when a tool needs approval. To follow work from other devices or invite a teammate, run the assistant on [Managed Agents](/dev/en/docs/durable/applications/managed-agents).
 
-**A Personal Agent works with one person over time and keeps track of each assignment.** The user can change where they chat and separately authorize a device to run tools. A phone can approve the claim while the authorized laptop retains access to the files.
+The [Personal Agent example](https://github.com/agentscope-ai/agentscope-java/blob/main/agentscope-examples/personal-agent/README.md) includes a TypeScript SDK, CLI and ACP editor integration. **Choose the client, the location of the agent loop and the device that runs a tool independently.**
 
-![The cloud assistant embeds DurableRuntime. The user approves an expense on the phone while Hands reads selected invoices on the authorized desktop.](/imgs/durable-applications/personal-agent-en.svg)
+![CLI, ACP and applications use the Personal Agent SDK to select a local Java process or the managed platform. Web Chat uses the platform, which can delegate approved tools to a paired device.](/imgs/durable-applications/personal-modes-en.svg)
 
-The cloud assistant embeds `DurableRuntime` in the application process. You can host the application yourself or use a [Managed Agents](/dev/en/docs/durable/applications/managed-agents) platform. The cloud delegation and local Hands shown here are optional. An assistant that only manages cloud calendars can start with one main agent and a remote service.
+## Choose where to run
 
-## One assistant, several conversations
+| Goal | Where the agent runs | Where sessions live | Where to continue |
+| --- | --- | --- | --- |
+| Work on files on your computer | Local Java process | Local SQLite | CLI, SDK or ACP editor on the same computer |
+| Work across devices or invite a teammate to approve a task | Hosted Agent Service | Platform storage | Authorized Web Chat, CLI, SDK or ACP clients |
+| Work away from your computer but occasionally use its tools | Hosted Agent Service, with approved tool requests sent to the computer | Original managed session | Follow from any authorized client. The assigned device must be online for its calls |
 
-When the user opens “This week's expenses” on a phone, they need the draft from the laptop. A new conversation about next week's trip can use their travel preferences while keeping a separate message history.
+In local mode, the agent loop, tool scheduling and recovery run on your computer. If you choose a hosted model, the Harness sends the relevant context to the model provider. In managed mode, you can use platform tools alone. Pair a device only for work that needs it.
 
-| What the user needs | How to find it | Where the data lives |
-| --- | --- | --- |
-| My assistant | A product-level `agentId` | The application holds ownership, available versions, memory scope and authorized connections. `definitionVersion` identifies the definition in use |
-| This week's expense conversation | `SessionKey` | The app maps channels to the same Session. Durable stores Session events and Thread state |
-| Progress on preparation, checks and submission | `threadId` and `turnId` | The main Thread carries the conversation. The Turn records waits, tool calls and results. Resuming work can create another Run |
-| A claim awaiting approval | Owning Turn and `interactionId` | Durable records the interaction. The app verifies the approver, document version and amount. The expense system retains the official claim |
+## Reopen a task or start new work?
 
-**The assistant's memory service manages long-term preferences. Durable stores task progress.** The Harness loads memory and materials permitted in this conversation. Even after [context compaction](/dev/en/docs/durable/features/context-compaction), look up the submission result using the original task and claim identifiers.
+- **Changing clients**. Select the same backend and identity and open the session ID. The new client reads a snapshot of committed messages, outstanding tool calls and approvals, then subscribes to changes. Disconnecting leaves tasks running.
+- **Changing topics**. A new session has independent conversation history. It can reuse preferences, memory and skills within its permissions. Long-term memory stores preferences and facts. Durable records progress and results for each task.
+- **Changing execution environments**. Local and managed sessions use separate storage. Switching `--backend` changes the connection target. [Review and transfer completed exchanges](/dev/en/docs/durable/applications/personal-agent/sdk) to start new work in the destination session. Active tools and approvals stay in the source.
 
-## Continue on another device
+## Run several tasks together
 
-Closing the desktop page only needs to end its subscription. When the user opens a notification on the phone, the app checks access again and uses the saved key to reopen the Session. A new client loads a snapshot, then follows changes from its cursor.
+Separate sessions can run concurrently. New questions on the main conversation normally queue. Send a correction to the active Turn when you need to adjust ongoing work. A local assistant delegates work to child Threads. Managed roles can run in child Sessions. The main conversation can track them. The [delegation strategy](/dev/en/docs/durable/applications/super-agent) determines when the parent waits and collects results.
 
-```java
-var session = runtime.getSession(savedSessionKey);
-var options = EventStreamOptions.builder().fromSnapshot().build();
-var subscription = session.subscribeEvents(options, listener);
-```
-
-Use the `listener` in [Session events](/dev/en/docs/durable/features/session-events) to handle snapshots and committed events. A client with a saved view can resume with `.after(savedCursor)`. Live text and tool output are previews. Call `subscription.close()` on departure. Reopening a page requires no `resume` call.
-
-The phone displays tool confirmations from [unanswered interactions](/dev/en/docs/durable/features/multi-client#show-only-unanswered-requests). After the user reviews the claim, the server checks approval rights and original arguments before applying the decision to the Turn that owns the interaction.
-
-```java
-var report = session.getThread(threadId).getTurn(turnId);
-var receipt = report.respond(responseRequestId, interactionId, approved);
-```
-
-- **Two devices respond at once.** A single interaction accepts one effective decision. Retry a lost response with the original `responseRequestId` and decision. A client that finds the request already answered refreshes its view. After approval, wait for the expense system to return the claim number.
-- **The user adds a requirement.** Send “Include the taxi receipt too” to the active Turn with `report.steer(...)`. Queue a new question with `session.submit(...)`. If the amount changes after review, the application should verify it and request approval again.
-- **The task is paused.** Answers can be saved during a pause. Call `report.resume(requestId, pausedRevision)` to continue. A Turn waiting only for approval is scheduled when its decision arrives.
-
-## Combine cloud work with local tools
-
-The cloud can check policy while invoices remain in a folder on a specific computer. To do both in parallel, the main agent can delegate two background jobs as a [Super Agent](/dev/en/docs/durable/applications/super-agent). One child Thread waits for the device while another checks the policy. The main agent combines the results and requests approval.
-
-| Where the work runs | Integration | After the user leaves |
-| --- | --- | --- |
-| Cloud model and business services | A long-running host runs the Harness and calls remote tools | Closing a page leaves execution running. A compatible replacement can take over from committed progress |
-| A phone capturing a receipt | Register a client tool and deliver the matching result with `turn.respondTool(...)` | The cloud retains the request until the user opens the client and takes the photo |
-| A folder on a specific computer | Run a persistent `SseHandsWorker` that connects to the service and checks local directory and operation permissions | A resident process can outlive the CLI. When the device goes offline, work that needs its result follows the tool's wait and timeout policy |
-
-**Switching chat clients leaves dispatched calls on the chosen device.** The app manages pairing, capability registration, revocation and routing. Associate `executionId` with the device and workspace before dispatch. Changing the default computer affects only calls that have yet to bind. Replicas on one Hands route need access to the same execution records and target environment. An arbitrary online device cannot stand in for the original one.
-
-When the device reconnects, Hands can resend recorded results under the original execution ID. If an operation might have succeeded before the receipt was lost, check the device or business system first. Ask the user to verify an uncertain outcome before submitting another claim. See [Tool execution](/dev/en/docs/durable/features/tool-execution) and [Hands deployment](/dev/en/docs/durable/deployment/brain-and-hands).
-
-## Invite people to a specific task
-
-**Sharing an assistant and sharing a Session require separate grants.** A teammate can start their own conversation with the same capabilities. To work on this claim together, the owner grants access to view, speak, steer or approve in the specific Session. When membership changes, recheck subscriptions and subsequent tool calls.
-
-For example, a colleague can confirm the project code in a group chat. The app sends only an approved summary to the group. Original receipts, personal connections and final approval stay in a private channel. Subagents get only the context and permissions needed for their assignment. See [Multi-client collaboration](/dev/en/docs/durable/features/multi-client).
-
-For a weekly expense review, the application's scheduler retains the principal, scope, deadline and notification channel. Derive a stable request ID from the schedule ID and occurrence time and call `session.submit(...)`. Retries of that occurrence keep the same ID. Next week's review gets a new one.
-
-## Try a restart locally
-
-The [Session Chat example](https://github.com/agentscope-ai/agentscope-java/tree/main/agentscope-examples/agents/agentscope-chat) demonstrates a single user's conversation, pending actions and recovery with an offline model and local storage. The product application supplies device pairing, group chat and expense integrations.
-
-```sh
-mvn -B -T1C -pl agentscope-examples/agents/agentscope-chat -am package -DskipTests
-java -jar agentscope-examples/agents/agentscope-chat/target/agentscope-chat.jar
-```
-
-1. Run these commands at the repository root. Open [Session Chat](http://127.0.0.1:8087), start a conversation and send `/ask`. Note the Turn ID when the form appears.
-2. Close the page and stop the service. Keep the default `~/.agentscope/session-chat` directory. Repeat the `java -jar` command and reopen the conversation in another browser window.
-3. Answer the original form. The pending request disappears and the same Turn continues. The task count stays at one. `/ask` demonstrates answering a question. Real expense approval also requires a confirmation policy on the submission tool.
-
-The execution history panel shows public events received on the current connection. Open an event for its full `turnId` and query `GET /api/sessions/{sessionId}/turns/{turnId}/runs` in this example. The two Runs have different `runId` values.
+<CardGroup cols={2}>
+  <Card title="Run locally" icon="laptop" href="/dev/en/docs/durable/applications/personal-agent/local">
+    Create an assistant and resume a pending approval across a process restart.
+  </Card>
+  <Card title="Collaborate across devices" icon="users" href="/dev/en/docs/durable/applications/personal-agent/collaboration">
+    Continue in Web Chat, a terminal or an IDE and authorize local tools.
+  </Card>
+  <Card title="SDK and session handoff" icon="code" href="/dev/en/docs/durable/applications/personal-agent/sdk">
+    Choose a backend, publish settings and transfer completed exchanges.
+  </Card>
+  <Card title="Build a multi-client app" icon="window-restore" href="/dev/en/docs/durable/applications/personal-agent/build-client">
+    Use the Durable Java API for snapshots, approvals and client callbacks.
+  </Card>
+</CardGroup>
