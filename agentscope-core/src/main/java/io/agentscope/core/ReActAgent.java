@@ -4628,8 +4628,22 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 String replyId,
                 AtomicReference<List<Map.Entry<ToolUseBlock, ToolResultBlock>>> resultHolder,
                 List<Map.Entry<ToolUseBlock, ToolResultBlock>> ungranted) {
-            List<ToolUseBlock> granted = plan.calls();
-            return evaluatePermissions(plan)
+            GrantPartition validated = partitionBySchemaValidation(plan);
+            List<ToolUseBlock> granted = validated.granted();
+            List<Map.Entry<ToolUseBlock, ToolResultBlock>> preResolved =
+                    validated.ungranted().isEmpty()
+                            ? ungranted
+                            : combineResolvedResults(ungranted, validated.ungranted(), List.of());
+            if (granted.isEmpty()) {
+                resultHolder.set(preResolved);
+                return ungrantedEvents(preResolved, replyId);
+            }
+            AgentExecutionHost.ToolPlan effectivePlan =
+                    validated.ungranted().isEmpty()
+                            ? plan
+                            : new AgentExecutionHost.ToolPlan(
+                                    granted, plan.confirm(), plan.denied());
+            return evaluatePermissions(effectivePlan)
                     .flatMapMany(
                             gate -> {
                                 List<ToolUseBlock> pending = gate.pendingAsk();
@@ -4638,8 +4652,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 // Mark ToolUseBlock.state in context for every gated tool. ALLOWED
                                 // calls run immediately; ASKING calls cause the agent to pause and
                                 // return; DENIED calls get DENIED ToolResultBlocks written below.
-                                // Ungranted calls were already resolved above and need no state
-                                // update (same rationale as DENIED).
+                                // Ungranted and schema-invalid calls were already resolved above
+                                // and need no state update (same rationale as DENIED).
                                 Map<String, ToolCallState> stateUpdates = new HashMap<>();
                                 for (ToolUseBlock tc : granted) {
                                     if (autoDenied.containsKey(tc.getId())) {
@@ -4663,7 +4677,11 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
                                 if (pending.isEmpty()) {
                                     return runToolBatch(
-                                            granted, autoDenied, replyId, resultHolder, ungranted);
+                                            granted,
+                                            autoDenied,
+                                            replyId,
+                                            resultHolder,
+                                            preResolved);
                                 }
 
                                 // Permission HITL: surface the pending tool calls, persist any
@@ -4676,10 +4694,11 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                     // resume.
                                     writeAutoDeniedResults(granted, autoDenied);
                                 }
-                                if (!ungranted.isEmpty()) {
-                                    // Same in-place stance as auto-denied results: ungranted
-                                    // calls are resolved now so resume does not see them pending.
-                                    writeUngrantedResults(ungranted);
+                                if (!preResolved.isEmpty()) {
+                                    // Same in-place stance as auto-denied results: ungranted and
+                                    // schema-invalid calls are resolved now so resume does not see
+                                    // them pending.
+                                    writeUngrantedResults(preResolved);
                                 }
                                 // resultHolder may be inspected by the caller after stream
                                 // completion;
@@ -4688,7 +4707,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 persistPendingRequestReplyId(
                                         Msg.METADATA_CONFIRM_REQUEST_REPLY_ID, replyId);
                                 Flux<AgentEvent> autoDeniedEvents =
-                                        ungrantedEvents(ungranted, replyId)
+                                        ungrantedEvents(preResolved, replyId)
                                                 .concatWith(
                                                         Flux.fromIterable(granted)
                                                                 .filter(
@@ -5213,6 +5232,94 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     rc.getSessionId(),
                     getAgentId());
             return "Tool not found: " + use.getName();
+        }
+
+        /**
+         * Split a prepared tool batch by JSON Schema validation before permission evaluation.
+         *
+         * <p>Mirrors {@code ToolExecutor.executeCore}'s schema check (and {@code
+         * executeStructuredToolUnobserved} for {@link #soTool}) so schema-invalid arguments fail
+         * fast with {@link ToolErrorKind#INVALID_ARGUMENT} without invoking {@link
+         * MiddlewareBase.ExtensionPoint#ON_CHECK_PERMISSION}, {@link PermissionEngine}, or human
+         * confirmation. Unknown tools and inactive tool groups are left to {@code ToolExecutor} so
+         * higher-priority not-found / unavailable errors are preserved without leaking schemas.
+         */
+        private GrantPartition partitionBySchemaValidation(AgentExecutionHost.ToolPlan plan) {
+            List<ToolUseBlock> valid = new ArrayList<>(plan.calls().size());
+            List<Map.Entry<ToolUseBlock, ToolResultBlock>> invalid = new ArrayList<>();
+            for (ToolUseBlock tc : plan.calls()) {
+                if (plan.denied().contains(tc.getId())) {
+                    valid.add(tc);
+                    continue;
+                }
+                ToolResultBlock invalidResult = schemaValidationErrorFor(tc);
+                if (invalidResult != null) {
+                    invalid.add(Map.entry(tc, invalidResult));
+                } else {
+                    valid.add(tc);
+                }
+            }
+            return new GrantPartition(valid, invalid);
+        }
+
+        private ToolResultBlock schemaValidationErrorFor(ToolUseBlock tc) {
+            if (soTool != null && STRUCTURED_OUTPUT_TOOL_NAME.equals(tc.getName())) {
+                String validationError =
+                        ToolValidator.validateInput(
+                                JsonUtils.resolveToolCallArgsJson(tc), soTool.getParameters());
+                if (validationError == null) {
+                    return null;
+                }
+                return ToolResultBlock.error(
+                                tc.getId(),
+                                "Parameter validation failed for tool '"
+                                        + STRUCTURED_OUTPUT_TOOL_NAME
+                                        + "': "
+                                        + validationError)
+                        .withIdAndName(tc.getId(), tc.getName())
+                        .withMetadata(
+                                ToolErrorMetadata.of(
+                                        ToolErrorKind.INVALID_ARGUMENT,
+                                        STRUCTURED_OUTPUT_TOOL_NAME));
+            }
+
+            AgentTool tool = activeToolkit.getTool(tc.getName(), toolRequestConfig);
+            if (tool == null) {
+                return null;
+            }
+            boolean fromRequestConfig = toolRequestConfig.externalTools().containsKey(tc.getName());
+            if (!fromRequestConfig && !isToolActiveForCurrentState(tc.getName())) {
+                return null;
+            }
+            String validationError =
+                    ToolValidator.validateInput(
+                            JsonUtils.resolveToolCallArgsJson(tc), tool.getParameters());
+            if (validationError == null) {
+                return null;
+            }
+            String errorMsg =
+                    String.format(
+                            "Parameter validation failed for tool '%s': %s\n"
+                                    + "Please correct the parameters and try again.",
+                            tc.getName(), validationError);
+            return ToolResultBlock.error(errorMsg)
+                    .withIdAndName(tc.getId(), tc.getName())
+                    .withMetadata(
+                            ToolErrorMetadata.of(ToolErrorKind.INVALID_ARGUMENT, tc.getName()));
+        }
+
+        private boolean isToolActiveForCurrentState(String toolName) {
+            Set<String> groups = activeToolkit.getToolGroupsOf(toolName);
+            if (groups == null || groups.isEmpty()) {
+                return true;
+            }
+            List<String> activeGroups = state.getToolContext().getActivatedGroups();
+            for (String group : groups) {
+                if (activeGroups.contains(group)) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         /** Pre-permission grant partition of one acting batch. */

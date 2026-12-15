@@ -398,7 +398,7 @@ public class IdentityPermissionMiddleware implements MiddlewareBase {
 }
 ```
 
-传入链路的 `input.toolCall()` 与 `input.toolInput()` 均为深拷贝隔离副本，在钩子内修改或向 `next` 转发改写后的 `CheckPermissionInput` 不会污染后续真实工具调用；不调用 `next` 直接返回决策即可短路内置权限引擎，若返回空 `Mono` 未产出 `PermissionDecision` 则会以 `IllegalStateException` 闭环失败。已由用户确认放行的调用（`ToolCallState.ALLOWED`，包含经 `ConfirmResult` 修改后的调用）会与内置引擎一并旁路，避免 HITL 恢复时重复触发确认循环；被前置 `CapabilitySurface` 授权门禁拦截的未授权工具也不会到达此钩子。
+传入链路的 `input.toolCall()` 与 `input.toolInput()` 均为深拷贝隔离副本（且入参在进入权限链前已完成 JSON Schema 校验），在钩子内修改或向 `next` 转发改写后的 `CheckPermissionInput` 不会污染后续真实工具调用；不调用 `next` 直接返回决策即可短路内置权限引擎，若返回空 `Mono` 未产出 `PermissionDecision` 则会以 `IllegalStateException` 闭环失败。已由用户确认放行的调用（`ToolCallState.ALLOWED`，包含经 `ConfirmResult` 修改后的调用）会与内置引擎一并旁路，避免 HITL 恢复时重复触发确认循环；被前置 `CapabilitySurface` 授权门禁拦截的未授权工具也不会到达此钩子。
 
 ### 状态就绪通知
 

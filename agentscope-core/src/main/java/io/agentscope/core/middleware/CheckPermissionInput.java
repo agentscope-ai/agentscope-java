@@ -30,7 +30,7 @@ import java.util.Objects;
  * @param toolCall the isolated tool-call metadata used to correlate the permission decision
  * @param tool the resolved {@link AgentTool} instance, or {@code null} if not found in the active
  *     toolkit
- * @param toolInput the isolated, parsed tool input map (never {@code null})
+ * @param toolInput the isolated, parsed and schema-validated tool input map (never {@code null})
  */
 public record CheckPermissionInput(
         ToolUseBlock toolCall, AgentTool tool, Map<String, Object> toolInput) {

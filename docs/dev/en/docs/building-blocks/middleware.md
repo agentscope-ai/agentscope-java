@@ -398,7 +398,7 @@ public class IdentityPermissionMiddleware implements MiddlewareBase {
 }
 ```
 
-`input.toolCall()` and `input.toolInput()` are isolated deep copies, so mutating them or forwarding a modified `CheckPermissionInput` to `next` affects downstream permission checks without mutating the eventual tool execution. Returning a decision without calling `next` short-circuits the built-in engine, while completing empty without a `PermissionDecision` fails the check closed with an `IllegalStateException`. Calls already confirmed by the user (`ToolCallState.ALLOWED`, including `ConfirmResult`-edited calls) bypass `onCheckPermission` along with the engine so HITL resumptions do not re-trigger confirmation loops, and tools blocked by the pre-permission `CapabilitySurface` grant gate never reach this hook.
+`input.toolCall()` and `input.toolInput()` are isolated deep copies (with arguments schema-validated before entering the permission chain), so mutating them or forwarding a modified `CheckPermissionInput` to `next` affects downstream permission checks without mutating the eventual tool execution. Returning a decision without calling `next` short-circuits the built-in engine, while completing empty without a `PermissionDecision` fails the check closed with an `IllegalStateException`. Calls already confirmed by the user (`ToolCallState.ALLOWED`, including `ConfirmResult`-edited calls) bypass `onCheckPermission` along with the engine so HITL resumptions do not re-trigger confirmation loops, and tools blocked by the pre-permission `CapabilitySurface` grant gate never reach this hook.
 
 ### State-ready notification
 

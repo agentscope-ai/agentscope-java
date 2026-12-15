@@ -36,6 +36,8 @@ import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolErrorKind;
+import io.agentscope.core.message.ToolErrorMetadata;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
@@ -1977,5 +1979,262 @@ class ReActAgentOnCheckPermissionTest {
         assertNotNull(result);
         assertNotNull(seenTool.get(), "synthetic generate_response tool must resolve non-null");
         assertEquals(ReActAgent.STRUCTURED_OUTPUT_TOOL_NAME, seenTool.get().getName());
+    }
+
+    @Test
+    void schemaInvalidArgumentsFailFastBeforeCheckPermissionAndConfirmation() {
+        // 1. Middleware returning ASK must NOT be called or trigger RequireUserConfirmEvent
+        ConfigurableToolBase askTool =
+                new ConfigurableToolBase("deploy", in -> Mono.just(PermissionDecision.allow("ok")));
+        Toolkit askToolkit = new Toolkit();
+        askToolkit.registerAgentTool(askTool);
+
+        AtomicInteger askHookCalls = new AtomicInteger();
+        MiddlewareBase alwaysAsk =
+                new MiddlewareBase() {
+                    @Override
+                    public Set<ExtensionPoint> activePoints() {
+                        return EnumSet.of(ExtensionPoint.ON_CHECK_PERMISSION);
+                    }
+
+                    @Override
+                    public Mono<PermissionDecision> onCheckPermission(
+                            Agent agent,
+                            RuntimeContext ctx,
+                            CheckPermissionInput input,
+                            Function<CheckPermissionInput, Mono<PermissionDecision>> next) {
+                        askHookCalls.incrementAndGet();
+                        return Mono.just(PermissionDecision.ask("approval required"));
+                    }
+                };
+
+        ReActAgent askAgent =
+                ReActAgent.builder()
+                        .name("asst")
+                        .model(
+                                new ScriptedModel(
+                                        List.of(
+                                                () ->
+                                                        Flux.just(
+                                                                toolUseResponse(
+                                                                        "tc-bad-ask",
+                                                                        "deploy",
+                                                                        Map.of("value", 123))),
+                                                () -> Flux.just(textResponse("recovered")))))
+                        .toolkit(askToolkit)
+                        .middleware(alwaysAsk)
+                        .build();
+
+        List<AgentEvent> askEvents =
+                askAgent.streamEvents(List.of(userMsg("go"))).collectList().block();
+        assertNotNull(askEvents);
+        assertEquals(0, askHookCalls.get(), "invalid arguments must not invoke onCheckPermission");
+        assertEquals(0, askTool.permissionChecks());
+        assertEquals(0, askTool.executions());
+        assertEquals(
+                0,
+                askEvents.stream().filter(RequireUserConfirmEvent.class::isInstance).count(),
+                "invalid arguments must not trigger human confirmation");
+
+        ToolResultEndEvent badEnd =
+                askEvents.stream()
+                        .filter(ToolResultEndEvent.class::isInstance)
+                        .map(ToolResultEndEvent.class::cast)
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals(ToolResultState.ERROR, badEnd.getState());
+        assertEquals(
+                ToolErrorMetadata.of(ToolErrorKind.INVALID_ARGUMENT, "deploy"),
+                badEnd.getMetadata());
+
+        ToolResultBlock recorded =
+                askAgent.getAgentState().getContext().stream()
+                        .flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream())
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals(ToolResultState.ERROR, recorded.getState());
+        assertEquals(
+                ToolErrorMetadata.of(ToolErrorKind.INVALID_ARGUMENT, "deploy"),
+                recorded.getMetadata());
+        assertTrue(
+                toolResultText(recorded).contains("Parameter validation failed for tool 'deploy'"));
+
+        // 2. Pass-through middleware must also NOT be invoked for invalid arguments
+        ConfigurableToolBase passTool =
+                new ConfigurableToolBase("deploy", in -> Mono.just(PermissionDecision.allow("ok")));
+        Toolkit passToolkit = new Toolkit();
+        passToolkit.registerAgentTool(passTool);
+
+        AtomicInteger passHookCalls = new AtomicInteger();
+        MiddlewareBase passThrough =
+                new MiddlewareBase() {
+                    @Override
+                    public Set<ExtensionPoint> activePoints() {
+                        return EnumSet.of(ExtensionPoint.ON_CHECK_PERMISSION);
+                    }
+
+                    @Override
+                    public Mono<PermissionDecision> onCheckPermission(
+                            Agent agent,
+                            RuntimeContext ctx,
+                            CheckPermissionInput input,
+                            Function<CheckPermissionInput, Mono<PermissionDecision>> next) {
+                        passHookCalls.incrementAndGet();
+                        return next.apply(input);
+                    }
+                };
+
+        ReActAgent passAgent =
+                ReActAgent.builder()
+                        .name("asst")
+                        .model(
+                                new ScriptedModel(
+                                        List.of(
+                                                () ->
+                                                        Flux.just(
+                                                                toolUseResponse(
+                                                                        "tc-bad-pass",
+                                                                        "deploy",
+                                                                        Map.of("value", 123))),
+                                                () -> Flux.just(textResponse("recovered")))))
+                        .toolkit(passToolkit)
+                        .middleware(passThrough)
+                        .build();
+
+        Msg passResult = passAgent.call(List.of(userMsg("go"))).block();
+        assertNotNull(passResult);
+        assertEquals(GenerateReason.MODEL_STOP, passResult.getGenerateReason());
+        assertEquals(0, passHookCalls.get());
+        assertEquals(0, passTool.permissionChecks());
+        assertEquals(0, passTool.executions());
+    }
+
+    @Test
+    void mixedBatchWithSchemaInvalidAndAskingToolResolvesInvalidBeforeConfirmation() {
+        ConfigurableToolBase tool =
+                new ConfigurableToolBase("deploy", in -> Mono.just(PermissionDecision.ask("?")));
+        Toolkit toolkit = new Toolkit();
+        toolkit.registerAgentTool(tool);
+
+        List<String> seenCallIds = new ArrayList<>();
+        MiddlewareBase recorder =
+                new MiddlewareBase() {
+                    @Override
+                    public Set<ExtensionPoint> activePoints() {
+                        return EnumSet.of(ExtensionPoint.ON_CHECK_PERMISSION);
+                    }
+
+                    @Override
+                    public Mono<PermissionDecision> onCheckPermission(
+                            Agent agent,
+                            RuntimeContext ctx,
+                            CheckPermissionInput input,
+                            Function<CheckPermissionInput, Mono<PermissionDecision>> next) {
+                        seenCallIds.add(input.toolCall().getId());
+                        return next.apply(input);
+                    }
+                };
+
+        ReActAgent agent =
+                ReActAgent.builder()
+                        .name("asst")
+                        .model(
+                                new ScriptedModel(
+                                        List.of(
+                                                () ->
+                                                        Flux.just(
+                                                                toolUseResponse(
+                                                                        List.of(
+                                                                                ToolUseBlock
+                                                                                        .builder()
+                                                                                        .id(
+                                                                                                "tc-invalid")
+                                                                                        .name(
+                                                                                                "deploy")
+                                                                                        .input(
+                                                                                                Map
+                                                                                                        .of(
+                                                                                                                "value",
+                                                                                                                123))
+                                                                                        .build(),
+                                                                                ToolUseBlock
+                                                                                        .builder()
+                                                                                        .id(
+                                                                                                "tc-valid")
+                                                                                        .name(
+                                                                                                "deploy")
+                                                                                        .input(
+                                                                                                Map
+                                                                                                        .of(
+                                                                                                                "value",
+                                                                                                                "ok"))
+                                                                                        .build()))),
+                                                () -> Flux.just(textResponse("done")))))
+                        .toolkit(toolkit)
+                        .middleware(recorder)
+                        .build();
+
+        List<AgentEvent> events = agent.streamEvents(List.of(userMsg("go"))).collectList().block();
+        assertNotNull(events);
+
+        assertEquals(List.of("tc-valid"), seenCallIds);
+        RequireUserConfirmEvent confirmEvent =
+                events.stream()
+                        .filter(RequireUserConfirmEvent.class::isInstance)
+                        .map(RequireUserConfirmEvent.class::cast)
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals(1, confirmEvent.getToolCalls().size());
+        assertEquals("tc-valid", confirmEvent.getToolCalls().get(0).getId());
+
+        ToolResultBlock invalidRecorded =
+                agent.getAgentState().getContext().stream()
+                        .flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream())
+                        .filter(r -> "tc-invalid".equals(r.getId()))
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals(ToolResultState.ERROR, invalidRecorded.getState());
+        assertEquals(
+                ToolErrorMetadata.of(ToolErrorKind.INVALID_ARGUMENT, "deploy"),
+                invalidRecorded.getMetadata());
+    }
+
+    @Test
+    void inactiveToolGroupWithInvalidArgsPreservesUnavailableErrorWithoutLeakingSchema() {
+        ConfigurableToolBase tool =
+                new ConfigurableToolBase("deploy", in -> Mono.just(PermissionDecision.allow("ok")));
+        Toolkit toolkit = new Toolkit();
+        toolkit.createToolGroup("restricted", "restricted tools", false);
+        toolkit.registration().agentTool(tool).group("restricted").apply();
+
+        ReActAgent agent =
+                ReActAgent.builder()
+                        .name("asst")
+                        .model(
+                                new ScriptedModel(
+                                        List.of(
+                                                () ->
+                                                        Flux.just(
+                                                                toolUseResponse(
+                                                                        "tc-inactive",
+                                                                        "deploy",
+                                                                        Map.of("value", 123))),
+                                                () -> Flux.just(textResponse("done")))))
+                        .toolkit(toolkit)
+                        .build();
+
+        agent.call(List.of(userMsg("go"))).block();
+
+        assertEquals(0, tool.executions());
+        ToolResultBlock recorded =
+                agent.getAgentState().getContext().stream()
+                        .flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream())
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals(ToolResultState.ERROR, recorded.getState());
+        assertEquals(
+                ToolErrorMetadata.of(ToolErrorKind.PERMISSION_DENIED, "deploy"),
+                recorded.getMetadata());
+        assertTrue(toolResultText(recorded).contains("not available"));
     }
 }
