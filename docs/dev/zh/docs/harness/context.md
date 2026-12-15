@@ -306,12 +306,11 @@ import io.agentscope.harness.agent.memory.compaction.CompactionConfig.TruncateAr
 builder.compaction(CompactionConfig.builder()
         .truncateArgs(TruncateArgsConfig.builder()
                 .maxArgLength(2000)
-                .truncationText("... [truncated] ...")
                 .build())
         .build());
 ```
 
-它只处理保留范围之外的旧消息，不改变已经执行的工具参数。`maxArgLength` 是触发替换的长度阈值；超过阈值的字符串会保留前 20 个字符并附加截断提示，而不是保留完整的 2,000 个字符。此项默认关闭，开启前应确认应用不依赖模型逐字回看这些旧参数。
+它只处理保留范围之外的旧消息，不改变已经执行的工具参数。`maxArgLength` 是触发替换的长度阈值；超过阈值的字符串会替换为带机器哨兵前缀的占位文本（`<<AGENTSCOPE_HISTORY_ARG_OMITTED original_chars=...>> (...)`），不再保留前 20 个原始字符，并写入 `agentscope.tool_args_truncated` 元数据防止重复改写。内置的 `write_file`、`edit_file`（`new_string`）与 `execute` 会在执行前拦截被模型复述回填的占位符参数。此项默认关闭，开启前应确认应用不依赖模型逐字回看这些旧参数。
 
 参数截断会保留消息 ID、时间戳、元数据和用量，以及工具调用的元数据和执行状态。格式化请求时，会根据截断后的输入重新生成原始参数 JSON。供应商 server tool 调用保持不变，因为其供应商持有的回放元数据可能是权威数据。
 

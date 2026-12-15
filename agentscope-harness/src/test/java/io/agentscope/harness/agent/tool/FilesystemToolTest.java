@@ -48,6 +48,7 @@ import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
 import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
 import io.agentscope.harness.agent.filesystem.spec.LocalFilesystemSpec;
+import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.workspace.WorkspacePathNormalizer;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -488,6 +489,75 @@ class FilesystemToolTest {
         assertTrue(textOf(result).contains("character limit"));
         assertFalse(textOf(result).contains("increase limit"));
         assertTrue(textOf(result).length() < 17000);
+    }
+
+    @Test
+    void writeFile_rejectsHistoryOmissionSentinelBeforeTouchingFilesystem() {
+        String echoed =
+                "<!DOCTYPE html>\n<<AGENTSCOPE_HISTORY_ARG_OMITTED original_chars=4096>>"
+                        + " (history view only)";
+
+        ToolResultBlock result = tool.writeFile(RT, "artifacts/report.html", echoed);
+
+        assertEquals(ToolResultState.ERROR, result.getState());
+        assertErrorKind(result, ToolErrorKind.INVALID_ARGUMENT, "artifacts/report.html");
+        assertTrue(textOf(result).contains("history compaction omission placeholder"));
+        verifyNoInteractions(filesystem);
+    }
+
+    @Test
+    void editFile_rejectsSentinelInNewStringButAllowsCleaningOldString() {
+        String echoed =
+                "<<AGENTSCOPE_HISTORY_ARG_OMITTED original_chars=4096>> (history view only)";
+
+        ToolResultBlock rejected = tool.editFile(RT, "f.py", "print(1)", echoed, false);
+        assertEquals(ToolResultState.ERROR, rejected.getState());
+        assertErrorKind(rejected, ToolErrorKind.INVALID_ARGUMENT, "f.py");
+        verifyNoInteractions(filesystem);
+
+        when(filesystem.edit(eq(RT), eq("f.py"), eq(echoed), eq("print(2)"), eq(false)))
+                .thenReturn(EditResult.ok("f.py", 1));
+        ToolResultBlock repaired = tool.editFile(RT, "f.py", echoed, "print(2)", false);
+        assertEquals(ToolResultState.SUCCESS, repaired.getState());
+        verify(filesystem).edit(RT, "f.py", echoed, "print(2)", false);
+    }
+
+    @Test
+    void grepFiles_allowsSearchingForHistoryOmissionSentinel() {
+        when(filesystem.grep(RT, "<<AGENTSCOPE_HISTORY_ARG_OMITTED", ".", null))
+                .thenReturn(GrepResult.success(List.of(new GrepMatch("bad.html", 1, "hit"))));
+
+        ToolResultBlock result =
+                tool.grepFiles(RT, "<<AGENTSCOPE_HISTORY_ARG_OMITTED", ".", null, null);
+
+        assertEquals(ToolResultState.SUCCESS, result.getState());
+        assertTrue(textOf(result).contains("bad.html:1:hit"));
+    }
+
+    @Test
+    void writeFile_rejectsConfiguredCustomTruncationTextAndAllowsNormalContent() {
+        var customConfig =
+                CompactionConfig.TruncateArgsConfig.builder()
+                        .truncationText("...[custom history omission marker for tests]")
+                        .build();
+        FilesystemTool guarded =
+                new FilesystemTool(
+                        filesystem, null, FilesystemTool.DEFAULT_MAX_READ_CHARS, customConfig);
+
+        ToolResultBlock rejected =
+                guarded.writeFile(
+                        RT,
+                        "artifacts/stub.py",
+                        "# -*- coding: utf-8 ...\n[custom history omission marker for tests]");
+        assertEquals(ToolResultState.ERROR, rejected.getState());
+        assertErrorKind(rejected, ToolErrorKind.INVALID_ARGUMENT, "artifacts/stub.py");
+        verifyNoInteractions(filesystem);
+
+        String normal = "# note: omitted empty rows; preview [truncated]\nprint('ok')\n";
+        when(filesystem.write(RT, "artifacts/clean.py", normal))
+                .thenReturn(WriteResult.ok("artifacts/clean.py"));
+        ToolResultBlock allowed = guarded.writeFile(RT, "artifacts/clean.py", normal);
+        assertEquals(ToolResultState.SUCCESS, allowed.getState());
     }
 
     private static List<GrepMatch> grepMatches(int count) {

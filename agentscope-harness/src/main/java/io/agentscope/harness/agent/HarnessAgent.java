@@ -3374,9 +3374,14 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 pathNormalizer =
                         WorkspacePathNormalizer.of(resolvedWorkspace.toAbsolutePath().toString());
             }
+            CompactionConfig.TruncateArgsConfig activeTruncateArgs =
+                    !disableCompaction && compactionConfig != null
+                            ? compactionConfig.getTruncateArgsConfig()
+                            : null;
             if (!disableFilesystemTools) {
                 agentToolkit.registerTool(
-                        new FilesystemTool(filesystem, pathNormalizer, readFileMaxChars));
+                        new FilesystemTool(
+                                filesystem, pathNormalizer, readFileMaxChars, activeTruncateArgs));
             }
             if (artifactDeliveryEnabled) {
                 agentToolkit.registerTool(
@@ -3386,7 +3391,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
             if (!disableShellTool
                     && FilesystemUtils.primaryBackend(filesystem)
                             instanceof AbstractSandboxFilesystem sandbox) {
-                agentToolkit.registerTool(new ShellExecuteTool(sandbox));
+                agentToolkit.registerTool(new ShellExecuteTool(sandbox, activeTruncateArgs));
             }
             if (!disableWebTools) {
                 if (webHttpClient != null) {

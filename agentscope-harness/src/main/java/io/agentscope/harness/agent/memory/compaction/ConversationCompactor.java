@@ -85,6 +85,9 @@ public class ConversationCompactor {
     static final String TOOL_RESULT_PRUNED_METADATA_KEY =
             "agentscope.compaction.tool_result_pruned";
 
+    /** Metadata marker preventing already-truncated tool arguments from being rewritten again. */
+    static final String TOOL_ARGS_TRUNCATED_METADATA_KEY = "agentscope.tool_args_truncated";
+
     /**
      * Metadata key recording the ID of the latest genuine user message when it was kept in the
      * summarization input for provenance while simultaneously carried verbatim into the tail.
@@ -1158,6 +1161,9 @@ public class ConversationCompactor {
         if (tu.isServerTool()) {
             return tu;
         }
+        if (Boolean.TRUE.equals(tu.getMetadata().get(TOOL_ARGS_TRUNCATED_METADATA_KEY))) {
+            return tu;
+        }
 
         Map<String, Object> input = tu.getInput();
         if (input == null || input.isEmpty()) {
@@ -1168,7 +1174,7 @@ public class ConversationCompactor {
         Map<String, Object> newInput = new HashMap<>(input);
         for (Map.Entry<String, Object> entry : input.entrySet()) {
             if (entry.getValue() instanceof String s && s.length() > cfg.getMaxArgLength()) {
-                newInput.put(entry.getKey(), s.substring(0, 20) + cfg.getTruncationText());
+                newInput.put(entry.getKey(), cfg.formatTruncatedArg(s.length()));
                 anyModified = true;
             }
         }
@@ -1176,12 +1182,14 @@ public class ConversationCompactor {
         if (!anyModified) {
             return tu;
         }
+        Map<String, Object> metadata = new HashMap<>(tu.getMetadata());
+        metadata.put(TOOL_ARGS_TRUNCATED_METADATA_KEY, Boolean.TRUE);
         // Drop raw content so request formatters serialize the truncated input.
         return ToolUseBlock.builder()
                 .id(tu.getId())
                 .name(tu.getName())
                 .input(newInput)
-                .metadata(tu.getMetadata())
+                .metadata(metadata)
                 .state(tu.getState())
                 .build();
     }
