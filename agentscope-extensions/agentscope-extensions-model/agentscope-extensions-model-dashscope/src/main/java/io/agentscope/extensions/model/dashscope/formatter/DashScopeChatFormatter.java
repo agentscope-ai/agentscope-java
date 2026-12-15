@@ -17,9 +17,9 @@ package io.agentscope.extensions.model.dashscope.formatter;
 
 import io.agentscope.core.formatter.AbstractBaseFormatter;
 import io.agentscope.core.formatter.DocumentReferenceRenderer;
+import io.agentscope.core.internal.PromptCacheMetadata;
 import io.agentscope.core.message.DocumentBlock;
 import io.agentscope.core.message.FileIdSource;
-import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.Source;
@@ -77,24 +77,14 @@ public class DashScopeChatFormatter
 
     @Override
     protected List<DashScopeMessage> doFormat(List<Msg> msgs) {
-        List<DashScopeMessage> result = new ArrayList<>();
-        for (Msg msg : msgs) {
-            appendDocumentMessages(msg, result, null);
-            boolean hasMedia = hasMediaContent(msg);
-            DashScopeMessage dsMsg = messageConverter.convertToMessage(msg, hasMedia);
-            if (dsMsg != null) {
-                result.add(dsMsg);
-            }
-        }
-        validateDocumentUrlLimit(result);
-        return result;
+        return doFormat(msgs, null);
     }
 
     @Override
     protected List<DashScopeMessage> doFormat(List<Msg> msgs, GenerateOptions options) {
         List<DashScopeMessage> result = new ArrayList<>();
         List<Boolean> cacheDirectives = new ArrayList<>();
-        for (Msg msg : msgs) {
+        for (Msg msg : expandToolResults(msgs)) {
             appendDocumentMessages(msg, result, cacheDirectives);
             DashScopeMessage dsMsg = messageConverter.convertToMessage(msg, hasMediaContent(msg));
             if (dsMsg != null) {
@@ -376,7 +366,7 @@ public class DashScopeChatFormatter
         checkDocumentUrlsForMultimodalEndpoint(messages);
         List<DashScopeMessage> result = new ArrayList<>();
         List<Boolean> cacheDirectives = new ArrayList<>();
-        for (Msg msg : messages) {
+        for (Msg msg : expandToolResults(messages)) {
             appendDocumentMessages(msg, result, cacheDirectives);
             DashScopeMessage message = messageConverter.convertToMessage(msg, true);
             result.add(message);
@@ -466,24 +456,26 @@ public class DashScopeChatFormatter
 
     static void setCacheControlOnContent(DashScopeMessage message) {
         DashScopeContentPart lastPart = getOrCreateLastContentPart(message);
-        if (lastPart == null) {
-            throw new IllegalStateException(
-                    "Cannot place cache_control on a message without a content part");
-        }
-        if (lastPart.getCacheControl() == null) {
+        if (lastPart != null && lastPart.getCacheControl() == null) {
             lastPart.setCacheControl(EPHEMERAL_CACHE_CONTROL);
         }
     }
 
     private static DashScopeContentPart getOrCreateLastContentPart(DashScopeMessage message) {
         Object content = message.getContent();
-        if (content instanceof String text) {
+        if (content instanceof String text && !text.isEmpty()) {
             DashScopeContentPart textPart = DashScopeContentPart.text(text);
             message.setContent(List.of(textPart));
             return textPart;
-        } else if (content instanceof List<?> parts) {
+        }
+        return lastCacheableContentPart(content);
+    }
+
+    private static DashScopeContentPart lastCacheableContentPart(Object content) {
+        if (content instanceof List<?> parts) {
             for (int i = parts.size() - 1; i >= 0; i--) {
-                if (parts.get(i) instanceof DashScopeContentPart part) {
+                if (parts.get(i) instanceof DashScopeContentPart part
+                        && (part.getText() == null || !part.getText().isEmpty())) {
                     return part;
                 }
             }
@@ -492,11 +484,7 @@ public class DashScopeChatFormatter
     }
 
     static Boolean cacheControlDirective(Msg msg) {
-        if (msg == null || msg.getMetadata() == null) {
-            return null;
-        }
-        Object directive = msg.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL);
-        return directive instanceof Boolean value ? value : null;
+        return PromptCacheMetadata.directive(msg);
     }
 
     static void applyAutomaticCacheControl(
@@ -523,12 +511,28 @@ public class DashScopeChatFormatter
         }
 
         LinkedHashSet<Integer> candidates = new LinkedHashSet<>();
-        int lastIndex = messages.size() - 1;
-        if (shouldAutoCache(directives.get(lastIndex))) {
-            candidates.add(lastIndex);
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            DashScopeMessage message = messages.get(i);
+            if ("system".equals(message.getRole())) {
+                continue;
+            }
+            Boolean directive = directives.get(i);
+            if (!hasCacheableContent(message)) {
+                continue;
+            }
+            if (Boolean.TRUE.equals(directive)) {
+                break;
+            }
+            if (shouldAutoCache(directive)) {
+                candidates.add(i);
+                break;
+            }
         }
         for (int i = 0; i < messages.size(); i++) {
-            if ("system".equals(messages.get(i).getRole()) && shouldAutoCache(directives.get(i))) {
+            DashScopeMessage message = messages.get(i);
+            if ("system".equals(message.getRole())
+                    && shouldAutoCache(directives.get(i))
+                    && hasCacheableContent(message)) {
                 candidates.add(i);
             }
         }
@@ -540,6 +544,17 @@ public class DashScopeChatFormatter
             setCacheControlOnContent(messages.get(index));
             markerCount++;
         }
+    }
+
+    private static boolean hasCacheableContent(DashScopeMessage message) {
+        if (message == null) {
+            return false;
+        }
+        Object content = message.getContent();
+        if (content instanceof String text) {
+            return !text.isEmpty();
+        }
+        return lastCacheableContentPart(content) != null;
     }
 
     private static boolean shouldAutoCache(Boolean directive) {

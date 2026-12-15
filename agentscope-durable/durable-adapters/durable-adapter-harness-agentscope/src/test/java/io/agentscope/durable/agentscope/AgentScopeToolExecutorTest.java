@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
@@ -35,17 +36,23 @@ import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableRuntime;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionState;
+import io.agentscope.durable.DurableTypes.OutputPage;
 import io.agentscope.durable.DurableTypes.RunStepRef;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.DurableTypes.TurnStatus;
+import io.agentscope.durable.Executor;
 import io.agentscope.durable.ToolBinding;
 import io.agentscope.durable.TransactionalSessionBackend;
+import io.agentscope.durable.worker.HandsToolResolver;
 import io.agentscope.durable.worker.TransactionalExecutionStore;
 import io.agentscope.durable.worker.WorkerRuntime;
 import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
+import io.agentscope.extensions.durable.sandbox.SandboxBindings;
+import io.agentscope.extensions.durable.sandbox.SandboxOperation;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -69,6 +76,7 @@ class AgentScopeToolExecutorTest {
                                         Map.of("value", Map.of("type", "integer"))))) {
             public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
                 calls.incrementAndGet();
+                param.getEmitter().emit(ToolResultBlock.text("abc"));
                 assertEquals("tenant", param.getRuntimeContext().getUserId());
                 assertEquals("session", param.getRuntimeContext().getSessionId());
                 var origin = param.getRuntimeContext().get("durable.origin", RunStepRef.class);
@@ -83,6 +91,83 @@ class AgentScopeToolExecutorTest {
                                 Map.of("structured", Map.of("value", 7))));
             }
         };
+    }
+
+    @Test
+    void mixedHandsOnlyResolvesSandboxResourcesForVerifiedSandboxTools() {
+        var toolkit = new Toolkit();
+        var calls = new AtomicInteger();
+        toolkit.registerAgentTool(tool(calls, false));
+        var job = AgentScopeToolExecutor.onHands(toolkit, "job", "v1", "hands");
+        var shell = SandboxOperation.EXEC.bind("shell", "v1", "hands", "Run a command");
+        var nativeExecutor =
+                new AgentScopeToolExecutor(toolkit, List.of(job), Duration.ofSeconds(1));
+        var thread = new ThreadKey(new SessionKey("tenant", "session"), "main");
+        var resources = new AtomicInteger();
+        try (var records = JdbcRecordStore.sqlite(directory.resolve("sandbox.db"));
+                var sandboxes =
+                        SandboxBindings.builder()
+                                .stateStore(records)
+                                .resolver(
+                                        binding -> {
+                                            throw new AssertionError(
+                                                    "Unexpected sandbox allocation");
+                                        })
+                                .build()) {
+            var resolve =
+                    new HandsToolResolver(
+                            Map.of(
+                                    job, request -> nativeExecutor,
+                                    shell,
+                                            request -> {
+                                                resources.incrementAndGet();
+                                                return sandboxes.executor(
+                                                        new SandboxBindings.Binding(
+                                                                "tenant",
+                                                                "session",
+                                                                "v1",
+                                                                DurableJson.value(Map.of())),
+                                                        shell);
+                                            }));
+            var ordinary =
+                    new ExecutionRequest(
+                            "id",
+                            thread,
+                            "turn",
+                            job.call("call", DurableJson.value(Map.of("value", 7))));
+            assertEquals(
+                    ExecutionState.SUCCEEDED,
+                    resolve.apply(ordinary).startExecution(ordinary).state());
+            assertEquals(1, calls.get());
+
+            var other = SandboxOperation.DOWNLOAD.bind("shell", "v1", "hands", "Download");
+            var altered =
+                    new ExecutionRequest(
+                            "id", thread, "turn", other.call("call", DurableJson.value(Map.of())));
+            assertThrows(DurableException.class, () -> resolve.apply(altered));
+            assertEquals(0, resources.get());
+
+            var request =
+                    new ExecutionRequest(
+                            "id",
+                            thread,
+                            "turn",
+                            shell.call("call", DurableJson.value(Map.of("command", "pwd"))));
+            assertTrue(resolve.apply(request).capabilities().lookupByExecutionId());
+            assertEquals(1, resources.get());
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () ->
+                            sandboxes.executor(
+                                    new SandboxBindings.Binding(
+                                            "tenant", "session", "v1", DurableJson.value(Map.of())),
+                                    job));
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () ->
+                            new AgentScopeToolExecutor(
+                                    toolkit, List.of(shell), Duration.ofSeconds(1)));
+        }
     }
 
     @Test
@@ -137,7 +222,19 @@ class AgentScopeToolExecutorTest {
                         "turn",
                         binding.call("call", DurableJson.value(Map.of("value", 7)))
                                 .withOrigin(new RunStepRef("brain-run", "brain-step")));
-        var result = executor.startExecution(request);
+        var pages = new ArrayList<OutputPage>();
+        var result =
+                executor.startExecution(
+                        request,
+                        new Executor.Preview() {
+                            public void progress(JsonNode detail) {}
+
+                            public void output(OutputPage page) {
+                                pages.add(page);
+                            }
+                        });
+        assertEquals(List.of(new OutputPage(0, 3, "YWJj", 3, false, null)), pages);
+        assertFalse(result.result().toString().contains("abc"));
         assertEquals(ExecutionState.SUCCEEDED, result.state());
         assertEquals(
                 7,

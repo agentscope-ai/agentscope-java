@@ -605,7 +605,7 @@ class McpClientManager {
                                         : presetParameters.keySet()),
                         remoteTool.outputSchema() == null
                                 ? null
-                                : new ConcurrentHashMap<>(remoteTool.outputSchema()),
+                                : new LinkedHashMap<>(remoteTool.outputSchema()),
                         wrapper,
                         null, // Preset arguments are applied by RegisteredToolFunction.
                         wrapper.getName(),

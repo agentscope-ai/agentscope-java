@@ -24,7 +24,6 @@ en_link: /dev/en/integration/ecosystem/studio
 
 ```java
 import io.agentscope.core.studio.StudioManager;
-import io.agentscope.core.studio.StudioMessageHook;
 
 // 1) 初始化 Studio 连接（HTTP + WebSocket）
 StudioManager.init()
@@ -34,16 +33,23 @@ StudioManager.init()
     .initialize()
     .block();
 
-// 2) 把 StudioMessageHook 挂到 Agent 上，自动把消息推到 Studio
+// 2) 初始化后创建的 Agent 会自动继承 Studio Hook
 ReActAgent agent = ReActAgent.builder()
     .name("Assistant")
     .model(model)
-    .hook(new StudioMessageHook(StudioManager.getClient()))
     .build();
 
 // 3) 正常调用 Agent，Studio 上会同步看到对话
 agent.call(msg).block();
 ```
+
+## 生命周期
+
+不再需要 Studio 集成时，调用 `StudioManager.shutdown()`。它会注销并停用自动消息 Hook，已有 Agent 持有的 Hook 引用也会停止转发。重新初始化会复用该 Hook，且只有最新一次初始化成功后才切换到新客户端；旧初始化不能提前启用尚未就绪的客户端，也不能关闭较新的初始化。失败或取消的初始化会释放自己创建的客户端。激活前被关闭或被新初始化取代的初始化会返回 `IllegalStateException`，而非成功完成，因此不会执行成功续接。WebSocket 握手等待期间，关闭或被新初始化取代会立即中止该尝试，无须等待网络超时；晚到的连接确认也不能将其激活。清理只释放 Studio 自己安装的 tracer；激活前取消初始化，或外部替换全局 tracer，都不会关闭该外部 tracer。
+
+`StudioWebSocketClient.close()` 会永久关闭该实例，重新连接须创建新客户端；显式关闭前仍支持自动重连。
+
+手动构造的 `StudioMessageHook` 不由 `StudioManager` 管理；使用自动注册时，不要再额外挂载一个 Hook。
 
 ## Studio 提供的能力
 
@@ -64,13 +70,12 @@ agent.call(msg).block();
 
 ## 何时关闭
 
-生产部署一般不挂这个 Hook（避免每次调用都向 Studio 写一份）。建议通过 Spring Profile 或 `@ConditionalOnProperty` 控制：
+生产部署一般不启用 Studio（避免每次调用都向 Studio 写一份）。通过配置开关控制初始化，并在构造 Agent 前等待初始化完成：
 
 ```java
-@Bean
-@ConditionalOnProperty("agentscope.studio.enabled")
-StudioMessageHook studioHook() {
+if (studioEnabled) {
     StudioManager.init().studioUrl(url).project(project).initialize().block();
-    return new StudioMessageHook(StudioManager.getClient());
 }
 ```
+
+在 Spring 中，须确保 Studio 初始化先于 Agent Bean 的构造。`ApplicationRunner` 在单例 Bean 创建后执行，此时初始化已无法让这些 Agent 继承自动 Hook。

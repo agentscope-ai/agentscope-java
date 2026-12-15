@@ -144,6 +144,10 @@ class RegisteredToolFunction {
         return new HashMap<>(presetParameters);
     }
 
+    boolean hasPresetParameter(String name) {
+        return presetParameters.containsKey(name);
+    }
+
     /**
      * Updates the preset parameters for this tool at runtime.
      *

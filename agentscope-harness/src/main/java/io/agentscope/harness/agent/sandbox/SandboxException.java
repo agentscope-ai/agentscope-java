@@ -21,7 +21,7 @@ import java.nio.file.Path;
  * Base exception for all sandbox operations.
  *
  * <p>Specialized subclasses are provided as static nested classes for common failure modes:
- * {@link SandboxConfigurationException}, {@link SandboxRuntimeException},
+ * {@link SandboxConfigurationException}, {@link SandboxNotAllocatedException}, {@link SandboxRuntimeException},
  * {@link WorkspaceStartException}, {@link WorkspaceStopException},
  * {@link ExecException}, {@link ExecTimeoutException}, {@link SnapshotException}.
  */
@@ -89,6 +89,24 @@ public class SandboxException extends RuntimeException {
     }
 
     // ---- Specialized subclasses ----
+
+    /**
+     * The backend's owned state records no backing allocation, so the manager may create one
+     * even under {@link SandboxReleasePolicy#RETAIN}. Only use this when the resource identity is
+     * absent, such as after successful deletion; never for an unknown create outcome, a remote
+     * lookup failure (including HTTP 404), or an unreachable retained resource.
+     */
+    public static class SandboxNotAllocatedException extends SandboxConfigurationException {
+
+        /**
+         * Creates an exception for an owned state with no backing allocation.
+         *
+         * @param message description of the unallocated state
+         */
+        public SandboxNotAllocatedException(String message) {
+            super(message);
+        }
+    }
 
     /**
      * Thrown when sandbox configuration is invalid or missing (e.g. no client configured).

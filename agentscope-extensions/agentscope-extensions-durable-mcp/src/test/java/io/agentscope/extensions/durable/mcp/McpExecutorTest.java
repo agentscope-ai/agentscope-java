@@ -18,6 +18,7 @@ package io.agentscope.extensions.durable.mcp;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
@@ -28,6 +29,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.agentscope.core.tool.mcp.McpClientWrapper;
+import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionState;
@@ -36,11 +38,77 @@ import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.DurableTypes.ToolCall;
 import io.modelcontextprotocol.spec.McpSchema;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import reactor.core.publisher.Mono;
 
 class McpExecutorTest {
+    @Test
+    void pooledToolChecksBindingBeforeBorrowingAndForwardsArgumentsToItsRemoteName() {
+        var descriptor =
+                McpSchema.Tool.builder(
+                                "get_diff",
+                                Map.of(
+                                        "type",
+                                        "object",
+                                        "properties",
+                                        Map.of("branch", Map.of("type", "string")),
+                                        "required",
+                                        List.of("branch")))
+                        .build();
+        var binding =
+                McpExecutor.binding(
+                        "review_diff",
+                        "v1",
+                        "hands",
+                        DurableJson.value(Map.of("name", "git")),
+                        descriptor,
+                        List.of(descriptor));
+        var client = mock(McpClientWrapper.class);
+        when(client.isInitialized()).thenReturn(true);
+        when(client.listTools()).thenReturn(Mono.just(List.of(descriptor)));
+        var args = Map.of("branch", "main");
+        when(client.callTool("get_diff", Map.of("branch", "main"), null))
+                .thenReturn(
+                        Mono.just(
+                                DurableJson.convert(
+                                        DurableJson.parse(
+                                                """
+                                                {"content":[{"type":"text","text":"change"}],"isError":false}
+                                                """),
+                                        McpSchema.CallToolResult.class)));
+        var thread = new ThreadKey(new SessionKey("tenant", "session"), "main");
+        var borrows = new AtomicInteger();
+        try (var pool = new McpConnections(1, Duration.ofMinutes(1), ignored -> client)) {
+            var executor =
+                    McpExecutor.pooled(
+                            binding,
+                            request -> {
+                                borrows.incrementAndGet();
+                                return pool.borrow("tenant/git", DurableJson.value(Map.of()));
+                            },
+                            Duration.ofSeconds(1));
+            var wrong =
+                    new ExecutionRequest(
+                            "id",
+                            thread,
+                            "turn",
+                            binding.route("other").call("call", DurableJson.value(args)));
+            assertThrows(DurableException.class, () -> executor.startExecution(wrong));
+            assertEquals(0, borrows.get());
+
+            var request =
+                    new ExecutionRequest(
+                            "id", thread, "turn", binding.call("call", DurableJson.value(args)));
+            assertEquals(ExecutionState.SUCCEEDED, executor.startExecution(request).state());
+            verify(client).callTool("get_diff", Map.of("branch", "main"), null);
+            assertEquals(1, borrows.get());
+            assertEquals(0, pool.status().borrowed());
+        }
+    }
+
     @Test
     void metadataPermissionAndRawStructuredResultsArePreservedWithoutUnsafeRetry() {
         var client = mock(McpClientWrapper.class);

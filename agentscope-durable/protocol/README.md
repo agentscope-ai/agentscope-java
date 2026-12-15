@@ -24,7 +24,7 @@ Historical development formats are not migrated or supported through fallback pa
 
 See the [library README](../README.md) for modules, assembly, and build instructions,
 and the [examples](../../agentscope-examples/durable/README.md) for runnable applications.
-The [Java usage guide](../../docs/dev/en/docs/harness/durable.md) explains task controls,
+The [Java usage guide](../../docs/dev/en/docs/durable/index.md) explains task controls,
 deployment choices and recovery limits.
 
 ## Authoritative files and packaging
@@ -55,7 +55,7 @@ not prove that a commit, cancellation, or replay is correct.
 | Backend | Durable facts, admission, leases, atomic commits, checkpoints, and replay | `SessionBackend`; `Endpoint.BACKEND` |
 | Native Harness | Interpretation and restoration of native agent state | `HarnessAdapter` |
 | Executor | Independently queryable side effects, cancellation, and output | `Executor`; `Endpoint.EXECUTOR` |
-| Queued Brain–Hands transport | Immutable execution commands and result/output delivery | `ExecutionMessages`, `QueuedExecutor`, and Worker components |
+| Queued Brain–Hands transport | Immutable execution commands and decision delivery | `ExecutionMessages`, `QueuedExecutor`, and Worker components |
 
 `DurableTypes` defines execution and storage records. `DurableMessages` defines
 typed Input, Message, Content, Source, and Artifact records. `DurableProtocol`
@@ -210,6 +210,9 @@ common envelope; consult `userRequest` and the operation-specific definitions in
 | `listSessions` | `namespace, cursor, limit`; returns SessionPage |
 | `createThread` | `session, threadId, definition`; returns ThreadView with pinned versions |
 | `getThread / closeThread` | `session, threadId`; returns ThreadView |
+| `getThreadState` | `session, threadId, name` returns the value, schema version and revision of a Thread-owned state key, or null before its first write |
+| `getUsage` | `session` with optional nested `threadId`, `turnId` and `runId` returns observed calls, provider attempts and token counts by model and purpose, plus independent tool reports |
+| `getTaskGraph` | `session, threadId, turnId` returns the Turn's blockers, Runs, Steps, model calls, tool ownership, applications and delegation links at one snapshot |
 | `listThreads` | `session, cursor, limit`; returns ThreadPage |
 | `submit` | `session, threadId, requestId, input`; returns TurnReceipt |
 | `getTurn / listTurns` | Thread scope plus `turnId` or `cursor, limit`; returns TurnView or TurnPage |
@@ -218,9 +221,10 @@ common envelope; consult `userRequest` and the operation-specific definitions in
 | `getStep / listSteps` | Thread/Turn/Run scope plus `stepId` or pagination; returns StepView or StepPage |
 | `getModelCall / listModelCalls` | Thread/Turn/Run scope plus `modelCallId` or nullable `stepId, cursor, limit`; returns model-call diagnostics |
 | `control` | `session, threadId, command`; returns a CommandReceipt |
-| `interactions` | `session, threadId, turnId`; returns pending interactions |
+| `interactions` | `session, threadId, turnId` and optional `answerableOnly`. Returns pending interactions or only requests open to a manual reply when true |
 | `snapshot / events` | `session` and optional `filter`; events also takes `cursor, limit` |
 | `checkpoints` | `session, threadId, after, limit`; lists checkpoint metadata |
+| `checkpointHistory` | `session, threadId, after, limit`. Returns metadata, settlement, and eligibility on this host |
 | `restore` | `session, threadId, position, expectedPosition, requestId`; returns CommitReceipt |
 | `fork` | `session, threadId, position, target, requestId`; returns the target ThreadView |
 | `forkSession` | `session, threadId, position, target (SessionKey), requestId`; atomically creates the destination and returns its SessionView |
@@ -236,6 +240,15 @@ request does not prove that a dispatched side effect stopped. Pause preserves
 in-flight Hands work and durable results; resume checks the original waiting
 conditions again. See the [public interaction contract](public-interaction-contract.en.md)
 for state preconditions and race semantics.
+
+A reply awaiting application stays pending. The answerable view excludes that
+request until the reply is withdrawn and never includes automatic work. The
+Backend rechecks availability when a client submits a reply.
+
+Checkpoint history uses the same exclusive position cursor as `checkpoints`.
+The Backend reads the seal and checks the binding and delegation policy. The
+public host also checks for a registered restorer. A `CANDIDATE` still needs
+native validation. A terminal commit can seal the last position in place.
 
 Restore and fork require valid, settled checkpoints and compatible bindings.
 Fork inherits the source binding and stays within the same namespace. A
@@ -261,12 +274,15 @@ private state and execution authority and must not be exposed as public user RPC
 | `pendingInputs` | Reads lease controls and unapplied user input signals in one snapshot |
 | `prepareRun / run / runs / step / steps` | Prepare native invocations and read invocation history |
 | `modelCall / modelCalls` | Read model-call provenance and usage |
+| `taskGraph` | Read the current Turn graph, including dependencies and blockers, at one revision. |
+| `threadState` | Read a versioned business value by Thread and key. |
+| `usage` | Read scoped model totals and breakdowns. Set `includeTools` to include reported tool usage. |
 | `frame / journal` | Read private recovery state under a lease |
 | `commit / receipt / recordFailure` | Atomically commit progress, resolve commit receipts, and record recovery failures |
 | `execution / beginDispatch / acceptResult / acceptExecutionEvent` | Read persisted intent, fence dispatch, and accept execution results/events |
 | `delegate / delegation / cancelDelegation` | Atomically admit child work, retain its mapping, and persist cancellation |
 | `snapshot / events / pruneEvents` | Read public projections and replay, or prune retained events |
-| `checkpoints / checkpoint / checkpointJournal / checkpointResources / restore` | Inspect and restore retained recovery boundaries |
+| `checkpoints / checkpointHistory / checkpoint / checkpointJournal / checkpointResources / restore` | Inspect and restore retained recovery boundaries |
 | `resource` | Resolve recovery resources under fenced access |
 | `putObject / readObject / invokeObject` | Transfer private objects and invoke referenced request envelopes |
 
@@ -283,6 +299,16 @@ local-host durable storage; PostgreSQL supports shared storage across hosts.
 `HttpSessionBackend` forwards the server's guarantees. Custom RecordStores must
 declare persistence and sharing explicitly.
 
+A Harness advertises `features.supplementalInputs` and `features.modelAccounting`.
+Execution hosts pass those flags with `claim`. The Backend pins them when it
+activates the Turn, so an API-only host can reject unsupported steering, injection
+and queue conversion before writing input. The five-argument Java capabilities
+constructor defaults both flags to false. Custom adapters must opt in only if they
+consume those inputs or enforce model budgets and record calls respectively.
+A host lacking model accounting rejects Turn model limits before execution and
+marks usage totals incomplete. Upgrade the Backend before sending claims with
+these fields. Legacy claims carry no feature declaration.
+
 ## Commits and recovery
 
 A Backend commit carries `commitId`, `expectedRevision`, structured Run/Step
@@ -298,6 +324,15 @@ An active invocation requires an application position; host settlement outside
 an invocation uses null. Result acceptance and native application are separate
 facts, and application may occur in a later Run.
 
+A recoverable Agent tool stores its private continuation in `Frame.toolPhases`,
+keyed by the original call ID. Optional `Commit.changes` associates local tool
+decisions with revision-checked Thread state writes. A stage can consume a signal
+or apply a terminal child executor result in the same transaction. The child
+intent carries `parentCallId`. Its application outside a native Run can use the
+parent's committed tool checkpoint as recovery evidence. Tool phase updates
+publish the phase and wait condition. The `x.state.changed` notification publishes
+only the state key, schema version and revision.
+
 A non-null checkpoint is bound by `Frame.checkpointMetadata` to schema version
 `1`, Harness, definition version, state version, a decimal-string position, and
 its canonical digest. The position advances only when native state changes.
@@ -309,7 +344,7 @@ AgentScope declares `TOOL_BOUNDARY` recovery and `DELTA` event delivery.
 Recovery operates on native journal boundaries, not on a serialized Java stack.
 Private Frames and native checkpoints never appear in public snapshots.
 
-The current Java transactional Session layout is format **27**. The Model Worker
+The current Java transactional Session layout is format **30**. The Model Worker
 ledger uses format **1**. These are internal storage formats distinct from the
 `durable.v1` wire version. A Model Worker publishes its terminal outcome and the
 complete result locator in the same commit as the Thread ready condition.
@@ -405,21 +440,27 @@ approved calls from the same action going to the same Hands route. Its `batchId`
 is the canonical hash of the request array. Each child keeps its original request
 and execution identity. Hands validates and authorizes the whole envelope, then
 admits each child to its ledger before acknowledging the message. Redelivery
-reuses admitted children. When preparing the envelope for publication, Brain
+reuses admitted children. Brain retries an unconfirmed send with the same
+execution identities. Once the broker confirms publication, subsequent delivery
+attempts belong to the broker. After admission, Hands recovers pending work from its ledger.
+When preparing the envelope for publication, Brain
 omits children with a staged cancellation and sends their individual `CANCEL` commands.
 
-The control Topic carries individual `CANCEL` and `QUERY` commands.
-`ExecutionMessages` validates schema, canonical identity, and request digest.
-Individual command IDs derive from request digest, command kind, and replay position.
+The control Topic carries individual `CANCEL` commands. Brain persists and sends
+each cancellation until its broker confirmation is recorded. `ExecutionMessages`
+validates schema, canonical identity, and request digest. Individual command IDs
+derive from request digest and kind.
 
-Events carry a positive safe-integer source sequence and either output or an
-execution result. Event IDs derive from request digest and sequence. Events are
-immutable: receivers persist out-of-order events but apply only a contiguous
-prefix. `QUERY` requests replay after the acknowledged source sequence; it never
-creates work. Delivery need not be FIFO.
+Events carry a positive safe-integer source sequence and a terminal outcome or an
+UNKNOWN decision requiring evidence. Event IDs derive from request digest and sequence. Events are
+immutable. Hands publishes pending events until the broker confirms the send.
+Brain persists out-of-order events, applies only a contiguous prefix, and confirms
+broker deliveries after inbox persistence and SessionBackend acceptance. The
+consumer group's dead-letter handling can redrive exhausted deliveries using
+the original message identity.
 
 Cancel-before-execute persists a cancellation tombstone. `NOT_FOUND` is not an
-event outcome. Queued output must be sealed before the terminal result is applied.
+event outcome. Live output and progress are optional previews. A terminal result may reference a separately retained artifact.
 Hands source sequences are not public SSE cursors.
 
 ### MCP recovery
@@ -460,6 +501,11 @@ leave the outcome unconfirmed. `NOT_FOUND` permits another start only under the
 frozen idempotent-start guarantee. Pending cancellation remains `PENDING` or
 `RUNNING` until the provider confirms a terminal outcome.
 
+Once a provider has issued a handle, recovery preserves it through missing or
+uncertain lookups and only queries or cancels that admitted operation. Without a
+handle, repeated admission still requires an idempotent provider using the
+original execution ID. Provider-side idempotency must span Hands processes.
+
 ### Verified UNKNOWN reconciliation
 
 `executionReconciliation` carries a stable request ID, a terminal ExecutionResult,
@@ -467,9 +513,15 @@ and an evidence reference. This is a host operations contract. The host verifies
 the external fact and authorizes the operator, claims the original execution with
 `ExecutionStore.claim(request, owner, lease)`, then calls `reconcile(work, command)`.
 
+The transactional Hands ledger stops automatic starts and queries after its
+admission-time limit of consecutive UNKNOWN observations (default eight).
+It retains the uncertain result and pending result publications. An exact
+operator claim still observes the active lease fence. The first cancellation
+opens a separate observation budget; redelivering that cancellation cannot
+reset it again.
+
 Only `UNKNOWN` can be settled through this path. Audit evidence, outcome, and
-outbox commit together; missing output receives an explicit terminal gap before
-the result. Identical request ID/content is idempotent; changed content conflicts.
+outbox commit together. Recovery can deliver the verified result independently of display output. Identical request ID/content is idempotent; changed content conflicts.
 After an uncertain reply, query `reconciliation(request, requestId)`. Evidence
 references remain private to the Hands ledger. Result delivery and native
 application continue through their normal paths.
@@ -490,11 +542,11 @@ mvn -T1 -f agentscope-durable/pom.xml -pl durable-runtime -am spotless:check
 
 The Surefire option allows upstream modules without the named tests to participate;
 confirm that both named test classes actually run. For HTTP boundaries and public
-operations, run the existing HTTP extension tests:
+operations, run the HTTP contract tests in the AgentScope adapter module:
 
 ```bash
 mvn -T1 -f agentscope-durable/pom.xml -Pdurable-standalone \
-  -pl :agentscope-extensions-durable-http -am test
+  -pl :agentscope-durable-adapter-harness-agentscope -am test
 ```
 
 For the broader Durable build and isolated dependency check, use the

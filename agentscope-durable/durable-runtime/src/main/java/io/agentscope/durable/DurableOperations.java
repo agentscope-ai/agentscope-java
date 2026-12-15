@@ -38,6 +38,9 @@ final class DurableOperations {
                     "listSessions",
                     "closeSession",
                     "createThread",
+                    "getUsage",
+                    "getTaskGraph",
+                    "getThreadState",
                     "getThread",
                     "listThreads",
                     "closeThread",
@@ -45,7 +48,6 @@ final class DurableOperations {
                     "history",
                     "submit",
                     "getToolExecution",
-                    "toolOutput",
                     "editQueuedInput",
                     "convertQueuedToSteer",
                     "getTurn",
@@ -66,6 +68,7 @@ final class DurableOperations {
                     "events",
                     "eventsBefore",
                     "checkpoints",
+                    "checkpointHistory",
                     "restore",
                     "fork",
                     "forkSession");
@@ -99,6 +102,15 @@ final class DurableOperations {
                                     new ThreadSpec(
                                             thread,
                                             runtime.binding(key, p.path("definition").asText())));
+                    case "getUsage" ->
+                            backend.usage(
+                                    key,
+                                    text(p, "threadId"),
+                                    text(p, "turnId"),
+                                    text(p, "runId"),
+                                    true);
+                    case "getTaskGraph" -> backend.taskGraph(thread, text(p, "turnId"));
+                    case "getThreadState" -> backend.threadState(thread, text(p, "name"));
                     case "getThread" -> backend.thread(thread);
                     case "listThreads" ->
                             backend.threads(key, text(p, "cursor"), p.path("limit").asInt());
@@ -112,12 +124,6 @@ final class DurableOperations {
                             backend.turns(thread, text(p, "cursor"), p.path("limit").asInt());
                     case "history" ->
                             backend.history(thread, text(p, "cursor"), p.path("limit").asInt());
-                    case "toolOutput" ->
-                            backend.toolOutput(
-                                    thread,
-                                    text(p, "turnId"),
-                                    text(p, "executionId"),
-                                    p.path("offset").asLong());
                     case "getToolExecution" ->
                             backend.toolExecution(
                                     thread,
@@ -199,7 +205,11 @@ final class DurableOperations {
                     case "cancelActiveTurns" ->
                             backend.cancelActiveTurns(
                                     key, text(p, "requestId"), text(p, "threadId"));
-                    case "interactions" -> backend.interactions(thread, p.path("turnId").asText());
+                    case "interactions" ->
+                            p.path("answerableOnly").asBoolean()
+                                    ? backend.answerableInteractions(
+                                            thread, p.path("turnId").asText())
+                                    : backend.interactions(thread, p.path("turnId").asText());
                     case "snapshot" -> {
                         var selector = filter(key, p);
                         var scope = selector.threadId();
@@ -229,6 +239,9 @@ final class DurableOperations {
                                         : backend.eventsBefore(
                                                 new ThreadKey(key, scope), cursor, limit));
                     }
+                    case "checkpointHistory" ->
+                            runtime.checkpointHistory(
+                                    thread, p.path("after").asLong(), p.path("limit").asInt());
                     case "checkpoints" ->
                             backend.checkpoints(
                                     thread, p.path("after").asLong(), p.path("limit").asInt());
