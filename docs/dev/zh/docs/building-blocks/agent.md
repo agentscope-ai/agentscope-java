@@ -328,7 +328,7 @@ if (replyError.type() == ErrorType.RATE_LIMIT) {
 ```
 
 - **稳定的 `ErrorType` 分类键（小写 JSON 值）**：`AUTHENTICATION`（`authentication`，401）、`PERMISSION`（`permission`，403）、`RATE_LIMIT`（`rate_limit`，429）、`INVALID_REQUEST`（`invalid_request`，400/404/422 及其他 4xx）、`UPSTREAM`（`upstream`，5xx）、`CONNECTION`（`connection`，无 HTTP 状态码的网络/超时/传输故障）、`INTERNAL`（`internal`，`DeveloperOrientedException`）、`SETUP`（`setup`，`classifySetup` 对未识别准备阶段错误的兜底）和 `UNKNOWN`（`unknown`，默认兜底）。
-- **无 Provider SDK 依赖的异常链探测**：`ErrorClassifier` 带防环地遍历主 cause 链、`CompositeAgentException` 成员和 suppressed 异常（主因优先于次要清理异常），提取跨核心层与第三方 SDK 异常的 HTTP 状态码（`400`–`599`）及网络/传输故障。
+- **无 Provider SDK 依赖的异常链探测**：`ErrorClassifier` 遍历异常链，检测 HTTP 状态码（`400`–`599`）和网络传输故障，并防止循环引用。`CompositeAgentException` 和 Reactor 聚合异常的成员都视为主因。只有主因无法分类时，才会检查通过 `addSuppressed` 附加的清理异常。
 - **固定安全提示与原始异常边界**：`ErrorClassifier.classify(...)` 与 `ErrorClassifier.classifySetup(...)` 仅返回按 `ErrorType` 预置的固定通用文案，不会复制原始 `Throwable.getMessage()`，避免凭据、内部地址或堆栈泄漏；直接调用 `new ErrorInfo(type, message)` 不会对调用方传入的任意字符串做清洗。
 - **受众异常基类**：`DeveloperOrientedException` 用于面向开发者的框架/契约异常（在无更高优先级 HTTP 状态码或连接错误时归类为 `INTERNAL`）；`AgentOrientedException` 用于面向 Agent 运行时自恢复的异常，与工具层的 `ToolErrorKind` 保持正交。
 

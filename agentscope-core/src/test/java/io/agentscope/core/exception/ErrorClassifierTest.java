@@ -30,7 +30,14 @@ import io.agentscope.core.model.transport.JdkHttpTransport;
 import io.agentscope.core.model.transport.ReactorNettyHttpTransport;
 import io.agentscope.core.model.transport.websocket.WebSocketTransportException;
 import io.agentscope.core.tool.mcp.McpClientBuilder;
+import io.fabric8.kubernetes.api.model.StatusBuilder;
+import io.fabric8.kubernetes.client.KubernetesClientException;
+import io.netty.handler.codec.http.DefaultHttpResponse;
+import io.netty.handler.codec.http.HttpResponseStatus;
+import io.netty.handler.codec.http.HttpVersion;
+import io.netty.handler.codec.http.websocketx.WebSocketClientHandshakeException;
 import java.net.ConnectException;
+import java.net.HttpRetryException;
 import java.net.InetSocketAddress;
 import java.net.MalformedURLException;
 import java.net.SocketTimeoutException;
@@ -55,6 +62,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLSession;
+import org.apache.http.NoHttpResponseException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -205,6 +213,30 @@ class ErrorClassifierTest {
                                 new BooleanStatusMethodException(
                                         new StubModelHttpException("429", 429)))
                         .type());
+    }
+
+    @Test
+    void readsHttpRetryResponseCode() {
+        HttpRetryException failure = new HttpRetryException("authentication required", 401);
+        assertEquals(ErrorType.AUTHENTICATION, ErrorClassifier.classify(failure).type());
+    }
+
+    @Test
+    void readsCodesOnStatusObjectsWithoutTreatingBusinessCodesAsHttp() {
+        var response = new DefaultHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.FORBIDDEN);
+        var handshake = new WebSocketClientHandshakeException("denied", response);
+        assertEquals(ErrorType.PERMISSION, ErrorClassifier.classify(handshake).type());
+
+        var status = new StatusBuilder().withCode(429).build();
+        var limited = new KubernetesClientException("limited", 429, status);
+        assertEquals(ErrorType.RATE_LIMIT, ErrorClassifier.classifySetup(limited).type());
+
+        class BusinessFailure extends RuntimeException {
+            public int getCode() {
+                return 429;
+            }
+        }
+        assertEquals(ErrorType.UNKNOWN, ErrorClassifier.classify(new BusinessFailure()).type());
     }
 
     @Test
@@ -366,6 +398,18 @@ class ErrorClassifierTest {
     }
 
     @Test
+    void continuesToTheCauseWhenAModelStatusAccessorFails() {
+        class ProviderFailure extends RuntimeException implements ModelHttpException {
+            @Override
+            public Integer getStatusCode() {
+                throw new IllegalStateException("broken provider getter");
+            }
+        }
+        Throwable failure = new ProviderFailure().initCause(new StubModelHttpException("401", 401));
+        assertEquals(ErrorType.AUTHENTICATION, ErrorClassifier.classify(failure).type());
+    }
+
+    @Test
     void classifiesStandardNetworkAndTimeoutExceptions() {
         List<Throwable> networkErrors =
                 List.of(
@@ -385,6 +429,9 @@ class ErrorClassifierTest {
 
     @Test
     void classifiesProviderTransportExceptionClassNamesAcrossHierarchy() {
+        assertEquals(
+                ErrorType.CONNECTION,
+                ErrorClassifier.classifySetup(new NoHttpResponseException("no response")).type());
         assertEquals(
                 ErrorType.CONNECTION, ErrorClassifier.classify(new APIConnectionError()).type());
         assertEquals(
@@ -504,6 +551,20 @@ class ErrorClassifierTest {
             deep = new RuntimeException("layer-" + i, deep);
         }
         assertEquals(ErrorType.RATE_LIMIT, ErrorClassifier.classify(deep).type());
+    }
+
+    @Test
+    void reactorPeersArePrimaryEvenWhenTheWrapperHasASuppressedSaveFailure() {
+        Throwable peers =
+                Exceptions.multiple(new RuntimeException(), new StubModelHttpException("401", 401));
+        ModelException failure = new ModelException("model failed", peers);
+        failure.addSuppressed(new HttpTransportException("state save failed", 500, ""));
+
+        assertEquals(ErrorType.AUTHENTICATION, ErrorClassifier.classify(failure).type());
+        assertEquals(
+                ErrorType.AUTHENTICATION,
+                ErrorClassifier.classifySetup(new DeveloperOrientedException("wrapped", peers))
+                        .type());
     }
 
     @Test
