@@ -139,7 +139,7 @@ class ResponsesClientToolSearchTest {
                         .asResponse()
                         .get(1)
                         .asToolSearchOutput()
-                        .tools()
+                        .toolsOrThrow()
                         .get(0)
                         .asFunction()
                         .strict()
@@ -154,8 +154,8 @@ class ResponsesClientToolSearchTest {
         assertEquals(JsonValue.from(Map.of("query", "order")), restoredCall._arguments());
         var output = history.get(1).asToolSearchOutput();
         assertEquals("search_call", output.callId().orElseThrow());
-        assertEquals("get_order", output.tools().get(0).asFunction().name());
-        assertEquals(true, output.tools().get(0).asFunction().deferLoading().orElseThrow());
+        assertEquals("get_order", output.toolsOrThrow().get(0).asFunction().nameOrThrow());
+        assertEquals(true, output.toolsOrThrow().get(0).asFunction().deferLoading().orElseThrow());
         var multiHistory = new ResponsesMultiAgentFormatter().formatHistory(messages);
         assertTrue(multiHistory.get(1).isToolSearchOutput());
     }
@@ -171,7 +171,7 @@ class ResponsesClientToolSearchTest {
                                 AssistantMessage.builder().content(use).build(),
                                 ToolResultMessage.builder().content(error).build()));
         assertTrue(history.get(1).isToolSearchOutput());
-        assertTrue(history.get(1).asToolSearchOutput().tools().isEmpty());
+        assertTrue(history.get(1).asToolSearchOutput().toolsOrThrow().isEmpty());
     }
 
     @Test
@@ -274,10 +274,10 @@ class ResponsesClientToolSearchTest {
                         .anyMatch(
                                 item ->
                                         item.asToolSearchOutput()
-                                                .tools()
+                                                .toolsOrThrow()
                                                 .get(0)
                                                 .asFunction()
-                                                .name()
+                                                .nameOrThrow()
                                                 .equals("get_order")));
     }
 }

@@ -102,6 +102,7 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
     private final CompactionConfig config;
     private final LearnedContextWindows learnedWindows;
     private final boolean memoryEnabled;
+    private final String flushPrompt;
     private final ThreadJournalStore recoveryJournal;
     private final String journalAgentId;
 
@@ -125,7 +126,29 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
             CompactionConfig config,
             LearnedContextWindows learnedWindows,
             boolean memoryEnabled) {
-        this(workspaceManager, model, config, learnedWindows, memoryEnabled, null, null);
+        this(workspaceManager, model, config, learnedWindows, memoryEnabled, null, null, null);
+    }
+
+    /**
+     * @param flushPrompt system prompt for pre-compaction memory extraction; {@code null} uses
+     *     {@link MemoryFlushManager#DEFAULT_FLUSH_PROMPT}
+     */
+    public CompactionMiddleware(
+            WorkspaceManager workspaceManager,
+            Model model,
+            CompactionConfig config,
+            LearnedContextWindows learnedWindows,
+            boolean memoryEnabled,
+            String flushPrompt) {
+        this(
+                workspaceManager,
+                model,
+                config,
+                learnedWindows,
+                memoryEnabled,
+                flushPrompt,
+                null,
+                null);
     }
 
     /** Uses the Harness thread journal to verify recoverability before truncating history. */
@@ -137,11 +160,32 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
             boolean memoryEnabled,
             ThreadJournalStore recoveryJournal,
             String journalAgentId) {
+        this(
+                workspaceManager,
+                model,
+                config,
+                learnedWindows,
+                memoryEnabled,
+                null,
+                recoveryJournal,
+                journalAgentId);
+    }
+
+    public CompactionMiddleware(
+            WorkspaceManager workspaceManager,
+            Model model,
+            CompactionConfig config,
+            LearnedContextWindows learnedWindows,
+            boolean memoryEnabled,
+            String flushPrompt,
+            ThreadJournalStore recoveryJournal,
+            String journalAgentId) {
         this.workspaceManager = workspaceManager;
         this.model = model;
         this.config = config;
         this.learnedWindows = learnedWindows;
         this.memoryEnabled = memoryEnabled;
+        this.flushPrompt = flushPrompt;
         this.recoveryJournal = recoveryJournal;
         this.journalAgentId = journalAgentId;
     }
@@ -275,6 +319,7 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                                                             .build(),
                                                     learnedWindows,
                                                     memoryEnabled,
+                                                    flushPrompt,
                                                     recoveryJournal,
                                                     journalAgentId);
                                     return forced.prepareCandidate(
@@ -462,7 +507,8 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                             new ConversationCompactor(
                                     compactModel,
                                     memoryEnabled
-                                            ? new MemoryFlushManager(workspaceManager, compactModel)
+                                            ? new MemoryFlushManager(
+                                                    workspaceManager, compactModel, flushPrompt)
                                             : null,
                                     tokenCounter,
                                     toolResultTokenCounter,
