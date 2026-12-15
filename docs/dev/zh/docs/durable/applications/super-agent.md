@@ -4,15 +4,25 @@ description: "让主 Agent 在一段对话中分派工作、接收补充要求�
 en_link: /dev/en/docs/durable/applications/super-agent
 ---
 
-商户报了一张工单 **CS-0317**。系统有 1,001 笔订单，导出的 CSV 却只有 1,000 行。客服希望马上开始调查，财务稍后又补充了要求，修复后必须保留原表头和列顺序。用户只想跟进一张工单，调查、修复和评审却需要不同的工具、上下文和权限。
-
 **Super Agent 让一个主 Agent 对用户负责，多个子 Agent 围绕同一目标分工。** 主 Agent（Router）在主 Thread 维护目标、约束和验收条件。子 Agent（Worker）在各自的 Thread 中工作，向主 Agent 交回结论、证据和产物引用。Harness 决定怎样分工和汇总，Durable 保存委派关系、每项工作的进度和结果的去向。
 
-![用户与主 Thread 对话，Router 通过 Durable Runtime 向两个子 Thread 委派任务，完成通知返回主 Thread。](/imgs/durable-applications/super-agent-zh.svg)
+![主 Agent 将任务委派给同一 Session 的两个子 Thread。Durable 记录父子 Turn 的关系，向主 Thread 交付结果或完成通知。](/imgs/durable-applications/super-agent-zh.svg)
 
-图中展示同一 Session 内的异步委派。每个 Thread 有独立的上下文和 Turn 队列。一个 Turn 内的多轮推理和普通工具调用仍在原 Thread 中完成。这里的 Worker 是能独立推理的子 Agent，它也可以把工具交给 [Hands](/dev/zh/docs/durable/deployment/brain-and-hands) 执行。
+图中展示同一 Session 内的委派关系。主 Agent 可以在当前 Turn 等待子任务结果，也可以先答复用户，在后台任务完成后接收通知。每个 Thread 有独立的上下文和 Turn 队列。一个 Turn 内的多轮推理和普通工具调用仍在原 Thread 中完成。这里的 Worker 是能独立推理的子 Agent，它也可以把工具交给 [Hands](/dev/zh/docs/durable/deployment/brain-and-hands) 执行。
+
+## 在哪里使用多 Agent 协作
+
+| 运行方式 | 如何分派 | 如何跟进 |
+| --- | --- | --- |
+| [Personal Agent 本机模式](/dev/zh/docs/durable/applications/personal-agent/local) | 在助手配置的 `workers` 中定义角色。离线模型可用 `/delegate` 委派 | `tasks` 查看子 Thread 进度，`inbox --pending` 汇总各会话待办 |
+| [Managed Agents](/dev/zh/docs/durable/applications/managed-agents) | 发布团队角色。主 Agent 可以并行调用角色工具，或用 `start_job` 启动后台任务 | 在 Web Chat 或 CLI 查看任务树。平台用子 Session 承载角色工作，后台任务完成后在原会话排入汇报 Turn |
+| 直接使用 Durable SDK | 由应用创建子 Thread，选择等待结果或接收通知 | 根据父子关系查询、取消和汇总，下面的示例展示这种方式 |
+
+取消时需要区分两类工作。托管平台上，取消父 Turn 会向正在等待的角色调用传播。已经独立启动的后台任务需要单独取消。
 
 ## 运行工单示例
+
+商户报了一张工单 **CS-0317**。系统有 1,001 笔订单，导出的 CSV 却只有 1,000 行。客服希望马上开始调查，财务稍后又补充了要求，修复后必须保留原表头和列顺序。用户只想跟进一张工单，调查、修复和评审却需要不同的工具、上下文和权限。
 
 在仓库根目录执行以下命令。示例使用 JDK 17+、Maven、离线模型和本地 SQLite。
 
@@ -41,7 +51,7 @@ bash agentscope-examples/super-agent/run.sh
 | 本轮必须拿到核查结论才能回答 | 用 `DelegationExecutor` 进行持久子委派 | 唤醒原父 Turn，把结果交回原工具调用 | 取消父 Turn 会请求取消对应子 Turn |
 | 调查可以持续数小时，用户还要继续对话 | 用 `SubagentDeclaration.async` 声明 Worker，由 Router 调用 `start_job` | 父 Turn 可以先结束。通知回到原父 Thread，空闲时可按策略新建汇报 Turn | 已受理的 Job 独立运行，停止它需单独取消 |
 
-**先决定本轮是否依赖结果，再选择子 Agent 部署在哪里。** 工单示例使用后台 Job。评审团队如果已有自己的 Durable 服务，可以把评审角色换成[远端子 Agent](#远端子-agent-job)，主会话仍按 Job 跟进。
+**先决定本轮是否依赖结果，再选择子 Agent 部署在哪里。** 工单示例使用后台 Job。评审团队如果已有内嵌 `DurableRuntime` 的应用，可以把评审角色换成[远端子 Agent](#远端子-agent-job)，主会话仍按 Job 跟进。
 
 ## 独立运行的 Job
 
@@ -125,11 +135,7 @@ Worker 默认收到委派任务。`.includeParentContext(true)` 额外附带最�
 ```java
 var parent = AgentScopeAdapter.forHarness(parentFactory, Map.of("check_export", "checks"));
 var binding = new ThreadBinding("verify", "v1", AgentScopeCheckpointCodec.STATE_VERSION);
-var checks = new DelegationExecutor(backend, request -> {
-    var child = new ThreadSpec(DelegationExecutor.childThread(request), binding);
-    var task = request.call().arguments().required("task").asText();
-    return new DelegationTarget(child, DurableJson.value(DurableMessages.Input.text(task)));
-});
+var checks = AgentScopeAdapter.isolatedChild(backend, binding, 1);
 
 var runtime = DurableRuntime.builder().backend(backend)
         .harness("support", "v1", parent)
@@ -139,7 +145,9 @@ var runtime = DurableRuntime.builder().backend(backend)
 runtime.start();
 ```
 
-这里把工具参数中的 `task` 转成 AgentScope 子 Agent 能接收的消息。默认的 `DelegationExecutor.isolated(...)` 会原样传递整个工具参数对象，普通的 `{"task":"..."}` 不符合 AgentScope 的消息格式。
+`isolatedChild` 把 `{"task":"核查导出结果"}` 转成子 Agent 的文本消息，也接受非空白文本或完整的 `DurableMessages.Input`。第三个参数是最大委派深度，`1` 允许父 Agent 委派一层。输入不符合约定时，工具在创建子 Thread 前失败。重试已受理的调用时，框架复用已创建的子 Turn。
+
+如果工具参数还包含其他业务字段，用 `DelegationExecutor.isolated(backend, binding, maxDepth, mapper)` 将冻结的 `ExecutionRequest` 转成子 Agent 需要的 JSON。映射函数应当无副作用，同一输入始终产生同一结果。三参数的 `DelegationExecutor.isolated` 保留原始参数，适合直接读取业务对象的子适配器。
 
 `childThread(request)` 按父工具的 `executionId` 确定独立子 Thread。需要延续已有上下文时，可在目标解析器中显式选择绑定一致的子 Thread。运行时会拒绝跨 Session、委派给自身或形成循环依赖的目标。
 
@@ -149,11 +157,13 @@ runtime.start();
 
 评审服务单独部署时，父端要同时跟踪本地 Job 和远端任务。`start_job` 确认本地受理，远端适配器为 Job 创建独立的远端 Session，续办沿用其主 Thread。远端状态可通过 `getJob` 的 `remote` 字段查看。父端更换实例后仍能沿原关联核对执行结果。
 
-<Accordion title="将评审角色接入独立的 Durable 服务">
+![订单应用与评审应用各自内嵌 DurableRuntime。订单应用通过 HTTP 委派评审、查询进展，保存本地 Job 与远端 Turn 的关联。](/imgs/durable-applications/remote-subagent-zh.svg)
 
-子 Agent 运行在独立的 Durable 部署时，在远端挂载 `DurableWebFlux.operations(...)`，启动远端
-执行 Runtime，为每个调用方部署分配独立的委派 Session namespace，并通过 authorizer 授权。
-需要 SSE 时也可挂载 `DurableWebFlux.events(...)`。由远端注册并运行 `code-review`。父端用
+<Accordion title="将评审任务委派给独立部署的应用">
+
+在评审应用中挂载 `DurableWebFlux.operations(...)`，注册 `code-review` 并启动应用内的 `DurableRuntime`。
+为每个调用方部署分配独立的委派 Session namespace，并通过 authorizer 授权。
+需要 SSE 时也可挂载 `DurableWebFlux.events(...)`。父端用
 `agentscope-durable-runtime` 中的 `RemoteSubagentAdapter` 配好远端连接后，Router 即可按名称
 引用远端 Worker。下例复用[本地定义](#独立运行的-job)中的 `fix` 和 `routerFactory`，替换原来构建 `router` 和 `runtime` 的部分。
 

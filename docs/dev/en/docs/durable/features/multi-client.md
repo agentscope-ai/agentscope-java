@@ -19,7 +19,7 @@ A support specialist starts a refund investigation in a browser. A supervisor re
 
 ## Collaboration model
 
-![Browser, phone, and console clients send authorized commands through the application and receive separate SSE streams for one Session](/imgs/durable-deployment/multi-client-en.svg)
+![The application authorizes commands and calls the embedded DurableRuntime in the same process. Browser, phone and console clients subscribe to separate SSE streams for one Session.](/imgs/durable-deployment/multi-client-en.svg)
 
 **Users and devices can share a Thread.** A Session identifies the business conversation. Tasks in the same Thread share context and run in order. Each Turn identifies one request. Two people investigating a refund work in the same Thread and target the original Turn when they change its instructions or answer an approval. Create another Thread for work that needs its own context and queue.
 
@@ -62,9 +62,9 @@ var subscription = thread.subscribeEvents(options, event -> {
 
 ## Send input to a running Agent
 
-**Check support for active Turn input first.** The `steer`, `inject` and `convertQueuedToSteer` examples use `AgentScopeAdapter`. Spring AI, Spring AI Alibaba and the LangChain4j sample do not consume this input. Even when the command returns `accepted`, pending input can prevent the Turn from completing successfully.
+**Check the adapter before offering steering controls.** `adapter.capabilities().features().supplementalInputs()` indicates whether it consumes additional input during execution. AgentScopeAdapter supports `steer`, `inject` and `convertQueuedToSteer`. Spring AI, Spring AI Alibaba and the LangChain4j sample leave this capability off. These commands return `INVALID` for an active Turn on those adapters, preserving the original approval and queued messages.
 
-For those adapters, queue work with `submit` and hide steering and queue conversion actions. If a client sent `steer` or `inject` by mistake, use `turn.withdraw(newRequestId, originalInputRequestId)` to withdraw unapplied input before the Turn ends. Use `respond` for approvals or `signal` for matching callbacks. See the [framework comparison](/dev/en/docs/durable/index#framework-adapters).
+Queue follow-ups with `submit`. Use `respond` or `signal` for approvals and callbacks where supported. To withdraw an unapplied input accepted before an upgrade, call `turn.withdraw(newRequestId, originalInputRequestId)` before the Turn ends. See the [framework comparison](/dev/en/docs/durable/index#framework-adapters).
 
 The Agent is investigating a refund in Turn A. When a specialist sends another message, the application needs to know whether to **use it in the investigation** or **act on it after the investigation**.
 
@@ -140,23 +140,13 @@ sequenceDiagram
 
 ### Show only unanswered requests
 
-`turn.pendingInteractions()` lists interactions that have yet to settle. It can include automatic tools and requests that another device has answered but the Agent has yet to consume. **Use interactions and responses from the same snapshot to decide which buttons to show.**
+**Use `turn.answerableInteractions()` to render action buttons.** It returns manual approvals and external tool requests that can still receive a response. The server reads one snapshot and excludes automatic work, requests with a response still on record, and cancelling or terminal Turns. For HTTP, set `"answerableOnly": true` in the `interactions` request payload.
 
-This browser code selects unanswered manual interactions from an authorized snapshot. If a user withdraws a response before the Agent uses it, the original request can appear again.
-
-```javascript
-function unanswered(snapshot) {
-  const { interactions = {}, signals = {} } = snapshot.projection;
-  const answers = Object.values(signals);
-  return Object.values(interactions).filter(item =>
-    item.status === "pending" && !item.automatic &&
-    !answers.some(answer =>
-      answer.threadId === item.threadId && answer.turnId === item.turnId &&
-      answer.key === item.key && answer.status !== "withdrawn"
-    )
-  );
-}
+```java
+var requests = session.getThread(threadId).getTurn(turnId).answerableInteractions();
 ```
+
+Use `turn.pendingInteractions()` for all unsettled interactions. If a phone submits an approval during a pause, the web client can remove the approval button on refresh. The interaction stays pending until the Agent applies the response. Withdrawing an unapplied response makes the request answerable again.
 
 For an interaction of kind `confirmation`, the server verifies the approver's permission, the original tool call, and the arguments the user reviewed. Locate the request using its `threadId`, `turnId`, and `id`. Use a separate `responseRequestId` for the reply. Pass `true` to approve or `false` to decline.
 
@@ -269,7 +259,20 @@ Send the `control` operation to the example `POST /api` route. Substitute the Se
 }
 ```
 
-The generic route passes `control` to the `Authorizer` as the operation name for multiple commands. To restrict actions by role, the server must also check `command.kind` and the target. If the application exposes only approval, it can provide a dedicated endpoint that authorizes the decision and calls `turn.respond(...)`.
+Both Spring MVC and WebFlux public routes accept `Authorizer.scoped`. The four-argument callback still receives the request, operation, namespace and Session. Use the scoped callback to distinguish approvals from cancellation in the same Session. Here `access` is your application policy service. Deny requests without an explicit grant.
+
+```java
+import io.agentscope.durable.http.DurableHttpApi.Authorizer;
+import org.springframework.web.servlet.function.ServerRequest;
+
+Authorizer<ServerRequest> authorizer = Authorizer.scoped((request, scope) -> {
+    if (!access.canAccess(request.principal(), scope)) {
+        throw new SecurityException();
+    }
+});
+```
+
+For the request above, check `scope.session()`, `scope.threadId()` and `scope.turnId()`, then require `scope.controlKind()` to be `RESPOND` and `scope.target()` to identify an interaction the caller may approve. Cancelling the same Turn requires a separate `CANCEL` grant. Each SSE connection and reconnection also runs the policy. If Thread or Turn filters are absent, check access to the broader event stream.
 
 </Accordion>
 

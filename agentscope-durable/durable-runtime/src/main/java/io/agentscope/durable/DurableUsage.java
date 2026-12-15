@@ -90,6 +90,10 @@ public record DurableUsage(Totals total, List<Model> models, Map<String, Tool> t
         private final Map<Key, Counts> models = new LinkedHashMap<>();
         private final Map<String, Tool> tools = new LinkedHashMap<>();
 
+        void unmetered() {
+            total.complete = false;
+        }
+
         void model(ModelCallView call, boolean collecting) {
             // A queued model reply contributes its usage in the receiving Run, without
             // consuming a second call. A committed replay emits no new model facts.

@@ -26,8 +26,6 @@ import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.SystemMessage;
 import io.agentscope.core.message.TextBlock;
-import io.agentscope.core.message.ToolResultBlock;
-import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.spring.boot.chat.service.ChatCompletionsStreamingService;
 import jakarta.validation.Valid;
 import java.util.ArrayList;
@@ -154,27 +152,13 @@ public class ChatCompletionsController {
         }
 
         try {
-            // Create a fresh agent instance for this request (stateless)
-            ReActAgent agent = agentProvider.getObject();
+            PreparedMessages input =
+                    prepareMessages(messageConverter.convertMessages(request.getMessages()));
+            ReActAgent agent = agentForRequest(request);
             if (agent == null) {
                 return Mono.error(
                         new IllegalStateException(
                                 "Failed to create ReActAgent: agentProvider returned null"));
-            }
-
-            PreparedMessages input =
-                    prepareMessages(messageConverter.convertMessages(request.getMessages()));
-
-            // Register schema-only tools from request if provided
-            if (request.getTools() != null && !request.getTools().isEmpty()) {
-                var toolSchemas = toolConverter.convertToToolSchemas(request.getTools());
-                if (!toolSchemas.isEmpty()) {
-                    agent.getToolkit().registerSchemas(toolSchemas);
-                    log.debug(
-                            "Registered {} schema-only tools from request: requestId={}",
-                            toolSchemas.size(),
-                            requestId);
-                }
             }
 
             long startTime = System.currentTimeMillis();
@@ -246,27 +230,13 @@ public class ChatCompletionsController {
         }
 
         try {
-            // Create a fresh agent instance for this request (stateless)
-            ReActAgent agent = agentProvider.getObject();
+            PreparedMessages input =
+                    prepareMessages(messageConverter.convertMessages(request.getMessages()));
+            ReActAgent agent = agentForRequest(request);
             if (agent == null) {
                 return Flux.error(
                         new IllegalStateException(
                                 "Failed to create ReActAgent: agentProvider returned null"));
-            }
-
-            PreparedMessages input =
-                    prepareMessages(messageConverter.convertMessages(request.getMessages()));
-
-            // Register schema-only tools from request if provided
-            if (request.getTools() != null && !request.getTools().isEmpty()) {
-                var toolSchemas = toolConverter.convertToToolSchemas(request.getTools());
-                if (!toolSchemas.isEmpty()) {
-                    agent.getToolkit().registerSchemas(toolSchemas);
-                    log.debug(
-                            "Registered {} schema-only tools from request: requestId={}",
-                            toolSchemas.size(),
-                            requestId);
-                }
             }
 
             String model = request.getModel();
@@ -293,6 +263,17 @@ public class ChatCompletionsController {
                     e);
             return Flux.error(new RuntimeException("Failed to process streaming request", e));
         }
+    }
+
+    private ReActAgent agentForRequest(ChatCompletionsRequest request) {
+        ReActAgent agent = agentProvider.getObject();
+        if (agent != null && request.getTools() != null && !request.getTools().isEmpty()) {
+            var schemas = toolConverter.convertToToolSchemas(request.getTools());
+            if (!schemas.isEmpty()) {
+                agent.getToolkit().registerSchemas(schemas);
+            }
+        }
+        return agent;
     }
 
     private static PreparedMessages prepareMessages(List<Msg> messages) {
@@ -333,20 +314,8 @@ public class ChatCompletionsController {
     }
 
     private static boolean hasConversationContent(ContentBlock block) {
-        if (block instanceof TextBlock text) {
-            return isNonBlank(text.getText());
-        }
-        if (block instanceof ToolUseBlock toolUse) {
-            return isNonBlank(toolUse.getId()) && isNonBlank(toolUse.getName());
-        }
-        if (block instanceof ToolResultBlock toolResult) {
-            return isNonBlank(toolResult.getId());
-        }
-        return true;
-    }
-
-    private static boolean isNonBlank(String value) {
-        return value != null && !value.isBlank();
+        return !(block instanceof TextBlock text)
+                || (text.getText() != null && !text.getText().isBlank());
     }
 
     private record PreparedMessages(List<Msg> conversation, SystemMessage instructions) {

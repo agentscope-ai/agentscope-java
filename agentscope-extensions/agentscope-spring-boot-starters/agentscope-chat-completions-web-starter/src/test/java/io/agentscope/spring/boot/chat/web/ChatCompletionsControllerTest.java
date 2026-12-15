@@ -173,6 +173,9 @@ class ChatCompletionsControllerTest {
             request.setMessages(List.of(new ChatMessage("user", "Hello")));
             request.setStream(false);
 
+            when(messageConverter.convertMessages(anyList()))
+                    .thenReturn(
+                            List.of(Msg.builder().role(MsgRole.USER).textContent("Hello").build()));
             when(agentProvider.getObject()).thenReturn(null);
 
             Object result = controller.createCompletion(request);

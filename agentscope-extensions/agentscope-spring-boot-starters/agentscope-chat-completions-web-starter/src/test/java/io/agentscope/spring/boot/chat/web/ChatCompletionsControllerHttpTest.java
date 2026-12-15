@@ -287,14 +287,19 @@ class ChatCompletionsControllerHttpTest {
         "true,false,tool",
         "false,false,assistant",
         "true,true,assistant",
-        "true,false,assistant"
+        "true,false,assistant",
+        "false,false,missingFunction",
+        "true,true,missingFunction",
+        "true,false,missingFunction"
     })
-    void shouldRejectInstructionsWithOnlyIncompleteToolMessages(
+    void shouldRejectIncompleteToolMessagesEvenAfterValidText(
             boolean streaming, boolean acceptSse, String role) throws Exception {
         String incompleteMessage =
-                role.equals("tool")
-                        ? "{\"role\":\"tool\",\"content\":[]}"
-                        : "{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{}}]}";
+                switch (role) {
+                    case "tool" -> "{\"role\":\"tool\",\"content\":[]}";
+                    case "missingFunction" -> "{\"role\":\"assistant\",\"tool_calls\":[{}]}";
+                    default -> "{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{}}]}";
+                };
         mockMvc.perform(
                         post(ENDPOINT)
                                 .contentType(MediaType.APPLICATION_JSON)
@@ -305,7 +310,8 @@ class ChatCompletionsControllerHttpTest {
                                 .content(
                                         """
                                         {"model":"test-model","stream":%s,"messages":[
-                                          {"role":"developer","content":"Say hello"},%s
+                                          {"role":"developer","content":"Say hello"},
+                                          {"role":"user","content":"Continue"},%s
                                         ]}
                                         """
                                                 .formatted(streaming, incompleteMessage)))

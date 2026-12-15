@@ -176,6 +176,11 @@ public class ChatMessageConverter {
 
         // Convert tool calls to ToolUseBlocks
         for (ToolCall toolCall : chatMsg.getToolCalls()) {
+            if (toolCall == null || toolCall.getFunction() == null) {
+                throw new IllegalArgumentException("Assistant tool call requires a function");
+            }
+            requireNonBlank(toolCall.getId(), "tool_calls[].id");
+            requireNonBlank(toolCall.getFunction().getName(), "tool_calls[].function.name");
             Map<String, Object> input = parseArguments(toolCall.getFunction().getArguments());
             contentBlocks.add(
                     ToolUseBlock.builder()
@@ -199,6 +204,7 @@ public class ChatMessageConverter {
      */
     private Msg convertToolResultMessage(ChatMessage chatMsg) {
         String toolCallId = chatMsg.getToolCallId();
+        requireNonBlank(toolCallId, "tool_call_id");
         String name = chatMsg.getName();
         String content = chatMsg.getContent() != null ? chatMsg.getContent() : "";
 
@@ -211,6 +217,12 @@ public class ChatMessageConverter {
         ToolResultBlock resultBlock = new ToolResultBlock(toolCallId, name, output);
 
         return Msg.builder().role(MsgRole.TOOL).content(resultBlock).build();
+    }
+
+    private static void requireNonBlank(String value, String field) {
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException(field + " is required");
+        }
     }
 
     /**

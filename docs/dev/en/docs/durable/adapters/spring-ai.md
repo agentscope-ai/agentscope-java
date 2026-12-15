@@ -20,11 +20,11 @@ For applications using `StateGraph` or `ReactAgent`, see [Spring AI Alibaba](/de
 | [Tool execution environments](/dev/en/docs/durable/features/tool-execution) | No independent tool recovery. Keep client callbacks idempotent. | Supports registered `Tool` and `Executor` routes. Reconcile by `executionId` and inspect `turn.taskGraph().tools()`. |
 | [Multi-client collaboration](/dev/en/docs/durable/features/multi-client) | View, queue, pause, resume and cancel. No steering or Durable approval of internal tools. | Also supports cross-device approval via `respond`. No additional input for the active Turn. |
 | [Context compaction](/dev/en/docs/durable/features/context-compaction) | No built-in compaction. The client manages cross-Turn memory and compaction. | No built-in compaction. Only text and tool history in the current Turn are restored. New Turns start with fresh input. |
-| [Quotas and usage tracking](/dev/en/docs/durable/features/quotas-and-usage) | Runtime recovery policy only. The application handles model retries, budgets and usage. | No model metering or budget checks. `turn.usage().tools()` counts managed tool calls. |
+| [Quotas and usage tracking](/dev/en/docs/durable/features/quotas-and-usage) | Runtime recovery policy only. The application handles model retries, budgets and usage. | No model metering. `turn.usage().tools()` counts managed tool calls. |
 
 **When building a UI**, read `turn.status().output()` after `turn.succeeded`. Neither factory records AgentScope Runs, Steps or model call details. A `message.completed` event can represent user input or an approval response. It cannot establish that the model has finished.
 
-Neither entry point consumes `steer` or `inject`. Queue follow-up requests with `submit` and answer approvals with `respond`. Unconsumed steering input can prevent the current Turn from completing successfully.
+Both entry points reject `steer`, `inject` and `convertQueuedToSteer` and leave the queue intact. Use `submit` for follow-ups and `respond` for approvals. Model totals report `complete() == false`. Setting a Durable model call or token limit fails the Turn before any model request.
 
 ## Add dependencies
 
@@ -117,10 +117,10 @@ Save `key`, `turnId` and the interaction ID. Verify the reviewer’s permissions
 
 ```java
 var original = runtime.getSession(key).getTurn(turnId);
-var approval = original.pendingInteractions().stream()
+var approval = original.answerableInteractions().stream()
         .filter(item -> item.id().equals(interactionId))
         .filter(item -> "refund".equals(item.call().path("name").asText()))
-        .filter(item -> "confirmation".equals(item.kind()) && !item.automatic())
+        .filter(item -> "confirmation".equals(item.kind()))
         .findFirst().orElseThrow();
 original.respond(responseRequestId, approval.id(), approved);
 ```

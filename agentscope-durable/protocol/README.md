@@ -221,9 +221,10 @@ common envelope; consult `userRequest` and the operation-specific definitions in
 | `getStep / listSteps` | Thread/Turn/Run scope plus `stepId` or pagination; returns StepView or StepPage |
 | `getModelCall / listModelCalls` | Thread/Turn/Run scope plus `modelCallId` or nullable `stepId, cursor, limit`; returns model-call diagnostics |
 | `control` | `session, threadId, command`; returns a CommandReceipt |
-| `interactions` | `session, threadId, turnId`; returns pending interactions |
+| `interactions` | `session, threadId, turnId` and optional `answerableOnly`. Returns pending interactions or only requests open to a manual reply when true |
 | `snapshot / events` | `session` and optional `filter`; events also takes `cursor, limit` |
 | `checkpoints` | `session, threadId, after, limit`; lists checkpoint metadata |
+| `checkpointHistory` | `session, threadId, after, limit`. Returns metadata, settlement, and eligibility on this host |
 | `restore` | `session, threadId, position, expectedPosition, requestId`; returns CommitReceipt |
 | `fork` | `session, threadId, position, target, requestId`; returns the target ThreadView |
 | `forkSession` | `session, threadId, position, target (SessionKey), requestId`; atomically creates the destination and returns its SessionView |
@@ -239,6 +240,15 @@ request does not prove that a dispatched side effect stopped. Pause preserves
 in-flight Hands work and durable results; resume checks the original waiting
 conditions again. See the [public interaction contract](public-interaction-contract.en.md)
 for state preconditions and race semantics.
+
+A reply awaiting application stays pending. The answerable view excludes that
+request until the reply is withdrawn and never includes automatic work. The
+Backend rechecks availability when a client submits a reply.
+
+Checkpoint history uses the same exclusive position cursor as `checkpoints`.
+The Backend reads the seal and checks the binding and delegation policy. The
+public host also checks for a registered restorer. A `CANDIDATE` still needs
+native validation. A terminal commit can seal the last position in place.
 
 Restore and fork require valid, settled checkpoints and compatible bindings.
 Fork inherits the source binding and stays within the same namespace. A
@@ -272,7 +282,7 @@ private state and execution authority and must not be exposed as public user RPC
 | `execution / beginDispatch / acceptResult / acceptExecutionEvent` | Read persisted intent, fence dispatch, and accept execution results/events |
 | `delegate / delegation / cancelDelegation` | Atomically admit child work, retain its mapping, and persist cancellation |
 | `snapshot / events / pruneEvents` | Read public projections and replay, or prune retained events |
-| `checkpoints / checkpoint / checkpointJournal / checkpointResources / restore` | Inspect and restore retained recovery boundaries |
+| `checkpoints / checkpointHistory / checkpoint / checkpointJournal / checkpointResources / restore` | Inspect and restore retained recovery boundaries |
 | `resource` | Resolve recovery resources under fenced access |
 | `putObject / readObject / invokeObject` | Transfer private objects and invoke referenced request envelopes |
 
@@ -288,6 +298,16 @@ a pinned definition without claiming work or invoking a model. SQLite provides
 local-host durable storage; PostgreSQL supports shared storage across hosts.
 `HttpSessionBackend` forwards the server's guarantees. Custom RecordStores must
 declare persistence and sharing explicitly.
+
+A Harness advertises `features.supplementalInputs` and `features.modelAccounting`.
+Execution hosts pass those flags with `claim`. The Backend pins them when it
+activates the Turn, so an API-only host can reject unsupported steering, injection
+and queue conversion before writing input. The five-argument Java capabilities
+constructor defaults both flags to false. Custom adapters must opt in only if they
+consume those inputs or enforce model budgets and record calls respectively.
+A host lacking model accounting rejects Turn model limits before execution and
+marks usage totals incomplete. Upgrade the Backend before sending claims with
+these fields. Legacy claims carry no feature declaration.
 
 ## Commits and recovery
 

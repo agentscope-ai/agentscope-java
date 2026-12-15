@@ -32,6 +32,7 @@ import org.json.JSONObject;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.MonoSink;
 import reactor.core.publisher.Sinks;
 
 /**
@@ -50,6 +51,9 @@ public class StudioWebSocketClient {
 
     private final StudioConfig config;
     private Socket socket;
+    private boolean closed;
+    private Object connectingAttempt;
+    private final Sinks.Empty<Void> closeSignal = Sinks.empty();
     private final Map<String, Sinks.One<UserInputData>> pendingRequests = new ConcurrentHashMap<>();
 
     /**
@@ -78,65 +82,114 @@ public class StudioWebSocketClient {
      * <p>This establishes a Socket.IO connection with authentication via run_id. The connection
      * includes automatic reconnection with exponential backoff.
      *
+     * <p>Calling this method again while the connection is established completes immediately,
+     * while another attempt is in flight it fails, and a failed attempt is discarded so a later
+     * call can retry. Once {@link #close()} has been called, this method always fails.
+     *
      * @return A Mono that completes when the connection is established
      */
     public Mono<Void> connect() {
-        return Mono.<Void>create(
-                        sink -> {
-                            try {
-                                // Configure Socket.IO options
-                                IO.Options options = new IO.Options();
-                                options.forceNew = true;
-                                options.reconnection = true;
-                                options.reconnectionAttempts = config.getReconnectAttempts();
-                                options.reconnectionDelay = config.getReconnectDelay().toMillis();
-                                options.reconnectionDelayMax =
-                                        config.getReconnectMaxDelay().toMillis();
+        return Mono.defer(
+                () -> {
+                    Object attempt = new Object();
+                    synchronized (this) {
+                        if (closed) {
+                            return Mono.error(
+                                    new IllegalStateException("Studio WebSocket client is closed"));
+                        }
+                        if (socket != null && socket.connected()) {
+                            return Mono.empty();
+                        }
+                        if (connectingAttempt != null) {
+                            return Mono.error(
+                                    new IllegalStateException(
+                                            "Studio WebSocket connection is already in progress"));
+                        }
+                        if (socket != null) {
+                            // Discard the socket left behind by a failed attempt.
+                            socket.disconnect();
+                            socket.close();
+                            socket = null;
+                        }
+                        connectingAttempt = attempt;
+                    }
+                    return Mono.<Void>create(this::openSocket)
+                            .timeout(Duration.ofSeconds(10))
+                            .transform(
+                                    connection ->
+                                            Mono.firstWithSignal(closeSignal.asMono(), connection))
+                            // Release before the terminal signal reaches downstream so a
+                            // synchronous retry can start the next attempt.
+                            .doOnSuccess(ignored -> releaseAttempt(attempt))
+                            .doOnError(error -> releaseAttempt(attempt))
+                            .doOnCancel(() -> releaseAttempt(attempt));
+                });
+    }
 
-                                // Set authentication credentials
-                                Map<String, String> auth = new HashMap<>();
-                                auth.put("run_id", config.getRunId());
-                                options.auth = auth;
+    private void releaseAttempt(Object attempt) {
+        synchronized (this) {
+            if (connectingAttempt == attempt) {
+                connectingAttempt = null;
+            }
+        }
+    }
 
-                                // Connect to /python namespace
-                                String socketUrl = config.getStudioUrl() + "/python";
-                                socket = IO.socket(socketUrl, options);
+    /**
+     * Opens the Socket.IO socket and reports the handshake outcome to the given sink.
+     */
+    private void openSocket(MonoSink<Void> sink) {
+        try {
+            synchronized (this) {
+                if (closed) {
+                    throw new IllegalStateException("Studio WebSocket client is closed");
+                }
+                // Configure Socket.IO options
+                IO.Options options = new IO.Options();
+                options.forceNew = true;
+                options.reconnection = true;
+                options.reconnectionAttempts = config.getReconnectAttempts();
+                options.reconnectionDelay = config.getReconnectDelay().toMillis();
+                options.reconnectionDelayMax = config.getReconnectMaxDelay().toMillis();
 
-                                // Use one-time listeners for connection result
-                                socket.once(
-                                        Socket.EVENT_CONNECT,
-                                        args -> {
-                                            logger.info(
-                                                    "Connected to Studio WebSocket (/python"
-                                                            + " namespace) with run_id: {}",
-                                                    config.getRunId());
-                                            sink.success();
-                                        });
+                // Set authentication credentials
+                Map<String, String> auth = new HashMap<>();
+                auth.put("run_id", config.getRunId());
+                options.auth = auth;
 
-                                socket.once(
-                                        Socket.EVENT_CONNECT_ERROR,
-                                        args -> {
-                                            logger.error(
-                                                    "Failed to connect to Studio WebSocket: {}",
-                                                    Arrays.toString(args));
-                                            sink.error(
-                                                    new RuntimeException(
-                                                            "WebSocket connection failed"));
-                                        });
+                // Connect to /python namespace
+                String socketUrl = config.getStudioUrl() + "/python";
+                socket = IO.socket(socketUrl, options);
 
-                                // Register ongoing event handlers
-                                setupEventHandlers();
+                // Use one-time listeners for connection result
+                socket.once(
+                        Socket.EVENT_CONNECT,
+                        args -> {
+                            logger.info(
+                                    "Connected to Studio WebSocket"
+                                            + " (/python namespace) with"
+                                            + " run_id: {}",
+                                    config.getRunId());
+                            sink.success();
+                        });
 
-                                // Connect
-                                socket.connect();
+                socket.once(
+                        Socket.EVENT_CONNECT_ERROR,
+                        args -> {
+                            logger.error(
+                                    "Failed to connect to Studio" + " WebSocket: {}",
+                                    Arrays.toString(args));
+                            sink.error(new RuntimeException("WebSocket connection failed"));
+                        });
 
-                            } catch (URISyntaxException e) {
-                                sink.error(
-                                        new RuntimeException(
-                                                "Failed to initialize Studio WebSocket", e));
-                            }
-                        })
-                .timeout(Duration.ofSeconds(10));
+                // Register ongoing event handlers
+                setupEventHandlers();
+
+                // Connect
+                socket.connect();
+            }
+        } catch (URISyntaxException e) {
+            sink.error(new RuntimeException("Failed to initialize Studio WebSocket", e));
+        }
     }
 
     /**
@@ -319,32 +372,47 @@ public class StudioWebSocketClient {
      *
      * <p>This method is called after sending a requestUserInput HTTP request.
      * It returns a Mono that will emit when the corresponding forwardUserInput
-     * event arrives via WebSocket.
+     * event arrives via WebSocket. Waiting fails immediately when the client is or becomes
+     * {@link #close() closed}.
      *
      * @param requestId The request ID to wait for (from StudioClient.requestUserInput)
      * @return A Mono that emits the user input data when available
      */
     public Mono<UserInputData> waitForInput(String requestId) {
         Sinks.One<UserInputData> sink = Sinks.one();
-        pendingRequests.put(requestId, sink);
+        synchronized (this) {
+            if (closed) {
+                return Mono.error(new IllegalStateException("Studio WebSocket client is closed"));
+            }
+            pendingRequests.put(requestId, sink);
+        }
 
         return sink.asMono()
                 .timeout(Duration.ofMinutes(30))
+                .takeUntilOther(closeSignal.asMono())
                 .doOnError(
                         e -> {
-                            pendingRequests.remove(requestId);
+                            pendingRequests.remove(requestId, sink);
                             logger.warn("Timeout or error waiting for user input: {}", requestId);
                         });
     }
 
     /**
-     * Closes the WebSocket connection and releases resources.
+     * Permanently closes this client and releases resources. Subsequent {@link #connect()} subscriptions
+     * fail with IllegalStateException; construct a new StudioWebSocketClient to reconnect.
+     * Pending connect subscriptions and pending {@link #waitForInput} waits also fail immediately on
+     * close.
      */
     public void close() {
-        if (socket != null && socket.connected()) {
-            socket.disconnect();
-            socket.close();
+        synchronized (this) {
+            closed = true;
+            if (socket != null) {
+                socket.disconnect();
+                socket.close();
+            }
         }
+        // Initialization callbacks acquire the manager monitor, so signal outside the socket lock.
+        closeSignal.tryEmitError(new IllegalStateException("Studio WebSocket client is closed"));
     }
 
     /**
@@ -352,7 +420,7 @@ public class StudioWebSocketClient {
      *
      * @return true if connected, false otherwise
      */
-    public boolean isConnected() {
+    public synchronized boolean isConnected() {
         return socket != null && socket.connected();
     }
 
