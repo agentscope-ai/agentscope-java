@@ -74,6 +74,7 @@ import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.CompositeFilesystem;
 import io.agentscope.harness.agent.filesystem.OverlayFilesystem;
 import io.agentscope.harness.agent.filesystem.RoutedSandboxFilesystem;
+import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystemWithShell;
 import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
@@ -3076,17 +3077,29 @@ public class HarnessAgent implements Agent, AutoCloseable {
                     };
 
             // ---- MessageBus / AsyncToolRegistry: workspace defaults ----
-            // If not set explicitly or via DistributedStore, fall back to workspace-backed
-            // implementations that use the same AbstractFilesystem as the rest of the agent.
-            if (!executionHostHandlesAsyncWork && messageBus == null && filesystem != null) {
+            // Control data must remain available after a call releases its sandbox.
+            AbstractFilesystem controlFilesystem = filesystem;
+            if (!executionHostHandlesAsyncWork
+                    && capturedSandboxFs != null
+                    && (messageBus == null || asyncToolRegistry == null)) {
+                AbstractFilesystem hostControlFilesystem =
+                        new LocalFilesystem(resolvedWorkspace, true);
+                controlFilesystem =
+                        filesystemRoutes.isEmpty()
+                                ? hostControlFilesystem
+                                : withFilesystemRoutes(hostControlFilesystem, filesystemRoutes);
+            }
+            if (!executionHostHandlesAsyncWork && messageBus == null && controlFilesystem != null) {
                 messageBus =
                         new io.agentscope.harness.agent.bus.WorkspaceMessageBus(
-                                filesystem, ".agentscope/bus");
+                                controlFilesystem, ".agentscope/bus");
             }
-            if (!executionHostHandlesAsyncWork && asyncToolRegistry == null && filesystem != null) {
+            if (!executionHostHandlesAsyncWork
+                    && asyncToolRegistry == null
+                    && controlFilesystem != null) {
                 asyncToolRegistry =
                         new io.agentscope.harness.agent.bus.WorkspaceAsyncToolRegistry(
-                                filesystem, ".agentscope/bus/async-tools");
+                                controlFilesystem, ".agentscope/bus/async-tools");
             }
 
             // Long-term memory is opt-in. Fold the opt-in into the existing disable flags so the
@@ -3183,7 +3196,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                     compactionConfig.getModel(),
                                     compactionConfig,
                                     learnedWindows,
-                                    memoryEnabled);
+                                    memoryEnabled,
+                                    memoryConfig.flushPrompt());
                     inner.middleware(compactionHook.overflowRecovery());
                 }
             }
