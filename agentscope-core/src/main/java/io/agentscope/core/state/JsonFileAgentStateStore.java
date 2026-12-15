@@ -150,7 +150,7 @@ public class JsonFileAgentStateStore implements AgentStateStore {
             boolean needsFullRewrite =
                     ListHashUtil.needsFullRewrite(values, storedHash, (int) existingCount);
             if (needsFullRewrite) {
-                rewriteEntireList(file, values);
+                rewriteEntireList(file, hashFile, values);
             } else if (values.size() > existingCount) {
                 List<? extends State> newItems = values.subList((int) existingCount, values.size());
                 appendToList(file, newItems);
@@ -164,7 +164,8 @@ public class JsonFileAgentStateStore implements AgentStateStore {
         }
     }
 
-    private void rewriteEntireList(Path file, List<? extends State> values) throws IOException {
+    private void rewriteEntireList(Path file, Path hashFile, List<? extends State> values)
+            throws IOException {
         Path tmp = uniqueTmpSibling(file);
         try {
             try (BufferedWriter writer =
@@ -178,6 +179,9 @@ public class JsonFileAgentStateStore implements AgentStateStore {
                     writer.newLine();
                 }
             }
+            // If publishing the new hash fails after the move, the old hash must not
+            // make a later save skip a rewrite of the newly installed list.
+            Files.deleteIfExists(hashFile);
             Files.move(
                     tmp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         } finally {

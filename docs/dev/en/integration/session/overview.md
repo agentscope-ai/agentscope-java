@@ -36,6 +36,8 @@ A file-capable BaseStore does not necessarily provide the journal CAS and fencin
 | `JdbcAgentStateStore` | `agentscope-extensions-jdbc` | [Existing database infrastructure](/dev/en/integration/distributed/jdbc) |
 | `OssAgentStateStore` | `agentscope-extensions-oss` | [Alibaba Cloud ecosystem](/dev/en/integration/distributed/oss) |
 
+If a `JsonFileAgentStateStore` list save fails, retry with the complete intended list. The data file may already have been replaced. If its `.hash` file is missing, the next save rewrites the existing records.
+
 ## Standalone Configuration
 
 ```java
