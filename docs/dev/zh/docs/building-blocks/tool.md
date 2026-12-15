@@ -443,6 +443,12 @@ Mono<Msg> reply = agent.call(message, runtimeContext)
 
 `RuntimeContext` 属性和 MCP 请求的 `_meta` 不会自动转换成 HTTP 认证。如果自行构造 SDK 的 `McpSyncClient` 再传入 `McpSyncClientWrapper`，仍以其已配置的 SDK context provider 为准；builder 的 Reactor Context 桥接不会重新配置外部客户端。
 
+### MCP 工具进度
+
+为长时间运行的 MCP 工具设置 `McpClientBuilder.streamProgress(true)`。异步和同步客户端都会为每次工具调用生成独立的、不透明的 `_meta.progressToken`。收到匹配的 `notifications/progress` 后，AgentScope 使用 `ToolEmitter` 和 `ToolProgressEvent` 转发临时文本快照（通过 `streamEvents()` 订阅）；发送给模型的最终工具结果保持不变。
+
+该功能默认关闭，并且要求启用请求元数据传递（包括工具级限制）。开启后，框架管理 `progressToken`，避免并发调用共用 token。每次调用最多缓存 1024 个待处理快照（消费者落后时丢弃最旧的快照），调用取消或结束时清理通知路由。
+
 ### MCP 工具结果元数据
 
 MCP server 可以在工具结果里附带 `_meta` 映射。AgentScope 默认不会暴露这份原始映射。如需暴露选中的字段，可以在连接上注册有序的 `resultCustomizers` 列表。AgentScope 将 customizer 累积的元数据写入工具结果的 `McpTool.METADATA_MCP_RESULT_META`（`io.agentscope/mcpResultMeta`）字段。运行时把该元数据复制到 `ToolResultEndEvent` 上，并将工具结果的 `output` 发送给模型。
