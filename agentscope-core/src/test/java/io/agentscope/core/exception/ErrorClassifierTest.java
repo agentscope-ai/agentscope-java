@@ -20,11 +20,19 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import com.sun.net.httpserver.HttpServer;
 import io.agentscope.core.model.ModelException;
 import io.agentscope.core.model.ModelHttpException;
+import io.agentscope.core.model.transport.HttpTransport;
+import io.agentscope.core.model.transport.HttpTransportConfig;
 import io.agentscope.core.model.transport.HttpTransportException;
+import io.agentscope.core.model.transport.JdkHttpTransport;
+import io.agentscope.core.model.transport.ReactorNettyHttpTransport;
 import io.agentscope.core.model.transport.websocket.WebSocketTransportException;
+import io.agentscope.core.tool.mcp.McpClientBuilder;
 import java.net.ConnectException;
+import java.net.InetSocketAddress;
+import java.net.MalformedURLException;
 import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.UnknownHostException;
@@ -33,14 +41,22 @@ import java.net.http.HttpHeaders;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
+import java.nio.channels.ClosedChannelException;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLSession;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -150,6 +166,150 @@ class ErrorClassifierTest {
                                 new ThrowingStatusGetterException(
                                         new StubModelHttpException("503", 503)))
                         .type());
+        // MCP SDK exposes HTTP status via getResponseInfo().statusCode().
+        assertEquals(
+                ErrorType.AUTHENTICATION,
+                ErrorClassifier.classify(new McpLikeAuthException(new FakeResponseInfo(401)))
+                        .type());
+        assertEquals(
+                ErrorType.PERMISSION,
+                ErrorClassifier.classifySetup(new McpLikeAuthException(new FakeResponseInfo(403)))
+                        .type());
+        // DashScope SDK exposes HTTP status via getStatus().getStatusCode().
+        assertEquals(
+                ErrorType.AUTHENTICATION,
+                ErrorClassifier.classify(new DashScopeLikeApiException(new FakeSdkStatus(401)))
+                        .type());
+        assertEquals(
+                ErrorType.PERMISSION,
+                ErrorClassifier.classify(new DashScopeLikeApiException(new FakeSdkStatus(403)))
+                        .type());
+        assertEquals(
+                ErrorType.RATE_LIMIT,
+                ErrorClassifier.classify(new DashScopeLikeApiException(new FakeSdkStatus(429)))
+                        .type());
+        assertEquals(
+                ErrorType.UPSTREAM,
+                ErrorClassifier.classifySetup(new DashScopeLikeApiException(new FakeSdkStatus(503)))
+                        .type());
+        // Boolean status fields/methods on an outer wrapper must not shadow an inner HTTP status.
+        assertEquals(
+                ErrorType.RATE_LIMIT,
+                ErrorClassifier.classify(
+                                new BooleanStatusException(
+                                        true, new StubModelHttpException("429", 429)))
+                        .type());
+        assertEquals(
+                ErrorType.RATE_LIMIT,
+                ErrorClassifier.classify(
+                                new BooleanStatusMethodException(
+                                        new StubModelHttpException("429", 429)))
+                        .type());
+    }
+
+    @Test
+    void classifiesRealMcpSyncAndAsyncAuthorizationFailures() throws Exception {
+        AtomicInteger status = new AtomicInteger();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext(
+                "/",
+                exchange -> {
+                    try (exchange) {
+                        exchange.getRequestBody().readAllBytes();
+                        byte[] body =
+                                "{\"error\":\"private-mcp-detail\"}"
+                                        .getBytes(StandardCharsets.UTF_8);
+                        exchange.getResponseHeaders().set("Content-Type", "application/json");
+                        exchange.sendResponseHeaders(status.get(), body.length);
+                        exchange.getResponseBody().write(body);
+                    }
+                });
+        server.start();
+        try {
+            String url = "http://127.0.0.1:" + server.getAddress().getPort() + "/mcp";
+            Duration timeout = Duration.ofSeconds(8);
+            for (int code : new int[] {401, 403}) {
+                status.set(code);
+                ErrorType expected = code == 401 ? ErrorType.AUTHENTICATION : ErrorType.PERMISSION;
+                for (boolean sync : new boolean[] {true, false}) {
+                    var builder =
+                            McpClientBuilder.create("fixture")
+                                    .streamableHttpTransport(url)
+                                    .initializationTimeout(timeout);
+                    try (var client =
+                            sync ? builder.buildSync() : builder.buildAsync().block(timeout)) {
+                        RuntimeException failure =
+                                assertThrows(
+                                        RuntimeException.class,
+                                        () -> client.initialize().block(timeout));
+                        ErrorInfo normal = ErrorClassifier.classify(failure);
+                        ErrorInfo setup = ErrorClassifier.classifySetup(failure);
+                        assertEquals(expected, normal.type());
+                        assertEquals(expected, setup.type());
+                        assertFalse(normal.message().contains("private-mcp-detail"));
+                    }
+                }
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void doesNotMisclassifyLocalInvalidUriOrClosedFileChannelAsConnection(@TempDir Path tempDir)
+            throws Exception {
+        for (HttpTransport transport :
+                List.of(
+                        JdkHttpTransport.builder().build(),
+                        new ReactorNettyHttpTransport(HttpTransportConfig.defaults()))) {
+            try {
+                RuntimeException badUrl =
+                        assertThrows(
+                                RuntimeException.class,
+                                () ->
+                                        transport.execute(
+                                                io.agentscope.core.model.transport.HttpRequest
+                                                        .builder()
+                                                        .url("http://[invalid-config")
+                                                        .build()));
+                assertEquals(ErrorType.UNKNOWN, ErrorClassifier.classify(badUrl).type());
+                assertEquals(ErrorType.SETUP, ErrorClassifier.classifySetup(badUrl).type());
+            } finally {
+                transport.close();
+            }
+        }
+
+        HttpTransportException malformedUrl =
+                new HttpTransportException(
+                        "Invalid URL", new MalformedURLException("unknown protocol"));
+        assertEquals(ErrorType.UNKNOWN, ErrorClassifier.classify(malformedUrl).type());
+        assertEquals(ErrorType.SETUP, ErrorClassifier.classifySetup(malformedUrl).type());
+
+        Path file = Files.createTempFile(tempDir, "closed-channel", ".txt");
+        try (FileChannel channel = FileChannel.open(file)) {
+            channel.close();
+            ClosedChannelException closed =
+                    assertThrows(ClosedChannelException.class, channel::size);
+            assertEquals(ErrorType.UNKNOWN, ErrorClassifier.classify(closed).type());
+            assertEquals(ErrorType.SETUP, ErrorClassifier.classifySetup(closed).type());
+            assertEquals(
+                    ErrorType.INTERNAL,
+                    ErrorClassifier.classify(new DeveloperOrientedException("local io", closed))
+                            .type());
+            assertEquals(
+                    ErrorType.INTERNAL,
+                    ErrorClassifier.classifySetup(
+                                    new DeveloperOrientedException("local io", closed))
+                            .type());
+        }
+
+        // ClosedChannelException inside a real transport exception still classifies as CONNECTION.
+        assertEquals(
+                ErrorType.CONNECTION,
+                ErrorClassifier.classify(
+                                new HttpTransportException(
+                                        "stream closed", new ClosedChannelException()))
+                        .type());
     }
 
     @Test
@@ -160,6 +320,14 @@ class ErrorClassifierTest {
         assertEquals(
                 ErrorType.UNKNOWN,
                 ErrorClassifier.classify(new BooleanStatusMethodException()).type());
+        assertEquals(
+                ErrorType.UNKNOWN,
+                ErrorClassifier.classify(new DashScopeLikeApiException(new FakeSdkStatus(200)))
+                        .type());
+        assertEquals(
+                ErrorType.UNKNOWN,
+                ErrorClassifier.classify(new DashScopeLikeApiException(new FakeBooleanSdkStatus()))
+                        .type());
         assertEquals(
                 ErrorType.UNKNOWN,
                 ErrorClassifier.classify(new SdkStatusCodeMethodException(0)).type());
@@ -644,11 +812,80 @@ class ErrorClassifierTest {
             super("boolean status");
             this.statusCode = statusCode;
         }
+
+        BooleanStatusException(boolean statusCode, Throwable cause) {
+            super("boolean status", cause);
+            this.statusCode = statusCode;
+        }
     }
 
     private static final class BooleanStatusMethodException extends RuntimeException {
+        BooleanStatusMethodException() {
+            super("boolean status method");
+        }
+
+        BooleanStatusMethodException(Throwable cause) {
+            super("boolean status method", cause);
+        }
+
         public boolean getStatus() {
             return true;
+        }
+    }
+
+    private static final class FakeResponseInfo {
+        private final int statusCode;
+
+        FakeResponseInfo(int statusCode) {
+            this.statusCode = statusCode;
+        }
+
+        public int statusCode() {
+            return statusCode;
+        }
+    }
+
+    private static final class McpLikeAuthException extends RuntimeException {
+        private final FakeResponseInfo responseInfo;
+
+        McpLikeAuthException(FakeResponseInfo responseInfo) {
+            super("mcp auth failed");
+            this.responseInfo = responseInfo;
+        }
+
+        public FakeResponseInfo getResponseInfo() {
+            return responseInfo;
+        }
+    }
+
+    private static final class FakeSdkStatus {
+        private final int statusCode;
+
+        FakeSdkStatus(int statusCode) {
+            this.statusCode = statusCode;
+        }
+
+        public int getStatusCode() {
+            return statusCode;
+        }
+    }
+
+    private static final class FakeBooleanSdkStatus {
+        public boolean getStatusCode() {
+            return true;
+        }
+    }
+
+    private static final class DashScopeLikeApiException extends RuntimeException {
+        private final Object status;
+
+        DashScopeLikeApiException(Object status) {
+            super("dashscope api error");
+            this.status = status;
+        }
+
+        public Object getStatus() {
+            return status;
         }
     }
 

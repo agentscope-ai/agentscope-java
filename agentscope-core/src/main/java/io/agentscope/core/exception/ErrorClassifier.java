@@ -21,11 +21,12 @@ import io.agentscope.core.model.transport.websocket.WebSocketTransportException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.net.MalformedURLException;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
+import java.net.URISyntaxException;
 import java.net.UnknownHostException;
 import java.net.http.HttpTimeoutException;
-import java.nio.channels.ClosedChannelException;
 import java.nio.channels.UnresolvedAddressException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -69,7 +70,13 @@ public final class ErrorClassifier {
 
     private static final String[] STATUS_FIELD_NAMES = {"statusCode", "status_code", "status"};
 
-    private static final String[] RESPONSE_METHOD_NAMES = {"getResponse", "response"};
+    private static final String[] RESPONSE_METHOD_NAMES = {
+        "getResponse", "response", "getResponseInfo", "responseInfo"
+    };
+
+    private static final String[] STATUS_WRAPPER_METHOD_NAMES = {
+        "value", "getStatusCode", "statusCode"
+    };
 
     private static final String[] RESPONSE_FIELD_NAMES = {"response"};
 
@@ -263,9 +270,23 @@ public final class ErrorClassifier {
             return direct;
         }
 
-        Object response = readNestedObject(exc, RESPONSE_METHOD_NAMES, RESPONSE_FIELD_NAMES);
-        if (response != null && response != exc) {
-            return readStatusFromObject(response, RESPONSE_STATUS_METHOD_NAMES);
+        for (String methodName : RESPONSE_METHOD_NAMES) {
+            Object response = invokeZeroArgMethod(exc, methodName);
+            if (response != null && response != exc) {
+                Integer status = readStatusFromObject(response, RESPONSE_STATUS_METHOD_NAMES);
+                if (status != null) {
+                    return status;
+                }
+            }
+        }
+        for (String fieldName : RESPONSE_FIELD_NAMES) {
+            Object response = readPublicField(exc, fieldName);
+            if (response != null && response != exc) {
+                Integer status = readStatusFromObject(response, RESPONSE_STATUS_METHOD_NAMES);
+                if (status != null) {
+                    return status;
+                }
+            }
         }
         return null;
     }
@@ -288,23 +309,6 @@ public final class ErrorClassifier {
         return null;
     }
 
-    private static Object readNestedObject(
-            Object target, String[] methodNames, String[] fieldNames) {
-        for (String methodName : methodNames) {
-            Object value = invokeZeroArgMethod(target, methodName);
-            if (value != null) {
-                return value;
-            }
-        }
-        for (String fieldName : fieldNames) {
-            Object value = readPublicField(target, fieldName);
-            if (value != null) {
-                return value;
-            }
-        }
-        return null;
-    }
-
     private static Integer extractStatusValue(Object raw) {
         Integer direct = asHttpErrorStatus(raw);
         if (direct != null) {
@@ -316,8 +320,15 @@ public final class ErrorClassifier {
                 || raw instanceof CharSequence) {
             return null;
         }
-        // Support status wrapper objects such as Spring's HttpStatusCode#value().
-        return asHttpErrorStatus(invokeZeroArgMethod(raw, "value"));
+        // Support status wrapper objects such as Spring HttpStatusCode#value() and
+        // DashScope Status#getStatusCode().
+        for (String methodName : STATUS_WRAPPER_METHOD_NAMES) {
+            Integer nested = asHttpErrorStatus(invokeZeroArgMethod(raw, methodName));
+            if (nested != null) {
+                return nested;
+            }
+        }
+        return null;
     }
 
     private static Integer asHttpErrorStatus(Object value) {
@@ -432,17 +443,32 @@ public final class ErrorClassifier {
                     || exc instanceof SocketException
                     || exc instanceof HttpTimeoutException
                     || exc instanceof SSLException
-                    || exc instanceof UnresolvedAddressException
-                    || exc instanceof ClosedChannelException
-                    || exc instanceof WebSocketTransportException) {
+                    || exc instanceof UnresolvedAddressException) {
                 return true;
             }
-            if (exc instanceof HttpTransportException hte && hte.getStatusCode() == null) {
+            if (exc instanceof WebSocketTransportException && !hasLocalUriSyntaxError(exc)) {
+                return true;
+            }
+            if (exc instanceof HttpTransportException hte
+                    && hte.getStatusCode() == null
+                    && !hasLocalUriSyntaxError(hte)) {
                 return true;
             }
             if (matchesNetworkClassName(exc.getClass())) {
                 return true;
             }
+        }
+        return false;
+    }
+
+    private static boolean hasLocalUriSyntaxError(Throwable root) {
+        Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        Throwable current = root.getCause();
+        while (current != null && visited.add(current)) {
+            if (current instanceof URISyntaxException || current instanceof MalformedURLException) {
+                return true;
+            }
+            current = current.getCause();
         }
         return false;
     }
