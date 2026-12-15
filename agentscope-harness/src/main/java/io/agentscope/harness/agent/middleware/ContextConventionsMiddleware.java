@@ -18,6 +18,7 @@ package io.agentscope.harness.agent.middleware;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.context.ContextItem;
+import io.agentscope.harness.agent.context.MessageDates;
 import io.agentscope.harness.agent.context.WorkspaceContextMaterials;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -93,6 +94,7 @@ public final class ContextConventionsMiddleware implements HarnessRuntimeMiddlew
                                                         item.sourceId(),
                                                         order()));
                     }
+                    MessageDates.freezeTurnDate(rc);
                     rc.put(
                             WorkspaceContextMaterials.class,
                             new WorkspaceContextMaterials(

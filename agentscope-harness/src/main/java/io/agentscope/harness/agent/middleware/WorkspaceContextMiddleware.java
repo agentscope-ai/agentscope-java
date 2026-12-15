@@ -20,6 +20,7 @@ import io.agentscope.core.agent.AgentExecutionHost;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.context.ContextItem;
 import io.agentscope.harness.agent.context.HarnessContextBuilder;
+import io.agentscope.harness.agent.context.MessageDates;
 import io.agentscope.harness.agent.context.WorkspaceContextMaterials;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.CompositeFilesystem;
@@ -39,7 +40,6 @@ import java.nio.charset.CharsetEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.LocalDate;
-import java.time.format.DateTimeFormatter;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
@@ -603,7 +603,8 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
      * ordinary runtime data retains its existing data channel.
      */
     private String buildSessionStateSection(RuntimeContext rc) {
-        String today = LocalDate.now().format(DateTimeFormatter.ofPattern("EEEE MMM d, yyyy"));
+        LocalDate resolved = MessageDates.resolveTurnDate(rc);
+        String today = MessageDates.formatDate(resolved);
         StringBuilder sb = new StringBuilder();
         if (rc != null && rc.getSessionId() != null) {
             sb.append("AgentStateStore session id: ").append(rc.getSessionId()).append('\n');
