@@ -18,13 +18,13 @@ package io.agentscope.durable;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import io.agentscope.durable.DurableTypes.ActiveTurnCancellation;
+import io.agentscope.durable.DurableTypes.CheckpointCandidate;
 import io.agentscope.durable.DurableTypes.CheckpointMetadata;
 import io.agentscope.durable.DurableTypes.CheckpointView;
 import io.agentscope.durable.DurableTypes.CommandReceipt;
 import io.agentscope.durable.DurableTypes.Commit;
 import io.agentscope.durable.DurableTypes.CommitReceipt;
 import io.agentscope.durable.DurableTypes.ControlCommand;
-import io.agentscope.durable.DurableTypes.ControlKind;
 import io.agentscope.durable.DurableTypes.DelegationTarget;
 import io.agentscope.durable.DurableTypes.DelegationView;
 import io.agentscope.durable.DurableTypes.EventPage;
@@ -35,11 +35,16 @@ import io.agentscope.durable.DurableTypes.Frame;
 import io.agentscope.durable.DurableTypes.HarnessSelector;
 import io.agentscope.durable.DurableTypes.HistoryPage;
 import io.agentscope.durable.DurableTypes.Interaction;
+import io.agentscope.durable.DurableTypes.JobAction;
+import io.agentscope.durable.DurableTypes.JobCommand;
+import io.agentscope.durable.DurableTypes.JobCommandReceipt;
+import io.agentscope.durable.DurableTypes.JobPage;
 import io.agentscope.durable.DurableTypes.JobView;
+import io.agentscope.durable.DurableTypes.JournalHead;
 import io.agentscope.durable.DurableTypes.Lease;
+import io.agentscope.durable.DurableTypes.LeaseControl;
 import io.agentscope.durable.DurableTypes.ModelCallPage;
 import io.agentscope.durable.DurableTypes.ModelCallView;
-import io.agentscope.durable.DurableTypes.OutputPage;
 import io.agentscope.durable.DurableTypes.RecoveryView;
 import io.agentscope.durable.DurableTypes.Restoration;
 import io.agentscope.durable.DurableTypes.RunPage;
@@ -58,17 +63,21 @@ import io.agentscope.durable.DurableTypes.ThreadSpec;
 import io.agentscope.durable.DurableTypes.ThreadView;
 import io.agentscope.durable.DurableTypes.ToolExecution;
 import io.agentscope.durable.DurableTypes.ToolExecutionView;
+import io.agentscope.durable.DurableTypes.TurnInputs;
 import io.agentscope.durable.DurableTypes.TurnPage;
 import io.agentscope.durable.DurableTypes.TurnProgress;
 import io.agentscope.durable.DurableTypes.TurnReceipt;
 import io.agentscope.durable.DurableTypes.TurnStatus;
 import io.agentscope.durable.DurableTypes.TurnView;
 import io.agentscope.durable.store.ObjectStore.Reference;
+import io.agentscope.durable.store.RecordStore;
 import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
+import java.util.function.Function;
 
 /** Publishes only after a backend acknowledges a mutation; hints never change its outcome. */
 final class NotifyingSessionBackend implements SessionBackend {
@@ -81,6 +90,12 @@ final class NotifyingSessionBackend implements SessionBackend {
         this.delegate = Objects.requireNonNull(delegate);
         this.wakeups = Objects.requireNonNull(wakeups);
         this.errors = Objects.requireNonNull(errors);
+    }
+
+    @Override
+    public SessionBackend withWakeups(
+            Wakeups replacement, BiConsumer<SessionKey, Throwable> replacementErrors) {
+        return new NotifyingSessionBackend(delegate, replacement, replacementErrors);
     }
 
     static void logFailure(SessionKey session, Throwable error) {
@@ -110,21 +125,32 @@ final class NotifyingSessionBackend implements SessionBackend {
         }
     }
 
-    private void notifyJobOwner(ThreadKey child, String turnId) {
-        if (!(wakeups instanceof TurnScheduler)
-                || !child.threadId().startsWith(DelegationExecutor.CHILD_THREAD_PREFIX)) return;
+    private void notifyThreadResult(ThreadResultDelivery delivery) {
         try {
-            var turn = delegate.turn(child, turnId);
-            if (turn.status().terminal() && turn.parent() != null) changed(turn.parent().thread());
+            if (wakeups instanceof TurnScheduler scheduler) scheduler.threadResultReady(delivery);
+            else deliverThreadResult(delivery);
         } catch (RuntimeException error) {
-            report(child.session(), error);
+            report(delivery.target().session(), error);
         }
     }
 
-    private void claimed(ThreadKey thread) {
-        changed(thread.session());
+    @Override
+    public List<ThreadResultDelivery> pendingThreadResults(int limit) {
+        return delegate.pendingThreadResults(limit);
+    }
+
+    @Override
+    public DispatchSchedule deliverThreadResult(ThreadResultDelivery delivery) {
+        var schedule = delegate.deliverThreadResult(delivery);
+        changed(delivery.target(), schedule);
+        return schedule;
+    }
+
+    private void changed(ThreadKey thread, DispatchSchedule schedule) {
         try {
-            if (wakeups instanceof TurnScheduler scheduler) scheduler.claimed(delegate, thread);
+            if (wakeups instanceof TurnScheduler scheduler)
+                scheduler.changed(delegate, thread, schedule);
+            else wakeups.publish(thread);
         } catch (RuntimeException error) {
             report(thread.session(), error);
         }
@@ -144,6 +170,11 @@ final class NotifyingSessionBackend implements SessionBackend {
         } catch (RuntimeException reportingError) {
             logFailure(session, reportingError);
         }
+    }
+
+    @Override
+    public SessionEventPush sessionEventPush(SessionKey session) {
+        return delegate.sessionEventPush(session);
     }
 
     @Override
@@ -182,8 +213,28 @@ final class NotifyingSessionBackend implements SessionBackend {
     @Override
     public ThreadView createThread(ThreadSpec specification) {
         var result = delegate.createThread(specification);
-        changed(specification.key());
+        changed(specification.key(), null);
         return result;
+    }
+
+    @Override
+    public DurableUsage usage(
+            SessionKey session,
+            String threadId,
+            String turnId,
+            String runId,
+            boolean includeTools) {
+        return delegate.usage(session, threadId, turnId, runId, includeTools);
+    }
+
+    @Override
+    public TurnTaskGraph taskGraph(ThreadKey key, String turnId) {
+        return delegate.taskGraph(key, turnId);
+    }
+
+    @Override
+    public ThreadState.Stored threadState(ThreadKey key, String name) {
+        return delegate.threadState(key, name);
     }
 
     @Override
@@ -206,7 +257,7 @@ final class NotifyingSessionBackend implements SessionBackend {
     @Override
     public ThreadView closeThread(ThreadKey key) {
         var result = delegate.closeThread(key);
-        changed(key);
+        changed(key, null);
         return result;
     }
 
@@ -226,18 +277,36 @@ final class NotifyingSessionBackend implements SessionBackend {
     }
 
     @Override
+    public List<Interaction> answerableInteractions(ThreadKey key, String turnId) {
+        return delegate.answerableInteractions(key, turnId);
+    }
+
+    @Override
     public List<Interaction> interactions(ThreadKey key, String turnId) {
         return delegate.interactions(key, turnId);
     }
 
     @Override
     public CommandReceipt control(ThreadKey key, ControlCommand command) {
-        var result = delegate.control(key, command);
+        return controlUpdate(key, command).receipt();
+    }
+
+    @Override
+    public ControlUpdate controlUpdate(ThreadKey key, ControlCommand command) {
+        var update = delegate.controlUpdate(key, command);
+        var result = update.receipt();
         if ("accepted".equals(result.status())) {
-            controlChanged(key, result.turnId());
-            if (command.kind() == ControlKind.CANCEL) notifyJobOwner(key, result.turnId());
+            try {
+                if (wakeups instanceof TurnScheduler scheduler) {
+                    if (update.signal() == null)
+                        scheduler.changed(delegate, key, update.schedule());
+                    else scheduler.controlChanged(delegate, update.signal(), update.schedule());
+                } else wakeups.publish(key);
+            } catch (RuntimeException error) {
+                report(key.session(), error);
+            }
         }
-        return result;
+        return update;
     }
 
     @Override
@@ -262,14 +331,42 @@ final class NotifyingSessionBackend implements SessionBackend {
 
     @Override
     public TurnReceipt submit(ThreadKey session, String requestId, JsonNode input) {
-        var result = delegate.submit(session, requestId, input);
-        changed(session);
-        return result;
+        return submit(session, requestId, input, null);
     }
 
     @Override
-    public Optional<TurnReceipt> admission(SessionKey session, String requestId) {
-        return delegate.admission(session, requestId);
+    public TurnReceipt submit(
+            ThreadKey session, String requestId, JsonNode input, AdmissionPolicy policy) {
+        var grace =
+                wakeups instanceof TurnScheduler scheduler
+                        ? scheduler.initialPublicationGrace()
+                        : Duration.ZERO;
+        return submitUpdate(session, requestId, input, grace, policy).receipt();
+    }
+
+    @Override
+    public SubmissionUpdate submitUpdate(
+            ThreadKey session,
+            String requestId,
+            JsonNode input,
+            Duration publicationGrace,
+            AdmissionPolicy policy) {
+        var update = delegate.submitUpdate(session, requestId, input, publicationGrace, policy);
+        if (wakeups instanceof TurnScheduler scheduler) {
+            try {
+                if (update.firstPublication())
+                    scheduler.submitted(delegate, session, update.schedule());
+                else scheduler.changed(delegate, session, update.schedule());
+            } catch (RuntimeException error) {
+                report(session.session(), error);
+            }
+        } else changed(session);
+        return update;
+    }
+
+    @Override
+    public Optional<TurnReceipt> admission(ThreadKey thread, String requestId) {
+        return delegate.admission(thread, requestId);
     }
 
     @Override
@@ -344,25 +441,61 @@ final class NotifyingSessionBackend implements SessionBackend {
 
     @Override
     public Optional<Lease> claim(ThreadKey session, String owner, Duration duration) {
-        return claimOutcome(session, owner, duration).ownership();
+        var lease = delegate.claim(session, owner, duration);
+        if (lease.isPresent()) changed(session.session());
+        return lease;
     }
 
     @Override
     public Optional<Lease> claim(TurnDispatch dispatch, String owner, Duration duration) {
-        return claimOutcome(dispatch, owner, duration).ownership();
+        var lease = delegate.claim(dispatch, owner, duration);
+        if (lease.isPresent()) changed(dispatch.thread().session());
+        return lease;
     }
 
     @Override
     public ClaimOutcome claimOutcome(ThreadKey session, String owner, Duration duration) {
-        var result = delegate.claimOutcome(session, owner, duration);
-        if (result.lease() != null) claimed(session);
+        return claimOutcome(session, owner, duration, null);
+    }
+
+    @Override
+    public ClaimOutcome claimOutcome(
+            ThreadKey session,
+            String owner,
+            Duration duration,
+            DurableTypes.RecoveryPolicy policy) {
+        var result = delegate.claimOutcome(session, owner, duration, policy);
+        if (result.lease() != null) changed(session.session());
         return result;
     }
 
     @Override
     public ClaimOutcome claimOutcome(TurnDispatch dispatch, String owner, Duration duration) {
-        var result = delegate.claimOutcome(dispatch, owner, duration);
-        if (result.lease() != null) claimed(dispatch.thread());
+        return claimOutcome(dispatch, owner, duration, null);
+    }
+
+    @Override
+    public ClaimOutcome claimOutcome(
+            TurnDispatch dispatch,
+            String owner,
+            Duration duration,
+            DurableTypes.RecoveryPolicy policy) {
+        var result = delegate.claimOutcome(dispatch, owner, duration, policy);
+        if (result.lease() != null) changed(dispatch.thread().session());
+        return result;
+    }
+
+    @Override
+    public ClaimOutcome claimForExecution(
+            ThreadKey thread,
+            TurnDispatch dispatch,
+            String owner,
+            Duration duration,
+            DurableTypes.RecoveryPolicy policy,
+            HarnessAdapter.Features features) {
+        var result =
+                delegate.claimForExecution(thread, dispatch, owner, duration, policy, features);
+        if (result.lease() != null) changed(thread.session());
         return result;
     }
 
@@ -387,8 +520,13 @@ final class NotifyingSessionBackend implements SessionBackend {
     }
 
     @Override
-    public boolean reserveDispatch(TurnDispatch dispatch, Duration retry) {
-        return delegate.reserveDispatch(dispatch, retry);
+    public long reserveDispatch(TurnDispatch dispatch, Duration retry, long expectedUntil) {
+        return delegate.reserveDispatch(dispatch, retry, expectedUntil);
+    }
+
+    @Override
+    public void confirmDispatch(TurnDispatch dispatch) {
+        delegate.confirmDispatch(dispatch);
     }
 
     @Override
@@ -397,9 +535,30 @@ final class NotifyingSessionBackend implements SessionBackend {
     }
 
     @Override
+    public LeaseControl leaseControl(Lease lease) {
+        return delegate.leaseControl(lease);
+    }
+
+    @Override
+    public TurnInputs pendingInputs(Lease lease) {
+        return delegate.pendingInputs(lease);
+    }
+
+    @Override
+    public LeaseControl renewControl(Lease lease, Duration duration) {
+        return delegate.renewControl(lease, duration);
+    }
+
+    @Override
     public void release(Lease lease, Duration delay) {
-        delegate.release(lease, delay);
-        changed(lease.thread());
+        releaseUpdate(lease, delay);
+    }
+
+    @Override
+    public DispatchSchedule releaseUpdate(Lease lease, Duration delay) {
+        var schedule = delegate.releaseUpdate(lease, delay);
+        changed(lease.thread(), schedule);
+        return schedule;
     }
 
     @Override
@@ -421,18 +580,42 @@ final class NotifyingSessionBackend implements SessionBackend {
 
     @Override
     public CommitReceipt commit(Lease lease, Commit commit) {
-        var result = delegate.commit(lease, commit);
-        if (commit.status().terminal()
+        return commitUpdate(lease, commit).receipt();
+    }
+
+    @Override
+    public CommitUpdate commitUpdate(Lease lease, Commit commit) {
+        var scheduler = wakeups instanceof TurnScheduler transport ? transport : null;
+        var grace = scheduler == null ? Duration.ZERO : scheduler.initialPublicationGrace();
+        var result = delegate.commitUpdate(lease, commit, grace);
+        if (result.firstPublication() && scheduler != null) {
+            try {
+                scheduler.handedOff(delegate, lease.thread(), result.schedule());
+            } catch (RuntimeException error) {
+                report(lease.session(), error);
+            }
+        } else if (commit.status().terminal()
                 || commit.status() == TurnStatus.WAITING
-                || commit.status() == TurnStatus.PAUSED) changed(lease.thread());
-        else changed(lease.session());
-        if (commit.status().terminal()) notifyJobOwner(lease.thread(), lease.turnId());
+                || commit.status() == TurnStatus.PAUSED) changed(lease.thread(), result.schedule());
+        else if (!commit.events().isEmpty()
+                || !commit.tools().isEmpty()
+                || !commit.appliedResults().isEmpty()
+                || commit.journal() != null && !commit.journal().observedResults().isEmpty()
+                || !commit.consumedSignals().isEmpty()
+                || !commit.steps().isEmpty()
+                || commit.run() != null) changed(lease.session());
+        if (result.delivery() != null) notifyThreadResult(result.delivery());
         return result;
     }
 
     @Override
     public List<JsonNode> journal(Lease lease, long after, int limit) {
         return delegate.journal(lease, after, limit);
+    }
+
+    @Override
+    public List<JsonNode> replayJournal(Lease lease, JournalHead head, long after, int limit) {
+        return delegate.replayJournal(lease, head, after, limit);
     }
 
     @Override
@@ -459,20 +642,47 @@ final class NotifyingSessionBackend implements SessionBackend {
     }
 
     @Override
-    public JobView job(ThreadKey owner, String jobId) {
-        return delegate.job(owner, jobId);
+    public JobView job(ThreadKey owner, String jobId, String turnId) {
+        return delegate.job(owner, jobId, turnId);
+    }
+
+    @Override
+    public JobPage jobs(ThreadKey owner, TurnStatus status, String cursor, int limit) {
+        return delegate.jobs(owner, status, cursor, limit);
+    }
+
+    @Override
+    public JobCommandReceipt commandJob(ThreadKey owner, JobCommand command) {
+        var result = delegate.commandJob(owner, command);
+        var child = result.child();
+        if (command.action() == JobAction.ENQUEUE) changed(child.thread());
+        else if (command.action() == JobAction.INTERRUPT) {
+            controlChanged(child.thread(), command.turnId());
+            notifyThreadResult(new ThreadResultDelivery(child.thread(), command.turnId(), owner));
+        } else {
+            controlChanged(child.thread(), child.turnId());
+            if (command.action() == JobAction.CANCEL)
+                notifyThreadResult(new ThreadResultDelivery(child.thread(), child.turnId(), owner));
+        }
+        return result;
     }
 
     @Override
     public ExecutionResult awaitJob(ExecutionRequest waiter, String jobId, long timeoutMillis) {
         var result = delegate.awaitJob(waiter, jobId, timeoutMillis);
-        changed(waiter.thread());
+        changed(waiter.thread(), null);
         return result;
     }
 
     @Override
     public DelegationView cancelDelegation(ExecutionRequest parent, String childTurnId) {
         var result = delegate.cancelDelegation(parent, childTurnId);
+        if (result.cancelRequested() && result.child() != null) {
+            var child = result.child();
+            controlChanged(child.thread(), child.turnId());
+            notifyThreadResult(
+                    new ThreadResultDelivery(child.thread(), child.turnId(), parent.thread()));
+        }
         changed(parent.session());
         return result;
     }
@@ -491,6 +701,12 @@ final class NotifyingSessionBackend implements SessionBackend {
     }
 
     @Override
+    public SessionResources.Snapshot resourceSnapshot(
+            Lease lease, SessionResources.Version version) {
+        return delegate.resourceSnapshot(lease, version);
+    }
+
+    @Override
     public List<SessionResources.Value> checkpointResources(ThreadKey session, long position) {
         return delegate.checkpointResources(session, position);
     }
@@ -502,14 +718,41 @@ final class NotifyingSessionBackend implements SessionBackend {
     }
 
     @Override
+    public <T> T stageExecutionBatch(
+            Lease lease,
+            List<ExecutionRequest> requests,
+            Executor.Capabilities capabilities,
+            BiFunction<RecordStore.Transaction, List<ExecutionRequest>, T> stage) {
+        var value = delegate.stageExecutionBatch(lease, requests, capabilities, stage);
+        changed(lease.session());
+        return value;
+    }
+
+    @Override
+    public <T> T stageExecutionCancellation(
+            Lease lease, ExecutionRequest request, Function<RecordStore.Transaction, T> stage) {
+        return delegate.stageExecutionCancellation(lease, request, stage);
+    }
+
+    @Override
+    public ExecutionUpdate acceptExecutionEvents(
+            ThreadKey thread,
+            Function<RecordStore.Transaction, List<ExecutionMessages.Event>> receive) {
+        var update = delegate.acceptExecutionEvents(thread, receive);
+        if (!update.accepted().isEmpty()) changed(thread, update.schedule());
+        return update;
+    }
+
+    @Override
     public ToolExecutionView toolExecution(
             ThreadKey thread, String turnId, String callId, String executionId) {
         return delegate.toolExecution(thread, turnId, callId, executionId);
     }
 
     @Override
-    public OutputPage toolOutput(ThreadKey thread, String turnId, String executionId, long offset) {
-        return delegate.toolOutput(thread, turnId, executionId, offset);
+    public void acceptResult(Lease lease, String executionId, ExecutionResult result) {
+        delegate.acceptResult(lease, executionId, result);
+        changed(lease.thread(), null);
     }
 
     @Override
@@ -533,14 +776,33 @@ final class NotifyingSessionBackend implements SessionBackend {
     @Override
     public void rejectNativeToolReconciliation(Lease lease, String signalId) {
         delegate.rejectNativeToolReconciliation(lease, signalId);
-        changed(lease.thread());
+        changed(lease.thread(), null);
     }
 
     @Override
     public void cancel(ThreadKey session, String turnId, String requestId) {
         delegate.cancel(session, turnId, requestId);
         controlChanged(session, turnId);
-        notifyJobOwner(session, turnId);
+    }
+
+    @Override
+    public Snapshot snapshot(ThreadKey key) {
+        return delegate.snapshot(key);
+    }
+
+    @Override
+    public EventPage events(ThreadKey key, String cursor, int limit) {
+        return delegate.events(key, cursor, limit);
+    }
+
+    @Override
+    public EventPage eventsBefore(ThreadKey key, String cursor, int limit) {
+        return delegate.eventsBefore(key, cursor, limit);
+    }
+
+    @Override
+    public void pruneEvents(ThreadKey key, String cursor) {
+        delegate.pruneEvents(key, cursor);
     }
 
     @Override
@@ -556,6 +818,11 @@ final class NotifyingSessionBackend implements SessionBackend {
     @Override
     public EventPage eventsBefore(SessionKey session, String cursor, int limit) {
         return delegate.eventsBefore(session, cursor, limit);
+    }
+
+    @Override
+    public List<CheckpointCandidate> checkpointHistory(ThreadKey key, long after, int limit) {
+        return delegate.checkpointHistory(key, after, limit);
     }
 
     @Override

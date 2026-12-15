@@ -23,6 +23,7 @@ import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -40,6 +41,7 @@ final class ShellResolver {
     private static final String POSIX_FLAG = "-c";
     private static final String CMD_FLAG = "/c";
     private static final String POWERSHELL_FLAG = "-Command";
+    private static final String POWERSHELL_ENCODED_FLAG = "-EncodedCommand";
 
     private static final String POSIX_SHELL = "sh";
     private static final String CMD_SHELL = "cmd.exe";
@@ -51,13 +53,13 @@ final class ShellResolver {
     record ResolvedShell(String executable, String commandFlag, ShellSyntax syntax) {
 
         List<String> commandLine(String command) {
-            if (syntax == ShellSyntax.POWERSHELL) {
-                // Redirected PowerShell output otherwise inherits the host console code page.
-                // Setting the console encoding also reaches native commands writing through it,
-                // so their output is UTF-8 as well.
-                command =
-                        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
-                                + command;
+            if (POWERSHELL_ENCODED_FLAG.equals(commandFlag)) {
+                // Windows ProcessBuilder argv quoting can lose embedded quotes in a raw script.
+                String encoded =
+                        Base64.getEncoder()
+                                .encodeToString(command.getBytes(StandardCharsets.UTF_16LE));
+                // Encoded mode defaults to CLIXML on redirected stderr without an explicit format.
+                return List.of(executable, "-OutputFormat", "Text", commandFlag, encoded);
             }
             return List.of(executable, commandFlag, command);
         }
@@ -66,10 +68,23 @@ final class ShellResolver {
             return executable + " " + commandFlag;
         }
 
-        Charset outputCharset(String osName, String nativeEncoding) {
-            if (!isWindows(osName) || syntax != ShellSyntax.CMD) {
-                // PowerShell runs with the UTF-8 console prefix above; POSIX shells write UTF-8.
+        Charset outputCharset() {
+            String osName = System.getProperty("os.name");
+            var console =
+                    isWindows(osName) && syntax == ShellSyntax.POWERSHELL ? System.console() : null;
+            return outputCharset(
+                    osName,
+                    System.getProperty("native.encoding"),
+                    console == null ? null : console.charset());
+        }
+
+        Charset outputCharset(String osName, String nativeEncoding, Charset consoleCharset) {
+            if (!isWindows(osName) || syntax == ShellSyntax.POSIX) {
                 return StandardCharsets.UTF_8;
+            }
+            if (syntax == ShellSyntax.POWERSHELL && consoleCharset != null) {
+                // Use the host console's encoding without modifying the submitted script.
+                return consoleCharset;
             }
             return nativeEncoding != null && Charset.isSupported(nativeEncoding)
                     ? Charset.forName(nativeEncoding)
@@ -109,11 +124,11 @@ final class ShellResolver {
                     : new ResolvedShell(POSIX_SHELL, POSIX_FLAG, ShellSyntax.POSIX);
         }
         Path located = locate(unquote(configured), windows, environment, exists);
-        return shellFor(located.toString());
+        return shellFor(located.toString(), windows);
     }
 
     static boolean isWindows(String osName) {
-        return osName != null && osName.toLowerCase(Locale.ROOT).contains("win");
+        return osName != null && osName.regionMatches(true, 0, "Windows", 0, 7);
     }
 
     /**
@@ -141,7 +156,7 @@ final class ShellResolver {
             Predicate<Path> exists) {
         Path asPath = pathOrNull(shell);
         if (asPath != null && isPathLike(shell, windows)) {
-            Path absolute = asPath.toAbsolutePath().normalize();
+            Path absolute = absolutePath(asPath, windows);
             if (Files.isDirectory(absolute)) {
                 throw new IllegalArgumentException(
                         "Configured shell is a directory, not an executable: " + shell);
@@ -152,18 +167,43 @@ final class ShellResolver {
             }
             return absolute;
         }
-        for (String name : candidateNames(shell, windows)) {
-            for (Path directory : lookupDirectories(environment, windows)) {
-                Path candidate = directory.resolve(name).toAbsolutePath().normalize();
-                if (exists.test(candidate)) {
-                    return candidate;
-                }
+        List<String> names = candidateNames(shell, windows);
+        Path located =
+                findInDirectories(names, lookupDirectories(environment, windows), windows, exists);
+        if (located == null && windows) {
+            List<Path> directories = new ArrayList<>();
+            for (Path root : gitInstallRoots(environment)) {
+                directories.add(root.resolve("bin"));
+                directories.add(root.resolve("usr").resolve("bin"));
             }
+            located = findInDirectories(names, directories, true, exists);
+        }
+        if (located != null) {
+            return located;
         }
         throw new IllegalArgumentException(
                 "Configured shell was not found on PATH: "
                         + shell
                         + " (set shellPath to a full path to the executable)");
+    }
+
+    private static Path findInDirectories(
+            List<String> names, List<Path> directories, boolean windows, Predicate<Path> exists) {
+        for (Path directory : directories) {
+            for (String name : names) {
+                Path candidate = absolutePath(directory.resolve(name), windows);
+                if (exists.test(candidate)) {
+                    return candidate;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Path absolutePath(Path path, boolean windows) {
+        Path absolute = path.toAbsolutePath();
+        // On POSIX, the filesystem must follow a symlink before resolving the next "..".
+        return windows ? absolute.normalize() : absolute;
     }
 
     private static List<String> candidateNames(String shell, boolean windows) {
@@ -173,40 +213,40 @@ final class ShellResolver {
         return List.of(shell + EXE_SUFFIX, shell);
     }
 
-    /** {@code PATH}, then the Git for Windows installs. */
+    /** Directories on {@code PATH}, preserving literal POSIX entries. */
     private static List<Path> lookupDirectories(Map<String, String> environment, boolean windows) {
         List<Path> directories = new ArrayList<>();
         String path = envValue(environment, "PATH", windows);
-        if (path != null && !path.isBlank()) {
-            for (String entry : path.split(windows ? ";" : ":")) {
-                String directory = unquote(entry.trim());
-                // One unreadable entry must not stop the search, and an empty one is not the cwd.
-                Path asPath = directory.isEmpty() ? null : pathOrNull(directory);
+        if (path != null) {
+            for (String entry : path.split(windows ? ";" : ":", -1)) {
+                String directory = windows ? unquote(entry.trim()) : entry;
+                // Empty POSIX entries mean the JVM's cwd; invalid entries do not stop the search.
+                Path asPath = directory.isEmpty() && windows ? null : pathOrNull(directory);
                 if (asPath != null) {
                     directories.add(asPath);
                 }
             }
         }
-        if (windows) {
-            for (String root : gitInstallRoots(environment)) {
-                directories.add(Paths.get(root, "bin"));
-                directories.add(Paths.get(root, "usr", "bin"));
-            }
-        }
         return directories;
     }
 
-    private static List<String> gitInstallRoots(Map<String, String> environment) {
-        List<String> roots = new ArrayList<>();
+    private static List<Path> gitInstallRoots(Map<String, String> environment) {
+        List<Path> roots = new ArrayList<>();
         for (String variable : List.of("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)")) {
             String base = envValue(environment, variable, true);
             if (base != null && !base.isBlank()) {
-                roots.add(Paths.get(unquote(base), "Git").toString());
+                Path path = pathOrNull(unquote(base));
+                if (path != null) {
+                    roots.add(path.resolve("Git"));
+                }
             }
         }
         String localAppData = envValue(environment, "LOCALAPPDATA", true);
         if (localAppData != null && !localAppData.isBlank()) {
-            roots.add(Paths.get(unquote(localAppData), "Programs", "Git").toString());
+            Path path = pathOrNull(unquote(localAppData));
+            if (path != null) {
+                roots.add(path.resolve("Programs").resolve("Git"));
+            }
         }
         return roots;
     }
@@ -244,7 +284,7 @@ final class ShellResolver {
 
     /** Decides whether the value names a location rather than an executable on {@code PATH}. */
     private static boolean isPathLike(String shell, boolean windows) {
-        if (shell.indexOf('/') >= 0 || shell.indexOf('\\') >= 0) {
+        if (lastPathSeparator(shell, windows) >= 0) {
             return true;
         }
         // "C:bash" is a drive-relative path, not an executable name.
@@ -252,21 +292,26 @@ final class ShellResolver {
     }
 
     /** Picks the flag and family that match the executable's own name. */
-    private static ResolvedShell shellFor(String executable) {
-        String name = fileName(executable).toLowerCase(Locale.ROOT);
+    private static ResolvedShell shellFor(String executable, boolean windows) {
+        String name =
+                executable
+                        .substring(lastPathSeparator(executable, windows) + 1)
+                        .toLowerCase(Locale.ROOT);
         if (name.equals("cmd") || name.equals("cmd.exe")) {
             return new ResolvedShell(executable, CMD_FLAG, ShellSyntax.CMD);
         }
         if (name.startsWith("powershell") || name.startsWith("pwsh")) {
-            return new ResolvedShell(executable, POWERSHELL_FLAG, ShellSyntax.POWERSHELL);
+            return new ResolvedShell(
+                    executable,
+                    windows ? POWERSHELL_ENCODED_FLAG : POWERSHELL_FLAG,
+                    ShellSyntax.POWERSHELL);
         }
         return new ResolvedShell(executable, POSIX_FLAG, ShellSyntax.POSIX);
     }
 
-    /** Last segment of a path, tolerating both separators because the host may not match. */
-    private static String fileName(String path) {
-        int slash = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
-        return slash >= 0 ? path.substring(slash + 1) : path;
+    private static int lastPathSeparator(String path, boolean windows) {
+        int slash = path.lastIndexOf('/');
+        return windows ? Math.max(slash, path.lastIndexOf('\\')) : slash;
     }
 
     private static String trimToNull(String value) {

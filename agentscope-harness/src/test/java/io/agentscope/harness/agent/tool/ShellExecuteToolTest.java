@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.abort;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -41,16 +42,22 @@ import io.agentscope.harness.agent.filesystem.ShellSyntax;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystemWithShell;
 import io.agentscope.harness.agent.filesystem.model.ExecuteResponse;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
+import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
+import io.agentscope.harness.agent.workspace.LocalFsMode;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Unit tests for {@link ShellExecuteTool}. */
 class ShellExecuteToolTest {
@@ -151,6 +158,40 @@ class ShellExecuteToolTest {
     }
 
     @Test
+    void execute_rejectsHistoryOmissionSentinelBeforeInvokingSandbox() {
+        String command =
+                "cd /workspace && cat <<'EOF' > a.py\n"
+                        + "<<AGENTSCOPE_HISTORY_ARG_OMITTED original_chars=4096>>\nEOF";
+
+        ToolResultBlock result = tool.execute(RT, command, null, 60);
+
+        assertEquals(ToolResultState.ERROR, result.getState());
+        assertErrorKind(result, ToolErrorKind.INVALID_ARGUMENT, null);
+        assertTrue(textOf(result).contains("history compaction omission placeholder"));
+        assertNull(sandbox.command);
+    }
+
+    @Test
+    void execute_rejectsConfiguredCustomTruncationText() {
+        var customConfig =
+                CompactionConfig.TruncateArgsConfig.builder()
+                        .truncationText("...[custom history omission marker for tests]")
+                        .build();
+        ShellExecuteTool guarded = new ShellExecuteTool(sandbox, customConfig);
+
+        ToolResultBlock result =
+                guarded.execute(
+                        RT,
+                        "cd /workspace && cat...\n[custom history omission marker for tests]",
+                        null,
+                        30);
+
+        assertEquals(ToolResultState.ERROR, result.getState());
+        assertErrorKind(result, ToolErrorKind.INVALID_ARGUMENT, null);
+        assertNull(sandbox.command);
+    }
+
+    @Test
     void commandWithWorkingDirectory_usesCmdCompatibleQuotingForCmd() {
         assertEquals(
                 "cd /d \"workspace dir\" && dir",
@@ -169,9 +210,119 @@ class ShellExecuteToolTest {
     @Test
     void commandWithWorkingDirectory_usesPowerShellQuoting() {
         assertEquals(
-                "Set-Location -LiteralPath 'work''space' -ErrorAction Stop; ls",
+                "try { Set-Location -LiteralPath './work''space' -ErrorAction Stop } catch {"
+                        + " [Console]::Error.WriteLine($_.Exception.Message); exit 1 }; ls",
                 ShellExecuteTool.commandWithWorkingDirectory(
                         "work'space", "ls", ShellSyntax.POWERSHELL));
+    }
+
+    @Test
+    void powerShellWorkingDirectoryKeepsLiteralBracketsAndApostrophes(@TempDir Path root)
+            throws Exception {
+        var powerShell = powerShellTool(root);
+        String directory = "work'\u2018\u2019\u201a\u201b[space]";
+        Path child = Files.createDirectory(root.resolve(directory));
+        Files.writeString(child.resolve("marker.txt"), "correct-directory");
+
+        var result = powerShell.execute(RT, "Get-Content marker.txt", directory, 30);
+
+        assertEquals(ToolResultState.SUCCESS, result.getState(), textOf(result));
+        assertTrue(textOf(result).contains("correct-directory"), textOf(result));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"missing-child", "plain-file"})
+    void powerShellDirectoryFailureCannotBeResumedByTheCallerTrap(
+            String directory, @TempDir Path root) throws Exception {
+        Files.writeString(root.resolve("marker.txt"), "wrong-directory");
+        Files.writeString(root.resolve("plain-file"), "not-a-directory");
+
+        var result =
+                powerShellTool(root)
+                        .execute(RT, "trap { continue }; Get-Content marker.txt", directory, 30);
+
+        assertEquals(ToolResultState.ERROR, result.getState(), textOf(result));
+        assertEquals(1, result.getExecutionDetails().exitCode(), textOf(result));
+        assertFalse(textOf(result).contains("wrong-directory"), textOf(result));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"Env:", "Environment::"})
+    void powerShellWorkingDirectoryDoesNotSelectAProvider(String directory, @TempDir Path root) {
+        var result = powerShellTool(root).execute(RT, "Write-Output 'command-ran'", directory, 30);
+
+        assertEquals(ToolResultState.ERROR, result.getState(), textOf(result));
+        assertEquals(1, result.getExecutionDetails().exitCode(), textOf(result));
+        assertFalse(textOf(result).contains("command-ran"), textOf(result));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @DisabledOnOs(OS.WINDOWS)
+    void powerShellWorkingDirectoryNeverReinterpretsLiteralPosixBackslashes(
+            boolean literalExists, @TempDir Path root) throws Exception {
+        var powerShell = powerShellTool(root);
+        String directory = "private\\tmp";
+        Path decoy = Files.createDirectories(root.resolve("private/tmp"));
+        Files.writeString(decoy.resolve("marker.txt"), "wrong-directory");
+        if (literalExists) {
+            Path literal = Files.createDirectory(root.resolve(directory));
+            Files.writeString(literal.resolve("marker.txt"), "correct-directory");
+        }
+
+        String command =
+                literalExists
+                        ? "trap { continue }; Get-Content marker.txt"
+                        : "Get-Content marker.txt";
+        var result = powerShell.execute(RT, command, directory, 30);
+
+        assertEquals(ToolResultState.ERROR, result.getState(), textOf(result));
+        assertEquals(1, result.getExecutionDetails().exitCode(), textOf(result));
+        assertTrue(textOf(result).contains("literal backslash"), textOf(result));
+        assertFalse(textOf(result).contains("wrong-directory"), textOf(result));
+        assertFalse(textOf(result).contains("correct-directory"), textOf(result));
+
+        var posix = new ShellExecuteTool(new LocalFilesystemWithShell(root));
+        var posixResult = posix.execute(RT, "cat marker.txt", directory, 30);
+        assertEquals(
+                literalExists ? ToolResultState.SUCCESS : ToolResultState.ERROR,
+                posixResult.getState(),
+                textOf(posixResult));
+        assertEquals(literalExists, textOf(posixResult).contains("correct-directory"));
+        assertFalse(textOf(posixResult).contains("wrong-directory"), textOf(posixResult));
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void powerShellWorkingDirectoryAcceptsLiteralDriveLikeName(@TempDir Path root)
+            throws Exception {
+        var powerShell = powerShellTool(root);
+        Path child = Files.createDirectory(root.resolve("Env:"));
+        Files.writeString(child.resolve("marker.txt"), "correct-directory");
+
+        var result = powerShell.execute(RT, "Get-Content marker.txt; exit 7", "Env:", 30);
+
+        assertEquals(7, result.getExecutionDetails().exitCode(), textOf(result));
+        assertTrue(textOf(result).contains("correct-directory"), textOf(result));
+    }
+
+    private static ShellExecuteTool powerShellTool(Path root) {
+        try {
+            return new ShellExecuteTool(
+                    new LocalFilesystemWithShell(
+                            root,
+                            LocalFsMode.UNRESTRICTED,
+                            null,
+                            30,
+                            100_000,
+                            null,
+                            false,
+                            null,
+                            null,
+                            "pwsh"));
+        } catch (IllegalArgumentException unavailable) {
+            return abort("pwsh is not installed on this host");
+        }
     }
 
     @Test

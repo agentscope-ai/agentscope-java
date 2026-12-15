@@ -44,6 +44,7 @@ import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -79,31 +80,6 @@ public class LocalFilesystemWithShell extends LocalFilesystem implements Abstrac
      * inherited pipes open after their parent exits; EOF is not implied by parent exit.
      */
     private static final long DRAIN_JOIN_TIMEOUT_MILLIS = 5000;
-
-    /**
-     * Variables a child process needs to start and resolve its own commands. A caller-supplied
-     * {@link #env} replaces the inherited environment, and dropping these along with it leaves the
-     * shell unable to find anything (#1396); {@code inheritEnv(true)} keeps the rest.
-     */
-    private static final List<String> WINDOWS_BOOTSTRAP_VARIABLES =
-            List.of(
-                    "PATH",
-                    "PATHEXT",
-                    "SystemRoot",
-                    "SystemDrive",
-                    "windir",
-                    "COMSPEC",
-                    "TEMP",
-                    "TMP");
-
-    private static final List<String> POSIX_BOOTSTRAP_VARIABLES =
-            List.of("PATH", "TMPDIR", "LANG", "LC_ALL");
-
-    private static final Map<String, String> WINDOWS_BOOTSTRAP =
-            bootstrapOf(WINDOWS_BOOTSTRAP_VARIABLES);
-
-    private static final Map<String, String> POSIX_BOOTSTRAP =
-            bootstrapOf(POSIX_BOOTSTRAP_VARIABLES);
 
     private final String sandboxId;
     private final int defaultTimeout;
@@ -308,8 +284,9 @@ public class LocalFilesystemWithShell extends LocalFilesystem implements Abstrac
      * (see {@link LocalFilesystem#LocalFilesystem(Path, LocalFsMode, PathPolicy, int, NamespaceFactory)});
      * shell commands run with {@code pwd = shellCwd} when set, otherwise the filesystem root.
      *
-     * <p>{@code env} replaces the inherited environment, but the variables a child process needs to
-     * start are always present; {@code env} overrides them when it names them.
+     * <p>A nonempty {@code env} replaces the child environment unless {@code inheritEnv} is true.
+     * With no overrides, the child keeps the default process environment. Looking up a configured
+     * shell uses the parent environment with explicit overrides independently of what the child gets.
      *
      * @param rootDir filesystem root for relative-path operations
      * @param mode path-resolution policy ({@code null} treated as {@link LocalFsMode#UNRESTRICTED})
@@ -347,20 +324,15 @@ public class LocalFilesystemWithShell extends LocalFilesystem implements Abstrac
         this.sandboxId = "local-" + UUID.randomUUID().toString().substring(0, 8);
         this.shellCwd = shellCwd != null ? shellCwd.toAbsolutePath().normalize() : null;
 
-        if (inheritEnv) {
-            Map<String, String> merged = new HashMap<>(System.getenv());
-            if (env != null) {
-                merged.putAll(env);
-            }
-            this.env = Map.copyOf(merged);
-        } else {
-            this.env = env != null ? Map.copyOf(env) : Map.of();
-        }
-
-        // Resolved here so a typo in shellPath fails where the agent is built, not on the first
-        // command; the host default costs no lookup.
-        this.resolvedShell = ShellResolver.resolve(shellPath, shellLookupEnvironment(env));
-        if (shellPath != null && !shellPath.isBlank()) {
+        boolean windows = ShellResolver.isWindows(System.getProperty("os.name"));
+        boolean configured = shellPath != null && !shellPath.isBlank();
+        Map<String, String> lookup =
+                inheritEnv || configured
+                        ? mergeEnvironment(System.getenv(), env, windows)
+                        : Map.of();
+        this.env = inheritEnv ? lookup : mergeEnvironment(Map.of(), env, windows);
+        this.resolvedShell = ShellResolver.resolve(shellPath, lookup);
+        if (configured) {
             log.info("execute() runs commands with {}", resolvedShell.description());
         }
     }
@@ -422,7 +394,6 @@ public class LocalFilesystemWithShell extends LocalFilesystem implements Abstrac
         List<ProcessHandle> descendants = new ArrayList<>();
         try {
             Path workDir = resolveExecuteCwd(runtimeContext);
-            String osName = System.getProperty("os.name").toLowerCase();
             ProcessBuilder pb =
                     new ProcessBuilder(resolvedShell.commandLine(command))
                             .directory(workDir.toFile())
@@ -430,30 +401,16 @@ public class LocalFilesystemWithShell extends LocalFilesystem implements Abstrac
 
             if (!env.isEmpty()) {
                 pb.environment().clear();
-                pb.environment()
-                        .putAll(
-                                ShellResolver.isWindows(osName)
-                                        ? WINDOWS_BOOTSTRAP
-                                        : POSIX_BOOTSTRAP);
                 pb.environment().putAll(env);
             }
 
             stdout = new StreamCapture(runtimeContext, false);
             stderr = new StreamCapture(runtimeContext, true);
+            Charset charset = resolvedShell.outputCharset();
             proc = pb.start();
             // Synchronous spool writes apply disk backpressure, without a growing write queue.
-            stdoutDrainer =
-                    drainAsync(
-                            proc.getInputStream(),
-                            stdout,
-                            resolvedShell.outputCharset(
-                                    osName, System.getProperty("native.encoding")));
-            stderrDrainer =
-                    drainAsync(
-                            proc.getErrorStream(),
-                            stderr,
-                            resolvedShell.outputCharset(
-                                    osName, System.getProperty("native.encoding")));
+            stdoutDrainer = drainAsync(proc.getInputStream(), stdout, charset);
+            stderrDrainer = drainAsync(proc.getErrorStream(), stderr, charset);
 
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(effectiveTimeout);
             boolean finished;
@@ -577,32 +534,41 @@ public class LocalFilesystemWithShell extends LocalFilesystem implements Abstrac
         return resolvedShell.syntax();
     }
 
-    /** Parent environment plus the caller's variables, so a shell on their {@code PATH} is found. */
-    private static Map<String, String> shellLookupEnvironment(Map<String, String> callerEnv) {
-        if (callerEnv == null || callerEnv.isEmpty()) {
-            return System.getenv();
-        }
-        Map<String, String> merged = new HashMap<>(System.getenv());
-        merged.putAll(callerEnv);
-        return merged;
+    /** Returns the executable used for process launch (a bare name for the host default). */
+    public String getShellExecutable() {
+        return resolvedShell.executable();
     }
 
-    /** {@code System.getenv(name)} matches case-insensitively on Windows, exactly on POSIX. */
-    private static Map<String, String> bootstrapOf(List<String> names) {
-        Map<String, String> bootstrap = new HashMap<>();
-        for (String name : names) {
-            String value = System.getenv(name);
-            if (value != null) {
-                bootstrap.put(name, value);
-            }
+    /** Windows variable names are case-insensitive: an explicit Path must replace inherited PATH. */
+    static Map<String, String> mergeEnvironment(
+            Map<String, String> base, Map<String, String> overrides, boolean windows) {
+        if (overrides == null || overrides.isEmpty()) {
+            return base;
         }
-        return Map.copyOf(bootstrap);
+        Map<String, String> merged =
+                windows ? new TreeMap<>(String.CASE_INSENSITIVE_ORDER) : new HashMap<>();
+        merged.putAll(base);
+        merged.putAll(overrides);
+        return Map.copyOf(merged);
     }
 
-    /** Charset the host shell's output decodes with; a configured shell decides its own. */
-    static Charset outputCharset(String osName) {
-        return ShellResolver.resolve(null, System.getenv())
-                .outputCharset(osName, System.getProperty("native.encoding"));
+    /**
+     * Resolves a configured shell to an absolute executable path without applying the lookup
+     * environment to any child process.
+     *
+     * @param shellPath configured shell executable path or name
+     * @param overrides environment overrides for lookup
+     * @return absolute executable path, or {@code null} for the host default
+     */
+    public static String resolveConfiguredShellPath(
+            String shellPath, Map<String, String> overrides) {
+        if (shellPath == null || shellPath.isBlank()) {
+            return null;
+        }
+        boolean windows = ShellResolver.isWindows(System.getProperty("os.name"));
+        return ShellResolver.resolve(
+                        shellPath, mergeEnvironment(System.getenv(), overrides, windows))
+                .executable();
     }
 
     /** The byte budget covers retained output; omission and recovery notices are additional. */

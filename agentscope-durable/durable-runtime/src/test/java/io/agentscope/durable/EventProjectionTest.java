@@ -139,95 +139,10 @@ class EventProjectionTest {
     }
 
     @Test
-    void localToolArgumentsAndProgressReplayWithoutInventingRemoteExecution() {
+    void localToolArgumentsAndOutcomeReplayWithoutInventingRemoteExecution() {
         var key = new SessionKey("n", "s");
         var projection = new EventProjection(key);
-        emit(
-                projection,
-                key,
-                "main",
-                "turn",
-                "tool.call.arguments",
-                Map.of(
-                        "callId",
-                        "a",
-                        "name",
-                        "lookup",
-                        "messageId",
-                        "message",
-                        "attempt",
-                        1,
-                        "revision",
-                        0,
-                        "text",
-                        "old"));
-        emit(
-                projection,
-                key,
-                "main",
-                "turn",
-                "tool.call.arguments",
-                Map.of(
-                        "callId",
-                        "b",
-                        "name",
-                        "lookup",
-                        "messageId",
-                        "message",
-                        "attempt",
-                        1,
-                        "revision",
-                        0,
-                        "text",
-                        "B"));
-        emit(
-                projection,
-                key,
-                "main",
-                "turn",
-                "tool.call.arguments",
-                Map.of(
-                        "callId",
-                        "a",
-                        "name",
-                        "lookup",
-                        "messageId",
-                        "message",
-                        "attempt",
-                        1,
-                        "revision",
-                        1,
-                        "text",
-                        "new"));
-        emit(
-                projection,
-                key,
-                "main",
-                "turn",
-                "tool.call.arguments",
-                Map.of(
-                        "callId",
-                        "a",
-                        "name",
-                        "lookup",
-                        "messageId",
-                        "message",
-                        "attempt",
-                        1,
-                        "revision",
-                        0,
-                        "text",
-                        "stale"));
         var a = EventProjection.toolId("main", "turn", "a");
-        assertEquals(
-                "new",
-                projection
-                        .value()
-                        .path("tools")
-                        .path(a)
-                        .path("data")
-                        .path("argumentsText")
-                        .asText());
         emit(
                 projection,
                 key,
@@ -235,17 +150,6 @@ class EventProjectionTest {
                 "turn",
                 "tool.call.updated",
                 Map.of("callId", "a", "status", "REQUESTED", "arguments", Map.of("topic", "A")));
-        emit(
-                projection,
-                key,
-                "main",
-                "turn",
-                "tool.call.progress",
-                Map.of(
-                        "callId",
-                        "a",
-                        "content",
-                        List.of(Map.of("type", "text", "text", "working"))));
         emit(
                 projection,
                 key,
@@ -259,13 +163,6 @@ class EventProjectionTest {
                         "SUCCEEDED",
                         "content",
                         List.of(Map.of("type", "text", "text", "done"))));
-        emit(
-                projection,
-                key,
-                "main",
-                "turn",
-                "tool.call.progress",
-                Map.of("callId", "a", "content", List.of(Map.of("type", "text", "text", "late"))));
         emit(
                 projection,
                 key,
@@ -295,10 +192,10 @@ class EventProjectionTest {
                         Map.of("topic", "complete-only")));
         var data = projection.value().path("tools").path(a).path("data");
         assertEquals("SUCCEEDED", data.path("status").asText());
-        assertEquals(1, data.path("progress").size());
+        assertFalse(data.has("progress"));
         assertEquals("done", data.path("content").get(0).path("text").asText());
         assertFalse(data.has("executionId"));
-        assertEquals(4, projection.value().path("tools").size());
+        assertEquals(3, projection.value().path("tools").size());
         assertEquals(
                 "{\"topic\":\"complete-only\"}",
                 projection

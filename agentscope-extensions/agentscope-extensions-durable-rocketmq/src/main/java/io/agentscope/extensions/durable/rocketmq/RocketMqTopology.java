@@ -19,7 +19,7 @@ import io.agentscope.durable.DurableJson;
 import java.util.List;
 import java.util.regex.Pattern;
 
-/** LiteTopic parents, bound groups and subscription modes used by the RocketMQ extension. */
+/** Topics, consumer groups and subscription modes used by the RocketMQ extension. */
 public final class RocketMqTopology {
     public static final String DEFAULT_NAMESPACE = "durable";
     private static final Pattern NAME = Pattern.compile("[A-Za-z0-9_-]+");
@@ -29,8 +29,14 @@ public final class RocketMqTopology {
         EXPLICIT
     }
 
-    /** A LITE parent and its bound consumer group. */
-    public record Subscription(String topic, String consumerGroup, SubscriptionMode mode) {}
+    public enum TopicType {
+        NORMAL,
+        LITE
+    }
+
+    /** A topic and the group that consumes it. */
+    public record Subscription(
+            String topic, String consumerGroup, TopicType type, SubscriptionMode mode) {}
 
     public record Turn(
             String dispatch,
@@ -41,9 +47,12 @@ public final class RocketMqTopology {
             String ownerGroup) {
         public List<Subscription> subscriptions() {
             return List.of(
-                    new Subscription(dispatch, runnerGroup, SubscriptionMode.WILDCARD),
-                    new Subscription(signal, signalGroup, SubscriptionMode.WILDCARD),
-                    new Subscription(ownerSignal, ownerGroup, SubscriptionMode.EXPLICIT));
+                    new Subscription(
+                            dispatch, runnerGroup, TopicType.NORMAL, SubscriptionMode.WILDCARD),
+                    new Subscription(
+                            signal, signalGroup, TopicType.LITE, SubscriptionMode.WILDCARD),
+                    new Subscription(
+                            ownerSignal, ownerGroup, TopicType.LITE, SubscriptionMode.EXPLICIT));
         }
     }
 
@@ -56,9 +65,21 @@ public final class RocketMqTopology {
             String controlConsumerGroup) {
         public List<Subscription> subscriptions() {
             return List.of(
-                    new Subscription(commands, workerConsumerGroup, SubscriptionMode.WILDCARD),
-                    new Subscription(controls, controlConsumerGroup, SubscriptionMode.WILDCARD),
-                    new Subscription(updates, brainConsumerGroup, SubscriptionMode.WILDCARD));
+                    new Subscription(
+                            commands,
+                            workerConsumerGroup,
+                            TopicType.LITE,
+                            SubscriptionMode.WILDCARD),
+                    new Subscription(
+                            controls,
+                            controlConsumerGroup,
+                            TopicType.LITE,
+                            SubscriptionMode.WILDCARD),
+                    new Subscription(
+                            updates,
+                            brainConsumerGroup,
+                            TopicType.LITE,
+                            SubscriptionMode.WILDCARD));
         }
     }
 
@@ -67,10 +88,10 @@ public final class RocketMqTopology {
     public static Turn turns(String namespace) {
         String prefix = component(namespace, "RocketMQ Turn namespace");
         return new Turn(
-                prefix + "-turn-dispatch",
+                prefix + "-turn-ready",
                 prefix + "-turn-signal",
                 prefix + "-turn-owner",
-                prefix + "-turn-runner",
+                prefix + "-turn-ready-runner",
                 prefix + "-turn-signal",
                 prefix + "-turn-owner");
     }

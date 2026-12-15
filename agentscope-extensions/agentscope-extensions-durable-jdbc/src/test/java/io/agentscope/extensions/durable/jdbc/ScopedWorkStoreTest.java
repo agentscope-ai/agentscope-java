@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.agentscope.durable.DurableException;
@@ -37,6 +38,7 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -81,6 +83,253 @@ class ScopedWorkStoreTest {
                     var s = c.createStatement()) {
                 s.execute("DROP SCHEMA " + schema + " CASCADE");
             }
+    }
+
+    @Test
+    void readyBatchPrefetchUsesEachScopesOwnCursorAndKeepsMissingPartsAbsent() {
+        for (var key : List.of("alpha", "beta")) {
+            store.transaction(
+                    key,
+                    tx -> {
+                        var next = key.equals("alpha") ? "event:2" : "event:7";
+                        tx.put("", DurableJson.value(next));
+                        tx.put(next, DurableJson.value(key));
+                        tx.put("event:1", DurableJson.value("older"));
+                        tx.schedule("events", key, 0, DurableJson.value(key));
+                        return null;
+                    });
+        }
+        var rows =
+                store.claimReady(
+                        "events",
+                        2,
+                        root -> List.of(root.asText(), "absent"),
+                        (work, tx) -> {
+                            var next = tx.get("").asText();
+                            assertNull(tx.get("absent"));
+                            return tx.get(next).asText();
+                        });
+        assertEquals(List.of("alpha", "beta"), rows.stream().sorted().toList());
+    }
+
+    @Test
+    void batchSeedsKeepExistingStateAndRollbackAllCursorUpdates() {
+        var seed =
+                new RecordStore.ScopeSeed(
+                        "a",
+                        now ->
+                                new RecordStore.InitialScope(
+                                        DurableJson.value("admitted"),
+                                        List.of(
+                                                new RecordStore.Part(
+                                                        "event", DurableJson.value(1))),
+                                        List.of(
+                                                new RecordStore.InitialWork(
+                                                        "outbox",
+                                                        "0",
+                                                        now,
+                                                        DurableJson.value("event")))));
+        assertTrue(store.createScopes(List.of(seed), "test.seed").isEmpty());
+        store.transaction(
+                "a",
+                tx -> {
+                    tx.put("", DurableJson.value("cancelled"));
+                    return null;
+                });
+        assertEquals(
+                DurableJson.value("cancelled"),
+                store.createScopes(List.of(seed), "test.redelivery").get("a"));
+        assertEquals(DurableJson.value(1), store.snapshot("a", tx -> tx.get("event")));
+        assertEquals(1, store.ready("outbox", 10).size());
+
+        assumeTrue(dialect == JdbcRecordStore.Dialect.POSTGRESQL);
+        store.createScopes(
+                List.of(
+                        new RecordStore.ScopeSeed(
+                                "b",
+                                now ->
+                                        new RecordStore.InitialScope(
+                                                DurableJson.value("admitted"),
+                                                List.of(),
+                                                List.of()))),
+                "test.seed");
+        assertThrows(
+                IllegalStateException.class,
+                () ->
+                        store.mutateScopes(
+                                List.of("a", "b"),
+                                "test.confirm",
+                                (key, tx) -> {
+                                    tx.put("", DurableJson.value("confirmed"));
+                                    if (key.equals("b"))
+                                        throw new IllegalStateException("interrupted batch");
+                                    return key;
+                                }));
+        assertEquals(DurableJson.value("cancelled"), store.snapshot("a", tx -> tx.get("")));
+        assertEquals(DurableJson.value("admitted"), store.snapshot("b", tx -> tx.get("")));
+        store.mutateScopes(
+                List.of("a", "b"),
+                "test.confirm",
+                (key, tx) -> {
+                    tx.put("", DurableJson.value("confirmed"));
+                    return key;
+                });
+        assertEquals(DurableJson.value("confirmed"), store.snapshot("a", tx -> tx.get("")));
+        assertEquals(DurableJson.value("confirmed"), store.snapshot("b", tx -> tx.get("")));
+    }
+
+    @Test
+    void parallelPostgresClaimersSkipAnAlreadyLockedExecution() throws Exception {
+        assumeTrue(dialect == JdbcRecordStore.Dialect.POSTGRESQL);
+        var seeds =
+                List.of("a", "b").stream()
+                        .map(
+                                key ->
+                                        new RecordStore.ScopeSeed(
+                                                key,
+                                                now ->
+                                                        new RecordStore.InitialScope(
+                                                                DurableJson.value("ready"),
+                                                                List.of(),
+                                                                List.of(
+                                                                        new RecordStore.InitialWork(
+                                                                                "outbox",
+                                                                                "0",
+                                                                                1,
+                                                                                DurableJson.value(
+                                                                                        key))))))
+                        .toList();
+        assertTrue(store.createScopes(seeds, "test.seed").isEmpty());
+        var running = Executors.newSingleThreadExecutor();
+        var firstLocked = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        try {
+            var first =
+                    running.submit(
+                            () ->
+                                    store.claimReady(
+                                            "outbox",
+                                            1,
+                                            (work, tx) -> {
+                                                firstLocked.countDown();
+                                                try {
+                                                    assertTrue(release.await(5, TimeUnit.SECONDS));
+                                                } catch (InterruptedException interrupted) {
+                                                    Thread.currentThread().interrupt();
+                                                    throw new AssertionError(interrupted);
+                                                }
+                                                tx.schedule(
+                                                        "outbox",
+                                                        "0",
+                                                        Long.MAX_VALUE,
+                                                        work.value());
+                                                return work.scope();
+                                            }));
+            assertTrue(firstLocked.await(5, TimeUnit.SECONDS));
+            assertEquals(
+                    List.of("b"),
+                    store.claimReady(
+                            "outbox",
+                            1,
+                            (work, tx) -> {
+                                tx.schedule("outbox", "0", Long.MAX_VALUE, work.value());
+                                return work.scope();
+                            }));
+            release.countDown();
+            assertEquals(List.of("a"), first.get(5, TimeUnit.SECONDS));
+            assertTrue(store.ready("outbox", 10).isEmpty());
+        } finally {
+            release.countDown();
+            running.shutdownNow();
+        }
+    }
+
+    @Test
+    void postgresSnapshotKeepsItsVersionWithoutBlockingTheSessionWriter() {
+        assumeTrue(dialect == JdbcRecordStore.Dialect.POSTGRESQL);
+        store.transaction(
+                "scope",
+                tx -> {
+                    tx.put("", DurableJson.value("first"));
+                    tx.put("part", DurableJson.value("first"));
+                    return null;
+                });
+        var writer = Executors.newSingleThreadExecutor();
+        try {
+            store.snapshot(
+                    "scope",
+                    tx -> {
+                        assertEquals("first", tx.get("").asText());
+                        try {
+                            writer.submit(
+                                            () ->
+                                                    store.transaction(
+                                                            "scope",
+                                                            write -> {
+                                                                write.put(
+                                                                        "",
+                                                                        DurableJson.value(
+                                                                                "second"));
+                                                                write.put(
+                                                                        "part",
+                                                                        DurableJson.value(
+                                                                                "second"));
+                                                                return null;
+                                                            }))
+                                    .get(5, TimeUnit.SECONDS);
+                        } catch (Exception e) {
+                            throw new AssertionError("The reader held a Session write lock", e);
+                        }
+                        assertEquals("first", tx.get("part").asText());
+                        return null;
+                    });
+        } finally {
+            writer.shutdownNow();
+        }
+        String result = store.snapshot("scope", tx -> tx.get("part").asText());
+        assertEquals("second", result);
+    }
+
+    @Test
+    void postgresClockForFencingIsReadAfterTheRootLock() throws Exception {
+        assumeTrue(dialect == JdbcRecordStore.Dialect.POSTGRESQL);
+        store.transaction(
+                "scope",
+                tx -> {
+                    tx.put("", DurableJson.value(true));
+                    return null;
+                });
+        var writer = Executors.newSingleThreadExecutor();
+        try (var locked = connections.open();
+                var statement = locked.createStatement()) {
+            locked.setAutoCommit(false);
+            try (var row =
+                    statement.executeQuery(
+                            "SELECT payload FROM durable_records WHERE record_key='scope' FOR"
+                                    + " UPDATE")) {
+                assertTrue(row.next());
+            }
+            var entered = new CountDownLatch(1);
+            var waiting =
+                    writer.submit(
+                            () -> {
+                                entered.countDown();
+                                return store.transaction("scope", RecordStore.Transaction::now);
+                            });
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            assertThrows(TimeoutException.class, () -> waiting.get(200, TimeUnit.MILLISECONDS));
+            long beforeUnlock;
+            try (var row =
+                    statement.executeQuery(
+                            "SELECT CAST(EXTRACT(EPOCH FROM clock_timestamp())*1000 AS BIGINT)")) {
+                row.next();
+                beforeUnlock = row.getLong(1);
+            }
+            locked.commit();
+            assertTrue(waiting.get(5, TimeUnit.SECONDS) >= beforeUnlock);
+        } finally {
+            writer.shutdownNow();
+        }
     }
 
     @Test
@@ -173,8 +422,15 @@ class ScopedWorkStoreTest {
                         store.transaction(
                                 "session",
                                 tx -> {
+                                    assertEquals("before", tx.get("").asText());
                                     tx.put("", DurableJson.value("after"));
+                                    assertEquals("after", tx.get("").asText());
                                     tx.put("thread:b", DurableJson.value("queued"));
+                                    assertEquals("queued", tx.get("thread:b").asText());
+                                    assertEquals(List.of("thread:b"), tx.keys("thread:", null, 10));
+                                    tx.put("thread:b", null);
+                                    assertNull(tx.get("thread:b"));
+                                    assertTrue(tx.parts("thread:", null, 10).isEmpty());
                                     tx.schedule("brain", "a", -1, null);
                                     tx.schedule("brain", "b", 0, DurableJson.value("new"));
                                     throw new IllegalStateException("abort before commit");

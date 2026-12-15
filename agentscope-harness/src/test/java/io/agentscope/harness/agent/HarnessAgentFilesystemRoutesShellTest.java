@@ -16,14 +16,17 @@
 package io.agentscope.harness.agent;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.Model;
@@ -35,14 +38,25 @@ import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystemWithShell;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.sandbox.SandboxBackedFilesystem;
+import io.agentscope.harness.agent.filesystem.spec.LocalFilesystemSpec;
+import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
+import io.agentscope.harness.agent.middleware.SubagentsMiddleware;
 import io.agentscope.harness.agent.skill.runtime.ShellPathPolicy;
+import io.agentscope.harness.agent.subagent.DefaultAgentManager;
+import io.agentscope.harness.agent.subagent.SubagentDeclaration;
+import io.agentscope.harness.agent.tool.AgentSpawnTool;
 import io.agentscope.harness.agent.tool.ShellExecuteTool;
+import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 
 /**
@@ -202,6 +216,178 @@ class HarnessAgentFilesystemRoutesShellTest {
                 ShellPathPolicy.Mode.NO_SHELL,
                 HarnessAgent.skillShellPolicy(new LocalFilesystem(workspace), null, workspace)
                         .mode());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"general-purpose", "isolated", "custom"})
+    void localDelegationExecutesWithTheConfiguredShell(String childName) throws Exception {
+        boolean windows = File.separatorChar == '\\';
+        String binaryName = windows ? "pwsh.exe" : "pwsh";
+        Path pwsh = findPwsh();
+
+        Path bin = pwsh.toAbsolutePath().getParent();
+        String shellName = binaryName;
+        if (!windows) {
+            bin = Files.createDirectory(workspace.resolve("bin"));
+            shellName = "pwsh-agentscope-test";
+            Files.createSymbolicLink(bin.resolve(shellName), pwsh.toRealPath());
+        }
+        var parentBuilder =
+                HarnessAgent.builder()
+                        .name("parent")
+                        .model(stubModel())
+                        .workspace(workspace)
+                        .filesystem(
+                                new LocalFilesystemSpec()
+                                        .project(workspace)
+                                        .shellPath(shellName)
+                                        .inheritEnv(windows)
+                                        .env("PATH", bin.toString())
+                                        .env("AGENTSCOPE_DELEGATION_LOCAL_VAR", "parent"))
+                        .subagent(
+                                SubagentDeclaration.builder()
+                                        .name("isolated")
+                                        .description("Isolated local child")
+                                        .inlineAgentsBody("Run the delegated task.")
+                                        .build())
+                        .subagentFactory(
+                                "custom",
+                                "Child with an explicit shell",
+                                name ->
+                                        HarnessAgent.builder()
+                                                .name(name)
+                                                .model(stubModel())
+                                                .workspace(workspace.resolve("custom"))
+                                                .filesystem(
+                                                        new LocalFilesystemSpec()
+                                                                .project(workspace)
+                                                                .shellPath(
+                                                                        windows
+                                                                                ? System.getenv(
+                                                                                        "ComSpec")
+                                                                                : "/bin/sh"))
+                                                .build());
+        HarnessAgent parent = parentBuilder.build();
+        HarnessAgent child =
+                (HarnessAgent)
+                        parentBuilder.buildSubagentEntries(workspace).stream()
+                                .filter(entry -> entry.name().equals(childName))
+                                .findFirst()
+                                .orElseThrow()
+                                .factory()
+                                .create(RuntimeContext.empty());
+
+        String command =
+                "Write-Output ('shell:' + (6*7) + ':'" + " + $env:AGENTSCOPE_DELEGATION_LOCAL_VAR)";
+        assertShellOutput(parent, command, "shell:42:parent");
+        if (childName.equals("custom")) {
+            String childCommand =
+                    windows
+                            ? "if 1==1 echo explicit-child"
+                            : "case x in x) echo explicit-child;; esac";
+            assertShellOutput(child, childCommand, "explicit-child");
+        } else {
+            assertShellOutput(child, command, "shell:42:");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void lateIsolatedDeclarationUsesTheBuiltParentsShellAfterBuilderReuse(boolean dynamic)
+            throws Exception {
+        Path pwsh = findPwsh();
+        boolean windows = File.separatorChar == '\\';
+        if (!windows) {
+            pwsh = Files.createSymbolicLink(workspace.resolve("pwsh test "), pwsh.toRealPath());
+        }
+        var builder =
+                HarnessAgent.builder()
+                        .name("first")
+                        .model(stubModel())
+                        .workspace(workspace)
+                        .filesystem(
+                                new LocalFilesystemSpec()
+                                        .project(workspace)
+                                        .projectWritable(!dynamic)
+                                        .shellPath('"' + pwsh.toString() + '"'))
+                        .filesystemRoute("notes", new LocalFilesystem(workspace.resolve("notes")));
+        if (!dynamic) {
+            builder.disableDynamicSubagents();
+        }
+        try (HarnessAgent first = builder.build();
+                HarnessAgent second =
+                        builder.name("second")
+                                .workspace(Files.createDirectory(workspace.resolve("second")))
+                                .filesystem(new LocalFilesystemSpec().project(workspace))
+                                .build()) {
+            String powerShellCommand = "Write-Output ('pwsh:' + (6 * 7))";
+            assertShellOutput(first, powerShellCommand, "pwsh:42");
+            assertShellOutput(
+                    second,
+                    windows ? "if 1==1 echo default" : "case x in x) echo default;; esac",
+                    "default");
+
+            var context =
+                    RuntimeContext.builder().userId("alice").sessionId("late-declarations").build();
+            assertFalse(first.getSubagentAgentManager().hasAgent("late-worker"));
+            Path subagents = Files.createDirectories(workspace.resolve("alice/subagents"));
+            Files.writeString(
+                    subagents.resolve("late-worker.md"),
+                    """
+                    ---
+                    description: Discovered after parent build
+                    workspace:
+                      mode: isolated
+                    ---
+                    Run the delegated task.
+                    """);
+
+            DefaultAgentManager manager;
+            if (dynamic) {
+                manager = first.getSubagentAgentManager(context);
+            } else {
+                var middleware =
+                        first.getDelegate().getMiddlewares().stream()
+                                .filter(SubagentsMiddleware.class::isInstance)
+                                .map(SubagentsMiddleware.class::cast)
+                                .findFirst()
+                                .orElseThrow();
+                middleware.onAgent(first, context, null, input -> Flux.empty()).blockLast();
+                manager = context.get(AgentSpawnTool.CTX_AGENT_MANAGER, DefaultAgentManager.class);
+            }
+            try (HarnessAgent child =
+                    assertInstanceOf(
+                            HarnessAgent.class, manager.createAgent("late-worker", context))) {
+                assertShellOutput(child, powerShellCommand, "pwsh:42");
+            }
+        }
+    }
+
+    private static Path findPwsh() {
+        String binaryName = File.separatorChar == '\\' ? "pwsh.exe" : "pwsh";
+        String path = System.getenv("PATH");
+        Path pwsh =
+                path == null
+                        ? null
+                        : Stream.of(path.split(Pattern.quote(File.pathSeparator)))
+                                .filter(entry -> !entry.isEmpty())
+                                .map(entry -> Path.of(entry).resolve(binaryName))
+                                .filter(Files::isExecutable)
+                                .findFirst()
+                                .orElse(null);
+        assumeTrue(pwsh != null, "pwsh must be on PATH");
+        return pwsh.toAbsolutePath();
+    }
+
+    private static void assertShellOutput(HarnessAgent agent, String command, String expected) {
+        var filesystem =
+                assertInstanceOf(
+                        AbstractSandboxFilesystem.class,
+                        FilesystemUtils.primaryBackend(
+                                agent.getWorkspaceManager().getFilesystem()));
+        var response = filesystem.execute(RuntimeContext.empty(), command, 15);
+        assertEquals(0, response.exitCode(), response.output());
+        assertEquals(expected, response.output().strip());
     }
 
     private static List<String> toolNames(HarnessAgent agent) {

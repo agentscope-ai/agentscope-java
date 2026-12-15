@@ -32,6 +32,55 @@ import org.junit.jupiter.api.Test;
 class GenerateOptionsTest {
 
     @Test
+    @DisplayName("A request maxTokens replaces either inherited output limit")
+    void requestMaxTokensReplacesInheritedCompletionLimit() {
+        GenerateOptions merged =
+                GenerateOptions.mergeOptions(
+                        GenerateOptions.builder().maxTokens(64).build(),
+                        GenerateOptions.builder().maxCompletionTokens(16000).build());
+
+        assertEquals(64, merged.getMaxTokens());
+        assertNull(merged.getMaxCompletionTokens());
+    }
+
+    @Test
+    @DisplayName("A request maxCompletionTokens replaces either inherited output limit")
+    void requestCompletionLimitReplacesInheritedMaxTokens() {
+        GenerateOptions merged =
+                GenerateOptions.mergeOptions(
+                        GenerateOptions.builder().maxCompletionTokens(64).build(),
+                        GenerateOptions.builder().maxTokens(16000).build());
+
+        assertEquals(64, merged.getMaxCompletionTokens());
+        assertNull(merged.getMaxTokens());
+    }
+
+    @Test
+    @DisplayName("Request options without an output limit keep both inherited limits")
+    void requestWithoutOutputLimitKeepsInheritedLimits() {
+        GenerateOptions merged =
+                GenerateOptions.mergeOptions(
+                        GenerateOptions.builder().temperature(0.1).build(),
+                        GenerateOptions.builder().maxCompletionTokens(16000).build());
+
+        assertEquals(16000, merged.getMaxCompletionTokens());
+        assertNull(merged.getMaxTokens());
+        assertEquals(0.1, merged.getTemperature());
+    }
+
+    @Test
+    @DisplayName("A request supplying both output limits keeps both")
+    void requestSupplyingBothLimitsKeepsBoth() {
+        GenerateOptions merged =
+                GenerateOptions.mergeOptions(
+                        GenerateOptions.builder().maxTokens(64).maxCompletionTokens(128).build(),
+                        GenerateOptions.builder().maxTokens(16000).build());
+
+        assertEquals(64, merged.getMaxTokens());
+        assertEquals(128, merged.getMaxCompletionTokens());
+    }
+
+    @Test
     @DisplayName("Should build GenerateOptions with all parameters using builder")
     void testBuilderAllParameters() {
         GenerateOptions options =
@@ -354,6 +403,28 @@ class GenerateOptionsTest {
         assertEquals("fallback-value", merged.getAdditionalHeaders().get("X-Fallback"));
         assertEquals("primary", merged.getAdditionalBodyParams().get("primary_param"));
         assertEquals("fallback", merged.getAdditionalBodyParams().get("fallback_param"));
+    }
+
+    @Test
+    void mergesHttpHeadersCaseInsensitivelyAcrossOptionLayers() {
+        var primary =
+                GenerateOptions.builder()
+                        .additionalHeader("anthropic-version", "2023-06-01")
+                        .additionalBodyParam("Foo", 1)
+                        .build();
+        var fallback =
+                GenerateOptions.builder()
+                        .additionalHeader("Anthropic-Version", "2026-10-21")
+                        .additionalHeader("X-Custom", "retained")
+                        .additionalBodyParam("foo", 2)
+                        .build();
+
+        var merged = GenerateOptions.mergeOptions(primary, fallback);
+
+        assertEquals(
+                Map.of("anthropic-version", "2023-06-01", "X-Custom", "retained"),
+                merged.getAdditionalHeaders());
+        assertEquals(Map.of("Foo", 1, "foo", 2), merged.getAdditionalBodyParams());
     }
 
     @Test

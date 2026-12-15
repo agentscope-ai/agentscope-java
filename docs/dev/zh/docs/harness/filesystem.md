@@ -236,8 +236,9 @@ HarnessAgent agent = HarnessAgent.builder()
 | 方法 | 说明 | 默认值 |
 |------|------|-------|
 | `isolationScope(IsolationScope)` | 隔离维度 | 后端默认（默认 `USER`） |
+| `releasePolicy(SandboxReleasePolicy)` | 调用结束后的释放策略（`DELETE` 每次调用后销毁；`RETAIN` 在 Docker、Kubernetes、E2B、AgentRun 上跨调用复用运行中实例） | `DELETE` |
 | `snapshotSpec(SandboxSnapshotSpec)` | 快照策略 | `NoopSnapshotSpec` |
-| `executionGuard(SandboxExecutionGuard)` | AGENT/GLOBAL scope 下的并发串行化守卫 | 无 |
+| `executionGuard(SandboxExecutionGuard)` | 共享隔离键的并发串行化守卫，包括同键 `RETAIN` 调用 | 无 |
 | `workspaceProjectionEnabled(boolean)` | 是否从宿主投影静态资产到沙箱 | `true` |
 | `workspaceProjectionRoots(List)` | 投影的根路径列表 | `AGENTS.md`, `skills`, `subagents`, `knowledge`, `.skills-cache` |
 
@@ -333,7 +334,15 @@ HarnessAgent agent = HarnessAgent.builder()
 | `additionalRoots(Collection)` | 批量设置额外目录 | 无 |
 | `projectWritable(boolean)` | 文件工具写项目文件时直接落到项目目录，而非 workspace | `false` |
 
-PowerShell 命令将控制台输出设为 UTF-8；POSIX shell 输出按 UTF-8 解码。Windows `cmd.exe` 保留本机编码解码。
+设置 `inheritEnv(false)` 且通过 `env(...)` 配置了至少一个变量时，Harness 只向子进程传递显式配置的变量。未配置任何变量时，子进程保留默认进程环境。当 `shellPath` 是可执行文件名时，查找使用父进程环境及 `env("PATH", ...)` 等覆盖值，但不会因此向子进程添加变量。
+
+内置的 `general-purpose` 子 Agent 和自动构建的本地隔离子 Agent 使用父 Agent 配置的 shell 可执行文件，但不复制环境变量覆盖项。自定义子 Agent 工厂保留自己的文件系统和 shell 配置。
+
+在非 Windows 系统上，本地执行将 PowerShell 脚本传给 `-Command`；在 Windows 上使用 UTF-16LE Base64 编码和 `-EncodedCommand` 保留脚本中的引号。编码后的参数仍受 Windows 命令行长度限制。
+
+如果脚本以 `using` 或 `param` 声明开头，请不要传 shell 工具的 `working_directory` 参数，因为它会在脚本前加上切换目录的命令；请改为配置文件系统的起始目录。在 POSIX 系统上，PowerShell 执行会拒绝包含字面反斜杠的 `working_directory`，因为其文件系统提供程序会将反斜杠解释为路径分隔符。
+
+POSIX shell 及非 Windows 上的 PowerShell 输出按 UTF-8 解码。Windows 上的 `cmd.exe` 保留本机编码解码；PowerShell 优先使用 JVM 控制台的字符集，没有控制台时使用 JVM 本机字符集。PowerShell 的标准输出和标准错误应使用同一字符集；如果配置文件、脚本或原生程序改用其他编码，输出可能乱码。若需在 Windows 上完整保留 Unicode，请在启动前为 PowerShell 和 JVM 配置 UTF-8；旧代码页已替换的字符无法恢复。
 
 #### 路径解析策略（`LocalFsMode`）
 
@@ -350,7 +359,7 @@ PowerShell 命令将控制台输出设为 UTF-8；POSIX shell 输出按 UTF-8 �
 - **上层**（读写）：`LocalFilesystemWithShell`，根在 `workspace`，提供 shell；
 - **下层**（只读）：`LocalFilesystem`，根在 `project`。
 
-读取时先看 workspace，没有再退到 project（copy-on-write 语义）。shell 的 `pwd` 是 project 目录，所以 agent 执行 `ls` 看到的是项目文件。
+读取时先看 workspace，没有再退到 project（copy-on-write 语义）。多用户且 workspace 是 project 的子目录时，project 层看不到 workspace 子树：`ls`/`grep`/`glob` 不列出它，直接拼物理路径也读不到。shell 的 `pwd` 是 project 目录，所以 agent 执行 `ls` 看到的是项目文件；shell 与硬链接不受这层边界约束。
 
 #### 项目可写模式（`projectWritable`）
 
@@ -369,7 +378,7 @@ PowerShell 命令将控制台输出设为 UTF-8；POSIX shell 输出按 UTF-8 �
     .inheritEnv(true))
 ```
 
-读取行为不变——仍然是 workspace 优先、project 兜底。
+读链是 workspace → 项目写层 → 共享项目。上层已有同名副本时它会遮蔽项目写层，所以 `write`/`edit`/`upload`/`move` 会拒绝并报出该副本的时间戳与大小。
 
 #### 示例场景：本地开发助手
 
@@ -410,7 +419,7 @@ agent 可以读写 `/Users/alice/my-project` 和 `/Users/alice/.config` 下的�
 
 ### 沙箱模式下的并发行为
 
-`IsolationScope` 在沙箱模式下是**顺序复用**的共享，不是实时的实例共享。同一 scope key 的并发调用各自启动独立容器；每次调用结束时，最后写入的快照胜出。对 `AGENT` / `GLOBAL` 这种多用户共享 scope，如果需要串行化，使用 `executionGuard(SandboxExecutionGuard)` 做并发守卫。
+`IsolationScope` 在沙箱模式下是**顺序复用**的共享，不是实时的实例共享。同一 scope key 的并发调用各自启动独立容器；每次调用结束时，最后写入的快照胜出。只要并发调用可能共享同一个 scope key，就应使用 `executionGuard(SandboxExecutionGuard)`：同键 `RETAIN` 必须配置；`AGENT` / `GLOBAL` 的跨调用共享状态也通常需要配置。
 
 ### 示例：用 Scope 组合实现不同业务需求
 

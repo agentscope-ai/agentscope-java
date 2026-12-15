@@ -16,6 +16,7 @@
 package io.agentscope.durable;
 
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
+import io.agentscope.durable.DurableTypes.Lease;
 import java.util.List;
 
 /** A transport that durably admits one action's runnable tools together. */
@@ -24,5 +25,13 @@ public interface BatchDispatchExecutor extends Executor {
      * Stage requests from one action. Existing identities must be reused across retries.
      * Observations arrive independently through the backend.
      */
-    void dispatchBatch(List<ExecutionRequest> requests);
+    void dispatchBatch(Lease lease, List<ExecutionRequest> requests);
+
+    /**
+     * Return true only if cancellation is durably staged and the outcome will arrive as an event.
+     * Other executors use the ordinary query/cancel recovery protocol.
+     */
+    default boolean dispatchCancellation(Lease lease, ExecutionRequest request) {
+        return false;
+    }
 }

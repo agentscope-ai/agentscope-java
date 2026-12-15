@@ -28,28 +28,28 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * Prefix-cache contract for the environment block: stable deployment facts stay in the SYSTEM
- * head, while per-call volatile facts (session id, resolved date) ride the tail runtime channel
- * so the head does not shift when they change.
+ * Contract for the environment block and the session facts: stable deployment facts stay in the
+ * base prompt, while per-call facts (session id, resolved date) are registered as a droppable item
+ * that {@code HarnessContextBuilder} compiles into the leading system message.
  */
 class WorkspaceEnvironmentPlacementTest {
 
     @Test
-    void sessionFactsRideTailRuntimeState_headKeepsStableEnvironment(@TempDir Path workspace)
+    void sessionFactsAreDroppableItems_headKeepsStableEnvironment(@TempDir Path workspace)
             throws Exception {
         try (WorkspaceManager wm = new WorkspaceManager(workspace)) {
             WorkspaceContextMiddleware mw = new WorkspaceContextMiddleware(wm);
             RuntimeContext rc = RuntimeContext.builder().sessionId("sess-42").build();
 
-            String head = WorkspacePromptTestSupport.render(mw, rc, "BASE");
+            String prompt = WorkspacePromptTestSupport.render(mw, rc, "BASE");
             WorkspaceContextMaterials materials = rc.get(WorkspaceContextMaterials.class);
 
-            assertTrue(head.contains("## Runtime Environment"));
-            assertTrue(head.contains("The host operating system is:"));
-            assertFalse(head.contains("We are setting up"), "scaffolding first person must go");
-            assertFalse(head.contains("My operating system"), "first person must go");
-            assertFalse(head.contains("Today's date"), "the date is per-call state");
-            assertFalse(head.contains("sess-42"), "the session id is per-call state");
+            assertTrue(prompt.contains("## Runtime Environment"));
+            assertTrue(prompt.contains("The host operating system is:"));
+            assertFalse(prompt.contains("We are setting up"), "scaffolding first person must go");
+            assertFalse(prompt.contains("My operating system"), "first person must go");
+            assertFalse(prompt.contains("Today's date"), "the date is a droppable item");
+            assertFalse(prompt.contains("sess-42"), "the session id is a droppable item");
 
             ContextItem state =
                     materials.items().stream()

@@ -22,6 +22,13 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
+import jdk.jfr.Enabled;
+import jdk.jfr.Event;
+import jdk.jfr.EventType;
+import jdk.jfr.Name;
+import jdk.jfr.StackTrace;
+import jdk.jfr.Timestamp;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
@@ -30,13 +37,21 @@ final class RecordedModelRequests implements ModelRequestObserver {
     private final InvocationRecorder recorder;
     private final String callId;
     private final String purpose;
+    private final Function<Map<String, Object>, Mono<Void>> firstCommit;
     private final AtomicInteger attempts = new AtomicInteger();
     private volatile ChatUsage latestUsage;
+    private Attempt active;
+    private boolean stopped;
 
-    RecordedModelRequests(InvocationRecorder recorder, String callId, String purpose) {
+    RecordedModelRequests(
+            InvocationRecorder recorder,
+            String callId,
+            String purpose,
+            Function<Map<String, Object>, Mono<Void>> firstCommit) {
         this.recorder = recorder;
         this.callId = callId;
         this.purpose = purpose;
+        this.firstCommit = firstCommit;
     }
 
     int count() {
@@ -51,16 +66,32 @@ final class RecordedModelRequests implements ModelRequestObserver {
         return !JournalException.causedBy(failure);
     }
 
+    synchronized Mono<Void> cancel() {
+        stopped = true;
+        var attempt = active;
+        return attempt == null
+                ? Mono.empty()
+                : attempt.start.then(Mono.defer(() -> attempt.end("cancelled", null)));
+    }
+
+    private synchronized Attempt createAttempt(String model, String provider) {
+        if (stopped) return null;
+        latestUsage = null;
+        active = new Attempt(model, provider, attempts.incrementAndGet());
+        return active;
+    }
+
     public Flux<ChatResponse> observe(Flux<ChatResponse> request, String model, String provider) {
         return Flux.defer(
                 () -> {
-                    latestUsage = null;
-                    var attempt = new Attempt(model, provider, attempts.incrementAndGet());
+                    var attempt = createAttempt(model, provider);
+                    if (attempt == null) return Flux.empty();
                     return Flux.usingWhen(
-                            recorder.record("model/request_started", attempt.payload())
-                                    .thenReturn(attempt),
+                            attempt.start.thenReturn(attempt),
                             value -> {
                                 value.startedNanos = System.nanoTime();
+                                ModelDispatchEvent.dispatched(
+                                        recorder.turnId(), value.id, value.startedAt);
                                 return request.doOnNext(value::accept)
                                         .contextWrite(
                                                 context ->
@@ -75,6 +106,27 @@ final class RecordedModelRequests implements ModelRequestObserver {
                 });
     }
 
+    @Name("io.agentscope.RecordedModelDispatch")
+    @Enabled(false)
+    @StackTrace(false)
+    private static final class ModelDispatchEvent extends Event {
+        private static final EventType TYPE = EventType.getEventType(ModelDispatchEvent.class);
+        String turnId;
+        String requestId;
+
+        @Timestamp(Timestamp.MILLISECONDS_SINCE_EPOCH)
+        long preparedAt;
+
+        static void dispatched(String turnId, String requestId, long preparedAt) {
+            if (!TYPE.isEnabled() || turnId == null) return;
+            var event = new ModelDispatchEvent();
+            event.turnId = turnId;
+            event.requestId = requestId;
+            event.preparedAt = preparedAt;
+            event.commit();
+        }
+    }
+
     private final class Attempt {
         private final String id = UUID.randomUUID().toString();
         private final String model;
@@ -83,6 +135,8 @@ final class RecordedModelRequests implements ModelRequestObserver {
         private final int iteration = recorder.executionPosition().reasoningIteration();
         private final int number;
         private final long startedAt = System.currentTimeMillis();
+        private final Mono<Void> start;
+        private Mono<Void> ending;
         private long startedNanos;
         private ChatUsage usage;
         private String finishReason;
@@ -91,6 +145,11 @@ final class RecordedModelRequests implements ModelRequestObserver {
             this.model = model;
             this.provider = provider;
             this.number = number;
+            start =
+                    (number == 1
+                                    ? firstCommit.apply(payload())
+                                    : recorder.record("model/request_started", payload()))
+                            .cache();
         }
 
         synchronized void accept(ChatResponse response) {
@@ -119,6 +178,7 @@ final class RecordedModelRequests implements ModelRequestObserver {
         }
 
         synchronized Mono<Void> end(String status, Throwable error) {
+            if (ending != null) return ending;
             var data = payload();
             data.put("status", status);
             data.put("endedAt", Math.max(startedAt, System.currentTimeMillis()));
@@ -131,7 +191,12 @@ final class RecordedModelRequests implements ModelRequestObserver {
             data.put("usageComplete", "completed".equals(status) && usage != null);
             data.put("finishReason", finishReason);
             data.put("errorType", error == null ? null : error.getClass().getName());
-            return recorder.record("model/request_ended", data);
+            if ("completed".equals(status)) {
+                // Let the model outcome flush the successful attempt without a separate barrier.
+                recorder.append("model/request_ended", data);
+                ending = Mono.empty();
+            } else ending = recorder.record("model/request_ended", data).cache();
+            return ending;
         }
     }
 }

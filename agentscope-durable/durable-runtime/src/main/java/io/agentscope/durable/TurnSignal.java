@@ -17,14 +17,25 @@ package io.agentscope.durable;
 
 import io.agentscope.durable.DurableTypes.Lease;
 import io.agentscope.durable.DurableTypes.ThreadKey;
+import io.agentscope.durable.DurableTypes.TurnStatus;
 import java.util.Objects;
 
-/** A hint to refresh controls for a particular leased Turn, without carrying the control itself. */
-public record TurnSignal(ThreadKey thread, String turnId, String owner, long epoch) {
+/** A committed control notification directed to a particular leased Turn. */
+public record TurnSignal(
+        ThreadKey thread,
+        String turnId,
+        String owner,
+        long epoch,
+        long revision,
+        long sequence,
+        TurnStatus status,
+        boolean cancellationRequested) {
     public TurnSignal {
         Objects.requireNonNull(thread);
+        Objects.requireNonNull(status);
         DurableJson.text(turnId, "turnId");
         DurableJson.text(owner, "owner");
+        if (sequence < 0) throw new IllegalArgumentException("Invalid signal sequence");
         if (epoch < 1) throw new IllegalArgumentException("Invalid signal lease epoch");
     }
 

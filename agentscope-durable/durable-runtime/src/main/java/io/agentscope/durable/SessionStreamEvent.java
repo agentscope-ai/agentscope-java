@@ -77,7 +77,7 @@ public sealed interface SessionStreamEvent
         }
     }
 
-    /** A cursor expired and the consumer must replace its local durable projection. */
+    /** A consistent snapshot for initial observation or recovery from an expired cursor. */
     record SnapshotReset(Snapshot snapshot) implements SessionStreamEvent {
         public SnapshotReset {
             Objects.requireNonNull(snapshot);
@@ -96,10 +96,12 @@ public sealed interface SessionStreamEvent
                             event.runId(),
                             event.stepId(),
                             data);
-            case "message.delta" ->
+            case "message.delta", "thinking.delta" ->
                     new EventDelta(
                             data.required("messageId").asText(),
-                            EventDeltaType.MESSAGE,
+                            "thinking.delta".equals(event.type())
+                                    ? EventDeltaType.THINKING
+                                    : EventDeltaType.MESSAGE,
                             data.path("blockId").asText(null),
                             event.threadId(),
                             event.turnId(),
@@ -116,10 +118,12 @@ public sealed interface SessionStreamEvent
                             event.runId(),
                             event.stepId(),
                             data);
-            case "tool.output.delta" ->
+            case "tool.output.delta", "tool.progress.delta" ->
                     new EventDelta(
                             data.required("callId").asText(),
-                            EventDeltaType.TOOL_OUTPUT,
+                            "tool.output.delta".equals(event.type())
+                                    ? EventDeltaType.TOOL_OUTPUT
+                                    : EventDeltaType.TOOL_PROGRESS,
                             null,
                             event.threadId(),
                             event.turnId(),

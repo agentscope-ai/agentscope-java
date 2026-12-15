@@ -21,7 +21,9 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -62,6 +64,8 @@ import io.agentscope.durable.Wakeups;
 import io.agentscope.durable.agentscope.AgentScopeAdapter;
 import io.agentscope.durable.store.RecordStore;
 import io.agentscope.durable.worker.TransactionalExecutionStore;
+import io.agentscope.durable.worker.TransactionalExecutionStore.OutboxDispatch;
+import io.agentscope.durable.worker.TransactionalExecutionStore.PublicationOutcome;
 import io.agentscope.extensions.durable.jdbc.FileObjectStore;
 import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
 import java.nio.charset.StandardCharsets;
@@ -76,6 +80,7 @@ import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -83,17 +88,23 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import org.apache.rocketmq.client.apis.ClientConfiguration;
 import org.apache.rocketmq.client.apis.ClientServiceProvider;
 import org.apache.rocketmq.client.apis.consumer.ConsumeResult;
+import org.apache.rocketmq.client.apis.consumer.LitePushConsumer;
+import org.apache.rocketmq.client.apis.consumer.LitePushConsumerBuilder;
 import org.apache.rocketmq.client.apis.message.Message;
 import org.apache.rocketmq.client.apis.message.MessageView;
 import org.apache.rocketmq.client.apis.producer.Producer;
+import org.apache.rocketmq.client.apis.producer.ProducerBuilder;
+import org.apache.rocketmq.client.apis.producer.SendReceipt;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -211,6 +222,166 @@ class RocketMqExecutionTest {
     }
 
     @Test
+    void fullConfirmationBatchMakesProgressWhileAnEarlierIndependentCommitIsBlocked()
+            throws Exception {
+        var blocked = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var senders = Executors.newFixedThreadPool(3);
+        try (var commits =
+                new CommitBatcher<Integer, Integer>(
+                        "test-confirm",
+                        2,
+                        3,
+                        values -> {
+                            if (values.contains(1)) {
+                                blocked.countDown();
+                                try {
+                                    if (!release.await(10, TimeUnit.SECONDS))
+                                        throw new AssertionError("commit blocked");
+                                } catch (InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                    throw new AssertionError(e);
+                                }
+                            } else {
+                                assertEquals(List.of(2, 3), values.stream().sorted().toList());
+                            }
+                            return values;
+                        })) {
+            var first = senders.submit(() -> commits.submitCooperatively(1));
+            try {
+                assertTrue(blocked.await(5, TimeUnit.SECONDS));
+                var second = senders.submit(() -> commits.submitCooperatively(2));
+                var third = senders.submit(() -> commits.submitCooperatively(3));
+                assertEquals(2, second.get(5, TimeUnit.SECONDS));
+                assertEquals(3, third.get(5, TimeUnit.SECONDS));
+            } finally {
+                release.countDown();
+            }
+            assertEquals(1, first.get(5, TimeUnit.SECONDS));
+        } finally {
+            senders.shutdownNow();
+        }
+    }
+
+    @Test
+    void commandAndCancellationCreditsBackpressureBeforeStagingWithoutAnyRepairLoop()
+            throws Exception {
+        var producer = mock(Producer.class);
+        var commandAcks = new LinkedBlockingQueue<CompletableFuture<SendReceipt>>();
+        var cancelAcks = new LinkedBlockingQueue<CompletableFuture<SendReceipt>>();
+        when(producer.sendAsync(any()))
+                .thenAnswer(
+                        call -> {
+                            Message msg = call.getArgument(0);
+                            var ack = new CompletableFuture<SendReceipt>();
+                            (TOPOLOGY.controls().equals(msg.getTopic()) ? cancelAcks : commandAcks)
+                                    .add(ack);
+                            return ack;
+                        });
+        var second =
+                new ExecutionRequest("second", request.thread(), request.turnId(), request.call());
+        var callers = Executors.newFixedThreadPool(2);
+        try (var db = open(directory.resolve("brain-publisher.db"));
+                var remote =
+                        RocketMqRemoteExecutor.builder()
+                                .clients(FACTORY, producer, listener -> () -> {})
+                                .publicationLimit(1)
+                                .build()) {
+            remote.bind("hands", new TransactionalSessionBackend(db));
+            remote.startExecution(request);
+            var first = commandAcks.poll(5, TimeUnit.SECONDS);
+            assertTrue(first != null);
+            var waiting = callers.submit(() -> remote.startExecution(second));
+            assertThrows(TimeoutException.class, () -> waiting.get(100, TimeUnit.MILLISECONDS));
+            assertEquals(ExecutionResult.missing(), remote.query(second, null));
+            remote.cancel(request, null);
+            var cancellation = cancelAcks.poll(5, TimeUnit.SECONDS);
+            assertTrue(cancellation != null);
+            first.complete(null);
+            waiting.get(5, TimeUnit.SECONDS);
+            commandAcks.poll(5, TimeUnit.SECONDS).complete(null);
+            var waitingCancel = callers.submit(() -> remote.cancel(second, null));
+            assertThrows(
+                    TimeoutException.class, () -> waitingCancel.get(100, TimeUnit.MILLISECONDS));
+            cancellation.complete(null);
+            waitingCancel.get(5, TimeUnit.SECONDS);
+            cancelAcks.poll(5, TimeUnit.SECONDS).complete(null);
+            assertTrue(commandAcks.isEmpty());
+        } finally {
+            callers.shutdownNow();
+        }
+    }
+
+    @Test
+    void appliesDefaultCapacitiesToTheResultAndCommandConsumers() throws Exception {
+        var factory = mock(ClientServiceProvider.class);
+        var results = mock(LitePushConsumerBuilder.class, RETURNS_SELF);
+        var commands = mock(LitePushConsumerBuilder.class, RETURNS_SELF);
+        var controls = mock(LitePushConsumerBuilder.class, RETURNS_SELF);
+        when(factory.newLitePushConsumerBuilder()).thenReturn(results, commands, controls);
+        for (var consumer : List.of(results, commands, controls)) {
+            when(consumer.build()).thenReturn(mock(LitePushConsumer.class));
+        }
+        var producers = mock(ProducerBuilder.class, RETURNS_SELF);
+        when(factory.newProducerBuilder()).thenReturn(producers);
+        when(producers.build()).thenReturn(mock(Producer.class));
+        var config = ClientConfiguration.newBuilder().setEndpoints("localhost:8081").build();
+        try (var sdk = mockStatic(ClientServiceProvider.class);
+                var records = open(directory.resolve("capacity.db"))) {
+            sdk.when(ClientServiceProvider::loadService).thenReturn(factory);
+            try (var remote = RocketMqRemoteExecutor.builder().clientConfiguration(config).build();
+                    var worker =
+                            RocketMqWorker.builder()
+                                    .executor("hands", mock(Executor.class))
+                                    .recordStore(records)
+                                    .clientConfiguration(config)
+                                    .authorize(command -> {})
+                                    .build()) {
+                remote.bind("hands", new TransactionalSessionBackend(records));
+                remote.open();
+                worker.start();
+                verify(results).setConsumptionThreadCount(32);
+                verify(results).setMaxCacheMessageCount(128);
+                verify(results).setMaxCacheMessageSizeInBytes(32 * RocketMqLoop.MAX_BYTES);
+                verify(commands).setConsumptionThreadCount(32);
+                verify(commands).setMaxCacheMessageCount(256);
+                verify(commands).setMaxCacheMessageSizeInBytes(16 * RocketMqLoop.MAX_BYTES);
+            }
+        }
+    }
+
+    @Test
+    void configuresResultDeliveryCreditsIndependentlyOfTheByteBudget() throws Exception {
+        var factory = mock(ClientServiceProvider.class);
+        var consumer = mock(LitePushConsumerBuilder.class, RETURNS_SELF);
+        when(factory.newLitePushConsumerBuilder()).thenReturn(consumer);
+        when(consumer.build()).thenReturn(mock(LitePushConsumer.class));
+        var producer = mock(ProducerBuilder.class, RETURNS_SELF);
+        when(factory.newProducerBuilder()).thenReturn(producer);
+        when(producer.build()).thenReturn(mock(Producer.class));
+        var config = ClientConfiguration.newBuilder().setEndpoints("localhost:8081").build();
+        try (var sdk = mockStatic(ClientServiceProvider.class)) {
+            sdk.when(ClientServiceProvider::loadService).thenReturn(factory);
+            var builder = RocketMqRemoteExecutor.builder().clientConfiguration(config);
+            assertThrows(IllegalArgumentException.class, () -> builder.consumptionThreads(0));
+            assertThrows(IllegalArgumentException.class, () -> builder.receiveCacheBytes(1024));
+            try (var remote =
+                    builder.receiveBatchSize(12)
+                            .receiveCacheBytes(16 * RocketMqLoop.MAX_BYTES)
+                            .consumptionThreads(3)
+                            .build()) {
+                remote.bind(
+                        "hands",
+                        new TransactionalSessionBackend(open(directory.resolve("credits.db"))));
+                remote.open();
+                verify(consumer).setConsumptionThreadCount(3);
+                verify(consumer).setMaxCacheMessageCount(12);
+                verify(consumer).setMaxCacheMessageSizeInBytes(16 * RocketMqLoop.MAX_BYTES);
+            }
+        }
+    }
+
+    @Test
     void derivesTransportTopologyFromNamespaceAndExecutorRoute() {
         var topology = RocketMqTopology.route("production", "hands");
 
@@ -235,6 +406,8 @@ class RocketMqExecutionTest {
         final AtomicInteger lostCommandResponse = new AtomicInteger();
         final AtomicInteger failedEventPublish = new AtomicInteger();
         final AtomicInteger failedEventAck = new AtomicInteger();
+        final AtomicBoolean delayFirstTerminal = new AtomicBoolean();
+        final AtomicInteger delayedTerminalBatches = new AtomicInteger();
         final AtomicInteger commandAcks = new AtomicInteger();
         final AtomicInteger eventAcks = new AtomicInteger();
         final List<ExecuteBatch> dispatches = new CopyOnWriteArrayList<>();
@@ -261,6 +434,27 @@ class RocketMqExecutionTest {
                                         && failedEventPublish.getAndUpdate(n -> Math.max(0, n - 1))
                                                 > 0)
                                     throw new IllegalStateException("Event publication failed");
+                                boolean delayed = false;
+                                if (!command && delayFirstTerminal.get()) {
+                                    var payload =
+                                            DurableJson.parse(
+                                                    StandardCharsets.UTF_8
+                                                            .decode(
+                                                                    message.getBody()
+                                                                            .asReadOnlyBuffer())
+                                                            .toString());
+                                    for (var event : payload.path("events")) {
+                                        if ("SUCCEEDED"
+                                                        .equals(
+                                                                event.path("result")
+                                                                        .path("state")
+                                                                        .asText())
+                                                && delayFirstTerminal.compareAndSet(true, false)) {
+                                            delayed = true;
+                                            break;
+                                        }
+                                    }
+                                }
                                 var view = mock(MessageView.class);
                                 when(view.getTopic()).thenReturn(message.getTopic());
                                 when(view.getLiteTopic()).thenReturn(message.getLiteTopic());
@@ -268,15 +462,33 @@ class RocketMqExecutionTest {
                                 when(view.getBody())
                                         .thenAnswer(
                                                 ignored -> message.getBody().asReadOnlyBuffer());
-                                (message.getTopic().equals(TOPOLOGY.controls())
-                                                ? controls
-                                                : command ? commands : events)
-                                        .add(view);
+                                if (delayed) {
+                                    delayedTerminalBatches.incrementAndGet();
+                                    redelivery.schedule(
+                                            () -> events.add(view),
+                                            ACK_TIMEOUT_MILLIS * 2,
+                                            TimeUnit.MILLISECONDS);
+                                } else {
+                                    (message.getTopic().equals(TOPOLOGY.controls())
+                                                    ? controls
+                                                    : command ? commands : events)
+                                            .add(view);
+                                }
                                 if (command
                                         && lostCommandResponse.getAndUpdate(n -> Math.max(0, n - 1))
                                                 > 0)
                                     throw new IllegalStateException("Command broker response lost");
                                 return null;
+                            });
+            when(producer.sendAsync(any()))
+                    .thenAnswer(
+                            call -> {
+                                try {
+                                    return CompletableFuture.completedFuture(
+                                            producer.send(call.getArgument(0)));
+                                } catch (Exception error) {
+                                    return CompletableFuture.failedFuture(error);
+                                }
                             });
         }
 
@@ -467,6 +679,7 @@ class RocketMqExecutionTest {
             broker.lostCommandResponse.set(1);
             broker.failedEventPublish.set(1);
             broker.failedEventAck.set(1);
+            broker.delayFirstTerminal.set(true);
             try (var worker =
                             RocketMqWorker.builder()
                                     .executor("hands", provider)
@@ -502,7 +715,6 @@ class RocketMqExecutionTest {
                             RocketMqRemoteExecutor.builder()
                                     .clients(FACTORY, broker.producer, events)
                                     .pollInterval(POLL)
-                                    .retryInterval(Duration.ofMillis(40))
                                     .onError(errors::add)
                                     .build();
                     var runtime =
@@ -536,6 +748,7 @@ class RocketMqExecutionTest {
                                 .asText());
                 assertEquals(2, starts.get());
                 assertEquals(2, queries.get());
+                assertEquals(1, broker.delayedTerminalBatches.get());
                 assertEquals(2, modelCalls.get());
                 assertEquals(
                         List.of("call", "revoked", "call-2"),
@@ -554,7 +767,7 @@ class RocketMqExecutionTest {
                                 .map(req -> req.call().callId())
                                 .sorted()
                                 .toList());
-                assertTrue(executor.capabilities().output());
+                assertFalse(executor.capabilities().output());
                 assertNull(runtime.lastFailure(new ThreadKey(session, "main")));
                 assertTrue(
                         errors.stream()
@@ -669,6 +882,274 @@ class RocketMqExecutionTest {
                 await(() -> broker.commandAcks.get() == 2);
                 verify(provider).startExecution(first);
                 verify(provider).startExecution(second);
+            }
+        }
+    }
+
+    @Test
+    void fullPublicationQueueBackpressuresBeforeAdmissionAndKeepsHealthyPagesLocal()
+            throws Exception {
+        var lease = Duration.ofSeconds(1);
+        var ledger = new AtomicReference<TransactionalExecutionStore>();
+        var entered = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        var thirdAttempt = new CountDownLatch(1);
+        var sent = new CopyOnWriteArrayList<String>();
+        var errors = new CopyOnWriteArrayList<Throwable>();
+        var producer = Executors.newSingleThreadExecutor();
+        var second =
+                new ExecutionRequest("second", request.thread(), request.turnId(), request.call());
+        var third =
+                new ExecutionRequest("third", request.thread(), request.turnId(), request.call());
+        try (var db = open(directory.resolve("bounded-local-outbox.db"));
+                var queue =
+                        new LocalPublicationQueue(
+                                1,
+                                1,
+                                lease,
+                                pages -> ledger.get().renewPublications(pages, lease),
+                                page -> {
+                                    if (entered.getCount() > 0) {
+                                        entered.countDown();
+                                        try {
+                                            if (!resume.await(
+                                                    AWAIT_DEADLINE_SECONDS, TimeUnit.SECONDS))
+                                                throw new IllegalStateException(
+                                                        "Publisher timed out");
+                                        } catch (InterruptedException interrupted) {
+                                            Thread.currentThread().interrupt();
+                                            throw new IllegalStateException(interrupted);
+                                        }
+                                    }
+                                    sent.add(page.events().get(0).request().executionId());
+                                    return ledger.get()
+                                            .finishAndContinue(
+                                                    List.of(new PublicationOutcome(page, true)),
+                                                    16,
+                                                    lease)
+                                            .get(0);
+                                },
+                                errors::add)) {
+            var store =
+                    new TransactionalExecutionStore(
+                            db,
+                            "hands",
+                            key -> {
+                                throw new AssertionError("Unexpected shared publication hint");
+                            },
+                            new OutboxDispatch(
+                                    queue.capacity(),
+                                    16,
+                                    lease,
+                                    queue::acquire,
+                                    queue::submit,
+                                    queue::release));
+            ledger.set(store);
+            queue.start();
+            produceOutcome(store, request);
+            assertTrue(entered.await(AWAIT_DEADLINE_SECONDS, TimeUnit.SECONDS));
+            produceOutcome(store, second);
+            var admitted =
+                    producer.submit(
+                            () -> {
+                                thirdAttempt.countDown();
+                                return produceOutcome(store, third);
+                            });
+            try {
+                assertTrue(thirdAttempt.await(AWAIT_DEADLINE_SECONDS, TimeUnit.SECONDS));
+                assertThrows(TimeoutException.class, () -> admitted.get(50, TimeUnit.MILLISECONDS));
+                assertEquals(ExecutionState.PENDING, store.query(third).state());
+                long until = System.nanoTime() + lease.multipliedBy(2).toNanos();
+                do {
+                    queue.renewOwned();
+                    assertTrue(store.claimPublications(2, 16, lease).isEmpty());
+                    Thread.sleep(50);
+                } while (System.nanoTime() < until);
+                assertEquals(2, queue.outstanding());
+            } finally {
+                resume.countDown();
+            }
+            admitted.get(AWAIT_DEADLINE_SECONDS, TimeUnit.SECONDS);
+            await(() -> queue.outstanding() == 0);
+            assertEquals(
+                    List.of(request.executionId(), second.executionId(), third.executionId()),
+                    sent);
+            assertTrue(errors.isEmpty(), errors::toString);
+        } finally {
+            resume.countDown();
+            producer.shutdownNow();
+        }
+    }
+
+    @Test
+    void losingTheLocalQueueAfterCommitLeavesTheSamePageForSharedRecovery() throws Exception {
+        var lease = Duration.ofMillis(200);
+        var producer = Executors.newSingleThreadExecutor();
+        var waiting = new CountDownLatch(1);
+        try (var db = open(directory.resolve("lost-local-outbox.db"));
+                var queue =
+                        new LocalPublicationQueue(
+                                1,
+                                1,
+                                lease,
+                                pages -> {
+                                    throw new AssertionError("Stopped owner renewed");
+                                },
+                                page -> {
+                                    throw new AssertionError("Stopped owner sent a page");
+                                },
+                                error -> {
+                                    throw new AssertionError(error);
+                                })) {
+            // Model the process stopping after COMMIT and before a sender dequeues the page.
+            var store =
+                    new TransactionalExecutionStore(
+                            db,
+                            "hands",
+                            key -> {},
+                            new OutboxDispatch(
+                                    queue.capacity(),
+                                    16,
+                                    lease,
+                                    queue::acquire,
+                                    queue::submit,
+                                    queue::release));
+            var key = store.admitBatch(List.of(request)).get(0).received().key();
+            produceOutcome(store, request);
+            var expected = store.pendingEvents(key, 16);
+            assertEquals(1, expected.size());
+            queue.acquire(1);
+            var rejected =
+                    producer.submit(
+                            () -> {
+                                waiting.countDown();
+                                return assertThrows(DurableException.class, () -> queue.acquire(1))
+                                        .code();
+                            });
+            assertTrue(waiting.await(AWAIT_DEADLINE_SECONDS, TimeUnit.SECONDS));
+            queue.close();
+            assertEquals(
+                    DurableException.Code.UNAVAILABLE,
+                    rejected.get(AWAIT_DEADLINE_SECONDS, TimeUnit.SECONDS));
+            var successor = new TransactionalExecutionStore(db, "hands");
+            await(() -> !successor.pendingPublications(1).isEmpty());
+            var recovered = successor.claimPublications(1, 16, Duration.ofSeconds(5));
+            assertEquals(1, recovered.size());
+            assertEquals(expected, recovered.get(0).publication().events());
+            successor.finishPublication(recovered.get(0).publication(), true);
+            assertTrue(successor.pendingEvents(key, 16).isEmpty());
+        } finally {
+            producer.shutdownNow();
+        }
+    }
+
+    @Test
+    void pausedQueueDiscardsAPageAlreadyTakenOverAndReleasesItsCredit() throws Exception {
+        var lease = Duration.ofMillis(200);
+        try (var db = open(directory.resolve("paused-local-outbox.db"))) {
+            var successor = new TransactionalExecutionStore(db, "hands");
+            try (var queue =
+                    new LocalPublicationQueue(
+                            1,
+                            1,
+                            lease,
+                            pages -> successor.renewPublications(pages, lease),
+                            page -> {
+                                throw new AssertionError("Stale owner sent the page");
+                            },
+                            error -> {
+                                throw new AssertionError(error);
+                            })) {
+                var original =
+                        new TransactionalExecutionStore(
+                                db,
+                                "hands",
+                                key -> {},
+                                new OutboxDispatch(
+                                        queue.capacity(),
+                                        16,
+                                        lease,
+                                        queue::acquire,
+                                        queue::submit,
+                                        queue::release));
+                produceOutcome(original, request);
+                assertEquals(1, queue.outstanding());
+                await(() -> !successor.pendingPublications(1).isEmpty());
+                var reclaimed = successor.claimPublications(1, 16, Duration.ofSeconds(5)).get(0);
+                queue.renewOwned();
+                assertEquals(0, queue.outstanding());
+                assertEquals(
+                        reclaimed.publication().events(),
+                        successor.pendingEvents(reclaimed.key(), 16));
+                successor.finishPublication(reclaimed.publication(), true);
+                assertTrue(successor.pendingEvents(reclaimed.key(), 16).isEmpty());
+            }
+        }
+    }
+
+    private static boolean produceOutcome(
+            TransactionalExecutionStore store, ExecutionRequest request) {
+        store.admit(request);
+        var work = store.claim(request, "test", Duration.ofMinutes(1)).orElseThrow();
+        store.begin(work);
+        return store.update(
+                work,
+                new ExecutionResult(
+                        ExecutionState.SUCCEEDED,
+                        request.executionId(),
+                        DurableJson.value("ok"),
+                        null));
+    }
+
+    @Test
+    void blockedPublicationLeavesCapacityForAnotherExecution() throws Exception {
+        var producer = mock(Producer.class);
+        var blockedStarted = new CountDownLatch(1);
+        var releaseBlocked = new CountDownLatch(1);
+        var liveSent = new CountDownLatch(1);
+        var live =
+                new ExecutionRequest(
+                        "first-publication", request.thread(), request.turnId(), request.call());
+        when(producer.send(any()))
+                .thenAnswer(
+                        call -> {
+                            Message message = call.getArgument(0);
+                            var payload =
+                                    DurableJson.parse(
+                                            StandardCharsets.UTF_8
+                                                    .decode(message.getBody().asReadOnlyBuffer())
+                                                    .toString());
+                            if (live.executionId()
+                                    .equals(payload.path("request").path("executionId").asText())) {
+                                liveSent.countDown();
+                            } else {
+                                blockedStarted.countDown();
+                                assertTrue(
+                                        releaseBlocked.await(
+                                                AWAIT_DEADLINE_SECONDS, TimeUnit.SECONDS));
+                            }
+                            return null;
+                        });
+        RocketMqLoop.Subscription idle = listener -> () -> {};
+        try (var records = open(directory.resolve("publication-slots.db"))) {
+            var ledger = new TransactionalExecutionStore(records, "hands");
+            ledger.receive(ExecutionMessages.command(Kind.CANCEL, request));
+            ledger.receive(ExecutionMessages.command(Kind.CANCEL, live));
+            try (var worker =
+                    RocketMqWorker.builder()
+                            .executor("hands", mock(Executor.class))
+                            .recordStore(records)
+                            .clients(FACTORY, producer, idle, idle)
+                            .authorize(command -> {})
+                            .publicationRepairInterval(POLL)
+                            .build()) {
+                worker.start();
+                try {
+                    assertTrue(blockedStarted.await(AWAIT_DEADLINE_SECONDS, TimeUnit.SECONDS));
+                    assertTrue(liveSent.await(AWAIT_DEADLINE_SECONDS, TimeUnit.SECONDS));
+                } finally {
+                    releaseBlocked.countDown();
+                }
             }
         }
     }
@@ -887,7 +1368,8 @@ class RocketMqExecutionTest {
                                         broker.consumer(true),
                                         broker.consumer(TOPOLOGY.controls()))
                                 .authorize(command -> {})
-                                .pollInterval(POLL)
+                                .discoveryInterval(POLL)
+                                .publicationRepairInterval(Duration.ofHours(1))
                                 .build();
                 var second =
                         RocketMqWorker.builder()
@@ -899,7 +1381,8 @@ class RocketMqExecutionTest {
                                         broker.consumer(true),
                                         broker.consumer(TOPOLOGY.controls()))
                                 .authorize(command -> {})
-                                .pollInterval(POLL)
+                                .discoveryInterval(POLL)
+                                .publicationRepairInterval(Duration.ofHours(1))
                                 .build()) {
             first.start();
             second.start();
@@ -911,6 +1394,25 @@ class RocketMqExecutionTest {
             finish.countDown();
             var ledger = new TransactionalExecutionStore(secondStore, "hands");
             await(() -> ledger.query(request).state() == ExecutionState.SUCCEEDED);
+            String key = secondStore.keys("execution-pool:", null, 2).get(0);
+            await(() -> ledger.pendingEvents(key, 16).isEmpty());
+            assertTrue(
+                    broker.events.stream()
+                            .anyMatch(
+                                    message -> {
+                                        var batch =
+                                                DurableJson.parse(
+                                                        StandardCharsets.UTF_8
+                                                                .decode(message.getBody())
+                                                                .toString());
+                                        for (var event : batch.path("events"))
+                                            if ("SUCCEEDED"
+                                                    .equals(
+                                                            event.path("result")
+                                                                    .path("state")
+                                                                    .asText())) return true;
+                                        return false;
+                                    }));
             assertEquals(1, starts.get());
         } finally {
             finish.countDown();

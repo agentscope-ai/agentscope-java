@@ -43,6 +43,7 @@ import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardWatchEventKinds;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
@@ -59,19 +60,25 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class LocalFilesystemWithShellTest {
 
     @Test
-    void outputCharset_usesNativeEncodingOnWindows() {
+    void outputCharset_usesNativeEncodingForCmdOnWindows() {
         assertEquals(
                 Charset.forName("windows-1252"),
                 new ShellResolver.ResolvedShell("cmd.exe", "/c", ShellSyntax.CMD)
-                        .outputCharset("Windows 10", "windows-1252"));
+                        .outputCharset("Windows 10", "windows-1252", StandardCharsets.UTF_8));
     }
 
     @Test
@@ -79,7 +86,7 @@ class LocalFilesystemWithShellTest {
         assertEquals(
                 StandardCharsets.UTF_8,
                 new ShellResolver.ResolvedShell("sh", "-c", ShellSyntax.POSIX)
-                        .outputCharset("Linux", "GBK"));
+                        .outputCharset("Linux", "GBK", null));
     }
 
     @Test
@@ -87,30 +94,37 @@ class LocalFilesystemWithShellTest {
         assertEquals(
                 Charset.defaultCharset(),
                 new ShellResolver.ResolvedShell("cmd.exe", "/c", ShellSyntax.CMD)
-                        .outputCharset("Windows 10", null));
+                        .outputCharset("Windows 10", null, null));
     }
 
     @Test
-    void outputCharset_usesUtf8ForPowerShellAndPosixShellsOnWindows() {
-        assertEquals(
-                StandardCharsets.UTF_8,
-                new ShellResolver.ResolvedShell("pwsh.exe", "-Command", ShellSyntax.POWERSHELL)
-                        .outputCharset("Windows 11", "GBK"));
+    void outputCharset_usesUtf8ForPosixShellsOnWindows() {
         assertEquals(
                 StandardCharsets.UTF_8,
                 new ShellResolver.ResolvedShell("bash.exe", "-c", ShellSyntax.POSIX)
-                        .outputCharset("Windows 11", "GBK"));
+                        .outputCharset("Windows 11", "GBK", null));
+    }
+
+    @Test
+    void outputCharset_usesConsoleOrNativeEncodingForPowerShellOnWindows() {
+        var shell = new ShellResolver.ResolvedShell("pwsh.exe", "-Command", ShellSyntax.POWERSHELL);
+        Charset consoleCharset = Charset.forName("IBM850");
         assertEquals(
-                StandardCharsets.UTF_8,
-                new ShellResolver.ResolvedShell(
-                                "powershell.exe", "-Command", ShellSyntax.POWERSHELL)
-                        .outputCharset("Windows 11", "GBK"));
+                consoleCharset, shell.outputCharset("Windows 11", "windows-1252", consoleCharset));
+        assertEquals(
+                Charset.forName("windows-1252"),
+                shell.outputCharset("Windows 11", "windows-1252", null));
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"pwsh", "powershell", "bash"})
     void execute_preservesConfiguredShellUnicodeOutput(String shell, @TempDir Path dir) {
         assumeTrue(canResolve(shell), shell + " is not installed on this host");
+        assumeTrue(
+                ShellResolver.resolve(shell, System.getenv())
+                        .outputCharset()
+                        .equals(StandardCharsets.UTF_8),
+                "The chosen output encoding must be UTF-8 for this fixture");
         LocalFilesystemWithShell fs =
                 new LocalFilesystemWithShell(
                         dir,
@@ -123,18 +137,113 @@ class LocalFilesystemWithShellTest {
                         null,
                         null,
                         shell);
+        boolean posix = shell.equals("bash");
+        String unicode = "\u4e2d\u6587";
         String command =
-                !shell.equals("bash")
-                        ? "Write-Output ([string][char]0x4e2d + [char]0x6587)"
-                        : "printf '\\344\\270\\255\\346\\226\\207'";
+                posix
+                        ? "printf '\\344\\270\\255\\346\\226\\207'"
+                        : "$text = '"
+                                + unicode
+                                + "'; Write-Output $text; [Console]::Error.WriteLine($text)";
 
         ExecuteResponse response = fs.execute(null, command, 60);
 
         assertEquals(0, response.exitCode(), response.output());
         assertEquals(
-                "\u4e2d\u6587",
-                response.output().strip(),
-                () -> "Output code points: " + response.output().codePoints().boxed().toList());
+                posix ? List.of(unicode) : List.of(unicode, "", "[stderr] " + unicode),
+                response.output().strip().lines().toList());
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "param([string]$Name = \"ok\"); [Console]::WriteLine(\"$Name\")",
+                "using namespace System.Text\nparam([string]$Name = \"ok\")\n"
+                        + "[StringBuilder]::new($Name).ToString()"
+            })
+    void execute_preservesLeadingPowerShellDeclarations(String script, @TempDir Path dir) {
+        ExecuteResponse response = executePowerShell(dir, script);
+
+        assertEquals(0, response.exitCode(), response.output());
+        assertEquals("ok", response.output().strip());
+    }
+
+    @ParameterizedTest
+    @MethodSource("powerShellExitCases")
+    void execute_preservesPowerShellExitStatus(String script, int exitCode, @TempDir Path dir) {
+        ExecuteResponse response = executePowerShell(dir, script);
+
+        assertEquals(exitCode, response.exitCode(), response.output());
+    }
+
+    private static Stream<Arguments> powerShellExitCases() {
+        return Stream.of(
+                Arguments.of("Write-Error 'terminal-error'", 1),
+                Arguments.of(
+                        ShellResolver.isWindows(System.getProperty("os.name"))
+                                ? "cmd.exe /d /c exit 7"
+                                : "/bin/sh -c 'exit 7'",
+                        1),
+                Arguments.of("exit 23", 23));
+    }
+
+    @ParameterizedTest
+    @MethodSource("encodedPowerShellCases")
+    void windowsPowerShellArgv_preservesScriptAndProcessSemantics(
+            String script, int exitCode, String expectedOutput, @TempDir Path dir)
+            throws IOException, InterruptedException {
+        assumeTrue(canResolve("pwsh"), "pwsh is not installed on this host");
+        var nativeShell = ShellResolver.resolve("pwsh", System.getenv());
+        // Exercise the Windows argv even on a POSIX host, without changing the JVM's host OS.
+        var windowsShell =
+                ShellResolver.resolve(
+                        nativeShell.executable(),
+                        "Windows 11",
+                        Map.of(),
+                        ShellResolver::isRunnable);
+        List<String> argv = windowsShell.commandLine(script);
+        assertEquals("-EncodedCommand", argv.get(argv.size() - 2));
+
+        Process process =
+                new ProcessBuilder(argv).directory(dir.toFile()).redirectErrorStream(true).start();
+        try {
+            assertTrue(process.waitFor(30, TimeUnit.SECONDS), "pwsh did not exit");
+            String output =
+                    new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            assertEquals(exitCode, process.exitValue(), output);
+            assertTrue(output.contains(expectedOutput), output);
+            assertFalse(output.contains("#< CLIXML"), output);
+        } finally {
+            process.destroyForcibly();
+        }
+    }
+
+    private static Stream<Arguments> encodedPowerShellCases() {
+        return Stream.of(
+                Arguments.of(
+                        "using namespace System.Text\nparam([string]$Name = \"a b\")\n"
+                                + "[Console]::WriteLine([StringBuilder]::new(\"hello $Name\"))",
+                        0,
+                        "hello a b"),
+                Arguments.of("throw \"failure-marker\"", 1, "failure-marker"),
+                Arguments.of("[Console]::WriteLine(\"exit-marker\"); exit 23", 23, "exit-marker"));
+    }
+
+    private static ExecuteResponse executePowerShell(Path dir, String script) {
+        assumeTrue(canResolve("pwsh"), "pwsh is not installed on this host");
+        var fs =
+                new LocalFilesystemWithShell(
+                        dir,
+                        LocalFsMode.UNRESTRICTED,
+                        null,
+                        60,
+                        100_000,
+                        null,
+                        false,
+                        null,
+                        null,
+                        "pwsh");
+        return fs.execute(null, script, 60);
     }
 
     @Test
@@ -491,7 +600,8 @@ class LocalFilesystemWithShellTest {
     void execute_streamsUtf8AndStderrStripAndBlankLineFormattingAcrossChunks(@TempDir Path tempDir)
             throws Exception {
         assumeTrue(
-                LocalFilesystemWithShell.outputCharset(System.getProperty("os.name"))
+                ShellResolver.resolve(null, System.getenv())
+                        .outputCharset()
                         .equals(StandardCharsets.UTF_8),
                 "fixture deliberately writes UTF-8 bytes");
         String stdout = "x".repeat(8191) + "汉\uD83D\uDE00é".repeat(8192);
@@ -634,6 +744,7 @@ class LocalFilesystemWithShellTest {
             worker.interrupt();
             worker.join(TimeUnit.SECONDS.toMillis(60));
         }
+        awaitDirectoryReleased(tempDir);
     }
 
     @Test
@@ -655,6 +766,7 @@ class LocalFilesystemWithShellTest {
                 ProcessHandle.of(pid).ifPresent(ProcessHandle::destroyForcibly);
             }
         }
+        awaitDirectoryReleased(tempDir);
     }
 
     @Test
@@ -698,6 +810,35 @@ class LocalFilesystemWithShellTest {
                 ProcessHandle.of(pid).ifPresent(ProcessHandle::destroyForcibly);
             }
             scheduler.dispose();
+        }
+        awaitDirectoryReleased(tempDir);
+    }
+
+    /**
+     * On Windows a forcibly terminated process reports as dead before its working-directory handle
+     * is released, and the fixture processes above run with the temp directory as their working
+     * directory, so JUnit's deletion of that directory right after the test can fail with "being
+     * used by another process" while a killed JVM is still being torn down: #4523 and main run
+     * 46571815777, both windows-latest on 2026-12-01, one sibling test each. Renaming the directory
+     * is refused by the same hold, so poll it instead of sleeping; the first attempt succeeds
+     * unless the hold is still open.
+     */
+    private static void awaitDirectoryReleased(Path directory)
+            throws IOException, InterruptedException {
+        Path probe = directory.resolveSibling(directory.getFileName() + ".release-probe");
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        while (true) {
+            try {
+                Files.move(directory, probe, StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException stillHeld) {
+                assertTrue(
+                        System.nanoTime() < deadline,
+                        "workspace still in use after cleanup: " + stillHeld);
+                Thread.sleep(20);
+                continue;
+            }
+            Files.move(probe, directory, StandardCopyOption.ATOMIC_MOVE);
+            return;
         }
     }
 
@@ -904,34 +1045,73 @@ class LocalFilesystemWithShellTest {
         return System.getProperty("os.name").toLowerCase().contains("win");
     }
 
-    @Test
-    void execute_keepsPathVariableWhenCustomEnvReplacesInheritedEnvironment(@TempDir Path dir) {
-        // env replaces the inherited environment; dropping PATH with it left the shell unable to
-        // resolve anything, so a command that needs the environment failed where an empty one
-        // worked (#1396).
-        boolean windows = isWindows();
-        String command = windows ? "echo %PATH%" : "echo $PATH";
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = "sh")
+    @DisabledOnOs(OS.WINDOWS)
+    void execute_keepsParentLookupSeparateFromChildEnvironment(String shell, @TempDir Path dir)
+            throws Exception {
+        var builder =
+                new ProcessBuilder(
+                                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                                "-cp",
+                                System.getProperty("java.class.path"),
+                                EnvironmentFixture.class.getName(),
+                                dir.toString(),
+                                shell == null ? "" : shell)
+                        .redirectErrorStream(true);
+        builder.environment().put("PATH", "/usr/bin:/bin");
+        builder.environment().put("TMPDIR", dir.toString());
+        var process = builder.start();
+        try {
+            assertTrue(process.waitFor(30, TimeUnit.SECONDS), "environment fixture timed out");
+            assertEquals(
+                    0,
+                    process.exitValue(),
+                    new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
+        } finally {
+            process.destroyForcibly();
+        }
+    }
 
-        LocalFilesystemWithShell fs =
-                new LocalFilesystemWithShell(
-                        dir,
-                        LocalFsMode.UNRESTRICTED,
-                        null,
-                        60,
-                        100_000,
-                        Map.of("AGENTSCOPE_TEST_VAR", "1"),
-                        false,
-                        null,
-                        null,
-                        null);
+    public static class EnvironmentFixture {
+        public static void main(String[] args) {
+            Path dir = Path.of(args[0]);
+            String shell = args[1].isEmpty() ? null : args[1];
+            Map<String, String> overrides = Map.of("AGENTSCOPE_TEST_VAR", "explicit");
+            var isolated = filesystem(dir, overrides, false, shell);
+            var defaults = filesystem(dir, Map.of(), false, shell);
+            var inherited = filesystem(dir, overrides, true, shell);
 
-        ExecuteResponse resp = fs.execute(null, command, 60);
+            assertVariable(isolated, "AGENTSCOPE_TEST_VAR", "explicit");
+            assertVariable(defaults, "TMPDIR", dir.toString());
+            assertVariable(inherited, "TMPDIR", dir.toString());
+            assertVariable(inherited, "AGENTSCOPE_TEST_VAR", "explicit");
+            assertVariable(isolated, "TMPDIR", null);
+            assertVariable(isolated, "PATH", null);
+        }
 
-        assertEquals(0, resp.exitCode(), resp.output());
-        String path = resp.output().trim();
-        assertFalse(path.isEmpty(), "PATH reached the child empty: " + resp.output());
-        if (windows) {
-            assertFalse(path.contains("%PATH%"), "PATH was not expanded: " + resp.output());
+        private static LocalFilesystemWithShell filesystem(
+                Path dir, Map<String, String> env, boolean inherit, String shell) {
+            return new LocalFilesystemWithShell(
+                    dir,
+                    LocalFsMode.UNRESTRICTED,
+                    null,
+                    10,
+                    100_000,
+                    env,
+                    inherit,
+                    null,
+                    null,
+                    shell);
+        }
+
+        private static void assertVariable(LocalFilesystemWithShell fs, String name, String value) {
+            var response = fs.execute(null, "/usr/bin/printenv " + name, 5);
+            assertEquals(value == null ? 1 : 0, response.exitCode(), name + " visibility");
+            if (value != null) {
+                assertEquals(value, response.output().strip(), name);
+            }
         }
     }
 
@@ -963,8 +1143,7 @@ class LocalFilesystemWithShellTest {
     }
 
     @Test
-    void execute_letsTheCallerOverrideABootstrapVariable(@TempDir Path dir) {
-        // The bootstrap set restores PATH; a caller that names PATH still wins.
+    void execute_usesExplicitPathInTheChildEnvironment(@TempDir Path dir) {
         String marker = dir.resolve("custom-bin").toString();
         String command = isWindows() ? "echo %PATH%" : "echo $PATH";
 

@@ -98,6 +98,11 @@ public class OpenAIResponsesChatModel extends ChatModelBase {
     }
 
     @Override
+    public boolean observesProviderAttempts() {
+        return true;
+    }
+
+    @Override
     public String getModelName() {
         return configuredOptions != null ? configuredOptions.getModelName() : null;
     }
@@ -251,7 +256,10 @@ public class OpenAIResponsesChatModel extends ChatModelBase {
     private static Boolean checkXShouldRetry(Throwable current) {
         while (current != null) {
             if (current instanceof OpenAIServiceException svc) {
-                List<String> values = svc.headers().values("x-should-retry");
+                List<String> values =
+                        svc.headers()
+                                .map(headers -> headers.values("x-should-retry"))
+                                .orElse(List.of());
                 if (!values.isEmpty()) {
                     String value = values.get(0);
                     if ("true".equalsIgnoreCase(value)) {

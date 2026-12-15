@@ -18,14 +18,17 @@ package io.agentscope.durable.agentscope;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.agentscope.core.journal.JournalEvent;
+import io.agentscope.core.journal.ThreadJournal.Observation;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.util.JsonUtils;
+import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableMessages;
+import io.agentscope.durable.DurableProtocol;
 import io.agentscope.durable.DurableTypes.EventInput;
 import io.agentscope.durable.DurableTypes.LiveEventInput;
 import io.agentscope.durable.DurableTypes.RunStepRef;
@@ -199,27 +202,36 @@ final class AgentScopeToolEvents {
 
     LiveEventInput preview(JournalEvent event, long attempt) {
         if (!"tool/chunk".equals(event.type())) return null;
-        var source = event.data();
+        return preview(
+                new Observation(
+                        event.eventId(),
+                        event.occurredAt(),
+                        event.type(),
+                        event.executionRunId(),
+                        event.turnId(),
+                        event.data()),
+                attempt);
+    }
+
+    LiveEventInput preview(Observation observation, long attempt) {
+        var source = observation.data();
         String callId = (String) source.get("toolCallId");
-        String key = key(event, callId);
-        if (uncertain.contains(key)) return null;
+        String key = DurableJson.hash(List.of(observation.turnId(), callId));
+        if (uncertain.contains(key) || returned.contains(key)) return null;
+        var value = source.get("chunk");
         var chunk =
-                JsonUtils.getJsonCodec().convertValue(source.get("chunk"), ToolResultBlock.class);
+                value instanceof ToolResultBlock result
+                        ? result
+                        : JsonUtils.getJsonCodec().convertValue(value, ToolResultBlock.class);
         if (chunk.getOutput() == null) return null;
-        byte[] bytes =
-                chunk.getOutput().stream()
-                        .filter(TextBlock.class::isInstance)
-                        .map(TextBlock.class::cast)
-                        .map(TextBlock::getText)
-                        .collect(Collectors.joining())
-                        .getBytes(StandardCharsets.UTF_8);
+        byte[] bytes = textBytes(chunk);
         if (bytes.length == 0) return null;
         long offset = previewOffsets.getOrDefault(key, 0L);
         long next = Math.addExact(offset, bytes.length);
         previewOffsets.put(key, next);
         return new LiveEventInput(
-                event.eventId(),
-                event.occurredAt(),
+                observation.eventId(),
+                observation.occurredAt(),
                 ToolOutputDelta.TYPE,
                 DurableJson.value(
                         new ToolOutputDelta(
@@ -230,13 +242,34 @@ final class AgentScopeToolEvents {
                                 offset,
                                 next,
                                 Base64.getEncoder().encodeToString(bytes))),
-                event.executionRunId(),
+                observation.runId(),
                 (String) source.get("stepId"));
+    }
+
+    static byte[] textBytes(ToolResultBlock chunk) {
+        return chunk.getOutput().stream()
+                .filter(TextBlock.class::isInstance)
+                .map(TextBlock.class::cast)
+                .map(TextBlock::getText)
+                .collect(Collectors.joining())
+                .getBytes(StandardCharsets.UTF_8);
     }
 
     private static ObjectNode outcome(ToolResultBlock result) {
         var value = update(result.getId(), status(result));
         value.set("content", content(result));
+        var report = result.getMetadata().get("durable.usage");
+        if (report != null) {
+            try {
+                var tokens = DurableJson.value(report);
+                DurableProtocol.validate("tokenUsage", tokens);
+                value.set("usage", tokens);
+            } catch (DurableException | IllegalArgumentException invalid) {
+                // Optional accounting must never invalidate an already executed tool.
+                System.getLogger(AgentScopeToolEvents.class.getName())
+                        .log(System.Logger.Level.WARNING, "Ignoring malformed durable.usage");
+            }
+        }
         return value;
     }
 

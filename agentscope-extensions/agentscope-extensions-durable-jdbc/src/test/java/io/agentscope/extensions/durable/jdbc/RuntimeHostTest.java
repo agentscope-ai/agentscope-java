@@ -28,6 +28,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -96,7 +97,7 @@ class RuntimeHostTest {
     }
 
     @Test
-    void incompatibleHostLeavesTheRunAvailableToACompatibleReplacement() {
+    void incompatibleHostLeavesTheRunAvailableToACompatibleReplacement() throws Exception {
         var adapter = mock(HarnessAdapter.class);
         when(adapter.capabilities())
                 .thenReturn(
@@ -118,17 +119,31 @@ class RuntimeHostTest {
                     new SessionSpec(
                             key, new ThreadBinding("agent", "v1", "1"), DurableJson.value(null)));
             var turn = runtime.getSession(key).submit("input", "hello");
-            runtime.tick(
-                    new ThreadKey(
-                            key, "main")); // A stale notification can reach a host with a different
-            // definition.
+            var thread = new ThreadKey(key, "main");
+            var before = turn.status();
+            runtime.tick(thread);
             assertEquals(
                     DurableException.Code.INCOMPATIBLE,
-                    ((DurableException) runtime.lastFailure(new ThreadKey(key, "main"))).code());
-            assertEquals(
-                    TurnStatus.RUNNING,
-                    backend.turn(new ThreadKey(key, "main"), turn.turnId()).status());
-            assertEquals(null, backend.turn(new ThreadKey(key, "main"), turn.turnId()).waiting());
+                    ((DurableException) runtime.lastFailure(thread)).code());
+            assertEquals(TurnStatus.QUEUED, before.status());
+            assertEquals(before, turn.status());
+            verify(adapter, never()).execute(any());
+            doAnswer(
+                            call -> {
+                                finish(call.getArgument(0), "done");
+                                return null;
+                            })
+                    .when(adapter)
+                    .execute(any());
+            try (var compatible =
+                    DurableRuntime.builder()
+                            .backend(backend)
+                            .harness("agent", "v1", adapter)
+                            .build()) {
+                compatible.tick(thread);
+                assertEquals(TurnStatus.SUCCEEDED, turn.status().status());
+                verify(adapter).execute(any());
+            }
         }
     }
 
@@ -576,6 +591,62 @@ class RuntimeHostTest {
                         assertEquals(null, tx.get("platform-reservation"));
                         return null;
                     });
+        }
+    }
+
+    @Test
+    void retriesTheSameTerminalCommitWithoutAReadOrSecondRelease() throws Exception {
+        for (boolean commitBeforeLosingResponse : List.of(false, true)) {
+            var adapter = mock(HarnessAdapter.class);
+            when(adapter.capabilities())
+                    .thenReturn(
+                            new HarnessAdapter.Capabilities(
+                                    "1",
+                                    HarnessAdapter.RecoveryBoundary.CHECKPOINT,
+                                    HarnessAdapter.EventDelivery.COMPLETED,
+                                    false,
+                                    List.of("text")));
+            doAnswer(
+                            invocation -> {
+                                finish(invocation.getArgument(0), "terminal");
+                                return null;
+                            })
+                    .when(adapter)
+                    .execute(any());
+            try (var backend =
+                            spy(
+                                    LocalBackend.open(
+                                            directory.resolve(
+                                                    "lost-" + commitBeforeLosingResponse)));
+                    var runtime =
+                            DurableRuntime.builder()
+                                    .backend(backend)
+                                    .harness("agent", "v1", adapter)
+                                    .build()) {
+                var attempts = new AtomicInteger();
+                doAnswer(
+                                invocation -> {
+                                    if (attempts.incrementAndGet() != 1)
+                                        return invocation.callRealMethod();
+                                    if (commitBeforeLosingResponse) invocation.callRealMethod();
+                                    throw new DurableException(
+                                            DurableException.Code.UNAVAILABLE,
+                                            "Store response lost");
+                                })
+                        .when(backend)
+                        .commit(any(), any());
+                var thread =
+                        runtime.createSession(new SessionKey("tenant", "session"), "agent")
+                                .mainThread();
+                var turn = thread.submit("request", "prompt");
+
+                runtime.tick(thread.key());
+
+                assertEquals(TurnStatus.SUCCEEDED, turn.status().status());
+                verify(backend, times(2)).commit(any(), any());
+                verify(backend, never()).receipt(any(), any(), any());
+                verify(backend, never()).release(any(), any());
+            }
         }
     }
 

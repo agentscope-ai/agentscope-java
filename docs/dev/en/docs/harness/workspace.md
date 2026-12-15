@@ -480,8 +480,8 @@ knowledge/
 
 At load time:
 
-- The full `KNOWLEDGE.md` goes into `<domain_knowledge_context>`.
-- Other files under the same tree (any depth) only contribute their **path listing** to the prompt; the agent reads them on demand with `read_file` / `grep_files` / `glob_files`.
+- `KNOWLEDGE.md` and the sorted path listing of other files under `knowledge/` (any depth) are rendered as a request-only `HARNESS_CONTEXT` reference User message (`source="workspace:knowledge"`), normally placed right after the skill catalog and before the conversation; the agent reads detailed files on demand with `read_file` / `grep_files` / `glob_files`.
+- Workspace knowledge remains optional reference material outside durable history and is eligible for budget eviction when input space is tight.
 
 This "details on disk, index in the prompt" pattern keeps token budget bounded even with a large knowledge base.
 

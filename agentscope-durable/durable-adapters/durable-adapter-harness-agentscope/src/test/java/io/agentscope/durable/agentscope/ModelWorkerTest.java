@@ -17,7 +17,8 @@ package io.agentscope.durable.agentscope;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -27,6 +28,7 @@ import io.agentscope.core.ReActAgent;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.ExecutionConfig;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolChoice;
@@ -34,12 +36,16 @@ import io.agentscope.core.model.ToolSchema;
 import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableRuntime;
+import io.agentscope.durable.DurableSettings;
+import io.agentscope.durable.DurableTypes.LiveEvent;
+import io.agentscope.durable.DurableTypes.RecoveryPolicy;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.DurableTypes.TurnStatus;
 import io.agentscope.durable.LiveEvents;
-import io.agentscope.durable.ModelExecutions.Batch;
 import io.agentscope.durable.ModelExecutions.Key;
+import io.agentscope.durable.ModelExecutions.Outcome;
+import io.agentscope.durable.ModelExecutions.Result;
 import io.agentscope.durable.ModelExecutions.Status;
 import io.agentscope.durable.TransactionalModelExecutionStore;
 import io.agentscope.durable.TransactionalSessionBackend;
@@ -52,7 +58,6 @@ import io.agentscope.durable.store.RecordObjectStore;
 import io.agentscope.extensions.durable.jdbc.FileObjectStore;
 import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
 import io.agentscope.extensions.model.openai.OpenAIChatModel;
-import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -63,12 +68,14 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
 
 class ModelWorkerTest {
@@ -78,8 +85,89 @@ class ModelWorkerTest {
 
     @TempDir Path directory;
 
+    private static ExecutionConfig retry(long delay) {
+        return ExecutionConfig.builder()
+                .initialBackoff(Duration.ofMillis(delay))
+                .maxBackoff(Duration.ofMillis(200))
+                .maxAttempts(3)
+                .retryOn(ExecutionConfig.RETRYABLE_ERRORS)
+                .build();
+    }
+
     @Test
-    void directModelUsesTheExistingJournalSizeThreshold() {
+    void replayUsesGenerationParametersWithoutHostPolicyOrCredentials() {
+        var first =
+                GenerateOptions.builder()
+                        .temperature(0.4)
+                        .toolChoice(new ToolChoice.Auto())
+                        .executionConfig(retry(50))
+                        .apiKey("fixture-secret")
+                        .additionalHeader("X-Token", "fixture-secret")
+                        .build();
+        var second =
+                GenerateOptions.builder()
+                        .temperature(0.4)
+                        .toolChoice(new ToolChoice.Auto())
+                        .executionConfig(retry(100))
+                        .build();
+        var request =
+                QueuedModelRequest.prepare(
+                        THREAD, "turn", "call", "fixture", List.of(), List.of(), first);
+        assertFalse(request.options().toString().contains("fixture-secret"));
+        assertFalse(request.options().has("executionConfig"));
+        assertEquals(first.getToolChoice(), request.decodeOptions().getToolChoice());
+        assertEquals(
+                request.options(),
+                QueuedModelRequest.prepare(
+                                THREAD, "turn", "call", "fixture", List.of(), List.of(), second)
+                        .options());
+        assertEquals(digest(first), digest(second));
+        var legacy =
+                GenerateOptions.builder()
+                        .temperature(0.4)
+                        .toolChoice(new ToolChoice.Auto())
+                        .build();
+        String oldHash =
+                DurableJson.hash(
+                        Map.of(
+                                "model",
+                                "fixture",
+                                "purpose",
+                                "REASONING",
+                                "messages",
+                                List.of(),
+                                "tools",
+                                List.of(),
+                                "options",
+                                legacy));
+        assertTrue(
+                AgentScopeExecutionHost.requestDigest(
+                                "fixture", "REASONING", List.of(), List.of(), second)
+                        .matches(oldHash));
+        assertNotEquals(
+                digest(first),
+                digest(
+                        GenerateOptions.builder()
+                                .temperature(0.4)
+                                .toolChoice(new ToolChoice.Required())
+                                .build()));
+        assertNotEquals(
+                digest(first),
+                digest(
+                        GenerateOptions.builder()
+                                .temperature(0.5)
+                                .toolChoice(new ToolChoice.Auto())
+                                .build()));
+    }
+
+    private static String digest(GenerateOptions options) {
+        return AgentScopeExecutionHost.requestDigest(
+                        "fixture", "REASONING", List.of(), List.of(), options)
+                .current();
+    }
+
+    @Test
+    void directModelPersistsTheFinalAnswerWithoutPersistingChunks() {
         var longText = "x".repeat(17_000);
         var model =
                 new Model() {
@@ -91,12 +179,20 @@ class ModelWorkerTest {
                     @Override
                     public Flux<ChatResponse> stream(
                             List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        assertEquals(
+                                Duration.ofMillis(50),
+                                options.getExecutionConfig().getInitialBackoff());
                         return Flux.just(chunk("small-"), chunk(longText));
                     }
                 };
         var adapter =
                 AgentScopeAdapter.forReAct(
-                        binding -> ReActAgent.builder().name("agent").model(model), Map.of());
+                        binding ->
+                                ReActAgent.builder()
+                                        .name("agent")
+                                        .model(model)
+                                        .modelExecutionConfig(retry(50)),
+                        Map.of());
         try (var records = JdbcRecordStore.sqlite(directory.resolve("direct.db"))) {
             var objects = new FileObjectStore(directory.resolve("objects"));
             try (var runtime =
@@ -110,7 +206,7 @@ class ModelWorkerTest {
                 assertEquals(
                         "small-" + longText,
                         turn.status().output().path("content").get(0).path("text").asText());
-                assertEquals(List.of(false, true), journalChunkReferences(records, objects));
+                assertTrue(journalChunkReferences(records, objects).isEmpty());
             }
         }
     }
@@ -118,13 +214,17 @@ class ModelWorkerTest {
     @ParameterizedTest
     @ValueSource(strings = {"sqlite", "objects", "offsets"})
     @Timeout(25)
-    void workerPersistsBatchesForAnotherAgent(String outputBackend) throws Exception {
+    void workerCommitsOneCompleteResponseAcrossHostReplacement(String outputBackend)
+            throws Exception {
         var sqlite = directory.resolve("shared.db");
-        var offsets = new CopyOnWriteArrayList<Batch>();
+        var offsets = new CopyOnWriteArrayList<Result>();
         var wakeups = Wakeups.local();
         var local = new AgentScopeAdapterTest.ScriptedModel(false);
         var options =
-                GenerateOptions.builder().toolChoice(new ToolChoice.Specific("lookup")).build();
+                GenerateOptions.builder()
+                        .toolChoice(new ToolChoice.Specific("lookup"))
+                        .executionConfig(retry(50))
+                        .build();
         String turnId;
         Key call;
         try (var records = JdbcRecordStore.sqlite(sqlite)) {
@@ -140,8 +240,23 @@ class ModelWorkerTest {
                 assertEquals(turnId, call.turnId());
             }
         }
+        var previewAttempts = new CopyOnWriteArrayList<LiveEvent>();
+        var previewDelivery =
+                new LiveEvents() {
+                    @Override
+                    public void publish(LiveEvent event) {
+                        previewAttempts.add(event);
+                        throw new IllegalStateException("preview transport unavailable");
+                    }
+
+                    @Override
+                    public AutoCloseable subscribe(Consumer<LiveEvent> listener) {
+                        throw new UnsupportedOperationException();
+                    }
+                };
         var providerCalls = new AtomicInteger();
         var lastChunk = Sinks.<ChatResponse>one();
+        var firstChunk = new CountDownLatch(1);
         var provider =
                 new Model() {
                     @Override
@@ -158,7 +273,14 @@ class ModelWorkerTest {
                                         .anyMatch(
                                                 m -> "original input".equals(m.getTextContent())));
                         assertEquals(options.getToolChoice(), prepared.getToolChoice());
-                        return Flux.concat(Flux.just(chunk("first-")), lastChunk.asMono());
+                        assertEquals(2, prepared.getExecutionConfig().getMaxAttempts());
+                        return Flux.concat(
+                                Flux.just(chunk("first-")),
+                                Mono.defer(
+                                        () -> {
+                                            firstChunk.countDown();
+                                            return lastChunk.asMono();
+                                        }));
                     }
                 };
         try (var workerRecords = JdbcRecordStore.sqlite(sqlite);
@@ -167,7 +289,7 @@ class ModelWorkerTest {
             var readerObjects = objects(outputBackend, readerRecords);
             var workerLedger =
                     ledger(workerRecords, workerObjects, outputBackend, offsets, wakeups);
-            // A lost notification cannot hide a committed batch or its ready Turn.
+            // A lost notification cannot hide a committed result or its ready Turn.
             var readerLedger =
                     ledger(readerRecords, readerObjects, outputBackend, offsets, Wakeups.none());
             try (var worker =
@@ -178,7 +300,15 @@ class ModelWorkerTest {
                                             name -> {
                                                 assertEquals("fixture", name);
                                                 return provider;
-                                            }));
+                                            },
+                                            DurableSettings.builder()
+                                                    .modelRetry(new RecoveryPolicy(1, 100, 1000))
+                                                    .build()),
+                                    Duration.ofSeconds(30),
+                                    Duration.ofMillis(100),
+                                    new ModelWorker.Previews(
+                                            previewDelivery,
+                                            (request, chunk) -> chunk.getContent()));
                     var replacement =
                             runtime(
                                     readerRecords,
@@ -189,44 +319,13 @@ class ModelWorkerTest {
                                     local,
                                     options)) {
                 worker.start();
-                var firstDelta = new CountDownLatch(1);
-                var live = LiveEvents.local();
-                try (var intermediateRecords = JdbcRecordStore.sqlite(sqlite)) {
-                    var intermediateObjects = objects(outputBackend, intermediateRecords);
-                    var intermediateLedger =
-                            ledger(
-                                    intermediateRecords,
-                                    intermediateObjects,
-                                    outputBackend,
-                                    offsets,
-                                    Wakeups.none());
-                    try (var subscription =
-                                    live.subscribe(
-                                            event -> {
-                                                if ("message.delta".equals(event.type())
-                                                        && "first-"
-                                                                .equals(
-                                                                        event.data()
-                                                                                .path("text")
-                                                                                .asText()))
-                                                    firstDelta.countDown();
-                                            });
-                            var intermediate =
-                                    runtime(
-                                            intermediateRecords,
-                                            intermediateObjects,
-                                            intermediateLedger,
-                                            Wakeups.none(),
-                                            live,
-                                            local,
-                                            options)) {
-                        intermediate.start();
-                        assertTrue(firstDelta.await(8, TimeUnit.SECONDS));
-                        var view = intermediateLedger.query(call);
-                        assertEquals(Status.RUNNING, view.status());
-                        assertEquals(1, view.nextSequence());
-                    }
-                }
+                assertTrue(firstChunk.await(8, TimeUnit.SECONDS));
+                assertEquals(1, previewAttempts.size());
+                assertEquals("message.delta", previewAttempts.get(0).type());
+                assertEquals("first-", previewAttempts.get(0).data().path("text").asText());
+                assertEquals(Status.RUNNING, readerLedger.query(call).status());
+                assertNull(readerLedger.query(call).response());
+                assertTrue(offsets.isEmpty());
                 var turn = replacement.getSession(SESSION).getTurn(turnId);
                 long end = System.nanoTime() + Duration.ofSeconds(12).toNanos();
                 assertEquals(Sinks.EmitResult.OK, lastChunk.tryEmitValue(chunk("second")));
@@ -238,28 +337,23 @@ class ModelWorkerTest {
                 assertEquals(
                         "first-second",
                         turn.status().output().path("content").get(0).path("text").asText());
+                assertEquals(1, turn.usage().total().calls());
                 var view = readerLedger.query(call);
                 assertEquals(Status.SUCCEEDED, view.outcome().status());
-                assertEquals(2, view.nextSequence());
-                var first = readerLedger.readOutput(call, view.generation(), 0);
                 assertEquals(
-                        "first-",
-                        first.chunks().get(0).path("content").get(0).path("text").asText());
-                var second = readerLedger.readOutput(call, view.generation(), first.nextSequence());
-                assertNotNull(second);
+                        "first-second",
+                        view.response().path("content").get(0).path("text").asText());
+                if ("offsets".equals(outputBackend)) assertEquals(1, offsets.size());
                 assertEquals(1, providerCalls.get());
                 assertTrue(local.inputs.isEmpty());
-                var chunkReferences = journalChunkReferences(readerRecords, readerObjects);
-                assertTrue(chunkReferences.size() >= 2);
-                boolean external = !"sqlite".equals(outputBackend);
-                assertTrue(chunkReferences.stream().allMatch(reference -> reference == external));
+                assertTrue(journalChunkReferences(readerRecords, readerObjects).isEmpty());
                 if (!"sqlite".equals(outputBackend)) {
-                    readerRecords.transaction(
-                            SESSION.storageKey(),
+                    readerRecords.snapshot(
+                            call.storageKey(),
                             tx -> {
                                 var parts = tx.keys("model-execution:", null, 50);
                                 assertTrue(
-                                        parts.stream().anyMatch(part -> part.contains(":batch:")));
+                                        parts.stream().noneMatch(part -> part.contains(":batch:")));
                                 assertFalse(
                                         parts.stream()
                                                 .map(tx::get)
@@ -292,16 +386,24 @@ class ModelWorkerTest {
                 var turn = runtime.createSession(SESSION, "agent").submit("one", "hello");
                 runtime.tick(THREAD);
                 var call = ledger.ready(ROUTE, 1).get(0);
-                var lease = ledger.claim(call, "original", Duration.ofMillis(500)).orElseThrow();
+                assertTrue(
+                        ledger.claim(call, "unrelated-route", "wrong", Duration.ofSeconds(5))
+                                .isEmpty());
+                var lease =
+                        ledger.claim(call, ROUTE, "original", Duration.ofMillis(500)).orElseThrow();
                 ledger.begin(lease);
                 assertTrue(ledger.claim(call, "duplicate", Duration.ofSeconds(1)).isEmpty());
                 while (ledger.ready(ROUTE, 1).isEmpty()) Thread.sleep(10);
-                assertTrue(ledger.claim(call, "takeover", Duration.ofSeconds(1)).isEmpty());
+                assertTrue(ledger.claim(call, ROUTE, "takeover", Duration.ofSeconds(1)).isEmpty());
                 assertEquals(Status.UNKNOWN, ledger.query(call).outcome().status());
-                var late =
-                        new Batch(
-                                call, lease.epoch(), 0, List.of(DurableJson.value(chunk("stale"))));
-                var error = assertThrows(DurableException.class, () -> ledger.append(lease, late));
+                var error =
+                        assertThrows(
+                                DurableException.class,
+                                () ->
+                                        ledger.complete(
+                                                lease,
+                                                new Outcome(Status.SUCCEEDED, null, false),
+                                                DurableJson.value(chunk("stale"))));
                 assertEquals(DurableException.Code.FENCED, error.code());
                 runtime.tick(THREAD);
                 assertEquals(TurnStatus.FAILED, turn.status().status());
@@ -375,6 +477,7 @@ class ModelWorkerTest {
                         "recovered",
                         turn.status().output().path("content").get(0).path("text").asText());
                 assertEquals(2, requests.get());
+                assertEquals(2, turn.usage().total().calls());
             }
         } finally {
             server.stop(0);
@@ -386,38 +489,28 @@ class ModelWorkerTest {
     void cancellingATurnReleasesTheUpstreamHttpStream() throws Exception {
         var started = new CountDownLatch(1);
         var disconnected = new CountDownLatch(1);
-        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.createContext(
-                "/v1/chat/completions",
-                exchange -> {
-                    try (exchange) {
-                        exchange.getRequestBody().readAllBytes();
-                        exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
-                        exchange.sendResponseHeaders(200, 0);
-                        var body = exchange.getResponseBody();
-                        body.write(frame("partial", null).getBytes(StandardCharsets.UTF_8));
-                        body.flush();
-                        started.countDown();
-                        // Force a write after the client aborts the still-open response.
-                        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
-                        while (System.nanoTime() < until) {
-                            body.write(": keepalive\n\n".getBytes(StandardCharsets.UTF_8));
-                            body.flush();
-                            TimeUnit.MILLISECONDS.sleep(30);
-                        }
-                    } catch (IOException disconnectedClient) {
-                        disconnected.countDown();
-                    } catch (InterruptedException interrupted) {
-                        Thread.currentThread().interrupt();
-                    }
-                });
-        server.start();
+        var server =
+                reactor.netty.http.server.HttpServer.create()
+                        .host("127.0.0.1")
+                        .handle(
+                                (request, response) ->
+                                        response.header("Content-Type", "text/event-stream")
+                                                .sendString(
+                                                        Flux.concat(
+                                                                        Mono.just(
+                                                                                frame(
+                                                                                        "partial",
+                                                                                        null)),
+                                                                        Flux.<String>never())
+                                                                .doOnCancel(
+                                                                        disconnected::countDown)))
+                        .bindNow();
         try (var records = JdbcRecordStore.sqlite(directory.resolve("upstream-cancel.db"))) {
             var objects = new RecordObjectStore(records);
             var ledger =
                     new TransactionalModelExecutionStore(
                             records, new ObjectModelOutputStore(objects), Wakeups.none());
-            var model = httpModel(server);
+            var model = httpModel(server.port());
             try (var runtime =
                             runtime(
                                     records,
@@ -431,7 +524,10 @@ class ModelWorkerTest {
                             new ModelWorker(
                                     ledger,
                                     ROUTE,
-                                    ModelExecutor.using(name -> model),
+                                    request ->
+                                            ModelExecutor.using(name -> model)
+                                                    .execute(request)
+                                                    .doOnNext(chunk -> started.countDown()),
                                     Duration.ofMillis(800),
                                     Duration.ofMillis(20))) {
                 var turn =
@@ -446,14 +542,18 @@ class ModelWorkerTest {
                         TurnStatus.CANCELLED, turn.status().status(), turn.status().toString());
             }
         } finally {
-            server.stop(0);
+            server.disposeNow();
         }
     }
 
     private static OpenAIChatModel httpModel(HttpServer server) {
+        return httpModel(server.getAddress().getPort());
+    }
+
+    private static OpenAIChatModel httpModel(int port) {
         return OpenAIChatModel.builder()
                 .apiKey("local-test-key")
-                .baseUrl("http://127.0.0.1:" + server.getAddress().getPort() + "/v1")
+                .baseUrl("http://127.0.0.1:" + port + "/v1")
                 .modelName("fixture")
                 .stream(true)
                 .build();
@@ -487,8 +587,8 @@ class ModelWorkerTest {
             JdbcRecordStore records, ObjectStore objects) {
         var prefix = "thread-data:" + DurableJson.hash(THREAD.threadId()) + ":journal:";
         var journal =
-                records.transaction(
-                        SESSION.storageKey(),
+                records.snapshot(
+                        THREAD.storageKey(),
                         tx ->
                                 tx.keys(prefix, null, 1000).stream()
                                         .map(tx::get)
@@ -523,23 +623,23 @@ class ModelWorkerTest {
             JdbcRecordStore records,
             ObjectStore objects,
             String type,
-            List<Batch> offsets,
+            List<Result> offsets,
             Wakeups wakeups) {
         ModelOutputStore outputs =
                 "offsets".equals(type)
                         ? new ModelOutputStore() {
                             @Override
-                            public JsonNode write(Batch batch) {
+                            public JsonNode write(Result result) {
                                 synchronized (offsets) {
                                     int offset = offsets.size();
-                                    offsets.add(batch);
+                                    offsets.add(result);
                                     return DurableJson.value(
                                             Map.of("partition", 0, "offset", offset));
                                 }
                             }
 
                             @Override
-                            public Batch read(JsonNode locator) {
+                            public Result read(JsonNode locator) {
                                 return offsets.get(locator.path("offset").asInt());
                             }
                         }

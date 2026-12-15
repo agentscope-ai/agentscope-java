@@ -15,6 +15,7 @@
  */
 package io.agentscope.core.journal;
 
+import java.util.concurrent.atomic.AtomicLong;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 
@@ -24,6 +25,11 @@ public final class JournalSchedulers {
 
     public static Scheduler commits() {
         return Commits.INSTANCE;
+    }
+
+    /** Whether the current thread already owns a blocking journal worker. */
+    public static boolean onCommitWorker() {
+        return Thread.currentThread() instanceof CommitWorker;
     }
 
     public static Scheduler maintenance() {
@@ -43,7 +49,23 @@ public final class JournalSchedulers {
         int queue = Integer.getInteger("agentscope.journal.taskQueueCapacity", 65536);
         if (threads < 1 || queue < 1)
             throw new IllegalArgumentException("Invalid session scheduler capacity");
-        return Schedulers.newBoundedElastic(threads, queue, "agentscope-session-" + role, 60, true);
+        String name = "agentscope-session-" + role;
+        if ("commit".equals(role)) {
+            var sequence = new AtomicLong();
+            return Schedulers.newBoundedElastic(
+                    threads,
+                    queue,
+                    task -> new CommitWorker(task, name + "-" + sequence.incrementAndGet()),
+                    60);
+        }
+        return Schedulers.newBoundedElastic(threads, queue, name, 60, true);
+    }
+
+    private static final class CommitWorker extends Thread {
+        CommitWorker(Runnable task, String name) {
+            super(task, name);
+            setDaemon(true);
+        }
     }
 
     private static final class Commits {

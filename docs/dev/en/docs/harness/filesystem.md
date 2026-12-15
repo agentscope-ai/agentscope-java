@@ -237,8 +237,9 @@ HarnessAgent agent = HarnessAgent.builder()
 | Method | Description | Default |
 |--------|-------------|---------|
 | `isolationScope(IsolationScope)` | Isolation dimension | store-specific (defaults to `USER`) |
+| `releasePolicy(SandboxReleasePolicy)` | Post-call release policy (`DELETE` destroys after each call; `RETAIN` keeps live instances across calls on Docker, Kubernetes, E2B, and AgentRun) | `DELETE` |
 | `snapshotSpec(SandboxSnapshotSpec)` | Snapshot strategy | `NoopSnapshotSpec` |
-| `executionGuard(SandboxExecutionGuard)` | Concurrency serialization guard for AGENT/GLOBAL scopes | none |
+| `executionGuard(SandboxExecutionGuard)` | Concurrency serialization guard for shared isolation keys, including same-key `RETAIN` calls | none |
 | `workspaceProjectionEnabled(boolean)` | Project static assets from host to sandbox | `true` |
 | `workspaceProjectionRoots(List)` | Root paths to include in projection | `AGENTS.md`, `skills`, `subagents`, `knowledge`, `.skills-cache` |
 
@@ -334,7 +335,15 @@ HarnessAgent agent = HarnessAgent.builder()
 | `additionalRoots(Collection)` | Batch-set extra directories | none |
 | `projectWritable(boolean)` | Route non-workspace writes to the project directory instead of workspace | `false` |
 
-PowerShell commands set console output to UTF-8; POSIX shell output is decoded as UTF-8. Windows `cmd.exe` keeps native decoding.
+When `inheritEnv(false)` is set and at least one variable is configured with `env(...)`, Harness passes only the configured variables to the child. With no overrides, the child keeps the default process environment. Looking up a bare `shellPath` uses the parent environment plus overrides such as `env("PATH", ...)`; this lookup does not add variables to the child.
+
+The built-in `general-purpose` subagent and automatically built isolated local subagents use the parent's configured shell executable without copying its environment overrides. Custom subagent factories keep their own filesystem and shell configuration.
+
+Local execution passes PowerShell scripts to `-Command` on non-Windows hosts and uses UTF-16LE Base64 with `-EncodedCommand` on Windows to preserve the script's quotes. The encoded argument is still subject to the Windows command-line length limit.
+
+To use a leading `using` or `param` declaration, leave the shell tool's `working_directory` argument unset: it prepends a change-directory command. Configure the filesystem's starting directory instead. On POSIX, PowerShell rejects a `working_directory` containing a literal backslash because its filesystem provider would use it as a path separator.
+
+POSIX shell output and PowerShell output on non-Windows hosts are decoded as UTF-8. On Windows, `cmd.exe` keeps native decoding and PowerShell uses the JVM's console charset when available, otherwise its native charset. Both PowerShell streams must use that charset. If a profile, script, or native command emits a different encoding, output may be garbled. For full Unicode on Windows, configure PowerShell and the JVM to use UTF-8 before launch; characters already replaced by a legacy code page cannot be recovered.
 
 #### Path resolution policy (`LocalFsMode`)
 
@@ -351,7 +360,7 @@ Local mode actually produces an `OverlayFilesystem`:
 - **Upper** (read-write): `LocalFilesystemWithShell`, rooted at `workspace`, provides shell;
 - **Lower** (read-only): `LocalFilesystem`, rooted at `project`.
 
-Reads check workspace first, then fall back to project (copy-on-write semantics). Shell `pwd` is the project directory, so `ls` shows project files.
+Reads check workspace first, then fall back to project (copy-on-write semantics). With namespaces enabled and the workspace nested inside the project, the project layer cannot see the workspace subtree: `ls`, `grep` and `glob` skip it, and spelling its physical path reads nothing. Shell `pwd` is the project directory, so `ls` shows project files; the shell and hard links are not bound by this boundary.
 
 #### Project-writable mode (`projectWritable`)
 
@@ -370,7 +379,7 @@ Enable `projectWritable(true)` and the framework routes writes by path:
     .inheritEnv(true))
 ```
 
-Read behavior is unchanged — workspace first, project fallback.
+Reads go workspace, then the project write layer, then the shared project. A workspace copy of the same key shadows the project write, so `write`/`edit`/`upload`/`move` refuse and report its timestamp and size.
 
 #### Example: local development assistant
 
@@ -411,7 +420,7 @@ Both mode 1 (shared store) and mode 2 (sandbox) use the same `IsolationScope` co
 
 ### Concurrency in sandbox mode
 
-`IsolationScope` in sandbox mode is **sequential-reuse** sharing, not live-instance sharing. Concurrent calls at the same scope key each get their own running container; at call end, the last-written snapshot wins. For `AGENT` / `GLOBAL` scopes where multiple users share state, use `executionGuard(SandboxExecutionGuard)` to serialize concurrent access.
+`IsolationScope` in sandbox mode is **sequential-reuse** sharing, not live-instance sharing. Concurrent calls at the same scope key each get their own running container; at call end, the last-written snapshot wins. Use `executionGuard(SandboxExecutionGuard)` whenever concurrent callers can share a scope key: it is required for same-key `RETAIN`, and useful for `AGENT` / `GLOBAL` state shared across calls.
 
 ### Example: scope combinations for different business needs
 

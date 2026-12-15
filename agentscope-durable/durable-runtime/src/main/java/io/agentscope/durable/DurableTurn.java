@@ -24,11 +24,8 @@ import io.agentscope.durable.DurableTypes.ControlKind;
 import io.agentscope.durable.DurableTypes.EventFilter;
 import io.agentscope.durable.DurableTypes.EventPage;
 import io.agentscope.durable.DurableTypes.Interaction;
-import io.agentscope.durable.DurableTypes.LiveEvent;
 import io.agentscope.durable.DurableTypes.ModelCallPage;
 import io.agentscope.durable.DurableTypes.ModelCallView;
-import io.agentscope.durable.DurableTypes.OutputPage;
-import io.agentscope.durable.DurableTypes.PublicEvent;
 import io.agentscope.durable.DurableTypes.RunPage;
 import io.agentscope.durable.DurableTypes.RunView;
 import io.agentscope.durable.DurableTypes.SessionKey;
@@ -76,15 +73,25 @@ public final class DurableTurn {
                 ToolExecutionView.class);
     }
 
-    public OutputPage toolOutput(String executionId, long offset) {
-        return DurableJson.convert(
-                thread.call(
-                        "toolOutput", "turnId", id, "executionId", executionId, "offset", offset),
-                OutputPage.class);
-    }
-
     public ThreadKey threadKey() {
         return thread.key();
+    }
+
+    /** Reads model, tool, dependency and recovery positions at one committed Turn revision. */
+    public TurnTaskGraph taskGraph() {
+        return DurableJson.convert(thread.call("getTaskGraph", "turnId", id), TurnTaskGraph.class);
+    }
+
+    /** Committed consumption across all Runs in this Turn. */
+    public DurableUsage usage() {
+        return DurableJson.convert(thread.call("getUsage", "turnId", id), DurableUsage.class);
+    }
+
+    /** Consumption attributed to one Run of this Turn. */
+    public DurableUsage usage(String runId) {
+        return DurableJson.convert(
+                thread.call("getUsage", "turnId", id, "runId", DurableJson.text(runId, "runId")),
+                DurableUsage.class);
     }
 
     public TurnView status() {
@@ -223,6 +230,15 @@ public final class DurableTurn {
         return control(requestId, ControlKind.SIGNAL, key, value, 0);
     }
 
+    /** Manual responses still accepted at read time. Another client may respond before you do. */
+    public List<Interaction> answerableInteractions() {
+        return List.of(
+                DurableJson.convert(
+                        thread.call("interactions", "turnId", id, "answerableOnly", true),
+                        Interaction[].class));
+    }
+
+    /** All pending interactions, including automatic work and replies awaiting application. */
     public List<Interaction> pendingInteractions() {
         return List.of(
                 DurableJson.convert(
@@ -241,37 +257,8 @@ public final class DurableTurn {
         return thread.session().listEvents(filter(), cursor, limit);
     }
 
-    /** @deprecated Use {@link #listEvents(String, int)}. */
-    @Deprecated(forRemoval = true)
-    public EventPage events(String cursor, int limit) {
-        return listEvents(cursor, limit);
-    }
-
     public SessionEventStream streamEvents(EventStreamOptions options) {
         return thread.session().streamEvents(filter(), options);
-    }
-
-    /** @deprecated Use {@link #streamEvents(EventStreamOptions)}. */
-    @Deprecated(forRemoval = true)
-    public SessionEventStream openEventStream(String cursor) {
-        return thread.session().openEventStream(filter(), cursor);
-    }
-
-    /** @deprecated Use {@link #subscribeEvents(EventStreamOptions, Consumer)}. */
-    @Deprecated(forRemoval = true)
-    public SessionEventSubscription observe(
-            String cursor, Consumer<Snapshot> snapshots, Consumer<PublicEvent> events) {
-        return thread.session().observe(filter(), cursor, snapshots, events);
-    }
-
-    /** @deprecated Use {@link #subscribeEvents(EventStreamOptions, Consumer)}. */
-    @Deprecated(forRemoval = true)
-    public SessionEventSubscription observe(
-            String cursor,
-            Consumer<Snapshot> snapshots,
-            Consumer<PublicEvent> events,
-            Consumer<LiveEvent> liveEvents) {
-        return thread.session().observe(filter(), cursor, snapshots, events, liveEvents);
     }
 
     public SessionEventSubscription subscribeEvents(

@@ -26,6 +26,7 @@ import io.agentscope.core.tool.ToolParam;
 import io.agentscope.harness.agent.filesystem.ShellSyntax;
 import io.agentscope.harness.agent.filesystem.model.ExecuteResponse;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
+import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -41,9 +42,17 @@ public class ShellExecuteTool {
     public static final String NAME = "execute";
 
     private final AbstractSandboxFilesystem sandbox;
+    private final CompactionConfig.TruncateArgsConfig truncateArgsConfig;
 
     public ShellExecuteTool(AbstractSandboxFilesystem sandbox) {
+        this(sandbox, null);
+    }
+
+    public ShellExecuteTool(
+            AbstractSandboxFilesystem sandbox,
+            CompactionConfig.TruncateArgsConfig truncateArgsConfig) {
         this.sandbox = sandbox;
+        this.truncateArgsConfig = truncateArgsConfig;
     }
 
     /**
@@ -75,6 +84,18 @@ public class ShellExecuteTool {
                                             + " are rejected before execution.",
                             required = false)
                     Integer timeout) {
+        ToolResultBlock placeholderError =
+                OmittedArgGuard.rejectIfPlaceholder(
+                        command,
+                        truncateArgsConfig,
+                        NAME,
+                        "command",
+                        null,
+                        "Reissue the call with the complete shell command or split the work into"
+                                + " smaller steps.");
+        if (placeholderError != null) {
+            return placeholderError;
+        }
         String effectiveCommand = command;
         if (workingDirectory != null && !workingDirectory.isBlank()) {
             String wd = workingDirectory.strip();
@@ -354,12 +375,24 @@ public class ShellExecuteTool {
             String workingDirectory, String command, ShellSyntax syntax) {
         return switch (syntax) {
             case CMD -> "cd /d \"" + workingDirectory.replace("\"", "\"\"") + "\" && " + command;
-            // PowerShell 5.1 has no &&, and [ ] in a path would be read as a wildcard.
-            case POWERSHELL ->
-                    "Set-Location -LiteralPath '"
-                            + workingDirectory.replace("'", "''")
-                            + "' -ErrorAction Stop; "
-                            + command;
+            case POWERSHELL -> {
+                // The FileSystem provider treats backslashes as separators even on POSIX.
+                // Exit directly so a user trap cannot resume in the wrong directory.
+                String guard =
+                        workingDirectory.indexOf('\\') >= 0
+                                ? "if ([IO.Path]::DirectorySeparatorChar -eq '/') {"
+                                      + " [Console]::Error.WriteLine('PowerShell working_directory"
+                                      + " cannot contain a literal backslash on POSIX.'); exit 1 };"
+                                      + " "
+                                : "";
+                // "./" prevents drive/provider selection; PowerShell 5.1 has no &&.
+                yield guard
+                        + "try { Set-Location -LiteralPath './"
+                        + workingDirectory.replaceAll("['\u2018-\u201b]", "$0$0")
+                        + "' -ErrorAction Stop } catch { [Console]::Error.WriteLine("
+                        + "$_.Exception.Message); exit 1 }; "
+                        + command;
+            }
             case POSIX -> "cd '" + workingDirectory.replace("'", "'\\''") + "' && " + command;
         };
     }

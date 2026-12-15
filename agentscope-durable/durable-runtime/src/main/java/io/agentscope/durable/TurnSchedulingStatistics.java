@@ -29,7 +29,6 @@ public record TurnSchedulingStatistics(
         MQ,
         SESSION_HINT,
         DATABASE,
-        REPAIR,
         MANUAL
     }
 

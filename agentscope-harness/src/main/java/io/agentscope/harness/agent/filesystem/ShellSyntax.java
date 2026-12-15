@@ -31,7 +31,7 @@ public enum ShellSyntax {
     /** {@code cmd.exe}, invoked with {@code /c}. */
     CMD,
 
-    /** PowerShell, invoked with {@code -Command}. */
+    /** PowerShell, invoked with {@code -EncodedCommand} on Windows or {@code -Command} elsewhere. */
     POWERSHELL;
 
     /**

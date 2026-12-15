@@ -24,6 +24,7 @@ import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.Source;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.URLSource;
 import io.agentscope.core.message.UserMessage;
 import io.agentscope.core.message.VideoBlock;
@@ -62,7 +63,21 @@ final class AgentScopeMessages {
     }
 
     static DurableMessages.Message output(Msg message, String id) {
-        return message(message, id, "assistant");
+        return output(message, id, false);
+    }
+
+    static DurableMessages.Message output(Msg message, String id, boolean saveThinking) {
+        var thinking =
+                saveThinking
+                        ? message.getContent().stream()
+                                .filter(ThinkingBlock.class::isInstance)
+                                .map(ThinkingBlock.class::cast)
+                                .map(ThinkingBlock::getThinking)
+                                .filter(text -> !text.isEmpty())
+                                .toList()
+                        : List.<String>of();
+        return new DurableMessages.Message(
+                "1", id, "assistant", content(message.getContent()), thinking);
     }
 
     private static DurableMessages.Message message(Msg message, String id, String role) {

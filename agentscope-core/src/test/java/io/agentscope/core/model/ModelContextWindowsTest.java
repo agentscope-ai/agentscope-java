@@ -37,10 +37,24 @@ class ModelContextWindowsTest {
         TABLES.put("ANTHROPIC", ModelContextWindows.ANTHROPIC);
         TABLES.put("GEMINI", ModelContextWindows.GEMINI);
         TABLES.put("GROK", ModelContextWindows.GROK);
+        TABLES.put("STEP", ModelContextWindows.STEP);
+        TABLES.put("DOUBAO", ModelContextWindows.DOUBAO);
+        TABLES.put("HUNYUAN", ModelContextWindows.HUNYUAN);
+        TABLES.put("ERNIE", ModelContextWindows.ERNIE);
+        TABLES.put("SPARK", ModelContextWindows.SPARK);
+        TABLES.put("MISTRAL", ModelContextWindows.MISTRAL);
+        TABLES.put("COMMAND", ModelContextWindows.COMMAND);
+        TABLES.put("META", ModelContextWindows.META);
+        TABLES.put("GEMMA", ModelContextWindows.GEMMA);
+        TABLES.put("XIAOMI", ModelContextWindows.XIAOMI);
+        TABLES.put("SENSENOVA", ModelContextWindows.SENSENOVA);
+        TABLES.put("NOVA", ModelContextWindows.NOVA);
     }
 
     @Test
     void resolvesQwenFamilies() {
+        assertEquals(1_000_000, resolve("qwen4-max"));
+        assertEquals(1_000_000, resolve("qwen4-35b-a3b"));
         assertEquals(1_000_000, resolve("qwen3.8-max"));
         assertEquals(1_000_000, resolve("qwen3.8-flash-1101"));
         // Regression: qwen3.7 was recorded as 131_072 before the series reached 1M.
@@ -93,9 +107,71 @@ class ModelContextWindowsTest {
 
     @Test
     void resolvesChineseCompatProviders() {
+        assertEquals(1_000_000, resolve("glm-5.4"));
         assertEquals(1_000_000, resolve("glm-5.3"));
+        assertEquals(1_000_000, resolve("minimax-m4"));
         assertEquals(1_000_000, resolve("minimax-m3"));
+        assertEquals(1_048_576, resolve("kimi-k3.1-pro"));
         assertEquals(1_048_576, resolve("kimi-k3"));
+    }
+
+    @Test
+    void resolvesStepFunFamilies() {
+        assertEquals(1_000_000, resolve("step-5"));
+        assertEquals(1_000_000, resolve("step-5-preview"));
+        assertEquals(262_144, resolve("step-3.7-flash"));
+        assertEquals(262_144, resolve("step-3.5-flash"));
+    }
+
+    @Test
+    void resolvesByteDanceAndTencentFamilies() {
+        assertEquals(1_048_576, resolve("doubao-seed-evolving"));
+        assertEquals(262_144, resolve("doubao-seed-2-1-pro"));
+        assertEquals(262_144, resolve("doubao-seed-2-0-lite"));
+        assertEquals(1_000_000, resolve("hy4"));
+        assertEquals(1_000_000, resolve("hy4-flash"));
+        assertEquals(262_144, resolve("hy3"));
+    }
+
+    @Test
+    void resolvesBaiduAndIFlytekFamilies() {
+        assertEquals(1_000_000, resolve("ernie-5.5-flash-preview"));
+        assertEquals(1_000_000, resolve("ernie-light-dt-1.0"));
+        assertEquals(131_072, resolve("ernie-5.1"));
+        assertEquals(1_000_000, resolve("spark-x2.6"));
+        assertEquals(262_144, resolve("spark-x2.6-preview"));
+    }
+
+    @Test
+    void resolvesForeign2026Families() {
+        assertEquals(1_000_000, resolve("mistral-large-4"));
+        assertEquals(131_072, resolve("command-a-plus"));
+        assertEquals(262_144, resolve("command-a"));
+        assertEquals(1_048_576, resolve("muse-spark-open"));
+        assertEquals(1_000_000, resolve("us.amazon.nova-2-lite-v1:0"));
+        assertEquals(1_000_000, resolve("amazon.nova-2-pro-v1:0"));
+    }
+
+    @Test
+    void resolvesOpenWeightEdgeFamilies() {
+        assertEquals(131_072, resolve("gemma-4-e2b"));
+        assertEquals(131_072, resolve("gemma-4-e4b"));
+        assertEquals(262_144, resolve("gemma-4-26b-a4b"));
+        assertEquals(1_000_000, resolve("mimo-v2.6-flash"));
+        assertEquals(524_288, resolve("sensenova-loop-9b"));
+        assertEquals(262_144, resolve("sensenova-loop-9b-preview"));
+    }
+
+    @Test
+    void longestPrefixWinsForNewFamilies() {
+        assertEquals(131_072, resolve("gemma-4-e2b"));
+        assertEquals(262_144, resolve("gemma-4-31b"));
+        assertEquals(131_072, resolve("command-a-plus"));
+        assertEquals(262_144, resolve("command-a"));
+        assertEquals(262_144, resolve("spark-x2.6-preview"));
+        assertEquals(1_000_000, resolve("spark-x2.6"));
+        assertEquals(262_144, resolve("sensenova-loop-9b-preview"));
+        assertEquals(524_288, resolve("sensenova-loop-9b"));
     }
 
     @Test
@@ -161,6 +237,8 @@ class ModelContextWindowsTest {
     @Test
     void unknownNameStaysUnknown() {
         assertEquals(0, resolve("some-unreleased-model"));
+        assertEquals(0, resolve("grok-5"));
+        assertEquals(0, resolve("qwen4-27b"));
         assertEquals(
                 0,
                 ModelContextWindows.resolve("some-unreleased-model", ModelContextWindows.OPENAI));

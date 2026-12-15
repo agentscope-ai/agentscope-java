@@ -24,14 +24,18 @@ import static org.junit.jupiter.api.Assumptions.assumeFalse;
 import io.agentscope.harness.agent.filesystem.ShellSyntax;
 import io.agentscope.harness.agent.filesystem.local.ShellResolver.ResolvedShell;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class ShellResolverTest {
 
@@ -70,14 +74,27 @@ class ShellResolverTest {
     void resolve_looksUpBareNameOnPosixPath(@TempDir Path dir) throws IOException {
         // A Windows temp directory carries a drive-letter colon, which a POSIX PATH would split on.
         assumeFalse(isWindowsHost(), "POSIX PATH semantics need a POSIX host path");
-        Path bash = Files.createFile(dir.resolve("bash"));
+        Path bin = Files.createDirectory(dir.resolve("bin "));
+        Path bash = Files.createFile(bin.resolve("bash"));
 
         ResolvedShell resolved =
                 ShellResolver.resolve(
-                        "bash", "Linux", Map.of("PATH", dir.toString()), Files::isRegularFile);
+                        "bash", "Linux", Map.of("PATH", bin.toString()), Files::isRegularFile);
 
         assertEquals(bash.toString(), resolved.executable());
         assertEquals("-c", resolved.commandFlag());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {" tools", "tools ", "\"tools\"", " "})
+    void resolve_preservesLiteralPosixPathEntries(String directory) {
+        assumeFalse(isWindowsHost(), "POSIX PATH semantics need a POSIX host path");
+        Path expected = Paths.get(directory, "bash").toAbsolutePath().normalize();
+
+        ResolvedShell resolved =
+                ShellResolver.resolve("bash", "Linux", Map.of("PATH", directory), expected::equals);
+
+        assertEquals(expected.toString(), resolved.executable());
     }
 
     @Test
@@ -86,7 +103,10 @@ class ShellResolverTest {
 
         ResolvedShell resolved =
                 ShellResolver.resolve(
-                        "bash", "Windows 11", Map.of("PATH", dir.toString()), Files::isRegularFile);
+                        "bash",
+                        "Windows 11",
+                        Map.of("PATH", dir.toString(), "ProgramFiles", "bad\0root"),
+                        Files::isRegularFile);
 
         assertEquals(bash.toString(), resolved.executable());
         assertEquals("-c", resolved.commandFlag());
@@ -102,7 +122,7 @@ class ShellResolverTest {
                 ShellResolver.resolve(
                         "sh",
                         "Windows 11",
-                        Map.of("ProgramFiles", dir.toString(), "PATH", ""),
+                        Map.of("ProgramFiles", "bad\0root", "ProgramW6432", dir.toString()),
                         Files::isRegularFile);
 
         assertEquals(gitSh.toString(), resolved.executable());
@@ -144,15 +164,27 @@ class ShellResolverTest {
         assertEquals("/c", resolved.commandFlag());
     }
 
-    @Test
-    void resolve_passesCommandsToPowerShellWithCommandFlag(@TempDir Path dir) throws IOException {
-        Path powershell = Files.createFile(dir.resolve("pwsh.exe"));
+    @ParameterizedTest
+    @ValueSource(strings = {"pwsh.exe", "powershell.exe"})
+    void resolve_encodesWindowsPowerShellCommands(String name, @TempDir Path dir)
+            throws IOException {
+        Path powershell = Files.createFile(dir.resolve(name));
 
         ResolvedShell resolved =
                 ShellResolver.resolve(
                         powershell.toString(), "Windows 11", Map.of(), Files::isRegularFile);
 
-        assertEquals("-Command", resolved.commandFlag());
+        String script =
+                "param()\r\n[Console]::WriteLine(\"C:\\Program Files\\\u4e2d\uD83D\uDE00\")";
+        List<String> argv = resolved.commandLine(script);
+
+        assertEquals(5, argv.size(), argv.toString());
+        assertEquals(
+                List.of(powershell.toString(), "-OutputFormat", "Text", "-EncodedCommand"),
+                argv.subList(0, 4));
+        assertEquals(
+                script,
+                new String(Base64.getDecoder().decode(argv.get(4)), StandardCharsets.UTF_16LE));
     }
 
     @Test
@@ -165,9 +197,22 @@ class ShellResolverTest {
                         Map.of("PATH", dir.toString()),
                         path -> true);
 
-        assertEquals("-Command", resolved.commandFlag());
         assertEquals(ShellSyntax.POWERSHELL, resolved.syntax());
-        assertTrue(resolved.commandLine("echo hi").get(2).startsWith("[Console]::OutputEncoding"));
+        assertEquals("-EncodedCommand", resolved.commandFlag());
+    }
+
+    @Test
+    void windowsPathOverridesUseTheHostComparisonRule(@TempDir Path dir) throws IOException {
+        Path executable = Files.createFile(dir.resolve("bash.exe"));
+        var environment =
+                LocalFilesystemWithShell.mergeEnvironment(
+                        Map.of("PATH", "unused"), Map.of("Path", dir.toString()), true);
+        assertEquals(1, environment.size());
+        assertEquals(
+                executable.toString(),
+                ShellResolver.resolve("bash", "Windows 11", environment, Files::isRegularFile)
+                        .executable());
+        assertFalse(ShellResolver.isWindows("Darwin"));
     }
 
     @Test
