@@ -56,6 +56,51 @@ class ConversationCompactorTest {
      */
     private static final String PAD = " earlier conversation detail".repeat(40);
 
+    @Test
+    void optedOutSyntheticMessageIsNotSentToSummaryOrMemoryFlush() {
+        Fixture fixture = new Fixture();
+        Msg excluded = excludedMessage();
+        Msg reminder =
+                message("ordinary synthetic reminder")
+                        .withMetadata(Map.of(Msg.METADATA_SYNTHETIC, true));
+        Msg human =
+                padded("user said <temporary-state> literally")
+                        .withMetadata(
+                                Map.of(
+                                        ConversationCompactor.EXCLUDE_FROM_MODEL_INPUT_METADATA_KEY,
+                                        true));
+
+        fixture.compact(List.of(excluded, reminder, human, message("TAIL_1"), message("TAIL_2")));
+
+        String prompt = fixture.model.prompt(0);
+        assertFalse(prompt.contains("private temporary material"));
+        assertTrue(prompt.contains("FrameworkMessage: ordinary synthetic reminder"));
+        assertTrue(prompt.contains("Human: user said <temporary-state> literally"));
+        assertEquals(List.of(List.of(reminder, human)), fixture.flushInputs);
+    }
+
+    @Test
+    void prefixContainingOnlyExcludedMessagesDoesNotInvokeAuxiliaryModels() {
+        Fixture fixture = new Fixture();
+
+        List<Msg> compacted =
+                fixture.compact(List.of(excludedMessage(), message("TAIL_1"), message("TAIL_2")));
+
+        assertTrue(fixture.model.inputs.isEmpty());
+        assertTrue(fixture.flushInputs.isEmpty());
+        assertEquals(List.of("TAIL_1", "TAIL_2"), texts(compacted.subList(1, compacted.size())));
+    }
+
+    private static Msg excludedMessage() {
+        return message("private temporary material" + PAD)
+                .withMetadata(
+                        Map.of(
+                                Msg.METADATA_SYNTHETIC,
+                                true,
+                                ConversationCompactor.EXCLUDE_FROM_MODEL_INPUT_METADATA_KEY,
+                                true));
+    }
+
     /** Verifies that a prior summary is summarized again but is neither flushed nor retained. */
     @Test
     void compactIfNeeded_routesPriorSummaryToSummaryInputButNotFlushOrTail() {
@@ -120,7 +165,7 @@ class ConversationCompactorTest {
                                 message("TAIL_2")));
 
         assertTrue(fixture.model.prompt(0).contains("ONLY_OLD_SUMMARY"));
-        assertTrue(fixture.flushInputs.get(0).isEmpty());
+        assertTrue(fixture.flushInputs.isEmpty());
         assertTrue(text(compacted.get(0)).contains("ROUND_1"));
         assertFalse(text(compacted.get(0)).contains("No previous conversation history."));
     }

@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="386" viewBox="0 0 920 386" role="img" aria-labelledby="title desc">
+  <title id="title">多个客户端协作处理同一个会话</title>
+  <desc id="desc">网页、手机和控制台通过业务应用提交操作，独立接收 SSE 事件。业务应用鉴权后调用进程内的 DurableRuntime，所有客户端共享同一会话中保存在 SessionBackend 的任务与事件。</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 0 L8 4 L0 8 Z" fill="#34566f"/>
+    </marker>
+    <marker id="back" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 0 L8 4 L0 8 Z" fill="#177865"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #19364a; text-anchor: middle }
+    .group { font-size: 20px; font-weight: 700 }
+    .name { font-size: 18px; font-weight: 650 }
+    .detail { font-size: 15px }
+    .label, .events { font-size: 15px; font-weight: 600; fill: #34566f }
+    .events { fill: #177865 }
+    .wire { fill: none; stroke: #34566f; stroke-width: 2; marker-end: url(#arrow) }
+    .return { fill: none; stroke: #177865; stroke-width: 2; marker-end: url(#back) }
+    .icon { stroke: #197d70; stroke-width: 2; fill: none; stroke-linejoin: round; stroke-linecap: round }
+  </style>
+  <rect x="1" y="1" width="918" height="384" rx="17" fill="#ffffff" stroke="#dae6ee" stroke-width="1.5"/>
+  <rect x="12" y="12" width="214" height="362" rx="15" fill="#edfaf5" stroke="#8ac2ad" stroke-width="1.5"/>
+  <rect x="334" y="12" width="574" height="362" rx="15" fill="#edf6ff" stroke="#9abbd6" stroke-width="1.5"/>
+  <text x="119" y="45" class="group">客户端</text>
+  <text x="119" y="70" class="detail">独立订阅与游标</text>
+  <rect x="26" y="91" width="186" height="78" rx="12" fill="#ffffff" stroke="#a3cec2" stroke-width="1.5"/>
+  <path class="icon" transform="translate(40 117)" d="M0 1H27V19H0Z M9 25H18M13.5 19V25 M0 6H27"/>
+  <text x="136" y="125" class="name">客服网页</text>
+  <text x="136" y="148" class="detail">提交与补充任务</text>
+  <rect x="26" y="183" width="186" height="78" rx="12" fill="#ffffff" stroke="#a3cec2" stroke-width="1.5"/>
+  <path class="icon" transform="translate(40 209)" d="M6 0H21Q23 0 23 2V26Q23 28 21 28H6Q4 28 4 26V2Q4 0 6 0Z M11 24H16 M10 4H17"/>
+  <text x="136" y="217" class="name">主管手机</text>
+  <text x="136" y="240" class="detail">审批工具调用</text>
+  <rect x="26" y="275" width="186" height="78" rx="12" fill="#ffffff" stroke="#a3cec2" stroke-width="1.5"/>
+  <path class="icon" transform="translate(40 301)" d="M0 1H27V23H0Z M5 18V13 M13.5 18V7 M22 18V10"/>
+  <text x="136" y="309" class="name">管理控制台</text>
+  <text x="136" y="332" class="detail">查看进度</text>
+  <text x="447" y="45" class="group">业务应用进程</text>
+  <text x="447" y="70" class="detail">身份认证与操作授权</text>
+  <rect x="350" y="91" width="194" height="103" rx="12" fill="#fff" stroke="#b4c8d6" stroke-width="1.5"/>
+  <text x="447" y="135" class="name">HTTP API</text>
+  <text x="447" y="161" class="detail">校验目标与操作</text>
+  <rect x="350" y="250" width="194" height="103" rx="12" fill="#fff" stroke="#b4c8d6" stroke-width="1.5"/>
+  <text x="447" y="294" class="name">SSE</text>
+  <text x="447" y="320" class="detail">按订阅范围推送</text>
+  <text x="788" y="45" class="group">内嵌 Durable</text>
+  <text x="788" y="70" class="detail">共享同一 Session</text>
+  <rect x="684" y="91" width="208" height="103" rx="12" fill="#fff" stroke="#b6bde0" stroke-width="1.5"/>
+  <text x="788" y="135" class="name">DurableRuntime</text>
+  <text x="788" y="161" class="detail">调度 Turn · 提供事件流</text>
+  <rect x="715" y="250" width="177" height="103" rx="12" fill="#fff" stroke="#b6bde0" stroke-width="1.5"/>
+  <text x="803" y="294" class="name">SessionBackend</text>
+  <text x="803" y="320" class="detail">任务状态与事件</text>
+  <path class="wire" d="M226 143H349"/>
+  <text x="288" y="133" class="label">请求</text>
+  <path class="wire" d="M544 143H683"/>
+  <text x="614" y="133" class="label">提交与控制</text>
+  <path class="wire" d="M781 194V249"/>
+  <path class="wire" d="M826 250V195"/>
+  <text x="859" y="228" class="label">读写</text>
+  <path class="return" d="M699 194V302H545"/>
+  <text x="616" y="292" class="events">会话事件</text>
+  <path class="return" d="M350 302H227"/>
+  <text x="288" y="292" class="events">进度与结果</text>
+</svg>

@@ -266,7 +266,7 @@ class ResponsesRequestMapperTest {
                             .build();
             ResponseCreateParams params = mapWith(opts, null, null);
             assertTrue(params.toolChoice().orElseThrow().isFunction());
-            assertEquals("my_tool", params.toolChoice().orElseThrow().asFunction().name());
+            assertEquals("my_tool", params.toolChoice().orElseThrow().asFunction().nameOrThrow());
         }
 
         @Test
@@ -643,11 +643,11 @@ class ResponsesRequestMapperTest {
             ResponseCreateParams params = mapHistory(baseOptions(), messages);
 
             ResponseInputItem item = params.input().orElseThrow().asResponse().get(0);
-            assertEquals(EasyInputMessage.Role.ASSISTANT, item.asEasyInputMessage().role());
+            assertEquals(EasyInputMessage.Role.ASSISTANT, item.asEasyInputMessage().roleOrThrow());
             assertEquals(
                     "[document: report.pdf, application/pdf, url:"
                             + " https://example.com/report.pdf]",
-                    item.asEasyInputMessage().content().asTextInput());
+                    item.asEasyInputMessage().contentOrThrow().asTextInput());
         }
 
         @Test
@@ -681,7 +681,7 @@ class ResponsesRequestMapperTest {
             ResponseCreateParams params = mapHistory(baseOptions(), messages);
             List<ResponseInputItem> input = params.input().orElseThrow().asResponse();
             ResponseInputItem.FunctionCallOutput fco = input.get(0).asFunctionCallOutput();
-            assertTrue(fco.output().isString());
+            assertTrue(fco.outputOrThrow().isString());
         }
 
         @Test
@@ -704,9 +704,9 @@ class ResponsesRequestMapperTest {
             ResponseCreateParams params = mapHistory(baseOptions(), messages);
             List<ResponseInputItem> input = params.input().orElseThrow().asResponse();
             ResponseInputItem.FunctionCallOutput fco = input.get(0).asFunctionCallOutput();
-            assertTrue(fco.output().isResponseFunctionCallOutputItemList());
+            assertTrue(fco.outputOrThrow().isResponseFunctionCallOutputItemList());
             List<ResponseFunctionCallOutputItem> outputItems =
-                    fco.output().asResponseFunctionCallOutputItemList();
+                    fco.outputOrThrow().asResponseFunctionCallOutputItemList();
             assertEquals(1, outputItems.size());
             assertTrue(outputItems.get(0).isInputImage());
         }
@@ -734,9 +734,9 @@ class ResponsesRequestMapperTest {
             ResponseCreateParams params = mapHistory(baseOptions(), messages);
             List<ResponseInputItem> input = params.input().orElseThrow().asResponse();
             ResponseInputItem.FunctionCallOutput fco = input.get(0).asFunctionCallOutput();
-            assertTrue(fco.output().isResponseFunctionCallOutputItemList());
+            assertTrue(fco.outputOrThrow().isResponseFunctionCallOutputItemList());
             List<ResponseFunctionCallOutputItem> outputItems =
-                    fco.output().asResponseFunctionCallOutputItemList();
+                    fco.outputOrThrow().asResponseFunctionCallOutputItemList();
             assertEquals(3, outputItems.size());
             assertTrue(outputItems.get(0).isInputText());
             assertTrue(outputItems.get(1).isInputImage());
@@ -763,9 +763,9 @@ class ResponsesRequestMapperTest {
             ResponseCreateParams params = mapHistory(baseOptions(), messages);
             List<ResponseInputItem> input = params.input().orElseThrow().asResponse();
             ResponseInputItem.FunctionCallOutput fco = input.get(0).asFunctionCallOutput();
-            assertTrue(fco.output().isResponseFunctionCallOutputItemList());
+            assertTrue(fco.outputOrThrow().isResponseFunctionCallOutputItemList());
             List<ResponseFunctionCallOutputItem> outputItems =
-                    fco.output().asResponseFunctionCallOutputItemList();
+                    fco.outputOrThrow().asResponseFunctionCallOutputItemList();
             assertEquals(1, outputItems.size());
             assertTrue(outputItems.get(0).isInputImage());
         }
@@ -793,14 +793,14 @@ class ResponsesRequestMapperTest {
 
             ResponseInputItem.FunctionCallOutput output =
                     params.input().orElseThrow().asResponse().get(0).asFunctionCallOutput();
-            assertTrue(output.output().isResponseFunctionCallOutputItemList());
+            assertTrue(output.outputOrThrow().isResponseFunctionCallOutputItemList());
             List<ResponseFunctionCallOutputItem> outputItems =
-                    output.output().asResponseFunctionCallOutputItemList();
+                    output.outputOrThrow().asResponseFunctionCallOutputItemList();
             assertEquals(1, outputItems.size());
             assertEquals(
                     "[document: report.pdf, application/pdf, provider file id:"
                             + " file-123 (anthropic)]",
-                    outputItems.get(0).asInputText().text());
+                    outputItems.get(0).asInputText().textOrThrow());
         }
 
         @Test
@@ -874,7 +874,7 @@ class ResponsesRequestMapperTest {
                     .asResponse()
                     .get(0)
                     .asEasyInputMessage()
-                    .content()
+                    .contentOrThrow()
                     .asResponseInputMessageContentList();
         }
 
@@ -1311,13 +1311,13 @@ class ResponsesRequestMapperTest {
                                     .build(),
                             text("after"));
             assertEquals(5, parts.size());
-            assertEquals("before", parts.get(0).asInputText().text());
+            assertEquals("before", parts.get(0).asInputText().textOrThrow());
             assertEquals(
                     "https://example.com/a.pdf",
                     parts.get(1).asInputFile().fileUrl().orElseThrow());
             assertTrue(parts.get(2).isInputImage());
             assertEquals("file-b", parts.get(3).asInputFile().fileId().orElseThrow());
-            assertEquals("after", parts.get(4).asInputText().text());
+            assertEquals("after", parts.get(4).asInputText().textOrThrow());
         }
 
         @Test
@@ -1349,7 +1349,7 @@ class ResponsesRequestMapperTest {
             assertTrue(params.tools().isPresent());
             assertEquals(1, params.tools().get().size());
             FunctionTool tool = params.tools().get().get(0).asFunction();
-            assertEquals("get_weather", tool.name());
+            assertEquals("get_weather", tool.nameOrThrow());
             assertTrue(tool.description().isPresent());
             assertEquals("Get weather", tool.description().orElseThrow());
         }
@@ -1535,8 +1535,7 @@ class ResponsesRequestMapperTest {
             FunctionTool tool = params.tools().get().get(0).asFunction();
             // Non-strict empty params should not impose additionalProperties:false
             // (only strict=true synthesizes the minimal strict schema)
-            Map<String, JsonValue> paramMap =
-                    tool.parameters().orElseThrow()._additionalProperties();
+            Map<String, JsonValue> paramMap = tool.parameters().orElseThrow()._allProperties();
             assertFalse(paramMap.containsKey("additionalProperties"));
         }
     }
@@ -1752,7 +1751,12 @@ class ResponsesRequestMapperTest {
             assertEquals(1, input.size());
             assertEquals(
                     "terminal snapshot",
-                    input.get(0).asWebSearchCall().action().asSearch().query().orElseThrow());
+                    input.get(0)
+                            .asWebSearchCall()
+                            .actionOrThrow()
+                            .asSearch()
+                            .query()
+                            .orElseThrow());
         }
 
         @Test
