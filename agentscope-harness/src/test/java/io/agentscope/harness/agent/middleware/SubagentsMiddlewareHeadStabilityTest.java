@@ -51,11 +51,13 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Isolated;
 import reactor.core.publisher.Flux;
 
 /**
@@ -64,6 +66,7 @@ import reactor.core.publisher.Flux;
  * catalog-free, and {@code HarnessContextBuilder} merges it into the leading system message after
  * the stable sources so a status change leaves the instruction prefix byte-identical.
  */
+@Isolated
 class SubagentsMiddlewareHeadStabilityTest {
 
     /** Minimal TaskRepository stub whose visible task set and statuses the test mutates. */
@@ -106,6 +109,26 @@ class SubagentsMiddlewareHeadStabilityTest {
         SubagentFactory factory = (rc) -> (Agent) null;
         return new SubagentEntry(
                 declaration.getName(), declaration.getDescription(), factory, declaration);
+    }
+
+    @Test
+    void taskStatusTextIsStableUnderTurkishLocale() {
+        TasksRepo repo = new TasksRepo();
+        repo.tasks.put("task-1", new BackgroundTask("task-1", "worker", new CompletableFuture<>()));
+        RuntimeContext context = RuntimeContext.empty();
+
+        Locale original = Locale.getDefault();
+        Locale display = Locale.getDefault(Locale.Category.DISPLAY);
+        Locale format = Locale.getDefault(Locale.Category.FORMAT);
+        try {
+            Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+            String summary = SubagentsMiddleware.buildTaskSummary(repo, context);
+            assertTrue(summary.contains("status: running"), summary);
+        } finally {
+            Locale.setDefault(original);
+            Locale.setDefault(Locale.Category.DISPLAY, display);
+            Locale.setDefault(Locale.Category.FORMAT, format);
+        }
     }
 
     @Test

@@ -35,6 +35,7 @@ import io.agentscope.spring.boot.admin.snapshot.SnapshotStore;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.Set;
@@ -118,7 +119,7 @@ public final class SessionOperations {
                                 String role =
                                         msg.getRole() == null
                                                 ? "?"
-                                                : msg.getRole().name().toLowerCase();
+                                                : msg.getRole().name().toLowerCase(Locale.ROOT);
                                 sb.append("### ")
                                         .append(role)
                                         .append(" — ")

@@ -41,6 +41,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
@@ -329,7 +330,7 @@ public class OllamaChatFormatter
         }
 
         OllamaMessage msgOllama = new OllamaMessage();
-        msgOllama.setRole(msg.getRole().name().toLowerCase());
+        msgOllama.setRole(msg.getRole().name().toLowerCase(Locale.ROOT));
         msgOllama.setContent(contentMsg.length() > 0 ? contentMsg.toString() : null);
         msgOllama.setThinking(thinkingMsg.length() > 0 ? thinkingMsg.toString() : null);
 

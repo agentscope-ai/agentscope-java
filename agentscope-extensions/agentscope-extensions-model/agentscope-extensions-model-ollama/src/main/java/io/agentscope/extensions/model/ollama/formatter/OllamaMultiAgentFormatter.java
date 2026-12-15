@@ -389,13 +389,6 @@ public class OllamaMultiAgentFormatter
             // Convert the message based on its role and content
             OllamaMessage ollamaMsg = messageConverter.convertMessage(msg);
 
-            // Set the role based on the message role
-            if (msg.getRole() == MsgRole.TOOL) {
-                ollamaMsg.setRole("tool");
-            } else {
-                ollamaMsg.setRole(msg.getRole().name().toLowerCase());
-            }
-
             // For tool messages, we need to extract the content properly
             if (msg.getRole() == MsgRole.TOOL) {
                 // Handle tool result messages specially

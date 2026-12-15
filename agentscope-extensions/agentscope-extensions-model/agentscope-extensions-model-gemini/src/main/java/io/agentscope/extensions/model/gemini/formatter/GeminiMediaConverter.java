@@ -465,6 +465,6 @@ public class GeminiMediaConverter {
         if (extension.isBlank()) {
             throw new IllegalArgumentException("Cannot extract file extension from: " + url);
         }
-        return extension.toLowerCase();
+        return extension.toLowerCase(Locale.ROOT);
     }
 }
