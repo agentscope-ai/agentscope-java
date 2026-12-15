@@ -33,6 +33,7 @@ class RegisteredToolFunction {
     private final String groupName; // null when registered ungrouped
     private volatile Map<String, Object>
             presetParameters; // preset parameters for context injection
+    private volatile boolean removed;
 
     /**
      * Normalizes preset parameters map to ensure non-null return.
@@ -120,6 +121,14 @@ class RegisteredToolFunction {
     /** Gets the group assigned at registration time, or {@code null} when registered ungrouped. */
     public String getGroupName() {
         return groupName;
+    }
+
+    void markRemoved() {
+        this.removed = true;
+    }
+
+    boolean isRemoved() {
+        return removed;
     }
 
     /**

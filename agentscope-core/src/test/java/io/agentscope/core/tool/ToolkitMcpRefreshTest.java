@@ -25,9 +25,12 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultState;
+import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.tool.mcp.McpClientWrapper;
 import io.modelcontextprotocol.spec.McpSchema;
+import java.time.Duration;
 import java.util.AbstractMap;
 import java.util.List;
 import java.util.Map;
@@ -251,7 +254,8 @@ class ToolkitMcpRefreshTest {
 
         // Refresh moves "delete_db" into inactive group-b (displacing v1 from group-a), then
         // group-a is deleted during pass-2 registration of tool 2 before tool 2 fails. Rollback
-        // must execute restoreToolGroups -> false and remove "delete_db" rather than leaving it
+        // must execute rollbackRegistrationGroup -> false and remove "delete_db" rather than
+        // leaving it
         // ungrouped/active.
         catalog.set(
                 List.of(
@@ -759,6 +763,251 @@ class ToolkitMcpRefreshTest {
                 IllegalStateException.class,
                 () -> toolkit.registration().mcpClient(client).mcpToolNamePrefix("v2_").apply());
         assertEquals("dup 2", toolkit.getTool("v2_query").getDescription());
+    }
+
+    @Test
+    void localToolReregistrationPreservesExistingGroupMemberships() {
+        Toolkit toolkit = new Toolkit();
+        toolkit.createToolGroup("inactive-a", "Inactive A", false);
+        toolkit.createToolGroup("inactive-b", "Inactive B", false);
+
+        // 1. Direct AgentTool re-registered by reference (ungrouped and into a second group).
+        AgentTool directTool = localTool("direct_local", "direct local");
+        toolkit.registration().agentTool(directTool).group("inactive-a").apply();
+        assertEquals(Set.of("inactive-a"), toolkit.getToolGroupsOf("direct_local"));
+        assertTrue(toolkit.getToolSchemas().isEmpty());
+
+        toolkit.registerAgentTool(directTool);
+        assertEquals(Set.of("inactive-a"), toolkit.getToolGroupsOf("direct_local"));
+        assertTrue(toolkit.getToolSchemas().isEmpty());
+
+        toolkit.registration().agentTool(directTool).group("inactive-b").apply();
+        assertEquals(Set.of("inactive-a", "inactive-b"), toolkit.getToolGroupsOf("direct_local"));
+        toolkit.registerAgentTool(directTool);
+        assertEquals(Set.of("inactive-a", "inactive-b"), toolkit.getToolGroupsOf("direct_local"));
+        assertTrue(toolkit.getToolSchemas().isEmpty());
+
+        // 2. Annotated @Tool bean re-registered via registerTool(Object).
+        AnnotatedLocalTools annotatedBean = new AnnotatedLocalTools();
+        toolkit.registration().tool(annotatedBean).group("inactive-a").apply();
+        assertEquals(Set.of("inactive-a"), toolkit.getToolGroupsOf("annotated_local"));
+
+        toolkit.registerTool(annotatedBean);
+        assertEquals(Set.of("inactive-a"), toolkit.getToolGroupsOf("annotated_local"));
+        assertTrue(toolkit.getToolSchemas().isEmpty());
+    }
+
+    static final class AnnotatedLocalTools {
+        @Tool(name = "annotated_local", description = "Annotated local tool")
+        public String ping() {
+            return "pong";
+        }
+    }
+
+    @Test
+    void inactiveToolsRemainUnavailableWhileRollbackIsInProgress() throws Exception {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Toolkit toolkit = new Toolkit(ToolkitConfig.builder().allowToolDeletion(true).build());
+            toolkit.registerAgentTool(localTool("conflict_local", "local"));
+            toolkit.createToolGroup("group-a", "Inactive A", false);
+            PausingToolGroup groupB = new PausingToolGroup("group-b");
+            toolkit.registerToolGroup(groupB);
+
+            AtomicReference<List<McpSchema.Tool>> catalog =
+                    new AtomicReference<>(List.of(remoteTool("delete_db", "v1")));
+            FakeMcpClientWrapper client =
+                    new FakeMcpClientWrapper("rollback-window-mcp", () -> Mono.just(catalog.get()));
+            toolkit.registration().mcpClient(client).group("group-a").apply();
+
+            // 1. Displaced tool whose prior inactive group was deleted before rollback runs.
+            groupB.pauseNextRemovalOf("delete_db");
+            catalog.set(
+                    List.of(
+                            remoteTool("delete_db", "v2"),
+                            hookedRemoteTool(
+                                    "conflict_local",
+                                    "boom",
+                                    () -> toolkit.removeToolGroups(List.of("group-a")))));
+            Future<?> failingDisplaced =
+                    executor.submit(
+                            () ->
+                                    assertThrows(
+                                            IllegalStateException.class,
+                                            () ->
+                                                    toolkit.registration()
+                                                            .mcpClient(client)
+                                                            .group("group-b")
+                                                            .apply()));
+            try {
+                groupB.awaitPaused();
+                assertFalse(
+                        toolkit.getToolSchemas().stream()
+                                .anyMatch(s -> "delete_db".equals(s.getName())),
+                        "displaced inactive tool must not become visible mid-rollback");
+                assertNull(toolkit.getTool("delete_db"));
+                ToolResultBlock midCall =
+                        toolkit.callTool(
+                                        ToolCallParam.builder()
+                                                .toolUseBlock(
+                                                        ToolUseBlock.builder()
+                                                                .id("c1")
+                                                                .name("delete_db")
+                                                                .input(Map.of())
+                                                                .build())
+                                                .build())
+                                .block(Duration.ofSeconds(5));
+                assertEquals(
+                        ToolResultState.ERROR,
+                        midCall.getState(),
+                        "inactive tool must not be callable mid-rollback");
+            } finally {
+                groupB.releasePaused();
+            }
+            failingDisplaced.get(10, TimeUnit.SECONDS);
+            assertNull(toolkit.getTool("delete_db"));
+
+            // 2. Brand-new tool added into an inactive group by a failing refresh.
+            groupB.pauseNextRemovalOf("brand_new_secret");
+            catalog.set(
+                    List.of(
+                            remoteTool("brand_new_secret", "v1"),
+                            remoteTool("conflict_local", "boom")));
+            Future<?> failingAddition =
+                    executor.submit(
+                            () ->
+                                    assertThrows(
+                                            IllegalStateException.class,
+                                            () ->
+                                                    toolkit.registration()
+                                                            .mcpClient(client)
+                                                            .group("group-b")
+                                                            .apply()));
+            try {
+                groupB.awaitPaused();
+                assertFalse(
+                        toolkit.getToolSchemas().stream()
+                                .anyMatch(s -> "brand_new_secret".equals(s.getName())),
+                        "newly added inactive tool must not become visible mid-rollback");
+                assertNull(toolkit.getTool("brand_new_secret"));
+            } finally {
+                groupB.releasePaused();
+            }
+            failingAddition.get(10, TimeUnit.SECONDS);
+            assertNull(toolkit.getTool("brand_new_secret"));
+        } finally {
+            executor.shutdownNow();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void failedRefreshRollbackPreservesConcurrentManualGroupAdditions() {
+        Toolkit toolkit = new Toolkit(ToolkitConfig.builder().allowToolDeletion(true).build());
+        toolkit.registerAgentTool(localTool("conflict_local", "local"));
+        toolkit.createToolGroup("group-a", "Inactive A", false);
+        toolkit.createToolGroup("group-b", "Inactive B", false);
+        toolkit.createToolGroup("manual-active", "Manual Active", true);
+        toolkit.createToolGroup("ephemeral-src", "Ephemeral Inactive", false);
+        toolkit.createToolGroup("manual-inactive", "Manual Inactive", false);
+
+        AtomicReference<List<McpSchema.Tool>> catalog =
+                new AtomicReference<>(List.of(remoteTool("search", "v1")));
+        FakeMcpClientWrapper client =
+                new FakeMcpClientWrapper("manual-group-mcp", () -> Mono.just(catalog.get()));
+        toolkit.registration().mcpClient(client).group("group-a").apply();
+
+        // 1. Manual addToolToGroup completed while refresh is in flight must survive rollback.
+        catalog.set(
+                List.of(
+                        remoteTool("search", "v2"),
+                        hookedRemoteTool(
+                                "conflict_local",
+                                "boom",
+                                () -> toolkit.addToolToGroup("manual-active", "search"))));
+        assertThrows(
+                IllegalStateException.class,
+                () -> toolkit.registration().mcpClient(client).group("group-b").apply());
+        assertEquals("v1", toolkit.getTool("search").getDescription());
+        assertEquals(Set.of("group-a", "manual-active"), toolkit.getToolGroupsOf("search"));
+        assertTrue(
+                toolkit.getToolSchemas().stream().anyMatch(s -> "search".equals(s.getName())),
+                "surviving manual-active membership must keep tool exposed");
+
+        // 2. Target group already manually attached before refresh must not be stripped on
+        // rollback.
+        toolkit.addToolToGroup("group-b", "search");
+        catalog.set(List.of(remoteTool("search", "v2"), remoteTool("conflict_local", "boom")));
+        assertThrows(
+                IllegalStateException.class,
+                () -> toolkit.registration().mcpClient(client).group("group-b").apply());
+        assertEquals(
+                Set.of("group-a", "manual-active", "group-b"), toolkit.getToolGroupsOf("search"));
+
+        // 3. Prior registration group deleted during refresh while concurrent manual inactive group
+        // was added keeps restored v1 bound under the surviving manual inactive group.
+        AtomicReference<List<McpSchema.Tool>> migratedCatalog =
+                new AtomicReference<>(List.of(remoteTool("migrated", "v1")));
+        FakeMcpClientWrapper migratedClient =
+                new FakeMcpClientWrapper("migrated-mcp", () -> Mono.just(migratedCatalog.get()));
+        toolkit.registration().mcpClient(migratedClient).group("ephemeral-src").apply();
+
+        migratedCatalog.set(
+                List.of(
+                        remoteTool("migrated", "v2"),
+                        hookedRemoteTool(
+                                "conflict_local",
+                                "boom",
+                                () -> {
+                                    toolkit.addToolToGroup("manual-inactive", "migrated");
+                                    toolkit.removeToolGroups(List.of("ephemeral-src"));
+                                })));
+        assertThrows(
+                IllegalStateException.class,
+                () -> toolkit.registration().mcpClient(migratedClient).group("group-b").apply());
+        assertEquals("v1", toolkit.getTool("migrated").getDescription());
+        assertEquals(Set.of("manual-inactive"), toolkit.getToolGroupsOf("migrated"));
+        assertFalse(
+                toolkit.getToolSchemas().stream().anyMatch(s -> "migrated".equals(s.getName())));
+    }
+
+    private static final class PausingToolGroup extends ToolGroup {
+        private volatile String targetTool;
+        private volatile CountDownLatch paused = new CountDownLatch(1);
+        private volatile CountDownLatch release = new CountDownLatch(1);
+
+        private PausingToolGroup(String name) {
+            super(name, "Pausing inactive group", false, ToolGroupScope.META, Set.of());
+        }
+
+        private void pauseNextRemovalOf(String toolName) {
+            this.paused = new CountDownLatch(1);
+            this.release = new CountDownLatch(1);
+            this.targetTool = toolName;
+        }
+
+        private void awaitPaused() throws InterruptedException {
+            assertTrue(paused.await(10, TimeUnit.SECONDS));
+        }
+
+        private void releasePaused() {
+            release.countDown();
+        }
+
+        @Override
+        public void removeTool(String toolName) {
+            super.removeTool(toolName);
+            if (toolName.equals(targetTool)) {
+                targetTool = null;
+                paused.countDown();
+                try {
+                    assertTrue(release.await(10, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+            }
+        }
     }
 
     private static McpSchema.Tool hookedRemoteTool(

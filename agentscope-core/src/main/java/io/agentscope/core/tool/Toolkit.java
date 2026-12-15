@@ -247,7 +247,8 @@ public class Toolkit {
             Map<String, Object> presetParameters,
             BooleanSupplier canPublish,
             AtomicReference<McpClientManager.DisplacedBinding> displacedOut) {
-        AtomicReference<Set<String>> previousGroups = new AtomicReference<>(Set.of());
+        AtomicReference<ToolGroupManager.GroupTransition> groupTransition =
+                new AtomicReference<>(ToolGroupManager.GroupTransition.NONE);
         RegisteredToolFunction previous =
                 registerAgentTool(
                         tool,
@@ -257,8 +258,8 @@ public class Toolkit {
                         presetParameters,
                         false,
                         canPublish,
-                        previousGroups::set);
-        displacedOut.set(new McpClientManager.DisplacedBinding(previous, previousGroups.get()));
+                        groupTransition::set);
+        displacedOut.set(new McpClientManager.DisplacedBinding(previous, groupTransition.get()));
     }
 
     /** Shared registration path for annotated tools, direct tools, schemas, MCP and subagents. */
@@ -288,7 +289,7 @@ public class Toolkit {
             Map<String, Object> presetParameters,
             boolean allowReplace,
             BooleanSupplier canPublish,
-            Consumer<Set<String>> beforeGroupTransition) {
+            Consumer<ToolGroupManager.GroupTransition> onGroupTransition) {
         if (tool == null) {
             throw new IllegalArgumentException("AgentTool cannot be null");
         }
@@ -319,15 +320,22 @@ public class Toolkit {
                                                 + "' was removed or cancelled while its"
                                                 + " registration was in flight");
                             }
-                            Set<String> previousGroups =
+                            boolean replaceMcpGroup =
+                                    !allowReplace
+                                            && mcpClientName != null
+                                            && existing != null
+                                            && mcpClientName.equals(existing.getMcpClientName());
+                            ToolGroupManager.GroupTransition transition =
                                     groupManager.transitionRegistrationGroup(
                                             toolName,
                                             existing == null ? null : existing.getGroupName(),
                                             groupName,
-                                            existing == null || allowReplace);
-                            if (beforeGroupTransition != null) {
-                                beforeGroupTransition.accept(
-                                        existing == null ? Set.of() : previousGroups);
+                                            !replaceMcpGroup);
+                            if (onGroupTransition != null) {
+                                onGroupTransition.accept(
+                                        existing == null
+                                                ? ToolGroupManager.GroupTransition.NONE
+                                                : transition);
                             }
                         });
 

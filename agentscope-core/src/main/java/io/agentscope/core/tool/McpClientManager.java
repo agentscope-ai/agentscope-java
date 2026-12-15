@@ -127,7 +127,9 @@ class McpClientManager {
         }
     }
 
-    record DisplacedBinding(RegisteredToolFunction registration, Set<String> groups) {}
+    record DisplacedBinding(
+            RegisteredToolFunction registration,
+            ToolGroupManager.GroupTransition groupTransition) {}
 
     private record PublishedBinding(AgentTool published, DisplacedBinding displaced) {}
 
@@ -244,7 +246,7 @@ class McpClientManager {
                     displacedOut.set(
                             new DisplacedBinding(
                                     toolRegistry.getRegisteredTool(tool.getName()),
-                                    groupManager.getGroupsOfTool(tool.getName())));
+                                    ToolGroupManager.GroupTransition.NONE));
                     registrationCallback.registerAgentToolWithMcpClient(
                             tool, groupName, mcpClientName, presetParameters);
                 });
@@ -700,17 +702,19 @@ class McpClientManager {
                 && tool instanceof McpTool currentMcp
                 && previousMcp.isFromSameSource(currentMcp)) {
             String toolName = tool.getName();
-            Set<String> targetGroups = displaced.groups();
+            ToolGroupManager.GroupTransition transition = displaced.groupTransition();
             if (toolRegistry.replaceToolIfSame(
                     toolName,
                     tool,
                     displaced.registration(),
-                    () -> {
+                    hideCurrent -> {
                         if (mcpClients.get(clientName) != claim) {
+                            hideCurrent.run();
                             groupManager.removeToolFromAllGroups(toolName);
                             return false;
                         }
-                        return groupManager.restoreToolGroups(toolName, targetGroups);
+                        return groupManager.rollbackRegistrationGroup(
+                                toolName, transition, hideCurrent);
                     })) {
                 if (mcpClients.get(clientName) != claim) {
                     removeToolBinding(displaced.registration().getTool());

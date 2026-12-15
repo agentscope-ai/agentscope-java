@@ -625,36 +625,49 @@ class ToolGroupManagerTest {
     }
 
     @Test
-    void testRestoreToolGroupsHandlesEmptyPartialSurvivalAndCompleteDeletion() {
+    void testRollbackRegistrationGroupRevertsOwnedDeltaAndPreservesManualChanges() {
         manager.createToolGroup("ga", "Group A", false);
         manager.createToolGroup("gb", "Group B", false);
-        manager.createToolGroup("gc", "Group C", false);
-        manager.addToolToGroup("gc", "t1");
+        manager.createToolGroup("manual", "Manual", true);
+        manager.addToolToGroup("ga", "t1");
 
-        // Partial survival: ga was deleted, gb still exists -> restores gb and removes gc.
+        // 1. Transition ga -> gb, add concurrent manual group, then roll back: ga + manual survive.
+        ToolGroupManager.GroupTransition delta =
+                manager.transitionRegistrationGroup("t1", "ga", "gb", false);
+        assertEquals(new ToolGroupManager.GroupTransition("gb", "ga", true), delta);
+        manager.addToolToGroup("manual", "t1");
+        AtomicBoolean hidden = new AtomicBoolean();
+        assertTrue(manager.rollbackRegistrationGroup("t1", delta, () -> hidden.set(true)));
+        assertFalse(hidden.get());
+        assertEquals(Set.of("ga", "manual"), manager.getGroupsOfTool("t1"));
+        assertFalse(manager.getToolGroup("gb").containsTool("t1"));
+
+        // 2. Complete deletion of prior group with no surviving manual group hides before removal.
+        manager.removeToolFromGroup("manual", "t1");
+        ToolGroupManager.GroupTransition doomedDelta =
+                manager.transitionRegistrationGroup("t1", "ga", "gb", false);
         manager.removeToolGroups(List.of("ga"));
-        assertTrue(manager.restoreToolGroups("t1", Set.of("ga", "gb")));
-        assertEquals(Set.of("gb"), manager.getGroupsOfTool("t1"));
-        assertFalse(manager.getToolGroup("gc").containsTool("t1"));
+        AtomicBoolean sawHiddenBeforeUngroup = new AtomicBoolean();
+        assertFalse(
+                manager.rollbackRegistrationGroup(
+                        "t1",
+                        doomedDelta,
+                        () -> sawHiddenBeforeUngroup.set(manager.isGroupedTool("t1"))));
+        assertTrue(sawHiddenBeforeUngroup.get(), "must hide binding while still grouped in gb");
+        assertTrue(manager.getGroupsOfTool("t1").isEmpty());
+        assertFalse(manager.getToolGroup("gb").containsTool("t1"));
 
-        // Complete deletion: all target groups gone -> cleans current groups and returns false.
-        manager.removeToolGroups(List.of("gb"));
-        manager.addToolToGroup("gc", "t1");
-        assertFalse(manager.restoreToolGroups("t1", Set.of("ga", "gb")));
-        assertTrue(manager.getGroupsOfTool("t1").isEmpty());
-        assertFalse(manager.getToolGroup("gc").containsTool("t1"));
-
-        // Empty / null target groups -> ungroups cleanly and returns true.
-        manager.addToolToGroup("gc", "t1");
-        assertTrue(manager.restoreToolGroups("t1", Set.of()));
-        assertTrue(manager.getGroupsOfTool("t1").isEmpty());
-        manager.addToolToGroup("gc", "t1");
-        assertTrue(manager.restoreToolGroups("t1", null));
-        assertTrue(manager.getGroupsOfTool("t1").isEmpty());
+        // 3. Originally ungrouped tool transitioning to gb rolls back to ungrouped cleanly.
+        ToolGroupManager.GroupTransition fromUngrouped =
+                manager.transitionRegistrationGroup("t2", null, "gb", true);
+        assertEquals(new ToolGroupManager.GroupTransition("gb", null, false), fromUngrouped);
+        assertTrue(manager.rollbackRegistrationGroup("t2", fromUngrouped, () -> hidden.set(true)));
+        assertFalse(hidden.get());
+        assertTrue(manager.getGroupsOfTool("t2").isEmpty());
     }
 
     @Test
-    void testRemoveToolGroupsSerializesWithTransitionAndRestoreWithoutOrphaningTool()
+    void testRemoveToolGroupsSerializesWithTransitionAndRollbackWithoutOrphaningTool()
             throws Exception {
         ExecutorService executor = Executors.newSingleThreadExecutor();
         try {
@@ -694,17 +707,18 @@ class ToolGroupManagerTest {
                     });
 
             assertEquals(
-                    Set.of("source-inactive"),
+                    new ToolGroupManager.GroupTransition(
+                            "target-inactive", "source-inactive", true),
                     manager.transitionRegistrationGroup(
                             "guarded", "source-inactive", "target-inactive", false));
             assertEquals(Set.of("guarded"), transitionRemoveFuture.get().get(5, TimeUnit.SECONDS));
             assertFalse(manager.isGroupedTool("guarded"));
 
-            // 2. Concurrent removeToolGroups mid-restoreToolGroups must wait until restore
+            // 2. Concurrent removeToolGroups mid-rollbackRegistrationGroup must wait until rollback
             // finishes and then return "delete_db" in toolsToRemove.
             AtomicReference<Future<Set<String>>> restoreRemoveFuture = new AtomicReference<>();
             AtomicBoolean interceptRestore = new AtomicBoolean(false);
-            manager.registerToolGroup(
+            ToolGroup groupA =
                     new ToolGroup("group-a", "Group A", false, ToolGroupScope.META, Set.of()) {
                         @Override
                         public void addTool(String toolName) {
@@ -730,12 +744,15 @@ class ToolGroupManagerTest {
                                 }
                             }
                         }
-                    });
+                    };
+            manager.registerToolGroup(groupA);
             manager.createToolGroup("group-b", "Group B", false);
-            manager.addToolToGroup("group-b", "delete_db");
+            manager.addToolToGroup("group-a", "delete_db");
+            ToolGroupManager.GroupTransition move =
+                    manager.transitionRegistrationGroup("delete_db", "group-a", "group-b", false);
             interceptRestore.set(true);
 
-            assertTrue(manager.restoreToolGroups("delete_db", Set.of("group-a")));
+            assertTrue(manager.rollbackRegistrationGroup("delete_db", move, () -> {}));
             assertEquals(Set.of("delete_db"), restoreRemoveFuture.get().get(5, TimeUnit.SECONDS));
             assertFalse(manager.isGroupedTool("delete_db"));
         } finally {

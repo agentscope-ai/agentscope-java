@@ -524,7 +524,7 @@ class ToolRegistryTest {
 
         assertThrows(
                 NullPointerException.class,
-                () -> registry.replaceToolIfSame("swap", updated, null, () -> true));
+                () -> registry.replaceToolIfSame("swap", updated, null, hide -> true));
         assertThrows(
                 NullPointerException.class,
                 () ->
@@ -532,7 +532,7 @@ class ToolRegistryTest {
                                 "swap",
                                 updated,
                                 new RegisteredToolFunction(null, null, "mcp"),
-                                () -> true));
+                                hide -> true));
 
         // Non-matching or absent bindings return false without running restoreGroups.
         boolean[] callbackRan = {false};
@@ -541,7 +541,7 @@ class ToolRegistryTest {
                         "swap",
                         initial,
                         initialReg,
-                        () -> {
+                        hide -> {
                             callbackRan[0] = true;
                             return true;
                         }),
@@ -549,12 +549,24 @@ class ToolRegistryTest {
         assertFalse(callbackRan[0]);
 
         // Successful restore keeps binding and metadata aligned.
-        assertTrue(registry.replaceToolIfSame("swap", updated, initialReg, () -> true));
+        assertTrue(registry.replaceToolIfSame("swap", updated, initialReg, hide -> true));
         assertSame(initial, registry.getTool("swap"));
         assertSame(initialReg, registry.getRegisteredTool("swap"));
 
-        // When no prior groups survive, the binding must be removed rather than left ungrouped.
-        assertTrue(registry.replaceToolIfSame("swap", initial, updatedReg, () -> false));
+        // When no prior groups survive, hide hides the binding immediately inside the callback.
+        assertTrue(
+                registry.replaceToolIfSame(
+                        "swap",
+                        initial,
+                        updatedReg,
+                        hide -> {
+                            hide.run();
+                            assertNull(registry.getTool("swap"));
+                            assertNull(registry.getRegisteredTool("swap"));
+                            assertFalse(registry.getToolNames().contains("swap"));
+                            assertFalse(registry.getAllRegisteredTools().containsKey("swap"));
+                            return false;
+                        }));
         assertNull(registry.getTool("swap"));
         assertNull(registry.getRegisteredTool("swap"));
 
@@ -563,7 +575,7 @@ class ToolRegistryTest {
                         "swap",
                         initial,
                         updatedReg,
-                        () -> {
+                        hide -> {
                             callbackRan[0] = true;
                             return true;
                         }),

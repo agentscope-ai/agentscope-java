@@ -525,55 +525,77 @@ class ToolGroupManager {
         return true;
     }
 
+    /** Records only the group-membership delta owned by one registration transition. */
+    record GroupTransition(String addedGroup, String removedGroup, boolean hadGroupsBefore) {
+        static final GroupTransition NONE = new GroupTransition(null, null, false);
+    }
+
     /**
      * Transitions the registration-assigned group without transiently ungrouping the tool,
-     * returning its prior group memberships.
+     * returning the exact membership delta owned by this transition.
      */
-    Set<String> transitionRegistrationGroup(
+    GroupTransition transitionRegistrationGroup(
             String toolName,
             String previousGroupName,
             String newGroupName,
             boolean preservePrevious) {
         synchronized (groupLock) {
             Set<String> previousGroups = getGroupsOfTool(toolName);
-            if (newGroupName != null && !addToolToGroupLocked(newGroupName, toolName)) {
-                throw new IllegalArgumentException(
-                        String.format("Tool group '%s' does not exist", newGroupName));
+            boolean hadGroupsBefore = !previousGroups.isEmpty();
+            String addedGroup = null;
+            if (newGroupName != null) {
+                boolean alreadyMember = previousGroups.contains(newGroupName);
+                if (!addToolToGroupLocked(newGroupName, toolName)) {
+                    throw new IllegalArgumentException(
+                            String.format("Tool group '%s' does not exist", newGroupName));
+                }
+                if (!alreadyMember) {
+                    addedGroup = newGroupName;
+                }
             }
+            String removedGroup = null;
             if (!preservePrevious
                     && previousGroupName != null
-                    && !previousGroupName.equals(newGroupName)) {
+                    && !previousGroupName.equals(newGroupName)
+                    && previousGroups.contains(previousGroupName)) {
+                removedGroup = previousGroupName;
                 removeToolFromGroupLocked(previousGroupName, toolName);
             }
-            return previousGroups;
+            return new GroupTransition(addedGroup, removedGroup, hadGroupsBefore);
         }
     }
 
     /**
-     * Restores {@code toolName}'s group memberships to {@code targetGroups} without transiently
-     * leaving a grouped tool ungrouped. Returns {@code false} when {@code targetGroups} was
-     * non-empty yet none of its groups still exist.
+     * Reverts only the group delta owned by a failed registration transition. When the tool was
+     * grouped before the transition and no group survives once the transition's added group is
+     * discounted, {@code hideBeforeRemoval} runs before clearing the group index so concurrent
+     * readers never observe it as ungrouped.
      */
-    boolean restoreToolGroups(String toolName, Set<String> targetGroups) {
+    boolean rollbackRegistrationGroup(
+            String toolName, GroupTransition transition, Runnable hideBeforeRemoval) {
         synchronized (groupLock) {
-            if (targetGroups == null || targetGroups.isEmpty()) {
-                removeToolFromAllGroupsLocked(toolName);
-                return true;
+            GroupTransition delta = transition != null ? transition : GroupTransition.NONE;
+            if (delta.removedGroup() != null) {
+                addToolToGroupLocked(delta.removedGroup(), toolName);
             }
-            Set<String> restored = new HashSet<>();
-            for (String group : targetGroups) {
-                if (addToolToGroupLocked(group, toolName)) {
-                    restored.add(group);
+            String added = delta.addedGroup();
+            boolean hasSurvivingGroup = false;
+            Set<String> currentGroups = tools.get(toolName);
+            if (currentGroups != null) {
+                for (String groupName : currentGroups) {
+                    if (!groupName.equals(added) && toolGroups.containsKey(groupName)) {
+                        hasSurvivingGroup = true;
+                        break;
+                    }
                 }
             }
-            if (restored.isEmpty()) {
+            if (delta.hadGroupsBefore() && !hasSurvivingGroup) {
+                hideBeforeRemoval.run();
                 removeToolFromAllGroupsLocked(toolName);
                 return false;
             }
-            for (String current : getGroupsOfTool(toolName)) {
-                if (!restored.contains(current)) {
-                    removeToolFromGroupLocked(current, toolName);
-                }
+            if (added != null) {
+                removeToolFromGroupLocked(added, toolName);
             }
             return true;
         }
